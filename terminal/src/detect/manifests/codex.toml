@@ -1,7 +1,7 @@
 id = "codex"
-version = "2026.10.11.1"
+version = "2026.11.29.1"
 min_engine_version = 3
-updated_at = "2026-10-11T00:00:00Z"
+updated_at = "2026-11-29T00:00:00Z"
 
 [[rules]]
 id = "osc_title_blocked"
@@ -10,6 +10,15 @@ priority = 1100
 region = "osc_title"
 visible_blocker = true
 contains = ["Action Required"]
+
+[[rules]]
+id = "hook_trust_review"
+state = "blocked"
+priority = 1075
+region = "bottom_non_empty_lines(12)"
+visible_blocker = true
+contains = ["Hooks need review", "Review hooks", "Continue without trusting"]
+regex = ['enter\s+confirm\s+·\s+esc\s+skip\s*\z']
 
 [[rules]]
 id = "osc_title_working"
