@@ -312,10 +312,10 @@ fn startup_onboarding_is_client_rendered_and_modal() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("ForeRSI"));
-    assert!(text.contains("Open Work progress"));
+    assert!(text.contains("terminal workspace manager for coding agents"));
+    assert!(text.contains("this is a mouse-first terminal"));
     assert!(text.contains("ctrl+b enters prefix mode"));
-    assert!(text.contains("review optional agent integrations"));
+    assert!(text.contains("install optional agent integrations"));
     assert_eq!(state.hits.overlay_primary.width, 12);
 
     let ignored = state.handle_input_bytes(b"x");
