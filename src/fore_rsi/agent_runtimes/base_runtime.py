@@ -131,7 +131,7 @@ class AgentRuntime(ABC):
                     raise
                 if interactive_entry:
                     # Put login and model selection in front of the user before waiting for readiness.
-                    await run_terminal(["pane", "focus", pane["pane_id"]], self.terminal_session_name, capture_output=True)
+                    await run_terminal(["agent", "focus", pane["terminal_id"]], self.terminal_session_name, capture_output=True)
                 agent = await self.wait_for_terminal_ready(pane, interactive_entry=interactive_entry)
                 if not interactive_entry:
                     await self.wait_for_dispatch_ready(agent)
