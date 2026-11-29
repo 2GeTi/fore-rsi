@@ -59,9 +59,9 @@ setup(
     data_files=[("libexec/fore-rsi", [
         "terminal/src/integration/assets/pi/herdr-agent-state.ts",
         # Saved terminal panes may still replay these extension paths from an earlier installation.
-        "src/fore_rsi/rsi_workflows/agent_runtimes/pi/tool_mcp.ts",
-        "src/fore_rsi/rsi_workflows/agent_runtimes/pi/ipc.ts",
-        "src/fore_rsi/rsi_workflows/agent_runtimes/tool_stdio.py",
+        "src/fore_rsi/agent_runtimes/pi/tool_mcp.ts",
+        "src/fore_rsi/agent_runtimes/pi/ipc.ts",
+        "src/fore_rsi/agent_runtimes/tool_stdio.py",
     ])],
     rust_extensions=[
         RustExtension(

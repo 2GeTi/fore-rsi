@@ -2,7 +2,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
-use super::{terminal_targets::TerminalTargetError, App};
+use super::{
+    terminal_targets::{TerminalTarget, TerminalTargetError},
+    App,
+};
 use crate::api::schema::AgentStartParams;
 
 const DEFAULT_AGENT_START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -37,28 +40,46 @@ impl App {
     }
 
     pub(super) fn reconcile_managed_agent_target(&mut self, target: &str) {
-        let Ok(resolved) = self.resolve_agent_target(target) else {
-            return;
-        };
-        let Some(terminal_id) = self
+        if let Ok(target) = self.resolve_agent_target(target) {
+            self.reconcile_managed_agent(&target, Instant::now());
+        }
+    }
+
+    /// Advance due launches even when an idle agent produces no more events after its first prompt.
+    pub(crate) fn reconcile_due_managed_agents(&mut self, now: Instant) -> bool {
+        if self
             .state
-            .workspaces
-            .get(resolved.ws_idx)
-            .and_then(|workspace| workspace.terminal_id(resolved.pane_id))
-            .cloned()
-        else {
-            return;
-        };
+            .next_managed_agent_deadline()
+            .is_none_or(|deadline| deadline > now)
+        {
+            return false;
+        }
+        let mut changed = false;
+        for target in self.terminal_targets() {
+            let deadline = self
+                .state
+                .terminals
+                .get(target.terminal_id.as_str())
+                .and_then(|terminal| terminal.next_managed_agent_deadline());
+            if deadline.is_some_and(|deadline| deadline <= now) {
+                changed |= self.reconcile_managed_agent(&target, now);
+            }
+        }
+        changed
+    }
+
+    fn reconcile_managed_agent(&mut self, target: &TerminalTarget, now: Instant) -> bool {
         let changed = self
             .state
             .terminals
-            .get_mut(&terminal_id)
-            .is_some_and(|terminal| terminal.reconcile_managed_agent_at(Instant::now(), false));
+            .get_mut(target.terminal_id.as_str())
+            .is_some_and(|terminal| terminal.reconcile_managed_agent_at(now, false));
         if changed {
             self.state.mark_session_dirty();
             self.schedule_session_save();
-            self.emit_pane_updated(resolved.ws_idx, resolved.pane_id);
+            self.emit_pane_updated(target.ws_idx, target.pane_id);
         }
+        changed
     }
 
     pub(super) fn agent_info_for_target(

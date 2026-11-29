@@ -1,0 +1,25 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Look for a viable direction for the task in `{{ task_file }}`. Review the latest pool and relevant materials. Identify a concrete question and deliverable that do not duplicate active or completed work, and explain what evidence will answer the question.
+{% if exploration_item is defined %}
+Continue from item {{ exploration_item.exploration_id }} ({{ exploration_item.name }}, `{{ exploration_item.status }}`). Include `{{ exploration_item.exploration_id }}` as a direct parent. Its recorded checkout is `{{ exploration_item.code_workspace_path }}`. Its conclusion: {{ exploration_item.analysis_summary or 'See the working record.' }} Consult `{{ exploration_record_path }}` for supporting evidence. Any additional parents must be `mature` items in this pool.
+{% else %}
+Choose all direct parents from `mature` items in this pool. Consider compatible improvements from other groups, or use the baseline when it fits better.
+{% endif %}
+If the task already meets its stop conditions or you find no distinct direction feasible within the remaining budget, call `report_no_viable_direction` with the reason and stop. Do not create a placeholder item.
+
+Read the records of the parents you plan to combine and explain how their changes fit together.
+{% if feedback %}
+The Checker rejected the previous proposal: {{ feedback }}
+Address the objection in the new proposal.
+{% endif %}
+Choose the child's writable checkout before submitting the proposal:
+- For an independent working copy, choose an unused directory under `{{ code_directory }}` and use the recorded parent version. Never edit the baseline or a `mature` checkout in place.
+{% if exploration_item is defined and exploration_item.status == 'retired' %}
+- To continue in place, reuse the specified parent's path only if it still owns that checkout. If a child has already inherited it, reconstruct the parent's recorded version in a new directory rather than copying the later child's files.
+{% endif %}
+
+Call `{{ tool }}` with the proposed work, how to review or evaluate it, the direct parent IDs, and the absolute checkout path. Write the proposal and parent versions in the returned `exploration_record_path`. Wait for Checker approval before copying or editing files.

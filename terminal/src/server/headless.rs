@@ -3277,7 +3277,7 @@ impl HeadlessServer {
         if self.host_shutdown_requested() {
             return false;
         }
-        let mut changed = false;
+        let mut changed = self.app.reconcile_due_managed_agents(now);
 
         // No resize polling needed — server has no terminal.
         // Client resize messages drive size changes instead.

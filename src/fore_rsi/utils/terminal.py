@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import os
 import subprocess
 from collections.abc import Mapping, Sequence
 from importlib.metadata import distribution
@@ -89,6 +90,16 @@ async def report_terminal_metadata(
     for key, value in tokens.items():
         arguments.extend(["--token", f"{key}={value}"])
     await run_terminal(arguments, session, capture_output=True)
+
+
+async def current_pane_managed_key() -> str | None:
+    """Return the calling pane's managed key, or None outside a managed pane."""
+    pane_id = os.environ.get("HERDR_PANE_ID")
+    if not pane_id:
+        return None
+    # Use the inherited socket: the calling pane may belong to a different session than the one on display.
+    result = await run_terminal(["pane", "get", pane_id], capture_output=True)
+    return json.loads(result.stdout)["result"]["pane"].get("managed_key")
 
 
 async def read_agent_session(

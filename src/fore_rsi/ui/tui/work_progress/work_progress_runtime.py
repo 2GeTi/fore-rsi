@@ -27,7 +27,8 @@ async def prepare_progress_runtime(session_name: str) -> None:
 
     origin = distribution("fore-rsi").read_text("direct_url.json")
     editable = origin and json.loads(origin).get("dir_info", {}).get("editable")
-    bootstrap = "import sys\n"
+    # The viewer uses the session's saved directory; UI imports need not inspect the project cwd.
+    bootstrap = "import os, sys\nos.chdir(os.path.dirname(sys.argv[0]))\n"
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with NamedTemporaryFile(dir=target.parent, delete_on_close=False) as staged:
         with ZipFile(staged, "w") as archive:
@@ -35,8 +36,8 @@ async def prepare_progress_runtime(session_name: str) -> None:
                 package = Path(fore_rsi.__file__).resolve().parent
                 # A missing optional module also makes Python scan editable .pth entries.
                 # Use this copy for application imports and keep the installed dependencies.
-                roots = tuple(p for p in sys.path if p and Path(p).resolve() == package.parent)
-                bootstrap += f"sys.path[:] = [p for p in sys.path if p not in {roots!r}]\n"
+                editable_roots = tuple(entry for entry in sys.path if entry and Path(entry).resolve() == package.parent)
+                bootstrap += f"sys.path[:] = [entry for entry in sys.path if entry not in {editable_roots!r}]\n"
                 for source in package.rglob("*.py"):
                     archive.write(source, source.relative_to(package.parent))
             archive.writestr("__main__.py", bootstrap + "from fore_rsi.__main__ import cli\nraise SystemExit(cli())\n")

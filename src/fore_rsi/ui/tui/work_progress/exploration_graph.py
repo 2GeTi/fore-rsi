@@ -5,6 +5,7 @@
 
 from collections import defaultdict
 from graphlib import TopologicalSorter
+from typing import Literal
 
 from rich.text import Text
 from textual import events
@@ -13,21 +14,23 @@ from textual.geometry import Region
 from textual.message import Message
 from textual.widgets import Static
 
-from fore_rsi.rsi_workflows.workflow_runtimes.exploration_pool import (
+from fore_rsi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationItemStatus,
 )
 
 BOX_WIDTH = 24
 COLUMN_STEP = BOX_WIDTH + 6
-STATUS_STYLES: dict[ExplorationItemStatus, tuple[str, str]] = {
+type DisplayStatus = ExplorationItemStatus | Literal["blocked"]
+STATUS_STYLES: dict[DisplayStatus, tuple[str, str]] = {
     "pending_confirmation": ("待确认", "default"),
     "approved": ("已批准", "green"),
     "rejected": ("已拒绝", "red"),
     "exploring": ("探索中", "blue"),
     "queued_for_experiment": ("实验排队中", "yellow"),
     "experimenting": ("实验中", "blue"),
-    "retired": ("已终止", "default"),
+    "blocked": ("受阻", "magenta"),
+    "retired": ("已归档", "default"),
     "mature": ("已成熟", "green"),
 }
 
@@ -56,7 +59,7 @@ def layout(items, hidden):
     columns = defaultdict(list)
     depths = {}
     for key in TopologicalSorter(parents).static_order():
-        depth = max((depths[p] + 1 for p in parents.get(key, ())), default=0)
+        depth = max((depths[parent] + 1 for parent in parents.get(key, ())), default=0)
         depths[key] = depth
         columns[depth].append(key)
 
@@ -72,9 +75,12 @@ def layout(items, hidden):
                 previous = waypoint
             edges.append((previous, child))
 
-    summarized_ids = {item.exploration_id for item in items if item.experiment_summary}
+    minimum_heights = {
+        item.exploration_id: 4 + bool(item.branch_stop_reason) + bool(item.experiment_summary)
+        for item in items
+    }
     heights = {
-        key: max(5 if key in summarized_ids else 4, len(parents.get(key, ())) + 2)
+        key: max(minimum_heights.get(key, 4), len(parents.get(key, ())) + 2)
         for key in depths
     }
     column_heights = {
@@ -132,8 +138,8 @@ class ExplorationGraph(ScrollableContainer):
             return
         current = next(
             (
-                r
-                for r, item in self.node_regions.items()
+                region
+                for region, item in self.node_regions.items()
                 if item.exploration_id == self.selected
             ),
             None,
@@ -168,6 +174,7 @@ class ExplorationGraph(ScrollableContainer):
         hidden=frozenset(),
     ) -> None:
         by_id = {item.exploration_id: item for item in items}
+        styles = {key: STATUS_STYLES[self.app.display_status(item)] for key, item in by_id.items()}
         self.selected = selected
         positions, edges, heights = layout(items, hidden)
         incoming = defaultdict(list)
@@ -185,18 +192,17 @@ class ExplorationGraph(ScrollableContainer):
         self.node_regions = {}
         for source, target in edges:
             destination = target[1] if isinstance(target, tuple) else target
-            item = by_id.get(destination)
-            color = STATUS_STYLES[item.status][1] if item else "default"
+            color = styles[destination][1] if destination in styles else "default"
             x, y = positions[source]
-            tx, ty = positions[target]
+            target_x, target_y = positions[target]
             start = x + (BOX_WIDTH if isinstance(source, str) else BOX_WIDTH // 2)
-            end = tx - 1 if isinstance(target, str) else tx + BOX_WIDTH // 2
+            end = target_x - 1 if isinstance(target, str) else target_x + BOX_WIDTH // 2
             if isinstance(target, str):
-                ty = ports[source, target]
-                arrows[end, ty] = color
-                draw_edge(cells, (start, y + 1), (end - 1, ty), color)
+                target_y = ports[source, target]
+                arrows[end, target_y] = color
+                draw_edge(cells, (start, y + 1), (end - 1, target_y), color)
             else:
-                draw_edge(cells, (start, y + 1), (end, ty + 1), color)
+                draw_edge(cells, (start, y + 1), (end, target_y + 1), color)
 
         for key, (x, y) in positions.items():
             if not isinstance(key, str):
@@ -204,20 +210,17 @@ class ExplorationGraph(ScrollableContainer):
             item = by_id.get(key)
             if item:
                 self.node_regions[Region(x, y, BOX_WIDTH, heights[key])] = item
-            color = STATUS_STYLES[item.status][1] if item else "default"
-            tl, tr, bl, br, horizontal, vertical = (
+            subtitle, color = styles.get(key, ("外部引用", "default"))
+            top_left, top_right, bottom_left, bottom_right, horizontal, vertical = (
                 "╔╗╚╝═║" if key == selected else "╭╮╰╯─│"
             )
             title = f"#{key} {item.name}" if item else f"#{key}"
-            subtitle = (
-                self.app.tr(STATUS_STYLES[item.status][0])
-                if item
-                else self.app.tr("外部引用")
-            )
-            labels = [title, subtitle]
+            labels = [title, self.app.tr(subtitle)]
+            if item and item.branch_stop_reason:
+                labels.append(self.app.tr("已停止"))
             if item and item.experiment_summary:
                 labels.append(item.experiment_summary)
-            lines = [Text(tl + horizontal * (BOX_WIDTH - 2) + tr, style=color)]
+            lines = [Text(top_left + horizontal * (BOX_WIDTH - 2) + top_right, style=color)]
             for label in labels + [""] * (heights[key] - 2 - len(labels)):
                 content = Text(" ".join(label.split()))
                 content.truncate(BOX_WIDTH - 2, overflow="ellipsis")
@@ -225,7 +228,7 @@ class ExplorationGraph(ScrollableContainer):
                 lines.append(
                     Text.assemble((vertical, color), content, (vertical, color))
                 )
-            lines.append(Text(bl + horizontal * (BOX_WIDTH - 2) + br, style=color))
+            lines.append(Text(bottom_left + horizontal * (BOX_WIDTH - 2) + bottom_right, style=color))
             for offset, line in enumerate(lines):
                 boxes[x, y + offset] = line
 

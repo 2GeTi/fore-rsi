@@ -46,31 +46,33 @@ async def main(args: Sequence[str] | None = None) -> None:
             await delete_session(cast(str, config.session), config.cache_dir)
             return
 
-    interactive = sys.stdin.isatty() and sys.stdout.isatty()
-    if not interactive and config.workflow.task is None:
+    config.workflow.interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if not config.workflow.interactive and config.workflow.task is None:
         print("fore-rsi: run without a terminal requires --task FILE.", file=sys.stderr)
         raise SystemExit(2)
 
     # Only a workflow host needs agent SDKs and custom workflow discovery.
-    from fore_rsi.rsi_workflows.agent_runtimes import get_agent_runtime_class
-    from fore_rsi.rsi_workflows.launch_workflow import create_workflow_runner
+    from fore_rsi.agent_runtimes import get_agent_runtime_class
+    from fore_rsi.rsi_workflows import create_workflow_runner
 
     if config.session is None:
         config.session = Config.DEFAULT_SESSION_NAME
     config.cache_dir = resolve_session_storage(config.session, config.cache_dir)
     ui_runner = create_ui_runner(config.session)
     workflow_runner = create_workflow_runner(config)
-    await get_agent_runtime_class(workflow_runner.harness).ensure_installed()
+    await get_agent_runtime_class(workflow_runner.workflow.default_agent_config.harness).ensure_installed()
 
     # Finish preparation before recording a new binding; keep subprocess waits outside its transaction.
     await ui_runner.start_server()
     bind_session_storage(config.session, config.cache_dir)
     workspace_id = await ui_runner.prepare()
+    if config.workflow.interactive and sys.stderr.isatty():
+        setup_logging(config.logging, interactive_log=workflow_runner.workflow.session_directory / "workflow.log")
     async with workflow_runner.workflow.tool_mcp_host.serve():
-        if not interactive:
+        if not config.workflow.interactive:
             # Agent panes have their own PTYs. A batch caller waits for the workflow, not a UI attachment.
-            await workflow_runner.run(workspace_id)
-            print(f"completed session {config.session}: {workflow_runner.workflow.session_directory}")
+            outcome = await workflow_runner.run(workspace_id)
+            print(f"{outcome.value} session {config.session}: {workflow_runner.workflow.session_directory}")
             return
         try:
             async with asyncio.TaskGroup() as tasks:

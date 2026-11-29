@@ -74,7 +74,7 @@ class ProgressDetails(Vertical):
             parent_text = (
                 self.app.tr("父节点")
                 + " "
-                + ", ".join("#" + p for p in item.parent_exploration_ids)
+                + ", ".join("#" + parent_id for parent_id in item.parent_exploration_ids)
             )
         parents.update(parent_text)
         parents.tooltip = parent_text or None
@@ -97,7 +97,7 @@ class ProgressDetails(Vertical):
                 result.append(item.experiment_summary + "\n", style="bold")
             result.append(item.experiment_result or self.app.tr("暂无实验结果"))
             report.add_row(result, revision)
-            commands = Text("\n".join("$ " + c for c in item.experiment_commands))
+            commands = Text("\n".join("$ " + command for command in item.experiment_commands))
             body.update(Group(Text(item.description), report, commands))
         elif self.tab == "record":
             content = Text()
@@ -117,6 +117,10 @@ class ProgressDetails(Vertical):
                 content.append(
                     f"\n{self.app.tr('代码工作区')}  {item.code_workspace_path}"
                 )
+            if item.branch_stop_reason:
+                content.append(f"\n\n{self.app.tr('分支停止原因')}: {item.branch_stop_reason}")
+            if blocker := self.app.item_blocker(item):
+                content.append(f"\n\n{self.app.tr('受阻')}: {blocker}")
             body.update(content)
 
     async def refresh_file(self) -> None:

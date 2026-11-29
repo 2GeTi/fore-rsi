@@ -281,7 +281,10 @@ fn theme_runtime_config(
         manual_name,
         dark_name: config.theme.dark_name.clone().unwrap_or(default_dark),
         light_name: config.theme.light_name.clone().unwrap_or(default_light),
-        auto_switch: config.theme.auto_switch,
+        auto_switch: config
+            .theme
+            .auto_switch
+            .unwrap_or(config.theme.name.is_none() && config.theme.custom.is_none()),
         custom: config.theme.custom.clone(),
         legacy_accent: (use_legacy_ui_accent
             && config.ui.accent != "cyan"
@@ -1466,7 +1469,7 @@ mod tests {
     fn theme_auto_switch_uses_sibling_map_and_explicit_appearance() {
         let mut config = Config::default();
         config.theme.name = Some("tokyo-night".to_string());
-        config.theme.auto_switch = true;
+        config.theme.auto_switch = Some(true);
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(
             &config,
@@ -1490,7 +1493,7 @@ mod tests {
     fn theme_auto_switch_applies_custom_overrides_after_active_base() {
         let mut config = Config::default();
         config.theme.name = Some("gruvbox".to_string());
-        config.theme.auto_switch = true;
+        config.theme.auto_switch = Some(true);
         config.theme.custom = Some(crate::config::CustomThemeColors {
             accent: Some("#010203".to_string()),
             ..Default::default()
@@ -1520,7 +1523,7 @@ mod tests {
     fn theme_auto_switch_layers_active_mode_overrides_last() {
         let mut config = Config::default();
         config.theme.name = Some("gruvbox".to_string());
-        config.theme.auto_switch = true;
+        config.theme.auto_switch = Some(true);
         config.theme.custom = Some(crate::config::CustomThemeColors {
             accent: Some("#010203".to_string()),
             text: Some("#040506".to_string()),

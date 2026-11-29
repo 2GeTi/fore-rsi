@@ -1,0 +1,29 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Conclude item {{ exploration_item.exploration_id }}, **{{ exploration_item.name }}**, against the task in `{{ task_file }}`. Use the working record at `{{ exploration_record_path }}` and leave the checkout at `{{ exploration_item.code_workspace_path }}` unchanged.
+
+{% if feedback %}
+Checker feedback: {{ feedback }}
+Reconsider your conclusion in light of this feedback. Use the working record for supporting evidence.
+{% elif exploration_item.experiment_result %}
+Experiment result:
+{{ exploration_item.experiment_result }}
+
+Compare the observed outcomes, workloads and quality with the measured parent or baseline. Consult this item's `progress.md` beside the working record for exact values and evidence references. Limit the conclusion to the tested scope, including failures or uncertainty that affect the decision.
+Conditions eligible for adoption: {{ exploration_item.adoptable_conditions | tojson }}.
+{% else %}
+No experiment was run for this item. Read the working record and the Checker's review to determine what the work delivered, what the evidence supports, and what remains unknown. Do not claim measurements, experiment results, or adoption for this item.
+{% endif %}
+
+Record supporting analysis in the working record. Call `{{ tool }}` with a one- or two-sentence `analysis_summary` explaining the result and the reason for your decision.
+{% if exploration_item.experiment_result %}
+List the measured conditions in which you adopt this configuration, or pass `[]` for none.
+{% else %}
+Pass `adopted_conditions: []`.
+{% endif %}
+Decide separately whether to preserve the checkout as a fixed starting point.
+
+Choose `continue_exploration` to build directly on this item, `start_new_round` to choose from mature parents, or `finish` to ask the Checker to end this group's work. If proposing another round, identify a concrete question and deliverable that differ from completed work, such as a specific open decision that broader validation would resolve.

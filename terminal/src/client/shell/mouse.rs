@@ -2055,7 +2055,9 @@ impl ClientShellState {
                     );
                     return;
                 }
-                if super::contains(self.hits.new_tab, point) {
+                if super::contains(self.hits.new_tab, point)
+                    || super::contains(self.hits.sidebar_new_terminal, point)
+                {
                     self.record_binding(
                         crate::input::KeybindMatch::Action(crate::input::KeybindAction::NewTab),
                         outcome,

@@ -92,7 +92,7 @@ uv tool install --python 3.13 --reinstall -e .
 
 For a pip editable installation, run `pip install -e .` in the original environment. Use the same uninstall commands as for a published release.
 
-[Exit ForeRSI](#exit-and-resume) before updating or uninstalling. After updating, resume a saved session to use the new version. Uninstalling retains saved session data.
+[Exit ForeRSI](#exit-and-view-saved-progress) before updating or uninstalling. Uninstalling retains saved session data.
 
 </details>
 
@@ -111,7 +111,7 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### Choose a workflow and start
 
-Start in the project directory you want to work with. The built-in `default` workflow opens a native Pi conversation with the Coordinator. Give the session a name so you can return to it later:
+Start in the project directory you want to work with. The built-in `default` workflow opens a native Pi conversation with the Coordinator. Name the session so you can view its progress later:
 
 ```bash
 fore-rsi --session sglang-throughput
@@ -129,7 +129,7 @@ In the conversation, tell the Coordinator your objective, constraints, available
 
 > Optimize BF16 Qwen3.5-35B-A3B on SGLang at request concurrency 1 and 16. Increase output token throughput and reduce time per output token (TPOT) while preserving answer quality. Use at most two NVIDIA A100 GPUs on one host, with a 24-hour budget.
 >
-> Team concurrency: 4 Explorers, 4 Workers, 2 Experimenters.
+> Team concurrency: 4 Explorers, 4 Checkers, 2 Experimenters.
 
 If you already have a task file, provide it when starting. For example, run the [SGLang throughput task](tasks/inference-optimization/sglang-throughput.md) from the ForeRSI repository root:
 
@@ -138,25 +138,22 @@ fore-rsi --session sglang-throughput \
   --task tasks/inference-optimization/sglang-throughput.md
 ```
 
-Replace the path with your own task file as needed. Relative paths are resolved from the directory where you run the command. With either input method, you can continue sharing materials and refining requirements in the conversation.
+In an interactive terminal, `--task` opens the Coordinator and waits for your message. Sign in or choose a model if needed, then send `continue` to start. You can include additional instructions in the same message. In a script without an interactive terminal, the task starts automatically.
 
-### Exit and resume
+If `task.md` is in your current directory, use `--task task.md`.
 
-Press `Ctrl+B`, release it, then press `q` to exit. Inside an agent conversation, `Ctrl+C` interrupts the current turn.
+### Exit and view saved progress
 
-List sessions with their workflow names, workflow states, and terminal server status:
+Press `Ctrl+B`, release it, then press `q` to exit and stop the running workflow. Inside an agent conversation, `Ctrl+C` interrupts the current turn.
+
+List sessions and open the saved progress for one of them:
 
 ```bash
 fore-rsi list
+fore-rsi workprogress --session sglang-throughput
 ```
 
-Resume a saved session by name:
-
-```bash
-fore-rsi --session sglang-throughput
-```
-
-The session resumes its saved workflow and task progress. You do not need to pass `--task` again.
+Saved progress is available for inspection. To run the task again, start a new session with a different name.
 
 ### Stop a session
 

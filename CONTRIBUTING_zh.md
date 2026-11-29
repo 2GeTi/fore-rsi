@@ -12,6 +12,8 @@ uv tool install --python 3.13 -e .
 
 `src/` 下的修改会直接用于 `fore-rsi` 命令，无需激活虚拟环境。其他安装方式见 [README](README_zh.md#安装)。
 
+要调整团队执行任务的步骤，从 [rsi_workflows/](src/fore_rsi/rsi_workflows/) 下对应的工作流入手。该包的 `__init__.py` 登记 CLI 可选的工作流名称。[workflow_runtimes/](src/fore_rsi/workflow_runtimes/) 管理共用的角色生命周期、调度和任务记录；[agent_runtimes/](src/fore_rsi/agent_runtimes/) 对接各原生 Agent CLI。
+
 Python 诊断日志统一使用 `from loguru import logger`。命令结果和参数使用错误仍通过 CLI 输出。应用入口通过 [logging.py](src/fore_rsi/logging.py) 统一配置输出，同步日志由 Loguru 在进程退出时清理。独立启动的进程使用不同日志文件。对话和实验结果仍由各自的记录模块保存。
 
 CLI 通过 `importlib.metadata` 读取安装版本；[pyproject.toml](pyproject.toml) 是包版本元数据的来源。

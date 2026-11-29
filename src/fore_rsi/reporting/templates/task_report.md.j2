@@ -1,0 +1,75 @@
+{# SPDX-License-Identifier: Apache-2.0
+   SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project -#}
+{% macro report_link(label, url) -%}
+[{{ markdown_cell(label) }}]({{ url }})
+{%- endmacro -%}
+{% macro measured_value(group, item, result) -%}
+  {%- if item.is_baseline and group.baseline is not none -%}{{ group.baseline }}
+  {%- elif result is none -%}—
+  {%- elif result.measurement.status == 'failed' -%}Failed
+  {%- elif result.measurement.status == 'reference' -%}Reference ({{ result.measurement.value if result.measurement.value is not none else 'no value' }})
+  {%- else -%}{{ result.measurement.value }}
+  {%- endif -%}
+{%- endmacro -%}
+# Task report
+
+## Goal
+
+{{ goal }}
+{% if outcome %}
+## Outcome
+
+{{ outcome }}
+{% endif %}
+
+## Explorations
+
+{% if explorations -%}
+| Node | Exploration | Status | Experiment | Conclusion | Adopted conditions |
+| --- | --- | --- | --- | --- | --- |
+{% for item in explorations -%}
+| {{ report_link('#' ~ item.id, item.progress_url) }} | {{ report_link(item.name, item.record_url) }}{% if item.is_baseline %} (baseline){% endif %} | {{ item.status }}{% if item.branch_stop_reason %} · Stopped{% endif %} | {{ markdown_cell(item.experiment) }} | {{ markdown_cell(item.analysis or '—') }} | {{ markdown_cell(item.adopted_conditions | join(', ') or '—') }} |
+{% endfor -%}
+{% set stopped = explorations | selectattr('branch_stop_reason') | list %}
+{% if stopped %}
+## Stopped branches
+
+{% for reason, items in stopped | groupby('branch_stop_reason', case_sensitive=true) -%}
+- {% for item in items %}{{ report_link('#' ~ item.id, item.progress_url) }}{% if not loop.last %}, {% endif %}{% endfor %}: {{ markdown_cell(reason) }}
+{% endfor -%}
+{% endif -%}
+{% set pending = explorations | selectattr('cleanup_pending') | list %}
+{% if pending %}
+## Experiment cleanup unconfirmed
+
+Check each experiment's record and verify its work has stopped before reusing its resources.
+
+{% for item in pending -%}
+- {{ report_link('#' ~ item.id, item.record_url) }}: {{ markdown_cell(item.name) }}
+{% endfor -%}
+{% endif -%}
+{% else -%}
+No explorations recorded yet.
+{% endif -%}
+{% if comparisons %}
+## Measurements
+
+Each gain compares the value immediately to its left with the baseline for that metric. Positive means better (↑ higher, ↓ lower). If the baseline was not measured separately, the table uses the first reported baseline control. A dash (—) means no value or gain is available.
+
+| Exploration |{% for group in comparisons %} {{ markdown_cell(group.title) }} {{ '↑' if group.direction == 'higher' else '↓' }} | Gain vs baseline |{% endfor %}
+| --- |{% for group in comparisons %} ---: | ---: |{% endfor %}
+{% for item in explorations -%}
+| {{ report_link('Baseline' if item.is_baseline else '#' ~ item.id ~ ' ' ~ item.name, item.progress_url) }} |{% for group in comparisons %}{% set result = group.results.get(item.id) %} {{ measured_value(group, item, result) }} | {{ '%+.3g%%' | format(result.improvement) if result is not none and result.improvement is not none else '—' }} |{% endfor %}
+{% endfor %}
+{% for group in comparisons %}
+### {{ markdown_cell(group.title) }}
+
+{{ group.objective }}.
+
+![Adopted milestones: {{ markdown_cell(group.title) }}]({{ group.milestones_url }})
+
+![Search history: {{ markdown_cell(group.title) }}]({{ group.search_url }})
+
+[Measurement data (CSV)]({{ group.data_url }})
+{% endfor -%}
+{% endif -%}

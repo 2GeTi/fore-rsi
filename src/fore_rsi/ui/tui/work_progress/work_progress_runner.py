@@ -3,13 +3,12 @@
 
 """Mount and run the work-progress interface without owning workflow execution."""
 
-import json
 import os
 import sys
 from pathlib import Path
 
 from fore_rsi.config import Config
-from fore_rsi.utils.terminal import ensure_terminal_pane, run_terminal
+from fore_rsi.utils.terminal import current_pane_managed_key, ensure_terminal_pane
 
 
 async def run_work_progress(session_directory: Path) -> None:
@@ -19,12 +18,7 @@ async def run_work_progress(session_directory: Path) -> None:
 
     from fore_rsi.ui.tui.work_progress.app import WorkProgressApp
 
-    embedded = False
-    if pane_id := os.environ.get("HERDR_PANE_ID"):
-        # The inherited socket and pane ID identify this terminal, not the session being viewed.
-        result = await run_terminal(["pane", "get", pane_id], capture_output=True)
-        pane = json.loads(result.stdout)["result"]["pane"]
-        embedded = pane.get("managed_key") == Config.WORK_PROGRESS_PANE_KEY
+    embedded = await current_pane_managed_key() == Config.WORK_PROGRESS_PANE_KEY
 
     # Keep Ctrl+C as a key event even if Textual's signal opt-in was inherited.
     allow_signals = os.environ.pop("TEXTUAL_ALLOW_SIGNALS", None) if embedded else None

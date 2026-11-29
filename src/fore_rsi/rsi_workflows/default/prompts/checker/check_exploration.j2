@@ -1,0 +1,15 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Does the completed work address the proposed question, and does the next decision need a measurement?
+
+{{ exploration_item }}
+
+Read the findings at `{{ exploration_record_path }}` and inspect the referenced checkout. Approve work without experiment commands when the implementation, source or existing evidence supports its conclusion. If a claim still depends on measurement, ask for commands or a narrower claim. When commands are proposed, judge whether their scope and comparison will inform the decision. Ask for rework only for a specific gap.
+
+{% if stop_conditions %}
+Whole-task stop conditions: {{ stop_conditions | tojson }}
+{% endif %}
+Submit your decision and its supporting evidence with `{{ tool }}`. If you retire the group, distinguish a useful negative finding (`made_progress: true`) from ending work that added nothing new.

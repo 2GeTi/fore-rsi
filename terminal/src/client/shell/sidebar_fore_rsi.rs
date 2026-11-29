@@ -5,7 +5,7 @@
 //!
 //! The workflow supplies group metadata; this client only arranges existing panes.
 //! A progress view is an ordinary pane, so selecting it uses the same focus path
-//! as selecting an agent. Terminal contents and process ownership stay in Herdr.
+//! as selecting an agent.
 
 use std::collections::BTreeMap;
 
@@ -22,9 +22,10 @@ const GROUP_ORDER_TOKEN: &str = "fore_rsi_group_order";
 const MEMBER_TOKEN: &str = "fore_rsi_member";
 const ENTRY_TOKEN: &str = "fore_rsi_entry";
 const VIEW_TOKEN: &str = "fore_rsi_view";
-const STATE_TOKEN: &str = "fore_rsi_state";
+const AGENT_STATE_METADATA_KEY: &str = "fore_rsi_state";
 
 /// Fixed labels owned by the ForeRSI client; pane and role names remain workflow data.
+#[derive(PartialEq, Eq)]
 pub(crate) struct SidebarLabels {
     pub(crate) progress: &'static str,
     pub(crate) terminal: &'static str,
@@ -37,6 +38,7 @@ pub(crate) struct SidebarLabels {
 struct Member<'a> {
     pane: &'a ClientShellPane,
     agent: Option<&'a ClientShellAgent>,
+    tab_label: Option<&'a str>,
 }
 
 impl<'a> Member<'a> {
@@ -79,13 +81,11 @@ enum EndpointNavigationRow<'a> {
 }
 
 impl SidebarLabels {
-    /// Use the process locale without adding a second global language setting.
-    pub(crate) fn from_environment() -> Self {
-        let chinese = ["LC_ALL", "LC_MESSAGES", "LANG"]
-            .into_iter()
-            .filter_map(|key| std::env::var(key).ok())
-            .find(|value| !value.is_empty())
-            .is_some_and(|value| value.to_ascii_lowercase().starts_with("zh"));
+    /// Load sidebar labels from the user's work-progress preference, defaulting to English.
+    pub(crate) fn load_preference() -> Self {
+        // Matches the preference written by fore_rsi.config, not the session or daemon locale.
+        let path = crate::config::config_dir().join("ui-language");
+        let chinese = std::fs::read(path).is_ok_and(|value| value.trim_ascii() == b"zh");
         if chinese {
             Self {
                 progress: "工作进展",
@@ -132,14 +132,15 @@ pub(in crate::client::shell) fn progress_pane(
         })
 }
 
-/// Reserve the progress row outside the scrollable workspace tree and register its real focus target.
-pub(super) fn render_progress_shortcut(
+/// Pin progress and terminal creation above the scrollable tree and register their hit targets.
+pub(super) fn render_progress_shortcuts(
     buffer: &mut Buffer,
     area: Rect,
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
     state: &ShellRenderState<'_>,
     hits: &mut ShellHitMap,
+    workflow_sidebar: bool,
 ) -> Rect {
     let Some(pane) = progress_pane(snapshot) else {
         return area;
@@ -167,7 +168,19 @@ pub(super) fn render_progress_shortcut(
             .fg(config.palette.text)
             .add_modifier(Modifier::BOLD),
     );
-    if height == 2 {
+    if workflow_sidebar && config.mouse_capture {
+        let label = format!("+ {}", config.fore_rsi_labels.terminal);
+        let width = display_width(&label).min(row.width);
+        hits.sidebar_new_terminal = Rect::new(row.x, row.y + 1, width, 1);
+        put_text(
+            buffer,
+            row.x,
+            row.y + 1,
+            width,
+            &label,
+            Style::default().fg(config.palette.overlay1),
+        );
+    } else if height == 2 {
         put_text(
             buffer,
             row.x,
@@ -192,6 +205,7 @@ fn navigation_rows<'a>(
     snapshot: &'a ClientShellSnapshot,
     config: &ClientShellConfig,
     collapsed_groups: &HashSet<String>,
+    workflow_sidebar: bool,
 ) -> Vec<NavigationRow<'a>> {
     let agents: HashMap<_, _> = snapshot
         .agents
@@ -208,18 +222,39 @@ fn navigation_rows<'a>(
         .iter()
         .filter_map(|w| token(&w.tokens, ENTRY_TOKEN))
         .collect();
+    let workflow_workspace = progress_pane(snapshot).map(|pane| pane.workspace_id.as_str());
     let mut by_workspace = HashMap::<&str, BTreeMap<Option<&str>, ForeRsiGroup>>::new();
     for pane in &snapshot.panes {
-        let member = Member {
+        let mut member = Member {
             pane,
             agent: agents.get(pane.pane_id.as_str()).copied(),
+            tab_label: None,
         };
         let label = member.token(GROUP_TOKEN);
         let entry = entries.contains(pane.terminal_id.as_str());
         let declared_member = label.is_some() && snapshot.agent_view_label.is_none();
-        let visible = entry || declared_member || ranks.contains_key(&pane.pane_id);
+        // A workflow workspace uses this tree to switch shells as well as agents.
+        let workflow_pane =
+            workflow_sidebar && workflow_workspace == Some(pane.workspace_id.as_str());
+        let visible =
+            entry || declared_member || workflow_pane || ranks.contains_key(&pane.pane_id);
         if !visible || member.token(VIEW_TOKEN) == Some("progress") {
             continue;
+        }
+        // A tab name identifies an unnamed standalone shell, not an individual split.
+        if workflow_pane
+            && member.agent.is_none()
+            && pane.label.is_none()
+            && !snapshot
+                .panes
+                .iter()
+                .any(|other| other.tab_id == pane.tab_id && other.pane_id != pane.pane_id)
+        {
+            member.tab_label = snapshot
+                .tabs
+                .iter()
+                .find(|tab| tab.tab_id == pane.tab_id)
+                .map(|tab| tab.label.as_str());
         }
         let group = by_workspace
             .entry(&pane.workspace_id)
@@ -236,13 +271,21 @@ fn navigation_rows<'a>(
         group.members.push(member);
     }
 
+    // In a single-workspace workflow, the progress shortcut already identifies the view.
+    // Keep workspace rows for ordinary terminals and whenever there is a choice of workspaces.
+    let show_workspace = snapshot.workspaces.len() != 1 || workflow_workspace.is_none();
     let mut rows = Vec::new();
     for entry in workspace_entries(snapshot, collapsed_groups) {
         let Some(workspace) = snapshot.workspaces.get(entry.index) else {
             continue;
         };
-        let depth = u16::from(entry.indented) + 1;
-        rows.push(NavigationRow::Workspace { entry, workspace });
+        let depth = if show_workspace {
+            let depth = u16::from(entry.indented) + 1;
+            rows.push(NavigationRow::Workspace { entry, workspace });
+            depth
+        } else {
+            0
+        };
         let Some(groups) = by_workspace.remove(workspace.workspace_id.as_str()) else {
             continue;
         };
@@ -297,7 +340,7 @@ fn endpoint_navigation_rows<'a>(
                 .unwrap_or(&empty_collapsed_groups)
         };
         rows.extend(
-            navigation_rows(snapshot, config, endpoint_groups)
+            navigation_rows(snapshot, config, endpoint_groups, false)
                 .into_iter()
                 .map(|row| EndpointNavigationRow::Content { endpoint, row }),
         );
@@ -434,7 +477,11 @@ fn render_row(
             );
         }
         NavigationRow::Member { member, depth } => {
-            let Member { pane, agent } = *member;
+            let Member {
+                pane,
+                agent,
+                tab_label,
+            } = *member;
             let x = rect.x.saturating_add(depth.saturating_mul(2));
             let content = Rect::new(
                 x,
@@ -455,13 +502,19 @@ fn render_row(
                     })
                 })
                 .or(pane.label.as_deref())
+                .or(tab_label)
                 .unwrap_or(context.config.fore_rsi_labels.terminal);
-            let state_style = match member.token(STATE_TOKEN) {
-                Some("retired") => Style::default().fg(palette.overlay0),
-                Some("working") => Style::default().fg(palette.green),
-                Some("sleeping") => Style::default().fg(palette.overlay1),
-                _ => Style::default().fg(palette.subtext0),
+            let agent_state = member.token(AGENT_STATE_METADATA_KEY);
+            let state_color = match agent_state {
+                Some("ready") => palette.blue,
+                Some("running") => palette.green,
+                Some("queued" | "pausing") => palette.yellow,
+                Some("sleeping" | "paused") => palette.overlay1,
+                Some("retired") => palette.overlay0,
+                Some("failed") => palette.red,
+                _ => palette.subtext0,
             };
+            let label_with_state = agent_state.map(|state| format!("{label}  {state}"));
             if context.endpoint_active && pane.focused {
                 buffer.set_style(rect, Style::default().bg(palette.active_row_bg));
             }
@@ -485,8 +538,8 @@ fn render_row(
                 content
                     .width
                     .saturating_sub(status_icon_width.saturating_add(1)),
-                label,
-                state_style,
+                label_with_state.as_deref().unwrap_or(label),
+                Style::default().fg(state_color),
             );
             if context.multi_endpoint {
                 hits.endpoint_agents.push((
@@ -509,6 +562,7 @@ pub(crate) fn render_sidebar(
     config: &ClientShellConfig,
     state: &mut ShellRenderState<'_>,
     hits: &mut ShellHitMap,
+    workflow_sidebar: bool,
 ) {
     render_sidebar_background(buffer, area, &config.palette);
     if area.height == 0 || area.width <= 1 {
@@ -526,7 +580,7 @@ pub(crate) fn render_sidebar(
     hits.agent_scroll_metrics = None;
     hits.workspace_max_scroll = 0;
 
-    let rows = navigation_rows(snapshot, config, state.collapsed_groups);
+    let rows = navigation_rows(snapshot, config, state.collapsed_groups, workflow_sidebar);
     let heights = rows
         .iter()
         .map(|row| match row {
@@ -563,7 +617,7 @@ pub(crate) fn render_sidebar(
                         target.matches(state.active_endpoint_id, &workspace.workspace_id)
                     })
                 } else {
-                    workspace.focused
+                    workspace.focused && !workflow_sidebar
                 }
             }
             NavigationRow::Member { member, .. } => reveal_focused && member.pane.focused,

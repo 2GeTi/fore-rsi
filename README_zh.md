@@ -92,7 +92,7 @@ uv tool install --python 3.13 --reinstall -e .
 
 使用 pip 可编辑安装时，在原环境中执行 `pip install -e .`。卸载命令与发布版相同。
 
-更新或卸载前先[退出程序](#退出与恢复)。更新后按会话名称恢复运行，即可使用新版本。卸载会保留已保存的会话数据。
+更新或卸载前先[退出程序](#退出并查看已有进展)。卸载会保留已保存的会话数据。
 
 </details>
 
@@ -111,7 +111,7 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### 选择工作流并启动
 
-在希望处理的项目目录中启动。内置的 `default` 工作流会打开协调者的原生 Pi 对话。给会话起一个名字，之后就可以按名称恢复：
+在希望处理的项目目录中启动。内置的 `default` 工作流会打开协调者的原生 Pi 对话。给会话起一个名字，便于之后查看进展：
 
 ```bash
 fore-rsi --session sglang-throughput
@@ -129,7 +129,7 @@ ForeRSI 优先复用已安装的 CLI，缺失时调用所选后端的官方安�
 
 > 优化 SGLang 上的 BF16 Qwen3.5-35B-A3B，在请求并发为 1 和 16 时提高输出 token 吞吐量、降低每个输出 token 的耗时（TPOT），并保持回答质量。单机最多使用两张 NVIDIA A100，时间预算为 24 小时。
 >
-> 团队并行度：4 个 Explorer、4 个 Worker、2 个 Experimenter。
+> 团队并行度：4 个 Explorer、4 个 Checker、2 个 Experimenter。
 
 如果已经写好任务文件，可以在启动时一并提供。例如，在 ForeRSI 仓库根目录运行 [SGLang 吞吐优化任务](tasks/inference-optimization/sglang-throughput.md)：
 
@@ -138,25 +138,22 @@ fore-rsi --session sglang-throughput \
   --task tasks/inference-optimization/sglang-throughput.md
 ```
 
-使用自己的任务时，将路径替换为实际文件路径。相对路径以运行命令时的工作目录为基准。两种方式都可以在后续对话中继续补充材料或调整要求。
+在交互终端中，`--task` 会先打开协调者，等你发消息后再启动任务。需要时先登录或选择模型，再发送「开始」或 `continue`。也可以在这条消息里补充任务要求。在没有交互终端的脚本中，任务会自动启动。
 
-### 退出与恢复
+如果 `task.md` 就在当前目录，写 `--task task.md` 即可。
 
-按 `Ctrl+B`，松开后再按 `q` 退出。在 Agent 对话中，`Ctrl+C` 用于中断当前轮次。
+### 退出并查看已有进展
 
-列出会话，查看工作流名称、工作流状态和终端服务器状态：
+按 `Ctrl+B`，松开后再按 `q` 退出，正在运行的工作流会随之停止。在 Agent 对话中，`Ctrl+C` 用于中断当前轮次。
+
+列出会话，然后按名称查看已保存的进展：
 
 ```bash
 fore-rsi list
+fore-rsi workprogress --session sglang-throughput
 ```
 
-按名称恢复已有会话：
-
-```bash
-fore-rsi --session sglang-throughput
-```
-
-会话使用已保存的工作流和任务进度继续执行，无需再次传入 `--task`。
+如需重新运行任务，请使用新的会话名称。
 
 ### 停止会话
 

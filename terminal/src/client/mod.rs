@@ -673,6 +673,7 @@ async fn run_client_loop(
 
     // Main event loop.
     let mut client_timer = timer::ClientLoopTimer::new();
+    let mut next_language_refresh = std::time::Instant::now() + Duration::from_secs(1);
     let mut power_monitor = crate::platform::HostPowerMonitor::start(
         state.shell.is_some() && !is_remote_client && state.attach_escape.is_none(),
     );
@@ -2332,6 +2333,10 @@ async fn run_client_loop(
                     let (effects, outcome, frame) = {
                         let shell = state.shell.as_mut().expect("checked shell mode");
                         let mut outcome = shell.tick_selection_autoscroll(now);
+                        if now >= next_language_refresh {
+                            next_language_refresh = now + Duration::from_secs(1);
+                            outcome.repaint |= shell.reload_sidebar_language();
+                        }
                         for expired in expired_endpoints {
                             if !shell.endpoint_is_active(&expired.endpoint_id) {
                                 continue;

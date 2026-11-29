@@ -1,0 +1,15 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Before this workgroup starts another round, check what this item added toward the task:
+
+{{ exploration_item }}
+
+Explorer's conclusion: {{ conclusion }}
+Check the evidence in `{{ exploration_record_path }}` against the starting point and earlier work. A usable implementation, a new finding, or evidence that rules out a route counts as progress without a speedup or even a measurement. Repeating a known result, renaming a direction or proposing future work does not.
+{% if stop_conditions %}
+Whole-task stop conditions: {{ stop_conditions | tojson }}
+{% endif %}
+Call `{{ tool }}` with your finding and the evidence for it.

@@ -1,0 +1,17 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+The Explorer asks to finish this workgroup for the following reason:
+
+{{ reason }}
+
+Current item:
+{{ exploration_item }}
+
+Verify the conclusion against the relevant evidence linked from `{{ exploration_record_path }}`. Decide whether the completed work and remaining opportunities justify ending this group's work. Source evidence can rule out a direction without an experiment; a claim about performance needs comparable measurements. If more work is warranted, identify what the Explorer still needs to resolve.
+{% if stop_conditions %}
+Whole-task stop conditions: {{ stop_conditions | tojson }}
+{% endif %}
+Submit your decision with `{{ tool }}`. If you approve finishing, also say whether the item made progress (`made_progress`). Cite what was delivered, learned or ruled out; a reason to stop is not by itself a new result.

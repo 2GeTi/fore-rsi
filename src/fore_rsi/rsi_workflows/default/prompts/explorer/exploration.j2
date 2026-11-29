@@ -1,0 +1,21 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Explore item {{ exploration_item.exploration_id }}, **{{ exploration_item.name }}**, under the current task in `{{ task_file }}`.
+
+{{ exploration_item.description }}
+Parents: {{ exploration_item.parent_exploration_ids | tojson }}
+Writable checkout: `{{ exploration_item.code_workspace_path }}`
+Working record: `{{ exploration_record_path }}`
+{% if feedback %}
+The Checker requested changes: {{ feedback }}
+Revise the work in this checkout. Keep the same item and build on the work already here.
+{% else %}
+Read the approved proposal and parent records. If this item took over its direct parent's checkout, build on the files already there. Otherwise make an independent working copy of the recorded parent version, including the relevant local source and configuration changes. Leave other checkouts unchanged. For a validation-only follow-up, preserve the configuration and change only the evaluation scope.
+{% endif %}
+
+Investigate the question thoroughly: trace relevant code and configurations, search for prior work and evidence, compare plausible designs, and carry out the approved work in this checkout. In the working record, explain the design and what you delivered, cite the source revision and supporting evidence, and state what remains unknown.
+
+Request a new experiment only when it would resolve a concrete uncertainty or the task requires it. Reuse applicable evidence. If a run is needed, state the decision it informs, the comparison conditions, and success criteria. Submit comparable candidate and control commands in execution order, with their inputs, resources, and artifact destinations. If review and existing evidence are enough, omit `experiment_commands` or pass `[]`, and explain why in the working record. Use `{{ tool }}` either way to submit the work for Checker review.

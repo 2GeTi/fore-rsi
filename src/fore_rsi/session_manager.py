@@ -3,29 +3,29 @@
 
 """Bind ForeRSI sessions to storage and coordinate listing, shutdown, and deletion."""
 
+import json
+import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-import json
 from pathlib import Path
-import sqlite3
 
 from loguru import logger
 
 from fore_rsi.config import Config, WorkflowConfig
-from fore_rsi.rsi_workflows.workflow_runtimes.run_state import WorkflowState
-from fore_rsi.rsi_workflows.workflow_runtimes.workflow_runner import WorkflowRunner
 from fore_rsi.utils.terminal import run_terminal
+from fore_rsi.workflow_runtimes.run_state import WorkflowState
+from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 
 def resolve_session_storage(session_name: str | None, cache_dir: Path) -> Path:
     """Return the saved location for application startup, or the selected directory for a new session."""
     name = session_name if session_name is not None else Config.DEFAULT_SESSION_NAME
-    return _read_session_bindings().get(name, cache_dir)
+    return read_session_bindings().get(name, cache_dir)
 
 
 def get_workflow_session_directory(session_name: str) -> Path:
     """Return an existing session's workflow directory for readers without creating a binding or data."""
-    cache_dir = _read_session_bindings().get(session_name)
+    cache_dir = read_session_bindings().get(session_name)
     if cache_dir is None:
         raise ValueError(f"Session {session_name!r} has no saved storage binding.")
     return cache_dir / WorkflowConfig.SESSIONS_DIR_NAME / session_name
@@ -34,7 +34,7 @@ def get_workflow_session_directory(session_name: str) -> Path:
 def bind_session_storage(session_name: str | None, cache_dir: Path) -> None:
     """Register prepared session storage, rejecting a different location chosen by a concurrent startup."""
     name = session_name if session_name is not None else Config.DEFAULT_SESSION_NAME
-    with _session_index() as index:
+    with open_session_index() as index:
         index.execute(
             "INSERT INTO sessions (session_name, cache_dir) VALUES (?, ?) "
             "ON CONFLICT(session_name) DO NOTHING",
@@ -52,7 +52,7 @@ def bind_session_storage(session_name: str | None, cache_dir: Path) -> None:
 
 async def list_sessions(cache_dir: Path) -> None:
     """Print registered workflows and terminal servers, also including unbound records in the given cache."""
-    bindings = _read_session_bindings()
+    bindings = read_session_bindings()
     workflows = {}
     for directory in dict.fromkeys([cache_dir, *bindings.values()]):
         for session in WorkflowRunner.list_workflow_sessions(directory):
@@ -87,9 +87,9 @@ async def list_sessions(cache_dir: Path) -> None:
 
 async def stop_session(name: str, cache_dir: Path) -> None:
     """Stop the named workflow and terminal for CLI callers, preserving session data and its binding."""
-    session = await _find_terminal_session(name)
+    session = await find_terminal_session(name)
     cache_dir = resolve_session_storage(name, cache_dir)
-    workflow_state = await _stop_workflow_and_terminal(name, cache_dir, session)
+    workflow_state = await stop_workflow_and_terminal(name, cache_dir, session)
     if session is None and workflow_state is None:
         raise ValueError(f"Session {name!r} was not found.")
     print(f"stopped session {name}")
@@ -97,23 +97,23 @@ async def stop_session(name: str, cache_dir: Path) -> None:
 
 async def delete_session(name: str, cache_dir: Path) -> None:
     """Stop and delete a named workflow and terminal session, preserving project and agent-owned data."""
-    session = await _find_terminal_session(name)
+    session = await find_terminal_session(name)
     # Reject the protected default before stopping either side.
     if session is not None and session["default"]:
         await run_terminal(["session", "delete", "--", name], capture_output=True)
         return
 
-    bound_cache_dir = _read_session_bindings().get(name)
+    bound_cache_dir = read_session_bindings().get(name)
     if bound_cache_dir is not None:
         cache_dir = bound_cache_dir
-    workflow_state = await _stop_workflow_and_terminal(name, cache_dir, session)
+    workflow_state = await stop_workflow_and_terminal(name, cache_dir, session)
     if session is not None or workflow_state is None:
         await run_terminal(["session", "delete", "--", name], capture_output=True)
 
     # Keep workflow records until terminal shutdown and deletion have succeeded.
     await WorkflowRunner.delete_workflow_session(name, cache_dir)
     if bound_cache_dir is not None:
-        with _session_index() as index:
+        with open_session_index() as index:
             index.execute(
                 "DELETE FROM sessions WHERE session_name = ? AND cache_dir = ?",
                 (name, str(bound_cache_dir)),
@@ -121,7 +121,7 @@ async def delete_session(name: str, cache_dir: Path) -> None:
     print(f"deleted session {name}")
 
 
-async def _find_terminal_session(name: str) -> dict[str, object] | None:
+async def find_terminal_session(name: str) -> dict[str, object] | None:
     """Return the exact inventory entry used by stop and delete to select a terminal session."""
     result = await run_terminal(["session", "list", "--json"], capture_output=True)
     return next(
@@ -130,7 +130,7 @@ async def _find_terminal_session(name: str) -> dict[str, object] | None:
     )
 
 
-async def _stop_workflow_and_terminal(
+async def stop_workflow_and_terminal(
     name: str, cache_dir: Path, session: dict[str, object] | None
 ) -> WorkflowState | None:
     """Wait for workflow cleanup before stopping its terminal, retaining both sides' data for callers."""
@@ -140,11 +140,11 @@ async def _stop_workflow_and_terminal(
     return workflow_state
 
 
-def _read_session_bindings() -> dict[str, Path]:
+def read_session_bindings() -> dict[str, Path]:
     """Read storage locations for application commands without creating an unused index."""
     if not Config.SESSION_INDEX_PATH.exists():
         return {}
-    with _session_index() as index:
+    with open_session_index() as index:
         return {
             name: Path(directory)
             for name, directory in index.execute("SELECT session_name, cache_dir FROM sessions")
@@ -152,7 +152,7 @@ def _read_session_bindings() -> dict[str, Path]:
 
 
 @contextmanager
-def _session_index() -> Iterator[sqlite3.Connection]:
+def open_session_index() -> Iterator[sqlite3.Connection]:
     """Own one index transaction and connection; the primary key keeps names bound to one location."""
     Config.SESSION_INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(Config.SESSION_INDEX_PATH)) as index, index:

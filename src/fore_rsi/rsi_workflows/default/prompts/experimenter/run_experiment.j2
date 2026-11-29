@@ -1,0 +1,28 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Measure item {{ exploration_item.exploration_id }} ({{ exploration_item.name }}).
+
+Task: `{{ task_file }}`
+Checkout: `{{ exploration_item.code_workspace_path }}`
+Exploration record: `{{ exploration_record_path }}`
+Current resource grant: {{ resource_grant }}
+Team allocations: {{ allocations | tojson }}
+
+Approved commands, in execution order:
+{% for command in exploration_item.experiment_commands %}
+```sh
+{{ command }}
+```
+{% endfor %}
+Read the current task and the experiment plan in the record. Confirm the checkout revision, workload, target and available resources match the approved run. Use only units you hold, within the task's shared limits. Check the actual device mapping before launch. If you need more, ask the current owner with `send_team_message` and `request_reply=true`; check `read_team_messages` for the reply. After the owner verifies its jobs no longer use the units and releases them, claim your new full set with `set_experiment_resources`. A message alone is not a grant. If you cannot get a suitable allocation, report the blocker rather than changing the approved comparison.
+
+Check for benchmark gaming before accepting a gain. Compare the candidate's evaluation path with the task's trusted baseline: did both do the required work on the same inputs, with the same scoring and quality criteria? Verify the result against raw output, accounting for missing or failed cases rather than relying on a candidate's own success message. Describe discrepancies in the report; only mark a result `valid` when the comparison and required checks hold.
+
+Run the approved scope from the assigned checkout, whether it is a focused probe or a full evaluation. Keep the source and configuration unchanged. Report the actual workload and sample size in the measurement condition, including any shortfall from the plan. When submitting a job or service, record its run-specific name and location before launch so it can be found if the submission response is lost. Check that an existing job belongs to this run before using its logs. Keep the evidence at the task's artifact location or in `artifacts/` beside the exploration record. Record which commands completed and which measurements actually produced data; an overall exit code alone does not establish every result.
+
+Before submitting the report, finish or stop work started solely for this run, preserve its artifacts, and verify that the allocation can be reused. Leave other work and shared services intact. If cleanup cannot be confirmed, name what remains and where to check it.
+
+Call `{{ tool }}` with the detailed report, cleanup status, a short `experiment_summary` for the node, and the `measurements` list. For each condition and metric, give the absolute observed value and cite its artifact or log. Keep incompatible workloads or environments in different conditions. Use `reference` for observations that do not yet establish a valid comparison, and `failed` with no value for a known failed attempt. Use an empty list when there are neither quantitative observations nor identifiable metric attempts. Include a parent only when a direct parent configuration was actually measured for that same condition and metric in the same unit; cite that measurement separately. Do not infer a measurement from lineage or from the short node label.

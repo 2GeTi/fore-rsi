@@ -261,9 +261,17 @@ pub(super) fn render_sidebar_panel(
     config: &ClientShellConfig,
     state: &mut ShellRenderState<'_>,
     hits: &mut ShellHitMap,
+    workflow_sidebar: bool,
 ) {
-    let tree =
-        sidebar_fore_rsi::render_progress_shortcut(buffer, area, snapshot, config, state, hits);
+    let tree = sidebar_fore_rsi::render_progress_shortcuts(
+        buffer,
+        area,
+        snapshot,
+        config,
+        state,
+        hits,
+        workflow_sidebar,
+    );
     match (state.endpoints.len() > 1, state.sidebar_collapsed) {
         (true, true) => {
             super::endpoint_sidebar::render_collapsed(buffer, tree, config, state, hits)
@@ -279,7 +287,15 @@ pub(super) fn render_sidebar_panel(
                 .map(|target| target.workspace_id.as_str()),
             hits,
         ),
-        (false, false) => render_sidebar(buffer, tree, snapshot, config, state, hits),
+        (false, false) => render_sidebar(
+            buffer,
+            tree,
+            snapshot,
+            config,
+            state,
+            hits,
+            workflow_sidebar,
+        ),
     }
     if !hits.sidebar_divider.is_empty() {
         hits.sidebar_divider = Rect::new(area.right() - 1, area.y, 1, area.height);
@@ -311,6 +327,7 @@ pub(super) fn render_shell(
             config,
             &mut state,
             &mut hits,
+            layout.workflow_sidebar,
         );
     }
     if layout.tab_bar.height > 0 {

@@ -5,8 +5,8 @@
 
 import asyncio
 import signal
-from subprocess import CalledProcessError
 import sys
+from subprocess import CalledProcessError
 from types import FrameType
 from typing import cast
 
@@ -17,15 +17,15 @@ def cli() -> int:
     """Run the application, preserving native failures and interruption across task groups."""
     exit_status = 0
     try:
-        exit_status = asyncio.run(_run_with_shutdown_signals())
+        exit_status = asyncio.run(run_with_shutdown_signals())
     except* CalledProcessError as errors:
-        exit_status = _command_exit_status(errors)
+        exit_status = command_exit_status(errors)
     except* KeyboardInterrupt:
         exit_status = 130
     return exit_status
 
 
-async def _run_with_shutdown_signals() -> int:
+async def run_with_shutdown_signals() -> int:
     """Run the CLI application with graceful hangup/termination and restore its signal handlers."""
     loop = asyncio.get_running_loop()
     task = cast(asyncio.Task[int], asyncio.current_task())
@@ -64,12 +64,12 @@ async def _run_with_shutdown_signals() -> int:
     return 0
 
 
-def _command_exit_status(
+def command_exit_status(
     error: CalledProcessError | BaseExceptionGroup[CalledProcessError],
 ) -> int:
     """Print command diagnostics; preserve one native status or use 1 for multiple failures."""
     if isinstance(error, BaseExceptionGroup):
-        statuses = [_command_exit_status(child) for child in error.exceptions]
+        statuses = [command_exit_status(child) for child in error.exceptions]
         return statuses[0] if len(statuses) == 1 else 1
 
     if error.stderr:

@@ -68,6 +68,12 @@ impl ClientShellState {
         }
     }
 
+    /// Refresh the shared UI preference; return whether the sidebar needs a redraw.
+    pub(crate) fn reload_sidebar_language(&mut self) -> bool {
+        let labels = super::render::sidebar_fore_rsi::SidebarLabels::load_preference();
+        std::mem::replace(&mut self.config.fore_rsi_labels, labels) != self.config.fore_rsi_labels
+    }
+
     pub(crate) fn reload_client_config(&mut self) {
         match crate::config::load_live_config() {
             Ok(loaded) => {
@@ -113,7 +119,7 @@ impl ClientShellConfig {
     pub(crate) fn from_config(config: &Config) -> Self {
         let theme_runtime = crate::app::client_theme_runtime_from_config(config);
         Self {
-            fore_rsi_labels: super::render::sidebar_fore_rsi::SidebarLabels::from_environment(),
+            fore_rsi_labels: super::render::sidebar_fore_rsi::SidebarLabels::load_preference(),
             sidebar_width: config.ui.sidebar_width,
             sidebar_min_width: config.ui.sidebar_min_width,
             sidebar_max_width: config.ui.sidebar_max_width,
@@ -390,12 +396,14 @@ impl ClientShellConfig {
         sidebar_collapsed: bool,
         tab_count: usize,
         sidebar_width: u16,
+        has_workflow_pane_tree: bool,
     ) -> ClientShellLayout {
         if cols <= self.mobile_width_threshold {
             let header_height = rows.min(2);
             return ClientShellLayout {
                 sidebar: Rect::default(),
                 tab_bar: Rect::default(),
+                workflow_sidebar: false,
                 mobile_header: Rect::new(0, 0, cols, header_height),
                 pane_surface: Rect::new(0, header_height, cols, rows.saturating_sub(header_height)),
             };
@@ -416,7 +424,11 @@ impl ClientShellConfig {
         }
         .min(cols.saturating_sub(1));
         let main = Rect::new(sidebar_width, 0, cols.saturating_sub(sidebar_width), rows);
-        let show_tab_bar = rows > 1 && !(self.hide_tab_bar_when_single_tab && tab_count == 1);
+        // The expanded workflow sidebar needs two shortcut rows, a tree, and its footer.
+        let workflow_sidebar =
+            has_workflow_pane_tree && !sidebar_collapsed && sidebar_width > 1 && rows >= 5;
+        let show_tab_bar =
+            rows > 1 && !(workflow_sidebar || self.hide_tab_bar_when_single_tab && tab_count == 1);
         let tab_height = u16::from(show_tab_bar);
         let (tab_bar, pane_surface) = match self.tab_bar_position {
             TabBarPositionConfig::Top => (
@@ -442,6 +454,7 @@ impl ClientShellConfig {
         ClientShellLayout {
             sidebar: Rect::new(0, 0, sidebar_width, rows),
             tab_bar,
+            workflow_sidebar,
             mobile_header: Rect::default(),
             pane_surface,
         }
@@ -461,7 +474,7 @@ impl ClientShellConfig {
             .unwrap_or(self.sidebar_width)
             .clamp(min_width, max_width);
         let surface = self
-            .layout(cols, rows, sidebar_collapsed, 0, sidebar_width)
+            .layout(cols, rows, sidebar_collapsed, 0, sidebar_width, false)
             .pane_surface;
         ClientSurfaceSize {
             cols: surface.width.max(1),

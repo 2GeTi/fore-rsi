@@ -21,7 +21,7 @@
 
 - Give each candidate its own source checkout, service address, and iteration name. Keep that binding for deployment and measurement; repeat measurements use the same iteration.
 - After changing source or configuration, deploy the candidate and confirm that the intended source and settings are active before measuring it. Reuse compatible build environments, images, model files, and caches.
-- Use random workloads for routine iterations, StudyChat for multi-turn hypotheses and final review, and GSM8K when a change needs additional answer-quality evidence. Reuse results obtained under matching conditions.
+- Size each experiment for its hypothesis. For example, probe a batching change at C16 with a small, fixed random sample and a matching control. Report that scope, then expand to both target concurrencies for a final performance claim. Use StudyChat for multi-turn hypotheses and final review, and GSM8K when a change needs additional answer-quality evidence. Reuse results obtained under matching conditions.
 - Match datasets, request ranges, random seeds, concurrency, and sampling settings between a candidate and its controls. Keep additional diagnostics separate from the specified workloads.
 - Report aggregate output tokens/s and mean TPOT (ms/token) separately for C1, C16, and each workload. Include failures and regressions; do not combine the groups into a weighted score.
 - Preserve the first measured configuration as the original comparison. Record each candidate's actual parent and report changes against both the original comparison and that parent.

@@ -91,6 +91,7 @@ impl ClientShellState {
                 &self.config,
                 &mut render_state,
                 &mut self.hits,
+                layout.workflow_sidebar,
             );
         } else if self.endpoints.len() > 1 && !self.sidebar_collapsed {
             render::render_endpoint_sidebar(

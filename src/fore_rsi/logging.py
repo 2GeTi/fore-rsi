@@ -8,13 +8,14 @@ from __future__ import annotations
 import inspect
 import logging as stdlib_logging
 import sys
+from pathlib import Path
 
 from loguru import logger
 
 from fore_rsi.config import LoggingConfig
 
 
-def setup_logging(config: LoggingConfig) -> None:
+def setup_logging(config: LoggingConfig, *, interactive_log: Path | None = None) -> None:
     """Configure application diagnostics from the parsed logging options.
 
     The application entry point owns sink configuration; Loguru closes synchronous
@@ -32,10 +33,12 @@ def setup_logging(config: LoggingConfig) -> None:
         "diagnose": False,
         "enqueue": False,
     }
-    handlers = [{**settings, "sink": sys.stderr}]
-    if config.file is not None:
-        # Loguru accepts filename templates, but this option is a literal filesystem path.
-        filename = str(config.file.expanduser()).replace("{", "{{").replace("}", "}}")
+    # While the client owns the screen, host diagnostics belong in a file, not over its frame.
+    handlers = [{**settings, "sink": sys.stderr}] if interactive_log is None else []
+    log_file = config.file or interactive_log
+    if log_file is not None:
+        # Loguru accepts filename templates, but this is a literal filesystem path.
+        filename = str(log_file.expanduser()).replace("{", "{{").replace("}", "}}")
         handlers.append({**settings, "sink": filename, "encoding": "utf-8"})
     logger.configure(handlers=handlers)
     stdlib_logging.basicConfig(

@@ -17,14 +17,33 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, Footer, OptionList, Static, Tab, Tabs
 from textual.widgets.option_list import Option
 
-from fore_rsi.rsi_workflows.workflow_runtimes.exploration_pool import (
+from fore_rsi.config import (
+    UiLanguage,
+    read_ui_language,
+    ui_language_path,
+    write_ui_language,
+)
+from fore_rsi.rsi_workflows.default.agents.watchdog.reports import WatchdogReports
+from fore_rsi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
+    SessionProgress,
 )
-from fore_rsi.rsi_workflows.workflow_runtimes.watchdog_reports import WatchdogReports
+from fore_rsi.workflow_runtimes.run_state import WorkflowState
+from fore_rsi.workflow_runtimes.task import TaskStop, read_task_stop
+from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .details import ProgressDetails
-from .exploration_graph import STATUS_STYLES, ExplorationGraph
+from .exploration_graph import STATUS_STYLES, DisplayStatus, ExplorationGraph
+
+LANGUAGE_BUTTON_LABELS = {"en": "中文", "zh": "English"}
+WORKFLOW_STATUS_LABELS = {
+    WorkflowState.COMPLETED: "工作流已完成",
+    WorkflowState.STOPPED: "工作流已停止",
+    WorkflowState.FAILED: "工作流失败",
+    WorkflowState.INTERRUPTED: "工作流已中断",
+    WorkflowState.UNKNOWN: "工作流状态未知",
+}
 
 TRANSLATIONS = {
     "ForeRSI / 工作进展": "ForeRSI / Work progress",
@@ -40,12 +59,30 @@ TRANSLATIONS = {
     "实验结果": "Experiment result",
     "任务版本": "Task revision",
     "代码工作区": "Code workspace",
+    "已停止": "Stopped",
+    "任务已停止": "Task stopped",
+    "时间预算已用完": "Time budget exhausted",
+    "已满足停止条件": "Stop condition met",
+    "工作流已完成": "Workflow completed",
+    "工作流已停止": "Workflow stopped",
+    "工作流失败": "Workflow failed",
+    "工作流已中断": "Workflow interrupted",
+    "工作流状态未知": "Workflow state unknown",
+    "分支停止原因": "Branch stop reason",
+    "探索组": "Exploration groups",
+    "已暂停": "Paused",
+    "实验团队受阻": "Experiment team blocked",
+    "资源分配失败。请让协调者重新提交任务以重试。": "Resource allocation failed. Ask the Coordinator to resubmit the task to retry.",
+    "实验资源清理尚未确认。": "Experiment cleanup is unconfirmed.",
+    "请核实清理后通知协调者。": "Verify cleanup and notify the Coordinator.",
+    "请核实作业是否结束、资源是否释放。": "Check that jobs stopped and resources were released.",
     "暂无实验结果": "No experiment result yet",
     "暂无探索记录": "No exploration log yet",
     "外部引用": "External reference",
     "收起详情（D）": "Collapse details (D)",
     "展开详情（D）": "Expand details (D)",
     "切换语言": "Switch language",
+    "无法保存界面语言": "Cannot save interface language",
     "切换过滤": "Toggle filter",
     "收起/展开详情": "Toggle details",
     "查看详情": "View details",
@@ -117,6 +154,7 @@ class WorkProgressApp(App[None]):
     Screen { background: $background; color: $text; }
     #masthead { height: 1; padding: 0 1; }
     #brand { width: 1fr; text-style: bold; }
+    #session-status { height: auto; padding: 0 1; text-wrap: nowrap; text-overflow: ellipsis; }
     #toggle-language, #toggle-details { height: 1; border: none; background: $background; color: $primary; }
     #toggle-language { width: auto; min-width: 8; padding: 0 1; }
     #toggle-details { width: 3; min-width: 3; padding: 0; }
@@ -151,11 +189,16 @@ class WorkProgressApp(App[None]):
         )
         if not os.environ.get("TEXTUAL_THEME"):
             self.theme = "ansi-dark"
+        self.session_directory = session_directory
         self.pool = ExplorationPool(session_directory, read_only=True)
         self.pool_changes = self.pool.changes()
+        self.session_progress = SessionProgress()
+        self.task_stop: TaskStop | None = None
+        self.workflow_state: WorkflowState | None = None
         self.watchdog_reports = WatchdogReports(session_directory)
         self.report_paths: list[Path] = []
-        self.language = "zh"
+        self.language_path = ui_language_path()
+        self.language = read_ui_language(self.language_path)
         self.embedded = embedded
         self.last_filter = "retired"
         self.hidden_status = None
@@ -170,7 +213,12 @@ class WorkProgressApp(App[None]):
     def compose(self) -> ComposeResult:
         with Horizontal(id="masthead"):
             yield Static(self.tr("ForeRSI / 工作进展"), id="brand")
-            yield Button("English", id="toggle-language", tooltip=self.tr("切换语言"))
+            yield Button(
+                LANGUAGE_BUTTON_LABELS[self.language],
+                id="toggle-language",
+                tooltip=self.tr("切换语言"),
+            )
+        yield Static(id="session-status", markup=False)
         with ProgressPanels(id="progress-panels"):
             with Horizontal(id="graphs"):
                 with Vertical(id="lineage"):
@@ -195,9 +243,20 @@ class WorkProgressApp(App[None]):
 
     @on(Button.Pressed, "#toggle-language")
     def action_toggle_language(self) -> None:
-        self.language = "en" if self.language == "zh" else "zh"
+        """Save the displayed choice before changing the viewer and native sidebar."""
+        language = "en" if self.language == "zh" else "zh"
+        try:
+            write_ui_language(self.language_path, language)
+        except OSError as exc:
+            self.notify(f"{self.tr('无法保存界面语言')}: {exc}", severity="error")
+            return
+        self.apply_language(language)
+
+    def apply_language(self, language: UiLanguage) -> None:
+        """Translate the mounted widgets without replacing the selected graph or detail tab."""
+        self.language = language
         button = self.query_one("#toggle-language", Button)
-        button.label = "中文" if self.language == "en" else "English"
+        button.label = LANGUAGE_BUTTON_LABELS[language]
         button.tooltip = self.tr("切换语言")
         self.query_one("#brand", Static).update(self.tr("ForeRSI / 工作进展"))
         self.query_one("#explorations-title", Static).update(self.tr("探索图"))
@@ -284,11 +343,22 @@ class WorkProgressApp(App[None]):
             ).focus()
 
     async def refresh_items(self) -> None:
-        """Refresh both histories independently; new reports must not steal the current selection."""
+        """Refresh the histories and shared language without stealing the current selection."""
+        language = read_ui_language(self.language_path)
+        if language != self.language:
+            self.apply_language(language)
         changed = next(self.pool_changes)
         if changed:
-            self.items = await asyncio.to_thread(self.pool.list)
-        paths = await asyncio.to_thread(self.watchdog_reports.list)
+            self.items, self.session_progress = await asyncio.to_thread(self.pool.read_progress)
+        paths, task_stop, workflow = await asyncio.gather(
+            asyncio.to_thread(self.watchdog_reports.list),
+            asyncio.to_thread(read_task_stop, self.session_directory),
+            asyncio.to_thread(WorkflowRunner.read_workflow_session, self.session_directory),
+        )
+        state = None if workflow is None else WorkflowState(workflow.get("state", WorkflowState.UNKNOWN))
+        if (task_stop, state) != (self.task_stop, self.workflow_state):
+            self.task_stop, self.workflow_state = task_stop, state
+            changed = True
         if paths != self.report_paths:
             # Textual provides cursor navigation, hit testing and scrolling. Each option is a node;
             # a fixed arrow before every node except the root connects them in publication order.
@@ -299,13 +369,13 @@ class WorkProgressApp(App[None]):
             self.report_chain.add_options(
                 Option(
                     Text(
-                        ("↓\n" if i else "") + f"● #{i + 1}  {path.name}",
+                        ("↓\n" if report_index else "") + f"● #{report_index + 1}  {path.name}",
                         no_wrap=True,
                         overflow="ellipsis",
                     ),
                     id=str(path),
                 )
-                for i, path in enumerate(paths[start:], start)
+                for report_index, path in enumerate(paths[start:], start)
             )
             self.report_paths = paths
             changed = True
@@ -314,9 +384,57 @@ class WorkProgressApp(App[None]):
         if self.details_visible:
             await self.details.refresh_file()
 
+    @property
+    def show_live_progress(self) -> bool:
+        """Expose live scheduling only until a task stop or an inactive host is observed."""
+        return self.task_stop is None and self.workflow_state in (None, WorkflowState.RUNNING)
+
+    def show_session_status(self) -> None:
+        """Keep task and team status visible above either graph, even before a node exists."""
+        status = self.query_one("#session-status", Static)
+        lines = []
+        details = []
+        if self.task_stop is not None:
+            title = self.tr("任务已停止")
+            cause = self.tr("时间预算已用完" if self.task_stop.cause == "deadline" else "已满足停止条件")
+            lines.append(Text.assemble((title + ": ", "bold"), cause))
+            details.append("\n\n".join(part for part in (self.task_stop.reason, self.task_stop.evidence) if part))
+        elif self.workflow_state in WORKFLOW_STATUS_LABELS:
+            lines.append(Text(self.tr(WORKFLOW_STATUS_LABELS[self.workflow_state]), style="bold"))
+        if self.show_live_progress and (slots := self.session_progress.explorer_slots) is not None:
+            active, quota = slots
+            label = f"{self.tr('探索组')} {active}/{quota if quota != 'unlimited' else '∞'}"
+            if quota == 0:
+                label += f" · {self.tr('已暂停')}"
+            lines.append(Text(label))
+        if self.show_live_progress and self.session_progress.experiment_blocker:
+            title = self.tr("实验团队受阻")
+            reason = self.session_progress.experiment_blocker
+            lines.append(Text.assemble((title + ": ", "bold magenta"), " ".join(reason.split())))
+            details.append(f"{title}: {reason}")
+        status.display = bool(lines)
+        status.update(Text("\n").join(lines))
+        status.tooltip = Text("\n\n".join(details)) if details else None
+
+    def display_status(self, item: ExplorationItem) -> DisplayStatus:
+        """Distinguish a reported hold from normal queueing, even for a measurement with earlier evidence."""
+        return "blocked" if self.item_blocker(item) else item.status
+
+    def item_blocker(self, item: ExplorationItem) -> str | None:
+        """Explain only unresolved blocks recorded for this item or its exact measurement queue."""
+        if item.cleanup_pending:
+            action = ("请核实清理后通知协调者。" if self.show_live_progress and not item.branch_stop_reason
+                      else "请核实作业是否结束、资源是否释放。")
+            return f"{self.tr('实验资源清理尚未确认。')} {self.tr(action)}"
+        if (item.status == "queued_for_experiment"
+                and self.show_live_progress
+                and item.exploration_id in self.session_progress.blocked_experiments):
+            return self.tr("资源分配失败。请让协调者重新提交任务以重试。")
+        return None
+
     def legend(self) -> Text:
         legend = Text()
-        present = {item.status for item in self.items or ()}
+        present = {self.display_status(item) for item in self.items}
         for status, (label, color) in STATUS_STYLES.items():
             if status not in present:
                 continue
@@ -340,10 +458,11 @@ class WorkProgressApp(App[None]):
 
     def redraw(self, selection: ExplorationItem | Path | None = None) -> None:
         """Keep the selected node by ID or published path across filters, updates and translation."""
+        self.show_session_status()
         hidden = {
-            i.exploration_id for i in self.items if i.status == self.hidden_status
+            item.exploration_id for item in self.items if self.display_status(item) == self.hidden_status
         }
-        visible = [i for i in self.items if i.exploration_id not in hidden]
+        visible = [item for item in self.items if item.exploration_id not in hidden]
         if selection is None:
             selection = self.selected
         if not isinstance(selection, Path) or selection not in self.report_paths:
@@ -352,7 +471,7 @@ class WorkProgressApp(App[None]):
                 if isinstance(selection, ExplorationItem)
                 else None
             )
-            selection = next((i for i in visible if i.exploration_id == old_id), None)
+            selection = next((item for item in visible if item.exploration_id == old_id), None)
             if selection is None:
                 selection = (
                     visible[0] if visible else next(iter(self.report_paths), None)

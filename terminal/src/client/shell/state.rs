@@ -58,6 +58,7 @@ pub(crate) struct ClientShellConfig {
 pub(super) struct ClientShellLayout {
     pub sidebar: Rect,
     pub tab_bar: Rect,
+    pub workflow_sidebar: bool,
     pub mobile_header: Rect,
     pub pane_surface: Rect,
 }
@@ -105,6 +106,7 @@ pub(super) struct ShellHitMap {
     pub(super) sidebar_section_divider: Rect,
     pub(super) sidebar_toggle: Rect,
     pub(super) new_workspace: Rect,
+    pub(super) sidebar_new_terminal: Rect,
     pub(super) new_tab: Rect,
     pub(super) tab_scroll_left: Rect,
     pub(super) tab_scroll_right: Rect,
@@ -1220,6 +1222,15 @@ impl ClientShellState {
         }
     }
 
+    /// The standalone workflow workspace can use its full pane tree in place of tabs.
+    fn has_workflow_pane_tree(&self, snapshot: &ClientShellSnapshot) -> bool {
+        !self.multi_endpoint_active()
+            && snapshot.agent_view_label.is_none()
+            && render::sidebar_fore_rsi::progress_pane(snapshot).is_some_and(|pane| {
+                Some(pane.workspace_id.as_str()) == snapshot.focused_workspace_id.as_deref()
+            })
+    }
+
     pub(super) fn layout(&self, cols: u16, rows: u16) -> ClientShellLayout {
         self.config.layout(
             cols,
@@ -1227,6 +1238,9 @@ impl ClientShellState {
             self.sidebar_collapsed,
             self.focused_tab_count(),
             self.sidebar_width,
+            self.snapshot
+                .as_deref()
+                .is_some_and(|snapshot| self.has_workflow_pane_tree(snapshot)),
         )
     }
 
@@ -1394,6 +1408,7 @@ impl ClientShellState {
             .filter(|previous| Some(previous.as_str()) != snapshot.focused_pane_id.as_deref())
         {
             self.previous_pane_id = Some(previous.clone());
+            self.reveal_focused_workspace |= self.has_workflow_pane_tree(&snapshot);
         }
         if snapshot_keybindings_changed {
             if let Err(err) = self.config.apply_snapshot_keybindings(

@@ -12,6 +12,8 @@ uv tool install --python 3.13 -e .
 
 Changes under `src/` are used by the `fore-rsi` command without activating a virtual environment. Other installation options are in the [README](README.md#install).
 
+To change how a team carries out a task, start in [rsi_workflows/](src/fore_rsi/rsi_workflows/). Its `__init__.py` registers the built-in workflows by CLI name. [workflow_runtimes/](src/fore_rsi/workflow_runtimes/) owns shared agent lifecycles, scheduling and task records; [agent_runtimes/](src/fore_rsi/agent_runtimes/) integrates the native agent CLIs.
+
 Use `from loguru import logger` for Python diagnostics. Keep command results and parse-time usage errors on their CLI streams. Configure [logging.py](src/fore_rsi/logging.py) from the application entry point; Loguru closes synchronous sinks at process exit. Independently launched processes use separate log files. Conversations and experiment results stay with their respective recording modules.
 
 The CLI reads the installed version through `importlib.metadata`; [pyproject.toml](pyproject.toml) is the source for package version metadata.

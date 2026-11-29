@@ -16,14 +16,19 @@ license-files = [
     "terminal/vendor/portable-pty/LICENSE.md",
 ]
 dependencies = [
+    "agent-client-protocol>=1.1,<2",
     "anyio>=4.9,<5",
     "httpx2>=2.10,<3",
     "jinja2>=3.1.6,<4",
     "loguru>=0.8,<1",
+    "matplotlib>=3.9,<4",
     "mcp>=2.3.0,<3",
     "platformdirs>=4,<5",
     "psutil>=7,<8",
+    "ptyprocess>=0.7,<1; os_name != 'nt'",
     "pydantic>=2.11,<3",
+    "pyte>=0.8.2,<0.9",
+    "pywinpty>=3,<4; os_name == 'nt'",
     "starlette>=0.48,<2",
     "textual>=8.2.8,<9",
     "tyro>=1.0.17,<2",
@@ -45,8 +50,9 @@ namespaces = false
 
 [tool.setuptools.package-data]
 "*" = ["prompts/**/*.j2"]
-"fore_rsi.rsi_workflows.agent_runtimes.pi" = ["ipc.ts", "tool_mcp.ts"]
-"fore_rsi.rsi_workflows.agent_runtimes.claude_code" = [
+"fore_rsi.reporting" = ["templates/*.j2"]
+"fore_rsi.agent_runtimes.pi" = ["ipc.ts", "tool_mcp.ts"]
+"fore_rsi.agent_runtimes.claude_code" = [
     "turn_events/.claude-plugin/plugin.json",
     "turn_events/hooks/hooks.json",
     "turn_events/hooks/register.js",
