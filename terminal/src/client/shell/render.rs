@@ -37,11 +37,14 @@ pub(super) fn render_mode_bar(
     mode: ClientShellMode,
     copy_mode: Option<&ClientCopyModeState>,
     endpoint_error: Option<&str>,
+    fore_rsi_stop_armed: bool,
     update_available: bool,
     keybinds: &LiveKeybindConfig,
     palette: &Palette,
 ) -> Option<Rect> {
-    if (mode == ClientShellMode::Terminal && endpoint_error.is_none()) || pane_area.is_empty() {
+    if (mode == ClientShellMode::Terminal && endpoint_error.is_none() && !fore_rsi_stop_armed)
+        || pane_area.is_empty()
+    {
         return None;
     }
 
@@ -60,11 +63,12 @@ pub(super) fn render_mode_bar(
         .fg(palette.accent)
         .bg(palette.panel_bg)
         .add_modifier(Modifier::BOLD);
+    let badge_fg = match palette.panel_bg {
+        ratatui::style::Color::Reset => palette.surface_dim,
+        color => color,
+    };
     let mode_style = Style::default()
-        .fg(match palette.panel_bg {
-            ratatui::style::Color::Reset => palette.surface_dim,
-            color => color,
-        })
+        .fg(badge_fg)
         .bg(if mode == ClientShellMode::Resize {
             palette.mauve
         } else {
@@ -79,7 +83,36 @@ pub(super) fn render_mode_bar(
     };
 
     let mut segments = Vec::<(String, Style)>::new();
-    if let Some(error) = endpoint_error {
+    if fore_rsi_stop_armed {
+        let stop_style = Style::default()
+            .fg(badge_fg)
+            .bg(palette.yellow)
+            .add_modifier(Modifier::BOLD);
+        let detach = prefix_rhs(&keybinds.keybinds.detach);
+        if sidebar_fore_rsi::ui_language_is_chinese() {
+            segments.extend([
+                (" 退出 ".to_owned(), stop_style),
+                (" 再按一次 ".to_owned(), base),
+                ("Ctrl+C".to_owned(), key),
+                (" 停止会话  ".to_owned(), base),
+                (prefix, key),
+                (" 再按 ".to_owned(), base),
+                (detach, key),
+                (" 分离".to_owned(), base),
+            ]);
+        } else {
+            segments.extend([
+                (" EXIT ".to_owned(), stop_style),
+                (" Press ".to_owned(), base),
+                ("Ctrl+C".to_owned(), key),
+                (" again to stop session  ".to_owned(), base),
+                (prefix, key),
+                (" then ".to_owned(), base),
+                (detach, key),
+                (" detach".to_owned(), base),
+            ]);
+        }
+    } else if let Some(error) = endpoint_error {
         segments.extend([
             (" ERROR ".to_owned(), mode_style),
             (format!(" {error}"), base),

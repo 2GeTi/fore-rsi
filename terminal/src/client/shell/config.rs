@@ -68,12 +68,6 @@ impl ClientShellState {
         }
     }
 
-    /// Refresh the shared UI preference; return whether the sidebar needs a redraw.
-    pub(crate) fn reload_sidebar_language(&mut self) -> bool {
-        let labels = super::render::sidebar_fore_rsi::SidebarLabels::load_preference();
-        std::mem::replace(&mut self.config.fore_rsi_labels, labels) != self.config.fore_rsi_labels
-    }
-
     pub(crate) fn reload_client_config(&mut self) {
         match crate::config::load_live_config() {
             Ok(loaded) => {
@@ -119,7 +113,9 @@ impl ClientShellConfig {
     pub(crate) fn from_config(config: &Config) -> Self {
         let theme_runtime = crate::app::client_theme_runtime_from_config(config);
         Self {
-            fore_rsi_labels: super::render::sidebar_fore_rsi::SidebarLabels::load_preference(),
+            fore_rsi: false,
+            fore_rsi_confirm_stop: false,
+            fore_rsi_progress: false,
             sidebar_width: config.ui.sidebar_width,
             sidebar_min_width: config.ui.sidebar_min_width,
             sidebar_max_width: config.ui.sidebar_max_width,

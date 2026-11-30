@@ -1,18 +1,70 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
+// Bridge ForeRSI loopback `/inputs` prompts and `/turn` lifecycle events into Claude Code.
+
 let endpoint;
 let activeTurn;
+let roleInstructions;
 let steeredTurn;
 let workflowPrompt = false;
 
-async function report($, event) {
-  if (!endpoint) return;
-  const response = await $.http.fetch(`${endpoint}/turn`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session_id: await $.session.id(), ...event }),
+/** Connect workflow input and native turn events to this visible conversation. */
+export function register(on) {
+  on('session.start', async ($, e, next) => {
+    const started = await next(e);
+    const roleFile = await $.env.get('FORE_RSI_ROLE_FILE');
+    if (roleFile) {
+      try { roleInstructions = await $.fs.read(roleFile); } catch { roleInstructions = undefined; }
+    }
+    const file = await $.env.get('FORE_RSI_MCP_ADDRESS_FILE');
+    if (file) {
+      try {
+        endpoint = (await $.fs.read(file)).trim().replace(/\/mcp$/, '');
+      } catch {
+        endpoint = undefined;
+      }
+      if (endpoint) {
+        await report($, { event: 'session', transcript: (await $.session.info()).transcriptPath });
+        void readInputs($, file).catch(error => report($, { event: 'failed', error: String(error) }));
+      }
+    }
+    return started;
   });
-  if (response.status !== 200) throw new Error(`ForeRSI turn endpoint returned HTTP ${response.status}`);
+  // Add the member's role alongside the launcher's own instructions, including on native forks.
+  on('prompt.compose', async ($, e, next) => {
+    const result = await next(e);
+    if (!roleInstructions) return result;
+    return { sections: [...result.sections, { id: 'fore-rsi-turn-events:role', scope: 'session', text: roleInstructions }] };
+  });
+  // The engine commits the prompt before starting its turn. Use its stamped
+  // origin: a person can submit identical text, and another mod can rewrite it.
+  on('session.append', { door: 'prompt' }, ($, e, next) => {
+    if (!e.agentId && e.origin.kind === 'plugin' && e.origin.name === $.plugin.name) workflowPrompt = true;
+    return next(e);
+  });
+  on('turn.start', async ($, e, next) => {
+    if (!e.agentId) {
+      activeTurn = { id: e.turnId, workflow: workflowPrompt };
+      workflowPrompt = false;
+      await report($, { event: 'start', turnId: e.turnId, workflow: activeTurn.workflow });
+    }
+    return next(e);
+  });
+  // A workflow turn cannot answer for the operator. Manual turns retain the native hook chain.
+  on('classic.PermissionRequest', ($, e, next) => activeTurn?.workflow
+    ? { decision: { behavior: 'deny', message: 'Operator approval is required for this action.' } } : next(e));
+  on('classic.Elicitation', ($, e, next) => activeTurn?.workflow
+    ? { block: 'No operator is available to answer this request.' } : next(e));
+  on('turn.complete', async ($, e, next) => {
+    if (!e.agentId) {
+      if (activeTurn?.id === e.turnId) activeTurn = undefined;
+      const reason = steeredTurn === e.turnId && e.isAborted ? 'steered' : e.reason;
+      if (steeredTurn === e.turnId) steeredTurn = undefined;
+      await report($, { event: 'complete', turnId: e.turnId, reason });
+    }
+    return next(e);
+  });
 }
 
 // The pipe blocks until the workflow has input. Its process belongs to the
@@ -27,15 +79,16 @@ async function readInputs($, addressFile) {
     const lines = buffer.split('\n');
     buffer = lines.pop();
     for (const line of lines) {
+      if (!line.trim()) continue;
       const { mode, text } = JSON.parse(line);
       try {
-        const turn = activeTurn;
+        const turn = activeTurn?.id;
         if (mode === 'steer' && turn) {
           steeredTurn = turn;
           try { await $.turn.abort({ turnId: turn }); }
           catch (error) {
             steeredTurn = undefined;
-            if (activeTurn === turn) throw error;
+            if (activeTurn?.id === turn) throw error;
           }
         }
         const result = await $.prompt.submit({ text, asUser: true });
@@ -47,40 +100,11 @@ async function readInputs($, addressFile) {
   }
 }
 
-/** Connect workflow input and native turn events to this visible conversation. */
-export function register(on) {
-  on('session.start', async ($, e, next) => {
-    const started = await next(e);
-    const file = await $.env.get('FORE_RSI_MCP_ADDRESS_FILE');
-    if (file) {
-      endpoint = (await $.fs.read(file)).trim().replace(/\/mcp$/, '');
-      await report($, { event: 'session', transcript: (await $.session.info()).transcriptPath });
-      void readInputs($, file).catch(error => report($, { event: 'failed', error: String(error) }));
-    }
-    return started;
+async function report($, event) {
+  if (!endpoint) return;
+  const response = await $.http.fetch(`${endpoint}/turn`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: await $.session.id(), ...event }),
   });
-  // The engine commits the prompt before starting its turn. Use its stamped
-  // origin: a person can submit identical text, and another mod can rewrite it.
-  on('session.append', { door: 'prompt' }, ($, e, next) => {
-    if (!e.agentId && e.origin.kind === 'plugin' && e.origin.name === $.plugin.name) workflowPrompt = true;
-    return next(e);
-  });
-  on('turn.start', async ($, e, next) => {
-    if (!e.agentId) {
-      activeTurn = e.turnId;
-      const workflow = workflowPrompt;
-      workflowPrompt = false;
-      await report($, { event: 'start', turnId: e.turnId, workflow });
-    }
-    return next(e);
-  });
-  on('turn.complete', async ($, e, next) => {
-    if (!e.agentId) {
-      if (activeTurn === e.turnId) activeTurn = undefined;
-      const reason = steeredTurn === e.turnId && e.isAborted ? 'steered' : e.reason;
-      if (steeredTurn === e.turnId) steeredTurn = undefined;
-      await report($, { event: 'complete', turnId: e.turnId, reason });
-    }
-    return next(e);
-  });
+  if (response.status !== 200) throw new Error(`ForeRSI turn endpoint returned HTTP ${response.status}`);
 }

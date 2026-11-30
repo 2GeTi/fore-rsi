@@ -1,4 +1,142 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Reader-facing reports and figures derived from workflow evidence."""
+"""Shared baseline resolution and percentage-gain calculations for reports and TUI views."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from fore_rsi.workflow_runtimes.experiment_report import ExperimentMetricResult
+    from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem
+
+# The built-in workflow registers the unedited starting configuration as exploration `#0`.
+BASELINE_ID = "0"
+type ComparisonKey = tuple[str, str, str, str]
+
+
+@dataclass(frozen=True)
+class Observation:
+    """One recorded `ExperimentMetricResult` paired with its pool order, adoption, and lineage."""
+
+    exploration_id: str
+    index: int
+    measurement: ExperimentMetricResult
+    adopted: bool
+    parent_ids: list[str]
+    ancestor_ids: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class MeasuredBaseline:
+    """Reference numeric value for `#0` and the `Observation` that reported it in pool order."""
+
+    value: float
+    source: Observation
+
+
+def group_measurements(
+    items: list[ExplorationItem],
+) -> tuple[int | None, dict[ComparisonKey, list[Observation]]]:
+    """Partition `items`'s measurements by `(condition, metric, unit, direction)` in pool order.
+
+    Called by `reporting.task_report.write_task_report` and `WorkProgressApp.refresh_items`.
+    Returns `(baseline_index, grouped_observations)`, where `baseline_index` is `#0`'s position in
+    `items` (or `None` if `#0` is absent).
+    """
+    baseline_index = None
+    parents_by_id = {
+        item.exploration_id: list(dict.fromkeys(item.parent_exploration_ids))
+        for item in items
+        if item.exploration_id is not None
+    }
+    ancestors_by_id: dict[str, frozenset[str]] = {}
+
+    def resolve_ancestors(
+        node_id: str, visiting: frozenset[str] = frozenset()
+    ) -> frozenset[str]:
+        if node_id in ancestors_by_id:
+            return ancestors_by_id[node_id]
+        direct = parents_by_id.get(node_id, ())
+        found = set(direct)
+        next_visiting = visiting | {node_id}
+        for parent_id in direct:
+            if parent_id not in next_visiting:
+                found.update(resolve_ancestors(parent_id, next_visiting))
+        resolved = frozenset(found)
+        ancestors_by_id[node_id] = resolved
+        return resolved
+
+    groups: defaultdict[ComparisonKey, list[Observation]] = defaultdict(list)
+    for index, item in enumerate(items):
+        exploration_id = item.exploration_id
+        assert exploration_id is not None  # Pool snapshots only contain registered items.
+        if exploration_id == BASELINE_ID:
+            baseline_index = index
+        ancestors = resolve_ancestors(exploration_id)
+        for result in item.measurements:
+            groups[comparison_key(result)].append(
+                Observation(
+                    exploration_id,
+                    index,
+                    result,
+                    result.condition in item.adopted_conditions,
+                    item.parent_exploration_ids,
+                    ancestors,
+                )
+            )
+    return baseline_index, dict(groups)
+
+
+def comparison_baseline(
+    observations: list[Observation],
+    baseline_index: int | None,
+) -> MeasuredBaseline | None:
+    """Resolve the `#0` baseline value for one comparable `observations` series.
+
+    Called by `task_report.render_comparisons` and `WorkProgressApp.refresh_items`. Prefers `#0`'s
+    own `"valid"` measurement when present; otherwise falls back to the earliest descendant of
+    `#0` in pool order that measured `#0` as an explicit control.
+    """
+    if baseline_index is None:
+        return None
+    for row in observations:
+        if row.index == baseline_index and row.measurement.status == "valid":
+            assert row.measurement.value is not None
+            return MeasuredBaseline(row.measurement.value, row)
+    # Seed `#0` often records code state without running benchmarks; accept the first descendant run
+    # that measured `#0` as a control under the identical comparison basis.
+    for row in observations:
+        if BASELINE_ID in row.ancestor_ids:
+            for control in row.measurement.parents:
+                if control.exploration_id == BASELINE_ID:
+                    return MeasuredBaseline(control.value, row)
+    return None
+
+
+def improvement_percent(
+    result: ExperimentMetricResult,
+    baseline: MeasuredBaseline | None,
+) -> float | None:
+    """Compute signed percentage gain of a `"valid"` `result` over `baseline` (positive = better).
+
+    Consumed by Markdown/CSV reports, Matplotlib progress charts, and `WorkProgressApp`. Returns
+    `None` for failed/reference runs or when `baseline` is missing or zero.
+    """
+    if result.status != "valid" or baseline is None or baseline.value == 0:
+        return None
+    assert result.value is not None
+    change = (
+        result.value - baseline.value
+        if result.direction == "higher"
+        else baseline.value - result.value
+    )
+    return change / abs(baseline.value) * 100
+
+
+def comparison_key(result: ExperimentMetricResult) -> ComparisonKey:
+    """Return `(condition, metric, unit, direction)` identifying comparable measurements."""
+    return result.condition, result.metric, result.unit, result.direction

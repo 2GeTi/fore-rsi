@@ -3,13 +3,16 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Prepare the starting code for the task in `{{ task_file }}`. Use the checkout specified by the task if it already contains the requested version. For a new checkout, use a directory based on the exploration item's name under `{{ code_directory }}`. Verify the source files and starting revision before registering the item. Do not modify the baseline or run an experiment.
+Prepare the starting code and baseline measurement plan for the task in `{{ task_file }}`. Use the checkout specified by the task if it already contains the requested version. For a new checkout, use a directory based on the exploration item's name under `{{ code_directory }}`. Verify the source files and starting revision before registering the item. Keep the baseline source completely unedited and do not run benchmarks yourself; the Checker will review `#0` first and the Experimenter team will execute `experiment_commands`.
 
-Call `{{ tool }}` to register the baseline:
+Write the baseline as a JSON object in `{{ submission_path }}`:
 
-- `name`: name the framework or component and the configuration being used as the baseline.
+- `name`: identify the baseline framework or component and configuration.
 - `description`: briefly identify the source revision, configuration and what later directions will compare against.
 - `parent_exploration_ids`: `[]` because this is the starting point.
 - `code_workspace_path`: the absolute path to the prepared source directory.
+- `experiment_commands`: commands in execution order for the Experimenter to measure the task's routine iteration baseline workloads on `#0` (keep runtime port and device slot bindings adaptable to the Experimenter's held grant rather than hardcoding a single host port or GPU), or `[]` when no runnable baseline benchmark applies or a heavy suite is deferred to final validation.
+- `target_metrics`: canonical `{"condition": ..., "metric": ..., "unit": ..., "direction": "higher" | "lower"}` entries for the task's target comparison conditions and metrics so parallel branches report identical comparison keys.
+- `record`: Markdown explaining where the source came from, the checked-out revision and local state, relevant settings, baseline measurement commands and expected artifacts, and how to reproduce the starting point.
 
-After submission, write the baseline record to the returned `exploration_record_path` before finishing this turn. Describe how to reproduce the starting point: where the source came from, the checked-out revision and any local changes, the relevant settings, and how the workspace was prepared. Give the next Explorer enough detail to use the checkout without this conversation.
+Call `{{ tool }}` with no arguments after writing the file. If the tool rejects it, correct that same file and resubmit.

@@ -10,7 +10,7 @@ The Explorer asks to finish this workgroup for the following reason:
 Current item:
 {{ exploration_item }}
 
-Verify the conclusion against the relevant evidence linked from `{{ exploration_record_path }}`. Decide whether the completed work and remaining opportunities justify ending this group's work. Source evidence can rule out a direction without an experiment; a claim about performance needs comparable measurements. If more work is warranted, identify what the Explorer still needs to resolve.
+Verify the conclusion against the evidence linked from `{{ exploration_record_path }}`. For performance claims, read `progress.md` beside the record and check that the cited measurements and comparisons describe the stated configurations. Source evidence can rule out a direction without an experiment. If more work is warranted, identify what the Explorer still needs to resolve.
 {% if stop_conditions %}
 Whole-task stop conditions: {{ stop_conditions | tojson }}
 {% endif %}

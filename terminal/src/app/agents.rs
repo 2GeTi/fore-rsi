@@ -232,10 +232,12 @@ impl App {
             .get(&terminal_id)
             .ok_or_else(|| AgentStartError::TargetUnavailable(params.pane_id.clone()))?;
         let shell = available_shell_name(runtime);
-        // A restored keyed command already owns its PTY. Adopt it through the normal
-        // readiness check; never type the launch command into the running agent.
-        let attaching =
-            same_command && (shell.is_none() || terminal.managed_agent_launch_pending());
+        // A keyed command owns its PTY even while a shell wrapper is preparing the native agent.
+        // Adopt that launch through the readiness check rather than typing the command into its stdin.
+        let attaching = same_command
+            && (terminal.launched_with_argv
+                || shell.is_none()
+                || terminal.managed_agent_launch_pending());
         let submission = if attaching {
             if terminal
                 .effective_agent_label()
@@ -292,8 +294,9 @@ impl App {
                 return Err(AgentStartError::InputFailed(err.to_string()));
             }
         }
-        if managed {
+        if managed && !attaching {
             terminal.launch_argv = Some(argv.clone());
+            terminal.launched_with_argv = false;
         }
         if let Some(session) = persisted_agent_session {
             terminal.set_managed_agent_launch_session(session);

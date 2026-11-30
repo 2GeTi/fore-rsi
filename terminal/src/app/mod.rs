@@ -281,7 +281,10 @@ fn theme_runtime_config(
         manual_name,
         dark_name: config.theme.dark_name.clone().unwrap_or(default_dark),
         light_name: config.theme.light_name.clone().unwrap_or(default_light),
-        auto_switch: config.theme.auto_switch,
+        auto_switch: config
+            .theme
+            .auto_switch
+            .unwrap_or(config.theme.name.is_none() && config.theme.custom.is_none()),
         custom: config.theme.custom.clone(),
         legacy_accent: (use_legacy_ui_accent
             && config.ui.accent != "cyan"
@@ -404,7 +407,19 @@ impl App {
         let render_notify = Arc::new(Notify::new());
         let render_dirty = Arc::new(crate::render_signal::RenderSignal::new());
 
-        // Try to restore previous session
+        // Viewing a saved workflow uses the native shell but never replays old agent commands
+        // or replaces their layout with the progress-only workspace. A live attach needs no restore.
+        let mut policy = policy;
+        if std::env::var("FORE_RSI_SAVED_SESSION").is_ok_and(|saved| {
+            saved
+                == crate::session::active_name()
+                    .as_deref()
+                    .unwrap_or(crate::session::DEFAULT_SESSION_NAME)
+        }) {
+            policy.auto_shell_workspace = false;
+            policy.restore_session = false;
+            policy.persist_session = false;
+        }
         let mut restored_terminals = std::collections::HashMap::new();
         let mut restored_terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
         let snapshot = policy.restore_session.then(crate::persist::load).flatten();
@@ -1466,7 +1481,7 @@ mod tests {
     fn theme_auto_switch_uses_sibling_map_and_explicit_appearance() {
         let mut config = Config::default();
         config.theme.name = Some("tokyo-night".to_string());
-        config.theme.auto_switch = true;
+        config.theme.auto_switch = Some(true);
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(
             &config,
@@ -1490,7 +1505,7 @@ mod tests {
     fn theme_auto_switch_applies_custom_overrides_after_active_base() {
         let mut config = Config::default();
         config.theme.name = Some("gruvbox".to_string());
-        config.theme.auto_switch = true;
+        config.theme.auto_switch = Some(true);
         config.theme.custom = Some(crate::config::CustomThemeColors {
             accent: Some("#010203".to_string()),
             ..Default::default()
@@ -1520,7 +1535,7 @@ mod tests {
     fn theme_auto_switch_layers_active_mode_overrides_last() {
         let mut config = Config::default();
         config.theme.name = Some("gruvbox".to_string());
-        config.theme.auto_switch = true;
+        config.theme.auto_switch = Some(true);
         config.theme.custom = Some(crate::config::CustomThemeColors {
             accent: Some("#010203".to_string()),
             text: Some("#040506".to_string()),

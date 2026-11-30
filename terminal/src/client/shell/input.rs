@@ -1,7 +1,7 @@
 use super::*;
 use crate::protocol::ClientPaneInputEvent;
 use crate::raw_input::RawInputEvent;
-use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 
 const LOCAL_INPUT_SOURCE: u8 = 0;
 
@@ -222,11 +222,76 @@ impl ClientShellState {
 
     pub(crate) fn handle_raw_events(&mut self, events: Vec<RawInputEvent>) -> ClientShellInput {
         let mut outcome = ClientShellInput::default();
+        let now = std::time::Instant::now();
+        outcome.repaint |= self.tick_fore_rsi_stop_arm(now);
         if !events.is_empty() && self.endpoint_error.take().is_some() {
             self.endpoint_error_deadline = None;
             outcome.repaint = true;
         }
         for event in events {
+            // ForeRSI owns this chord across all views, before copy, overlays, or pane input.
+            if self.config.fore_rsi {
+                if let RawInputEvent::Key(key) = &event {
+                    if key.modifiers == KeyModifiers::CONTROL
+                        && matches!(key.code, KeyCode::Char('c' | 'C'))
+                    {
+                        if key.kind == KeyEventKind::Press {
+                            if self.fore_rsi_stop_armed(now)
+                                || !self.fore_rsi_stop_needs_confirmation()
+                            {
+                                self.fore_rsi_stop_armed_until = None;
+                                outcome.exit = Some(crate::client::ClientExit::StopSession);
+                                break;
+                            }
+                            self.cancel_settings_overlay();
+                            self.overlay = None;
+                            if self.mode == ClientShellMode::Prefix {
+                                self.mode = self.copy_or_terminal_mode();
+                            }
+                            self.arm_fore_rsi_stop(now);
+                            outcome.repaint = true;
+                            self.reconcile_input_source();
+                        }
+                        continue;
+                    }
+                }
+            }
+            if self.fore_rsi_stop_armed_until.is_some() {
+                match &event {
+                    RawInputEvent::Key(key)
+                        if key.kind == KeyEventKind::Press
+                            && !matches!(key.code, KeyCode::Modifier(_)) =>
+                    {
+                        outcome.repaint |= self.disarm_fore_rsi_stop();
+                        if key.modifiers.is_empty()
+                            && key.code == KeyCode::Esc
+                            && self.overlay.is_none()
+                            && self.mode == ClientShellMode::Terminal
+                        {
+                            self.reconcile_input_source();
+                            continue;
+                        }
+                    }
+                    RawInputEvent::Text(_)
+                    | RawInputEvent::Paste(_)
+                    | RawInputEvent::OuterFocusLost => {
+                        outcome.repaint |= self.disarm_fore_rsi_stop();
+                    }
+                    RawInputEvent::Mouse(mouse)
+                        if matches!(
+                            mouse.kind,
+                            MouseEventKind::Down(_)
+                                | MouseEventKind::ScrollUp
+                                | MouseEventKind::ScrollDown
+                                | MouseEventKind::ScrollLeft
+                                | MouseEventKind::ScrollRight
+                        ) =>
+                    {
+                        outcome.repaint |= self.disarm_fore_rsi_stop();
+                    }
+                    _ => {}
+                }
+            }
             let event = match event {
                 RawInputEvent::Key(key) => match self.host_text_commit(&key) {
                     Some(text) => RawInputEvent::Text(crate::input::TextCommit::new(text)),
@@ -370,6 +435,9 @@ impl ClientShellState {
                 | RawInputEvent::Unsupported => {}
             }
             self.reconcile_input_source();
+            if outcome.exit.is_some() {
+                break;
+            }
         }
         outcome.repaint |= self.resume_mobile_switcher_if_ready();
         outcome

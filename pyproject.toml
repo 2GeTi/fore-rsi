@@ -51,7 +51,7 @@ namespaces = false
 [tool.setuptools.package-data]
 "*" = ["prompts/**/*.j2"]
 "fore_rsi.reporting" = ["templates/*.j2"]
-"fore_rsi.agent_runtimes.pi" = ["ipc.ts", "tool_mcp.ts"]
+"fore_rsi.agent_runtimes.pi" = ["context_window.ts", "ipc.ts", "login.ts", "tool_mcp.ts"]
 "fore_rsi.agent_runtimes.claude_code" = [
     "turn_events/.claude-plugin/plugin.json",
     "turn_events/hooks/hooks.json",

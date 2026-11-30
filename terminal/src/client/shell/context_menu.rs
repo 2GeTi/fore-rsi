@@ -69,7 +69,7 @@ impl ClientContextMenuOverlay {
                     item("Zoom", Action::Zoom),
                     item(
                         if *right_click_passthrough {
-                            "Use Herdr right-click menu"
+                            "Use workspace context menu"
                         } else {
                             "Send right-clicks to pane"
                         },
@@ -80,7 +80,14 @@ impl ClientContextMenuOverlay {
                 items
             }
         };
-        if self.close_protected {
+        if self.fore_rsi {
+            items.retain(|item| {
+                matches!(
+                    item.action,
+                    Action::Zoom | Action::ToggleGroup | Action::ToggleRightClickPassthrough
+                )
+            });
+        } else if self.close_protected {
             items.retain(|item| {
                 !matches!(
                     item.action,
@@ -93,6 +100,13 @@ impl ClientContextMenuOverlay {
 }
 
 impl ClientShellState {
+    /// Open `menu` only when filtering leaves at least one actionable entry.
+    fn open_context_menu_if_nonempty(&mut self, menu: ClientContextMenuOverlay) {
+        if !menu.items().is_empty() {
+            self.overlay = Some(ClientShellOverlay::ContextMenu(menu));
+        }
+    }
+
     pub(super) fn open_workspace_context_menu(&mut self, workspace_id: String, x: u16, y: u16) {
         let Some(snapshot) = self.snapshot.as_deref() else {
             return;
@@ -117,8 +131,9 @@ impl ClientShellState {
         let collapsed = worktree.is_some_and(|worktree| {
             self.group_is_collapsed(&self.active_endpoint_id, &worktree.key)
         });
-        self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+        self.open_context_menu_if_nonempty(ClientContextMenuOverlay {
             close_protected: self.close_is_protected(&workspace_id),
+            fore_rsi: self.config.fore_rsi,
             target: ClientContextMenuTarget::Workspace {
                 workspace_id,
                 is_git: worktree.is_some() || workspace.branch.is_some(),
@@ -130,7 +145,7 @@ impl ClientShellState {
             x,
             y,
             highlighted: 0,
-        }));
+        });
     }
 
     pub(super) fn open_tab_context_menu(&mut self, tab_id: String, x: u16, y: u16) {
@@ -141,8 +156,9 @@ impl ClientShellState {
         else {
             return;
         };
-        self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+        self.open_context_menu_if_nonempty(ClientContextMenuOverlay {
             close_protected: self.close_is_protected(&tab_id),
+            fore_rsi: self.config.fore_rsi,
             target: ClientContextMenuTarget::Tab {
                 tab_id,
                 workspace_id: tab.workspace_id.clone(),
@@ -150,7 +166,7 @@ impl ClientShellState {
             x,
             y,
             highlighted: 0,
-        }));
+        });
     }
 
     pub(super) fn open_pane_context_menu(&mut self, pane_id: String, x: u16, y: u16) {
@@ -164,8 +180,9 @@ impl ClientShellState {
             .focused_pane_id
             .clone()
             .filter(|focused| focused != &pane_id);
-        self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+        self.open_context_menu_if_nonempty(ClientContextMenuOverlay {
             close_protected: self.close_is_protected(&pane_id),
+            fore_rsi: self.config.fore_rsi,
             target: ClientContextMenuTarget::Pane {
                 pane_id,
                 workspace_id: pane.workspace_id.clone(),
@@ -176,7 +193,7 @@ impl ClientShellState {
             x,
             y,
             highlighted: 0,
-        }));
+        });
     }
 
     pub(super) fn move_context_menu_selection(&mut self, delta: isize) {

@@ -749,11 +749,11 @@ pub(super) fn finish_client_shell_input(
     endpoint_commands: &mut endpoint_commands::EndpointCommands,
     prefix_input_source: &mut impl crate::platform::PrefixInputSource,
     scheduled_activation: &mut Option<ClientLoopEvent>,
-) -> Result<bool, ClientError> {
+) -> Result<Option<ClientExit>, ClientError> {
     apply_client_shell_input_source_changes(state, prefix_input_source);
-    if outcome.detach {
+    if let Some(exit) = outcome.exit {
         let _ = write_to_server(endpoints, &ClientMessage::Detach);
-        return Ok(true);
+        return Ok(Some(exit));
     }
     if outcome.resize {
         let shell = state.shell.as_ref().expect("shell mode remains active");
@@ -863,7 +863,7 @@ pub(super) fn finish_client_shell_input(
             state.present_frozen_chrome(frame);
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 #[cfg(test)]

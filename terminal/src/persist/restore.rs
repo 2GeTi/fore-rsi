@@ -652,7 +652,7 @@ fn restore_tab(
                     rows,
                     cols,
                     cwd.clone(),
-                    &crate::app::workflow_panes::launch_argv(saved_managed_key.as_deref(), argv),
+                    argv,
                     &launch_env,
                     crate::pane::AgentDetection::Enabled,
                     runtime_context.scrollback_limit_bytes,
@@ -710,6 +710,7 @@ fn restore_tab(
                 let terminal_id = TerminalId::alloc();
                 let mut terminal = TerminalState::new(terminal_id.clone(), cwd.clone());
                 if saved_managed_key.is_some() {
+                    terminal.launched_with_argv = !was_imported && managed_command.is_some();
                     terminal.launch_argv = saved_launch_argv;
                     terminal.managed_key = saved_managed_key;
                 } else if was_imported {

@@ -1,19 +1,49 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Experiment reports submitted by Experimenters or external operators for an exploration item."""
+"""Structured experiment report models and local evidence citation verification.
 
-from collections.abc import Collection
+Experimenters and external operators write `experiment_report.json` in an item's pool
+directory (`ExperimentReportSubmission`). `ExperimentSubflow` converts and validates it
+into an `ExperimentReport` before persisting `ExperimentMetricResult` rows into
+`ExplorationPool`, where `write_task_report` and `WorkProgressApp` compare candidates
+against baseline `#0` and ancestor explorations.
+"""
+
+import re
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
 from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
 
+EXPERIMENT_REPORT_FILENAME = "experiment_report.json"
+
+
+class MetricTarget(BaseModel):
+    """Canonical `(condition, metric, unit, direction)` key declared for comparable runs."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    condition: SingleLineText = Field(
+        description="Canonical workload, sample size, and concurrency condition name."
+    )
+    metric: SingleLineText = Field(
+        description="Canonical metric name, including the statistic when relevant."
+    )
+    unit: SingleLineText
+    direction: Literal["higher", "lower"]
+
+    def comparison_key(self) -> tuple[str, str, str, str]:
+        """Return the 4-tuple comparison key shared with `reporting.comparison_key`."""
+        return self.condition, self.metric, self.unit, self.direction
+
 
 class ParentMetricValue(BaseModel):
-    """Evidence for a direct parent configuration measured on the same comparison basis."""
+    """Measured reference value for an ancestor exploration under the same condition and metric."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
@@ -23,7 +53,7 @@ class ParentMetricValue(BaseModel):
 
 
 class ExperimentMetricResult(BaseModel):
-    """One reported metric under a specific workload and set of conditions."""
+    """Single quantitative metric observation (or failed attempt) under one named condition."""
 
     model_config = ConfigDict(
         extra="forbid", strict=True, frozen=True,
@@ -35,11 +65,11 @@ class ExperimentMetricResult(BaseModel):
             "status": "valid",
             "value": 120.5,
             "evidence": "example/candidate/metrics.json#output_throughput",
-            "parent": {
+            "parents": [{
                 "exploration_id": "0",
                 "value": 100.2,
                 "evidence": "example/initial/metrics.json#output_throughput",
-            },
+            }],
         }]},
     )
 
@@ -55,14 +85,14 @@ class ExperimentMetricResult(BaseModel):
     )
     value: FiniteFloat | None = Field(default=None, description="Measured value; required for valid and absent for failed.")
     evidence: RequiredText = Field(description="Source file or log reference for the value or failed attempt.")
-    parent: ParentMetricValue | None = Field(
-        default=None,
-        description="Only a measured direct parent configuration; inherits this row's condition, metric and unit.",
+    parents: list[ParentMetricValue] = Field(
+        default_factory=list,
+        description="Ancestor configurations (such as baseline #0 or direct parents) actually measured under this row's condition, metric and unit.",
     )
 
     @model_validator(mode="after")
     def check_value(self) -> Self:
-        """Reject status/value combinations that report a missing or unobserved result as valid."""
+        """Enforce that `valid` rows carry a finite number and `failed` rows omit `value`."""
         if self.status == "valid" and self.value is None:
             raise ValueError("A valid measurement requires a value.")
         if self.status == "failed" and self.value is not None:
@@ -72,17 +102,31 @@ class ExperimentMetricResult(BaseModel):
 
 @dataclass(frozen=True)
 class ExperimentReport:
-    """The result for one exploration item, including whether its resources can be reused."""
+    """Validated runtime representation of one exploration item's measurement outcome and cleanup status."""
 
     text: str
     summary: str | None
     resources_released: bool
     measurements: list[ExperimentMetricResult] = field(default_factory=list)
 
-    def validate_measurements(self, direct_parent_ids: Collection[str]) -> None:
-        """Before accepting the report, check for repeated metrics and unrelated comparison parents."""
+    def validate_measurements(
+        self,
+        ancestor_ids: Collection[str],
+        *,
+        local_roots: Sequence[Path] = (),
+        relative_base: Path | None = None,
+    ) -> None:
+        """Verify unique `(condition, metric)` keys, ancestor references, and local evidence paths.
+
+        Called by `ExperimentSubflow.read_experiment_report` before accepting a report.
+
+        Validation pipeline per `ExperimentMetricResult`:
+            check unique (condition, metric) --> check unique & valid ancestor `parents` IDs
+                --> verify candidate `evidence` path --> verify each parent's `evidence` path
+        """
         seen: set[tuple[str, str]] = set()
         for measurement in self.measurements:
+            # Stage 1: Reject duplicate metric rows within the same report.
             key = measurement.condition, measurement.metric
             if key in seen:
                 raise ValueError(
@@ -90,10 +134,107 @@ class ExperimentReport:
                 )
             seen.add(key)
 
-            # A parent may be remeasured alongside the candidate; its value need not match an earlier report.
-            parent = measurement.parent
-            if parent is not None and parent.exploration_id not in direct_parent_ids:
-                raise ValueError(
-                    f"Measurement parent {parent.exploration_id!r} is not a direct parent "
-                    f"for condition {measurement.condition!r} and metric {measurement.metric!r}."
+            # Stage 2: Ensure parent comparisons reference distinct ancestors of this item.
+            ids = [parent.exploration_id for parent in measurement.parents]
+            if len(ids) != len(set(ids)):
+                raise ValueError(f"Repeated parent comparison for condition {key[0]!r} and metric {key[1]!r}.")
+            if unrelated := set(ids).difference(ancestor_ids):
+                raise ValueError(f"Not ancestors for {key[0]!r} / {key[1]!r}: {', '.join(sorted(unrelated))}.")
+
+            # Stage 3: Verify any local session or workspace file paths cited as evidence exist on disk.
+            validate_local_evidence(measurement.evidence, local_roots=local_roots, relative_base=relative_base)
+            for parent in measurement.parents:
+                validate_local_evidence(parent.evidence, local_roots=local_roots, relative_base=relative_base)
+
+    def parent_record_entries(self) -> dict[str, str]:
+        """Format measured parent observations as attributed Markdown bullets keyed by `parent_id`.
+
+        Passed to `ExplorationPool.update(parent_entries=...)` by `ExperimentSubflow.finish_measurement`
+        so parent records link follow-up comparisons without altering parent `measurements`.
+        """
+        entries: dict[str, list[str]] = {}
+        for measurement in self.measurements:
+            for parent in measurement.parents:
+                entries.setdefault(parent.exploration_id, []).append(
+                    f"- {measurement.condition} / {measurement.metric}: {parent.value} "
+                    f"{measurement.unit} — {parent.evidence}"
                 )
+        return {parent_id: "\n".join(lines) for parent_id, lines in entries.items()}
+
+
+class ExperimentReportSubmission(BaseModel):
+    """JSON schema for `experiment_report.json` written by an Experimenter or external operator."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    exploration_id: RequiredText
+    report: RequiredText
+    experiment_summary: SingleLineText
+    resources_released: bool
+    measurements: list[ExperimentMetricResult]
+
+    def report_for(self, exploration_id: str) -> ExperimentReport:
+        """Convert this JSON submission into an `ExperimentReport` after verifying `exploration_id` matches."""
+        if self.exploration_id != exploration_id:
+            raise ValueError(f"This file must describe exploration {exploration_id!r}, not {self.exploration_id!r}.")
+        return ExperimentReport(self.report, self.experiment_summary, self.resources_released, self.measurements)
+
+
+def validate_local_evidence(
+    evidence: str, *, local_roots: Sequence[Path], relative_base: Path | None = None,
+) -> None:
+    """Verify that explicit local file citations under `local_roots` or `artifacts/` exist on disk.
+
+    Called by `ExperimentReport.validate_measurements` and `submit_exploration_update`.
+    Absolute paths outside `local_roots` (for example remote cluster logs) and free-form
+    prose notes are left to human/Checker review; paths under `local_roots` or relative
+    `artifacts/...` paths under `relative_base` must resolve within bounds and exist.
+    """
+    resolved_roots = tuple(root.resolve() for root in local_roots)
+    resolved_base = relative_base.resolve() if relative_base is not None else None
+    missing: Path | None = None
+
+    for reference in evidence_path_candidates(evidence):
+        path = Path(strip_evidence_locator(reference))
+        if path.is_absolute():
+            candidate = path.resolve()
+            if not any(candidate.is_relative_to(root) for root in resolved_roots):
+                continue
+        elif resolved_base is not None and path.parts and path.parts[0] == "artifacts":
+            candidate = (resolved_base / path).resolve()
+            if not candidate.is_relative_to(resolved_base):
+                raise ValueError(f"Evidence path escapes the item directory: {reference}")
+        else:
+            continue
+        if candidate.exists():
+            return
+        missing = candidate
+
+    if missing is not None:
+        raise ValueError(f"Evidence path does not exist: {missing}")
+
+
+# ------------------------------------------------------------------
+# Evidence string parsing helpers
+# ------------------------------------------------------------------
+
+
+def evidence_path_candidates(evidence: str) -> list[str]:
+    """Extract candidate leading file paths from `evidence`, handling quotes/backticks and trailing prose."""
+    text = evidence.strip()
+    if not text:
+        return []
+    if text[0] in "`\"'":
+        reference, closing, _ = text[1:].partition(text[0])
+        return [reference] if closing else []
+    # Check the full string first (paths may contain spaces), then the leading token before prose notes.
+    candidates = [text]
+    if len(words := text.split(maxsplit=1)) == 2:
+        candidates.append(words[0].rstrip(",;:)"))
+    return candidates
+
+
+def strip_evidence_locator(reference: str) -> str:
+    """Strip trailing `#json_pointer` fragments and `:line[:col]` suffixes from a file citation."""
+    without_fragment = reference.partition("#")[0].rstrip()
+    return re.sub(r":\d+(?::\d+)?$", "", without_fragment).rstrip(":")

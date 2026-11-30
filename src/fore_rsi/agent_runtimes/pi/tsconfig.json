@@ -5,8 +5,9 @@
     "moduleResolution": "NodeNext",
     "strict": true,
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["ipc.ts", "tool_mcp.ts"]
+  "include": ["context_window.ts", "ipc.ts", "login.ts", "tool_mcp.ts"]
 }

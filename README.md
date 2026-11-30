@@ -5,28 +5,26 @@
   </picture>
 </h1>
 
-<p align="center">An RSI framework built on Agent Teams that autonomously explore approaches in parallel, execute work, and run experiments, with feedback driving continuous improvement.</p>
+<p align="center">An open-source Recursive Self-Improvement (RSI) framework for agent teams that explore, implement, and run experiments in parallel.</p>
 
-<p align="center">English · <a href="README_zh.md">简体中文</a></p>
+<p align="center">English | <a href="README_zh.md">简体中文</a></p>
 
-ForeRSI is a recursive self-improvement (RSI) framework built on Agent Teams. With objectives and constraints defined, teams can autonomously explore approaches in parallel, collaborate on execution, run experiments, and refine their approaches and working methods through feedback.
+ForeRSI coordinates teams of coding agents in a feedback-driven improvement loop. Given an objective, resource budget, and evaluation commands, the team proposes approaches in parallel, implements changes in isolated workspaces, runs benchmarks or tests, and feeds measured results into the next round.
 
-ForeRSI uses decentralized collaboration: agents communicate directly and share progress, reducing information bottlenecks so independent work can move forward in parallel.
-
-Users provide objectives, materials, constraints, resources, and a time budget; a workflow organizes the team around them. See the [documentation](docs/README.md) for command-line usage and development guides.
+Agents run in native CLI sessions inside the ForeRSI terminal and communicate directly without routing every message through a single bottleneck. At any point, you can inspect the exploration lineage graph, read live agent conversations, or message the Coordinator to refine goals and resource quotas.
 
 ## Quick start
 
 ### Install
 
-Install with [uv](https://docs.astral.sh/uv/), which prepares the Python 3.13 environment:
+Install `fore-rsi` with [uv](https://docs.astral.sh/uv/), which prepares an isolated Python 3.13 environment and places `fore-rsi` on your `PATH`:
 
 ```bash
 uv tool install --python 3.13 fore-rsi
 ```
 
 <details>
-<summary>Use pip instead</summary>
+<summary>Install with pip</summary>
 
 Run in a Python 3.13 or later environment:
 
@@ -37,19 +35,19 @@ pip install fore-rsi
 </details>
 
 <details>
-<summary>Editable installation from a checkout</summary>
+<summary>Editable install from source</summary>
 
-Source builds require [Rustup](https://rustup.rs/) and the platform's C/C++ build tools. Installation prepares the required Rust and Zig toolchains and compiles the built-in terminal.
+Building from source compiles the built-in ForeRSI terminal and requires [Rustup](https://rustup.rs/) plus your platform's C/C++ build tools.
 
-From the ForeRSI repository root, let uv manage the Python environment:
+From the ForeRSI directory, install in editable mode with uv:
 
 ```bash
 uv tool install --python 3.13 -e .
 ```
 
-The editable installation uses the local Python source directly. No virtual environment activation is needed.
+Changes to Python files under `src/` take effect immediately without activating a virtual environment.
 
-Or use pip in a virtual environment. On macOS, keep the environment outside protected folders such as Desktop so the background terminal can start. The checkout can stay where it is.
+To use `pip` instead, create a virtual environment first. On macOS, place the virtual environment outside protected folders such as `Desktop` so the background terminal server can start:
 
 ```bash
 python3.13 -m venv "$HOME/.venvs/fore-rsi"
@@ -57,14 +55,16 @@ source "$HOME/.venvs/fore-rsi/bin/activate"
 pip install -e .
 ```
 
-Activate that environment before running `fore-rsi`.
+Keep that environment active when running `fore-rsi`.
 
 </details>
 
 <details>
 <summary>Update or uninstall</summary>
 
-For a published release installed with uv:
+[Stop running sessions](#stop-resume-or-delete-a-session) before updating or uninstalling. Uninstalling preserves saved session data.
+
+For a release installed with uv:
 
 ```bash
 # Update
@@ -74,7 +74,7 @@ uv tool upgrade fore-rsi
 uv tool uninstall fore-rsi
 ```
 
-For a published release installed with pip:
+For a release installed with pip:
 
 ```bash
 # Update
@@ -84,22 +84,20 @@ pip install --upgrade fore-rsi
 pip uninstall fore-rsi
 ```
 
-After changing dependencies, native code, or build configuration in a source checkout, reinstall from the repository root:
+After changing dependencies, native terminal code, or build settings in an editable source checkout, reinstall from the ForeRSI root:
 
 ```bash
 uv tool install --python 3.13 --reinstall -e .
 ```
 
-For a pip editable installation, run `pip install -e .` in the original environment. Use the same uninstall commands as for a published release.
-
-[Exit ForeRSI](#exit-and-view-saved-progress) before updating or uninstalling. Uninstalling retains saved session data.
+For an editable `pip` environment, rerun `pip install -e .` inside that virtual environment.
 
 </details>
 
 <details>
-<summary>Use a network proxy</summary>
+<summary>Use an HTTP proxy</summary>
 
-If your connection needs a proxy, set these variables before installing or running commands. Replace `http://127.0.0.1:7890` with your HTTP proxy's address:
+If your network requires a proxy to download agent CLIs or reach model APIs, export proxy variables before installing or starting a session. Replace `http://127.0.0.1:7890` with your proxy address:
 
 ```bash
 export HTTP_PROXY=http://127.0.0.1:7890
@@ -109,105 +107,96 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 </details>
 
-### Choose a workflow and start
+### Start a task
 
-Start in the project directory you want to work with. The built-in `default` workflow opens a native Pi conversation with the Coordinator. Name the session so you can view its progress later:
-
-```bash
-fore-rsi --session sglang-throughput
-```
-
-ForeRSI reuses an installed CLI or runs the selected backend's official installer when needed. Follow any installer prompts to prepare dependencies; sign in through the native tool when authentication is required.
-
-You can also [design a custom RSI workflow](#design-a-custom-rsi-workflow) with the roles, tools, execution steps, and evaluation criteria your task needs. See the [CLI reference](docs/cli.md) for options, or run `fore-rsi --help`.
-
-### Provide a task
-
-Describe the task directly in the terminal conversation, or supply a Markdown file at startup with `--task`.
-
-In the conversation, tell the Coordinator your objective, constraints, available resources, time budget, and expected deliverables. For example:
-
-> Optimize BF16 Qwen3.5-35B-A3B on SGLang at request concurrency 1 and 16. Increase output token throughput and reduce time per output token (TPOT) while preserving answer quality. Use at most two NVIDIA A100 GPUs on one host, with a 24-hour budget.
->
-> Team concurrency: 4 Explorers, 4 Checkers, 2 Experimenters.
-
-If you already have a task file, provide it when starting. For example, run the [SGLang throughput task](tasks/inference-optimization/sglang-throughput.md) from the ForeRSI repository root:
+Open an interactive terminal in your project directory and launch a named session with a Markdown task file. For example, run the [SGLang throughput task](tasks/inference-optimization/sglang-throughput.md) from the ForeRSI root:
 
 ```bash
 fore-rsi --session sglang-throughput \
   --task tasks/inference-optimization/sglang-throughput.md
 ```
 
-In an interactive terminal, `--task` opens the Coordinator and waits for your message. Sign in or choose a model if needed, then send `continue` to start. You can include additional instructions in the same message. In a script without an interactive terminal, the task starts automatically.
+Before opening a new session, ForeRSI installs the selected agent CLI (`pi` by default, or `codex`, `claude`, or `antigravity` via `--harness`) if missing, checks authentication, and walks you through native sign-in right in the terminal when needed. Once the workspace opens, ForeRSI sends the task file to the Coordinator and starts the team automatically.
 
-If `task.md` is in your current directory, use `--task task.md`.
+To describe your task interactively instead of passing a file, omit `--task`:
 
-### Exit and view saved progress
+```bash
+fore-rsi --session my-task
+```
 
-Press `Ctrl+B`, release it, then press `q` to exit and stop the running workflow. Inside an agent conversation, `Ctrl+C` interrupts the current turn.
+This opens a new session with the Coordinator in focus so you can state your objective, constraints, evaluation commands, and team concurrency in chat. See the [User Guide](docs/guide.md) for task templates, backend options, and runtime steering.
 
-List sessions and open the saved progress for one of them:
+### Detach and inspect progress
+
+To leave the workflow running in the background and return to your shell, press `Ctrl+B`, release, then press `q`. Pressing `Ctrl+C` twice inside a running ForeRSI session (or once after it finishes) stops the entire session while keeping its saved data.
+
+Check session status or reopen the workspace from your shell:
 
 ```bash
 fore-rsi list
-fore-rsi workprogress --session sglang-throughput
+fore-rsi --session sglang-throughput
 ```
 
-Saved progress is available for inspection. To run the task again, start a new session with a different name.
+When `sglang-throughput` already exists, `fore-rsi --session sglang-throughput` opens `Work progress` in the ForeRSI terminal (with the Coordinator mounted in standby when authenticated, so you can browse the exploration lineage graph, measured gains over baseline `#0`, and Watchdog reviews, then press `R` or message the Coordinator to resume execution). ForeRSI also updates a Markdown report at `cache/workflows/sglang-throughput/report.md`.
 
-### Stop a session
+### Stop, resume, or delete a session
 
-Stop a session while keeping its data:
+Pause a running session while retaining its checkpoints, reports, and logs, resume it later from where it stopped, or delete it completely when you no longer need its records:
 
 ```bash
+# Stop the workflow and terminal server, keeping checkpoints and session data
 fore-rsi stop --session sglang-throughput
-```
 
-### Delete a session
+# Resume a stopped, interrupted, failed, or completed session
+fore-rsi resume --session sglang-throughput
 
-Delete a named session when you no longer need it:
-
-```bash
+# Stop the session and remove its workflow directory and agent conversations
 fore-rsi delete --session sglang-throughput
 ```
 
-## The improvement loop
+## How ForeRSI works
 
 <p align="center">
-  <img src="docs/assets/improvement-loop.png" alt="Agent Teams explore, execute, and experiment in a feedback loop; the Watchdog oversees the entire task loop and reminds team members; humans and agents improve both the task loop and the Watchdog." width="720">
+  <img src="docs/assets/improvement-loop.png" alt="Agent teams explore approaches, execute changes, and run experiments in a feedback loop; the Watchdog audits progress and reminds teammates; humans and agents refine both the task workflow and the Watchdog." width="720">
 </p>
 
-### Task iteration
+Each task progresses through an iterative loop:
 
-1. Explore approaches: examine the available materials and possible paths against the objectives and constraints, then develop an actionable plan.
-2. Execute the plan: carry out the work and produce code, configuration, analyses, documents, or other outputs ready for experiments.
-3. Run experiments: gather feedback through tests, measurements, simulations, or human review, assess the outcome against the objectives and constraints, and decide what to retain or revise.
+1. Explore: Study the codebase, baseline, and prior measurements to propose a concrete candidate direction within the task constraints.
+2. Execute: Implement code, configuration, or analysis changes in an isolated candidate workspace and prepare reproducible experiment commands.
+3. Experiment: Run approved benchmarks, tests, or evaluations, verify resource cleanup, and compare results against baseline `#0` and ancestor nodes to guide subsequent branches.
 
-Feedback guides the next round of exploration and execution. The team can also request feedback during exploration.
+In the built-in `default` workflow, five specialized roles collaborate on the loop:
 
-The Coordinator connects user requirements with task progress, while the Checker reviews plans, work, and conclusions at relevant stages. Through the Coordinator, users can share materials, refine requirements, and adjust the direction of the task.
+| Role | Responsibility |
+| --- | --- |
+| Coordinator | Converts user prompts or `--task` files into versioned task declarations, updates quotas or constraints during execution, and relays external operator reports |
+| Explorer | Analyzes code and prior evidence, proposes candidate directions, implements changes, and decides which measured conditions to adopt |
+| Checker | Reviews proposed directions, implementations, experiment commands, progress claims, and task-wide stop conditions against concrete evidence |
+| Experimenter | Claims authorized test resources, runs approved experiment commands, confirms cleanup, and records structured metric reports |
+| Watchdog | Periodically inspects exploration records and agent transcripts, alerts teammates when branches stall or repeat failed ideas, and publishes review reports |
 
-### Watchdog: oversight and reminders
+Humans and agents can also use completed session reports and Watchdog findings to refine both the task workflow and Watchdog rules for future runs.
 
-The Watchdog periodically reviews task progress and team collaboration, identifies stalled work, repeated attempts, and handoff problems, alerts the members responsible, and follows up on their actions. It focuses on the effectiveness of the overall workflow and captures reusable lessons.
+## Custom workflows
 
-### Humans and agents: improve the task loop and Watchdog
+A ForeRSI workflow is a Python class that defines roles, MCP tools, prompt templates, and scheduling subflows for domains such as software development, inference system optimization, and scientific research. You can pass a local class directly with `--workflow module:ClassName` or register reusable workflows via Python entry points. See [Custom Workflows](docs/workflows.md) for architecture and implementation details.
 
-Humans and agents use task experience and Watchdog feedback to improve both the task workflow and the Watchdog's oversight and reminders. These improvements are designed, implemented, and validated before being applied to subsequent work.
+## Documentation
 
-## Design a custom RSI workflow
+Browse the [Documentation Index](docs/README.md) or jump directly to a guide:
 
-A workflow defines team roles, tools, execution steps, and handoff rules. It can also carry domain prompts, reference materials, knowledge, methods, and evaluation criteria. Organize the team around the task to apply the improvement loop in different fields:
-
-- Software development: implement features or algorithms and refine them through testing and feedback.
-- Inference optimization: improve code, configuration, and runtime performance in systems such as Foretoken, SGLang, and vLLM.
-- Scientific research: combine domain literature, data, simulations, and expert review.
+| Guide | Contents |
+| --- | --- |
+| [User Guide](docs/guide.md) | Task authoring, agent backends (`pi`, `codex`, `claude`, `antigravity`), steering a running team, and reading `Work progress` and `report.md` |
+| [CLI Reference](docs/cli.md) | Command synopsis, `list` state tables, startup and logging options, exit codes, and session directory layout |
+| [Custom Workflows](docs/workflows.md) | Designing and registering custom RSI workflows, roles, subflows, and MCP tools |
+| [Example Tasks](tasks/README.md) | Maintained inference optimization tasks ready to run with `--task` |
+| [Contributing](CONTRIBUTING.md) | Editable development setup, pre-commit checks, wheel builds, and pull request guidelines |
 
 ## Contributing
 
-Contributions to ForeRSI are welcome. See the [contribution guide](CONTRIBUTING.md) for local development, validation, and pull requests.
-
-Thank you to all [contributors](https://github.com/shiweijiezero/fore-rsi/graphs/contributors) who help improve ForeRSI through code, documentation, ideas, and feedback.
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for local build prerequisites, verification steps, and pull request conventions, and thank you to all [contributors](https://github.com/shiweijiezero/fore-rsi/graphs/contributors).
 
 ## License
 

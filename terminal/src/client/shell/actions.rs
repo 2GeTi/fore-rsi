@@ -1,6 +1,25 @@
 use super::*;
 
 impl ClientShellState {
+    /// Select the Work progress tab on this client's connection, without changing
+    /// any pane's shared focus or switching the tabs of other attached clients.
+    pub(in crate::client) fn focus_work_progress(&mut self, outcome: &mut ClientShellInput) {
+        let Some(snapshot) = self.snapshot.as_deref() else {
+            return;
+        };
+        let Some(progress) = super::render::sidebar_fore_rsi::progress_pane(snapshot) else {
+            return;
+        };
+        if snapshot.focused_tab_id.as_ref() != Some(&progress.tab_id) {
+            self.push_endpoint_method(
+                crate::api::schema::Method::TabFocus(crate::api::schema::TabTarget {
+                    tab_id: progress.tab_id.clone(),
+                }),
+                outcome,
+            );
+        }
+    }
+
     pub(super) fn record_binding(
         &mut self,
         binding: crate::input::KeybindMatch,
@@ -8,7 +27,7 @@ impl ClientShellState {
     ) {
         match binding {
             crate::input::KeybindMatch::Action(crate::input::KeybindAction::Detach) => {
-                outcome.detach = true;
+                outcome.exit = Some(crate::client::ClientExit::Closed);
             }
             crate::input::KeybindMatch::Action(crate::input::KeybindAction::ToggleSidebar) => {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
@@ -20,6 +39,46 @@ impl ClientShellState {
                 self.persist_chrome_preferences(outcome);
             }
             crate::input::KeybindMatch::Action(action) => {
+                if self.config.fore_rsi {
+                    if matches!(
+                        action,
+                        crate::input::KeybindAction::CloseWorkspace
+                            | crate::input::KeybindAction::CloseTab
+                            | crate::input::KeybindAction::ClosePane
+                    ) {
+                        self.reject_protected_close("", outcome);
+                        return;
+                    }
+                    if matches!(
+                        action,
+                        crate::input::KeybindAction::NewWorkspace
+                            | crate::input::KeybindAction::RenameWorkspace
+                            | crate::input::KeybindAction::NewWorktree
+                            | crate::input::KeybindAction::OpenWorktree
+                            | crate::input::KeybindAction::RemoveWorktree
+                            | crate::input::KeybindAction::NewTab
+                            | crate::input::KeybindAction::RenameTab
+                            | crate::input::KeybindAction::MoveTabPrevious
+                            | crate::input::KeybindAction::MoveTabNext
+                            | crate::input::KeybindAction::SplitVertical
+                            | crate::input::KeybindAction::SplitHorizontal
+                            | crate::input::KeybindAction::SwapPaneLeft
+                            | crate::input::KeybindAction::SwapPaneDown
+                            | crate::input::KeybindAction::SwapPaneUp
+                            | crate::input::KeybindAction::SwapPaneRight
+                            | crate::input::KeybindAction::RenamePane
+                    ) {
+                        self.set_endpoint_error(
+                            if super::render::sidebar_fore_rsi::ui_language_is_chinese() {
+                                "ForeRSI 统一管理会话中的所有窗口。"
+                            } else {
+                                "ForeRSI manages session windows as a whole."
+                            },
+                        );
+                        outcome.repaint = true;
+                        return;
+                    }
+                }
                 if self.workspace_preview_action_blocked()
                     && matches!(
                         action,

@@ -131,6 +131,13 @@ pub fn restart_after_update_guidance(stop_command: &str, attach_command: Option<
 }
 
 pub fn active_restart_after_update_guidance() -> String {
+    if explicit_session_requested() && crate::build_info::FORE_RSI_VERSION.is_some() {
+        let name = active_name().unwrap_or_else(|| DEFAULT_SESSION_NAME.to_string());
+        return restart_after_update_guidance(
+            &format!("fore-rsi stop --session {name}"),
+            Some(&format!("fore-rsi --session {name}")),
+        );
+    }
     if !explicit_session_requested() {
         if let Ok(socket_path) = std::env::var(crate::api::SOCKET_PATH_ENV_VAR) {
             return restart_after_update_guidance(

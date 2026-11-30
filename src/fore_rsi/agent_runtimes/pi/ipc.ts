@@ -12,6 +12,7 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { applyContextWindow } from "./context_window.ts";
 
 type MessageDeliveryMode = "queue" | "steer";
 
@@ -19,48 +20,6 @@ type MessageRequest = {
   message: string;
   mode: MessageDeliveryMode;
 };
-
-async function readMessageRequest(request: IncomingMessage): Promise<MessageRequest> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of request) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-  }
-  const value = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Partial<MessageRequest>;
-  if (
-    typeof value.message !== "string" ||
-    value.message.length === 0 ||
-    (value.mode !== "queue" && value.mode !== "steer")
-  ) {
-    throw new Error("message requests require non-empty message and queue or steer mode");
-  }
-  return { message: value.message, mode: value.mode };
-}
-
-function sendJson(response: ServerResponse, status: number, value: object): void {
-  response.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
-  response.end(JSON.stringify(value));
-}
-
-/** Ask Pi to summarize at the workflow budget while the session is idle. */
-async function compactAtTarget(
-  pi: ExtensionAPI, context: ExtensionContext, targetWindow: number, percent: number,
-): Promise<void> {
-  if (!context.isIdle()) return;
-  const settings = pi.getSettings().compaction;
-  const model = context.model;
-  if (!(settings?.enabled ?? DEFAULT_COMPACTION_SETTINGS.enabled) ||
-      settings?.reserveTokens !== undefined ||
-      (model && settings?.modelOverrides?.[`${model.provider}/${model.id}`]?.reserveTokens !== undefined)) return;
-
-  const usage = context.getContextUsage();
-  if (usage?.tokens == null) return;
-  const target = Math.min(usage.contextWindow, targetWindow) * percent / 100;
-  // Above Pi's own threshold, let its native path own compaction, including failed attempts.
-  if (!(usage.tokens >= target) || usage.tokens > usage.contextWindow - DEFAULT_COMPACTION_SETTINGS.reserveTokens) return;
-
-  // Pi presents the outcome itself. A failed or cancelled summary does not fail the completed turn.
-  await new Promise<void>(resolve => context.compact({ onComplete: () => resolve(), onError: () => resolve() }));
-}
 
 /** Serve state and message control for one Pi session. */
 export default function serveIpc(pi: ExtensionAPI): void {
@@ -75,6 +34,12 @@ export default function serveIpc(pi: ExtensionAPI): void {
   pi.registerFlag(windowFlag, { type: "string", description: "Workflow context window target in tokens" });
   pi.registerFlag(compactPercentFlag, { type: "string", description: "Workflow compaction threshold as a percentage" });
 
+  const selectWindow = (_event: unknown, context: ExtensionContext) => applyContextWindow(pi, context, pi.getFlag(windowFlag));
+  pi.on("session_start", selectWindow);
+  pi.on("model_select", selectWindow);
+  // A session opened before login can acquire its model only when its first turn starts.
+  pi.on("before_agent_start", selectWindow);
+
   let lastCompactionAttempt: string | null | undefined;
   let server: Server | undefined;
   let socketPath: string | undefined;
@@ -84,9 +49,10 @@ export default function serveIpc(pi: ExtensionAPI): void {
   let inputRequired: string | undefined;
   const settledWaiters = new Map<ServerResponse, number>();
 
-  // Let Pi apply the operator's saved trust decision or policy. Where it would ask,
-  // skip project-local resources for this run without recording a decision.
+  // The interactive entry uses Pi's own prompt. Members without an operator skip
+  // undecided project resources without recording a decision in the user's profile.
   pi.on("project_trust", ({ cwd }) => {
+    if (process.env.FORE_RSI_PI_INTERACTIVE_ENTRY === "1") return { trusted: "undecided" };
     const agentDir = getAgentDir();
     if (new ProjectTrustStore(agentDir).get(cwd) !== null ||
         SettingsManager.create(cwd, agentDir, { projectTrusted: false }).getDefaultProjectTrust() !== "ask") {
@@ -127,12 +93,10 @@ export default function serveIpc(pi: ExtensionAPI): void {
   pi.on("agent_settled", async (event, context) => {
     settling = true;
     try {
-      const window = pi.getFlag(windowFlag);
       const percent = pi.getFlag(compactPercentFlag);
       // Wait before publishing settlement so workflow prompts do not race Pi's compaction.
-      if (!event.aborted && typeof window === "string" && typeof percent === "string" &&
-          lastCompactionAttempt !== context.sessionManager.getLeafId()) {
-        await compactAtTarget(pi, context, Number(window), Number(percent));
+      if (!event.aborted && typeof percent === "string" && lastCompactionAttempt !== context.sessionManager.getLeafId()) {
+        await compactAtTarget(pi, context, Number(percent));
       }
     } finally {
       settledSequence++;
@@ -158,6 +122,11 @@ export default function serveIpc(pi: ExtensionAPI): void {
       (typeof configuredSocket !== "string" && !Number.isInteger(port))
     ) return;
 
+    if (server) {
+      const prior = server;
+      server = undefined;
+      await new Promise<void>(resolve => prior.close(() => resolve()));
+    }
     if (typeof configuredSocket === "string") {
       rmSync(configuredSocket, { force: true });
       socketPath = configuredSocket;
@@ -241,4 +210,46 @@ export default function serveIpc(pi: ExtensionAPI): void {
       socketPath = undefined;
     }
   });
+}
+
+async function readMessageRequest(request: IncomingMessage): Promise<MessageRequest> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  const value = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Partial<MessageRequest>;
+  if (
+    typeof value.message !== "string" ||
+    value.message.length === 0 ||
+    (value.mode !== "queue" && value.mode !== "steer")
+  ) {
+    throw new Error("message requests require non-empty message and queue or steer mode");
+  }
+  return { message: value.message, mode: value.mode };
+}
+
+function sendJson(response: ServerResponse, status: number, value: object): void {
+  response.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+  response.end(JSON.stringify(value));
+}
+
+/** Ask Pi to summarize at the workflow budget while the session is idle. */
+async function compactAtTarget(
+  pi: ExtensionAPI, context: ExtensionContext, percent: number,
+): Promise<void> {
+  if (!context.isIdle()) return;
+  const settings = pi.getSettings().compaction;
+  const model = context.model;
+  if (!(settings?.enabled ?? DEFAULT_COMPACTION_SETTINGS.enabled) ||
+      settings?.reserveTokens !== undefined ||
+      (model && settings?.modelOverrides?.[`${model.provider}/${model.id}`]?.reserveTokens !== undefined)) return;
+
+  const usage = context.getContextUsage();
+  if (usage?.tokens == null) return;
+  const target = usage.contextWindow * percent / 100;
+  // Above Pi's own threshold, let its native path own compaction, including failed attempts.
+  if (!(usage.tokens >= target) || usage.tokens > usage.contextWindow - DEFAULT_COMPACTION_SETTINGS.reserveTokens) return;
+
+  // Pi presents the outcome itself. A failed or cancelled summary does not fail the completed turn.
+  await new Promise<void>(resolve => context.compact({ onComplete: () => resolve(), onError: () => resolve() }));
 }

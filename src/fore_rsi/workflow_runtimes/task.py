@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Track task revisions, the elapsed time budget, and the task-wide stop decision."""
+"""Versioned task declarations, monotonic time-budget tracking, and latched stop decisions.
+
+`Task` is the single runtime owner of `<session>/task_revision_<N>.json` and
+`<session>/task_stop.json`. The Coordinator publishes revisions via `publish_task()`,
+subflows subscribe to updates via `wait_for_revision()`, and workflow supervision awaits
+the terminal deadline or Checker-confirmed stop condition via `wait_for_stop()`.
+"""
 
 import asyncio
 import json
@@ -17,16 +23,18 @@ from fore_rsi.workflow_runtimes.agent_scheduler import AgentAllocation
 from fore_rsi.workflow_runtimes.types import RequiredText
 
 TASK_STOP_FILENAME = "task_stop.json"
+TASK_ELAPSED_FILENAME = "task_elapsed.json"
 
 
 class ExperimentResources(BaseModel):
-    """Total measurement budget and the individual resources the team can divide among its members."""
+    """Total measurement budget and independently assignable resource units shared by Experimenters."""
 
     model_config = ConfigDict(extra="allow", strict=True)
     units: dict[RequiredText, RequiredText] = Field(default_factory=dict, description=(
         "Map each independently assignable resource to its scope, using one stable ID per unit across the team. "
-        "Derive units from the machine description, not from team size: eight GPUs on one host give eight "
-        "device slots, not three preassigned environments. Keep shared limits here as part of the total budget. "
+        "Derive units from the authorized capacity, not from team size. For fixed devices use device slots; "
+        "for a shared pool with an explicit concurrency limit use permits for that many concurrent allocations. "
+        "A permit is not a physical lease. Keep availability checks and shared limits in the budget. "
         "If no independent units are known, the team shares one exclusive allocation."
     ))
 
@@ -39,7 +47,7 @@ class Resource(BaseModel):
 
 
 class TaskConstraints(BaseModel):
-    """Task constraints grouped by their purpose."""
+    """Task constraints, resource budgets, whole-task stop conditions, and wall-clock time budget."""
 
     common_constraints: dict[str, object]
     resources: Resource
@@ -47,14 +55,14 @@ class TaskConstraints(BaseModel):
         "User-declared conditions that end the whole task once confirmed with evidence. "
         "Do not include branch-local finish criteria or the time budget."
     ))
-    time_budget: Annotated[FiniteFloat, Field(strict=True, ge=0)] | None = Field(description=(
+    time_budget: Annotated[FiniteFloat, Field(strict=True, gt=0)] | None = Field(description=(
         "Total elapsed seconds from the first accepted task. Revisions do not restart the clock. "
         "Use null for no deadline."
     ))
 
 
 class AgentTeam(BaseModel):
-    """Role allocations and collaboration notes requested for the task's Agent team."""
+    """Role model/quota allocations, Watchdog cadence, and collaboration guidance for the agent team."""
 
     roles: dict[RequiredText, list[AgentAllocation]]
     watchdog_interval_seconds: PositiveInt | None = Field(description=(
@@ -65,7 +73,7 @@ class AgentTeam(BaseModel):
 
 
 class TaskSubmission(BaseModel):
-    """The task parsed by the Coordinator."""
+    """Complete structured task declaration submitted by the Coordinator via `submit_task`."""
 
     # Pydantic validation policy; this is not part of the submitted task payload.
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -81,7 +89,7 @@ class TaskSubmission(BaseModel):
 
 @dataclass(frozen=True)
 class TaskRevision:
-    """One published task and the file that continues to identify it after later submissions."""
+    """Immutable snapshot of one accepted task submission and its persisted JSON file path."""
 
     revision_number: int
     revision_file_path: Path
@@ -90,7 +98,7 @@ class TaskRevision:
 
 @dataclass(frozen=True)
 class TaskStop:
-    """The latched terminal decision applied to a particular task revision."""
+    """Latched task-wide stop decision (`deadline` or `condition`) persisted to `task_stop.json`."""
 
     cause: Literal["deadline", "condition"]
     reason: str
@@ -98,46 +106,84 @@ class TaskStop:
     evidence: str | None = None
 
 
-def read_task_stop(session_directory: Path) -> TaskStop | None:
-    """Read the decision for a session viewer, returning None until a task-wide stop is recorded."""
-    try:
-        contents = (session_directory / TASK_STOP_FILENAME).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-    return TaskStop(**json.loads(contents))
-
-
 class Task:
-    """Own the task's declaration history and terminal decision for one workflow run."""
+    """Own task revision history, elapsed monotonic clock, and terminal stop latching for one session.
 
-    def __init__(self, session_directory: Path) -> None:
-        """Create task history state for one new workflow session."""
+    Task lifecycle:
+        publish_task() [revision 1 starts monotonic clock]
+            --> wait_for_revision() wakes workflow & revision-relay listeners
+            --> publish_task() [revision N updates goal/quotas/time_budget without resetting clock]
+            --> confirm_stop_condition() OR deadline elapsed --> record_stop() (`task_stop.json`)
+            --> close_submissions() --> all `wait_for_revision()` / `wait_for_stop()` callers settle
+    """
+
+    def __init__(self, session_directory: Path, *, auto_start_clock: bool = True) -> None:
+        """Load any saved task revisions, stop latch, and active elapsed runtime from `session_directory`."""
         self.session_directory = session_directory
         self.task_revisions: list[TaskRevision] = []
         self.changed = asyncio.Event()
         self.submissions_closed = False
-        self.started_at: float | None = None
+        self.base_elapsed_seconds = 0.0
+        self.active_since: float | None = None
+        self.auto_start_clock = auto_start_clock
         self.recorded_stop: TaskStop | None = None
+        self.load_persisted_state()
 
-    @property
-    def current_task(self) -> TaskRevision | None:
-        """Return the latest revision submitted during this workflow run."""
-        return self.task_revisions[-1] if self.task_revisions else None
+    # ------------------------------------------------------------------
+    # Core lifecycle operations: publication, observation, and stop latch
+    # ------------------------------------------------------------------
 
-    @property
-    def current_revision_file(self) -> Path:
-        """Return the current task file for a team member starting a new turn."""
-        revision = self.current_task
-        assert revision is not None  # Team execution starts after task acceptance.
-        return revision.revision_file_path.resolve()
+    def publish_task(
+        self,
+        task_submission: TaskSubmission,
+        *,
+        allow_clear_stop: bool = False,
+    ) -> TaskRevision:
+        """Validate intake state, persist a new revision if changed, and wake revision observers.
 
-    def notify_observers(self) -> None:
-        """Wake all observers of the old state; the next change gets a fresh event."""
-        self.changed.set()
-        self.changed = asyncio.Event()
+        Called by the Coordinator's `submit_task` MCP tool inside `role_quota_update`.
+
+        Publication flow:
+            [intake closed]                 --> raise ValueError
+            [time_budget already exhausted] --> raise ValueError with accumulated active seconds
+            [task stopped & !allow_clear]   --> raise ValueError
+            [identical to current & live]   --> return `current_task` (idempotent replay)
+            [first, modified, or unstopped] --> clear `task_stop.json` if needed
+                                            --> write `task_revision_<N>.json`
+                                            --> start active clock (when `auto_start_clock`)
+                                            --> append revision & wake observers
+        """
+        if self.submissions_closed:
+            raise ValueError("This workflow is no longer accepting task submissions.")
+        had_stop = self.recorded_stop is not None
+        if not allow_clear_stop and (reason := self.stop_reason) is not None:
+            raise ValueError(reason)
+        budget = task_submission.constraints.time_budget
+        elapsed = self.elapsed_seconds
+        if budget is not None and elapsed >= budget:
+            raise ValueError(
+                f"Active runtime has already reached {elapsed:.1f}s; increase "
+                f"constraints.time_budget above {elapsed:.1f} or set it to null to continue."
+            )
+        current = self.current_task
+        if current is not None and not had_stop and current.task_submission == task_submission:
+            return current
+        if had_stop:
+            self.clear_stop()
+        revision = self.write_task_revision(len(self.task_revisions) + 1, task_submission)
+        self.task_revisions.append(revision)
+        if self.auto_start_clock:
+            self.start_clock()
+        self.flush_elapsed()
+        self.notify_observers()
+        return revision
 
     async def wait_for_revision(self, after: TaskRevision | None = None) -> TaskRevision | None:
-        """Return the latest revision not yet seen by this listener, or None when intake ends."""
+        """Wait for a revision newer than `after`, returning `None` once intake closes or stop latches.
+
+        Called by `DefaultWorkflow.run_workflow` for initial task acceptance and by
+        `DefaultWorkflow.relay_task_revisions` for subsequent live edits.
+        """
         while not self.submissions_closed and not self.should_stop:
             revision = self.current_task
             if revision is not None and revision is not after:
@@ -145,23 +191,112 @@ class Task:
             await self.changed.wait()
         return None
 
+    async def wait_for_stop(self) -> TaskStop | None:
+        """Block until a stop condition is confirmed, `time_budget` elapses, or intake closes.
+
+        Supervised by `DefaultWorkflow.run_workflow` alongside exploration execution:
+            [loop while intake is open and `stop_decision` is None]
+                +-- `time_budget` set  --> wait on `self.changed` up to remaining deadline
+                +-- `time_budget` null --> wait indefinitely on `self.changed`
+                +-- woken by revision  --> recompute deadline from updated `time_budget`
+                +-- woken by stop / timeout --> `stop_decision` latches `TaskStop` --> return
+                +-- `close_submissions()`   --> return `self.stop_decision` (`None` if completed)
+        """
+        while not self.submissions_closed and (stop := self.stop_decision) is None:
+            changed = self.changed
+            deadline = self.deadline
+            try:
+                async with asyncio.timeout(None if deadline is None else max(0, deadline - monotonic())):
+                    await changed.wait()
+            except TimeoutError:
+                pass  # Re-evaluate `stop_decision` against the latest revision's deadline.
+        return stop if not self.submissions_closed else self.stop_decision
+
+    def confirm_stop_condition(self, revision: TaskRevision, condition: str, reason: str) -> bool:
+        """Latch a Checker-verified stop condition if `revision` is still current and not yet stopped.
+
+        Called by `CheckerAgent.apply_task_stop` after the reviewing branch writes its
+        item outcome to `ExplorationPool`. Returns True iff this call latched the stop.
+        """
+        if (self.should_stop or revision is not self.current_task
+                or condition not in revision.task_submission.constraints.stop_conditions or not reason.strip()):
+            return False
+        self.record_stop(TaskStop("condition", f"Confirmed task stop condition: {condition}", revision.revision_number, reason))
+        return True
+
     def close_submissions(self) -> None:
-        """Close task intake and wake listeners before the workflow drains its workers."""
+        """Pause the active clock, close task intake, and wake pending `wait_for_revision` callers."""
+        self.pause_clock()
         if not self.submissions_closed:
             self.submissions_closed = True
             self.notify_observers()
 
+    def start_clock(self) -> None:
+        """Start or resume accumulating active runtime seconds once a task revision is active."""
+        self.auto_start_clock = True
+        if self.current_task is not None and self.recorded_stop is None and self.active_since is None:
+            self.active_since = monotonic()
+
+    def pause_clock(self) -> None:
+        """Freeze `base_elapsed_seconds`, stop ticking, and persist `task_elapsed.json`."""
+        if self.active_since is not None:
+            self.base_elapsed_seconds = self.elapsed_seconds
+            self.active_since = None
+        self.flush_elapsed()
+
+    def flush_elapsed(self) -> None:
+        """Persist total accumulated active seconds to `<session>/task_elapsed.json`."""
+        if not self.task_revisions:
+            return
+        self.session_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_text(
+            self.session_directory / TASK_ELAPSED_FILENAME,
+            json.dumps({"elapsed_seconds": round(self.elapsed_seconds, 3)}, indent=2) + "\n",
+        )
+
+    def clear_stop(self) -> None:
+        """Clear a latched `TaskStop` and remove `task_stop.json` when resuming with an updated task."""
+        self.recorded_stop = None
+        (self.session_directory / TASK_STOP_FILENAME).unlink(missing_ok=True)
+
+    # ------------------------------------------------------------------
+    # Current revision and deadline/stop inspection properties
+    # ------------------------------------------------------------------
+
+    @property
+    def elapsed_seconds(self) -> float:
+        """Return total active runtime seconds accumulated across runs for this session."""
+        if self.active_since is None:
+            return self.base_elapsed_seconds
+        return self.base_elapsed_seconds + max(0.0, monotonic() - self.active_since)
+
+    @property
+    def current_task(self) -> TaskRevision | None:
+        """Return the latest accepted `TaskRevision`, or `None` before the first submission."""
+        return self.task_revisions[-1] if self.task_revisions else None
+
+    @property
+    def current_revision_file(self) -> Path:
+        """Return the resolved path of the latest `task_revision_<N>.json` for agent prompts."""
+        revision = self.current_task
+        assert revision is not None  # Team prompts are rendered only after revision 1 is published.
+        return revision.revision_file_path.resolve()
+
     @property
     def deadline(self) -> float | None:
+        """Return the monotonic deadline for the active revision's remaining `time_budget`, or `None`."""
         revision = self.current_task
-        if revision is None or (budget := revision.task_submission.constraints.time_budget) is None:
+        if (
+            revision is None
+            or self.active_since is None
+            or (budget := revision.task_submission.constraints.time_budget) is None
+        ):
             return None
-        assert self.started_at is not None
-        return self.started_at + budget
+        return monotonic() + (budget - self.elapsed_seconds)
 
     @property
     def stop_decision(self) -> TaskStop | None:
-        """Return the terminal decision, checking the deadline before any new admission."""
+        """Return the latched `TaskStop`, recording a `deadline` stop first if `deadline` has passed."""
         if self.recorded_stop is None and (deadline := self.deadline) is not None and monotonic() >= deadline:
             revision = self.current_task
             assert revision is not None
@@ -174,69 +309,65 @@ class Task:
 
     @property
     def should_stop(self) -> bool:
-        """Tell callers whether this task may still admit work."""
+        """Return True once a deadline or confirmed stop condition prohibits admitting new work."""
         return self.stop_decision is not None
 
     @property
     def stop_reason(self) -> str | None:
-        """Explain the terminal decision to callers retiring work, if one has been made."""
+        """Return the human-readable stop reason if the task has stopped, or `None` otherwise."""
         stop = self.stop_decision
         return stop.reason if stop is not None else None
 
-    def confirm_stop_condition(self, revision: TaskRevision, condition: str, reason: str) -> bool:
-        """Apply a Checker's evidence only to the current task's exact declared condition."""
-        if (self.should_stop or revision is not self.current_task
-                or condition not in revision.task_submission.constraints.stop_conditions or not reason.strip()):
-            return False
-        self.record_stop(TaskStop("condition", f"Confirmed task stop condition: {condition}", revision.revision_number, reason))
-        return True
+    # ------------------------------------------------------------------
+    # State notification and file persistence helpers
+    # ------------------------------------------------------------------
+
+    def load_persisted_state(self) -> None:
+        """Populate `task_revisions`, `recorded_stop`, and `base_elapsed_seconds` from disk if present."""
+        revision_number = 1
+        while (path := self.session_directory / f"task_revision_{revision_number}.json").is_file():
+            submission = TaskSubmission.model_validate_json(path.read_text(encoding="utf-8"))
+            self.task_revisions.append(TaskRevision(revision_number, path, submission))
+            revision_number += 1
+        self.recorded_stop = read_task_stop(self.session_directory)
+        elapsed_path = self.session_directory / TASK_ELAPSED_FILENAME
+        if elapsed_path.is_file():
+            data = json.loads(elapsed_path.read_text(encoding="utf-8"))
+            elapsed = data.get("elapsed_seconds", 0.0)
+            if isinstance(elapsed, (int, float)) and elapsed > 0:
+                self.base_elapsed_seconds = float(elapsed)
+        if self.auto_start_clock and self.task_revisions and self.recorded_stop is None:
+            self.active_since = monotonic()
 
     def record_stop(self, stop: TaskStop) -> None:
-        """Close admission and preserve the terminal reason for session viewers."""
+        """Latch `stop`, pause the active clock, wake observers, and persist `task_stop.json`."""
         self.recorded_stop = stop
+        self.pause_clock()
         self.notify_observers()
         write_private_text(self.session_directory / TASK_STOP_FILENAME, json.dumps(asdict(stop), indent=2) + "\n")
 
-    async def wait_for_stop(self) -> TaskStop:
-        """Wake the workflow supervisor at the current deadline or when a condition is confirmed."""
-        while (stop := self.stop_decision) is None:
-            changed = self.changed
-            deadline = self.deadline
-            try:
-                async with asyncio.timeout(None if deadline is None else max(0, deadline - monotonic())):
-                    await changed.wait()
-            except TimeoutError:
-                pass  # Re-read the latest deadline and latch its outcome only if it has elapsed.
-        return stop
-
-    def publish_task(self, task_submission: TaskSubmission) -> TaskRevision:
-        """Persist a changed submission, or return the current revision on an identical replay."""
-        if self.submissions_closed:
-            raise ValueError("This workflow is no longer accepting task submissions.")
-        if (reason := self.stop_reason) is not None:
-            raise ValueError(reason)
-        current = self.current_task
-        if current is not None and current.task_submission == task_submission:
-            return current
-        revision = self.write_task_revision(len(self.task_revisions) + 1, task_submission)
-        if self.started_at is None:
-            self.started_at = monotonic()
-        self.task_revisions.append(revision)
-        self.notify_observers()
-        return revision
+    def notify_observers(self) -> None:
+        """Signal all coroutines awaiting `self.changed` and replace the event for future transitions."""
+        self.changed.set()
+        self.changed = asyncio.Event()
 
     def write_task_revision(
         self, revision_number: int, task_submission: TaskSubmission
     ) -> TaskRevision:
-        """Write one TaskRevision file for this workflow session."""
-        self.session_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        """Write `<session>/task_revision_<revision_number>.json` and return its `TaskRevision` descriptor."""
         destination = self.session_directory / f"task_revision_{revision_number}.json"
-        destination.write_text(
-            task_submission.model_dump_json(indent=2) + "\n",
-            encoding="utf-8",
-        )
+        write_private_text(destination, task_submission.model_dump_json(indent=2) + "\n")
         return TaskRevision(
             revision_number=revision_number,
             revision_file_path=destination,
             task_submission=task_submission,
         )
+
+
+def read_task_stop(session_directory: Path) -> TaskStop | None:
+    """Load `<session>/task_stop.json` for read-only viewers (`WorkProgressApp`), or `None` if absent."""
+    try:
+        contents = (session_directory / TASK_STOP_FILENAME).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    return TaskStop(**json.loads(contents))

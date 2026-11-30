@@ -1,5 +1,7 @@
 # SGLang throughput optimization
 
+English | [简体中文](sglang-throughput_zh.md)
+
 ## Task requirements
 
 - Target model: `Qwen/Qwen3.5-35B-A3B`. [Fixed]
@@ -24,7 +26,7 @@
 - Size each experiment for its hypothesis. For example, probe a batching change at C16 with a small, fixed random sample and a matching control. Report that scope, then expand to both target concurrencies for a final performance claim. Use StudyChat for multi-turn hypotheses and final review, and GSM8K when a change needs additional answer-quality evidence. Reuse results obtained under matching conditions.
 - Match datasets, request ranges, random seeds, concurrency, and sampling settings between a candidate and its controls. Keep additional diagnostics separate from the specified workloads.
 - Report aggregate output tokens/s and mean TPOT (ms/token) separately for C1, C16, and each workload. Include failures and regressions; do not combine the groups into a weighted score.
-- Preserve the first measured configuration as the original comparison. Record each candidate's actual parent and report changes against both the original comparison and that parent.
+- Show gains against the original baseline under the same workload and metric. Record all direct parents and retain the raw values and sources of any measured parent controls.
 
 ## Shared task configuration
 

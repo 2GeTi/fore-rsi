@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Publish the report file written by the Watchdog for its current review."""
+"""MCP tool handler publishing the Watchdog's completed Markdown review report."""
 
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -21,6 +21,7 @@ async def submit_watchdog_report(report_path: RequiredText, *, watchdog: "Watchd
     Send any actionable reminders directly with send_team_message; they are not part of this submission.
     """
     watchdog.require_tool_submission(submit_watchdog_report.__name__)
+    # Verifies `report_path` is a non-empty `.md` file under `watchdog.review_directory` and updates `published.json`.
     try:
         path = watchdog.reports.publish(Path(report_path), watchdog.review_directory)
     except (OSError, ValueError) as error:

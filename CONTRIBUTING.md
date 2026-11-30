@@ -2,27 +2,46 @@
 
 English | [简体中文](CONTRIBUTING_zh.md)
 
-## Local development
+Thank you for contributing code, workflows, documentation, or bug reports to ForeRSI. This guide covers local development setup, package boundaries, validation checks, distribution builds, and pull request conventions.
 
-Install [Rustup](https://rustup.rs/) and the platform's C/C++ build tools, then install in editable mode from the repository root:
+## Development Setup
+
+Source builds compile the built-in Rust terminal under `terminal/` and bundle it as package data alongside the Python source. Install [uv](https://docs.astral.sh/uv/), [Rustup](https://rustup.rs/), and your platform's C/C++ build toolchain, then install ForeRSI in editable mode from the repository root:
 
 ```bash
 uv tool install --python 3.13 -e .
 ```
 
-Changes under `src/` are used by the `fore-rsi` command without activating a virtual environment. Other installation options are in the [README](README.md#install).
+Edits to Python modules under `src/fore_rsi/` take effect immediately on `fore-rsi` commands without activating a virtual environment. Re-run `uv tool install --python 3.13 --reinstall -e .` whenever `pyproject.toml`, `setup.py`, or Rust files under `terminal/` change. Additional installation options, including virtual-environment `pip install -e .` workflows, are covered in [README.md](README.md#install).
 
-To change how a team carries out a task, start in [rsi_workflows/](src/fore_rsi/rsi_workflows/). Its `__init__.py` registers the built-in workflows by CLI name. [workflow_runtimes/](src/fore_rsi/workflow_runtimes/) owns shared agent lifecycles, scheduling and task records; [agent_runtimes/](src/fore_rsi/agent_runtimes/) integrates the native agent CLIs.
+## Repository Layout
 
-Use `from loguru import logger` for Python diagnostics. Keep command results and parse-time usage errors on their CLI streams. Configure [logging.py](src/fore_rsi/logging.py) from the application entry point; Loguru closes synchronous sinks at process exit. Independently launched processes use separate log files. Conversations and experiment results stay with their respective recording modules.
+| Path | Responsibility |
+| --- | --- |
+| `src/fore_rsi/__init__.py` | Lazy-loaded public SDK exports (`BaseWorkflow`, `BaseAgent`, `DefaultWorkflow`, `Workgroup`, `Workgroups`, `AgentScheduler`, `ExpectedToolCalls`, `register_agent_tool`, and configuration/state types). |
+| `src/fore_rsi/cli/`, `main.py` | Command-line option parsing, validation, and top-level command dispatch. |
+| `src/fore_rsi/sessions/` | Detached workflow host startup and resume/standby orchestration (`host.py`), per-session locks, and SQLite-backed session storage bindings (`manager.py`: `list`, `stop`, `delete`). |
+| `src/fore_rsi/workflow_runtimes/` | Workflow-neutral runtime primitives: `BaseWorkflow`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`, `Task`, `ExplorationPool`, `ExperimentReport`, and `WatchdogReports`. |
+| `src/fore_rsi/rsi_workflows/` | Workflow resolution (`fore_rsi.workflows` entry points and `module:ClassName` targets) and the built-in `default` workflow (`DefaultWorkflow`, roles, Jinja2 prompts, and subflows). See [docs/workflows.md](docs/workflows.md) for the architecture and extension API. |
+| `src/fore_rsi/agent_runtimes/` | Native agent CLI adapters (`pi`, `codex`, `claude_code`, `antigravity`), installation and authentication checks, and the loopback MCP tool host ([tool_mcp.py](src/fore_rsi/agent_runtimes/tool_mcp.py), `tool_stdio.py`). |
+| `src/fore_rsi/reporting/` | Live `report.md` generation, baseline comparison tables, CSV exports, and Matplotlib progress charts. |
+| `src/fore_rsi/ui/tui/` | Terminal workspace orchestration and the Textual `Work progress` lineage and Watchdog viewer. |
+| `terminal/` | Built-in Rust terminal multiplexer and workspace server (`terminal/vendor/` contains vendored upstream crates and patches). |
+| `docs/`, `tasks/` | User and developer guides (`guide`, `cli`, `workflows`, `code-style`, `ci-cd`) and maintained task examples. |
 
-The CLI reads the installed version through `importlib.metadata`; [pyproject.toml](pyproject.toml) is the source for package version metadata.
+## Code and Documentation Conventions
 
-Keep English and Chinese documentation aligned. Update commands, examples, and configuration fields together. Keep credentials, private infrastructure details, and local runtime data outside the repository.
+Follow [docs/code-style.md](docs/code-style.md) for full module layout, core-logic-first ordering, function docstring, ASCII workflow diagram, and documentation rules:
 
-## Pre-commit
+- Structure and comments: Keep only top-level entry points at `src/fore_rsi/` and group subsystem files into cohesive subpackages. Place primary classes and main orchestration methods at the top of each file and class ahead of helpers, document every public function and stage-owning helper clearly, and include ASCII flow diagrams (`-->`, `+--`, `+->`) on multi-stage workflow, subflow, and lifecycle functions.
+- Diagnostics and output streams: Use `from loguru import logger` for Python diagnostics. Application entry points configure sinks through [src/fore_rsi/logging.py](src/fore_rsi/logging.py); Loguru closes synchronous sinks at process exit, and independent processes write to separate log files. Keep explicit command outputs (such as `fore-rsi list` tables) on stdout, usage errors on stderr, and agent transcripts or experiment outputs in their respective session stores.
+- Version metadata: [pyproject.toml](pyproject.toml) is the single source of truth for the package version. The CLI reads the installed version via `importlib.metadata`, and [setup.py](setup.py) passes `FORE_RSI_VERSION` to the Cargo build.
+- Bilingual documentation: Update English and Simplified Chinese documentation together (`README.md` and `README_zh.md`, `CONTRIBUTING.md` and `CONTRIBUTING_zh.md`, `docs/*.md` and `docs/*_zh.md`). Organize content for final-state readers with headings, paragraphs, lists, code blocks, and tables; do not use bold emphasis or defensive caveat piling. Write natural technical prose in each language while keeping commands, flags, API symbols, and file paths aligned.
+- Repository hygiene: Keep credentials, API keys, private hostnames, personal absolute paths, and local runtime artifacts (`cache/`, `build/`, `dist/`) out of Git history.
 
-Install pre-commit with uv, enable the repository hooks, and run the complete check before submitting changes:
+## Pre-commit and Verification
+
+Install `pre-commit` with `uv`, enable the Git hook, and run the full suite across all tracked files before opening a pull request:
 
 ```bash
 uv tool install pre-commit
@@ -30,31 +49,34 @@ pre-commit install
 pre-commit run --all-files
 ```
 
-The hooks run repository hygiene checks, Python syntax validation, terminal formatting, and strict terminal Clippy.
+The configured hooks check whitespace and structured files (YAML, JSON, TOML), detect private keys and merge conflicts, lint GitHub Actions workflows with `actionlint`, compile and lint Python sources (`python -I -m compileall -q src scripts terminal/scripts` and `ruff check`), and run `cargo fmt --check` and strict `cargo clippy` (`-D warnings`) against `terminal/Cargo.toml`.
 
-## Verify changes
+Verify the installed CLI entry points and exercise the commands or workflows affected by your change:
 
 ```bash
 fore-rsi --help
 fore-rsi --version
+python scripts/verify_e2e.py
 ```
 
-Exercise the affected command paths and record the commands and actual results. See the [CLI reference](docs/cli.md) for available options.
+Record the exact verification commands and observed outcomes in your pull request description. Available flags and session subcommands are documented in [docs/cli.md](docs/cli.md), and the end-to-end testing, CI, and CD architecture is documented in [docs/ci-cd.md](docs/ci-cd.md).
 
-## Build distributions
+## Build Distributions
 
-Build the source archive and platform wheel from the repository root:
+Build the source distribution (`.tar.gz`) and platform wheel (`.whl`) from the repository root:
 
 ```bash
 uv build
 ```
 
-Both are written to `dist/`. The wheel includes the compiled terminal; the source archive includes the inputs needed to rebuild it. Install the resulting wheel in a clean environment and verify it outside the source checkout before publishing.
+Artifacts are written to `dist/`. The platform wheel bundles the compiled `fore-rsi-terminal` executable and runtime assets; the source archive includes the Python and Rust inputs needed to rebuild from source. Before cutting a release, install the built wheel in a clean environment outside the source checkout and verify session startup and teardown.
 
-## Pull requests
+## Pull Requests
 
-Keep changes focused and explain the problem, resulting behavior, and validation. Discuss major interface or responsibility changes with the maintainers first.
+Active development happens on the `develop` branch. Base feature, bugfix, refactor, and documentation pull requests on `develop` unless maintainers ask for a release-branch target.
 
-Use a short English PR title beginning with a tag such as `[Bugfix]`, `[Feature]`, `[Refactor]`, or `[Docs]`. Write commit messages in English.
+- Keep each pull request focused on one clear responsibility. Open an issue first to align on design before changing public SDK contracts, CLI flags, session storage schemas, or role lifecycles.
+- Use a short English pull request title starting with a category tag such as `[Feature]`, `[Bugfix]`, `[Refactor]`, or `[Docs]`, and write commit messages in English.
+- Include the problem context, resulting behavior, and actual validation commands run.
 
-Contributions are distributed under the [Apache License 2.0](LICENSE).
+Contributions to ForeRSI are licensed under the [Apache License 2.0](LICENSE).

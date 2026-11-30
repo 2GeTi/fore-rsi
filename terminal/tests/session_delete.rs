@@ -46,7 +46,7 @@ impl SessionConfig {
     }
 
     fn delete(&self, name: &str) -> Output {
-        Command::new(env!("CARGO_BIN_EXE__terminal"))
+        Command::new(env!("CARGO_BIN_EXE_fore-rsi-terminal"))
             .args(["session", "delete", name, "--json"])
             .env("XDG_CONFIG_HOME", &self.root)
             .env_remove("HERDR_SESSION")

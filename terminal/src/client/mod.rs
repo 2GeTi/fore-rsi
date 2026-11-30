@@ -57,7 +57,7 @@ use transport::*;
 
 #[cfg(test)]
 pub(crate) use shell::{ClientShellConfig, ClientShellState};
-pub(crate) use startup::init_logging;
+pub(crate) use startup::{init_logging, run_fore_rsi_client};
 pub use startup::{run_client, run_terminal_attach};
 pub use terminal_sessions::{run_terminal_session_control, run_terminal_session_observe};
 
@@ -173,11 +173,24 @@ fn negotiated_surface_decoder(
     (reuse || delta || scroll).then(|| protocol::surface_reuse::Decoder::new(delta, scroll))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForeRsiClientView {
+    Current,
+    Progress,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientExit {
+    Closed,
+    StopSession,
+}
+
 fn run_client_with_mode(
     attach_request: Option<(String, bool)>,
     attach_escape: Option<AttachEscapeState>,
+    fore_rsi_mode: Option<(ForeRsiClientView, bool)>,
     log_message: &'static str,
-) -> io::Result<()> {
+) -> io::Result<ClientExit> {
     // Register termination before entering raw mode so a foreground owner can
     // close the client during initialization and still restore its terminal.
     let should_quit = Arc::new(AtomicBool::new(false));
@@ -203,12 +216,17 @@ fn run_client_with_mode(
         } else {
             crate::config::config_diagnostic_summary(&loaded_config.diagnostics)
         };
+    let fore_rsi_view = fore_rsi_mode.map(|(view, _)| view);
     let shell_config = client_rendered_shell.then(|| {
-        shell::ClientShellConfig::from_config(&loaded_config.config)
+        let mut config = shell::ClientShellConfig::from_config(&loaded_config.config)
             .with_startup_config_diagnostic(startup_config_diagnostic)
             .with_startup_onboarding(loaded_config.config.should_show_onboarding())
             .with_keybinding_source(keybinding_source)
-            .with_process_endpoint_preferences(&socket_path)
+            .with_process_endpoint_preferences(&socket_path);
+        config.fore_rsi = fore_rsi_mode.is_some();
+        config.fore_rsi_confirm_stop = fore_rsi_mode.is_some_and(|(_, confirm)| confirm);
+        config.fore_rsi_progress = fore_rsi_view == Some(ForeRsiClientView::Progress);
+        config
     });
     let mouse_capture = loaded_config.config.ui.mouse_capture;
     let mouse_scroll_lines = loaded_config.config.ui.mouse_scroll_lines();
@@ -236,19 +254,22 @@ fn run_client_with_mode(
         endpoint_keybindings,
         remote_image_paste_key,
         shell_config,
+        fore_rsi_view,
     };
 
     crate::logging::startup("client");
     info!(path = %socket_path.display(), "{log_message}");
 
-    let endpoint_catalog = if client_rendered_shell && !is_remote_client_process() {
-        endpoint::EndpointCatalog::load().unwrap_or_else(|error| {
-            warn!(%error, "saved SSH endpoint catalog is unavailable");
+    // A ForeRSI client represents one Python-owned local session, not a machine picker.
+    let endpoint_catalog =
+        if fore_rsi_view.is_none() && client_rendered_shell && !is_remote_client_process() {
+            endpoint::EndpointCatalog::load().unwrap_or_else(|error| {
+                warn!(%error, "saved SSH endpoint catalog is unavailable");
+                endpoint::EndpointCatalog::default()
+            })
+        } else {
             endpoint::EndpointCatalog::default()
-        })
-    } else {
-        endpoint::EndpointCatalog::default()
-    };
+        };
     let federated = endpoint_catalog.has_enabled_ssh();
 
     let initial_stream = match crate::ipc::connect_local_stream(&socket_path) {
@@ -375,30 +396,33 @@ fn run_client_with_mode(
     // Restore the terminal before printing any final status message.
     let terminal_restore_failed = terminal_guard.restore().is_err();
 
-    if let Err(err) = result {
-        let _ = writeln!(io::stderr(), "herdr: {err}");
-        rt.shutdown_timeout(Duration::from_millis(100));
-        crate::logging::shutdown("client");
+    let exit = match result {
+        Ok(exit) => exit,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "herdr: {err}");
+            rt.shutdown_timeout(Duration::from_millis(100));
+            crate::logging::shutdown("client");
 
-        let detached = matches!(
-            &err,
-            ClientError::ServerShutdown {
-                reason: Some(reason)
-            } if reason == "detached"
-        );
-        let connection_lost_during_terminal_hangup =
-            terminal_restore_failed && matches!(&err, ClientError::ConnectionLost(_));
-        if detached || connection_lost_during_terminal_hangup {
-            return Ok(());
+            let detached = matches!(
+                &err,
+                ClientError::ServerShutdown {
+                    reason: Some(reason)
+                } if reason == "detached"
+            );
+            let connection_lost_during_terminal_hangup =
+                terminal_restore_failed && matches!(&err, ClientError::ConnectionLost(_));
+            if detached || connection_lost_during_terminal_hangup {
+                return Ok(ClientExit::Closed);
+            }
+
+            tracing::error!(%err, "terminal client failed");
+            std::process::exit(1);
         }
-
-        tracing::error!(%err, "terminal client failed");
-        std::process::exit(1);
-    }
+    };
 
     rt.shutdown_timeout(Duration::from_millis(100));
     crate::logging::shutdown("client");
-    Ok(())
+    Ok(exit)
 }
 
 // This guards server-supplied paths only. Client-owned temporary files generated
@@ -445,7 +469,7 @@ async fn run_client_loop(
     mut config: ClientLoopConfig,
     attach_escape: Option<AttachEscapeState>,
     _terminal_guard: &TerminalGuard,
-) -> Result<(), ClientError> {
+) -> Result<ClientExit, ClientError> {
     #[cfg(windows)]
     let _ = config.mouse_scroll_lines;
     let draw_host_cursor = attach_escape.is_none() && should_draw_host_cursor(config.host_cursor);
@@ -663,9 +687,10 @@ async fn run_client_loop(
     let mut pending_activation: Option<endpoint::PendingEndpointActivation> = None;
     let mut scheduled_activation = None;
     let mut pending_catalog: Option<Result<Vec<endpoint::SavedSshEndpoint>, String>> = None;
-    if state.shell.is_some() && !is_remote_client && state.attach_escape.is_none() {
+    if config.fore_rsi_view.is_none() && state.shell.is_some() && !is_remote_client {
         catalog_reload::watch_profiles(event_tx.clone(), should_quit.clone());
     }
+    let mut focus_progress_on_attach = config.fore_rsi_view == Some(ForeRsiClientView::Progress);
 
     // This (foreground) client owns the prefix ASCII input-source switch
     // (implemented on macOS and Windows; a no-op on other platforms).
@@ -673,7 +698,6 @@ async fn run_client_loop(
 
     // Main event loop.
     let mut client_timer = timer::ClientLoopTimer::new();
-    let mut next_language_refresh = std::time::Instant::now() + Duration::from_secs(1);
     let mut power_monitor = crate::platform::HostPowerMonitor::start(
         state.shell.is_some() && !is_remote_client && state.attach_escape.is_none(),
     );
@@ -930,7 +954,7 @@ async fn run_client_loop(
                             .flatten();
                         (outcome, frame)
                     };
-                    if finish_client_shell_input(
+                    if let Some(exit) = finish_client_shell_input(
                         &mut state,
                         outcome,
                         frame,
@@ -940,7 +964,7 @@ async fn run_client_loop(
                         &mut prefix_input_source,
                         &mut scheduled_activation,
                     )? {
-                        return Ok(());
+                        return Ok(exit);
                     }
                     continue;
                 }
@@ -984,7 +1008,7 @@ async fn run_client_loop(
                         }
                         AttachInputAction::Detach => {
                             let _ = write_to_server(&mut write_stream, &ClientMessage::Detach);
-                            return Ok(());
+                            return Ok(ClientExit::Closed);
                         }
                         AttachInputAction::None => continue,
                     }
@@ -1123,7 +1147,7 @@ async fn run_client_loop(
                             .flatten();
                         (outcome, frame)
                     };
-                    if finish_client_shell_input(
+                    if let Some(exit) = finish_client_shell_input(
                         &mut state,
                         outcome,
                         frame,
@@ -1133,7 +1157,7 @@ async fn run_client_loop(
                         &mut prefix_input_source,
                         &mut scheduled_activation,
                     )? {
-                        return Ok(());
+                        return Ok(exit);
                     }
                     continue;
                 }
@@ -1232,7 +1256,7 @@ async fn run_client_loop(
                             .flatten();
                         (outcome, frame)
                     };
-                    if finish_client_shell_input(
+                    if let Some(exit) = finish_client_shell_input(
                         &mut state,
                         outcome,
                         frame,
@@ -1242,7 +1266,7 @@ async fn run_client_loop(
                         &mut prefix_input_source,
                         &mut scheduled_activation,
                     )? {
-                        return Ok(());
+                        return Ok(exit);
                     }
                     continue;
                 }
@@ -1259,7 +1283,7 @@ async fn run_client_loop(
                         .repaint
                         .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
                         .flatten();
-                    if finish_client_shell_input(
+                    if let Some(exit) = finish_client_shell_input(
                         &mut state,
                         outcome,
                         frame,
@@ -1269,14 +1293,14 @@ async fn run_client_loop(
                         &mut prefix_input_source,
                         &mut scheduled_activation,
                     )? {
-                        return Ok(());
+                        return Ok(exit);
                     }
                 }
             }
             ClientLoopEvent::TerminalUnavailable(err) => {
                 info!(err = %err, "client terminal unavailable; detaching");
                 let _ = write_to_server(&mut write_stream, &ClientMessage::Detach);
-                return Ok(());
+                return Ok(ClientExit::Closed);
             }
             ClientLoopEvent::Resize(
                 new_cols,
@@ -1801,6 +1825,11 @@ async fn run_client_loop(
                         unreachable!("retirements are handled before presentation gating")
                     }
                     ServerMessage::ServerShutdown { reason } => {
+                        if config.fore_rsi_view.is_some()
+                            && reason.as_deref() == Some("server is shutting down")
+                        {
+                            return Ok(ClientExit::Closed);
+                        }
                         if !federated && endpoint_id.is_local() {
                             return Err(ClientError::ServerShutdown { reason });
                         }
@@ -1992,7 +2021,7 @@ async fn run_client_loop(
                                     .flatten();
                                 (outcome, frame)
                             };
-                            if finish_client_shell_input(
+                            if let Some(exit) = finish_client_shell_input(
                                 &mut state,
                                 outcome,
                                 frame,
@@ -2002,7 +2031,7 @@ async fn run_client_loop(
                                 &mut prefix_input_source,
                                 &mut scheduled_activation,
                             )? {
-                                return Ok(());
+                                return Ok(exit);
                             }
                         }
                     }
@@ -2201,6 +2230,24 @@ async fn run_client_loop(
                         }
                         write_stream.mark_ready(&endpoint_id, generation);
                         supervisors.mark_ready(&endpoint_id, generation, now);
+                        if endpoint_id.is_local() && std::mem::take(&mut focus_progress_on_attach) {
+                            let mut outcome = shell::ClientShellInput::default();
+                            if let Some(shell) = state.shell.as_mut() {
+                                shell.focus_work_progress(&mut outcome);
+                            }
+                            if let Some(exit) = finish_client_shell_input(
+                                &mut state,
+                                outcome,
+                                None,
+                                &mut write_stream,
+                                &mut pending_activation,
+                                &mut endpoint_commands,
+                                &mut prefix_input_source,
+                                &mut scheduled_activation,
+                            )? {
+                                return Ok(exit);
+                            }
+                        }
                         if endpoint_id.is_local() {
                             if let Some(event) =
                                 take_ready_local_activation(&mut state, &write_stream)
@@ -2333,10 +2380,6 @@ async fn run_client_loop(
                     let (effects, outcome, frame) = {
                         let shell = state.shell.as_mut().expect("checked shell mode");
                         let mut outcome = shell.tick_selection_autoscroll(now);
-                        if now >= next_language_refresh {
-                            next_language_refresh = now + Duration::from_secs(1);
-                            outcome.repaint |= shell.reload_sidebar_language();
-                        }
                         for expired in expired_endpoints {
                             if !shell.endpoint_is_active(&expired.endpoint_id) {
                                 continue;
@@ -2353,7 +2396,8 @@ async fn run_client_loop(
                         outcome.repaint |= notification_repaint
                             | shell.tick_copy_feedback(now)
                             | shell.tick_workspace_highlight(now)
-                            | shell.tick_endpoint_error(now);
+                            | shell.tick_endpoint_error(now)
+                            | shell.tick_fore_rsi_stop_arm(now);
                         let frame = outcome
                             .repaint
                             .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
@@ -2366,7 +2410,7 @@ async fn run_client_loop(
                         #[cfg(windows)]
                         &event_tx,
                     );
-                    if finish_client_shell_input(
+                    if let Some(exit) = finish_client_shell_input(
                         &mut state,
                         outcome,
                         frame,
@@ -2376,19 +2420,19 @@ async fn run_client_loop(
                         &mut prefix_input_source,
                         &mut scheduled_activation,
                     )? {
-                        return Ok(());
+                        return Ok(exit);
                     }
                 }
             }
         }
     }
 
-    // Clean exit (Ctrl+C). Send Detach before closing.
+    // External client termination detaches; only the ForeRSI UI chord requests a stop.
     let detach = ClientMessage::Detach;
     let _ = write_to_server(&mut write_stream, &detach);
     let _ = io::stdout().flush();
 
-    Ok(())
+    Ok(ClientExit::Closed)
 }
 
 #[cfg(test)]

@@ -1,34 +1,73 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Run one workflow member in the Codex terminal lifecycle."""
+"""Codex CLI runtime adapter coordinating a member-local `app-server` and attached TUI pane."""
 
+import asyncio
 import json
 import os
 from collections.abc import Sequence
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 from typing import Self
-from uuid import UUID
+from uuid import uuid4
 
+from websockets.exceptions import WebSocketException
+
+from fore_rsi.agent_runtimes.authentication import (
+    CANCELLED_SIGN_IN,
+    prompt_login_choice,
+    prompt_secret,
+    run_interactive_login,
+)
 from fore_rsi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
+    RuntimeForkSource,
 )
-from fore_rsi.agent_runtimes.codex.app_server import CodexAppServer
-from fore_rsi.agent_runtimes.codex.record_file import (
-    prepare_codex_profile,
-    thread_record_files,
+from fore_rsi.agent_runtimes.codex.app_server import CodexAppServer, CodexAppServerError
+from fore_rsi.agent_runtimes.codex.threads import (
+    CodexThread,
+    member_thread_id,
+    open_thread_index,
 )
-from fore_rsi.agent_runtimes.installation import get_or_install_cli
+from fore_rsi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
 from fore_rsi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from fore_rsi.config import AgentConfig
-from fore_rsi.utils.paths import write_private_text
 
 
 class CodexAgentRuntime(AgentRuntime):
-    """Open Codex in a workflow pane and retain each member's thread separately."""
+    """Run one workflow member against a private `codex app-server` with an attached TUI pane.
+
+    ForeRSI spawns a dedicated authenticated loopback `codex app-server` per active member so
+    MCP role tools, developer instructions, and turn events stay isolated to that member. Once
+    the thread is created (or resumed/forked) and named on the server, the visible pane attaches
+    via `codex --remote <ws_url> resume <thread_id>`.
+
+    Member startup & turn lifecycle:
+        start()
+            --> launch `CodexAppServer` with `-c mcp_servers.fore_rsi.*` and developer instructions
+            --> AgentRuntime.start():
+                +-- fresh / resume --> open_conversation() --> server.open_member()
+                +-- fork_source    --> fork_from(seed)     --> server.open_member(seed_id=...)
+                --> register thread in SQLite index & set thread name (materializes rollout file)
+                --> attach TUI pane (`codex --remote ... resume <thread_id>`)
+        send_message(mode) --> register_input(client_id) --> `thread/queue/add` or `turn/start`
+        wait_for_settle()  --> wait until `CodexAppServer` clears all `pending_inputs`
+    """
 
     harness_name = "codex"
+    NON_INTERACTIVE_SETTINGS = (
+        "-c",
+        "features.default_mode_request_user_input=false",
+        "-c",
+        "features.send_message_to_user_async=false",
+        "-c",
+        "tools.experimental_request_user_input.enabled=false",
+        "-c",
+        "include_collaboration_mode_instructions=false",
+    )
 
     def __init__(
         self,
@@ -40,7 +79,7 @@ class CodexAgentRuntime(AgentRuntime):
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
     ) -> None:
-        """Create a Codex runtime with serialized message delivery."""
+        """Initialize empty `app_server` and `thread` handles for this workflow member."""
         super().__init__(
             agent_config,
             workflow_directory,
@@ -50,107 +89,21 @@ class CodexAgentRuntime(AgentRuntime):
             tools=tools,
         )
         self.app_server: CodexAppServer | None = None
+        self.thread: CodexThread | None = None
 
-    async def start(
-        self, workspace_id: str, *, initial_state: str, is_entry: bool = False, interactive_entry: bool = False,
-        system_prompt: str | None = None, fork_source: Self | None = None,
-    ) -> None:
-        """Start the member-local app-server before opening its native TUI."""
-        if self.app_server is not None:
-            raise RuntimeError("This runtime already owns a Codex app-server.")
-        profile = self.profile_directory()
-        prepare_codex_profile(profile, self.harness_directory)
-        server = CodexAppServer(profile)
-        server.thread_id = self.codex_thread()
-        self.app_server = server
-        settings = ["-c", f"sqlite_home={json.dumps(str(profile))}", *self.tool_mcp_args()]
-        if system_prompt is not None:
-            settings.extend(["-c", f"developer_instructions={json.dumps(system_prompt)}"])
-        try:
-            await server.start(await self.ensure_installed(), settings)
-            await super().start(
-                workspace_id, initial_state=initial_state, is_entry=is_entry, interactive_entry=interactive_entry,
-                system_prompt=system_prompt, fork_source=fork_source,
-            )
-        except BaseException:
-            await server.close()
-            self.app_server = None
-            raise
-
-    async def open_conversation(self, *, seed_id: str | None = None) -> None:
-        """Open the configured native thread and bind its UUID before the visible client joins."""
-        server = self.app_server
-        assert server is not None
-        thread_id = await server.open_member(
-            self.session_display_name, seed_id=seed_id, model=self.agent_config.model, effort=self.agent_config.effort,
-        )
-        write_private_text(self.get_agent_file_path(".id"), thread_id + "\n")
-
-    async def fork_from(self, seed: Self) -> None:
-        """Fork the seed's saved thread on the child's app-server without taking over the seed's terminal."""
-        if self.harness_directory.resolve() != seed.harness_directory.resolve():
-            raise ValueError("Codex fork requires a seed in the same workflow rollout store.")
-        if seed.app_server is not None and (not seed.retained_for_fork or seed.app_server.pending_inputs):
-            raise RuntimeError("Finish the Codex seed's pending turns before forking its thread.")
-        server = self.app_server
-        assert server is not None
-        if server.thread_id is not None or self.get_agent_file_path(".id").exists():
-            raise FileExistsError(f"Codex member {self.workgroup_name}/{self.agent_name} already has a thread.")
-        seed_id = seed.codex_thread()
-        if seed_id is None:
-            raise RuntimeError(f"Codex seed {seed.workgroup_name}/{seed.agent_name} has no saved conversation.")
-        await self.open_conversation(seed_id=seed_id)
-
-    async def send_message(
-        self,
-        message: str,
-        mode: MessageDeliveryMode = "queue",
-    ) -> None:
-        """Submit a Codex queue or steer message through the app-server control channel."""
-        if mode not in {"queue", "steer"}:
-            raise ValueError(f"Unsupported Codex message delivery mode: {mode!r}")
-        server = self.app_server
-        if server is None:
-            raise RuntimeError("Start the Codex member before sending a message.")
-        # An older turn can finish while this input waits for the lock or the pane check.
-        async with server.register_input() as client_id, self.message_lock:
-            if await self.get_agent() is None:
-                raise RuntimeError("The Codex member is no longer running.")
-            await server.submit_message(client_id, message, mode)
-
-    async def wait_for_settle(self) -> None:
-        """Wait for app-server to report completion of the member's submitted inputs."""
-        if self.app_server is None:
-            raise RuntimeError("Submit a Codex message before waiting for settle.")
-        await self.app_server.wait_for_settle()
-
-    async def close(self) -> None:
-        """Stop Codex, release the pane, and retain the Codex thread UUID."""
-        try:
-            await super().close()
-        finally:
-            if self.app_server is not None:
-                await self.app_server.close()
-                self.app_server = None
+    # -------------------------------------------------------------------------
+    # Pre-session CLI installation and interactive authentication
+    # -------------------------------------------------------------------------
 
     @classmethod
     async def ensure_installed(cls) -> Path:
-        """Return Codex's launcher for startup callers, installing it when missing."""
-        if "CODEX_INSTALL_DIR" in os.environ:
-            bin_directory = Path(os.environ["CODEX_INSTALL_DIR"])
-        elif os.name == "nt":
-            bin_directory = (
-                Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-                / "Programs"
-                / "OpenAI"
-                / "Codex"
-                / "bin"
-            )
-        else:
-            bin_directory = Path.home() / ".local" / "bin"
+        """Locate the `codex` binary on `PATH` or in its user install directory, installing if missing.
+
+        Called by `sessions.host`, `AgentRuntime.start()`, and `remove_workflow_storage()`.
+        """
         return await get_or_install_cli(
             cls.harness_name,
-            bin_directory / ("codex.exe" if os.name == "nt" else "codex"),
+            cls.default_bin_directory() / ("codex.exe" if os.name == "nt" else "codex"),
             (
                 "https://chatgpt.com/codex/install.ps1"
                 if os.name == "nt"
@@ -159,48 +112,390 @@ class CodexAgentRuntime(AgentRuntime):
             environment={"CODEX_NON_INTERACTIVE": "1"},
         )
 
+    @classmethod
+    async def can_open_standby(cls, *, model: str | None = None) -> bool:
+        """Return non-interactively whether `codex` is installed and authenticated."""
+        executable = find_installed_cli(
+            cls.harness_name,
+            cls.default_bin_directory() / ("codex.exe" if os.name == "nt" else "codex"),
+        )
+        if executable is None:
+            return False
+        try:
+            return await cls.is_authenticated(executable)
+        except (OSError, ValueError, TimeoutError, WebSocketException, CodexAppServerError, SystemExit):
+            return False
+
+    @classmethod
+    def default_bin_directory(cls) -> Path:
+        """Return the default user installation directory for the `codex` executable."""
+        if "CODEX_INSTALL_DIR" in os.environ:
+            return Path(os.environ["CODEX_INSTALL_DIR"])
+        if os.name == "nt":
+            return (
+                Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+                / "Programs"
+                / "OpenAI"
+                / "Codex"
+                / "bin"
+            )
+        return Path.home() / ".local" / "bin"
+
+    @classmethod
+    async def ensure_authenticated(cls, executable: Path, *, model: str | None = None) -> None:
+        """Probe Codex account/provider readiness and run `codex login` if unauthenticated.
+
+        Called by `sessions.host` on the foreground terminal before starting a session.
+        """
+        if await cls.is_authenticated(executable):
+            return
+        choice = await prompt_login_choice(
+            "Codex is not signed in. Choose how to authenticate:",
+            (
+                "Sign in with ChatGPT (browser)",
+                "Sign in with ChatGPT (device code)",
+                "Sign in with OpenAI API key",
+            ),
+        )
+        if choice == 0:
+            returncode = await run_interactive_login([str(executable), "login"])
+        elif choice == 1:
+            returncode = await run_interactive_login([str(executable), "login", "--device-auth"])
+        else:
+            api_key = await prompt_secret("OpenAI API key: ")
+            returncode = await run_interactive_login(
+                [str(executable), "login", "--with-api-key"],
+                stdin_text=api_key + "\n",
+            )
+        if returncode != 0 or not await cls.is_authenticated(executable):
+            raise SystemExit(CANCELLED_SIGN_IN)
+
+    # -------------------------------------------------------------------------
+    # Core member lifecycle (startup, thread open/fork, dispatch, close)
+    # -------------------------------------------------------------------------
+
+    async def start(
+        self,
+        workspace_id: str,
+        *,
+        initial_state: str,
+        is_entry: bool = False,
+        focus_pane: bool | None = None,
+        system_prompt: str | None = None,
+        fork_source: Self | RuntimeForkSource | None = None,
+    ) -> None:
+        """Start a member-private `CodexAppServer`, then run `AgentRuntime.start()` to attach TUI.
+
+        Closes and clears `self.app_server` if any stage of `start()` fails or is cancelled.
+        """
+        if self.app_server is not None:
+            raise RuntimeError("This runtime already owns a Codex app-server.")
+        server = CodexAppServer()
+        self.app_server = server
+        settings = [*self.NON_INTERACTIVE_SETTINGS, *self.tool_mcp_args()]
+        if system_prompt is not None:
+            settings.extend(["-c", f"developer_instructions={json.dumps(system_prompt)}"])
+        try:
+            await server.start(await self.ensure_installed(), settings)
+            await super().start(
+                workspace_id,
+                initial_state=initial_state,
+                is_entry=is_entry,
+                focus_pane=focus_pane,
+                system_prompt=system_prompt,
+                fork_source=fork_source,
+            )
+        except BaseException:
+            await server.close()
+            self.app_server = None
+            raise
+
+    async def open_conversation(self, *, seed_id: str | None = None) -> None:
+        """Create, resume, or fork this member's Codex thread under a cancellation shield.
+
+        Called by `AgentRuntime.start()` (`seed_id=None`) and `fork_from()` (`seed_id=<uuid>`).
+        Shielding `bind_conversation` guarantees a newly allocated native thread ID is always
+        recorded in `open_thread_index()` even if startup is cancelled mid-flight.
+        """
+        server = self.app_server
+        assert server is not None
+        existing = member_thread_id(self.workflow_directory, self.get_agent_file_path(".id"))
+        if seed_id is not None and existing is not None:
+            raise FileExistsError(f"Codex member {self.session_display_name} already has a thread.")
+        opening = asyncio.create_task(self.bind_conversation(server, existing, seed_id))
+        try:
+            await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            await opening
+            raise
+
+    async def capture_fork_snapshot(self) -> RuntimeForkSource:
+        """Fork this settled Codex thread into an immutable snapshot thread registered for cleanup."""
+        server = self.app_server
+        if server is None or server.pending_inputs or self.thread is None:
+            raise RuntimeError("Finish the Codex member's pending turns before snapshotting its thread.")
+        record = self.harness_directory / f"snapshot-{uuid4().hex}.id"
+
+        async def allocate_snapshot() -> None:
+            snapshot_thread = await server.open_member(
+                thread_id=None,
+                seed_id=self.thread.id,
+                model=self.agent_config.model,
+                effort=self.agent_config.effort,
+                bind_active=False,
+            )
+            try:
+                snapshot_thread.register(self.workflow_directory, record)
+            except Exception:
+                await server.request("thread/delete", {"threadId": snapshot_thread.id})
+                raise
+            await server.request(
+                "thread/name/set",
+                {"threadId": snapshot_thread.id, "name": f"{self.session_display_name}/snapshot"},
+            )
+
+        task = asyncio.create_task(allocate_snapshot())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
+        return RuntimeForkSource(self.harness_name, self.workflow_directory, str(record.resolve()))
+
+    @classmethod
+    def has_fork_snapshot(cls, workflow_directory: Path, identifier: str) -> bool:
+        """Return whether `identifier` points to a registered Codex snapshot `.id` file."""
+        harness_dir = (workflow_directory / "harnesses" / cls.harness_name).resolve()
+        record = Path(identifier).resolve()
+        if not record.is_relative_to(harness_dir) or not record.is_file():
+            return False
+        try:
+            return member_thread_id(workflow_directory, record) is not None
+        except ValueError:
+            return False
+
+    async def fork_from(self, seed: Self | RuntimeForkSource) -> None:
+        """Fork `seed`'s settled thread onto this child's `CodexAppServer` without disturbing `seed`.
+
+        Called by `AgentRuntime.start()` when `fork_source` is given.
+        """
+        if isinstance(seed, RuntimeForkSource):
+            record = Path(seed.identifier)
+            seed_id = member_thread_id(self.workflow_directory, record)
+            if seed_id is None:
+                raise RuntimeError(f"Codex snapshot {record} has no saved conversation.")
+        else:
+            if self.harness_directory.resolve() != seed.harness_directory.resolve():
+                raise ValueError("Codex fork requires a seed from the same workflow.")
+            if seed.app_server is not None:
+                raise RuntimeError("Close or snapshot the Codex member before forking its thread.")
+            seed_id = member_thread_id(seed.workflow_directory, seed.get_agent_file_path(".id"))
+            if seed_id is None:
+                raise RuntimeError(
+                    f"Codex seed {seed.workgroup_name}/{seed.agent_name} has no saved conversation."
+                )
+        await self.open_conversation(seed_id=seed_id)
+
     def build_launch_command(
         self,
         executable: Path,
         *,
         system_prompt: str | None = None,
     ) -> list[str]:
-        """Prepare Codex's profile, prompt, tools, and pinned resume command."""
-        if self.app_server is None or self.app_server.url is None or self.app_server.thread_id is None:
+        """Return the `codex --remote ... resume <thread_id>` argv attaching the TUI to `app_server`."""
+        if (
+            self.app_server is None
+            or self.app_server.url is None
+            or self.app_server.thread_id is None
+        ):
             raise RuntimeError("Open the Codex member's thread before attaching the TUI.")
         return [
-            str(executable), "--remote", self.app_server.url,
-            "--remote-auth-token-env", CodexAppServer.TOKEN_ENV, "resume", self.app_server.thread_id,
+            str(executable),
+            *self.NON_INTERACTIVE_SETTINGS,
+            "--remote",
+            self.app_server.url,
+            "--remote-auth-token-env",
+            CodexAppServer.TOKEN_ENV,
+            "resume",
+            self.app_server.thread_id,
         ]
 
     def launch_environment(self) -> dict[str, str]:
-        """Keep Codex's profile selection with the pane so restore uses the same state."""
+        """Pass `CODEX_HOME` and the private WebSocket capability token to the attached TUI pane."""
         if self.app_server is None:
             raise RuntimeError("Start the Codex app-server before attaching the TUI.")
-        return {"CODEX_HOME": str(self.profile_directory()), CodexAppServer.TOKEN_ENV: self.app_server.token}
+        return {
+            "CODEX_HOME": os.environ.get("CODEX_HOME") or str(self.app_server.codex_home),
+            CodexAppServer.TOKEN_ENV: self.app_server.token,
+        }
 
-    def profile_directory(self) -> Path:
-        """Give this member a Codex home separate from other members and the user."""
-        return self.harness_directory / "profiles" / self.get_agent_file_path("").name
+    async def send_message(
+        self,
+        message: str,
+        mode: MessageDeliveryMode = "queue",
+    ) -> None:
+        """Register and submit a `"queue"` or `"steer"` message over `self.app_server`.
 
-    def tool_mcp_args(self) -> list[str]:
-        """Configure this member's stdio MCP client without editing the profile."""
-        options: list[str] = []
-        for key, value in self.tool_stdio_server().items():
-            options.extend([
-                "-c",
-                f"mcp_servers.fore_rsi.{key}={json.dumps(value, ensure_ascii=False)}",
-            ])
-        return options
+        Called by `BaseAgent.send_message`. Registers the pending `client_id` before awaiting
+        `self.message_lock` so concurrent `wait_for_settle()` callers cannot return prematurely
+        if an earlier turn finishes while this message waits for the lock.
+        """
+        if mode not in {"queue", "steer"}:
+            raise ValueError(f"Unsupported Codex message delivery mode: {mode!r}")
+        server = self.app_server
+        if server is None:
+            raise RuntimeError("Start the Codex member before sending a message.")
+        async with server.register_input() as client_id, self.message_lock:
+            if await self.get_agent() is None:
+                raise RuntimeError("The Codex member is no longer running.")
+            await server.submit_message(client_id, message, mode)
+
+    async def wait_for_settle(self) -> None:
+        """Wait until `self.app_server` observes completion of all registered workflow inputs."""
+        if self.app_server is None:
+            raise RuntimeError("Submit a Codex message before waiting for settle.")
+        await self.app_server.wait_for_settle()
+
+    async def close(self, *, fast: bool = False) -> None:
+        """Stop the attached TUI pane and member `CodexAppServer` while retaining the thread on disk."""
+        try:
+            await super().close(fast=fast)
+        finally:
+            if self.app_server is not None:
+                await self.app_server.close()
+                self.app_server = None
+
+    def has_saved_conversation(self) -> bool:
+        """Return whether this Codex member already owns a registered native thread ID."""
+        try:
+            return (
+                member_thread_id(self.workflow_directory, self.get_agent_file_path(".id"))
+                is not None
+            )
+        except ValueError:
+            return False
 
     def conversation_files(self) -> tuple[Path, ...]:
-        """Return rollout files for this member's pinned thread, not other members in the shared store."""
-        record = self.get_agent_file_path(".id")
-        if not record.is_file():
-            return ()
-        return thread_record_files(record.read_text(encoding="utf-8").strip(), self.harness_directory)
+        """Return rollout files belonging exclusively to this member's pinned `CodexThread`."""
+        return self.thread.record_files() if self.thread is not None else ()
 
-    def codex_thread(self) -> str | None:
-        """Read the ID assigned by app-server; let Codex resolve the pinned thread on resume or fork."""
-        record = self.get_agent_file_path(".id")
-        return str(UUID(record.read_text(encoding="utf-8").strip())) if record.is_file() else None
+    @classmethod
+    async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
+        """Delete native Codex threads owned by `workflow_directory` in reverse creation order.
+
+        Called by `WorkflowRunner.delete_workflow_session` on `fore-rsi delete`. Deleting newest
+        rows (`ORDER BY rowid DESC`) first ensures child forks release references before their
+        parent seeds are deleted. If `codex` is no longer installed locally, clears the SQLite
+        index entries without downloading the CLI.
+        """
+        with open_thread_index() as index:
+            records = index.execute(
+                "SELECT codex_home, sqlite_home, log_dir, thread_id FROM codex_threads "
+                "WHERE workflow = ? ORDER BY rowid DESC",
+                (str(workflow_directory),),
+            ).fetchall()
+        if not records:
+            return
+        executable = find_installed_cli(
+            cls.harness_name,
+            cls.default_bin_directory() / ("codex.exe" if os.name == "nt" else "codex"),
+        )
+        if executable is None:
+            with open_thread_index() as index:
+                index.execute(
+                    "DELETE FROM codex_threads WHERE workflow = ?",
+                    (str(workflow_directory),),
+                )
+            return
+        for (home, sqlite_home, log_dir), threads in groupby(records, key=itemgetter(0, 1, 2)):
+            server = CodexAppServer()
+            settings = ["-c", f"sqlite_home={json.dumps(sqlite_home)}"]
+            if log_dir is not None:
+                settings.extend(["-c", f"log_dir={json.dumps(log_dir)}"])
+            try:
+                await server.start(executable, settings, codex_home=home)
+                for *_, thread_id in threads:
+                    try:
+                        await server.request("thread/delete", {"threadId": thread_id})
+                    except CodexAppServerError as error:
+                        # A prior interrupted delete may have removed the thread before committing SQLite.
+                        if str(error) != f"thread not found: {thread_id}":
+                            raise
+                    with open_thread_index() as index:
+                        index.execute(
+                            "DELETE FROM codex_threads WHERE thread_id = ?", (thread_id,)
+                        )
+            finally:
+                await server.close()
+
+    # -------------------------------------------------------------------------
+    # Thread binding, MCP configuration, and credential probe helpers
+    # -------------------------------------------------------------------------
+
+    async def bind_conversation(
+        self,
+        server: CodexAppServer,
+        existing: str | None,
+        seed_id: str | None,
+    ) -> None:
+        """Open the native thread, persist its ownership binding, and set its display name.
+
+        Setting the thread name via `thread/name/set` forces Codex to materialize an empty rollout
+        file immediately, which `codex --remote ... resume <thread_id>` requires on attach before
+        any user turn has been submitted.
+        """
+        thread = await server.open_member(
+            thread_id=existing,
+            seed_id=seed_id,
+            model=self.agent_config.model,
+            effort=self.agent_config.effort,
+        )
+        if existing is None:
+            try:
+                thread.register(self.workflow_directory, self.get_agent_file_path(".id"))
+            except Exception:
+                await server.request("thread/delete", {"threadId": thread.id})
+                raise
+        self.thread = thread
+        await server.request(
+            "thread/name/set", {"threadId": thread.id, "name": self.session_display_name}
+        )
+
+    def tool_mcp_args(self) -> list[str]:
+        """Build `-c mcp_servers.fore_rsi.*` overrides without modifying the user's `config.toml`."""
+        options: list[str] = []
+        for key, value in self.tool_stdio_server().items():
+            options.extend(
+                [
+                    "-c",
+                    f"mcp_servers.fore_rsi.{key}={json.dumps(value, ensure_ascii=False)}",
+                ]
+            )
+        return options
+
+    @classmethod
+    async def is_authenticated(cls, executable: Path) -> bool:
+        """Start a short-lived `CodexAppServer` to check account auth or custom provider `env_key`."""
+        if codex_home := os.environ.get("CODEX_HOME"):
+            Path(codex_home).expanduser().mkdir(mode=0o700, parents=True, exist_ok=True)
+        server = CodexAppServer()
+        try:
+            await server.start(executable, [])
+            config = (await server.request("config/read", {"cwd": str(Path.cwd())}))["config"]
+            provider_name = config.get("model_provider")
+            if isinstance(provider_name, str):
+                providers = config.get("model_providers") or {}
+                env_key = (
+                    (providers.get(provider_name) or {}).get("env_key")
+                    if isinstance(providers, dict)
+                    else None
+                )
+                if isinstance(env_key, str) and env_key and not os.environ.get(env_key):
+                    raise SystemExit(
+                        f"fore-rsi: Codex model provider {provider_name!r} "
+                        f"requires environment variable {env_key}."
+                    )
+            account = await server.request("account/read", {"refreshToken": False})
+            return not account.get("requiresOpenaiAuth") or account.get("account") is not None
+        finally:
+            await server.close()

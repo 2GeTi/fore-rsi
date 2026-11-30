@@ -1,3 +1,117 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
 # ForeRSI Agent Guide
 
-This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
+`AGENTS.md` is the shared repository guide for coding agents working on ForeRSI; `CLAUDE.md` imports it directly.
+Before planning or editing, read [CONTRIBUTING.md](CONTRIBUTING.md), [docs/code-style.md](docs/code-style.md),
+[docs/ci-cd.md](docs/ci-cd.md), [README.md](README.md), and [docs/workflows.md](docs/workflows.md). Active development
+targets the `develop` branch.
+
+## Architecture and Ownership Boundaries
+
+Trace the complete execution and cleanup path across owning modules before editing:
+
+- `src/fore_rsi/cli/`, `main.py`: CLI argument parsing, validation, and top-level command dispatch. Keep argument
+  parsing separate from runtime execution.
+- `src/fore_rsi/sessions/`: Detached workflow host startup and resume/standby orchestration (`host.py`), per-session
+  file locks, and SQLite-backed session storage bindings (`manager.py`: `list`, `stop`, `delete`).
+- `src/fore_rsi/workflow_runtimes/`: Workflow-neutral scheduling, workgroups, step tool tracking, and session stores
+  (`BaseWorkflow`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`, `Task`, `ExplorationPool`,
+  `ExperimentReport`, `WatchdogReports`). Do not place workflow-specific prompts or role policies here.
+- `src/fore_rsi/rsi_workflows/`: Workflow discovery (`fore_rsi.workflows` entry points and `module:ClassName` targets)
+  and concrete workflows such as `DefaultWorkflow` (`rsi_workflows/default/`).
+- `src/fore_rsi/agent_runtimes/`: Thin adapters over native agent CLIs (`pi`, `codex`, `claude_code`, `antigravity`),
+  authentication and installation checks, and the loopback MCP tool host (`tool_mcp.py`, `tool_stdio.py`). Keep
+  harness-specific flags, transcripts, and turn hooks inside each adapter.
+- `src/fore_rsi/reporting/`: Live `report.md` rendering, baseline comparisons, CSV exports, and progress charts.
+- `src/fore_rsi/ui/tui/`: Terminal workspace orchestration (`TuiRunner`) and the Textual `Work progress` viewer.
+  Viewers read session stores without mutating workflow state.
+- `terminal/`: Built-in Rust terminal multiplexer and workspace server. `terminal/vendor/` holds vendored upstream
+  crates and patches; do not place ForeRSI-specific logic in vendored trees.
+
+## Code and Design Principles
+
+- Give each lifecycle, resource, default, and state transition a single owner. Keep creation, publication, and
+  teardown together unless ownership transfer is explicit in the API.
+- Keep `workflow_runtimes` workflow-neutral and `agent_runtimes` thin over native CLIs. Expose public SDK symbols
+  lazily through `src/fore_rsi/__init__.py`, and delete superseded code, fields, or helpers with no consumer.
+- Respect workflow SDK contracts: register every role in `BaseWorkflow.agent_roles`, accept
+  `(self, agent_name, workgroup, agent_config, *, workflow)` in `BaseAgent` subclasses, and set `self.system_prompt`
+  in `__init__` before the scheduler starts the native pane. Bind private tool dependencies with `register_agent_tool`
+  and guard step submissions with `BaseAgent.require_tool_submission`.
+- Validate inputs at the owning boundary (`cli/validation.py`, Pydantic submission models, or MCP tool handlers
+  raising `ToolError`). Catch only errors the caller can handle; do not mask broken invariants with silent defaults.
+- Use `from loguru import logger` configured via `logging.py` for Python diagnostics. Keep normal command outputs on
+  stdout and usage errors on stderr.
+- Keep only genuine top-level entry points and shared configuration (`main.py`, `__main__.py`, `config.py`,
+  `logging.py`, `__init__.py`) at `src/fore_rsi/`; group subsystem modules into cohesive subpackages (`cli/`,
+  `sessions/`, `workflow_runtimes/`, `rsi_workflows/`, `agent_runtimes/`, `reporting/`, `ui/tui/`).
+- Order every module and class from the primary flow downward: place state-owning classes and main entry/orchestration
+  methods first so low-level helpers, SQL mappers, rollback routines, coordinate math, and auxiliary UI widgets never
+  bury the core logic. Name functions and methods directly without leading underscores (`rollback_failed_launch`, not
+  `_rollback_failed_launch`); express public surfaces through explicit `__all__` exports and module layout, reserving
+  leading underscores for Python special methods (`__init__`, `__getattr__`) or required third-party framework hooks.
+- Add the Apache-2.0 SPDX header to new first-party source and script files. Write clear English docstrings on every
+  public function and stage-owning helper stating purpose, caller, outputs/side effects, and invariants—never strip
+  substantive docstrings down to bare stubs. Include compact ASCII flow diagrams (`-->`, `+--`, `+->`) in the
+  docstrings of multi-stage workflow, subflow, turn-loop, and session-lifecycle functions, and add brief `# Stage:` or
+  invariant comments ahead of subtle phase transitions.
+
+## Development Workflow
+
+- Editable installation from the repository root uses `uv tool install --python 3.13 -e .`. Python edits under
+  `src/fore_rsi/` apply immediately; re-run `uv tool install --python 3.13 --reinstall -e .` after changing
+  `pyproject.toml`, `setup.py`, or Rust files under `terminal/`.
+- Each workflow run binds its `--session` name to `<cache-dir>/workflows/<session>/` in the user session index.
+  Stopped or completed sessions can be inspected via `fore-rsi --session <name>` or resumed via
+  `fore-rsi resume --session <name>`; pick a fresh session name for isolated test runs and clean up temporary
+  sessions with `fore-rsi delete --session <name>`.
+- Base branches and pull requests on `develop` unless maintainers specify otherwise. Keep each PR focused on one
+  responsibility, use English commit messages and tagged PR titles (`[Feature]`, `[Bugfix]`, `[Refactor]`, `[Docs]`),
+  and never commit credentials, personal absolute paths, or local runtime caches (`cache/`, `build/`, `dist/`).
+
+## Documentation Principles
+
+Write documentation for the final-state user or developer, organized with headings, clear paragraphs, lists, code
+blocks, and tables. Do not use bold emphasis.
+
+Give each document a single responsibility instead of piling caveats onto reference pages:
+
+- `README.md` / `README_zh.md`: Project overview and one clean default Quick Start path.
+- `docs/guide.md` / `docs/guide_zh.md`: Task authoring, workflow concepts, team tuning, and interpreting results.
+- `docs/cli.md` / `docs/cli_zh.md`: Concise command, flag, and session lifecycle reference.
+- `docs/workflows.md` / `docs/workflows_zh.md`: Workflow runtime architecture, `DefaultWorkflow`, and custom SDK guide.
+- `CONTRIBUTING.md` / `CONTRIBUTING_zh.md`: Editable setup, package map, verification, distribution builds, and PRs.
+- `docs/code-style.md` / `docs/code-style_zh.md`: Module layout, core-logic-first ordering, docstrings, ASCII flow
+  diagrams, error handling, and documentation standards.
+- `docs/ci-cd.md` / `docs/ci-cd_zh.md`: End-to-end session verification (`verify_e2e.py`), single-job CI gate, and
+  multi-platform wheel/sdist CD architecture.
+
+Write direct, human-readable prose without defensive disclaimers, PR caveat piling, or machine-like phrasing. Keep
+English and `_zh.md` files aligned in behavior, commands, flags, API names, and paths while writing natural, idiomatic
+prose in each language.
+
+## Validation, Testing, and Two-Pass Review
+
+Follow [docs/ci-cd.md](docs/ci-cd.md) for testing and CI/CD discipline: verify only real end-to-end user paths and
+stateful critical-component boundaries (`fore-rsi` CLI/terminal session lifecycle, `WorkflowRunner` + loopback MCP +
+`ExplorationPool` + `report.md` + `Work progress`, and `terminal/` cross-process contracts). Never invoke paid external
+LLM APIs in automated tests or CI, never add micro-unit tests for getters, field forwarding, or internal helpers, never
+mock runtime/store boundaries, and do not add permanent CI jobs, matrices, or merge gates without maintainer review.
+
+Before reporting completion or committing, perform two full review passes over the final diff:
+
+1. Functional pass: Trace end-to-end startup, concurrency, cancellation, error handling, session cleanup, and
+   producer-consumer contracts across Python, MCP tools, terminal panes, and documentation.
+2. Maintainability pass: Check ownership boundaries, API minimalism, naming, docstrings, link accuracy, bilingual
+   alignment, and repository hygiene.
+
+Run the checks covering your changes and report the actual results:
+
+- `pre-commit run --all-files`
+- `fore-rsi --help` and `fore-rsi --version`
+- `python scripts/verify_e2e.py` (isolated end-to-end CLI, terminal workspace, MCP bridge, pool, report, and TUI check)
+- End-to-end execution of any additional CLI commands, workflow loading paths, or session actions affected by the change

@@ -157,6 +157,8 @@ pub struct TerminalState {
     pub last_agent_completion_seq: Option<u64>,
     pub revision: u64,
     pub launch_argv: Option<Vec<String>>,
+    /// This PTY was started with its saved command, rather than receiving it as shell input.
+    pub launched_with_argv: bool,
     /// Session-scoped identity of a managed pane, independent of its location or foreground process.
     pub managed_key: Option<String>,
     pub respawn_shell_on_exit: bool,
@@ -199,6 +201,7 @@ impl TerminalState {
             last_agent_completion_seq: None,
             revision: 0,
             launch_argv: None,
+            launched_with_argv: false,
             managed_key: None,
             respawn_shell_on_exit: false,
             recent_agent_process_exit: None,
@@ -290,6 +293,7 @@ impl TerminalState {
 
     pub fn with_launch_argv(mut self, argv: Vec<String>) -> Self {
         self.launch_argv = Some(argv);
+        self.launched_with_argv = true;
         self
     }
 
@@ -2339,6 +2343,7 @@ impl TerminalState {
         self.last_agent_state_change_seq = None;
         self.last_agent_completion_seq = None;
         self.launch_argv = None;
+        self.launched_with_argv = false;
         self.managed_key = None;
         self.respawn_shell_on_exit = false;
         self.recent_agent_process_exit = None;

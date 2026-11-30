@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Review proposed directions, experiment handoffs and requests to finish a workgroup."""
+"""Checker role gating direction proposals, implementations, progress claims, and task stops.
+
+Each Explorer workgroup has its own dedicated `CheckerAgent` so reviews inspect concrete
+code, artifacts, and `exploration_record.md` entries independently of the Explorer's conversation.
+"""
 
 from typing import TYPE_CHECKING
 
@@ -34,7 +38,18 @@ if TYPE_CHECKING:
 
 
 class CheckerAgent(BaseAgent):
-    """Return a decision and its evidence to the exploration step that requested the review."""
+    """Independent workgroup reviewer for Explorer proposals, implementations, and conclusions.
+
+    Review gates driven by `ExplorationSubflow`:
+        `review_direction`   --> `submit_direction_check`   (approve/reject proposed direction)
+        `review_exploration` --> `submit_exploration_check` (approve/rework/retire implementation)
+        `review_progress`    --> `submit_progress_check`    (verify new finding before next round)
+        `review_finish`      --> `submit_finish_check`      (approve/reject workgroup completion)
+
+    Two-phase task-stop protocol:
+        MCP tool receives `task_stop` --> `submit_task_stop()` validates & logs evidence on item
+            --> `ExplorationSubflow` persists branch status --> `apply_task_stop()` latches `Task`
+    """
 
     role_name = "Checker"
 
@@ -46,7 +61,7 @@ class CheckerAgent(BaseAgent):
         *,
         workflow: "DefaultWorkflow",
     ) -> None:
-        """Bind the review tools and give this Checker read access to the exploration records."""
+        """Bind Checker review MCP tools to `self` and configure workgroup-scoped instructions."""
         self.workflow = workflow
         self.direction_check: tuple[bool, str] | None = None
         self.finish_check: FinishCheck | None = None
@@ -54,9 +69,15 @@ class CheckerAgent(BaseAgent):
         self.progress_check: tuple[bool, str] | None = None
         self.current_review: tuple[TaskRevision, str] | None = None
         self.pending_task_stop: tuple[TaskRevision, TaskStopConfirmation] | None = None
-        tools = [register_agent_tool(tool, checker=self) for tool in (
-            submit_direction_check, submit_exploration_check, submit_progress_check, submit_finish_check,
-        )]
+        tools = [
+            register_agent_tool(tool, checker=self)
+            for tool in (
+                submit_direction_check,
+                submit_exploration_check,
+                submit_progress_check,
+                submit_finish_check,
+            )
+        ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts([
             render_prompt(PROMPTS_DIR / "common/system.j2"),
@@ -66,35 +87,61 @@ class CheckerAgent(BaseAgent):
             }),
         ])
 
+    # ------------------------------------------------------------------
+    # ExplorationSubflow review entry points
+    # ------------------------------------------------------------------
+
     async def review_direction(self, exploration_item_id: str) -> tuple[bool, str] | None:
-        """Review the pending item's proposal and bind the decision tool to that same ID."""
+        """Review `exploration_item_id`'s pending proposal and return `(approved, reason)` or `None`.
+
+        Called by `ExplorationSubflow.select_direction`.
+        """
         if await self.request_review("check_direction", submit_direction_check, exploration_item_id):
             return self.direction_check
         return None
 
     async def review_exploration(self, exploration_item_id: str) -> ExplorationCheck | None:
-        """Review the implementation and whether a measurement is needed for its stated claim."""
+        """Review `exploration_item_id`'s implementation and experiment plan; return `ExplorationCheck`.
+
+        Called by `ExplorationSubflow.implement_and_review_item`.
+        """
         submitted = await self.request_review("check_exploration", submit_exploration_check, exploration_item_id)
         return self.exploration_check if submitted else None
 
     async def review_progress(
         self, exploration_item_id: str, conclusion: str,
     ) -> tuple[bool, str] | None:
-        """Independently check the completed item's contribution before opening a new round."""
+        """Verify whether `exploration_item_id` contributed new evidence before opening another round.
+
+        Called by `ExplorationSubflow.review_continuation`; returns `(made_progress, reason)`.
+        """
         submitted = await self.request_review(
             "check_progress", submit_progress_check, exploration_item_id, conclusion=conclusion,
         )
         return self.progress_check if submitted else None
 
-    async def review_finish(self, exploration_item_id: str, reason: str, *, attempts_left: int) -> FinishCheck | None:
-        """Return the settled finish decision within the workgroup's remaining review budget."""
+    async def review_finish(
+        self, exploration_item_id: str, reason: str, *, attempts_left: int,
+    ) -> FinishCheck | None:
+        """Review an Explorer's request to finish its branch within `attempts_left` remaining turns.
+
+        Called by `ExplorationSubflow.conclude_item`.
+        """
         submitted = await self.request_review(
             "check_finish", submit_finish_check, exploration_item_id, reason=reason, attempts_left=attempts_left,
         )
         return self.finish_check if submitted else None
 
+    # ------------------------------------------------------------------
+    # Whole-task stop staging and shared review turn runner
+    # ------------------------------------------------------------------
+
     def submit_task_stop(self, confirmation: TaskStopConfirmation) -> None:
-        """Bind the condition and cited evidence to the task revision in this Checker prompt."""
+        """Validate `confirmation.condition` against the reviewed task revision and stage it for `apply_task_stop`.
+
+        Called inside Checker MCP tools (`submit_exploration_check`, `submit_progress_check`,
+        `submit_finish_check`) before the native review turn settles.
+        """
         assert self.current_review is not None
         revision, exploration_item_id = self.current_review
         if confirmation.condition not in revision.task_submission.constraints.stop_conditions:
@@ -106,7 +153,11 @@ class CheckerAgent(BaseAgent):
         self.pending_task_stop = revision, confirmation
 
     def apply_task_stop(self) -> bool:
-        """Apply a settled confirmation after the requesting branch persists its review outcome."""
+        """Commit any staged `pending_task_stop` to `workflow.task` after branch state is persisted.
+
+        Called by `ExplorationSubflow` right after updating the item's `mature`/`retired`
+        status so `DefaultWorkflow.finalize_progress` never overwrites the triggering item.
+        """
         if self.pending_task_stop is None:
             return False
         revision, confirmation = self.pending_task_stop
@@ -114,20 +165,34 @@ class CheckerAgent(BaseAgent):
         return self.workflow.task.confirm_stop_condition(revision, confirmation.condition, confirmation.reason)
 
     async def request_review(
-        self, step: str, tool: AgentTool, exploration_item_id: str, *, attempts_left: int | None = None, **context: object,
+        self,
+        step: str,
+        tool: AgentTool,
+        exploration_item_id: str,
+        *,
+        attempts_left: int | None = None,
+        **context: object,
     ) -> bool:
-        """Present the current task, item and record together, then collect the decision for this review."""
+        """Render `checker/<step>.j2` with the active task and item metadata, then collect `tool`'s verdict.
+
+        Review turn lifecycle:
+            snapshot `(current_task, exploration_item_id)` in `self.current_review`
+                --> render prompt & `request_submission(tool)`
+                --> clear `current_review` (and discard `pending_task_stop` if turn failed)
+        """
         revision = self.workflow.task.current_task
-        assert revision is not None  # The workflow starts exploration after the first task submission.
+        assert revision is not None  # Exploration starts only after revision 1 is published.
         exploration_pool = self.workflow.exploration_pool
         exploration_item = exploration_pool.get(exploration_item_id)
         name = tool.__name__
         context.update(
             exploration_item=exploration_item.model_dump_json(include={
                 "exploration_id", "name", "description", "parent_exploration_ids", "code_workspace_path",
-                "experiment_commands", "experiment_summary",
+                "experiment_commands", "target_metrics", "experiment_summary",
             }, exclude_none=True),
-            exploration_record_path=exploration_pool.exploration_record_path(exploration_item_id, name=exploration_item.name),
+            exploration_record_path=exploration_pool.exploration_record_path(
+                exploration_item_id, name=exploration_item.name,
+            ),
             stop_conditions=revision.task_submission.constraints.stop_conditions,
             tool=name,
         )
@@ -142,7 +207,9 @@ class CheckerAgent(BaseAgent):
         submitted = False
         try:
             submitted = await self.request_submission(
-                prompt, expected, max_attempts=attempts_left,
+                prompt,
+                expected,
+                max_attempts=attempts_left,
                 retry_prompt=f"Continue the same review and submit your decision with `{name}` using the evidence gathered.",
             )
             return submitted

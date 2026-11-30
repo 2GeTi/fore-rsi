@@ -1,0 +1,231 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Coordinate ForeRSI session lifecycles (`list`, `stop`, `delete`) and SQLite storage bindings."""
+
+import errno
+import json
+import os
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+from loguru import logger
+
+from fore_rsi.config import Config, WorkflowConfig
+from fore_rsi.utils.terminal import run_terminal
+from fore_rsi.workflow_runtimes.run_state import WorkflowState
+from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+# ------------------------------------------------------------------
+# Top-level session commands (`list`, `stop`, `delete`)
+# ------------------------------------------------------------------
+
+
+async def list_sessions(cache_dir: Path) -> None:
+    """Print a combined table of workflow records and local terminal server sessions to stdout.
+
+    Called by `fore-rsi list`. Combines bound sessions from `sessions.sqlite3`, unbound
+    records under `cache_dir`, and terminal sessions reported by `fore-rsi-terminal session list`.
+    """
+    bindings = read_session_bindings()
+    workflows = {}
+    for directory in dict.fromkeys([cache_dir, *bindings.values()]):
+        for session in WorkflowRunner.list_workflow_sessions(directory):
+            name = session["session_name"]
+            if bindings.get(name, cache_dir) == directory:
+                workflows[name] = session
+    result = await run_terminal(["session", "list", "--json"], capture_output=True)
+    terminals = {session["name"]: session for session in json.loads(result.stdout)["sessions"]}
+
+    rows = [("SESSION", "WORKFLOW", "WORKFLOW_STATE", "TERMINAL_SERVER")]
+    for name in sorted(bindings.keys() | workflows.keys() | terminals.keys()):
+        terminal = terminals.get(name)
+        if terminal is None:
+            terminal_status = "—"
+        elif terminal.get("connection_error") is not None:
+            terminal_status = "unavailable"
+            logger.warning("{}: terminal server unavailable: {}", name, terminal["connection_error"])
+        else:
+            terminal_status = "running" if terminal["running"] else "stopped"
+
+        workflow = workflows.get(name)
+        if workflow is None:
+            workflow_name = workflow_state = "—"
+        else:
+            workflow_name = str(workflow["workflow_name"])
+            workflow_state = str(workflow.get("state", "—"))
+        rows.append((name, workflow_name, workflow_state, terminal_status))
+
+    widths = [max(len(value) for value in column) for column in zip(*rows)]
+    for row in rows:
+        print("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
+
+
+async def stop_session(name: str, cache_dir: Path) -> None:
+    """Stop `name`'s workflow host and terminal server while preserving all saved session data.
+
+    Shutdown order:
+        stop workflow host (wait for agent & report cleanup) --> stop terminal server --> retain storage
+    """
+    session = await find_terminal_session(name)
+    cache_dir = resolve_session_storage(name, cache_dir)
+    workflow_state = await stop_workflow_and_terminal(name, cache_dir, session)
+    if session is None and workflow_state is None:
+        raise ValueError(f"Session {name!r} was not found.")
+    print(f"stopped session {name}")
+
+
+async def delete_session(name: str, cache_dir: Path) -> None:
+    """Stop `name` and remove its terminal session, workflow directory, and storage binding.
+
+    Deletion order:
+        reject protected `default` session --> stop workflow host --> stop & delete terminal session
+                                           --> remove workflow directory & harness threads
+                                           --> unbind session from sessions.sqlite3
+    If stopping or terminal deletion fails, the workflow directory and binding remain intact.
+    """
+    if name == Config.DEFAULT_SESSION_NAME:
+        raise ValueError(f"Cannot delete the reserved {Config.DEFAULT_SESSION_NAME!r} session.")
+
+    session = await find_terminal_session(name)
+    if session is not None and session["default"]:
+        await run_terminal(["session", "delete", "--", name], capture_output=True)
+        return
+
+    bound_cache_dir = read_session_bindings().get(name)
+    if bound_cache_dir is not None:
+        cache_dir = bound_cache_dir
+    workflow_state = await stop_workflow_and_terminal(name, cache_dir, session)
+    if session is None and workflow_state is None and bound_cache_dir is None:
+        raise ValueError(f"Session {name!r} was not found.")
+    if session is not None:
+        await run_terminal(["session", "delete", "--", name], capture_output=True)
+
+    await WorkflowRunner.delete_workflow_session(name, cache_dir)
+    if bound_cache_dir is not None:
+        unbind_session_storage(name, bound_cache_dir)
+    print(f"deleted session {name}")
+
+
+@contextmanager
+def session_startup(name: str) -> Iterator[None]:
+    """Serialize startup, stop, and deletion operations for `name` across processes.
+
+    Called by `main` and `sessions.host` before inspecting or mutating a session's
+    workflow directory or terminal server. Uses an OS file lock on a persistent
+    per-session lockfile so concurrent commands never lock different inodes.
+    """
+    WorkflowRunner.session_record_path(Path(), name)
+    lock_path = Config.SESSION_INDEX_PATH.parent / "session-locks" / f"{name}.lock"
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with lock_path.open("ab") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            raise SystemExit(
+                f"fore-rsi: Session {name!r} is already being opened or managed."
+            ) from None
+        yield
+
+
+# ------------------------------------------------------------------
+# Storage binding index and terminal inventory helpers
+# ------------------------------------------------------------------
+
+
+def resolve_session_storage(session_name: str | None, cache_dir: Path) -> Path:
+    """Return the bound cache directory for `session_name`, or `cache_dir` for a new session."""
+    name = session_name if session_name is not None else Config.DEFAULT_SESSION_NAME
+    return read_session_bindings().get(name, cache_dir)
+
+
+def get_workflow_session_directory(session_name: str) -> Path:
+    """Return `<bound_cache_dir>/workflows/<session_name>` for read-only UI viewers."""
+    cache_dir = read_session_bindings().get(session_name)
+    if cache_dir is None:
+        raise ValueError(f"Session {session_name!r} has no saved storage binding.")
+    return cache_dir / WorkflowConfig.SESSIONS_DIR_NAME / session_name
+
+
+def bind_session_storage(session_name: str | None, cache_dir: Path) -> bool:
+    """Bind `session_name` to `cache_dir` in `sessions.sqlite3`; return True if newly created."""
+    name = session_name if session_name is not None else Config.DEFAULT_SESSION_NAME
+    with open_session_index() as index:
+        inserted = index.execute(
+            "INSERT INTO sessions (session_name, cache_dir) VALUES (?, ?) "
+            "ON CONFLICT(session_name) DO NOTHING",
+            (name, str(cache_dir)),
+        )
+        row = index.execute(
+            "SELECT cache_dir FROM sessions WHERE session_name = ?", (name,)
+        ).fetchone()
+        if Path(row[0]) != cache_dir:
+            raise RuntimeError(
+                f"Session {name!r} was bound to {row[0]!r} by another startup. "
+                "Run the command again to use that location."
+            )
+        return inserted.rowcount == 1
+
+
+def unbind_session_storage(name: str, cache_dir: Path) -> None:
+    """Delete the `(name, cache_dir)` binding after session deletion or startup rollback."""
+    with open_session_index() as index:
+        index.execute(
+            "DELETE FROM sessions WHERE session_name = ? AND cache_dir = ?",
+            (name, str(cache_dir)),
+        )
+
+
+def read_session_bindings() -> dict[str, Path]:
+    """Read all `session_name -> cache_dir` bindings without creating an empty database file."""
+    if not Config.SESSION_INDEX_PATH.exists():
+        return {}
+    with open_session_index() as index:
+        return {
+            name: Path(directory)
+            for name, directory in index.execute("SELECT session_name, cache_dir FROM sessions")
+        }
+
+
+@contextmanager
+def open_session_index() -> Iterator[sqlite3.Connection]:
+    """Open a SQLite transaction on `Config.SESSION_INDEX_PATH` (shared with Codex thread tracking)."""
+    Config.SESSION_INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(Config.SESSION_INDEX_PATH)) as index, index:
+        index.execute(
+            "CREATE TABLE IF NOT EXISTS sessions ("
+            "session_name TEXT PRIMARY KEY NOT NULL, cache_dir TEXT NOT NULL)"
+        )
+        yield index
+
+
+async def find_terminal_session(name: str) -> dict[str, object] | None:
+    """Look up `name` in `fore-rsi-terminal session list --json`; return `None` if absent."""
+    result = await run_terminal(["session", "list", "--json"], capture_output=True)
+    return next(
+        (session for session in json.loads(result.stdout)["sessions"] if session["name"] == name),
+        None,
+    )
+
+
+async def stop_workflow_and_terminal(
+    name: str, cache_dir: Path, session: dict[str, object] | None,
+) -> WorkflowState | None:
+    """Stop the workflow host first so agent panes close cleanly before stopping the terminal server."""
+    workflow_state = await WorkflowRunner.stop_workflow_session(name, cache_dir)
+    if session is not None and (
+        session["running"] or session.get("connection_error") is not None
+    ):
+        await run_terminal(["session", "stop", "--", name], capture_output=True)
+    return workflow_state

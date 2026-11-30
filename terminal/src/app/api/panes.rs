@@ -107,8 +107,7 @@ impl App {
         extra_env: Vec<(String, String)>,
     ) -> std::io::Result<PaneInfo> {
         let cwd = params.cwd.into();
-        let command = crate::app::workflow_panes::launch_argv(Some(&params.key), &params.argv);
-        let argv = (!command.is_empty()).then_some(command.as_ref());
+        let argv = (!params.argv.is_empty()).then_some(params.argv.as_slice());
         let (ws_idx, tab_idx) = if let Some(ws_idx) = workspace {
             let (rows, cols) = self.state.new_pane_size(crate::ui::NewPanePlacement::Alone);
             let appearance = self.pane_host_terminal_appearance();
@@ -143,9 +142,6 @@ impl App {
             .terminals
             .get_mut(&tab.panes[&pane_id].attached_terminal_id)
             .expect("new tab should have a registered root terminal");
-        if matches!(command, std::borrow::Cow::Owned(_)) {
-            terminal.launch_argv = Some(params.argv);
-        }
         terminal.managed_key = Some(params.key);
         if let Some(label) = params.label {
             tab.set_custom_name(label.clone());

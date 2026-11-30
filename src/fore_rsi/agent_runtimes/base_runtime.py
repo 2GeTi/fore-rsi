@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Common lifecycle and input operations for one harness-managed agent conversation."""
+"""Base lifecycle, terminal-pane coordination, and rollback contract for native agent runtimes."""
 
 import asyncio
 import json
@@ -10,6 +10,7 @@ import sys
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar, Literal, Self
 from urllib.parse import quote
@@ -34,13 +35,30 @@ type MessageDeliveryMode = Literal["queue", "steer"]
 
 AGENT_STATE_METADATA_KEY = "fore_rsi_state"
 
+__all__ = [
+    "AGENT_STATE_METADATA_KEY",
+    "AgentRuntime",
+    "MessageDeliveryMode",
+    "RuntimeForkSource",
+]
+
+
+@dataclass(frozen=True)
+class RuntimeForkSource:
+    """Immutable on-disk or server-side conversation checkpoint for native CLI forks."""
+
+    harness_name: str
+    workflow_directory: Path
+    identifier: str
+
 
 class AgentRuntime(ABC):
-    """Run and control one harness-managed agent for a workflow runner.
+    """Manage one workflow member's native CLI conversation, MCP endpoint, and terminal pane.
 
-    Implementations bind configuration, tools, and conversation references during
-    construction, then acquire execution resources in start(). The harness owns
-    authentication and conversation storage.
+    Owned by `BaseAgent` and coordinated during startup/shutdown by `AgentScheduler` and
+    `Workgroup`. Construction binds configuration, identity, and an in-memory `MCPServer`
+    without spawning processes; `start()` acquires all live execution resources, and `close()`
+    releases the pane and tool route while preserving saved conversation transcripts on disk.
     """
 
     harness_name: ClassVar[str]
@@ -55,12 +73,17 @@ class AgentRuntime(ABC):
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
     ) -> None:
-        """Bind member identity, tools and storage without starting harness resources."""
+        """Bind member identity, MCP tool definitions, and storage paths without starting processes.
+
+        Called by `create_agent_runtime` during `BaseAgent` initialization. Initializes independent
+        locks for lifecycle transitions (`lifecycle`), serialized prompt dispatch (`message_lock`),
+        and ordered sidebar badge updates (`pane_state_lock`).
+        """
         self.workgroup_name = workgroup_name
         self.agent_name = agent_name
         self.pane_key = f"fore-rsi.agent/{quote(workgroup_name, safe='')}/{quote(agent_name, safe='')}"
         self.terminal_session_name = workflow_directory.name
-        # Native session pickers may include several workflows with identically named members.
+        # Native session pickers list conversations across workflows; prefix with session and workgroup.
         self.session_display_name = f"{self.terminal_session_name}/{workgroup_name}/{agent_name}"
         self.workflow_directory = workflow_directory
         self.terminal_id: str | None = None
@@ -73,20 +96,11 @@ class AgentRuntime(ABC):
         self.message_lock = asyncio.Lock()
         self.pane_state_lock = asyncio.Lock()
         self.lifecycle = asyncio.Lock()
-        self.retained_for_fork = False
         self.failed_pane_id: str | None = None
 
-    async def open_conversation(self) -> None:
-        """Prepare a new or saved conversation if the backend must open it before launching the pane."""
-
-    @abstractmethod
-    async def fork_from(self, seed: Self) -> None:
-        """Prepare an independent branch of a retained idle seed or a closed session from the same harness.
-
-        start() holds the child's lifecycle lock and publishes its tools before calling this hook.
-        The harness owns the history and branch ID; tools and launch settings belong to the child.
-        """
-        ...
+    # -------------------------------------------------------------------------
+    # Core workflow lifecycle (startup, turn dispatch, settlement, teardown)
+    # -------------------------------------------------------------------------
 
     async def start(
         self,
@@ -94,33 +108,64 @@ class AgentRuntime(ABC):
         *,
         initial_state: str,
         is_entry: bool = False,
-        interactive_entry: bool = False,
+        focus_pane: bool | None = None,
         system_prompt: str | None = None,
-        fork_source: Self | None = None,
+        fork_source: Self | RuntimeForkSource | None = None,
     ) -> None:
-        """Open this member's conversation, optionally inheriting a settled fork source's history."""
+        """Open this member's native conversation, launch its pane, and wait until dispatch-ready.
+
+        Called by `AgentScheduler.create_agent` once a role/model slot is granted. Serialized by
+        `self.lifecycle`; if any stage raises or is cancelled, `rollback_failed_start` tears down
+        protocol connections, newly created panes, and published MCP routes before re-raising.
+
+        Startup sequence:
+            remove_failed_pane & ensure_installed
+                --> tool_mcp_host.publish (.mcp-url)
+                --> fork_source is None?
+                    +-- True  --> open_conversation()
+                    +-- False --> fork_from(fork_source)
+                --> build_launch_command --> launch_agent_pane (shielded)
+                --> [focus_pane / is_entry] focus pane for interactive trust/hook prompts
+                --> wait_for_terminal_ready --> wait_for_dispatch_ready --> READY
+                    (on any BaseException --> rollback_failed_start --> re-raise)
+        """
         async with self.lifecycle:
             if self.terminal_id is not None:
                 raise RuntimeError("This runtime already controls a terminal.")
-            if fork_source is not None:
+            if isinstance(fork_source, RuntimeForkSource):
+                if fork_source.harness_name != self.harness_name:
+                    raise TypeError("A conversation can only be forked by the same harness.")
+                if fork_source.workflow_directory.resolve() != self.workflow_directory.resolve():
+                    raise ValueError("A fork snapshot must belong to the same workflow.")
+            elif fork_source is not None:
                 if type(fork_source) is not type(self):
                     raise TypeError("A conversation can only be forked by the same harness.")
-                if fork_source.lifecycle.locked() or (fork_source.terminal_id is not None and not fork_source.retained_for_fork):
-                    raise RuntimeError("A fork source must be a retained idle seed or a closed session.")
+                if fork_source.lifecycle.locked() or fork_source.terminal_id is not None:
+                    raise RuntimeError("A fork source must be an immutable snapshot or a closed session.")
+
+            # Step 1: Remove any pane left by an aborted startup and resolve the CLI binary.
             await self.remove_failed_pane()
             executable = await self.ensure_installed()
+
             try:
+                # Step 2: Expose this member's MCP tools on loopback and write its `.mcp-url` file.
                 await self.tool_mcp_host.publish(
                     self.tool_mcp,
                     address_file=self.get_agent_file_path(".mcp-url"),
                 )
+
+                # Step 3: Initialize or resume the conversation, or branch from a settled fork seed.
                 if fork_source is None:
                     await self.open_conversation()
                 else:
                     await self.fork_from(fork_source)
-                command = self.build_launch_command(executable, system_prompt=system_prompt)
 
-                claim = asyncio.create_task(self.launch_agent_pane(workspace_id, command, initial_state, is_entry))
+                # Step 4: Build the replayable CLI command and claim the terminal pane under a
+                # cancellation shield so `pane_id` and `terminal_id` are bound atomically.
+                command = self.build_launch_command(executable, system_prompt=system_prompt)
+                claim = asyncio.create_task(
+                    self.launch_agent_pane(workspace_id, command, initial_state, is_entry)
+                )
                 try:
                     pane = await asyncio.shield(claim)
                 except asyncio.CancelledError as cancellation:
@@ -129,28 +174,30 @@ class AgentRuntime(ABC):
                     except Exception as error:
                         raise cancellation from error
                     raise
-                if interactive_entry:
-                    # Put login and model selection in front of the user before waiting for readiness.
-                    await run_terminal(["agent", "focus", pane["terminal_id"]], self.terminal_session_name, capture_output=True)
-                agent = await self.wait_for_terminal_ready(pane, interactive_entry=interactive_entry)
-                if not interactive_entry:
-                    await self.wait_for_dispatch_ready(agent)
+
+                # Step 5: Focus the entry pane before waiting so workspace-trust or hook-review
+                # dialogs are immediately visible to the human operator.
+                if focus_pane if focus_pane is not None else is_entry:
+                    await run_terminal(
+                        ["agent", "focus", pane["terminal_id"]],
+                        self.terminal_session_name,
+                        capture_output=True,
+                    )
+
+                # Step 6: Wait for both the native CLI pane and the workflow input channel.
+                agent = await self.wait_for_terminal_ready(pane, is_entry=is_entry)
+                await self.wait_for_dispatch_ready(agent)
                 self.failed_pane_id = None
             except BaseException as error:
-                try:
-                    async with AsyncExitStack() as rollback:
-                        rollback.push_async_callback(self.tool_mcp_host.unpublish, self.tool_mcp)
-                        rollback.push_async_callback(self.remove_failed_pane)
-                        # A protocol connection can already exist when pane creation fails.
-                        await self.stop_agent_runtime()
-                except Exception as cleanup_error:
-                    raise error from cleanup_error
-                finally:
-                    self.pane_id = self.terminal_id = None
+                await self.rollback_failed_start(error)
                 raise
 
     async def wait_for_operator_turn(self) -> None:
-        """Let an independently submitted human turn finish before the workflow arms its next step's tools."""
+        """Wait for any human-submitted turn to settle before arming the next workflow step.
+
+        Called by `BaseAgent.send_message` prior to mutating `step_tool_calls`. Overridden by
+        backends (such as Antigravity) where operator turns share the same runtime process.
+        """
 
     @abstractmethod
     async def send_message(
@@ -158,49 +205,156 @@ class AgentRuntime(ABC):
         message: str,
         mode: MessageDeliveryMode = "queue",
     ) -> None:
-        """Deliver a prompt through the harness's queue or steering interface."""
+        """Deliver `message` to the native conversation via `"queue"` or `"steer"` mode.
+
+        Called by `BaseAgent.send_message` after prepending unread team messages. Implementations
+        must deliver `message` through a private control channel without clobbering any human draft
+        in the interactive prompt editor.
+        """
         ...
 
     @abstractmethod
     async def wait_for_settle(self) -> None:
-        """Wait until this harness's current attempt has settled."""
+        """Block until the native conversation finishes processing all submitted workflow inputs.
+
+        Called by `BaseAgent.wait_for_settle`. Implementations must raise `RuntimeError` (or a
+        backend subclass) if the turn aborts, disconnects, or stalls on an unattended prompt.
+        """
         ...
 
-    async def close(self) -> None:
-        """Stop this agent and remove its tool endpoint, preserving the conversation."""
+    async def snapshot_fork_source(self) -> RuntimeForkSource:
+        """Capture an immutable fork checkpoint while keeping this live conversation active.
+
+        Called by `BaseAgent.snapshot_fork_source` between settled turns. Waits for any manual
+        operator turn inside `self.lifecycle`, then holds `self.message_lock` so no workflow
+        dispatch or teardown races `capture_fork_snapshot()`.
+        """
+        async with self.lifecycle:
+            if self.terminal_id is None:
+                raise RuntimeError("Cannot snapshot a runtime that is not running.")
+            await self.wait_for_operator_turn()
+            async with self.message_lock:
+                return await self.capture_fork_snapshot()
+
+    async def close(self, *, fast: bool = False) -> None:
+        """Stop the running agent process and unpublish its MCP route while keeping saved transcripts.
+
+        Called by `BaseAgent.close` during workgroup teardown or session shutdown (`fast=True`).
+        Acquires both `self.lifecycle` and `self.message_lock` so no concurrent prompt dispatch can
+        race teardown, and always unpublishes `self.tool_mcp` even if stopping the pane fails.
+        """
         async with self.lifecycle, self.message_lock:
             try:
                 await self.remove_failed_pane()
-                await self.stop_agent_runtime()
+                await self.stop_agent_runtime(fast=fast)
                 self.pane_id = self.terminal_id = None
-                self.retained_for_fork = False
             finally:
                 await self.tool_mcp_host.unpublish(self.tool_mcp)
 
-    @classmethod
-    def remove_workflow_storage(cls, workflow_directory: Path) -> None:
-        """Remove links that still refer to a deleted workflow directory."""
-
-    def launch_environment(self) -> Mapping[str, str]:
-        """Return environment variables that the terminal must preserve for this agent process."""
-        return {}
-
-    def tool_stdio_server(self) -> dict[str, object]:
-        """Describe the isolated stdio bridge that forwards this member's MCP requests."""
-        bridge = terminal_executable().with_name("tool_stdio.py")
-        return {
-            "command": sys.executable,
-            "args": ["-I", "-S", str(bridge), str(self.get_agent_file_path(".mcp-url"))],
-        }
+    def has_saved_conversation(self) -> bool:
+        """Return whether this `(workgroup_name, agent_name)` already owns a persisted conversation."""
+        return False
 
     @classmethod
-    def validate_launch_environment(cls) -> None:
-        """Reject missing launch-time configuration that cannot be supplied later in the native pane."""
+    def has_fork_snapshot(cls, workflow_directory: Path, identifier: str) -> bool:
+        """Return whether `identifier` still resolves to a valid fork snapshot for `workflow_directory`."""
+        return False
+
+    @classmethod
+    async def can_open_standby(cls, *, model: str | None = None) -> bool:
+        """Return non-interactively whether this backend CLI is installed and authenticated."""
+        return False
+
+    async def publish_agent_state_to_pane(self, state: str) -> None:
+        """Publish `state` to the terminal sidebar badge without failing the active workflow turn.
+
+        Called by `BaseAgent.set_state`. Serialized by `self.pane_state_lock` so rapid transitions
+        (`running` -> `sleeping` -> `retired`) arrive at the terminal server in exact order.
+        """
+        async with self.pane_state_lock:
+            if self.pane_id is None:
+                return
+            try:
+                await report_terminal_metadata(
+                    self.terminal_session_name,
+                    "pane",
+                    self.pane_id,
+                    {AGENT_STATE_METADATA_KEY: state},
+                )
+            except (OSError, subprocess.CalledProcessError) as error:
+                logger.warning(
+                    "Could not publish {} state {} to pane {}: {}",
+                    self.agent_name,
+                    state,
+                    self.pane_id,
+                    error,
+                )
+
+    def conversation_files(self) -> tuple[Path, ...]:
+        """Return resolved on-disk transcript files owned by this member, or `()` if unavailable.
+
+        Consumed by Watchdog inspection tools to audit member transcripts without mixing in
+        sibling members or parent fork seeds.
+        """
+        return ()
+
+    @classmethod
+    async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
+        """Delete backend-owned external conversation records registered to `workflow_directory`.
+
+        Called by `WorkflowRunner.delete_workflow_session` before deleting `workflow_directory`
+        on `fore-rsi delete`. Backends storing data outside `workflow_directory` override this hook.
+        """
+
+    # -------------------------------------------------------------------------
+    # Backend adapter hooks implemented or overridden by concrete runtimes
+    # -------------------------------------------------------------------------
 
     @classmethod
     @abstractmethod
     async def ensure_installed(cls) -> Path:
-        """Return the selected CLI launcher, preparing it when missing."""
+        """Locate the backend's native CLI executable, installing it if missing.
+
+        Called during pre-session setup (`sessions.host`) and inside `start()`. Returns an
+        absolute `Path` to the executable launcher.
+        """
+        ...
+
+    @classmethod
+    @abstractmethod
+    async def ensure_authenticated(cls, executable: Path, *, model: str | None = None) -> None:
+        """Verify credentials for `executable` (and optional `model`), running interactive login if needed.
+
+        Called by `sessions.host` on the foreground TTY before spawning the detached workflow host.
+        Raises `SystemExit` if authentication or required workspace setup is cancelled.
+        """
+        ...
+
+    async def open_conversation(self) -> None:
+        """Prepare a fresh or resumed native conversation before launching the member's pane.
+
+        Called by `start()` when `fork_source is None` while `self.lifecycle` is held and MCP tools
+        are already published. Backends that open conversations directly via CLI flags may leave
+        this as a no-op.
+        """
+
+    @abstractmethod
+    async def capture_fork_snapshot(self) -> RuntimeForkSource:
+        """Materialize an immutable `RuntimeForkSource` from this settled live runtime.
+
+        Called by `snapshot_fork_source()` while both `self.lifecycle` and `self.message_lock`
+        are held. Implementations must leave this member's active conversation and pane intact.
+        """
+        ...
+
+    @abstractmethod
+    async def fork_from(self, seed: Self | RuntimeForkSource) -> None:
+        """Branch an independent child conversation from a snapshot or closed `seed` of the same harness.
+
+        Called by `start()` when `fork_source` is provided while `self.lifecycle` is held and the
+        child's own MCP tools are published. Implementations must preserve `seed`'s transcript
+        untouched and bind the child to its own conversation ID and tool endpoint.
+        """
         ...
 
     @abstractmethod
@@ -210,39 +364,115 @@ class AgentRuntime(ABC):
         *,
         system_prompt: str | None = None,
     ) -> list[str]:
-        """Return the native client's replayable command for this member's pane."""
+        """Return the replayable argv command line used by the terminal server to run this pane.
+
+        Called by `start()` after conversation preparation. Because the terminal server replays
+        this command if a pane is restarted, arguments must reference stable discovery files rather
+        than ephemeral ports or single-use fork flags.
+        """
         ...
 
-    async def remove_failed_pane(self) -> None:
-        """Remove a pane created by a startup attempt that did not complete."""
-        if self.failed_pane_id is not None:
-            await run_terminal(
-                ["pane", "remove", "--key", self.pane_key, "--terminal-id", self.failed_pane_id],
-                self.terminal_session_name, capture_output=True,
-            )
-            self.failed_pane_id = None
+    def launch_environment(self) -> Mapping[str, str]:
+        """Return extra environment variables persisted on this member's terminal pane.
 
-    def conversation_files(self) -> tuple[Path, ...]:
-        """Return materialized native transcripts belonging to this member, if the backend exposes them."""
-        return ()
+        Called by `get_pane()` when creating or ensuring the terminal pane.
+        """
+        return {}
+
+    async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:
+        """Wait until the backend's private workflow input channel is connected and bound.
+
+        Called at the end of `start()` after `wait_for_terminal_ready()` confirms the TUI is live.
+        """
+
+    async def stop_agent_runtime(self, *, fast: bool = False) -> None:
+        """Exit the live CLI in this member's pane without submitting any buffered operator draft.
+
+        Called by `close()` and `rollback_failed_start()`. During whole-workflow shutdown (`fast=True`),
+        bounds the graceful `Ctrl+C` wait to 1.5 seconds and removes the pane immediately if a running
+        tool call prevents the CLI from exiting promptly.
+        """
+        agent = await self.get_agent()
+        if agent is None:
+            return
+        await run_terminal(
+            ["agent", "send-keys", agent["terminal_id"], "ctrl+c", "ctrl+c"],
+            self.terminal_session_name,
+            capture_output=True,
+        )
+        timeout_ms = "1500" if fast else "30000"
+        try:
+            await run_terminal(
+                ["agent", "wait", agent["terminal_id"], "--until-stopped", "--timeout", timeout_ms],
+                self.terminal_session_name,
+                capture_output=True,
+            )
+        except subprocess.CalledProcessError:
+            if not fast:
+                raise
+            try:
+                await run_terminal(
+                    ["pane", "remove", "--key", self.pane_key, "--terminal-id", agent["terminal_id"]],
+                    self.terminal_session_name,
+                    capture_output=True,
+                )
+            except subprocess.CalledProcessError:
+                pass
+
+    # -------------------------------------------------------------------------
+    # Shared MCP stdio bridge, member file paths, pane management, and rollback
+    # -------------------------------------------------------------------------
+
+    def tool_stdio_server(self) -> dict[str, object]:
+        """Return the `{command, args}` descriptor for the isolated `tool_stdio.py` MCP bridge.
+
+        Consumed by backends (Codex, Claude Code, Antigravity) whose native CLIs speak MCP over
+        stdio. Runs Python with `-I -S` and resolves the live HTTP port from `.mcp-url` per request.
+        """
+        bridge = terminal_executable().with_name("tool_stdio.py")
+        return {
+            "command": sys.executable,
+            "args": ["-I", "-S", str(bridge), str(self.get_agent_file_path(".mcp-url"))],
+        }
 
     def get_agent_file_path(self, suffix: str) -> Path:
-        """Keep group and member names distinct even on case-insensitive filesystems."""
+        """Return a collision-free path under `self.harness_directory` for `(workgroup, agent)`.
+
+        Hex-encoding both names preserves case distinctions on macOS/Windows filesystems and avoids
+        path-separator hazards from arbitrary workgroup or agent identifiers.
+        """
         group = self.workgroup_name.encode().hex()
         member = self.agent_name.encode().hex()
         return self.harness_directory / f"member-{group}-{member}{suffix}"
 
     async def launch_agent_pane(
-        self, workspace_id: str, command: Sequence[str], initial_state: str, is_entry: bool,
+        self,
+        workspace_id: str,
+        command: Sequence[str],
+        initial_state: str,
+        is_entry: bool,
     ) -> PaneLocation:
-        """Claim the pane and bind its terminal ID as one cancellation-shielded startup step."""
+        """Ensure the member's terminal pane and start its CLI process as one shielded unit.
+
+        Called by `start()` inside `asyncio.shield` so `self.pane_id`, `self.terminal_id`, and
+        `self.failed_pane_id` stay synchronized with the terminal server if cancelled mid-flight.
+        """
         pane = await self.get_pane(workspace_id, command, initial_state=initial_state)
         await self.start_agent_in_pane(pane, command, is_entry)
         return pane
 
-    async def get_pane(self, workspace_id: str, command: Sequence[str], *, initial_state: str) -> PaneLocation:
-        """Create or reuse the member's pane with its workflow identity and initial state."""
-        terminal_session_name = self.terminal_session_name
+    async def get_pane(
+        self,
+        workspace_id: str,
+        command: Sequence[str],
+        *,
+        initial_state: str,
+    ) -> PaneLocation:
+        """Create or reuse this member's keyed terminal pane and publish its initial sidebar tokens.
+
+        Records `self.failed_pane_id` whenever a brand-new pane is created so `rollback_failed_start`
+        can remove an orphaned pane if startup fails before completion.
+        """
         pane_metadata = {
             "fore_rsi_group": self.workgroup_name,
             "fore_rsi_member": self.agent_name,
@@ -251,7 +481,7 @@ class AgentRuntime(ABC):
         if self.workgroup_name == WorkflowConfig.GLOBAL_WORKGROUP_NAME:
             pane_metadata["fore_rsi_group_order"] = "0"
         pane = await ensure_terminal_pane(
-            terminal_session_name,
+            self.terminal_session_name,
             key=self.pane_key,
             working_directory=Path.cwd(),
             workspace_id=workspace_id,
@@ -264,83 +494,113 @@ class AgentRuntime(ABC):
             self.failed_pane_id = pane["terminal_id"]
         return pane
 
-    async def publish_agent_state_to_pane(self, state: str) -> None:
-        """Update the sidebar without turning a display failure into a failed workflow turn."""
-        # Overlapping send, settle and close operations must reach the pane in transition order.
-        async with self.pane_state_lock:
-            if self.pane_id is None:
-                return
-            try:
-                await report_terminal_metadata(
-                    self.terminal_session_name, "pane", self.pane_id, {AGENT_STATE_METADATA_KEY: state}
-                )
-            except (OSError, subprocess.CalledProcessError) as error:
-                logger.warning(
-                    "Could not publish {} state {} to pane {}: {}", self.agent_name, state, self.pane_id, error
-                )
-
     async def start_agent_in_pane(
         self,
         pane: PaneLocation,
         command: Sequence[str],
         is_entry: bool,
     ) -> None:
-        """Start the selected CLI in a prepared pane and bind its Runtime identity."""
-        terminal_session_name = self.terminal_session_name
+        """Spawn `command` inside `pane`, bind `pane_id`/`terminal_id`, and tag workspace entry.
+
+        Called by `launch_agent_pane`. When `is_entry=True`, publishes `fore_rsi_entry` on the
+        workspace so the foreground terminal focuses the Coordinator on attach.
+        """
         target = pane["terminal_id"]
         await run_terminal(
-            ["agent", "start", target, "--kind", self.harness_name, "--pane", pane["pane_id"],
-             "--managed-executable", command[0], "--no-wait", "--", *command[1:]],
-            terminal_session_name,
+            [
+                "agent",
+                "start",
+                target,
+                "--kind",
+                self.harness_name,
+                "--pane",
+                pane["pane_id"],
+                "--managed-executable",
+                command[0],
+                "--no-wait",
+                "--",
+                *command[1:],
+            ],
+            self.terminal_session_name,
             capture_output=True,
         )
         self.pane_id, self.terminal_id = pane["pane_id"], target
         if is_entry:
             await report_terminal_metadata(
-                terminal_session_name,
+                self.terminal_session_name,
                 "workspace",
                 pane["workspace_id"],
                 {"fore_rsi_entry": target},
             )
 
-    async def wait_for_terminal_ready(self, pane: PaneLocation, *, interactive_entry: bool) -> dict[str, object]:
-        """Wait for the bound CLI; human setup has no dispatch deadline and a process exit still fails the wait."""
+    async def wait_for_terminal_ready(
+        self,
+        pane: PaneLocation,
+        *,
+        is_entry: bool,
+    ) -> dict[str, object]:
+        """Wait for the terminal server to confirm the native CLI in `pane` is interactive-ready.
+
+        Entry panes wait without a timeout so operators can review first-run workspace-trust or
+        hook prompts at their own pace; automated panes enforce a 30-second startup deadline.
+        """
         target = pane["terminal_id"]
-        timeout = [] if interactive_entry else ["--timeout", "30000"]
+        timeout = [] if is_entry else ["--timeout", "30000"]
         result = await run_terminal(
             ["agent", "wait", target, "--until-ready", *timeout],
             self.terminal_session_name,
             capture_output=True,
         )
         agent = json.loads(result.stdout)["result"]["agent"]
-        if (agent["terminal_id"], agent.get("name"), agent.get("agent")) != (target, target, self.harness_name):
+        if (agent["terminal_id"], agent.get("name"), agent.get("agent")) != (
+            target,
+            target,
+            self.harness_name,
+        ):
             raise RuntimeError(f"{self.harness_name} no longer owns pane {pane['pane_id']}.")
         return agent
 
-    async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:
-        """Let a backend confirm its workflow input channel before an automated first turn."""
-
-    async def stop_agent_runtime(self) -> None:
-        """Quit the bound editor without submitting any draft already in its input buffer."""
-        agent = await self.get_agent()
-        if agent is None:
-            return
-        await run_terminal(
-            ["agent", "send-keys", agent["terminal_id"], "ctrl+c", "ctrl+c"],
-            self.terminal_session_name, capture_output=True,
-        )
-        await run_terminal(
-            ["agent", "wait", agent["terminal_id"], "--until-stopped", "--timeout", "30000"],
+    async def get_agent(self) -> dict | None:
+        """Return the live terminal agent descriptor if `self.terminal_id` still owns its pane."""
+        if self.terminal_id is None:
+            return None
+        result = await run_terminal(
+            ["agent", "list"],
             self.terminal_session_name,
             capture_output=True,
         )
-
-    async def get_agent(self) -> dict | None:
-        """Return the live terminal record while the bound identity and agent still match."""
-        if self.terminal_id is None:
-            return None
-        result = await run_terminal(["agent", "list"], self.terminal_session_name, capture_output=True)
         for agent in json.loads(result.stdout)["result"]["agents"]:
-            if agent["terminal_id"] == self.terminal_id == agent.get("name") and agent.get("agent") == self.harness_name:
+            if (
+                agent["terminal_id"] == self.terminal_id == agent.get("name")
+                and agent.get("agent") == self.harness_name
+            ):
                 return agent
         return None
+
+    async def remove_failed_pane(self) -> None:
+        """Remove a newly created terminal pane left behind by an incomplete `start()` attempt."""
+        if self.failed_pane_id is not None:
+            await run_terminal(
+                ["pane", "remove", "--key", self.pane_key, "--terminal-id", self.failed_pane_id],
+                self.terminal_session_name,
+                capture_output=True,
+            )
+            self.failed_pane_id = None
+
+    async def rollback_failed_start(self, error: BaseException) -> None:
+        """Tear down partial runtime state, failed panes, and MCP routes after `start()` fails.
+
+        Executes cleanup in reverse acquisition order: stops any partially opened agent runtime or
+        protocol connection, removes any newly created pane, unpublishes the MCP route, and clears
+        `pane_id` / `terminal_id`. Chains any cleanup exception onto `error`.
+        """
+        try:
+            async with AsyncExitStack() as rollback:
+                rollback.push_async_callback(self.tool_mcp_host.unpublish, self.tool_mcp)
+                rollback.push_async_callback(self.remove_failed_pane)
+                # A backend protocol connection can already exist even when pane creation fails.
+                await self.stop_agent_runtime()
+        except Exception as cleanup_error:
+            raise error from cleanup_error
+        finally:
+            self.pane_id = self.terminal_id = None

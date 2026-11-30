@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Inspect a workflow's evidence, message its members and submit a written review."""
+"""Watchdog role auditing exploration records and native transcripts on a periodic schedule.
+
+`WatchdogAgent` observes `ExplorationPool` snapshots and live/retired agent transcript
+files without controlling workflow dispatch, alerting peers via `send_team_message` and
+publishing Markdown audit reports to `WatchdogReports`.
+"""
 
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -14,9 +19,9 @@ from fore_rsi.rsi_workflows.default import PROMPTS_DIR
 from fore_rsi.utils.prompt_renderer import merge_prompts, render_prompt
 from fore_rsi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from fore_rsi.workflow_runtimes.task import TaskRevision
+from fore_rsi.workflow_runtimes.watchdog_reports import WatchdogReports
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
-from .reports import WatchdogReports
 from .tools import submit_watchdog_report
 
 if TYPE_CHECKING:
@@ -24,7 +29,7 @@ if TYPE_CHECKING:
 
 
 class WatchdogAgent(BaseAgent):
-    """Review progress against the task and publish evidence without directing the workflow."""
+    """Audit session progress against task constraints and publish timestamped Markdown reviews."""
 
     role_name = "Watchdog"
     review_tools = ExpectedToolCalls("review_workflow", frozenset({submit_watchdog_report.__name__}))
@@ -32,7 +37,7 @@ class WatchdogAgent(BaseAgent):
     def __init__(
         self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: "DefaultWorkflow",
     ) -> None:
-        """Bind this member's publication tool to the session's report history."""
+        """Bind `submit_watchdog_report` and session `WatchdogReports` store to `self`."""
         self.workflow = workflow
         self.reports = WatchdogReports(workflow.session_directory)
         self.review_number = 0
@@ -46,39 +51,63 @@ class WatchdogAgent(BaseAgent):
         ])
 
     async def review_progress(self, revision: TaskRevision) -> bool:
-        """Give the Watchdog the evidence paths and a fresh report directory; wait for its submission."""
+        """Create a fresh review directory, prompt `watchdog/review.j2`, and await report publication.
+
+        Called by `run_watchdog_subflow` when `watchdog_interval_seconds` elapses.
+
+        Review turn flow:
+            `reports.start_review` --> index transcript paths (`conversation_records`)
+                --> render `watchdog/review.j2` --> `request_submission(submit_watchdog_report)`
+                +-- report published --> return True
+                +-- retries left     --> prompt to finish report without resending reminders
+        """
         self.review_number += 1
         self.review_directory = self.reports.start_review(self.agent_name, self.review_number)
         prompt = render_prompt(PROMPTS_DIR / "watchdog/review.j2", {
-            "revision": revision.revision_number, "task_file": revision.revision_file_path.resolve(),
-            "pool": self.workflow.exploration_pool, "members": self.conversation_records(),
-            "reports": self.reports.list(), "review_directory": self.review_directory, "tool": submit_watchdog_report.__name__,
+            "revision": revision.revision_number,
+            "task_file": revision.revision_file_path.resolve(),
+            "pool": self.workflow.exploration_pool,
+            "members": self.conversation_records(),
+            "reports": self.reports.list(),
+            "review_directory": self.review_directory,
+            "tool": submit_watchdog_report.__name__,
         })
         self.review_revision = revision
         try:
             return await self.request_submission(
-                prompt, self.review_tools,
-                retry_prompt=f"Finish the Markdown report under `{self.review_directory}` and submit its absolute path with "
-                             f"`{submit_watchdog_report.__name__}`. Do not resend reminders already delivered.",
+                prompt,
+                self.review_tools,
+                retry_prompt=(
+                    f"Finish the Markdown report under `{self.review_directory}` and submit its absolute path with "
+                    f"`{submit_watchdog_report.__name__}`. Do not resend reminders already delivered."
+                ),
             )
         finally:
             self.review_revision = None
 
     async def live_teammates(self) -> dict[str, BaseAgent]:
-        """Resolve recipients without sending a reminder based on a superseded task revision."""
+        """Resolve live recipients for `send_team_message`, blocking reminders if the task revision changed.
+
+        Invariant: Prevents the Watchdog from nudging teammates based on constraints from a
+        superseded `TaskRevision` when the Coordinator updates the task mid-audit.
+        """
         revision = self.review_revision
         teammates = await super().live_teammates()
         if revision is not None and self.workflow.task.current_task is not revision:
-            raise ToolError("The task changed during this review. Submit your report for the reviewed revision without reminders.")
+            raise ToolError(
+                "The task changed during this review. Submit your report for the reviewed revision without reminders."
+            )
         return teammates
 
     def conversation_records(self) -> dict[str, tuple[str, tuple[Path, ...]]]:
-        """Index this workflow's native evidence by member name without loading any transcript content."""
+        """Index `{full_member_name: (state_label, transcript_file_paths)}` across active and retired groups."""
         records = {}
         for group in self.workflow.workgroups.values():
-            for member in group.agents.values():
-                state = "fork seed" if group.is_fork_seed else member.state.value
-                records[member.get_full_name()] = state, member.agent_runtime.conversation_files()
             for name, paths in group.retired_records.items():
                 records[name] = "retired", tuple(path for path in paths if path.is_file())
+            for member in group.agents.values():
+                records[member.get_full_name()] = (
+                    member.state.value,
+                    member.agent_runtime.conversation_files(),
+                )
         return records

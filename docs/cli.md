@@ -1,113 +1,204 @@
-# CLI reference
+# ForeRSI CLI Reference
 
 English | [简体中文](cli_zh.md)
 
-## Start a session
+Reference for `fore-rsi` commands, options, exit codes, and session files. For task authoring, backend sign-in, runtime steering, and `Work progress` usage, see the [User Guide](guide.md).
 
-Run `fore-rsi` or `fore-rsi run` in the project directory to start a ForeRSI session and describe the task in the conversation. Both forms accept the same options. You can select a workflow, choose an agent backend, name the session, and supply a task file:
+## Synopsis
+
+```text
+fore-rsi [SESSION_OPTIONS] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
+fore-rsi [SESSION_OPTIONS] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [LOGGING_OPTIONS] resume
+fore-rsi [LOGGING_OPTIONS] [--cache-dir PATH] list
+fore-rsi [LOGGING_OPTIONS] [--cache-dir PATH] stop --session NAME
+fore-rsi [LOGGING_OPTIONS] [--cache-dir PATH] delete --session NAME
+fore-rsi -h | --help
+fore-rsi --version
+```
+
+Option names accept hyphens (`--max-attempts`) or underscores (`--max_attempts`). Values can be passed as `--option VALUE` or `--option=VALUE`.
+
+## Commands
+
+### Default action and `run`
+
+Start a new workflow session or reopen `Work progress` for an existing session:
 
 ```bash
-fore-rsi --session sglang-throughput \
+# Start a new session, or open Work progress if sglang-throughput already exists
+fore-rsi --session sglang-throughput
+
+# Explicitly start a new session with a task file (requires an unused session name)
+fore-rsi run --session sglang-throughput \
   --task tasks/inference-optimization/sglang-throughput.md
 ```
 
-Run this example from the ForeRSI repository root. In an interactive terminal, `--task` opens the Coordinator with the file ready. Sign in or select a model if needed, then send `continue` to start. The Coordinator reads the file and incorporates any additional instructions in your message before starting the team.
+- Requires an interactive terminal (`stdin` and `stdout` connected to a TTY).
+- Omitting the positional command starts a new workflow when the session name (`default` if `--session` is omitted) has no saved `workflow.json`, or opens `Work progress` when `workflow.json` already exists and no workflow options were supplied. If the existing session is stopped and backend credentials are available, ForeRSI mounts the Coordinator in standby so you can resume execution anytime by pressing `R` in `Work progress` or messaging the Coordinator.
+- Passing `run` or any workflow option (`--workflow`, `--task`, `--harness`, `--model`, `--effort`, `--max-attempts`, `--max-rounds-without-progress`) without `resume` requests a new workflow and fails with exit code `2` (or `1` if only a terminal snapshot exists) when the session name is already in use.
+- Before creating a new session, ForeRSI installs the selected backend CLI if absent and runs its credential check (`ensure_authenticated`), prompting interactively in the terminal when login or workspace trust is required.
+- Inside the attached ForeRSI terminal, all session panes are managed as a single workspace: press `Ctrl+B` then `q` to detach while keeping the session running, or press `Ctrl+C` twice in an active session (once in a standby or archived view) to stop the workflow and terminal server while retaining checkpoints and session files.
 
-In a script without an interactive terminal, `--task FILE` starts automatically and the command returns the workflow outcome. Set up any required credentials, workspace trust and permissions before starting the script.
+### `resume`
 
-Startup options:
+Resume an existing workflow session from its saved task revisions, active elapsed timer, fork seeds, and workgroup checkpoints:
 
-- `--workflow NAME` selects a registered workflow by name. The built-in `default` is selected if you omit it.
-- `--harness NAME` selects the native agent CLI: `pi`, `codex`, `claude` (Claude Code), or `antigravity` (Google Antigravity CLI). The default is Pi.
-- `--model MODEL` selects the entry agent's model (the Coordinator in the default workflow). Use a model name accepted by the backend, or omit it to keep the native selection.
-- `--effort LEVEL` sets reasoning effort for that agent, independently of `--model`. For example: `fore-rsi --harness claude --model sonnet --effort high`. Supported levels depend on the backend and model; omitting the option keeps the native setting.
-- `--max-attempts N` caps attempts per required tool submission (default: 3). In the default workflow, it also caps direction proposals per round, implementation submissions for review per exploration item, and total finish-review attempts per workgroup. Each limit includes the first attempt.
-- `--max-rounds-without-progress N` stops an exploration branch in the default workflow after N consecutive rounds without progress. Use a positive integer (default: 3). This limit is independent of `--max-attempts`.
-- `--session NAME` names the new workflow. Choose a name that has no saved workflow yet.
-- `--task FILE` provides a Markdown task file. Omit it to describe the task in the conversation.
-- `--cache-dir PATH` chooses workflow storage for a new session (default: `./cache`). Relative paths use the current project's Git repository root, or the startup directory outside Git; absolute paths are used directly. Workflow data is stored in its `workflows/` subdirectory. Each session name keeps its original storage location for the current user, even when started again from another directory.
+```bash
+# Resume the default session or a named session
+fore-rsi resume --session sglang-throughput
 
-Agent conversations target a 1M-token context window where the selected model supports it. By default, the backend prepares to summarize earlier messages at about 80% of the available window. Pi and Codex check at turn boundaries; native limits can trigger compaction sooner. If your Claude Code model requires a separate `[1m]` variant, select that variant. For a custom endpoint, use the capacity declared in the backend's model configuration.
+# Optionally override entry model/effort or retry budgets when resuming
+fore-rsi resume --session sglang-throughput --model gpt-5.4 --effort high
+```
 
-Quote values containing spaces. Relative task paths are relative to the working directory. To change a requirement, tell the Coordinator in the same conversation. The team works from the latest revision; earlier revisions remain available in the session directory.
+- Requires an interactive terminal and an existing saved session (`default` when `--session` is omitted); exits with code `2` if the session does not exist or if `--workflow`, `--task`, or `--harness` is supplied.
+- Reattaches directly when the session is already `running`, or verifies backend CLI authentication and resumes execution when `stopped`, `interrupted`, `failed`, or `completed`.
+- Continues in-flight exploration workgroups, candidate checkouts, and queued/interrupted experiments automatically when no task-wide stop was latched (having Experimenters inspect and clean up interrupted test resources on restart), or opens in interactive Coordinator mode when a prior `time_budget` / `stop_conditions` latch or `completed` state awaits updated user instructions.
 
-For example, tell the Coordinator, “Share eight GPUs among three Experimenters and review progress every 20 minutes.” If you resize the team, new measurements wait until current runs finish and the team has reassigned its resources. Set the Experimenter quota to zero to pause new measurements.
+### `list`
 
-To bound the whole task, tell the Coordinator “Use a total budget of 30 minutes,” or give an evidence-based condition, such as “Stop once a candidate beats the baseline by 10% without failing the quality check.” A budget starts when the first task is accepted and includes time spent waiting or paused. You can shorten, extend, or remove the limit while the task is running; revisions keep the original start time. With no budget there is no deadline. A Checker must confirm a whole-task condition against the evidence; finishing one branch does not stop the other branches.
-
-For Antigravity, start `fore-rsi --harness antigravity --task task.md` from a shell with `GEMINI_API_KEY`, or with [Google Cloud Application Default Credentials](https://antigravity.google/docs/install/#application-default-credentials-adc) and `AGY_ADC_AUTH=true`. The backend uses these credentials rather than a personal Antigravity subscription. In an interactive terminal, send your starting instruction in the native Coordinator conversation. Other members have separate conversation panes: Enter sends your message, Shift+Enter inserts a newline, and Ctrl+C interrupts the current turn without submitting your draft. Context size and compaction follow Antigravity's native policy.
-
-With `--harness claude`, workflow messages appear in the member’s existing Claude Code conversation and leave its prompt box free for you to type. If you interrupt a turn with `Esc`, send a message in that terminal before dispatching more work: Claude Code pauses plugin-initiated prompts after a manual stop.
-
-`fore-rsi --help` lists available options; `fore-rsi --version` prints the installed version. Both commands exit after displaying their output.
-
-## List sessions
-
-List registered workflows from their saved locations and local terminal sessions:
+List registered workflow sessions across saved storage bindings, unbound workflow records under `--cache-dir`, and local terminal sessions:
 
 ```bash
 fore-rsi list
 ```
 
-`WORKFLOW` shows the registered workflow name. `WORKFLOW_STATE` preserves recorded `completed`, `stopped`, and `failed` outcomes. For a `running` record, it checks the local host's PID and creation time: a matching live process remains `running`, an exited host or reused PID shows `interrupted`, and missing identity or unavailable process information shows `unknown`. These observations do not change the saved record.
+`list` runs in both interactive and non-interactive shells, writes a four-column table (`SESSION`, `WORKFLOW`, `WORKFLOW_STATE`, `TERMINAL_SERVER`) to `stdout`, does not accept `--session` or workflow options, and never modifies saved session files.
 
-`TERMINAL_SERVER` independently shows `running`, `stopped`, or `unavailable`. A dash (`—`) marks a missing record or a workflow record that has no saved state.
+`WORKFLOW_STATE` values:
 
-Saved sessions do not need `--cache-dir` for listing, stopping, or deletion. The current project's default cache, or a directory selected with `--cache-dir`, is also checked for workflow records without a saved storage binding.
+| Value | Meaning |
+| --- | --- |
+| `running` | Saved state is `running`, and the local host process matching the recorded PID and creation timestamp is alive |
+| `completed` | Workflow finished all scheduled work normally |
+| `stopped` | Workflow stopped cleanly via `fore-rsi stop`, `Ctrl+C`, an elapsed time budget, or a confirmed stop condition |
+| `failed` | Workflow host exited with an unhandled exception |
+| `interrupted` | Saved state is `running`, but the recorded host process exited or its PID was reused without recording shutdown |
+| `unknown` | Host PID or creation timestamp is missing, or the OS denied process inspection |
+| `—` | No `workflow.json` record or saved state exists for this session |
 
-To inspect a saved workflow, use its name with `fore-rsi workprogress --session NAME`.
+`TERMINAL_SERVER` values:
 
-## Open work progress
+| Value | Meaning |
+| --- | --- |
+| `running` | Session terminal server is active |
+| `stopped` | Session terminal snapshot exists on disk and its server is stopped |
+| `unavailable` | Session terminal exists, but connecting to its server returned an error |
+| `—` | No terminal session exists for this name |
 
-Select Work progress at the top of the sidebar to switch to the progress page. Under the workspace, `global` is the first group. Its first member is the workflow's entry agent, listed by name. To open the progress page in a separate terminal:
+### `stop`
 
-```bash
-fore-rsi workprogress --session sglang-throughput
-```
-
-The sidebar and progress page default to English. Select `中文` or `English` in the top-right corner of the progress page to switch both. ForeRSI remembers your choice across sessions and in the separate viewer.
-
-Press `q` or `Esc` to close this separate viewer without affecting the workflow. In the expanded desktop sidebar, select `+ Terminal` to open a terminal and select its name to return to it. You can close your own panes; the workflow keeps its progress and agent panes open. The command uses the session's saved location and does not accept `--cache-dir`.
-
-While the workflow runs, the progress page shows active exploration groups and their quota (for example, `3/4`). Groups try openings one at a time. A replacement that finds no viable direction or exits without verified progress leaves its slot open rather than starting another batch. When the workflow ends, the header shows the outcome instead. Hover over a task-wide stop to read its full reason.
-
-Select a node for its experiment result and working notes. `Blocked` means work cannot proceed, not just that it is waiting its turn. If experiment cleanup is unconfirmed, check that jobs stopped and resources were released. Tell the Coordinator if the task is still active. If the experiment team could not allocate resources, ask the Coordinator to resubmit the task to retry. A branch that ended early shows `Stopped`, with the reason in its Overview. Select a Watchdog report in the adjacent chain to read that review.
-
-For a task-wide view, open `report.md` in the default workflow's session directory (`<cache-dir>/workflows/<session>/`). Its measurements table shows each exploration on one row. For each dataset or workload condition and metric, adjacent columns show the measured value and its gain over the baseline. For each comparison, the search chart shows all reported attempts; the milestone chart shows which measured configurations were adopted. If the whole task stops, the report records why and links to any experiment whose cleanup could not be confirmed. Running out of time does not mean the goal was achieved.
-
-## Stop a session
-
-Stop a session while keeping its data:
+Stop a named session's workflow host and terminal server while retaining all session data and storage bindings:
 
 ```bash
 fore-rsi stop --session sglang-throughput
 ```
 
-`stop` requires `--session NAME` and uses the saved storage location. It waits for workflow cleanup before stopping the terminal server, keeping session data and the storage binding. An already stopped session succeeds; an unknown name reports an error. The default session can also be stopped with `--session default`. On Windows, exit the running workflow first.
+- Works in both interactive and non-interactive shells.
+- Requires `--session NAME` (pass `--session default` to stop the default session).
+- Resolves the session's bound cache directory automatically, waits for cooperative workflow cleanup before stopping the terminal server, and prints `stopped session NAME` to `stdout`.
+- Stopping an already stopped session succeeds with exit code `0`; an unknown session name exits with code `1`.
 
-## Delete a session
+### `delete`
 
-Stop and delete a named session:
+Stop a named session and delete its workflow directory, native agent conversations, terminal session, and storage binding:
 
 ```bash
 fore-rsi delete --session sglang-throughput
 ```
 
-`delete` requires `--session NAME`. It uses the session's saved storage location, stops the workflow and waits for cleanup, then stops and deletes the terminal session, and finally removes the workflow directory and its storage binding. It also handles sessions present on only one side. If shutdown fails, the command reports the error and retains the workflow cache and binding.
+- Works in both interactive and non-interactive shells.
+- Requires `--session NAME` and rejects the reserved `default` session.
+- Waits for workflow shutdown and cleanup, deletes the terminal session, removes native agent transcripts created for the workflow, deletes `<cache-dir>/workflows/<session>/` and its entry in `sessions.sqlite3`, and prints `deleted session NAME` to `stdout`.
+- Also cleans up sessions that exist on only the workflow side or only the terminal side. If workflow shutdown fails, retains the workflow directory and storage binding.
+- Preserves project files outside `<cache-dir>/workflows/<session>/` as well as personal agent CLI settings and conversation history created outside ForeRSI.
 
-Deletion removes the session's native agent conversations along with its workflow data. It preserves the default session `default`, project files outside the session directory, and the native CLI's personal settings and history outside ForeRSI. On Windows, exit the running workflow before deleting its session.
+## Options
 
-`--workflow`, `--harness`, `--model`, `--effort`, `--max-attempts`, `--max-rounds-without-progress`, and `--task` apply only to `run`. `--cache-dir` applies to `run`, `list`, `stop`, and `delete`.
+### General and session options
 
-## Diagnostic logs
+| Option | Default | Description |
+| --- | --- | --- |
+| `-h`, `--help` | — | Print CLI usage and exit with code `0` |
+| `--version` | — | Print `fore-rsi <version>` to `stdout` and exit with code `0` |
+| `--session STR` | `default` (required for `stop` and `delete`; rejected by `list`) | Session identifier shared by the workflow record and ForeRSI terminal workspace; must be a single directory name |
+| `--cache-dir PATH` | `./cache` | Storage root for a new session or unbound `list` scan. Relative paths resolve from the current Git repository root (or working directory outside Git). Once created, each session name stays bound to its original cache directory for the current user |
 
-Python diagnostics default to `INFO`. While the interactive terminal is open, workflow logs go to `<cache-dir>/workflows/<session>/workflow.log` or the file selected with `--log-file`. Other commands and redirected stderr keep their normal output. To increase detail or write JSON:
+### Workflow options
 
-```bash
-fore-rsi --log-level DEBUG
-fore-rsi --log-format json --log-file logs/fore-rsi.jsonl
+`--workflow`, `--task`, and `--harness` apply only when starting a new session (`run` or default launch). `--model`, `--effort`, `--max-attempts`, and `--max-rounds-without-progress` also work with `resume` to override saved settings. Passing workflow options with `list`, `stop`, or `delete` exits with code `2`.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--workflow NAME \| MODULE:CLASS` | `default` | Registered workflow name (`default` or an installed `fore_rsi.workflows` entry-point plugin) or Python `module:ClassName` import target resolved from the working directory or project root |
+| `--task PATH` | None | Markdown task file resolved relative to the current working directory and sent automatically to the entry agent at startup |
+| `--harness {pi,codex,claude,antigravity}` | `pi` | Native agent CLI runtime (`agy` is also accepted as an alias for `antigravity`) |
+| `--model STR` | Backend default | Model identifier passed to the entry agent (such as the Coordinator in `default`) |
+| `--effort {off,minimal,low,medium,high,xhigh,max}` | Backend default | Reasoning effort level passed to the entry agent |
+| `--max-attempts INT` | `3` | Maximum attempts (minimum `1`, including the initial try) per required tool submission, direction proposal round, implementation review, or cumulative workgroup finish review |
+| `--max-rounds-without-progress N` | `3` | Positive integer setting how many consecutive rounds without Checker-verified progress an exploration branch may run before stopping in `default` |
+
+### Logging options
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--log-level {TRACE,DEBUG,INFO,SUCCESS,WARNING,ERROR,CRITICAL}` | `INFO` | Minimum Python diagnostic log level |
+| `--log-file PATH` | `<cache-dir>/workflows/<session>/workflow.log` for workflow hosts; none for foreground CLI commands | Append UTF-8 diagnostics to `PATH`, creating missing parent directories (`--help` and `--version` do not create log files) |
+| `--log-format {text,json}` | `text` | Diagnostic log format written to `stderr` and `--log-file`. Command results remain on `stdout` |
+
+## Exit status
+
+| Code | Condition |
+| --- | --- |
+| `0` | Command succeeded, or `--help` / `--version` completed |
+| `1` | Runtime or shutdown error, cancelled sign-in or workspace trust, concurrent session lock conflict, unknown session on `stop`/`delete`, or multiple failed native subprocesses |
+| `2` | CLI usage or validation error: invalid flag, incompatible command/option combination, missing `--task` file, invalid `--workflow` or `--harness`, non-interactive terminal when opening a session, or existing workflow session on `run` |
+| `130` / `128 + N` | Interrupted by `Ctrl+C` (`SIGINT`, `130`) or terminated by signal `N` (`SIGTERM`, `SIGHUP`, `SIGBREAK`) |
+| Subprocess code | Exit status propagated from a single failed native subprocess |
+
+## Session directory layout
+
+Each workflow session stores its state, logs, exploration database, and reports under `<cache-dir>/workflows/<session>/`:
+
+```text
+<cache-dir>/workflows/<session>/
+├── workflow.json
+├── workflow.log
+├── checkpoint.json
+├── task_revision_1.json
+├── task_elapsed.json
+├── task_stop.json
+├── report.md
+├── code/
+├── figures/
+│   └── progress/
+├── exploration_pool/
+│   ├── exploration_status.sqlite3
+│   └── <id>-<name>/
+│       ├── progress.md
+│       ├── exploration_record.md
+│       └── experiment_report.json
+├── watchdog_reports/
+│   ├── published.json
+│   └── <watchdog>-review-<n>/
+└── harnesses/
+    └── <harness>/
 ```
 
-`--log-format` applies to stderr and the optional file. File output appends in UTF-8 and creates missing parent directories. Use separate files for independently running processes. Help and version commands do not create log files, and normal command results remain on stdout.
+| Path | Contents |
+| --- | --- |
+| `workflow.json` | Session name, workflow name, selected harness, recorded state, and host process PID and creation timestamp |
+| `workflow.log` | Default Python diagnostic log for the detached workflow host |
+| `checkpoint.json` | Saved workgroup, fork-snapshot, and subflow resume state for `fore-rsi resume` (`default` workflow) |
+| `task_revision_<N>.json` | Immutable task declarations published by the Coordinator in revision order (`default` workflow) |
+| `task_elapsed.json` | Accumulated active runtime seconds across starts and resumes (`default` workflow) |
+| `task_stop.json` | Latched task-wide stop cause (`deadline` or `condition`), reason, revision number, and evidence when triggered |
+| `report.md` | Live task report with exploration table, baseline `#0` comparisons, chart embeds, and CSV links (`default` workflow) |
+| `code/` | Isolated candidate source checkouts and worktrees claimed by Explorers (`default` workflow) |
+| `figures/progress/` | Generated PNG milestone and search charts plus companion `.csv` measurement tables |
+| `exploration_pool/exploration_status.sqlite3` | SQLite database backing the exploration lineage graph, measurements, and live scheduling status |
+| `exploration_pool/<id>-<name>/` | Per-exploration directory containing `progress.md`, `exploration_record.md`, and `experiment_report.json` |
+| `watchdog_reports/` | `published.json` index and per-review directories containing Watchdog Markdown reports |
+| `harnesses/<harness>/` | Per-member runtime bindings, IPC endpoints, role prompt files, and local session metadata |
 
-Agent conversations and native terminal logs retain their own recording paths.
+ForeRSI also keeps user-level session storage bindings in `<user-state-dir>/fore-rsi/sessions.sqlite3` (via `platformdirs`) and the shared UI language preference in `~/.config/fore-rsi/ui-language` (`$XDG_CONFIG_HOME/fore-rsi/ui-language` when set, or `%APPDATA%\fore-rsi\ui-language` on Windows).

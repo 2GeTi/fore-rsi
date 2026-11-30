@@ -1,14 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Resolve project paths and publish files read by native processes."""
+"""Git-root path resolution and atomic owner-only (`0700`) UTF-8 file writes."""
 
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 
 def resolve_project_path(path: Path) -> Path:
-    """Return an absolute path for application callers, using the working directory outside Git."""
+    """Resolve relative `path` against the enclosing `.git` root, or `Path.cwd()` outside Git.
+
+    Called by `fore_rsi.main`, `sessions.host`, and `rsi_workflows` when normalizing `--cache-dir`
+    and local workflow module paths so commands invoked from repository subdirectories address the
+    same project root. Absolute paths (after `~` expansion) are returned unchanged.
+    """
     path = path.expanduser()
     if path.is_absolute():
         return path
@@ -25,7 +30,14 @@ def resolve_project_path(path: Path) -> Path:
 
 
 def write_private_text(path: Path, text: str) -> None:
-    """Publish a complete owner-readable file even when a native process is already reading it."""
+    """Atomically write UTF-8 `text` to `path` inside a `0700` parent directory.
+
+    Used across `agent_runtimes` (`.mcp-url`, `.session`, `fork.json`, `.instructions.md`),
+    `workflow_runtimes` (`workflow.json`, task/pool/Watchdog files), `reporting` (`report.md`),
+    and `config` (`ui-language`). Stages a sibling `NamedTemporaryFile` in `path.parent` before
+    calling `Path.replace` so concurrent readers never observe truncated JSON or capability URLs,
+    and unlinks any leftover staging file on failure.
+    """
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:

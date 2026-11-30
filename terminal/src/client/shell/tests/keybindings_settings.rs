@@ -375,7 +375,7 @@ detach = "prefix+x"
     assert!(text.contains("ctrl+a"), "frame: {text:?}");
 
     let detach = state.handle_input_bytes(b"x");
-    assert!(detach.detach);
+    assert_eq!(detach.exit, Some(crate::client::ClientExit::Closed));
     assert!(detach.requests.is_empty());
 }
 

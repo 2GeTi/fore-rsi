@@ -1,32 +1,47 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Run the application event loop and translate command failures into process exit statuses."""
+"""Process entry point installing signal handlers around the async application loop."""
 
 import asyncio
 import signal
 import sys
+from collections.abc import Awaitable, Callable
 from subprocess import CalledProcessError
 from types import FrameType
 from typing import cast
 
-from fore_rsi.main import main
-
 
 def cli() -> int:
-    """Run the application, preserving native failures and interruption across task groups."""
-    exit_status = 0
+    """Console script entry point (`fore-rsi`) returning a POSIX-compatible exit code.
+
+    Execution flow:
+        cli() --> asyncio.run(run_with_shutdown_signals(main))
+              +-- normal return          --> exit status (0 or 128 + signum)
+              +-- CalledProcessError     --> forward subprocess output to stderr, preserve code
+              +-- KeyboardInterrupt      --> exit status 130
+    """
+    from fore_rsi.main import main
+
+    exit_code: int | None = None
     try:
-        exit_status = asyncio.run(run_with_shutdown_signals())
+        return asyncio.run(run_with_shutdown_signals(main))
     except* CalledProcessError as errors:
-        exit_status = command_exit_status(errors)
+        exit_code = command_exit_status(errors)
     except* KeyboardInterrupt:
-        exit_status = 130
-    return exit_status
+        if exit_code is None:
+            exit_code = 130
+    assert exit_code is not None
+    return exit_code
 
 
-async def run_with_shutdown_signals() -> int:
-    """Run the CLI application with graceful hangup/termination and restore its signal handlers."""
+async def run_with_shutdown_signals(application: Callable[[], Awaitable[None]]) -> int:
+    """Run `application()` and convert termination signals into cooperative task cancellation.
+
+    Called by both the foreground `cli()` launcher and the detached `fore_rsi.sessions.host`
+    supervisor. Only the first termination signal cancels the root task so asynchronous
+    `finally` cleanup blocks can run to completion even if repeated window-close signals arrive.
+    """
     loop = asyncio.get_running_loop()
     task = cast(asyncio.Task[int], asyncio.current_task())
     shutdown_signal: int | None = None
@@ -35,22 +50,24 @@ async def run_with_shutdown_signals() -> int:
         nonlocal shutdown_signal
         if shutdown_signal is None:
             shutdown_signal = signum
-            # Repeated window-close signals must leave asynchronous cleanup running.
             if not task.cancelling():
                 task.cancel()
 
     def request_shutdown(signum: int, _frame: FrameType | None) -> None:
         loop.call_soon_threadsafe(cancel_application, signum)
 
-    termination_signals = [signal.SIGTERM]
+    termination_signals = [signal.SIGINT, signal.SIGTERM]
     if hasattr(signal, "SIGHUP"):
         termination_signals.append(signal.SIGHUP)
+    if hasattr(signal, "SIGBREAK"):
+        termination_signals.append(signal.SIGBREAK)
+
     previous_handlers = {}
     try:
         for signum in termination_signals:
             previous_handlers[signum] = signal.signal(signum, request_shutdown)
         try:
-            await main()
+            await application()
         except asyncio.CancelledError:
             if shutdown_signal is None:
                 raise
@@ -67,7 +84,7 @@ async def run_with_shutdown_signals() -> int:
 def command_exit_status(
     error: CalledProcessError | BaseExceptionGroup[CalledProcessError],
 ) -> int:
-    """Print command diagnostics; preserve one native status or use 1 for multiple failures."""
+    """Forward captured subprocess diagnostics to stderr and compute the process exit code."""
     if isinstance(error, BaseExceptionGroup):
         statuses = [command_exit_status(child) for child in error.exceptions]
         return statuses[0] if len(statuses) == 1 else 1

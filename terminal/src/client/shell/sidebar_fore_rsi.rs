@@ -23,15 +23,10 @@ const MEMBER_TOKEN: &str = "fore_rsi_member";
 const ENTRY_TOKEN: &str = "fore_rsi_entry";
 const VIEW_TOKEN: &str = "fore_rsi_view";
 const AGENT_STATE_METADATA_KEY: &str = "fore_rsi_state";
-
-/// Fixed labels owned by the ForeRSI client; pane and role names remain workflow data.
-#[derive(PartialEq, Eq)]
-pub(crate) struct SidebarLabels {
-    pub(crate) progress: &'static str,
-    pub(crate) terminal: &'static str,
-    pub(crate) new: &'static str,
-    pub(crate) menu: &'static str,
-}
+const WORK_PROGRESS_LABEL: &str = "Work progress";
+const TERMINAL_LABEL: &str = "Terminal";
+const NEW_WORKSPACE_LABEL: &str = "new";
+const MENU_LABEL: &str = "menu";
 
 /// Pane identity is available before the harness has been detected as an agent.
 #[derive(Clone, Copy)]
@@ -80,28 +75,14 @@ enum EndpointNavigationRow<'a> {
     },
 }
 
-impl SidebarLabels {
-    /// Load sidebar labels from the user's work-progress preference, defaulting to English.
-    pub(crate) fn load_preference() -> Self {
-        // Matches the preference written by fore_rsi.config, not the session or daemon locale.
-        let path = crate::config::config_dir().join("ui-language");
-        let chinese = std::fs::read(path).is_ok_and(|value| value.trim_ascii() == b"zh");
-        if chinese {
-            Self {
-                progress: "工作进展",
-                terminal: "终端",
-                new: "新建",
-                menu: "菜单",
-            }
-        } else {
-            Self {
-                progress: "Work progress",
-                terminal: "Terminal",
-                new: "new",
-                menu: "menu",
-            }
-        }
-    }
+/// Return whether the user's shared ForeRSI UI language preference is set to Chinese (`"zh"`).
+///
+/// Called on demand by ForeRSI confirmation and topology-protection prompts (`input`, `actions`,
+/// `overlay_input`); sidebar chrome stays in English alongside workflow group and role names.
+pub(in crate::client::shell) fn ui_language_is_chinese() -> bool {
+    // Matches the preference written by fore_rsi.config, not the session or daemon locale.
+    let path = crate::config::config_dir().join("ui-language");
+    std::fs::read(path).is_ok_and(|value| value.trim_ascii() == b"zh")
 }
 
 fn token<'a>(tokens: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -109,6 +90,27 @@ fn token<'a>(tokens: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .iter()
         .find(|(name, _)| name == key)
         .map(|(_, value)| value.as_str())
+}
+
+/// Return whether the snapshot contains any workflow-managed agent pane (including standby).
+pub(in crate::client::shell) fn has_workflow_agent_panes(snapshot: &ClientShellSnapshot) -> bool {
+    snapshot.panes.iter().any(|pane| {
+        token(&pane.tokens, GROUP_TOKEN).is_some() || token(&pane.tokens, MEMBER_TOKEN).is_some()
+    }) || snapshot.agents.iter().any(|agent| {
+        token(&agent.tokens, GROUP_TOKEN).is_some() || token(&agent.tokens, MEMBER_TOKEN).is_some()
+    })
+}
+
+/// Return whether any workflow-managed agent pane is actively running (not in standby `paused`).
+pub(in crate::client::shell) fn has_active_workflow_agents(snapshot: &ClientShellSnapshot) -> bool {
+    snapshot.panes.iter().any(|pane| {
+        (token(&pane.tokens, GROUP_TOKEN).is_some() || token(&pane.tokens, MEMBER_TOKEN).is_some())
+            && token(&pane.tokens, AGENT_STATE_METADATA_KEY) != Some("paused")
+    }) || snapshot.agents.iter().any(|agent| {
+        (token(&agent.tokens, GROUP_TOKEN).is_some()
+            || token(&agent.tokens, MEMBER_TOKEN).is_some())
+            && token(&agent.tokens, AGENT_STATE_METADATA_KEY) != Some("paused")
+    })
 }
 
 /// Find the progress view independently of whether a harness is detected in its pane.
@@ -163,13 +165,13 @@ pub(super) fn render_progress_shortcuts(
         row.x,
         row.y,
         row.width,
-        config.fore_rsi_labels.progress,
+        WORK_PROGRESS_LABEL,
         Style::default()
             .fg(config.palette.text)
             .add_modifier(Modifier::BOLD),
     );
-    if workflow_sidebar && config.mouse_capture {
-        let label = format!("+ {}", config.fore_rsi_labels.terminal);
+    if workflow_sidebar && config.mouse_capture && !config.fore_rsi {
+        let label = format!("+ {TERMINAL_LABEL}");
         let width = display_width(&label).min(row.width);
         hits.sidebar_new_terminal = Rect::new(row.x, row.y + 1, width, 1);
         put_text(
@@ -503,7 +505,7 @@ fn render_row(
                 })
                 .or(pane.label.as_deref())
                 .or(tab_label)
-                .unwrap_or(context.config.fore_rsi_labels.terminal);
+                .unwrap_or(TERMINAL_LABEL);
             let agent_state = member.token(AGENT_STATE_METADATA_KEY);
             let state_color = match agent_state {
                 Some("ready") => palette.blue,
@@ -970,16 +972,18 @@ fn render_footer(
     if area.width == 0 || !config.mouse_capture {
         return;
     }
-    hits.new_workspace = Rect::new(area.x, area.y, 5.min(area.width), 1);
-    put_text(
-        buffer,
-        area.x + 1,
-        area.y,
-        area.width.saturating_sub(1),
-        config.fore_rsi_labels.new,
-        Style::default().fg(config.palette.overlay0),
-    );
-    let menu_width = display_width(config.fore_rsi_labels.menu)
+    if !config.fore_rsi {
+        hits.new_workspace = Rect::new(area.x, area.y, 5.min(area.width), 1);
+        put_text(
+            buffer,
+            area.x + 1,
+            area.y,
+            area.width.saturating_sub(1),
+            NEW_WORKSPACE_LABEL,
+            Style::default().fg(config.palette.overlay0),
+        );
+    }
+    let menu_width = display_width(MENU_LABEL)
         .saturating_add(if attention { 4 } else { 2 })
         .min(area.width);
     hits.global_launcher = Rect::new(
@@ -1004,7 +1008,7 @@ fn render_footer(
             hits.global_launcher.x + 3,
             area.y,
             menu_width.saturating_sub(3),
-            config.fore_rsi_labels.menu,
+            MENU_LABEL,
             Style::default().fg(config.palette.overlay0),
         );
     } else {
@@ -1013,7 +1017,7 @@ fn render_footer(
             hits.global_launcher.x + 1,
             area.y,
             menu_width.saturating_sub(1),
-            config.fore_rsi_labels.menu,
+            MENU_LABEL,
             Style::default().fg(config.palette.overlay0),
         );
     }

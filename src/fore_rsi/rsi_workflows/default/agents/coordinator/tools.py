@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Tool implementations for the default workflow's Coordinator."""
+"""MCP tool handlers exposed exclusively to the `default` workflow's Coordinator.
+
+Each function's docstring is served directly to the Coordinator LLM over MCP; internal
+scheduling, transaction, and ordering invariants are documented in inline `#` comments.
+"""
 
 from typing import TYPE_CHECKING
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from fore_rsi.workflow_runtimes.experiment_report import (
-    ExperimentMetricResult,
-    ExperimentReport,
-)
 from fore_rsi.workflow_runtimes.task import TaskSubmission
-from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
+from fore_rsi.workflow_runtimes.types import RequiredText
 
 from ..watchdog.agent import WatchdogAgent
 
@@ -36,6 +36,8 @@ async def submit_task(
     """
     roles = task_submission.agent_team.roles
     try:
+        # Stage 1: Validate role contracts, Watchdog cadence, and experiment execution mode inside the
+        # scheduler's transactional quota update so rejected declarations roll back quota changes.
         async with workflow.agent_scheduler.role_quota_update(roles):
             for role in workflow.exploration_roles:
                 if not roles.get(role.role_name):
@@ -43,15 +45,42 @@ async def submit_task(
             watchdog_enabled = any(allocation.quota for allocation in roles.get(WatchdogAgent.role_name, ()))
             if watchdog_enabled and task_submission.agent_team.watchdog_interval_seconds is None:
                 raise ValueError("agent_team.watchdog_interval_seconds is required when Watchdog is enabled.")
+            workflow.ensure_subflows_restored()
             workflow.experiments.validate_execution_mode(task_submission)
             previous = workflow.task.current_task
-            task_revision = workflow.task.publish_task(task_submission)
+            task_revision = workflow.task.publish_task(
+                task_submission,
+                allow_clear_stop=workflow.can_clear_task_stop,
+            )
     except ValueError as error:
         raise ToolError(f"Task declaration was not accepted: {error}") from error
 
-    # A listener may start agents as soon as it receives the revision, so apply quotas first.
+    # Stage 2: Invariant — `role_quota_update` commits new quotas before subflows react to `task_revision`,
+    # then `request_team_update` schedules Experimenter pool resizing and resource re-coordination.
     workflow.experiments.request_team_update(previous, task_revision)
+    await workflow.activate_from_coordinator()
     return {"revision_number": task_revision.revision_number}
+
+
+async def resume_workflow(*, workflow: "DefaultWorkflow") -> dict[str, object]:
+    """Resume team execution of a paused or completed session under its current accepted task.
+
+    Call this when the user asks to continue a stopped, paused, or completed session without
+    changing the task declaration. If the task previously stopped due to an exhausted time_budget
+    or confirmed stop_conditions, update the task with submit_task instead.
+    """
+    revision = workflow.task.current_task
+    if revision is None:
+        raise ToolError("No accepted task exists yet; call submit_task to start the team.")
+    if workflow.task.recorded_stop is not None:
+        raise ToolError(
+            f"{workflow.task.recorded_stop.reason} Update constraints.time_budget or "
+            "constraints.stop_conditions with submit_task to continue."
+        )
+    if workflow.task.submissions_closed:
+        raise ToolError("This workflow is shutting down and cannot be resumed.")
+    await workflow.activate_from_coordinator(force_search_slots=True)
+    return {"resumed": True, "revision_number": revision.revision_number}
 
 
 async def request_exploration_direction(direction: RequiredText, *, workflow: "DefaultWorkflow") -> dict[str, str]:
@@ -60,32 +89,30 @@ async def request_exploration_direction(direction: RequiredText, *, workflow: "D
     Use this for a concrete line of work, not to change parallelism. The assigned Explorer submits
     a proposed item, and its Checker reviews the direction before implementation.
     """
+    # Guard against pre-startup or stopped-session direction requests before waking `ExplorationSubflow`.
     if (stop_reason := workflow.task.stop_reason) is not None:
         raise ToolError(stop_reason)
     if workflow.task.current_task is None or workflow.task.submissions_closed:
         raise ToolError("Submit a task to an active workflow before requesting another direction.")
+    await workflow.activate_from_coordinator()
     workflow.exploration.request_direction(direction)
     return {"requested_direction": direction}
 
 
-async def relay_experiment_result(
-    exploration_id: RequiredText,
-    report: RequiredText,
-    experiment_summary: SingleLineText,
-    measurements: list[ExperimentMetricResult],
-    *,
-    workflow: "DefaultWorkflow",
-) -> dict[str, str]:
-    """Return the operator's measurements once they confirm the run and its cleanup have finished.
+async def relay_experiment_result(exploration_id: RequiredText, *, workflow: "DefaultWorkflow") -> dict[str, str]:
+    """Read the operator's experiment report from the item identified by exploration_id.
 
-    List each condition and metric once, citing the operator's source files or logs. Use [] if there
-    are no quantitative observations or identifiable metric attempts. Include failed attempts where
-    known. Only include a parent when it was actually measured under the same conditions.
+    Write the JSON file at the report path in the item's exploration record. Include exploration_id,
+    report (Markdown), experiment_summary (one line), resources_released (true after operator confirmation),
+    and measurements (each condition, metric, unit, direction higher/lower, status valid/reference/failed,
+    value or null, evidence, and optional parents with exploration_id, value and evidence for measured
+    ancestor configurations such as baseline #0 or direct parents). Use [] if there are no quantitative
+    measurements or identifiable metric attempts.
     """
-    submission = ExperimentReport(text=report, summary=experiment_summary, resources_released=True, measurements=measurements)
+    # Validates `<item>/experiment_report.json` and resolves the waiting Explorer's Future.
     try:
-        workflow.experiments.record_external_report(exploration_id, submission)
-    except ValueError as error:
+        workflow.experiments.record_external_report(exploration_id)
+    except (OSError, ValueError) as error:
         raise ToolError(str(error)) from error
     return {"exploration_id": exploration_id}
 
@@ -98,6 +125,7 @@ async def confirm_experiment_cleanup(
     Relay the observed cleanup of the identified experiment's services, jobs and reserved hardware.
     This returns its existing report to the Explorer without running the measurement again.
     """
+    # Clears `cleanup_pending` on an interrupted team experiment and unblocks its Explorer & Experimenter.
     try:
         workflow.experiments.confirm_cleanup(exploration_id, evidence)
     except ValueError as error:

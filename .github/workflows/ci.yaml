@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#
+# Verifies repository hygiene and the packaged end-to-end session lifecycle.
+
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - develop
+      - main
+  push:
+    branches:
+      - develop
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select relevant checks
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_SHA" ]; then
+            echo "e2e=true" >> "$GITHUB_OUTPUT"
+            echo "terminal=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only "$BASE_SHA...HEAD")
+          if echo "$CHANGED" | grep -qvE '^(docs/|tasks/|.*\.md$|$)'; then
+            echo "e2e=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "e2e=false" >> "$GITHUB_OUTPUT"
+          fi
+          if echo "$CHANGED" | grep -qE '^(terminal/|setup\.py$|pyproject\.toml$)'; then
+            echo "terminal=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "terminal=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Cache Zig toolchain
+        if: steps.changes.outputs.e2e == 'true' || steps.changes.outputs.terminal == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/fore-rsi/zig
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('terminal/crates/ghostty-vt/build.rs', 'terminal/scripts/ensure_zig.py') }}
+
+      - name: Cache Cargo artifacts
+        if: steps.changes.outputs.e2e == 'true' || steps.changes.outputs.terminal == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: terminal
+          cache-on-failure: true
+
+      - name: Run pre-commit
+        env:
+          TERMINAL: ${{ steps.changes.outputs.terminal }}
+        run: |
+          uv sync --frozen --no-build-package fore-rsi
+          if [ "$TERMINAL" = "true" ]; then
+            uvx pre-commit run --all-files --show-diff-on-failure
+          else
+            SKIP=fore-rsi-terminal-format,fore-rsi-terminal-clippy uvx pre-commit run --all-files --show-diff-on-failure
+          fi
+
+      - name: Build wheel and run clean-room E2E
+        if: steps.changes.outputs.e2e == 'true'
+        run: |
+          set -euo pipefail
+          uv build --wheel --out-dir dist
+          WHEEL=$(ls "$GITHUB_WORKSPACE"/dist/*.whl)
+          cd "$RUNNER_TEMP"
+          uv run --isolated --no-project --python 3.13 --with "$WHEEL" \
+            python -P "$GITHUB_WORKSPACE/scripts/verify_e2e.py"

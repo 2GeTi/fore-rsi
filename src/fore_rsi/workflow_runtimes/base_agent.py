@@ -1,45 +1,52 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Common role interface for workflow agents backed by native harnesses."""
+"""Base agent role class managing step-scoped MCP submissions, turn lifecycles, and peer mail."""
 
+import asyncio
 import json
+import time
 from collections.abc import Sequence
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from functools import wraps
 from typing import TYPE_CHECKING, ClassVar, Literal, TypedDict
 
+from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 
-from fore_rsi.agent_runtimes import AgentTool, create_agent_runtime
-from fore_rsi.agent_runtimes.base_runtime import MessageDeliveryMode
+from fore_rsi.agent_runtimes import (
+    AgentTool,
+    create_agent_runtime,
+    get_agent_runtime_class,
+)
+from fore_rsi.agent_runtimes.base_runtime import MessageDeliveryMode, RuntimeForkSource
 from fore_rsi.config import AgentConfig
 from fore_rsi.utils.terminal import run_terminal
 from fore_rsi.workflow_runtimes.types import RequiredText
-from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
 if TYPE_CHECKING:
     from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
+    from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
 
 class AgentState(StrEnum):
-    """Lifecycle states shared by agents and workflow scheduling."""
+    """Execution states published by workflow agents to `AgentScheduler` and terminal panes."""
 
-    READY = "ready"  # Runnable and eligible for scheduling.
-    QUEUED = "queued"  # Enqueued for an execution slot.
-    RUNNING = "running"  # A workflow prompt was dispatched and has not yet settled.
-    SLEEPING = "sleeping"  # No runnable work until a message or dependency result arrives.
-    PAUSING = "pausing"  # Settling native execution before releasing its slot.
-    PAUSED = "paused"  # Scheduling disabled until the user or workflow explicitly resumes it.
+    READY = "ready"
+    QUEUED = "queued"
+    RUNNING = "running"
+    SLEEPING = "sleeping"
+    PAUSING = "pausing"
+    PAUSED = "paused"
     RETIRED = "retired"
     FAILED = "failed"
 
 
 class InboxMessage(TypedDict):
-    """One unread message, with the sender bound by the workflow rather than supplied in the text."""
+    """Unread peer or workflow message queued for delivery on an agent's inbox."""
 
     sender: str
     received_at: str
@@ -48,8 +55,23 @@ class InboxMessage(TypedDict):
 
 
 @dataclass(frozen=True)
+class ForkSnapshot:
+    """Immutable conversation checkpoint captured from a settled `BaseAgent`."""
+
+    role: type["BaseAgent"]
+    runtime_source: RuntimeForkSource
+
+    def is_available(self) -> bool:
+        """Return whether the underlying backend snapshot still exists on disk or in its index."""
+        runtime_class = get_agent_runtime_class(self.runtime_source.harness_name)
+        return runtime_class.has_fork_snapshot(
+            self.runtime_source.workflow_directory, self.runtime_source.identifier
+        )
+
+
+@dataclass(frozen=True)
 class ExpectedToolCalls:
-    """MCP tools a step must call successfully; set require_all=False for alternatives."""
+    """MCP tools required to complete a workflow step (`require_all=False` accepts any choice)."""
 
     step: str
     tools: frozenset[str]
@@ -65,37 +87,46 @@ type ToolSubmissionStatus = Literal["submitted", "not_submitted", "exceed_limit_
 
 @dataclass
 class StepToolCalls:
-    """Track one agent's successful expected tools for the current prompt in a workflow step."""
+    """Track accepted tool calls and `ToolError` rejections during one attempt of a workflow step."""
 
     expected: ExpectedToolCalls
     attempt_number: int
     successful_tools: set[str] = field(default_factory=set)
     outcome: ToolSubmissionStatus | None = None
+    tool_errors: list[tuple[str, str]] = field(default_factory=list)
 
     def has_expected_tool_calls(self) -> bool:
-        """Tell the settle subflow whether the successful tool calls satisfy this step."""
+        """Return whether `successful_tools` satisfies `expected`."""
         if self.expected.require_all:
             return self.expected.tools <= self.successful_tools
         return not self.expected.tools.isdisjoint(self.successful_tools)
 
 
 class BaseAgent:
-    """Base class for role-specific agents with a bound execution runtime."""
+    """Base class for workflow agent roles backed by a native CLI runtime (`AgentRuntime`).
+
+    Subclasses set `role_name`, bind role-specific MCP tools with `register_agent_tool`,
+    assign `self.system_prompt` in `__init__`, and drive structured turns via
+    `request_submission()` or `send_message()`. Every agent automatically receives three
+    team communication tools (`list_team_members`, `send_team_message`, `read_team_messages`).
+    """
 
     role_name: ClassVar[str]
+    TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
 
     def __init__(
         self,
         agent_name: str,
-        workgroup: Workgroup,
+        workgroup: "Workgroup",
         agent_config: AgentConfig,
         *,
         workflow: "BaseWorkflow",
         tools: Sequence[AgentTool] = (),
     ) -> None:
-        """Create the member's unstarted runtime with the tools selected by its role."""
+        """Construct the agent and register its peer-messaging and observed role MCP tools."""
         self.agent_name = agent_name
         self.workgroup = workgroup
+        self.base_workflow = workflow
         self.agent_scheduler = workflow.agent_scheduler
         self.workflow_config = workflow.config
         self.system_prompt: str | None = None
@@ -103,115 +134,76 @@ class BaseAgent:
         self.inbox: list[InboxMessage] = []
         self.step_tool_calls: StepToolCalls | None = None
         self.agent_runtime = create_agent_runtime(
-            agent_config, workflow_directory=workflow.session_directory,
-            workgroup_name=workgroup.workgroup_name, agent_name=agent_name,
+            agent_config,
+            workflow_directory=workflow.session_directory,
+            workgroup_name=workgroup.workgroup_name,
+            agent_name=agent_name,
             tool_mcp_host=workflow.tool_mcp_host,
             tools=[
-                self.list_team_members, self.send_team_message, self.read_team_messages,
+                self.list_team_members,
+                self.send_team_message,
+                self.read_team_messages,
                 *(self.observe_tool_submission(tool) for tool in tools),
             ],
         )
 
-    async def set_state(self, state: AgentState) -> None:
-        """Apply a lifecycle transition and publish it to the member's pane if one exists."""
-        if self.state != state:
-            self.state = state
-            await self.agent_runtime.publish_agent_state_to_pane(state.value)
+    # ------------------------------------------------------------------
+    # Core workflow turn execution and step-tool submission loop
+    # ------------------------------------------------------------------
 
-    async def retain_as_fork_source(self) -> None:
-        """Keep this settled member in its group for forks and shutdown, without holding an execution slot."""
-        if self.state != AgentState.SLEEPING:
-            raise RuntimeError("Wait for the seed's final turn to settle before retaining it.")
-        await self.agent_scheduler.release(self)
-        self.agent_runtime.retained_for_fork = True
-        self.inbox.clear()
+    async def request_submission(
+        self,
+        prompt: str,
+        expected: ExpectedToolCalls,
+        *,
+        max_attempts: int | None = None,
+        retry_prompt: str | None = None,
+    ) -> bool:
+        """Dispatch `prompt` and wait until `expected` MCP tool calls succeed or attempts run out.
 
-    async def close(self) -> None:
-        """Retire the agent and release its scheduler slot even if its runtime fails to close."""
-        self.step_tool_calls = None  # Disarm any unfinished submission before closing the tool endpoint.
-        async with AsyncExitStack() as cleanup:
-            cleanup.push_async_callback(self.agent_scheduler.release, self)
-            cleanup.push_async_callback(self.agent_runtime.close)
-            await self.set_state(AgentState.RETIRED)
+        Called by role methods (`propose_direction`, `explore_item`, `run_experiment`, etc.).
+        Pass `retry_prompt` when a missing report must be collected without repeating side effects.
 
-    async def list_team_members(self) -> dict[str, object]:
-        """List reachable teammates in this workflow and return your own name. Address messages by exact name."""
-        teammates = await self.live_teammates()
-        return {
-            "your_name": self.get_full_name(),
-            "members": [
-                {"name": name, "session_name": member.agent_runtime.session_display_name,
-                 "role": member.role_name, "state": member.state.value}
-                for name, member in teammates.items()
-            ],
-        }
-
-    async def send_team_message(
-        self, recipient: RequiredText, message: RequiredText, request_reply: bool = False,
-    ) -> dict[str, str]:
-        """Queue a note for the exact teammate from list_team_members. Set request_reply only for a needed answer.
-
-        Queued does not mean read. The recipient can read the note this turn or on its next workflow prompt.
-        A peer message does not start a measurement or grant access to resources.
+        Step submission loop:
+            attempt = 1 .. min(workflow.max_attempts, max_attempts)
+                --> send_message(prompt, expected_tool_calls=expected)
+                --> wait_for_settle()
+                --> tool_submission_status()
+                    +-- "submitted"        --> return True
+                    +-- "not_submitted"    --> switch to retry_prompt (if given) --> next attempt
+                    +-- "exceed_limit_try" --> return False
         """
-        teammates = await self.live_teammates()
-        member = teammates.get(recipient)
-        if member is None:
-            raise ToolError(f"No reachable teammate named {recipient!r}. Use list_team_members for current names.")
-        member.add_to_inbox(message, sender=self, request_reply=request_reply)
-        return {"queued_for": recipient}
+        limit = self.workflow_config.max_attempts
+        if max_attempts is not None:
+            limit = min(limit, max_attempts)
+        if limit <= 0:
+            return False
 
-    async def read_team_messages(self) -> dict[str, list[InboxMessage]]:
-        """Take unread messages from your own inbox now, including workflow notices. An empty inbox returns immediately."""
-        if not self.accepts_team_messages:
-            raise ToolError("This session is not an active team member.")
-        return {"messages": self.take_inbox()}
+        started = time.monotonic()
+        status: ToolSubmissionStatus = "not_submitted"
+        while status == "not_submitted":
+            attempt_started = time.monotonic()
+            try:
+                await self.send_message(prompt, expected_tool_calls=expected)
+                await self.wait_for_settle()
+            except BaseException:
+                # Disarm expected tools immediately on cancellation so a late native call cannot
+                # mutate workflow state after the caller releases its checkout or assignment.
+                if self.step_tool_calls is not None and self.step_tool_calls.expected is expected:
+                    self.step_tool_calls = None
+                raise
 
-    @property
-    def accepts_team_messages(self) -> bool:
-        """Whether this member still owns a working session rather than a seed or retired conversation."""
-        return (self in self.agent_scheduler.active_agents and not self.workgroup.is_fork_seed
-                and self.state in (AgentState.READY, AgentState.RUNNING, AgentState.SLEEPING))
-
-    async def live_teammates(self) -> dict[str, "BaseAgent"]:
-        """Resolve scheduler membership against the live native panes for this workflow's terminal session."""
-        result = await run_terminal(["agent", "list"], self.agent_runtime.terminal_session_name, capture_output=True)
-        live = {
-            (native["terminal_id"], native.get("agent")) for native in json.loads(result.stdout)["result"]["agents"]
-            if native.get("interactive_ready") and native.get("name") == native["terminal_id"]
-        }
-        # Querying the terminal yielded. Recheck the sender and recipients before returning any addresses.
-        if not self.accepts_team_messages:
-            raise ToolError("This session is not an active team member.")
-        return {
-            member.get_full_name(): member for member in self.agent_scheduler.active_agents
-            if member is not self and member.accepts_team_messages
-            and (member.agent_runtime.terminal_id, member.agent_runtime.harness_name) in live
-        }
-
-    def add_to_inbox(self, message: str, *, sender: "BaseAgent | None" = None, request_reply: bool = False) -> None:
-        """Queue a workflow notice or an attributed peer message without interrupting the recipient's turn."""
-        self.inbox.append({
-            "sender": "workflow" if sender is None else sender.get_full_name(),
-            "received_at": datetime.now(UTC).isoformat(timespec="seconds"),
-            "message": message,
-            "request_reply": request_reply,
-        })
-        if request_reply:
-            self.on_reply_requested()
-
-    @property
-    def has_reply_request(self) -> bool:
-        """Tell the role's scheduler whether a request for a reply is still unread."""
-        return any(entry["request_reply"] for entry in self.inbox)
-
-    def on_reply_requested(self) -> None:
-        """A role may notify its scheduler of unread questions; the scheduler decides when it can take a turn."""
-
-    def take_inbox(self) -> list[InboxMessage]:
-        """Claim the current batch for a tool call or prompt before another message can arrive."""
-        pending, self.inbox = self.inbox, []
-        return pending
+            status = self.tool_submission_status(max_attempts=limit)
+            self.log_step_attempt(
+                expected,
+                status=status,
+                limit=limit,
+                attempt_elapsed=time.monotonic() - attempt_started,
+                total_elapsed=time.monotonic() - started,
+            )
+            if retry_prompt is not None:
+                prompt = retry_prompt
+        return status == "submitted"
 
     async def send_message(
         self,
@@ -220,12 +212,21 @@ class BaseAgent:
         *,
         expected_tool_calls: ExpectedToolCalls | None = None,
     ) -> None:
-        """Dispatch the prompt with pending inbox messages and bind its expected tool calls."""
+        """Prepend unread inbox messages, arm `expected_tool_calls`, and dispatch `message`.
+
+        Called by `request_submission`, unstructured role steps (`study_framework`), and
+        live task-revision steering (`DefaultWorkflow.update_task_to_agents`).
+
+        Delivery flow:
+            wait_for_operator_turn() --> arm StepToolCalls tracker --> drain inbox
+                                     --> agent_runtime.send_message(mode="queue" | "steer")
+                                         +-- send error --> restore drained inbox messages --> raise
+                                         +-- queued     --> set_state(RUNNING)
+        """
         await self.agent_runtime.wait_for_operator_turn()
         if self.state in (AgentState.RETIRED, AgentState.FAILED):
             raise RuntimeError(f"{self.agent_name} is {self.state.value} and cannot receive workflow prompts.")
-        if self.agent_runtime.retained_for_fork:
-            raise RuntimeError(f"{self.agent_name} is retained for forks and cannot receive workflow prompts.")
+
         previous_step_tool_calls = self.step_tool_calls
         if expected_tool_calls is not None:
             attempt_number = 1
@@ -241,31 +242,239 @@ class BaseAgent:
             and previous_step_tool_calls is not None
             and previous_step_tool_calls.outcome is not None
         ):
-            # Discard a finished step's result without disarming a still-running turn.
             self.step_tool_calls = None
+
         pending = self.take_inbox()
         try:
             if pending:
                 now = datetime.now(UTC).astimezone().isoformat(sep=" ", timespec="seconds")
-                message = f"Unread messages:\n{json.dumps(pending, ensure_ascii=False)}\n\n[Current time: {now}]\n{message}"
+                inbox_json = json.dumps(pending, ensure_ascii=False)
+                message = f"Unread messages:\n{inbox_json}\n\n[Current time: {now}]\n{message}"
             await self.agent_runtime.send_message(message, mode=mode)
         except BaseException:
-            # Restore this batch ahead of any messages that arrived during the send.
+            # Restore step tracking and prepend unsent inbox items ahead of newer arrivals.
+            self.step_tool_calls = previous_step_tool_calls
             self.inbox[:0] = pending
             if any(entry["request_reply"] for entry in pending):
                 self.on_reply_requested()
             raise
-        if mode == "queue" and self.state in (AgentState.READY, AgentState.QUEUED, AgentState.SLEEPING):
+
+        if mode == "queue" and self.state in (
+            AgentState.READY,
+            AgentState.QUEUED,
+            AgentState.SLEEPING,
+            AgentState.PAUSED,
+        ):
             await self.set_state(AgentState.RUNNING)
 
     async def wait_for_settle(self) -> None:
-        """Wait for the workflow turn to finish, leaving paused or retired members in their state."""
-        await self.agent_runtime.wait_for_settle()
+        """Wait for the active native turn to complete, emitting heartbeat logs on long turns."""
+        started = time.monotonic()
+
+        async def log_pending_turn() -> None:
+            while True:
+                await asyncio.sleep(self.TURN_WAIT_LOG_INTERVAL_SECONDS)
+                calls = self.active_step_calls
+                submitted = (
+                    ", ".join(sorted(calls.successful_tools))
+                    if calls and calls.successful_tools
+                    else "none"
+                )
+                logger.warning(
+                    "{agent} turn still pending (step={step}, attempt={attempt}, elapsed={elapsed:.1f}s, "
+                    "submitted_tools={submitted})",
+                    agent=self.get_full_name(),
+                    step=calls.expected.step if calls else "unscoped",
+                    attempt=calls.attempt_number if calls else "-",
+                    elapsed=time.monotonic() - started,
+                    submitted=submitted,
+                )
+
+        watcher = asyncio.create_task(log_pending_turn())
+        try:
+            await self.agent_runtime.wait_for_settle()
+        finally:
+            watcher.cancel()
+            with suppress(asyncio.CancelledError):
+                await watcher
         if self.state == AgentState.RUNNING:
             await self.set_state(AgentState.SLEEPING)
 
+    def require_tool_submission(self, tool_name: str) -> None:
+        """Guard a role MCP tool so it succeeds only once during the step that requested it."""
+        calls = self.active_step_calls
+        if calls is None or tool_name not in calls.expected.tools:
+            raise ToolError(f"The current step is not requesting {tool_name}.")
+        if tool_name in calls.successful_tools or calls.has_expected_tool_calls():
+            raise ToolError("The submission for this step has already been accepted.")
+
+    # ------------------------------------------------------------------
+    # Agent lifecycle transitions (`set_state`, `snapshot_fork_source`, `close`)
+    # ------------------------------------------------------------------
+
+    async def set_state(self, state: AgentState) -> None:
+        """Transition `self.state` and update the agent's status badge in the terminal sidebar."""
+        if self.state != state:
+            self.state = state
+            await self.agent_runtime.publish_agent_state_to_pane(state.value)
+
+    async def snapshot_fork_source(self) -> ForkSnapshot:
+        """Capture an immutable `ForkSnapshot` at a settled turn boundary while keeping `self` active.
+
+        Called by workflows after an agent completes shared study or baseline turns (or when
+        reopening a saved conversation at `READY`) so peer workgroups can fork that context
+        while this agent continues working in its own pane.
+        """
+        settled = self.state == AgentState.SLEEPING or (
+            self.state == AgentState.READY and self.agent_runtime.has_saved_conversation()
+        )
+        if not settled:
+            raise RuntimeError("Wait for the agent's turn to settle before snapshotting its conversation.")
+        runtime_source = await self.agent_runtime.snapshot_fork_source()
+        return ForkSnapshot(role=type(self), runtime_source=runtime_source)
+
+    async def close(self) -> None:
+        """Retire the agent, close its native runtime, and release its scheduler slot."""
+        self.step_tool_calls = None
+        fast = self.base_workflow.shutting_down
+        async with AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(self.agent_scheduler.release, self)
+            cleanup.push_async_callback(self.agent_runtime.close, fast=fast)
+            if not fast:
+                await self.set_state(AgentState.RETIRED)
+            else:
+                self.state = AgentState.RETIRED
+
+    def get_full_name(self) -> str:
+        """Return the agent's workgroup-qualified address (`workgroup_name/agent_name`)."""
+        return f"{self.workgroup.workgroup_name}/{self.agent_name}"
+
+    # ------------------------------------------------------------------
+    # Peer messaging MCP tools and inbox management
+    # ------------------------------------------------------------------
+
+    async def list_team_members(self) -> dict[str, object]:
+        """List reachable teammates in this workflow and return your own `workgroup/agent` name."""
+        teammates = await self.live_teammates()
+        return {
+            "your_name": self.get_full_name(),
+            "members": [
+                {
+                    "name": name,
+                    "session_name": member.agent_runtime.session_display_name,
+                    "role": member.role_name,
+                    "state": member.state.value,
+                }
+                for name, member in teammates.items()
+            ],
+        }
+
+    async def send_team_message(
+        self,
+        recipient: RequiredText,
+        message: RequiredText,
+        request_reply: bool = False,
+    ) -> dict[str, str]:
+        """Queue a message for a teammate listed by `list_team_members`.
+
+        Set `request_reply=True` only when you need an answer. The recipient receives queued
+        messages via `read_team_messages` or at the start of its next workflow prompt.
+        """
+        teammates = await self.live_teammates()
+        member = teammates.get(recipient)
+        if member is None:
+            raise ToolError(
+                f"No reachable teammate named {recipient!r}. Use list_team_members for current names."
+            )
+        member.add_to_inbox(message, sender=self, request_reply=request_reply)
+        return {"queued_for": recipient}
+
+    async def read_team_messages(self) -> dict[str, list[InboxMessage]]:
+        """Drain and return unread peer and workflow messages from your inbox."""
+        if not self.accepts_team_messages:
+            raise ToolError("This session is not an active team member.")
+        return {"messages": self.take_inbox()}
+
+    @property
+    def accepts_team_messages(self) -> bool:
+        """Return whether this agent owns an active or standby working session."""
+        return (
+            self in self.agent_scheduler.active_agents
+            and self.state in (
+                AgentState.READY,
+                AgentState.RUNNING,
+                AgentState.SLEEPING,
+                AgentState.PAUSED,
+            )
+        )
+
+    async def live_teammates(self) -> dict[str, "BaseAgent"]:
+        """Cross-check active scheduler members against live panes in the terminal session."""
+        result = await run_terminal(
+            ["agent", "list"],
+            self.agent_runtime.terminal_session_name,
+            capture_output=True,
+        )
+        live = {
+            (native["terminal_id"], native.get("agent"))
+            for native in json.loads(result.stdout)["result"]["agents"]
+            if native.get("interactive_ready") and native.get("name") == native["terminal_id"]
+        }
+        # Recheck sender status after awaiting `fore-rsi-terminal agent list`.
+        if not self.accepts_team_messages:
+            raise ToolError("This session is not an active team member.")
+        return {
+            member.get_full_name(): member
+            for member in self.agent_scheduler.active_agents
+            if member is not self
+            and member.accepts_team_messages
+            and (member.agent_runtime.terminal_id, member.agent_runtime.harness_name) in live
+        }
+
+    def add_to_inbox(
+        self,
+        message: str,
+        *,
+        sender: "BaseAgent | None" = None,
+        request_reply: bool = False,
+    ) -> None:
+        """Append a peer message or workflow notice (`sender=None`) without interrupting a turn."""
+        self.inbox.append(
+            {
+                "sender": "workflow" if sender is None else sender.get_full_name(),
+                "received_at": datetime.now(UTC).isoformat(timespec="seconds"),
+                "message": message,
+                "request_reply": request_reply,
+            }
+        )
+        if request_reply:
+            self.on_reply_requested()
+
+    @property
+    def has_reply_request(self) -> bool:
+        """Return whether any unread inbox message has `request_reply=True`."""
+        return any(entry["request_reply"] for entry in self.inbox)
+
+    def on_reply_requested(self) -> None:
+        """Hook invoked when a peer message with `request_reply=True` arrives."""
+
+    def take_inbox(self) -> list[InboxMessage]:
+        """Atomically drain and return all currently queued inbox messages."""
+        pending, self.inbox = self.inbox, []
+        return pending
+
+    # ------------------------------------------------------------------
+    # Step tool-call tracking and diagnostics helpers
+    # ------------------------------------------------------------------
+
+    @property
+    def active_step_calls(self) -> StepToolCalls | None:
+        """Return the unsettled `StepToolCalls` tracker for the current turn, or `None`."""
+        calls = self.step_tool_calls
+        return calls if calls is not None and calls.outcome is None else None
+
     def tool_submission_status(self, *, max_attempts: int) -> ToolSubmissionStatus:
-        """Resolve the settled turn's expected tool calls once, counting the initial prompt as an attempt."""
+        """Evaluate and latch the tool-submission outcome after a native turn settles."""
         calls = self.step_tool_calls
         if calls is None:
             raise RuntimeError("The settled step did not declare its expected tool calls.")
@@ -278,61 +487,80 @@ class BaseAgent:
                 calls.outcome = "not_submitted"
         return calls.outcome
 
-    async def request_submission(
-        self, prompt: str, expected: ExpectedToolCalls, *, max_attempts: int | None = None, retry_prompt: str | None = None,
-    ) -> bool:
-        """Wait for the required MCP calls, retrying only a settled turn with a missing submission.
-
-        A step can cap the workflow's attempt limit or supply a report-only prompt when its work must not be repeated.
-        """
-        limit = self.workflow_config.max_attempts
-        if max_attempts is not None:
-            limit = min(limit, max_attempts)
-        if limit <= 0:
-            return False
-
-        status: ToolSubmissionStatus = "not_submitted"
-        while status == "not_submitted":
-            try:
-                await self.send_message(prompt, expected_tool_calls=expected)
-                await self.wait_for_settle()
-            except BaseException:
-                # The native turn may outlive cancellation. Disarm its tools before the caller
-                # releases a direction, checkout or measurement assignment.
-                if self.step_tool_calls is not None and self.step_tool_calls.expected is expected:
-                    self.step_tool_calls = None
-                raise
-            status = self.tool_submission_status(max_attempts=limit)
-            if retry_prompt is not None:
-                prompt = retry_prompt
-        return status == "submitted"
-
-    def require_tool_submission(self, tool_name: str) -> None:
-        """Reject a role tool called outside its requested step or after its submission was accepted."""
-        calls = self.step_tool_calls
-        if calls is None or calls.outcome is not None or tool_name not in calls.expected.tools:
-            raise ToolError(f"The current step is not requesting {tool_name}.")
-        if tool_name in calls.successful_tools or calls.has_expected_tool_calls():
-            raise ToolError("The submission for this step has already been accepted.")
-
     def observe_tool_submission(self, tool: AgentTool) -> AgentTool:
-        """Leave the payload with its owner and record successful expected calls for this member."""
+        """Wrap `tool` to record accepted submissions and `ToolError` rejections per step attempt."""
 
         @wraps(tool)
         async def observed(*args: object, **kwargs: object) -> dict[str, object]:
-            # A tool finishing late belongs to the prompt that started the call.
-            step_tool_calls = self.step_tool_calls
-            result = await tool(*args, **kwargs)
+            # Bind to the step active when the call began so late completions never leak across steps.
+            step_tool_calls = self.active_step_calls
+            try:
+                result = await tool(*args, **kwargs)
+            except ToolError as error:
+                logger.warning(
+                    "{agent} tool {tool} rejected (step={step}, attempt={attempt}): {error}",
+                    agent=self.get_full_name(),
+                    tool=tool.__name__,
+                    step=step_tool_calls.expected.step if step_tool_calls else "unscoped",
+                    attempt=step_tool_calls.attempt_number if step_tool_calls else "-",
+                    error=error,
+                )
+                if step_tool_calls is not None and step_tool_calls.outcome is None:
+                    step_tool_calls.tool_errors.append((tool.__name__, str(error)))
+                raise
             if (
                 step_tool_calls is not None
                 and step_tool_calls.outcome is None
                 and tool.__name__ in step_tool_calls.expected.tools
             ):
                 step_tool_calls.successful_tools.add(tool.__name__)
+                logger.info(
+                    "{agent} submitted tool {tool} (step={step}, attempt={attempt})",
+                    agent=self.get_full_name(),
+                    tool=tool.__name__,
+                    step=step_tool_calls.expected.step,
+                    attempt=step_tool_calls.attempt_number,
+                )
             return result
 
         return observed
 
-    def get_full_name(self) -> str:
-        """Return the agent's workgroup-qualified name within its workflow."""
-        return f"{self.workgroup.workgroup_name}/{self.agent_name}"
+    def log_step_attempt(
+        self,
+        expected: ExpectedToolCalls,
+        *,
+        status: ToolSubmissionStatus,
+        limit: int,
+        attempt_elapsed: float,
+        total_elapsed: float,
+    ) -> None:
+        """Emit structured completion or retry diagnostics after a step turn settles."""
+        calls = self.step_tool_calls
+        assert calls is not None
+        if status == "submitted":
+            logger.info(
+                "{agent} completed step {step} in {attempts}/{limit} attempt(s) ({elapsed:.1f}s)",
+                agent=self.get_full_name(),
+                step=expected.step,
+                attempts=calls.attempt_number,
+                limit=limit,
+                elapsed=total_elapsed,
+            )
+            return
+        submitted = ", ".join(sorted(calls.successful_tools)) or "none"
+        errors = "; ".join(f"{name}: {msg}" for name, msg in calls.tool_errors) or "none"
+        logger.warning(
+            "{agent} step {step} {status} (attempt {attempt}/{limit}, expected={expected}, "
+            "submitted={submitted}, attempt_elapsed={attempt_elapsed:.1f}s, total_elapsed={total_elapsed:.1f}s, "
+            "tool_errors={errors})",
+            agent=self.get_full_name(),
+            step=expected.step,
+            status=status,
+            attempt=calls.attempt_number,
+            limit=limit,
+            expected=", ".join(sorted(expected.tools)),
+            submitted=submitted,
+            attempt_elapsed=attempt_elapsed,
+            total_elapsed=total_elapsed,
+            errors=errors,
+        )

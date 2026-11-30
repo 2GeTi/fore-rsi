@@ -747,9 +747,9 @@ fn shell_targets_unconsumed_input_and_keeps_prefix_local() {
             ..
         }] if *modifiers == KeyModifiers::ALT.bits()
     ));
-    assert!(!state.handle_input_bytes(&[0x02]).detach);
+    assert!(state.handle_input_bytes(&[0x02]).exit.is_none());
     let detach = state.handle_input_bytes(b"q");
-    assert!(detach.detach);
+    assert_eq!(detach.exit, Some(crate::client::ClientExit::Closed));
     assert!(detach.requests.is_empty());
 }
 
@@ -994,13 +994,19 @@ fn plain_text_after_the_prefix_runs_the_prefix_binding_on_a_report_all_host() {
     let _ = state.handle_input_bytes(b"\x1b[98;5u");
     assert_eq!(state.mode, ClientShellMode::Prefix);
     let detach = state.handle_input_bytes(b"q");
-    assert!(detach.detach, "plain q after a reported prefix must detach");
+    assert!(
+        detach.exit == Some(crate::client::ClientExit::Closed),
+        "plain q after a reported prefix must detach"
+    );
     assert!(pane_text_commits(&detach).is_empty());
 
     // Raw prefix byte and the key in one write (Ghostty `text:` bind).
     let mut state = report_all_kitty_host_state(snapshot());
     let detach = state.handle_input_bytes(b"\x02q");
-    assert!(detach.detach, "one-write ^B q must detach");
+    assert!(
+        detach.exit == Some(crate::client::ClientExit::Closed),
+        "one-write ^B q must detach"
+    );
     assert!(pane_text_commits(&detach).is_empty());
 }
 
@@ -1050,4 +1056,153 @@ fn committed_text_still_reaches_a_report_all_pane_as_text() {
     assert_eq!(state.mode, ClientShellMode::Terminal);
     let after = state.handle_input_bytes("\u{3042}".as_bytes());
     assert_eq!(pane_text_commits(&after).concat(), "\u{3042}");
+}
+
+// Protect live ForeRSI workflows from accidental single-chord Ctrl+C termination with a
+// Claude Code-style inline second-Ctrl+C window while keeping archived exit immediate,
+// native detach intact, and window topology unified.
+#[test]
+fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
+    let mut config = ClientShellConfig::from_config(&Config::default());
+    config.fore_rsi = true;
+    config.fore_rsi_confirm_stop = true;
+    let mut snap = snapshot();
+    snap.panes[0].tokens = vec![("fore_rsi_view".into(), "progress".into())];
+    let mut agent_pane = snap.panes[0].clone();
+    agent_pane.pane_id = "pane_agent".into();
+    agent_pane.focused = false;
+    agent_pane.tokens = vec![
+        ("fore_rsi_group".into(), "global".into()),
+        ("fore_rsi_member".into(), "coordinator".into()),
+    ];
+    snap.panes.push(agent_pane);
+
+    let mut state = ClientShellState::new(config);
+    state.set_snapshot(Box::new(snap.clone()));
+    state.set_pane_surface(surface());
+    state.compose(106, 24).expect("compose fore-rsi shell");
+
+    assert!(state.hits.sidebar_new_terminal.is_empty());
+    assert!(state.hits.new_workspace.is_empty());
+    assert!(state.hits.new_tab.is_empty());
+
+    let first_ctrl_c = state.handle_input_bytes(&[0x03]);
+    assert!(first_ctrl_c.exit.is_none());
+    assert!(first_ctrl_c.requests.is_empty());
+    assert!(state.overlay.is_none());
+    assert!(state.fore_rsi_stop_armed_until.is_some());
+    let armed_frame = state
+        .compose(106, 24)
+        .expect("compose armed fore-rsi shell")
+        .frame;
+    let bottom_row: String = (0..armed_frame.width)
+        .map(|x| {
+            let idx = usize::from(armed_frame.height - 1) * usize::from(armed_frame.width)
+                + usize::from(x);
+            armed_frame.cells[idx].symbol.as_str()
+        })
+        .collect();
+    assert!(bottom_row.contains("Ctrl+C"));
+
+    // Plain Esc disarms the inline hint without forwarding Esc into the focused agent pane.
+    let cancel = state.handle_input_bytes(b"\x1b");
+    assert!(cancel.exit.is_none());
+    assert!(cancel.requests.is_empty());
+    assert!(state.fore_rsi_stop_armed_until.is_none());
+
+    // Any normal typing disarms the inline hint and passes straight through to the focused pane,
+    // and expiring the deadline also disarms without user input.
+    let _ = state.handle_input_bytes(&[0x03]);
+    assert!(state.fore_rsi_stop_armed_until.is_some());
+    let typed = state.handle_input_bytes(b"a");
+    assert!(typed.exit.is_none());
+    assert!(state.fore_rsi_stop_armed_until.is_none());
+    assert!(!typed.requests.is_empty());
+
+    let _ = state.handle_input_bytes(&[0x03]);
+    let expired_at = state.fore_rsi_stop_armed_until.expect("armed deadline");
+    assert!(state.tick_fore_rsi_stop_arm(expired_at));
+    assert!(state.fore_rsi_stop_armed_until.is_none());
+
+    // Prefix bindings that create, split, or close individual windows are rejected,
+    // while native detach (`Ctrl+B` then `q`) exits cleanly without stopping the session.
+    for action in [
+        crate::input::KeybindAction::NewWorkspace,
+        crate::input::KeybindAction::NewTab,
+        crate::input::KeybindAction::SplitVertical,
+        crate::input::KeybindAction::SplitHorizontal,
+        crate::input::KeybindAction::ClosePane,
+        crate::input::KeybindAction::CloseTab,
+        crate::input::KeybindAction::CloseWorkspace,
+    ] {
+        let mut rejected = ClientShellInput::default();
+        state.record_binding(crate::input::KeybindMatch::Action(action), &mut rejected);
+        assert!(
+            rejected.actions.is_empty(),
+            "{action:?} must not mutate topology"
+        );
+        assert!(
+            state.overlay.is_none(),
+            "{action:?} must not open creation/close overlays"
+        );
+    }
+
+    let detach = state.handle_input_bytes(b"\x02q");
+    assert_eq!(detach.exit, Some(crate::client::ClientExit::Closed));
+
+    // Pressing Ctrl+C twice within the window stops the live session, even if the host
+    // terminal reports Kitty modifier press/release events between the two chords.
+    let _ = state.handle_input_bytes(&[0x03]);
+    let _ = state.handle_raw_events(vec![
+        RawInputEvent::Key(
+            crate::input::TerminalKey::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+                .with_kind(crossterm::event::KeyEventKind::Release),
+        ),
+        RawInputEvent::Key(crate::input::TerminalKey::new(
+            KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftControl),
+            KeyModifiers::CONTROL,
+        )),
+    ]);
+    assert!(state.fore_rsi_stop_armed_until.is_some());
+    let confirmed = state.handle_input_bytes(&[0x03]);
+    assert_eq!(confirmed.exit, Some(crate::client::ClientExit::StopSession));
+
+    // Standby `--progress` sessions (`fore_rsi_state == "paused"`) exit on a single Ctrl+C,
+    // and automatically engage confirmation once resumed to an active agent state.
+    let mut progress_config = ClientShellConfig::from_config(&Config::default());
+    progress_config.fore_rsi = true;
+    progress_config.fore_rsi_confirm_stop = true;
+    progress_config.fore_rsi_progress = true;
+    let mut standby_snap = snap.clone();
+    standby_snap.panes[1]
+        .tokens
+        .push(("fore_rsi_state".into(), "paused".into()));
+    let mut standby_state = ClientShellState::new(progress_config);
+    standby_state.set_snapshot(Box::new(standby_snap.clone()));
+    standby_state.set_pane_surface(surface());
+    let standby_exit = standby_state.handle_input_bytes(&[0x03]);
+    assert_eq!(
+        standby_exit.exit,
+        Some(crate::client::ClientExit::StopSession)
+    );
+
+    standby_snap.panes[1]
+        .tokens
+        .retain(|(k, _)| k != "fore_rsi_state");
+    standby_snap.panes[1]
+        .tokens
+        .push(("fore_rsi_state".into(), "ready".into()));
+    standby_state.set_snapshot(Box::new(standby_snap));
+    let resumed_ctrl_c = standby_state.handle_input_bytes(&[0x03]);
+    assert!(resumed_ctrl_c.exit.is_none());
+    assert!(standby_state.fore_rsi_stop_armed_until.is_some());
+
+    // Once all workflow agent panes close (or on `--archived`), Ctrl+C exits immediately.
+    snap.panes.retain(|pane| pane.pane_id != "pane_agent");
+    state.set_snapshot(Box::new(snap));
+    let finished_exit = state.handle_input_bytes(&[0x03]);
+    assert_eq!(
+        finished_exit.exit,
+        Some(crate::client::ClientExit::StopSession)
+    );
 }

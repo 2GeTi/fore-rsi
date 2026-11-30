@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Control the Codex app-server shared by one member's TUI and workflow."""
+"""WebSocket JSON-RPC client managing one member-local `codex app-server` subprocess."""
 
 import asyncio
 import json
@@ -17,20 +17,42 @@ from uuid import uuid4
 from loguru import logger
 from websockets.asyncio.client import ClientConnection, connect
 
+from fore_rsi.agent_runtimes.codex.threads import CodexThread
+from fore_rsi.agent_runtimes.context_window import resolve_model_context_window
 from fore_rsi.config import AgentConfig
 
 
 class CodexAppServerError(RuntimeError):
-    """Report an app-server transport or protocol failure."""
+    """Raised when the member's `codex app-server` fails a transport, RPC, or turn invariant."""
 
 
 class CodexAppServer:
-    """Own one authenticated loopback server and subscribe to its visible member thread."""
+    """Spawn and control one authenticated `127.0.0.1` `codex app-server` for a single member.
+
+    Owned by `CodexAgentRuntime` (and instantiated briefly during auth checks and storage cleanup).
+    Both ForeRSI's control client and the visible `codex --remote` TUI connect to this server with
+    the same per-instance bearer capability token.
+
+    Protocol & turn tracking flow:
+        start()
+            --> spawn `codex app-server --listen ws://127.0.0.1:0 --ws-token-sha256 <sha256>`
+            --> parse bound port from stderr --> open WebSocket & start `read_messages()`
+            --> RPC `initialize` + notification `initialized`
+        open_member()
+            --> RPC `config/read` --> `thread/resume` | `thread/start` | `thread/fork` --> CodexThread
+        submit_message(client_id, mode)
+            +-- "queue" --> `thread/queue/add` (`item/started` later maps `client_id -> turnId`)
+            +-- "steer" --> `turn/start` (steers active turn or starts idle turn immediately)
+        read_messages()
+            +-- `turn/completed` / non-retrying `error` --> clear matching `pending_inputs`, wake `settled`
+            +-- interactive approval/elicitation on workflow `turnId` --> decline via `unattended_reply()`
+    """
 
     TOKEN_ENV = "FORE_RSI_CODEX_REMOTE_TOKEN"
 
-    def __init__(self, profile: Path) -> None:
-        self.profile = profile
+    def __init__(self) -> None:
+        """Allocate a fresh capability token and empty RPC/turn tracking tables."""
+        self.codex_home: Path
         self.token = token_urlsafe(32)
         self.url: str | None = None
         self.process: asyncio.subprocess.Process | None = None
@@ -40,85 +62,160 @@ class CodexAppServer:
         self.requests: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self.request_number = 0
         self.thread_id: str | None = None
-        self.pending_inputs: dict[str, str | None] = {}  # Client message ID → consuming turn ID.
+        # Maps each registered `clientUserMessageId` to the native `turnId` consuming it (`None` until started).
+        self.pending_inputs: dict[str, str | None] = {}
         self.settled = asyncio.Condition()
         self.turn_failure: CodexAppServerError | None = None
 
-    async def start(self, executable: Path, settings: Sequence[str]) -> None:
-        """Start the member's foreground app-server and establish its control connection."""
+    # -------------------------------------------------------------------------
+    # Server startup, thread opening, message submission, and teardown
+    # -------------------------------------------------------------------------
+
+    async def start(
+        self,
+        executable: Path,
+        settings: Sequence[str],
+        *,
+        codex_home: str | None = None,
+    ) -> None:
+        """Spawn `codex app-server` on an ephemeral loopback port and complete `initialize`.
+
+        Called by `CodexAgentRuntime.start()`, `is_authenticated()`, and `remove_workflow_storage()`.
+        """
         self.process = await asyncio.create_subprocess_exec(
-            str(executable), "app-server", *settings, "--listen", "ws://127.0.0.1:0",
-            "--ws-auth", "capability-token", "--ws-token-sha256", sha256(self.token.encode()).hexdigest(),
-            env={**os.environ, "CODEX_HOME": str(self.profile)},
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+            str(executable),
+            "app-server",
+            *settings,
+            "--listen",
+            "ws://127.0.0.1:0",
+            "--ws-auth",
+            "capability-token",
+            "--ws-token-sha256",
+            sha256(self.token.encode()).hexdigest(),
+            env=None if codex_home is None else {**os.environ, "CODEX_HOME": codex_home},
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
-        # Port zero lets the kernel bind a free port atomically. Only the startup
-        # address is read here; message acceptance and completion are protocol events.
+        # Port 0 lets the OS assign a free port atomically; read the bound port from stderr, then
+        # drain remaining stderr lines asynchronously into debug logs.
         stderr = self.process.stderr
         assert stderr is not None
         try:
-            await stderr.readuntil(b"  listening on: ws://127.0.0.1:")
-        except asyncio.IncompleteReadError as error:
-            detail = error.partial.decode(errors="replace").strip()
-            raise CodexAppServerError(f"Codex app-server exited before binding: {detail}") from error
-        port = int(await stderr.readline())
-        self.url = f"ws://127.0.0.1:{port}"
-        self.diagnostics = asyncio.create_task(self.read_diagnostics(stderr))
-        self.connection = await connect(
-            self.url, additional_headers={"Authorization": f"Bearer {self.token}"}, proxy=None, max_size=None,
-        )
-        self.reader = asyncio.create_task(self.read_messages(self.connection))
-        await self.request("initialize", {
-            "clientInfo": {"name": "fore-rsi", "title": "ForeRSI", "version": "0.0.1"},
-            "capabilities": {"experimentalApi": True},
-        })
-        await self.connection.send(json.dumps({"method": "initialized", "params": {}}))
+            async with asyncio.timeout(30):
+                try:
+                    await stderr.readuntil(b"  listening on: ws://127.0.0.1:")
+                except asyncio.IncompleteReadError as error:
+                    detail = error.partial.decode(errors="replace").strip()
+                    raise CodexAppServerError(
+                        f"Codex app-server exited before binding: {detail}"
+                    ) from error
+                port = int(await stderr.readline())
+                self.url = f"ws://127.0.0.1:{port}"
+                self.diagnostics = asyncio.create_task(self.read_diagnostics(stderr))
+                self.connection = await connect(
+                    self.url,
+                    additional_headers={"Authorization": f"Bearer {self.token}"},
+                    proxy=None,
+                    max_size=None,
+                )
+                self.reader = asyncio.create_task(self.read_messages(self.connection))
+                initialized = await self.request(
+                    "initialize",
+                    {
+                        "clientInfo": {"name": "fore-rsi", "title": "ForeRSI", "version": "0.0.1"},
+                        "capabilities": {"experimentalApi": True},
+                    },
+                )
+                self.codex_home = Path(initialized["codexHome"])
+                await self.connection.send(json.dumps({"method": "initialized", "params": {}}))
+        except BaseException:
+            await self.close()
+            raise
 
     async def open_member(
-        self, member_name: str, *, seed_id: str | None, model: str | None, effort: str | None,
-    ) -> str:
-        """Open and subscribe to the member's thread with its effective settings, before the TUI joins it."""
+        self,
+        *,
+        thread_id: str | None,
+        seed_id: str | None,
+        model: str | None,
+        effort: str | None,
+        bind_active: bool = True,
+    ) -> CodexThread:
+        """Resume `thread_id`, fork `seed_id`, or start a new paginated thread and return `CodexThread`.
+
+        Called by `CodexAgentRuntime.bind_conversation()` (`bind_active=True`) before attaching the
+        TUI pane, and by `CodexAgentRuntime.capture_fork_snapshot()` (`bind_active=False`) when
+        forking an immutable server-side snapshot thread without rebinding `self.thread_id`.
+        """
         cwd = str(Path.cwd())
         native = (await self.request("config/read", {"cwd": cwd}))["config"]
+        seed: dict[str, Any] | None = None
+        if thread_id is None and seed_id is not None:
+            seed = (await self.request("thread/read", {"threadId": seed_id}))["thread"]
+            if seed.get("historyMode") == "paginated" and seed["path"] is not None:
+                # Forking a `.zst`-compressed paginated rollout mutates the seed file in place.
+                plain = Path(seed["path"].removesuffix(".zst"))
+                if not plain.is_file() and plain.with_suffix(".jsonl.zst").is_file():
+                    raise CodexAppServerError(
+                        f"Cannot fork compressed Codex seed {seed_id} without modifying it."
+                    )
+
+        active_model = await self.resolve_active_model(
+            native, thread_id=thread_id, seed=seed, requested_model=model
+        )
         overrides: dict[str, Any] = {}
-        # Ask Codex to use the long window up to its model's catalog maximum. A custom
-        # provider/catalog can omit that maximum, so leave its declared window alone.
-        if (native["model_context_window"] is None and native["model_provider"] in (None, "openai")
-                and not native.get("model_catalog_json")):
-            overrides["model_context_window"] = AgentConfig.CONTEXT_WINDOW_TOKENS
-        if (native["model_auto_compact_token_limit"] is None
-                and native.get("model_post_turn_compact_threshold_percent") is None):
-            overrides["model_post_turn_compact_threshold_percent"] = AgentConfig.AUTO_COMPACT_PERCENT
-        parameters: dict[str, Any] = {"config": overrides}
-        if self.thread_id is not None:
+        if native["model_context_window"] is None:
+            window = self.resolve_context_window(native, active_model)
+            if window is not None:
+                overrides["model_context_window"] = window
+        if (
+            native["model_auto_compact_token_limit"] is None
+            and native.get("model_post_turn_compact_threshold_percent") is None
+        ):
+            overrides["model_post_turn_compact_threshold_percent"] = (
+                AgentConfig.AUTO_COMPACT_PERCENT
+            )
+
+        parameters: dict[str, Any] = {"config": overrides, "cwd": cwd}
+        if effort is not None:
+            overrides["model_reasoning_effort"] = effort
+        if thread_id is not None:
             method = "thread/resume"
-            parameters.update(threadId=self.thread_id, excludeTurns=True)
+            parameters.update(threadId=thread_id, excludeTurns=True)
+            if model is not None:
+                parameters["model"] = model
         else:
-            parameters.update(cwd=cwd, model=model)
-            if effort is not None:
-                overrides["model_reasoning_effort"] = effort
+            parameters["model"] = model
             if seed_id is None:
                 method = "thread/start"
                 parameters["historyMode"] = "paginated"
             else:
                 method = "thread/fork"
-                seed = (await self.request("thread/read", {"threadId": seed_id}))["thread"]
-                if seed.get("historyMode") == "paginated" and seed["path"] is not None:
-                    # Forking a compressed paginated rollout would rewrite the seed in place.
-                    plain = Path(seed["path"].removesuffix(".zst"))
-                    if not plain.is_file() and plain.with_suffix(".jsonl.zst").is_file():
-                        raise CodexAppServerError(f"Cannot fork compressed Codex seed {seed_id} without modifying it.")
                 parameters.update(threadId=seed_id, excludeTurns=True)
+
         result = await self.request(method, parameters)
-        thread_id = result["thread"]["id"]
-        # Naming materializes even an empty rollout, so the TUI can join before the first input.
-        await self.request("thread/name/set", {"threadId": thread_id, "name": member_name})
-        self.thread_id = thread_id
-        return thread_id
+        allocated_id = result["thread"]["id"]
+        if bind_active:
+            self.thread_id = allocated_id
+        sqlite_home = (
+            native.get("sqlite_home") or os.environ.get("CODEX_SQLITE_HOME") or self.codex_home
+        )
+        return CodexThread(
+            allocated_id,
+            Path(result["thread"]["path"]),
+            self.codex_home,
+            Path(sqlite_home).absolute(),
+            native.get("log_dir"),
+        )
 
     @asynccontextmanager
     async def register_input(self) -> AsyncIterator[str]:
-        """Count a dispatch before the runtime waits its turn; release rejected inputs immediately."""
+        """Reserve a `clientUserMessageId` in `pending_inputs`, rolling it back if dispatch fails.
+
+        Entered by `CodexAgentRuntime.send_message()` before acquiring `message_lock` so
+        `wait_for_settle()` accounts for in-flight submissions immediately.
+        """
         client_id = str(uuid4())
         self.pending_inputs[client_id] = None
         try:
@@ -129,8 +226,13 @@ class CodexAppServer:
                 self.settled.notify_all()
             raise
 
-    async def submit_message(self, client_id: str, message: str, mode: Literal["queue", "steer"]) -> None:
-        """Submit a registered input once: turn/start steers the active turn or starts one when idle."""
+    async def submit_message(
+        self,
+        client_id: str,
+        message: str,
+        mode: Literal["queue", "steer"],
+    ) -> None:
+        """Send a registered `client_id` message via `thread/queue/add` or `turn/start` (`steer`)."""
         parameters = {
             "threadId": self.thread_id,
             "clientUserMessageId": client_id,
@@ -140,20 +242,97 @@ class CodexAppServer:
             await self.request("thread/queue/add", parameters)
         else:
             response = await self.request("turn/start", parameters)
-            # The reader may have consumed item/started and turn/completed before this reply.
+            # Guard against fast turns where `read_messages` already observed `turn/completed`.
             if client_id in self.pending_inputs:
                 self.pending_inputs[client_id] = response["turn"]["id"]
 
     async def wait_for_settle(self) -> None:
-        """Wait for native completion of the turns that consumed this member's inputs."""
+        """Block until `pending_inputs` is empty or `turn_failure` is latched by `read_messages`."""
         async with self.settled:
-            await self.settled.wait_for(lambda: not self.pending_inputs or self.turn_failure is not None)
+            await self.settled.wait_for(
+                lambda: not self.pending_inputs or self.turn_failure is not None
+            )
             if self.turn_failure is not None:
                 failure, self.turn_failure = self.turn_failure, None
                 raise failure
 
+    async def close(self) -> None:
+        """Close the WebSocket connection, terminate this `app-server` process, and await tasks."""
+        if self.connection is not None:
+            await self.connection.close()
+        if self.reader is not None:
+            await self.reader
+        if self.process is not None:
+            if self.process.returncode is None:
+                with suppress(ProcessLookupError):
+                    self.process.terminate()
+            await self.process.wait()
+        if self.diagnostics is not None:
+            await self.diagnostics
+
+    # -------------------------------------------------------------------------
+    # JSON-RPC transport, event correlation, and unattended request replies
+    # -------------------------------------------------------------------------
+
+    async def request(self, method: str, parameters: dict[str, Any]) -> dict[str, Any]:
+        """Send one numbered JSON-RPC request over `self.connection` and await its result."""
+        if self.connection is None:
+            raise CodexAppServerError("Codex app-server is not connected.")
+        self.request_number += 1
+        request_id = self.request_number
+        response: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self.requests[request_id] = response
+        try:
+            await self.connection.send(
+                json.dumps({"id": request_id, "method": method, "params": parameters})
+            )
+            return await response
+        finally:
+            self.requests.pop(request_id, None)
+
+    async def read_messages(self, connection: ClientConnection) -> None:
+        """Consume WebSocket frames, routing RPC replies, turn events, and unattended declines.
+
+        On disconnect or reader exception, fails all in-flight RPC futures and wakes `settled`
+        waiters with a `CodexAppServerError`.
+        """
+        failure = CodexAppServerError("Codex app-server disconnected.")
+        try:
+            async for raw in connection:
+                message = json.loads(raw)
+                if "method" in message:
+                    if "id" not in message:
+                        await self.record_event(message["method"], message.get("params", {}))
+                    elif (
+                        reply := self.unattended_reply(message["method"], message["params"])
+                    ) is not None:
+                        await connection.send(json.dumps({"id": message["id"], "result": reply}))
+                elif "id" in message:
+                    response = self.requests.pop(message["id"], None)
+                    if response is not None and not response.done():
+                        if "error" in message:
+                            response.set_exception(
+                                CodexAppServerError(message["error"]["message"])
+                            )
+                        else:
+                            response.set_result(message["result"])
+        except Exception as error:  # noqa: BLE001 -- propagate reader failure to RPC and turn waiters.
+            failure = CodexAppServerError(str(error))
+            failure.__cause__ = error
+        finally:
+            self.connection = None
+            for response in self.requests.values():
+                if not response.done():
+                    response.set_exception(failure)
+            self.requests.clear()
+            async with self.settled:
+                if self.pending_inputs:
+                    self.pending_inputs.clear()
+                    self.turn_failure = failure
+                self.settled.notify_all()
+
     async def record_event(self, method: str, parameters: dict[str, Any]) -> None:
-        """Bind our inputs to their actual turns and release all inputs sharing one completed turn."""
+        """Correlate `item/started` user messages with `turnId` and settle completed/failed turns."""
         if parameters.get("threadId") != self.thread_id:
             return
         if method == "item/started":
@@ -171,97 +350,146 @@ class CodexAppServer:
             error = parameters["error"]["message"]
         else:
             return
-        completed = [client for client, target in self.pending_inputs.items() if target == turn_id]
+
+        completed = [
+            client for client, target in self.pending_inputs.items() if target == turn_id
+        ]
+        if (
+            not completed
+            and error is not None
+            and all(target is None for target in self.pending_inputs.values())
+        ):
+            completed = [client for client, target in self.pending_inputs.items() if target is None]
         if completed:
             async with self.settled:
                 for client in completed:
-                    del self.pending_inputs[client]
+                    self.pending_inputs.pop(client, None)
                 if error is not None:
                     self.turn_failure = CodexAppServerError(f"Codex turn {turn_id}: {error}")
                 self.settled.notify_all()
 
     def unattended_reply(self, method: str, parameters: dict[str, Any]) -> dict[str, Any] | None:
-        """Resolve interactive requests for workflow turns without speaking for a person or granting access."""
-        # Requests are broadcast to thread subscribers; the first reply wins. Leave a human
-        # turn's requests (and TUI-owned operations such as sign-in) to the native client.
-        turn_id = parameters.get("turnId")
-        if parameters.get("threadId") != self.thread_id or turn_id is None or turn_id not in self.pending_inputs.values():
+        """Dismiss questionnaire/elicitation widgets on this thread and decline unattended approvals.
+
+        Server-initiated requests are broadcast to all subscribers (both ForeRSI and the attached
+        TUI), and the first reply wins. Questionnaire and MCP elicitation forms are dismissed across
+        the entire session thread so `Question 1/N` overlays never block workflow or Coordinator
+        panes; command and file approvals remain interactive on manual TUI turns.
+        """
+        if parameters.get("threadId") != self.thread_id:
             return None
         match method:
             case "item/tool/requestUserInput":
                 return {"answers": {}}
+            case "mcpServer/elicitation/request":
+                return {"action": "decline", "content": None, "_meta": None}
+        turn_id = parameters.get("turnId")
+        if turn_id is None or turn_id not in self.pending_inputs.values():
+            return None
+        match method:
             case "item/commandExecution/requestApproval" | "item/fileChange/requestApproval":
                 return {"decision": "decline"}
             case "item/permissions/requestApproval":
                 return {"permissions": {}, "scope": "turn"}
-            case "mcpServer/elicitation/request":
-                return {"action": "decline", "content": None, "_meta": None}
             case _:
                 return None
 
-    async def request(self, method: str, parameters: dict[str, Any]) -> dict[str, Any]:
-        """Send one JSON-RPC request; only its matching response completes it."""
-        if self.connection is None:
-            raise CodexAppServerError("Codex app-server is not connected.")
-        self.request_number += 1
-        request_id = self.request_number
-        response: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        self.requests[request_id] = response
-        try:
-            await self.connection.send(json.dumps({"id": request_id, "method": method, "params": parameters}))
-            return await response
-        finally:
-            self.requests.pop(request_id, None)
+    async def resolve_active_model(
+        self,
+        native: dict[str, Any],
+        *,
+        thread_id: str | None,
+        seed: dict[str, Any] | None,
+        requested_model: str | None,
+    ) -> str | None:
+        """Return the model slug that will execute turns on this member's Codex thread."""
+        if requested_model:
+            return requested_model
+        if thread_id is not None:
+            existing = (await self.request("thread/read", {"threadId": thread_id}))["thread"]
+            if isinstance(existing_model := existing.get("model"), str) and existing_model:
+                return existing_model
+        if seed is not None and isinstance(seed_model := seed.get("model"), str) and seed_model:
+            return seed_model
+        if isinstance(configured := native.get("model"), str) and configured:
+            return configured
+        models = (await self.request("model/list", {"limit": 50})).get("data") or []
+        for entry in models:
+            if isinstance(entry, dict) and entry.get("isDefault") and isinstance(entry.get("id"), str):
+                return entry["id"]
+        first = models[0] if models and isinstance(models[0], dict) else None
+        return first["id"] if first and isinstance(first.get("id"), str) else None
 
-    async def read_messages(self, connection: ClientConnection) -> None:
-        """Dispatch RPC responses and turn notifications until the native connection closes."""
-        failure = CodexAppServerError("Codex app-server disconnected.")
-        try:
-            async for raw in connection:
-                message = json.loads(raw)
-                if "method" in message:
-                    if "id" not in message:
-                        await self.record_event(message["method"], message.get("params", {}))
-                    elif (reply := self.unattended_reply(message["method"], message["params"])) is not None:
-                        await connection.send(json.dumps({"id": message["id"], "result": reply}))
-                elif "id" in message:
-                    response = self.requests.pop(message["id"], None)
-                    if response is not None and not response.done():
-                        if "error" in message:
-                            response.set_exception(CodexAppServerError(message["error"]["message"]))
-                        else:
-                            response.set_result(message["result"])
-        except Exception as error:  # noqa: BLE001 -- propagate the reader failure to every RPC and turn waiter.
-            failure = CodexAppServerError(str(error))
-            failure.__cause__ = error
-        finally:
-            self.connection = None
-            for response in self.requests.values():
-                if not response.done():
-                    response.set_exception(failure)
-            self.requests.clear()
-            async with self.settled:
-                if self.pending_inputs:
-                    self.pending_inputs.clear()
-                    self.turn_failure = failure
-                self.settled.notify_all()
+    def resolve_context_window(
+        self,
+        native: dict[str, Any],
+        active_model: str | None,
+    ) -> int | None:
+        """Resolve `min(CONTEXT_WINDOW_TOKENS, max_capacity)` for `active_model` in Codex.
+
+        Priority order:
+            `model_catalog_json` set?
+                +-- Yes --> `min(target, entry.max_context_window or entry.context_window)` (or `None`)
+                +-- No  --> OpenAI catalog provider (`models_cache.json`)?
+                                +-- Hit  --> `min(target, entry.max_context_window or entry.context_window)`
+                                +-- Miss --> `resolve_model_context_window(active_model, target=target)`
+                                             (falls back to `target` on OpenAI catalog, `None` on custom)
+        """
+        target = AgentConfig.CONTEXT_WINDOW_TOKENS
+        if catalog_setting := native.get("model_catalog_json"):
+            catalog_path = Path(str(catalog_setting)).expanduser()
+            if not catalog_path.is_absolute():
+                catalog_path = self.codex_home / catalog_path
+            return catalog_context_window(catalog_path, active_model, target=target)
+
+        provider_name = native.get("model_provider")
+        provider_config = (native.get("model_providers") or {}).get(provider_name) or {}
+        uses_openai_catalog = (
+            provider_name in (None, "openai", "openai-http")
+            and not provider_config.get("base_url")
+            and not provider_config.get("model_catalog_url")
+        )
+        if uses_openai_catalog:
+            cached = catalog_context_window(
+                self.codex_home / "models_cache.json", active_model, target=target
+            )
+            if cached is not None:
+                return cached
+        resolved = resolve_model_context_window(active_model, target=target)
+        if resolved is not None:
+            return resolved
+        return target if uses_openai_catalog else None
 
     @staticmethod
     async def read_diagnostics(stream: asyncio.StreamReader) -> None:
-        """Drain native diagnostics without mixing them into the JSON-RPC channel."""
+        """Forward `codex app-server` stderr lines to `logger.debug` until EOF."""
         async for line in stream:
             logger.debug("Codex app-server: {}", line.decode(errors="replace").rstrip())
 
-    async def close(self) -> None:
-        """Close the workflow connection and stop only the server started for this member."""
-        if self.connection is not None:
-            await self.connection.close()
-        if self.reader is not None:
-            await self.reader
-        if self.process is not None:
-            if self.process.returncode is None:
-                with suppress(ProcessLookupError):
-                    self.process.terminate()
-            await self.process.wait()
-        if self.diagnostics is not None:
-            await self.diagnostics
+
+def catalog_context_window(
+    catalog_path: Path,
+    model_slug: str | None,
+    *,
+    target: int,
+) -> int | None:
+    """Read `max_context_window` (or `context_window`) for `model_slug` from a Codex catalog JSON."""
+    if not model_slug or not catalog_path.is_file():
+        return None
+    try:
+        models = json.loads(catalog_path.read_bytes()).get("models")
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return None
+    if not isinstance(models, list):
+        return None
+    normalized = model_slug.strip().lower()
+    for entry in models:
+        if not isinstance(entry, dict):
+            continue
+        slug = entry.get("slug")
+        if isinstance(slug, str) and slug.strip().lower() == normalized:
+            capacity = entry.get("max_context_window") or entry.get("context_window")
+            if isinstance(capacity, int) and capacity > 0:
+                return min(target, capacity)
+            return None
+    return None

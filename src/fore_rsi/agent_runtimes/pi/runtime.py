@@ -1,45 +1,63 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Run one workflow member in the Pi terminal with its own record file and tools."""
+"""Native Pi CLI runtime adapter driving turns over a private authenticated IPC extension."""
 
 import asyncio
 import json
 import os
 import secrets
+import shutil
 import socket
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import NotRequired, Self, TypedDict
 from uuid import uuid4
 
 import httpx2
 
+from fore_rsi.agent_runtimes.authentication import (
+    CANCELLED_SIGN_IN,
+    run_auth_probe,
+    run_interactive_login,
+)
 from fore_rsi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
+    RuntimeForkSource,
 )
-from fore_rsi.agent_runtimes.installation import get_or_install_cli
+from fore_rsi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
 from fore_rsi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from fore_rsi.config import AgentConfig
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.terminal import terminal_executable
 
 
-class IpcEndpoint(TypedDict):
-    """Address and private capability for a running member's local IPC listener."""
-
-    token: str
-    socket_path: NotRequired[str]
-    port: NotRequired[int]
-
-
 class PiAgentRuntime(AgentRuntime):
-    """Runtime contract for Pi's CLI."""
+    """Run one workflow member inside a native Pi TUI pane with private IPC turn control.
+
+    Pi loads two ForeRSI TypeScript extensions in the member pane: `tool_mcp.ts` (connecting
+    role tools via `.mcp-url`) and `ipc.ts` (hosting an authenticated Unix-socket or loopback
+    HTTP endpoint). Prompts and settlement checks flow over `ipc.ts` without touching the TUI
+    editor buffer.
+
+    Turn dispatch & settlement handshake:
+        send_message(text, mode)
+            --> bind_live_session (verify terminal transcript == IPC `/state` transcript)
+            --> POST /message {message, mode} --> record sequence `pending_settled_seq = after`
+        wait_for_settle()
+            --> GET /settled?after=<seq>
+                +-- HTTP headers (<=30s deadline) --> confirms Pi is alive and running the turn
+                +-- HTTP JSON body (unbounded read) --> arrives when `agent_settled` fires
+                    +-- input_required / aborted --> raise RuntimeError
+                    +-- settled cleanly          --> clear `pending_settled_seq` --> DONE
+    """
 
     harness_name = "pi"
-    readiness_timeout_seconds = 30  # Bounds native startup/acknowledgement, not execution time.
+    # Bounds native startup and HTTP header acknowledgement, never model or benchmark duration.
+    readiness_timeout_seconds = 30
 
     def __init__(
         self,
@@ -51,7 +69,7 @@ class PiAgentRuntime(AgentRuntime):
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
     ) -> None:
-        """Create a Pi runtime with an in-memory IPC address shared with its extension."""
+        """Initialize member storage paths, fork metadata, and a private IPC capability token."""
         super().__init__(
             agent_config,
             workflow_directory,
@@ -60,60 +78,178 @@ class PiAgentRuntime(AgentRuntime):
             tool_mcp_host=tool_mcp_host,
             tools=tools,
         )
+        self.is_entry = False
         self.ipc_endpoint = self.create_ipc_endpoint()
         self.pending_settled_seq: int | None = None
-        self.binding_file = self.get_agent_file_path("").resolve() / "fork.json"
+        self.session_directory = self.get_agent_file_path("").resolve()
+        self.binding_file = self.session_directory / "fork.json"
         self.branch: dict[str, str] | None = (
             json.loads(self.binding_file.read_bytes()) if self.binding_file.is_file() else None
         )
 
-    def conversation_files(self) -> tuple[Path, ...]:
-        """Locate this Pi member's own bound JSONL, never its fork source."""
-        if self.branch is not None and "record_file" not in self.branch:
-            return ()
-        path = self.record_file
-        return (path.resolve(),) if path.is_file() else ()
-
-    async def fork_from(self, seed: Self) -> None:
-        """Reserve a fresh member directory and tell Pi which seed transcript to fork on launch."""
-        if self.branch is not None or self.get_agent_file_path(".jsonl").exists():
-            raise FileExistsError(f"Pi member {self.workgroup_name}/{self.agent_name} already has a session.")
-        branch = {"id": str(uuid4()), "seed": str(seed.record_file.resolve(strict=True))}
-        self.binding_file.parent.mkdir(parents=True, mode=0o700, exist_ok=False)
-        write_private_text(self.binding_file, json.dumps(branch))
-        self.branch = branch
-
-    @property
-    def record_file(self) -> Path:
-        """Locate the member's saved transcript for inspection or as the parent of another fork."""
-        if self.branch is None:
-            return self.get_agent_file_path(".jsonl")
-        if "record_file" not in self.branch:
-            raise RuntimeError(f"Pi has not reported a transcript for {self.agent_name}.")
-        return self.binding_file.parent / self.branch["record_file"]
-
-    def create_ipc_endpoint(self) -> IpcEndpoint:
-        """Use a workflow-local Unix socket when it fits, otherwise connect over authenticated loopback."""
-        endpoint: IpcEndpoint = {"token": secrets.token_urlsafe(32)}
-        path = str(self.get_agent_file_path(".ipc.sock"))
-        # macOS sockaddr_un has 104 bytes including the terminating NUL.
-        if os.name != "nt" and len(os.fsencode(path)) < 104:
-            endpoint["socket_path"] = path
-        else:
-            with socket.socket() as listener:
-                listener.bind(("127.0.0.1", 0))
-                endpoint["port"] = listener.getsockname()[1]
-        return endpoint
+    # -------------------------------------------------------------------------
+    # Pre-session CLI installation and interactive authentication
+    # -------------------------------------------------------------------------
 
     @classmethod
     async def ensure_installed(cls) -> Path:
-        """Return Pi's launcher for startup callers, using the official installer when missing."""
-        agent_directory = Path(os.environ.get("PI_CODING_AGENT_DIR", Path.home() / ".pi" / "agent"))
+        """Locate the `pi` launcher on `PATH` or under `~/.pi/agent/bin`, installing if absent.
+
+        Called by `sessions.host` before session creation and by `AgentRuntime.start()`.
+        """
         return await get_or_install_cli(
             cls.harness_name,
-            agent_directory / "bin" / ("pi.cmd" if os.name == "nt" else "pi"),
+            pi_agent_directory() / "bin" / ("pi.cmd" if os.name == "nt" else "pi"),
             "https://pi.dev/install.ps1" if os.name == "nt" else "https://pi.dev/install.sh",
         )
+
+    @classmethod
+    async def ensure_authenticated(cls, executable: Path, *, model: str | None = None) -> None:
+        """Verify Pi provider credentials and launch Pi's native provider selector if missing.
+
+        Called by `sessions.host` on the foreground terminal before starting a session.
+
+        Authentication flow:
+            check_credentials(model)
+                +-- ready     --> return
+                +-- not_ready --> run `login.ts` provider/method selector TUI
+                              --> choice written?
+                                  +-- No  --> print ambient-credential instructions (if provider known) --> abort
+                                  +-- Yes --> run `pi auth login <provider> [--api-key]`
+                                          --> re-verify `check_credentials` --> return or abort
+        """
+        environment = (
+            {"PI_CODING_AGENT_DIR": str(pi_agent_directory())}
+            if os.environ.get("PI_CODING_AGENT_DIR")
+            else {}
+        )
+        ready, provider = await cls.check_credentials(
+            executable, model=model, environment=environment
+        )
+        if ready:
+            return
+
+        with TemporaryDirectory(prefix="fore-rsi-pi-login-") as directory:
+            choice_file = Path(directory) / "choice.json"
+            selector_command = [
+                str(executable),
+                "--offline",
+                "--no-session",
+                "--no-approve",
+                "--no-tools",
+                "--no-mcp",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-context-files",
+                "--no-extensions",
+                "--extension",
+                str(Path(__file__).resolve().with_name("login.ts")),
+                "--fore-rsi-login-output",
+                str(choice_file),
+            ]
+            if provider is not None:
+                selector_command.extend(["--fore-rsi-login-provider", provider])
+            if await run_interactive_login(selector_command, environment=environment) != 0:
+                raise SystemExit(CANCELLED_SIGN_IN)
+            if not choice_file.is_file():
+                if provider is not None:
+                    # Ambient-credential providers print setup instructions via `pi auth login`.
+                    await run_interactive_login(
+                        [str(executable), "auth", "login", provider],
+                        environment=environment,
+                    )
+                raise SystemExit(CANCELLED_SIGN_IN)
+            choice = json.loads(choice_file.read_bytes())
+
+        login_command = [str(executable), "auth", "login", str(choice["provider"])]
+        if choice.get("api_key"):
+            login_command.append("--api-key")
+        if await run_interactive_login(login_command, environment=environment) != 0:
+            raise SystemExit(CANCELLED_SIGN_IN)
+        ready, _ = await cls.check_credentials(executable, model=model, environment=environment)
+        if not ready:
+            raise SystemExit(CANCELLED_SIGN_IN)
+
+    @classmethod
+    async def can_open_standby(cls, *, model: str | None = None) -> bool:
+        """Return non-interactively whether `pi` is installed and has configured credentials."""
+        executable = find_installed_cli(
+            cls.harness_name,
+            pi_agent_directory() / "bin" / ("pi.cmd" if os.name == "nt" else "pi"),
+        )
+        if executable is None:
+            return False
+        environment = (
+            {"PI_CODING_AGENT_DIR": str(pi_agent_directory())}
+            if os.environ.get("PI_CODING_AGENT_DIR")
+            else {}
+        )
+        try:
+            ready, _ = await cls.check_credentials(
+                executable, model=model, environment=environment
+            )
+            return ready
+        except (OSError, SystemExit):
+            return False
+
+    # -------------------------------------------------------------------------
+    # Core member lifecycle (startup, fork, prompt dispatch, settlement, close)
+    # -------------------------------------------------------------------------
+
+    async def start(
+        self,
+        workspace_id: str,
+        *,
+        initial_state: str,
+        is_entry: bool = False,
+        focus_pane: bool | None = None,
+        system_prompt: str | None = None,
+        fork_source: Self | RuntimeForkSource | None = None,
+    ) -> None:
+        """Record whether this member is the interactive entry pane, then run `AgentRuntime.start`."""
+        self.is_entry = is_entry
+        await super().start(
+            workspace_id,
+            initial_state=initial_state,
+            is_entry=is_entry,
+            focus_pane=focus_pane,
+            system_prompt=system_prompt,
+            fork_source=fork_source,
+        )
+
+    async def capture_fork_snapshot(self) -> RuntimeForkSource:
+        """Copy this settled Pi member's `.jsonl` transcript into an immutable snapshot file."""
+        source = self.record_file.resolve(strict=True)
+        snapshots_dir = self.harness_directory / "snapshots"
+        snapshots_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        snapshot = snapshots_dir / f"snapshot-{uuid4().hex}.jsonl"
+        shutil.copyfile(source, snapshot)
+        snapshot.chmod(0o600)
+        return RuntimeForkSource(self.harness_name, self.workflow_directory, str(snapshot.resolve()))
+
+    @classmethod
+    def has_fork_snapshot(cls, workflow_directory: Path, identifier: str) -> bool:
+        """Return whether the saved Pi snapshot `.jsonl` file still exists inside `workflow_directory`."""
+        snapshots_dir = (workflow_directory / "harnesses" / cls.harness_name / "snapshots").resolve()
+        candidate = Path(identifier).resolve()
+        return candidate.is_relative_to(snapshots_dir) and candidate.is_file()
+
+    async def fork_from(self, seed: Self | RuntimeForkSource) -> None:
+        """Create a private session directory and `fork.json` binding pointing to `seed`'s transcript.
+
+        Called by `AgentRuntime.start()` when branching from a snapshot or closed session. Defers the
+        `--fork` CLI invocation to `pi_fork.py` so restarting the pane later resumes the child
+        transcript rather than re-forking the seed.
+        """
+        seed_path = (
+            Path(seed.identifier).resolve(strict=True)
+            if isinstance(seed, RuntimeForkSource)
+            else seed.record_file.resolve(strict=True)
+        )
+        branch = {"id": str(uuid4()), "seed": str(seed_path)}
+        self.session_directory.mkdir(parents=True, mode=0o700, exist_ok=False)
+        write_private_text(self.binding_file, json.dumps(branch))
+        self.branch = branch
 
     def build_launch_command(
         self,
@@ -121,31 +257,54 @@ class PiAgentRuntime(AgentRuntime):
         *,
         system_prompt: str | None = None,
     ) -> list[str]:
-        """Open this member's record file with Pi's lifecycle hook, role instructions and tools."""
+        """Build the replayable `pi` command wiring IPC, terminal state hooks, tools, and prompts.
+
+        Called by `AgentRuntime.start()`. Fresh members bind directly to `session.jsonl`; forked
+        members wrap `executable` in `pi_fork.py` so the first launch runs `--fork` and any
+        terminal replay resumes the materialized child session.
+        """
         self.harness_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        # Pi deduplicates extensions by path. Reuse the terminal hook if the user already installed it.
-        profile = Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi" / "agent").expanduser()
-        hook = profile / "extensions" / "herdr-agent-state.ts"
+        # Pi deduplicates extensions by path; reuse the user's installed terminal hook if present.
+        hook = pi_agent_directory() / "extensions" / "herdr-agent-state.ts"
         integrations = Path(__file__).resolve().parent
         if not hook.is_file():
             hook = terminal_executable().with_name(hook.name)
         launch_arguments = [
-            "--name", self.session_display_name, "--exclude-tools", "ask_question,question,questionnaire",
-            "--extension", str(integrations / "ipc.ts"),
-            "--fore-rsi-context-window", str(AgentConfig.CONTEXT_WINDOW_TOKENS),
-            "--fore-rsi-auto-compact-percent", str(AgentConfig.AUTO_COMPACT_PERCENT),
+            "--name",
+            self.session_display_name,
+            "--exclude-tools",
+            "ask_question,ask_user,ask_user_question,question,questionnaire,request_user_input,enter_plan_mode,exit_plan_mode",
+            "--extension",
+            str(integrations / "ipc.ts"),
+            "--fore-rsi-context-window",
+            str(AgentConfig.CONTEXT_WINDOW_TOKENS),
+            "--fore-rsi-auto-compact-percent",
+            str(AgentConfig.AUTO_COMPACT_PERCENT),
         ]
         if "socket_path" in self.ipc_endpoint:
             launch_arguments.extend(["--fore-rsi-ipc-socket", self.ipc_endpoint["socket_path"]])
         else:
             launch_arguments.extend(["--fore-rsi-ipc-port", str(self.ipc_endpoint["port"])])
-        launch_arguments.extend(["--fore-rsi-ipc-token", self.ipc_endpoint["token"], "--extension", str(hook)])
-        launcher = []
+        launch_arguments.extend(
+            ["--fore-rsi-ipc-token", self.ipc_endpoint["token"], "--extension", str(hook)]
+        )
+
+        launcher: list[str] = []
         if self.branch is None:
-            launch_arguments.extend(["--session-dir", str(self.harness_directory), "--session", str(self.record_file)])
+            # Pi's native session picker scans `--session-dir`; isolate each member's directory.
+            launch_arguments.extend(
+                ["--session-dir", str(self.session_directory), "--session", str(self.record_file)]
+            )
         else:
-            # The pane replays this argv verbatim. Select fork or resume when it actually launches.
-            launcher = [sys.executable, "-I", "-S", str(integrations / "pi_fork.py"), str(self.binding_file)]
+            # The terminal replays argv verbatim on restart; `pi_fork.py` switches fork -> resume.
+            launcher = [
+                sys.executable,
+                "-I",
+                "-S",
+                str(integrations / "pi_fork.py"),
+                str(self.binding_file),
+            ]
+
         if self.agent_config.model is not None:
             launch_arguments.extend(["--model", self.agent_config.model])
         if self.agent_config.effort is not None:
@@ -157,21 +316,33 @@ class PiAgentRuntime(AgentRuntime):
             launch_arguments.extend(["--append-system-prompt", str(instructions)])
         return [*launcher, str(executable), *self.tool_mcp_args(), *launch_arguments]
 
-    async def close(self) -> None:
-        """Stop Pi and remove a private Unix socket left by an interrupted agent process."""
-        try:
-            await super().close()
-        finally:
-            socket_path = self.ipc_endpoint.get("socket_path")
-            if socket_path:
-                Path(socket_path).unlink(missing_ok=True)
+    def launch_environment(self) -> dict[str, str]:
+        """Expose `PI_CODING_AGENT_DIR` and allow interactive trust prompts only on the entry pane."""
+        environment = {"FORE_RSI_PI_INTERACTIVE_ENTRY": "1" if self.is_entry else "0"}
+        if os.environ.get("PI_CODING_AGENT_DIR"):
+            environment["PI_CODING_AGENT_DIR"] = str(pi_agent_directory())
+        return environment
+
+    async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:
+        """Wait for Pi's `ipc.ts` extension to open its socket and verify the active transcript.
+
+        Called at the end of `AgentRuntime.start()`. Because the terminal server can mark the pane
+        ready slightly before `session_start` extensions bind the IPC listener, connection retries
+        are enabled for this read-only `/state` handshake only.
+        """
+        async with asyncio.timeout(self.readiness_timeout_seconds):
+            await self.bind_live_session(agent, connect_retries=7)
 
     async def send_message(
         self,
         message: str,
         mode: MessageDeliveryMode = "queue",
     ) -> None:
-        """Deliver a user message through Pi's steer or follow-up queue."""
+        """POST `message` (`"queue"` or `"steer"`) to `ipc.ts` and record its settlement sequence.
+
+        Called by `BaseAgent.send_message`. Re-verifies transcript identity via `bind_live_session`
+        under `self.message_lock` before dispatching so prompts never land on a switched session.
+        """
         if mode not in {"queue", "steer"}:
             raise ValueError(f"Unsupported Pi message delivery mode: {mode!r}")
         async with self.message_lock:
@@ -187,15 +358,20 @@ class PiAgentRuntime(AgentRuntime):
                 self.pending_settled_seq = response.json()["after"]
 
     async def wait_for_settle(self) -> None:
-        """Wait for Pi's agent_settled event after the last submitted message."""
+        """Wait until `ipc.ts` reports that all turns up to `pending_settled_seq` have settled.
+
+        Called by `BaseAgent.wait_for_settle`. `ipc.ts` flushes HTTP response headers immediately
+        upon accepting `/settled` (bounded by `readiness_timeout_seconds`) and streams the JSON
+        body only when `agent_settled` fires, so long tool calls or benchmarks never time out.
+        """
         if self.pending_settled_seq is None:
             raise RuntimeError("Submit a Pi message before waiting for settle.")
         async with self.ipc_client() as client:
-            # Pi sends headers when a turn is running and the body when it settles. Only the
-            # acknowledgement has a deadline; a slow measurement is not a disconnected session.
             timeout = httpx2.Timeout(**(client.timeout.as_dict() | {"read": None}))
             while (after := self.pending_settled_seq) is not None:
-                request = client.build_request("GET", "/settled", params={"after": after}, timeout=timeout)
+                request = client.build_request(
+                    "GET", "/settled", params={"after": after}, timeout=timeout
+                )
                 async with asyncio.timeout(self.readiness_timeout_seconds):
                     response = await client.send(request, stream=True)
                 try:
@@ -213,33 +389,66 @@ class PiAgentRuntime(AgentRuntime):
                             raise RuntimeError("Pi's workflow turn was aborted.")
                         return
 
-    def ipc_client(self, *, connect_retries: int = 0) -> httpx2.AsyncClient:
-        """Connect to the member's private endpoint; only startup waits for a listener to appear."""
-        socket_path = self.ipc_endpoint.get("socket_path")
-        transport = httpx2.AsyncHTTPTransport(uds=socket_path, retries=connect_retries, trust_env=False)
-        base_url = "http://pi" if socket_path else f"http://127.0.0.1:{self.ipc_endpoint['port']}"
-        return httpx2.AsyncClient(
-            base_url=base_url,
-            transport=transport,
-            trust_env=False,
-            headers={"Authorization": f"Bearer {self.ipc_endpoint['token']}"},
-        )
+    async def stop_agent_runtime(self, *, fast: bool = False) -> None:
+        """Stop the Pi pane and unlink any leftover Unix IPC socket on both close and rollback."""
+        try:
+            await super().stop_agent_runtime(fast=fast)
+        finally:
+            socket_path = self.ipc_endpoint.get("socket_path")
+            if socket_path:
+                Path(socket_path).unlink(missing_ok=True)
 
-    async def bind_live_session(self, agent: dict[str, object], *, connect_retries: int = 0) -> None:
-        """Bind the transcript only when the terminal and the private IPC endpoint identify the same session."""
+    def has_saved_conversation(self) -> bool:
+        """Return whether this Pi member already materialized `session.jsonl` or `fork.json`."""
+        return self.binding_file.is_file() or (self.session_directory / "session.jsonl").is_file()
+
+    def conversation_files(self) -> tuple[Path, ...]:
+        """Return this member's bound `.jsonl` transcript once materialized, never its fork seed."""
+        if self.branch is not None and "record_file" not in self.branch:
+            return ()
+        path = self.record_file
+        return (path.resolve(),) if path.is_file() else ()
+
+    @property
+    def record_file(self) -> Path:
+        """Return the expected `.jsonl` transcript path for this member, raising if a fork is unbound."""
+        if self.branch is None:
+            return self.session_directory / "session.jsonl"
+        if "record_file" not in self.branch:
+            raise RuntimeError(f"Pi has not reported a transcript for {self.agent_name}.")
+        return self.session_directory / self.branch["record_file"]
+
+    # -------------------------------------------------------------------------
+    # Private IPC transport, transcript verification, and credential helpers
+    # -------------------------------------------------------------------------
+
+    async def bind_live_session(
+        self,
+        agent: dict[str, object],
+        *,
+        connect_retries: int = 0,
+    ) -> None:
+        """Verify that the terminal pane and `ipc.ts` agree on this member's exact `.jsonl` file.
+
+        For newly forked members, records the child filename chosen by Pi into `fork.json` once
+        `session_id` and `self.session_directory` match.
+        """
         async with self.ipc_client(connect_retries=connect_retries) as client:
             response = await client.get("/state")
             response.raise_for_status()
             state = response.json()
         record = Path(state["record_file"]).resolve()
         session = agent.get("agent_session")
-        if (not isinstance(session, dict) or session.get("kind") != "path"
-                or Path(session["value"]).resolve() != record):
+        if (
+            not isinstance(session, dict)
+            or session.get("kind") != "path"
+            or Path(session["value"]).resolve() != record
+        ):
             raise RuntimeError("Pi's terminal and IPC did not report the same transcript.")
 
-        # Pi chooses the fork filename. Bind it only after the new ID and private directory match.
+        # Pi names forked files dynamically; persist `record_file` only after ID and parent match.
         if self.branch is not None:
-            if state["session_id"] != self.branch["id"] or record.parent != self.binding_file.parent:
+            if state["session_id"] != self.branch["id"] or record.parent != self.session_directory:
                 raise RuntimeError(f"Pi did not open the requested branch for {self.agent_name}.")
             if "record_file" not in self.branch:
                 binding = {**self.branch, "record_file": record.name}
@@ -248,14 +457,94 @@ class PiAgentRuntime(AgentRuntime):
         if record != self.record_file.resolve():
             raise RuntimeError(f"Pi is using another member's transcript: {record}")
 
-    async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:
-        """Bind the native transcript before the workflow sends its first message."""
-        # The terminal can recognize Pi before its session_start extensions finish opening IPC.
-        # Retry connection establishment for this read only; prompts are never replayed.
-        async with asyncio.timeout(self.readiness_timeout_seconds):
-            await self.bind_live_session(agent, connect_retries=7)
+    def create_ipc_endpoint(self) -> "IpcEndpoint":
+        """Allocate a bearer token plus a Unix socket path (if `<104` bytes) or loopback port."""
+        endpoint: IpcEndpoint = {"token": secrets.token_urlsafe(32)}
+        path = str(self.get_agent_file_path(".ipc.sock"))
+        # macOS `sockaddr_un.sun_path` is capped at 104 bytes including the trailing NUL.
+        if os.name != "nt" and len(os.fsencode(path)) < 104:
+            endpoint["socket_path"] = path
+        else:
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                endpoint["port"] = listener.getsockname()[1]
+        return endpoint
+
+    def ipc_client(self, *, connect_retries: int = 0) -> httpx2.AsyncClient:
+        """Construct an `httpx2.AsyncClient` authenticated with this member's IPC bearer token."""
+        socket_path = self.ipc_endpoint.get("socket_path")
+        transport = httpx2.AsyncHTTPTransport(
+            uds=socket_path, retries=connect_retries, trust_env=False
+        )
+        base_url = "http://pi" if socket_path else f"http://127.0.0.1:{self.ipc_endpoint['port']}"
+        return httpx2.AsyncClient(
+            base_url=base_url,
+            transport=transport,
+            trust_env=False,
+            headers={"Authorization": f"Bearer {self.ipc_endpoint['token']}"},
+        )
 
     def tool_mcp_args(self) -> list[str]:
-        """Pass the discovery file, not a host-specific capability, in the replayable argv."""
+        """Return CLI arguments loading `tool_mcp.ts` pointed at the member's `.mcp-url` file."""
         extension = Path(__file__).resolve().with_name("tool_mcp.ts")
-        return ["--extension", str(extension), "--fore-rsi-mcp-file", str(self.get_agent_file_path(".mcp-url"))]
+        return [
+            "--extension",
+            str(extension),
+            "--fore-rsi-mcp-file",
+            str(self.get_agent_file_path(".mcp-url")),
+        ]
+
+    @classmethod
+    async def check_credentials(
+        cls,
+        executable: Path,
+        *,
+        model: str | None,
+        environment: dict[str, str],
+    ) -> tuple[bool, str | None]:
+        """Probe offline whether Pi has valid credentials, returning `(ready, required_provider)`."""
+        if model is not None:
+            _, stdout, stderr = await run_auth_probe(
+                [str(executable), "auth", "check", "--model", model, "--no-refresh", "--json"],
+                environment={**environment, "PI_OFFLINE": "1"},
+            )
+            try:
+                status = json.loads(stdout)
+            except json.JSONDecodeError:
+                detail = (stderr or stdout).strip() or f"Pi could not resolve model {model!r}."
+                raise SystemExit(f"fore-rsi: {detail}") from None
+            if status.get("status") == "ready":
+                return True, None
+            if (
+                status.get("status") == "not_ready"
+                and status.get("reason") == "credentials_not_configured"
+            ):
+                provider = status.get("provider")
+                return False, provider if isinstance(provider, str) else None
+            detail = (stderr or stdout).strip() or f"Pi credentials for model {model!r} are invalid."
+            raise SystemExit(f"fore-rsi: {detail}")
+
+        returncode, stdout, stderr = await run_auth_probe(
+            [str(executable), "--offline", "--list-models"],
+            environment=environment,
+        )
+        if returncode != 0:
+            detail = (stderr or stdout).strip() or "Pi could not list configured models."
+            raise SystemExit(f"fore-rsi: {detail}")
+        has_models = bool(stdout.strip()) and not stdout.lstrip().startswith("No models available.")
+        return has_models, None
+
+
+class IpcEndpoint(TypedDict):
+    """Bearer capability token and Unix-socket or loopback-port address for `ipc.ts`."""
+
+    token: str
+    socket_path: NotRequired[str]
+    port: NotRequired[int]
+
+
+def pi_agent_directory() -> Path:
+    """Return Pi's active profile directory (`$PI_CODING_AGENT_DIR` or `~/.pi/agent`)."""
+    if override := os.environ.get("PI_CODING_AGENT_DIR"):
+        return Path(override).expanduser().absolute()
+    return Path.home() / ".pi" / "agent"

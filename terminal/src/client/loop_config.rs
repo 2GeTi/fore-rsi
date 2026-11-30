@@ -16,4 +16,5 @@ pub(super) struct ClientLoopConfig {
     pub(super) remote_image_paste_key:
         Option<(crossterm::event::KeyCode, crossterm::event::KeyModifiers)>,
     pub(super) shell_config: Option<shell::ClientShellConfig>,
+    pub(super) fore_rsi_view: Option<ForeRsiClientView>,
 }

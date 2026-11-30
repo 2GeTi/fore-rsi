@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Antigravity CLI execution backend."""
+"""Antigravity CLI (`agy`) runtime adapter."""
 
 from .runtime import AntigravityAgentRuntime
 

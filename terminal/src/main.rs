@@ -77,9 +77,9 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 #                  vesper
 # name = "catppuccin"
 
-# Follow host terminal light/dark appearance and switch Herdr UI themes.
-# Existing manual behavior is unchanged unless this is true.
-# auto_switch = false
+# The default palette follows the terminal's light or dark appearance.
+# A named theme or custom colors stay fixed unless auto_switch is true.
+# auto_switch = true
 # dark_name = "catppuccin"
 # light_name = "catppuccin-latte"
 
@@ -573,12 +573,49 @@ fn main() -> io::Result<()> {
         });
     }
 
-    // Hidden client mode: connect to an existing server's client socket.
+    // Hidden client mode: connect to an existing server without starting or restoring one.
     if args.get(1).map(|s| s.as_str()) == Some("client") {
+        let fore_rsi = match &args[2..] {
+            [] => None,
+            [mode] if mode == "--fore-rsi" && session::explicit_session_requested() => {
+                Some((false, true))
+            }
+            [mode, view]
+                if mode == "--fore-rsi"
+                    && view == "--progress"
+                    && session::explicit_session_requested() =>
+            {
+                Some((true, true))
+            }
+            [mode, archived]
+                if mode == "--fore-rsi"
+                    && archived == "--archived"
+                    && session::explicit_session_requested() =>
+            {
+                Some((false, false))
+            }
+            [mode, view, archived]
+                if mode == "--fore-rsi"
+                    && view == "--progress"
+                    && archived == "--archived"
+                    && session::explicit_session_requested() =>
+            {
+                Some((true, false))
+            }
+            _ => {
+                eprintln!(
+                    "usage: fore-rsi-terminal [--session NAME] client [--fore-rsi [--progress] [--archived]] (ForeRSI requires --session NAME)"
+                );
+                std::process::exit(2);
+            }
+        };
         client::init_logging();
         let loaded_config = config::Config::load();
         exit_if_nested_disabled(&loaded_config.config);
-        return client::run_client();
+        return match fore_rsi {
+            Some((progress, confirm_stop)) => client::run_fore_rsi_client(progress, confirm_stop),
+            None => client::run_client(),
+        };
     }
 
     if args.get(1).map(|s| s.as_str()) == Some("update") {

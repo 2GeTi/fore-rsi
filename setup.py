@@ -61,11 +61,13 @@ setup(
         # Saved terminal panes may still replay these extension paths from an earlier installation.
         "src/fore_rsi/agent_runtimes/pi/tool_mcp.ts",
         "src/fore_rsi/agent_runtimes/pi/ipc.ts",
+        "src/fore_rsi/agent_runtimes/pi/context_window.ts",
+        "src/fore_rsi/agent_runtimes/pi/login.ts",
         "src/fore_rsi/agent_runtimes/tool_stdio.py",
     ])],
     rust_extensions=[
         RustExtension(
-            target="_terminal",
+            target="fore-rsi-terminal",
             path=str(root / "terminal/Cargo.toml"),
             binding=Binding.Exec,
             cargo_manifest_args=[

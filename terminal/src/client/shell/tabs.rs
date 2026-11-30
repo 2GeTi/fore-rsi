@@ -30,7 +30,8 @@ pub(crate) fn render_tab_bar(
         .collect::<Vec<_>>();
     let content = tab_bar_content_area(snapshot, area);
     let mouse_chrome = config.mouse_capture;
-    let new_tab_width = if mouse_chrome { NEW_TAB_WIDTH } else { 0 };
+    let show_new_tab = mouse_chrome && !config.fore_rsi;
+    let new_tab_width = if show_new_tab { NEW_TAB_WIDTH } else { 0 };
     let desired_total = desired_widths
         .iter()
         .copied()
@@ -42,7 +43,7 @@ pub(crate) fn render_tab_bar(
     let available = if overflow && mouse_chrome {
         content
             .width
-            .saturating_sub(NEW_TAB_WIDTH)
+            .saturating_sub(new_tab_width)
             .saturating_sub(TAB_SCROLL_BUTTON_WIDTH.saturating_mul(2))
     } else {
         content.width.saturating_sub(new_tab_width)
@@ -84,7 +85,7 @@ pub(crate) fn render_tab_bar(
         x = hits.tab_scroll_left.right();
         content
             .right()
-            .saturating_sub(NEW_TAB_WIDTH + TAB_SCROLL_BUTTON_WIDTH)
+            .saturating_sub(new_tab_width + TAB_SCROLL_BUTTON_WIDTH)
     } else {
         content.right().saturating_sub(new_tab_width)
     };
@@ -149,16 +150,18 @@ pub(crate) fn render_tab_bar(
                 })
                 .bg(palette.surface0),
         );
-        hits.new_tab = Rect::new(
-            hits.tab_scroll_right.right(),
-            area.y,
-            content
-                .right()
-                .saturating_sub(hits.tab_scroll_right.right())
-                .min(NEW_TAB_WIDTH),
-            1,
-        );
-    } else if mouse_chrome {
+        if show_new_tab {
+            hits.new_tab = Rect::new(
+                hits.tab_scroll_right.right(),
+                area.y,
+                content
+                    .right()
+                    .saturating_sub(hits.tab_scroll_right.right())
+                    .min(NEW_TAB_WIDTH),
+                1,
+            );
+        }
+    } else if show_new_tab {
         hits.new_tab = Rect::new(
             x.min(content.right()),
             area.y,
@@ -166,7 +169,7 @@ pub(crate) fn render_tab_bar(
             1,
         );
     }
-    if mouse_chrome {
+    if show_new_tab {
         put_text(
             buffer,
             hits.new_tab.x,

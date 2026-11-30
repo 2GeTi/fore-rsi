@@ -5,21 +5,19 @@
   </picture>
 </h1>
 
-<p align="center">基于 Agent Team 的 RSI 框架，自主并行探索方案、执行工作、开展实验，并以反馈驱动持续改进。</p>
+<p align="center">面向 Agent 团队的开源递归自我改进（RSI）框架，支持并行探索方案、协同实现改动并依托实验反馈持续迭代。</p>
 
-<p align="center"><a href="README.md">English</a> · 简体中文</p>
+<p align="center"><a href="README.md">English</a> | 简体中文</p>
 
-ForeRSI 是一个基于 Agent Team 的递归自我改进（Recursive Self-Improvement，RSI）框架。设定目标与约束后，Agent Team 可以自主并行探索方案、协作执行工作、开展实验，并根据反馈调整方案和工作方法，持续推进迭代。
+ForeRSI 将多个编码 Agent 组织成由实验反馈驱动的持续改进闭环。给定目标、资源预算与评测方式后，团队会并行提出候选方向、在独立工作区完成修改、执行基准测试或验证，并根据实测结果推进下一轮探索。
 
-ForeRSI 采用去中心化协作理念：Agent 成员直接交流与共享进展，减少信息转发瓶颈，提升并行度，让独立工作持续推进。
-
-用户提供目标、材料、约束、可用资源与时间预算，工作流据此组织团队。命令行用法与开发指南见[文档](docs/README.md)。
+团队成员在 ForeRSI 终端内的原生 CLI 会话中运行，可直接协作与交接，避免单点转发瓶颈。运行期间，你可以随时查看探索谱系图、阅读成员对话，或通过 Coordinator（协调者）补充要求、调整团队并发配额。
 
 ## 快速开始
 
 ### 安装
 
-使用 [uv](https://docs.astral.sh/uv/) 安装，自动准备 Python 3.13 运行环境：
+推荐使用 [uv](https://docs.astral.sh/uv/) 安装，它会自动准备独立的 Python 3.13 环境并将 `fore-rsi` 加入 `PATH`：
 
 ```bash
 uv tool install --python 3.13 fore-rsi
@@ -28,7 +26,7 @@ uv tool install --python 3.13 fore-rsi
 <details>
 <summary>使用 pip 安装</summary>
 
-在 Python 3.13 或更高版本的环境中执行：
+在 Python 3.13 及以上环境中执行：
 
 ```bash
 pip install fore-rsi
@@ -37,19 +35,19 @@ pip install fore-rsi
 </details>
 
 <details>
-<summary>从源码进行可编辑安装</summary>
+<summary>从源码可编辑安装</summary>
 
-源码构建需要 [Rustup](https://rustup.rs/) 和系统 C/C++ 构建工具。安装时会自动准备所需的 Rust 与 Zig 工具链，并编译内置终端。
+从源码构建会编译内置的 ForeRSI 终端，需要预先安装 [Rustup](https://rustup.rs/) 以及系统 C/C++ 构建工具。
 
-在 ForeRSI 仓库根目录执行，uv 会自动管理 Python 环境：
+在 ForeRSI 目录执行以下命令完成可编辑安装：
 
 ```bash
 uv tool install --python 3.13 -e .
 ```
 
-可编辑安装直接引用本地 Python 源码，无需激活虚拟环境。
+安装后修改 `src/` 下的 Python 代码会直接生效，无需手动激活虚拟环境。
 
-也可以用 pip 安装到虚拟环境。macOS 的后台终端需要从虚拟环境启动，因此请把环境放在桌面等受保护目录之外；源码仓库不需要移动。
+若使用 `pip`，请先创建虚拟环境。在 macOS 上，请将虚拟环境建在 `Desktop` 等系统受保护目录之外，以确保后台终端服务正常启动：
 
 ```bash
 python3.13 -m venv "$HOME/.venvs/fore-rsi"
@@ -57,14 +55,16 @@ source "$HOME/.venvs/fore-rsi/bin/activate"
 pip install -e .
 ```
 
-运行 `fore-rsi` 前，先激活这个环境。
+运行 `fore-rsi` 前需先激活该虚拟环境。
 
 </details>
 
 <details>
 <summary>更新或卸载</summary>
 
-使用 uv 安装发布版时：
+更新或卸载前请先[停止正在运行的会话](#停止恢复或删除会话)。卸载程序不会删除已保存的会话数据。
+
+通过 uv 安装发布版时：
 
 ```bash
 # 更新
@@ -74,7 +74,7 @@ uv tool upgrade fore-rsi
 uv tool uninstall fore-rsi
 ```
 
-使用 pip 安装发布版时：
+通过 pip 安装发布版时：
 
 ```bash
 # 更新
@@ -84,22 +84,20 @@ pip install --upgrade fore-rsi
 pip uninstall fore-rsi
 ```
 
-源码安装的依赖、原生代码或构建配置变更后，在仓库根目录重新安装：
+源码可编辑安装如果调整了依赖、终端 Rust 代码或构建配置，请在 ForeRSI 根目录重新安装：
 
 ```bash
 uv tool install --python 3.13 --reinstall -e .
 ```
 
-使用 pip 可编辑安装时，在原环境中执行 `pip install -e .`。卸载命令与发布版相同。
-
-更新或卸载前先[退出程序](#退出并查看已有进展)。卸载会保留已保存的会话数据。
+使用 `pip` 可编辑安装时，在原虚拟环境中重新执行 `pip install -e .` 即可。
 
 </details>
 
 <details>
-<summary>使用网络代理</summary>
+<summary>配置 HTTP 代理</summary>
 
-需要代理时，在安装或运行命令前设置以下变量。将示例中的 `http://127.0.0.1:7890` 替换为实际 HTTP 代理地址：
+若网络环境需要通过代理下载各后端 CLI 或访问模型服务，请在安装或启动会话前配置环境变量（将 `http://127.0.0.1:7890` 替换为实际代理地址）：
 
 ```bash
 export HTTP_PROXY=http://127.0.0.1:7890
@@ -109,105 +107,96 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 </details>
 
-### 选择工作流并启动
+### 启动任务
 
-在希望处理的项目目录中启动。内置的 `default` 工作流会打开协调者的原生 Pi 对话。给会话起一个名字，便于之后查看进展：
-
-```bash
-fore-rsi --session sglang-throughput
-```
-
-ForeRSI 优先复用已安装的 CLI，缺失时调用所选后端的官方安装器。按安装器提示准备依赖；需要认证时，使用原生工具的登录流程。
-
-也可以根据任务需要[定制 RSI 工作流](#设计你的定制-rsi-工作流)，调整团队角色、工具、执行步骤与评价标准。参数说明见 [CLI 参考](docs/cli_zh.md)，或运行 `fore-rsi --help`。
-
-### 提供任务
-
-可以直接在终端对话中描述任务，也可以在启动时通过 `--task` 传入 Markdown 文件。
-
-进入界面后，向 Coordinator（协调者）说明目标、约束、可用资源、时间预算与预期交付。例如：
-
-> 优化 SGLang 上的 BF16 Qwen3.5-35B-A3B，在请求并发为 1 和 16 时提高输出 token 吞吐量、降低每个输出 token 的耗时（TPOT），并保持回答质量。单机最多使用两张 NVIDIA A100，时间预算为 24 小时。
->
-> 团队并行度：4 个 Explorer、4 个 Checker、2 个 Experimenter。
-
-如果已经写好任务文件，可以在启动时一并提供。例如，在 ForeRSI 仓库根目录运行 [SGLang 吞吐优化任务](tasks/inference-optimization/sglang-throughput.md)：
+在交互式终端中进入目标项目目录，指定会话名称并传入 Markdown 任务文件即可启动。例如，在 ForeRSI 根目录运行 [SGLang 吞吐优化任务](tasks/inference-optimization/sglang-throughput_zh.md)：
 
 ```bash
 fore-rsi --session sglang-throughput \
-  --task tasks/inference-optimization/sglang-throughput.md
+  --task tasks/inference-optimization/sglang-throughput_zh.md
 ```
 
-在交互终端中，`--task` 会先打开协调者，等你发消息后再启动任务。需要时先登录或选择模型，再发送「开始」或 `continue`。也可以在这条消息里补充任务要求。在没有交互终端的脚本中，任务会自动启动。
+创建新会话前，若所选后端 CLI（默认为 `pi`，也可通过 `--harness` 选择 `codex`、`claude` 或 `antigravity`）尚未安装，ForeRSI 会自动调用官方安装器，检查登录与 API 凭据状态，并在终端内引导完成原生登录。进入工作区后，ForeRSI 会自动把任务文件发送给 Coordinator 并立即启动团队。
 
-如果 `task.md` 就在当前目录，写 `--task task.md` 即可。
+如果不传 `--task`，可以直接在对话中向 Coordinator 描述任务：
 
-### 退出并查看已有进展
+```bash
+fore-rsi --session my-task
+```
 
-按 `Ctrl+B`，松开后再按 `q` 退出，正在运行的工作流会随之停止。在 Agent 对话中，`Ctrl+C` 用于中断当前轮次。
+该命令会新建会话并聚焦到 Coordinator 对话窗格，你可以在聊天中说明目标、约束条件、评测命令与团队规模。任务模板、后端配置与运行中调控方法见[用户指南](docs/guide_zh.md)。
 
-列出会话，然后按名称查看已保存的进展：
+### 脱离终端与查看进展
+
+希望让工作流在后台继续运行并返回当前 Shell 时，先按 `Ctrl+B`，松开后再按 `q`。在运行中的 ForeRSI 终端内连按两次 `Ctrl+C`（已结束的会话按一次 `Ctrl+C`）会停止整个会话，并保留已记录的数据。
+
+在 Shell 中查看会话状态或重新打开工作区：
 
 ```bash
 fore-rsi list
-fore-rsi workprogress --session sglang-throughput
+fore-rsi --session sglang-throughput
 ```
 
-如需重新运行任务，请使用新的会话名称。
+当 `sglang-throughput` 已有工作流记录时，`fore-rsi --session sglang-throughput` 会打开 ForeRSI 终端中的 `Work progress` 页面（已登录后端时会在侧栏同步挂载待命的 Coordinator，供你浏览探索谱系图、相对基线 `#0` 的指标收益与 Watchdog 巡查报告，并可随时按 `R` 或给 Coordinator 发消息触发全面恢复运行）。默认工作流还会在 `cache/workflows/sglang-throughput/report.md` 持续生成汇总报告。
 
-### 停止会话
+### 停止、恢复或删除会话
 
-停止会话并保留数据：
+可以在保留检查点、报告与记录的前提下暂停会话，稍后从断点无缝恢复继续执行，或在不再需要时彻底清理会话：
 
 ```bash
+# 停止工作流与终端服务，保留检查点与会话数据
 fore-rsi stop --session sglang-throughput
-```
 
-### 删除会话
+# 恢复已停止、异常中断或已结束的会话继续运行
+fore-rsi resume --session sglang-throughput
 
-删除不再需要的命名会话：
-
-```bash
+# 停止会话并删除工作流目录及关联的原生 Agent 对话记录
 fore-rsi delete --session sglang-throughput
 ```
 
-## 持续改进循环
+## 工作机制
 
 <p align="center">
-  <img src="docs/assets/improvement-loop_zh.png" alt="Agent Team 探索、执行与实验，反馈驱动下一轮；Watchdog 监督整个任务循环并提醒成员；人类与 Agent 改进任务循环和 Watchdog。" width="720">
+  <img src="docs/assets/improvement-loop_zh.png" alt="Agent 团队并行探索方案、执行工作并开展实验，以反馈驱动下一轮改进；Watchdog 巡查全流程并提醒成员；人类与 Agent 持续改进任务工作流与 Watchdog。" width="720">
 </p>
 
-### 任务迭代
+每项任务围绕以下反馈闭环推进迭代：
 
-1. 探索方案：围绕目标与约束，分析已有材料、比较可行路径，形成可执行方案。
-2. 执行工作：落实方案，产出代码、配置、分析、文档等可供实验的结果。
-3. 运行实验：通过测试、测量、模拟或人工评阅取得反馈，对照目标与约束评估结果，决定保留或调整。
+1. 探索方案：结合代码库、初始基线与既有实验数据，在约束范围内提出具体的候选优化或实现方向。
+2. 执行实现：在独立的候选工作区中完成代码、配置或分析改动，准备可复现的验证命令。
+3. 实验评估：运行经审核通过的基准测试、评测或检验，确认资源释放，并将实测指标与根基线 `#0` 及祖先父节点对比，决定采纳哪些改动并指导后续分支。
 
-反馈回到探索与执行，指导下一轮改进。探索阶段也可以直接请求反馈。
+内置的 `default` 工作流通过五类角色协同运转：
 
-Coordinator（协调者）对接用户要求与任务进展，Checker（检查者）负责方案、工作和结论的阶段检查。用户通过 Coordinator 补充要求与材料，调整任务方向。
+| 角色 | 职责 |
+| --- | --- |
+| Coordinator | 将用户对话或 `--task` 文件解析为带版本号的任务声明，在运行中更新配额与约束，并转交外部操作员提供的实验结果 |
+| Explorer | 研读代码与历史证据，提出探索方向，实现候选方案，并根据实验数据总结结论与采纳工况 |
+| Checker | 依据实测与代码证据，审核候选方向、实现改动、实验命令、阶段进展以及全任务结束条件 |
+| Experimenter | 认领授权范围内的实验资源，执行获批的实验命令，核实环境清理，并提交结构化指标报告 |
+| Watchdog | 定期巡查探索记录与成员对话，识别停滞、重复踩坑或交接遗漏，向相关成员发送提醒并发布巡查报告 |
 
-### Watchdog：监督与提醒
+人类与 Agent 还可以基于历史任务的实验报告与 Watchdog 总结，进一步改进工作流设计与巡查规则，反哺后续任务。
 
-Watchdog（看门狗）定期巡查任务进展和团队协作，识别停滞、重复尝试与交接问题，向相关成员发出提醒并跟进处理。它关注整个流程能否有效推进任务，并总结可复用的工作经验。
+## 自定义工作流
 
-### 人类与 Agent：改进任务循环与 Watchdog
+ForeRSI 工作流通过 Python 类定义团队角色、MCP 工具、提示词模板与调度子流程，可适配软件研发、推理系统优化、科学研究等不同场景。既可以通过 `--workflow module:ClassName` 直接运行本地工作流类，也可以通过 Python entry point 注册复用。设计与开发方式见[自定义工作流](docs/workflows_zh.md)。
 
-人类与 Agent 根据任务经验和 Watchdog 反馈，分别改进任务循环和 Watchdog 的监督与提醒机制。这些改进经过设计、实现与验证后，应用于后续任务。
+## 文档导航
 
-## 设计你的定制 RSI 工作流
+可浏览[文档索引](docs/README_zh.md)或直接查阅对应指南：
 
-工作流定义团队角色、工具、执行步骤和交接规则，也可以携带领域提示词、参考资料、专业知识、工作方法和评价标准。根据任务需要组织团队，让持续改进循环服务于不同领域：
+| 文档 | 内容说明 |
+| --- | --- |
+| [用户指南](docs/guide_zh.md) | 任务编写规范、Agent 后端（`pi`、`codex`、`claude`、`antigravity`）、运行中调控团队、查看 `Work progress` 与 `report.md` |
+| [CLI 参考](docs/cli_zh.md) | 命令语法、`list` 状态说明、启动与日志选项、退出状态码及会话目录结构 |
+| [自定义工作流](docs/workflows_zh.md) | 编写与注册自定义 RSI 工作流、角色定义、调度子流程与 MCP 工具 |
+| [示例任务](tasks/README_zh.md) | 可直接通过 `--task` 启动的推理优化任务示例 |
+| [贡献指南](CONTRIBUTING_zh.md) | 本地源码开发、pre-commit 检查、发行包构建与 Pull Request 规范 |
 
-- 软件开发：迭代实现功能或算法，通过测试与反馈改进。
-- 推理优化：优化 Foretoken、SGLang、vLLM 等推理系统的代码、配置与运行表现。
-- 科学研究：结合专业文献、数据、模拟和专家评阅组织工作。
+## 参与贡献
 
-## 贡献
-
-欢迎参与 ForeRSI。开发环境、验证方式与 Pull Request 流程见[贡献指南](CONTRIBUTING_zh.md)。
-
-感谢所有通过代码、文档、想法和反馈帮助 ForeRSI 改进的[贡献者](https://github.com/shiweijiezero/fore-rsi/graphs/contributors)。
+欢迎提交代码、文档与问题反馈。本地构建前置条件、验证方式与提交规范见[贡献指南](CONTRIBUTING_zh.md)，感谢所有[贡献者](https://github.com/shiweijiezero/fore-rsi/graphs/contributors)。
 
 ## 许可证
 

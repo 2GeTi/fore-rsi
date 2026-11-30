@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Define Agent tools and serve each set through a workflow-owned MCP endpoint."""
+"""Workflow-owned loopback MCP host and dependency-binding helpers for agent role tools."""
+
+from __future__ import annotations
 
 import asyncio
 import socket
@@ -23,45 +25,34 @@ from fore_rsi.utils.paths import write_private_text
 
 type AgentTool = Callable[..., Awaitable[dict[str, object]]]
 
-
-def register_agent_tool(
-    tool: AgentTool,
-    **dependencies: object,
-) -> AgentTool:
-    """Bind private Workflow dependencies before the tool is registered with MCP."""
-    registered_tool = partial(tool, **dependencies)
-    update_wrapper(registered_tool, tool)
-    # MCP builds its input schema from the callable signature. Bound workflow
-    # dependencies are not arguments a model can supply.
-    public = signature(tool)
-    registered_tool.__signature__ = public.replace(
-        parameters=[parameter for parameter in public.parameters.values() if parameter.name not in dependencies]
-    )
-    return registered_tool
-
-
-def create_tool_mcp(tools: Sequence[AgentTool]) -> MCPServer:
-    """Register the tools selected for one Agent in an MCP server."""
-    server = MCPServer("fore-rsi")
-    for tool in tools:
-        server.add_tool(tool, structured_output=True)
-    return server
-
-
-@dataclass
-class ToolServerEndpoint:
-    """One Agent's route and shutdown signals on the shared MCP listener."""
-
-    url: str
-    stop_event: anyio.Event = field(default_factory=anyio.Event)
-    closed_event: anyio.Event = field(default_factory=anyio.Event)
+__all__ = [
+    "AgentTool",
+    "ToolMcpHost",
+    "create_tool_mcp",
+    "register_agent_tool",
+]
 
 
 class ToolMcpHost:
-    """Keep each Agent's tool set reachable for its agent process."""
+    """Serve per-agent MCP tool sets over one shared `127.0.0.1` HTTP listener per workflow.
+
+    Owned by `BaseWorkflow` and entered once for the lifetime of `WorkflowRunner.run()`. Each
+    `AgentRuntime` publishes its own `MCPServer` under an unguessable capability path
+    (`/<24-byte-token>/mcp`) on `start()` and unpublishes that route on `close()` without
+    interrupting sibling agents sharing the listener.
+
+    Host & per-agent endpoint lifecycle:
+        WorkflowRunner.run() --> async with tool_mcp_host.serve(): (opens TaskGroup)
+            AgentRuntime.start() --> publish(server, address_file)
+                +-- first publish --> LocalMcpServer.listen (bind 127.0.0.1:0) --> server_origin
+                +-> serve_tools   --> run session_manager --> mount /<token>/mcp --> write .mcp-url
+            AgentRuntime.close() --> unpublish(server)
+                --> stop_event.set() --> unmount route & delete matching .mcp-url --> closed_event
+            serve() exit --> cancel TaskGroup --> graceful Uvicorn shutdown
+    """
 
     def __init__(self) -> None:
-        """Prepare an empty host; the first published tool set opens the listener."""
+        """Initialize an idle router; the loopback socket binds lazily on the first `publish()`."""
         self.mcp_router = Router()
         self.task_group: TaskGroup | None = None
         self.server_origin: str | None = None
@@ -70,7 +61,11 @@ class ToolMcpHost:
 
     @asynccontextmanager
     async def serve(self) -> AsyncIterator[None]:
-        """Own the listener and all published endpoints until the workflow exits."""
+        """Run the background `anyio.TaskGroup` owning the loopback Uvicorn server and routes.
+
+        Entered by `WorkflowRunner.run()` around `workflow.run()`. Cancels all active routes and
+        shuts down the loopback socket when the workflow exits.
+        """
         async with anyio.create_task_group() as task_group:
             self.task_group = task_group
             try:
@@ -81,7 +76,11 @@ class ToolMcpHost:
                 task_group.cancel_scope.cancel()
 
     async def publish(self, server: MCPServer, *, address_file: Path | None = None) -> str:
-        """Publish one member's endpoint and optionally write its CLI discovery address."""
+        """Mount `server` on a capability URL, optionally write `address_file`, and return the URL.
+
+        Called by `AgentRuntime.start()` before launching the member's CLI pane. Serialized by
+        `self.host_lock`; idempotent if `server` is already published.
+        """
         async with self.host_lock:
             if self.task_group is None:
                 raise RuntimeError("The workflow's MCP host is not running.")
@@ -89,14 +88,25 @@ class ToolMcpHost:
                 return self.tool_endpoints[server].url
             if self.server_origin is None:
                 config = uvicorn.Config(
-                    self.mcp_router, host="127.0.0.1", port=0, lifespan="off", ws="none",
-                    access_log=False, log_config=None,
+                    self.mcp_router,
+                    host="127.0.0.1",
+                    port=0,
+                    lifespan="off",
+                    ws="none",
+                    access_log=False,
+                    log_config=None,
                 )
                 self.server_origin = await self.task_group.start(LocalMcpServer(config).listen)
-            return await self.task_group.start(self.serve_tools, server, self.server_origin, address_file)
+            return await self.task_group.start(
+                self.serve_tools, server, self.server_origin, address_file
+            )
 
     async def unpublish(self, server: MCPServer) -> None:
-        """Remove one Agent's route and close its MCP manager while keeping other Agents live."""
+        """Unmount `server`'s route and wait for its MCP session manager to close cleanly.
+
+        Called by `AgentRuntime.close()` and `rollback_failed_start()`. Shielded from outer task
+        cancellation so route removal and `.mcp-url` cleanup complete deterministically.
+        """
         with anyio.CancelScope(shield=True):
             async with self.host_lock:
                 endpoint = self.tool_endpoints.get(server)
@@ -105,11 +115,24 @@ class ToolMcpHost:
                     await endpoint.closed_event.wait()
 
     async def serve_tools(
-        self, server: MCPServer, server_origin: str, address_file: Path | None, *, task_status: TaskStatus[str],
+        self,
+        server: MCPServer,
+        server_origin: str,
+        address_file: Path | None,
+        *,
+        task_status: TaskStatus[str],
     ) -> None:
-        """Own one Agent's route and MCP session manager on the workflow event loop."""
+        """Run one agent's `MCPServer` session manager and capability route until `stop_event` fires.
+
+        Spawned inside `self.task_group` by `publish()`. Writes `address_file` atomically before
+        signaling `task_status.started(url)`, and unlinks `address_file` on teardown only if it
+        still points to this endpoint's URL.
+        """
         path = f"/{token_urlsafe(24)}"
-        route = Mount(path, app=server.streamable_http_app(stateless_http=True, json_response=True))
+        route = Mount(
+            path,
+            app=server.streamable_http_app(stateless_http=True, json_response=True),
+        )
         endpoint = ToolServerEndpoint(f"{server_origin}{path}/mcp")
         try:
             async with server.session_manager.run():
@@ -133,17 +156,62 @@ class ToolMcpHost:
             endpoint.closed_event.set()
 
 
+def register_agent_tool(
+    tool: AgentTool,
+    **dependencies: object,
+) -> AgentTool:
+    """Bind workflow-internal `dependencies` onto `tool` and strip them from its MCP schema.
+
+    Part of the public ForeRSI workflow SDK, called by `BaseAgent` subclasses when wiring role
+    tools (e.g., binding `task`, `exploration_pool`, or `agent`). Because `MCPServer` derives the
+    JSON input schema from `inspect.signature(tool)`, bound dependency parameters are removed so
+    models only see arguments they are permitted to supply.
+    """
+    registered_tool = partial(tool, **dependencies)
+    update_wrapper(registered_tool, tool)
+    public = signature(tool)
+    registered_tool.__signature__ = public.replace(
+        parameters=[
+            parameter
+            for parameter in public.parameters.values()
+            if parameter.name not in dependencies
+        ]
+    )
+    return registered_tool
+
+
+def create_tool_mcp(tools: Sequence[AgentTool]) -> MCPServer:
+    """Create a ForeRSI `MCPServer` instance with `tools` registered for structured JSON output.
+
+    Called by `AgentRuntime.__init__` to package one workflow member's peer-messaging and role
+    tools before `ToolMcpHost.publish()` mounts the server.
+    """
+    server = MCPServer("fore-rsi")
+    for tool in tools:
+        server.add_tool(tool, structured_output=True)
+    return server
+
+
+@dataclass
+class ToolServerEndpoint:
+    """Capability URL and shutdown handshake events for one mounted `MCPServer` route."""
+
+    url: str
+    stop_event: anyio.Event = field(default_factory=anyio.Event)
+    closed_event: anyio.Event = field(default_factory=anyio.Event)
+
+
 class LocalMcpServer(uvicorn.Server):
-    """Embed Uvicorn without taking over the workflow application's signals."""
+    """Embedded loopback `uvicorn.Server` that leaves process signal handling to ForeRSI."""
 
     def __init__(self, config: uvicorn.Config) -> None:
-        """Bind the server configuration and initialize its task-group handshake state."""
+        """Bind `config` and prepare the `anyio` task-status handshake state."""
         super().__init__(config)
         self.ready_status: TaskStatus[str] | None = None
         self.server_origin: str | None = None
 
     async def listen(self, *, task_status: TaskStatus[str]) -> None:
-        """Serve the socket that received the ephemeral port until the host cancels it."""
+        """Bind an ephemeral `127.0.0.1` TCP socket and serve HTTP until the host task cancels."""
         self.ready_status = task_status
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             listener.bind((self.config.host, self.config.port))
@@ -158,12 +226,12 @@ class LocalMcpServer(uvicorn.Server):
                 raise
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
-        """Release the host only after Uvicorn accepts connections on the socket."""
+        """Notify `ToolMcpHost.publish()` only after Uvicorn is actively accepting connections."""
         await super().startup(sockets=sockets)
         if self.ready_status is None or self.server_origin is None:
             raise RuntimeError("The MCP loopback server was not initialized before startup.")
         self.ready_status.started(self.server_origin)
 
     def capture_signals(self) -> AbstractContextManager[None]:
-        """Leave process signals with the ForeRSI workflow supervisor."""
+        """Disable Uvicorn's signal handlers so `SIGINT`/`SIGTERM` stay with the workflow host."""
         return nullcontext()

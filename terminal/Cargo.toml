@@ -24,7 +24,7 @@ include = [
 ]
 
 [[bin]]
-name = "_terminal"
+name = "fore-rsi-terminal"
 path = "src/main.rs"
 
 [workspace]

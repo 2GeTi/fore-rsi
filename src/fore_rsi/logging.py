@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Configure process diagnostics without owning conversations or experiment records."""
+"""Configure Loguru process diagnostics and bridge standard-library `logging` records."""
 
 from __future__ import annotations
 
@@ -16,10 +16,11 @@ from fore_rsi.config import LoggingConfig
 
 
 def setup_logging(config: LoggingConfig, *, interactive_log: Path | None = None) -> None:
-    """Configure application diagnostics from the parsed logging options.
+    """Configure Loguru sinks and standard-library logging forwarding for the current process.
 
-    The application entry point owns sink configuration; Loguru closes synchronous
-    sinks at process exit. Independent processes own separate files.
+    Called once at startup by `main` (foreground commands) or `sessions.host` (detached
+    workflow host). When `interactive_log` is supplied, diagnostics go only to the session
+    log file rather than stderr so background host logs never write over the TUI screen.
     """
     settings = {
         "level": config.level,
@@ -33,32 +34,31 @@ def setup_logging(config: LoggingConfig, *, interactive_log: Path | None = None)
         "diagnose": False,
         "enqueue": False,
     }
-    # While the client owns the screen, host diagnostics belong in a file, not over its frame.
     handlers = [{**settings, "sink": sys.stderr}] if interactive_log is None else []
     log_file = config.file or interactive_log
     if log_file is not None:
-        # Loguru accepts filename templates, but this is a literal filesystem path.
+        # Escape braces so literal directory names are not parsed as Loguru format tokens.
         filename = str(log_file.expanduser()).replace("{", "{{").replace("}", "}}")
         handlers.append({**settings, "sink": filename, "encoding": "utf-8"})
+
     logger.configure(handlers=handlers)
     stdlib_logging.basicConfig(
-        handlers=[_InterceptHandler()],
+        handlers=[InterceptHandler()],
         level=logger.level(config.level).no,
         force=True,
     )
 
 
-class _InterceptHandler(stdlib_logging.Handler):
-    """Forward standard-library diagnostics to the application's Loguru sinks."""
+class InterceptHandler(stdlib_logging.Handler):
+    """Forward standard-library `logging` records (Uvicorn, httpx, MCP) into Loguru."""
 
     def emit(self, record: stdlib_logging.LogRecord) -> None:
-        """Preserve the source logger, level, call site, and original exception."""
+        """Unwind standard `logging` wrapper frames and emit the record with its caller location."""
         try:
-            level = logger.level(record.levelname).name
+            level: str | int = logger.level(record.levelname).name
         except ValueError:
             level = record.levelno
 
-        # Skip this adapter and standard logging frames to retain the caller's location.
         frame, depth = inspect.currentframe(), 0
         while frame is not None:
             filename = frame.f_code.co_filename

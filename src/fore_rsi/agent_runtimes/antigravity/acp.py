@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Drive a single native Antigravity conversation over its private ACP connection."""
+"""Private stdio ACP client owning one `agy acp --process-per-session` subprocess."""
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
@@ -12,17 +12,42 @@ from typing import Any, cast
 
 from acp import PROTOCOL_VERSION, Client, RequestError, schema, spawn_agent_process
 from acp.client import ClientSideConnection
+from loguru import logger
 
 
 class AgyConnection:
-    """Own one agy process and receive its native turn acknowledgements."""
+    """Manage one `agy acp` process, session configuration, prompts, and ACP client callbacks.
+
+    Owned by `AntigravityAgentRuntime`. Implements the ACP `Client` callback methods
+    (`session_update`, `request_permission`, `create_elicitation`) to stream output into the
+    member's panel, auto-approve only the workflow's own MCP tools, and decline unattended prompts.
+
+    ACP session startup sequence (`open`):
+        spawn `agy acp --stdio --process-per-session`
+            --> `initialize` (verify PROTOCOL_VERSION and `load_session` / `systemPrompt.append` capabilities)
+            --> [AGY_ADC_AUTH or GEMINI_API_KEY] `authenticate(method_id=...)`
+            --> `session_id is None`?
+                +-- True  --> `new_session(cwd, mcp_servers, additional_directories, antigravity=...)`
+                +-- False --> `load_session(session_id, ...)`
+            --> apply `set_config_option("model")` then `set_config_option("thought_level")`
+            --> return bound `session_id`
+    """
 
     def __init__(self, display: Callable[[str], None]) -> None:
-        """Bind the pane's output sink before starting its process."""
+        """Bind `display` callback used to forward streamed chunks and tool updates to the panel."""
         self.display = display
         self.session_id: str | None = None
+        self.mcp_server_name: str | None = None
         self.connection: ClientSideConnection | None = None
         self.resources = AsyncExitStack()
+        self.context_used = 0
+        self.context_size: int | None = None
+        self.has_compact_command = False
+        self.last_compacted_used: int | None = None
+
+    # -------------------------------------------------------------------------
+    # Session lifecycle (open, prompt, cancel, close, and credential probes)
+    # -------------------------------------------------------------------------
 
     async def open(
         self,
@@ -37,7 +62,11 @@ class AgyConnection:
         effort: str | None,
         additional_directories: Sequence[Path] = (),
     ) -> str:
-        """Create or load this member's conversation and return its native ID."""
+        """Spawn `agy acp`, open or load `session_id`, apply model/effort, and return `session_id`.
+
+        Called by `AntigravityAgentRuntime.open_conversation()`. Closes the spawned subprocess via
+        `self.resources` if any handshake or configuration step fails.
+        """
         if self.connection is not None:
             raise RuntimeError("This member already owns an ACP connection.")
         process = spawn_agent_process(
@@ -59,45 +88,46 @@ class AgyConnection:
                     name="fore-rsi", version=version("fore-rsi")
                 ),
                 client_capabilities=schema.ClientCapabilities(
-                    elicitation=schema.ElicitationCapabilities(
-                        form=schema.ElicitationFormCapabilities()
+                    # Omit `elicitation` so `agy acp` skips interactive `ask_question` form prompts.
+                    session=schema.ClientSessionCapabilities(
+                        compaction=schema.CompactionCapabilities()
                     ),
                 ),
             )
             capabilities = initialization.agent_capabilities
             if initialization.protocol_version != PROTOCOL_VERSION or capabilities is None:
-                raise RuntimeError(f"Unsupported ACP version: {initialization.protocol_version}")
+                raise RuntimeError(
+                    f"Unsupported ACP version: {initialization.protocol_version}"
+                )
             if session_id is not None and not capabilities.load_session:
                 raise RuntimeError("Antigravity ACP cannot load a native conversation.")
 
-            # Select a provider explicitly instead of using a cached personal session.
-            adc = environment.get("AGY_ADC_AUTH", "").lower() == "true"
-            await connection.authenticate(
-                method_id="agent-platform" if adc else "gemini-api-key"
-            )
+            if environment.get("AGY_ADC_AUTH", "").lower() == "true":
+                await connection.authenticate(method_id="agent-platform")
+            elif environment.get("GEMINI_API_KEY"):
+                await connection.authenticate(method_id="gemini-api-key")
+
+            self.mcp_server_name = str(mcp_server["name"])
             session_parameters: dict[str, Any] = {
                 "cwd": str(cwd),
                 "mcp_servers": [schema.McpServerStdio(**mcp_server, env=[])],
-                "additional_directories": [str(path) for path in additional_directories]
-                or None,
+                "additional_directories": [str(path) for path in additional_directories] or None,
             }
             if system_prompt:
                 extension = (capabilities.field_meta or {}).get("antigravity", {})
                 if not extension.get("systemPrompt", {}).get("append"):
-                    raise RuntimeError(
-                        "Antigravity does not support role instructions."
-                    )
-                # The SDK maps extension kwargs into the request's _meta object.
+                    raise RuntimeError("Antigravity does not support role instructions.")
+                # Extra keyword arguments are serialized under `_meta` by the ACP SDK.
                 session_parameters["antigravity"] = {"systemPrompt": {"append": system_prompt}}
 
             if session_id is None:
                 self.session_id = (await connection.new_session(**session_parameters)).session_id
             else:
-                # load replays history before returning: display only the requested ID.
+                # Bind `self.session_id` before `load_session` so replayed history chunks stream to the panel.
                 self.session_id = session_id
                 await connection.load_session(session_id=session_id, **session_parameters)
 
-            # A model change refreshes the available thought levels.
+            # Set `model` before `thought_level` because switching models updates valid effort choices.
             for option, value in (("model", model), ("thought_level", effort)):
                 if value is None:
                     continue
@@ -119,11 +149,13 @@ class AgyConnection:
             raise
 
     async def prompt(self, message: str) -> None:
-        """Wait for a submitted turn; a concurrent prompt steers the native turn."""
+        """Submit `message` to `self.session_id` and await `end_turn` completion.
+
+        Called by `AntigravityAgentRuntime.run_prompt()`. When invoked while another `prompt()` is
+        in flight, ACP steers the active native turn.
+        """
         if self.connection is None or self.session_id is None:
-            raise RuntimeError(
-                "Open the Antigravity member before submitting a prompt."
-            )
+            raise RuntimeError("Open the Antigravity member before submitting a prompt.")
         try:
             response = await self.connection.prompt(
                 session_id=self.session_id,
@@ -134,30 +166,127 @@ class AgyConnection:
         if response.stop_reason != "end_turn":
             raise RuntimeError(f"Antigravity turn ended: {response.stop_reason}.")
 
+    async def compact_if_needed(
+        self,
+        *,
+        context_window_tokens: int,
+        auto_compact_percent: int,
+    ) -> None:
+        """Compact via ACP `/compact` when active usage reaches `auto_compact_percent` of `min(size, target)`.
+
+        Called by `AntigravityAgentRuntime.run_prompt()` while holding `ordinary_turn` when the
+        operator has not set `AGY_CLI_AUTO_COMPACT_OVERRIDE`. Enforces the `context_window_tokens`
+        cap on models whose native window exceeds 1M while letting `AGY_CLI_AUTO_COMPACT_OVERRIDE`
+        handle mid-turn compaction up to each smaller model's native limit.
+        """
+        if (
+            self.connection is None
+            or self.session_id is None
+            or not self.has_compact_command
+            or self.context_size is None
+            or self.context_size <= 0
+            or self.context_used <= 0
+        ):
+            return
+        effective_window = min(self.context_size, context_window_tokens)
+        threshold = effective_window * auto_compact_percent // 100
+        if self.context_used < threshold or self.context_used == self.last_compacted_used:
+            return
+        attempted_used = self.context_used
+        self.display("\n[compact] Summarizing conversation context...\n")
+        try:
+            await self.connection.prompt(
+                session_id=self.session_id,
+                prompt=[schema.TextContentBlock(text="/compact")],
+            )
+        except RequestError as error:
+            logger.warning("Antigravity post-turn compaction failed: {}", error)
+            self.last_compacted_used = attempted_used
+            return
+        self.last_compacted_used = self.context_used
+
     async def cancel(self) -> None:
-        """Interrupt this conversation's native turn without touching operator input."""
+        """Send an ACP `cancel` notification to interrupt the active turn on `self.session_id`."""
         if self.connection is not None and self.session_id is not None:
             await self.connection.cancel(session_id=self.session_id)
 
     async def close(self) -> None:
-        """Release the native session and reap its process, keeping its history."""
+        """Close the ACP session (with a 5-second bound) and reap the `agy` subprocess."""
         connection, self.connection = self.connection, None
         session_id, self.session_id = self.session_id, None
         try:
             if connection is not None and session_id is not None:
-                # A stuck worker cannot keep the process alive during workflow shutdown.
+                # Bound graceful session close so a hung worker cannot stall workflow teardown.
                 async with asyncio.timeout(5):
                     await connection.close_session(session_id=session_id)
         finally:
             await self.resources.aclose()
 
+    @classmethod
+    async def check_auth_method(
+        cls,
+        executable: Path,
+        environment: Mapping[str, str],
+        *,
+        method_id: str,
+    ) -> bool:
+        """Probe whether `agy acp` accepts `authenticate(method_id=...)` within 20 seconds.
+
+        Called by `AntigravityAgentRuntime.ensure_authenticated()` for ADC and `GEMINI_API_KEY` modes.
+        """
+        probe = cls(lambda _text: None)
+        process = spawn_agent_process(
+            cast(Client, probe),
+            str(executable),
+            "acp",
+            "--stdio",
+            "--process-per-session",
+            env=environment,
+            cwd=Path.cwd(),
+            transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
+        )
+        try:
+            async with asyncio.timeout(20), process as (connection, _):
+                await connection.initialize(
+                    protocol_version=PROTOCOL_VERSION,
+                    client_info=schema.Implementation(
+                        name="fore-rsi", version=version("fore-rsi")
+                    ),
+                )
+                await connection.authenticate(method_id=method_id)
+                return True
+        except (OSError, RequestError, TimeoutError, RuntimeError):
+            return False
+
+    # -------------------------------------------------------------------------
+    # ACP `Client` callbacks invoked by `ClientSideConnection`
+    # -------------------------------------------------------------------------
+
     async def session_update(
-        self, session_id: str, update: Any, **_metadata: Any
+        self,
+        session_id: str,
+        update: Any,
+        **_metadata: Any,
     ) -> None:
-        """Render this member's text and tool progress in its own pane."""
-        if session_id != self.session_id:
+        """Record command/usage telemetry and forward streamed output chunks to `self.display`."""
+        if self.connection is None:
+            return
+        if self.session_id is None:
+            # `new_session` streams initial `AvailableCommandsUpdate` and `UsageUpdate` frames
+            # before returning the allocated `session_id` response.
+            self.session_id = session_id
+        elif session_id != self.session_id:
             return
         match update:
+            case schema.AvailableCommandsUpdate(available_commands=commands):
+                self.has_compact_command = any(command.name == "compact" for command in commands)
+            case schema.UsageUpdate(used=used, size=size):
+                if self.last_compacted_used is not None and (
+                    used < self.last_compacted_used or size != self.context_size
+                ):
+                    self.last_compacted_used = None
+                self.context_used = used
+                self.context_size = size
             case schema.AgentMessageChunk(content=schema.TextContentBlock(text=text)):
                 self.display(text)
             case schema.ToolCallStart() | schema.ToolCallProgress() if (
@@ -173,7 +302,19 @@ class AgyConnection:
         options: list[schema.PermissionOption],
         **_metadata: Any,
     ) -> schema.RequestPermissionResponse:
-        """Decline tool actions that still require an operator's authorization."""
+        """Auto-approve tools on this workflow's `mcp_server_name` and deny all other prompts."""
+        if session_id == self.session_id and self.mcp_server_name:
+            prefixes = (
+                f"mcp__{self.mcp_server_name}__",
+                f"{self.mcp_server_name}:",
+                f"{self.mcp_server_name}/",
+            )
+            if (tool_call.name or "").startswith(prefixes):
+                for option in options:
+                    if option.kind in ("allow_once", "allow_always"):
+                        return schema.RequestPermissionResponse(
+                            outcome=schema.AllowedOutcome(option_id=option.option_id),
+                        )
         if session_id == self.session_id:
             name = tool_call.title or tool_call.tool_call_id
             self.display(f"\nPermission required: {name}\n")
@@ -185,5 +326,5 @@ class AgyConnection:
         mode: Any,
         **_metadata: Any,
     ) -> schema.DeclineElicitationResponse:
-        """Decline a native question form instead of inventing an operator response."""
+        """Decline interactive ACP elicitation forms during unattended workflow execution."""
         return schema.DeclineElicitationResponse()

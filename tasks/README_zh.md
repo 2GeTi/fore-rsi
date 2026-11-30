@@ -1,0 +1,25 @@
+# 示例任务
+
+[English](README.md) | 简体中文
+
+本目录提供可直接通过 `--task` 传给 `fore-rsi` 运行的任务说明文件，也可复制后按实际硬件环境与代码仓库做定制。
+
+## 运行示例任务
+
+在交互式终端中进入 ForeRSI 根目录，指定会话名称并传入任务文件：
+
+```bash
+fore-rsi --session sglang-throughput \
+  --task tasks/inference-optimization/sglang-throughput_zh.md
+```
+
+ForeRSI 会自动检查并准备所选 Agent CLI 与登录凭据，打开工作区后将任务文件交给 Coordinator 并立即启动团队。如需适配你所在集群的 GPU 数量、模型权重路径或时间预算，可在启动前修改任务文件副本，或在启动后直接在 Coordinator 对话窗格中说明变更。
+
+为自有项目编写任务文件的方法与模板见用户指南中的[编写任务说明](../docs/guide_zh.md#编写任务说明)。
+
+## 推理优化
+
+| 任务 | 目标与硬件范围 | 团队规模与预算 |
+| --- | --- | --- |
+| [SGLang 吞吐优化（TP2）](inference-optimization/sglang-throughput_zh.md) | 在 SGLang 上优化 BF16 `Qwen/Qwen3.5-35B-A3B` 在并发 1 与 16 下的输出吞吐与 TPOT；单个服务最多使用 2 张 NVIDIA A100（全队并行实验池最多 4 张 A100），使用 `foretoken perf` 与 `foretoken eval` 评测 | 4 Explorer、4 Checker、最多 2 Experimenter · 24 小时 |
+| [SGLang 单卡 A100 推理优化（AgentX）](inference-optimization/sglang-single-a100_zh.md) | 基于 SGLang `v0.5.23` 在单张 NVIDIA A100 80GB（`TP=1`，最多 2 个并行单卡名额）上优化 BF16 `Qwen/Qwen3.5-35B-A3B`（原生 256K 上下文）的 AgentX `_256k` 多轮会话回放（并发 1 与 16） | 2 Explorer、2 Checker、最多 2 Experimenter · 8 小时 |

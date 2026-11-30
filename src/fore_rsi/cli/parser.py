@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Parse and validate ForeRSI CLI inputs and report usage errors."""
+"""Parse `fore-rsi` command-line arguments into a validated `Config` instance."""
 
 import sys
 from collections.abc import Sequence
@@ -17,13 +17,19 @@ from fore_rsi.config import Config
 
 @dataclass
 class CommandLineOptions:
+    """Top-level Tyro CLI schema wrapping `--version` alongside `Config`."""
+
     # Show the installed ForeRSI version and exit.
     version: Annotated[bool, tyro.conf.arg(help_behavior_hint="")] = False
     options: Annotated[Config, tyro.conf.arg(name="")] = field(default_factory=Config)
 
 
 def parse_args(args: Sequence[str] | None = None) -> Config:
-    """Return validated configuration, or exit after help, version, or a usage error."""
+    """Parse CLI tokens, handle `--help` / `--version`, and return a validated `Config`.
+
+    Called by `fore_rsi.main.main` and `fore_rsi.sessions.host.run_interactive_host`.
+    Exits with status 0 for `--help` or `--version`, and status 2 for invalid flag combinations.
+    """
     arguments = list(args) if args is not None else sys.argv[1:]
     command_line = tyro.cli(
         CommandLineOptions,

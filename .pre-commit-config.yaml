@@ -33,10 +33,16 @@ repos:
     hooks:
       - id: fore-rsi-python-syntax
         name: ForeRSI Python syntax
-        entry: uv run --no-sync python -I -m compileall -q src terminal/scripts
+        entry: uv run --no-sync python -I -m compileall -q src scripts terminal/scripts
         language: system
         files: \.(py|pyi)$
         pass_filenames: false
+
+      - id: fore-rsi-ruff
+        name: ForeRSI Ruff lint
+        entry: uvx ruff check
+        language: system
+        files: ^(src|scripts)/.*\.(py|pyi)$
 
       - id: fore-rsi-terminal-format
         name: ForeRSI terminal rustfmt

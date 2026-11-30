@@ -1,22 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Control the foreground conversation in a member's Claude Code terminal."""
+"""Claude Code CLI runtime adapter streaming prompts and turn lifecycle events via `turn_events`."""
 
 import asyncio
 import json
 import os
+import shutil
 import sys
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.responses import Response, StreamingResponse
 
+from fore_rsi.agent_runtimes.authentication import (
+    CANCELLED_SIGN_IN,
+    prompt_login_choice,
+    run_auth_probe,
+    run_interactive_login,
+)
 from fore_rsi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
+    RuntimeForkSource,
+)
+from fore_rsi.agent_runtimes.claude_code.context_window import (
+    resolve_claude_launch_context,
 )
 from fore_rsi.agent_runtimes.claude_code.record_file import (
     bind_session_transcript,
@@ -25,8 +36,9 @@ from fore_rsi.agent_runtimes.claude_code.record_file import (
     prepare_claude_session,
     remove_project_link,
     session_directory,
+    snapshot_claude_session,
 )
-from fore_rsi.agent_runtimes.installation import get_or_install_cli
+from fore_rsi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
 from fore_rsi.agent_runtimes.tool_mcp import (
     AgentTool,
     ToolMcpHost,
@@ -36,7 +48,24 @@ from fore_rsi.utils.paths import write_private_text
 
 
 class ClaudeCodeAgentRuntime(AgentRuntime):
-    """Deliver workflow input to one visible Claude session without editing its prompt box."""
+    """Drive one visible Claude Code TUI session over private `/inputs` and `/turn` HTTP routes.
+
+    Each member mounts two custom Starlette routes alongside its MCP endpoint on `self.tool_mcp`:
+    the bundled `turn_events` plugin opens a long-lived `GET /inputs` NDJSON stream to pull
+    workflow prompts without touching the operator's prompt box, and posts `POST /turn` events
+    (`session`, `start`, `complete`, `failed`) as Claude Code executes turns.
+
+    Prompt stream & turn state machine:
+        turn_events plugin --> GET /inputs (marks `connected = True`)
+        send_message(mode) --> enqueue on `steers` (priority) or `queue` (idle-only)
+                           --> `open_inputs` yields `{mode, text}` when `!awaiting_start`
+                               and (`steers` non-empty or `active_turn is None`)
+        POST /turn:
+            +-- "session"  --> bind_session_transcript (link native transcript to workflow store)
+            +-- "start"    --> set `active_turn`; if `workflow`, set `workflow_turn` & clear `awaiting_start`
+            +-- "complete" --> clear matching turn; latch `failure` if reason not in {"answer", "steered"}
+            +-- "failed"   --> latch `failure` and wake `wait_for_settle()`
+    """
 
     harness_name = "claude"
 
@@ -50,7 +79,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
     ) -> None:
-        """Bind the member's input stream and native turn notifications to its private route."""
+        """Mount `/inputs` and `/turn` routes on `self.tool_mcp` and initialize turn queues."""
         super().__init__(
             agent_config,
             workflow_directory,
@@ -72,19 +101,195 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.workflow_turn: str | None = None
         self.failure: str | None = None
 
-    def conversation_files(self) -> tuple[Path, ...]:
-        """Locate the transcript under the member's workflow-owned Claude project."""
-        if self.conversation_id is None:
-            return ()
-        path = session_directory(self.get_agent_file_path("")) / f"{self.conversation_id}.jsonl"
-        return (path.resolve(),) if path.is_file() else ()
+    # -------------------------------------------------------------------------
+    # Pre-session CLI installation and interactive authentication
+    # -------------------------------------------------------------------------
 
-    async def fork_from(self, seed: AgentRuntime) -> None:
-        """Prepare the child TUI to fork the seed's transcript with its own UUID and tool endpoint."""
-        fork_claude_session(seed.get_agent_file_path(""), self.get_agent_file_path(""))
+    @classmethod
+    async def ensure_installed(cls) -> Path:
+        """Resolve `$FORE_RSI_CLAUDE_EXECUTABLE` if set, or locate/install the official `claude` CLI.
+
+        Called by `sessions.host` before session creation and by `AgentRuntime.start()`.
+        """
+        if launcher := os.environ.get("FORE_RSI_CLAUDE_EXECUTABLE"):
+            executable = shutil.which(os.path.expanduser(launcher))
+            if executable is None:
+                raise FileNotFoundError(
+                    f"FORE_RSI_CLAUDE_EXECUTABLE is not an executable: {launcher!r}"
+                )
+            return Path(executable).absolute()
+        return await get_or_install_cli(
+            cls.harness_name,
+            Path.home() / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude"),
+            "https://claude.ai/install.ps1" if os.name == "nt" else "https://claude.ai/install.sh",
+            shell="bash",
+        )
+
+    @classmethod
+    async def ensure_authenticated(cls, executable: Path, *, model: str | None = None) -> None:
+        """Check `claude auth status --json` and guide interactive login when signed out.
+
+        Called by `sessions.host` on the foreground terminal before starting a session.
+        """
+        environment = (
+            {"CLAUDE_CONFIG_DIR": os.environ["CLAUDE_CONFIG_DIR"]}
+            if "CLAUDE_CONFIG_DIR" in os.environ
+            else {}
+        )
+        if await cls.is_authenticated(executable, environment):
+            return
+        choice = await prompt_login_choice(
+            "Claude Code is not signed in. Choose how to authenticate:",
+            (
+                "Sign in with Claude subscription",
+                "Sign in with Anthropic Console (API billing)",
+            ),
+        )
+        flag = "--claudeai" if choice == 0 else "--console"
+        returncode = await run_interactive_login(
+            [str(executable), "auth", "login", flag],
+            environment=environment,
+        )
+        if returncode != 0 or not await cls.is_authenticated(executable, environment):
+            raise SystemExit(CANCELLED_SIGN_IN)
+
+    @classmethod
+    async def can_open_standby(cls, *, model: str | None = None) -> bool:
+        """Return non-interactively whether `claude` is installed and signed in."""
+        if launcher := os.environ.get("FORE_RSI_CLAUDE_EXECUTABLE"):
+            found = shutil.which(os.path.expanduser(launcher))
+            executable = Path(found).absolute() if found is not None else None
+        else:
+            executable = find_installed_cli(
+                cls.harness_name,
+                Path.home() / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude"),
+            )
+        if executable is None:
+            return False
+        environment = (
+            {"CLAUDE_CONFIG_DIR": os.environ["CLAUDE_CONFIG_DIR"]}
+            if "CLAUDE_CONFIG_DIR" in os.environ
+            else {}
+        )
+        try:
+            return await cls.is_authenticated(executable, environment)
+        except (OSError, SystemExit):
+            return False
+
+    # -------------------------------------------------------------------------
+    # Core member lifecycle (fork, launch command, prompt dispatch, settlement)
+    # -------------------------------------------------------------------------
+
+    async def capture_fork_snapshot(self) -> RuntimeForkSource:
+        """Copy this settled Claude member's `.jsonl` transcript into an immutable snapshot folder."""
+        async with self.changed:
+            if (
+                self.steers
+                or self.queue
+                or self.awaiting_start
+                or self.active_turn is not None
+                or self.workflow_turn is not None
+            ):
+                raise RuntimeError("Finish the Claude Code turn before snapshotting its conversation.")
+        snapshots_dir = self.harness_directory / "snapshots"
+        snapshot_stem = snapshot_claude_session(self.get_agent_file_path(""), snapshots_dir)
+        return RuntimeForkSource(self.harness_name, self.workflow_directory, str(snapshot_stem))
+
+    @classmethod
+    def has_fork_snapshot(cls, workflow_directory: Path, identifier: str) -> bool:
+        """Return whether `identifier` points to a saved Claude snapshot `.session` and `.jsonl`."""
+        snapshots_dir = (workflow_directory / "harnesses" / cls.harness_name / "snapshots").resolve()
+        stem = Path(identifier).resolve()
+        session_file = stem.with_suffix(".session")
+        if not session_file.is_relative_to(snapshots_dir) or not session_file.is_file():
+            return False
+        try:
+            transcript = Path(json.loads(session_file.read_bytes())["snapshot_transcript"]).resolve()
+        except (OSError, KeyError, ValueError, TypeError):
+            return False
+        return transcript.is_relative_to(snapshots_dir) and transcript.is_file()
+
+    async def fork_from(self, seed: AgentRuntime | RuntimeForkSource) -> None:
+        """Bind a new session UUID that forks `seed`'s saved `.jsonl` transcript on first launch.
+
+        Called by `AgentRuntime.start()` when `fork_source` is supplied.
+        """
+        seed_stem = (
+            Path(seed.identifier)
+            if isinstance(seed, RuntimeForkSource)
+            else seed.get_agent_file_path("")
+        )
+        fork_claude_session(seed_stem, self.get_agent_file_path(""))
+
+    def build_launch_command(
+        self,
+        executable: Path,
+        *,
+        system_prompt: str | None = None,
+    ) -> list[str]:
+        """Prepare the member's session binding and return the replayable `claude` CLI command.
+
+        Called by `AgentRuntime.start()`. Uses `--permission-mode dontAsk` while disallowing
+        `EnterPlanMode`, `ExitPlanMode`, and `AskUserQuestion` (which exit `dontAsk` and block
+        unattended turns), attaches the `turn_events` plugin, and passes role instructions via
+        `FORE_RSI_ROLE_FILE`.
+        """
+        profile = Path(
+            os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
+        ).expanduser().resolve()
+        self.profile_environment, session_arguments, self.conversation_id = prepare_claude_session(
+            self.get_agent_file_path(""), profile
+        )
+        resuming_in_place = (
+            "--resume" in session_arguments and "--fork-session" not in session_arguments
+        )
+        selected_model, auto_compact_window, context_env = resolve_claude_launch_context(
+            profile,
+            Path.cwd(),
+            requested_model=self.agent_config.model,
+            resuming_in_place=resuming_in_place,
+        )
+        self.profile_environment.update(context_env)
+
+        options = [
+            *session_arguments,
+            "--permission-mode",
+            "dontAsk",
+            # Plan mode and interactive question forms exit `dontAsk` and stall unattended turns.
+            "--disallowedTools=EnterPlanMode,ExitPlanMode,AskUserQuestion",
+            "--name",
+            self.session_display_name,
+            "--plugin-dir",
+            str(Path(__file__).with_name("turn_events")),
+        ]
+        if selected_model is not None:
+            options.extend(["--model", selected_model])
+        if auto_compact_window is not None:
+            options.extend(["--autocompact", str(auto_compact_window)])
+        if self.agent_config.effort is not None:
+            options.extend(["--effort", self.agent_config.effort])
+        instructions = self.get_agent_file_path(".instructions.md")
+        if system_prompt is not None:
+            write_private_text(instructions, system_prompt)
+        if instructions.is_file():
+            self.profile_environment["FORE_RSI_ROLE_FILE"] = str(instructions)
+        return [str(executable), *self.tool_mcp_args(), *options]
+
+    def launch_environment(self) -> dict[str, str]:
+        """Return pane environment variables configuring MCP routing and model-aware compaction."""
+        environment = {
+            "FORE_RSI_MCP_ADDRESS_FILE": str(self.get_agent_file_path(".mcp-url")),
+            "FORE_RSI_PYTHON": sys.executable,
+        }
+        if "CLAUDE_CONFIG_DIR" in os.environ:
+            environment["CLAUDE_CONFIG_DIR"] = os.environ["CLAUDE_CONFIG_DIR"]
+        return environment | self.profile_environment
 
     async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:
-        """Require a connected input stream before the workflow dispatches a turn."""
+        """Wait up to 30 seconds for the `turn_events` plugin to connect to `GET /inputs`.
+
+        Called by `AgentRuntime.start()` after the terminal pane becomes ready.
+        """
         try:
             async with asyncio.timeout(30), self.changed:
                 await self.changed.wait_for(lambda: self.connected or self.failure is not None)
@@ -96,7 +301,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             raise RuntimeError(self.failure)
 
     async def send_message(self, message: str, mode: MessageDeliveryMode = "queue") -> None:
-        """Accept one input without waiting for its turn. Steers precede ordinary queued work."""
+        """Enqueue `message` on `self.steers` (`"steer"`) or `self.queue` (`"queue"`).
+
+        Called by `BaseAgent.send_message`. Returns as soon as the prompt is buffered for the
+        connected `open_inputs` stream; steers preempt queued prompts and inject into active turns.
+        """
         if mode not in {"queue", "steer"} or not message.strip():
             raise ValueError("Claude Code requires a nonempty queue or steer message.")
         async with self.changed:
@@ -105,8 +314,81 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             (self.steers if mode == "steer" else self.queue).append(message)
             self.changed.notify_all()
 
+    async def wait_for_settle(self) -> None:
+        """Wait until all queued/steered prompts have started and `self.workflow_turn` completes.
+
+        Called by `BaseAgent.wait_for_settle`. Raises `RuntimeError` if the turn ends abnormally
+        or if the `turn_events` plugin disconnects mid-turn.
+        """
+        async with self.changed:
+            await self.changed.wait_for(
+                lambda: (
+                    self.failure is not None
+                    or not self.connected
+                    or (
+                        not self.steers
+                        and not self.queue
+                        and not self.awaiting_start
+                        and self.workflow_turn is None
+                    )
+                )
+            )
+            if self.failure is not None:
+                failure, self.failure = self.failure, None
+                raise RuntimeError(failure)
+            if not self.connected:
+                raise RuntimeError("Claude Code's input channel closed.")
+
+    async def stop_agent_runtime(self, *, fast: bool = False) -> None:
+        """Close the `/inputs` stream, stop the Claude TUI pane, and reset latched turn errors."""
+        await self.disconnect()
+        await super().stop_agent_runtime(fast=fast)
+        self.failure = None
+
+    def has_saved_conversation(self) -> bool:
+        """Return whether this Claude member already owns a `.session` binding file."""
+        return self.get_agent_file_path(".session").is_file()
+
+    def conversation_files(self) -> tuple[Path, ...]:
+        """Return this member's workflow-owned `<conversation_id>.jsonl` transcript if present."""
+        if self.conversation_id is None:
+            return ()
+        path = session_directory(self.get_agent_file_path("")) / f"{self.conversation_id}.jsonl"
+        return (path.resolve(),) if path.is_file() else ()
+
+    @classmethod
+    async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
+        """Unlink profile-level project and transcript symlinks pointing into `workflow_directory`.
+
+        Called by `WorkflowRunner.delete_workflow_session` during `fore-rsi delete`.
+        """
+        claude_directory = workflow_directory / "harnesses" / "claude"
+        for record in claude_directory.glob("member-*.session"):
+            binding = json.loads(record.read_bytes())
+            conversation = str(binding["id"])
+            project_directory = session_directory(record)
+            if "native_profile" not in binding:
+                profile = Path(binding.get("profile") or binding["home"])
+                remove_project_link(
+                    get_claude_project_link(profile, conversation), project_directory
+                )
+            if "transcript_link" in binding:
+                remove_project_link(
+                    Path(binding["transcript_link"]),
+                    project_directory / f"{conversation}.jsonl",
+                )
+
+    # -------------------------------------------------------------------------
+    # Custom HTTP routes (`/inputs`, `/turn`) and MCP / auth helpers
+    # -------------------------------------------------------------------------
+
     async def open_inputs(self, request: Request) -> Response:
-        """Stream input to this member's mod; ordinary prompts stay queued until the foreground is idle."""
+        """Stream NDJSON `{mode, text}` prompts to this member's `turn_events` plugin.
+
+        Mounted at `GET /inputs` on `self.tool_mcp`. Rejects duplicate connections with HTTP 409,
+        holds ordinary `"queue"` messages until `self.active_turn is None` (so manual foreground
+        turns finish uninterrupted), and calls `disconnect()` when the stream closes.
+        """
         if self.connected:
             return Response(status_code=409)
         self.connected = True
@@ -128,7 +410,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         )
                         if not self.connected:
                             return
-                        mode, messages = ("steer", self.steers) if self.steers else ("queue", self.queue)
+                        mode, messages = (
+                            ("steer", self.steers) if self.steers else ("queue", self.queue)
+                        )
                         self.awaiting_start = True
                         line = json.dumps({"mode": mode, "text": messages.popleft()}) + "\n"
                     yield line.encode()
@@ -138,7 +422,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         return StreamingResponse(inputs(), media_type="application/x-ndjson")
 
     async def on_turn_event(self, request: Request) -> Response:
-        """Associate the dispatched prompt with its native turn; a manual turn owns only the foreground."""
+        """Process `session`, `start`, `complete`, and `failed` notifications from `turn_events`.
+
+        Mounted at `POST /turn` on `self.tool_mcp`. Distinguishes automated workflow turns
+        (`event["workflow"] == True`) from manual operator turns typed directly into the TUI, so
+        manual turns reserve `active_turn` without satisfying or failing `wait_for_settle()`.
+        """
         event = await request.json()
         if event["session_id"] != self.conversation_id:
             return Response(status_code=409)
@@ -162,36 +451,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             elif kind == "failed":
                 self.failure = event["error"]
                 self.awaiting_start = False
-            elif self.workflow_turn is not None and self.workflow_turn == self.active_turn:
-                hook = event.get("hook_event_name")
-                if hook == "Elicitation":
-                    # MCP form requests are independent of Claude's tool permission mode.
-                    return JSONResponse({"hookSpecificOutput": {"hookEventName": hook, "action": "decline"}})
-                if hook == "PermissionRequest":
-                    # A person may have switched the pane's mode since launch.
-                    decision = {"behavior": "deny", "message": "Operator approval is required for this action."}
-                    return JSONResponse({"hookSpecificOutput": {"hookEventName": hook, "decision": decision}})
             self.changed.notify_all()
         return Response(status_code=200)
 
-    async def wait_for_settle(self) -> None:
-        """Wait for all accepted inputs, including steers arriving during an earlier turn."""
-        async with self.changed:
-            await self.changed.wait_for(
-                lambda: (
-                    self.failure is not None
-                    or not self.connected
-                    or (not self.steers and not self.queue and not self.awaiting_start and self.workflow_turn is None)
-                )
-            )
-            if self.failure is not None:
-                failure, self.failure = self.failure, None
-                raise RuntimeError(failure)
-            if not self.connected:
-                raise RuntimeError("Claude Code's input channel closed.")
-
     async def disconnect(self) -> None:
-        """Release waiters and discard undelivered inputs when their owning session disconnects."""
+        """Mark the plugin stream disconnected, clear pending queues, and wake all turn waiters."""
         async with self.changed:
             self.connected = False
             self.queue.clear()
@@ -200,89 +464,35 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             self.active_turn = self.workflow_turn = None
             self.changed.notify_all()
 
-    async def close(self) -> None:
-        """Close the input stream before stopping the member; keep its native conversation."""
-        await self.disconnect()
-        await super().close()
-        self.failure = None
-
-    @classmethod
-    async def ensure_installed(cls) -> Path:
-        """Return Claude Code's launcher for startup callers, installing it when missing."""
-        return await get_or_install_cli(
-            cls.harness_name,
-            Path.home() / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude"),
-            "https://claude.ai/install.ps1" if os.name == "nt" else "https://claude.ai/install.sh",
-            shell="bash",
-        )
-
-    def build_launch_command(
-        self,
-        executable: Path,
-        *,
-        system_prompt: str | None = None,
-    ) -> list[str]:
-        """Bind the session, its turn plugin and role tools without replacing the user's Claude profile."""
-        profile = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser().resolve()
-        self.profile_environment, session_arguments, self.conversation_id = prepare_claude_session(
-            self.get_agent_file_path(""), profile
-        )
-        url = self.tool_mcp_host.tool_endpoints[self.tool_mcp].url.rsplit("/", 1)[0] + "/turn"
-        hooks = {event: [{"hooks": [{"type": "http", "url": url}]}] for event in ("Elicitation", "PermissionRequest")}
-        options = [
-            *session_arguments,
-            "--permission-mode", "dontAsk",
-            # EnterPlanMode switches out of dontAsk and requires a person to approve the plan.
-            "--disallowedTools=EnterPlanMode,AskUserQuestion",
-            "--name", self.session_display_name,
-            "--plugin-dir",
-            str(Path(__file__).with_name("turn_events")),
-            "--settings",
-            json.dumps({"hooks": hooks}),
-        ]
-        if self.agent_config.model is not None:
-            options.extend(["--model", self.agent_config.model])
-        if self.agent_config.effort is not None:
-            options.extend(["--effort", self.agent_config.effort])
-        if system_prompt is not None:
-            instructions = self.get_agent_file_path(".instructions.md")
-            write_private_text(instructions, system_prompt)
-            options.extend(["--append-system-prompt-file", str(instructions)])
-        return [str(executable), *self.tool_mcp_args(), *options]
-
-    def launch_environment(self) -> dict[str, str]:
-        """Pass the stable discovery file to this pane, including when the session is resumed."""
-        environment = {
-            "FORE_RSI_MCP_ADDRESS_FILE": str(self.get_agent_file_path(".mcp-url")),
-            "FORE_RSI_PYTHON": sys.executable,
-            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": os.environ.get(
-                "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", str(AgentConfig.AUTO_COMPACT_PERCENT),
-            ),
-        }
-        if "CLAUDE_CONFIG_DIR" in os.environ:
-            environment["CLAUDE_CONFIG_DIR"] = os.environ["CLAUDE_CONFIG_DIR"]
-        return environment | self.profile_environment
-
     def tool_mcp_args(self) -> list[str]:
-        """Add the role's tool client without replacing other configured MCP servers."""
+        """Build `--mcp-config` and `--allowedTools` flags for this member's ForeRSI role tools.
+
+        Auto-allows only `mcp__fore_rsi__*` role tools while preserving user-configured MCP servers
+        and explicit ask/deny rules in the operator's Claude profile.
+        """
         if not self.tools:
             return []
         config = {"mcpServers": {"fore_rsi": self.tool_stdio_server()}}
-        # Only the workflow's own role tools are part of dispatch; other servers and native
-        # commands retain their own rules. Claude gives explicit ask/deny rules precedence.
         role_tools = ",".join(f"mcp__fore_rsi__{tool.__name__}" for tool in self.tools)
-        return [f"--mcp-config={json.dumps(config, ensure_ascii=False)}", f"--allowedTools={role_tools}"]
+        return [
+            f"--mcp-config={json.dumps(config, ensure_ascii=False)}",
+            f"--allowedTools={role_tools}",
+        ]
 
     @classmethod
-    def remove_workflow_storage(cls, workflow_directory: Path) -> None:
-        """Remove only Claude project links still pointing to this workflow."""
-        claude_directory = workflow_directory / "harnesses" / "claude"
-        for record in claude_directory.glob("member-*.session"):
-            binding = json.loads(record.read_bytes())
-            conversation = str(binding["id"])
-            project_directory = session_directory(record)
-            if "native_profile" not in binding:
-                profile = Path(binding.get("profile") or binding["home"])
-                remove_project_link(get_claude_project_link(profile, conversation), project_directory)
-            if "transcript_link" in binding:
-                remove_project_link(Path(binding["transcript_link"]), project_directory / f"{conversation}.jsonl")
+    async def is_authenticated(cls, executable: Path, environment: dict[str, str]) -> bool:
+        """Return whether `claude auth status --json` reports `loggedIn: true`."""
+        returncode, stdout, _ = await run_auth_probe(
+            [str(executable), "auth", "status", "--json"],
+            environment=environment,
+        )
+        if returncode != 0:
+            return False
+        start = stdout.find("{")
+        end = stdout.rfind("}")
+        if start == -1 or end == -1 or end < start:
+            return False
+        try:
+            return json.loads(stdout[start : end + 1]).get("loggedIn") is True
+        except json.JSONDecodeError:
+            return False

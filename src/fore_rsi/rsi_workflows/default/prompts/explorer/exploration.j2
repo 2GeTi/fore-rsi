@@ -7,15 +7,31 @@ Explore item {{ exploration_item.exploration_id }}, **{{ exploration_item.name }
 
 {{ exploration_item.description }}
 Parents: {{ exploration_item.parent_exploration_ids | tojson }}
+Ancestors: {{ ancestor_ids | tojson }}
 Writable checkout: `{{ exploration_item.code_workspace_path }}`
-Working record: `{{ exploration_record_path }}`
-{% if feedback %}
+Accepted record (read only): `{{ exploration_record_path }}`
+{% if comparison_catalog %}
+Canonical comparison targets and resolved `#0` baselines: {{ comparison_catalog | tojson }}
+{% endif %}
+{% if exploration_item.exploration_id == "0" %}
+You are revising baseline `#0`'s experiment plan or command invocation ({{ feedback or 'see the working record' }}). Keep all baseline source files in `{{ exploration_item.code_workspace_path }}` completely unmodified; update only `experiment_commands` (and `target_metrics` if needed) so the Experimenter can measure the unedited starting revision cleanly.
+{% elif feedback %}
 The Checker requested changes: {{ feedback }}
 Revise the work in this checkout. Keep the same item and build on the work already here.
 {% else %}
 Read the approved proposal and parent records. If this item took over its direct parent's checkout, build on the files already there. Otherwise make an independent working copy of the recorded parent version, including the relevant local source and configuration changes. Leave other checkouts unchanged. For a validation-only follow-up, preserve the configuration and change only the evaluation scope.
 {% endif %}
 
-Investigate the question thoroughly: trace relevant code and configurations, search for prior work and evidence, compare plausible designs, and carry out the approved work in this checkout. In the working record, explain the design and what you delivered, cite the source revision and supporting evidence, and state what remains unknown.
+{% if exploration_item.exploration_id != "0" %}
+Investigate the question, compare plausible designs, and carry out the approved work in this checkout. Reuse applicable evidence. Request a new experiment only when it would resolve a concrete uncertainty or the task requires it. When baseline `#0` already has a `baseline_value` in the comparison catalog (or `#0` is already measuring that workload), measure only this candidate's checkout rather than re-running `#0`; measure `#0` as a `parents` control only when introducing a new or deferred workload that `#0` did not run.
+{% endif %}
 
-Request a new experiment only when it would resolve a concrete uncertainty or the task requires it. Reuse applicable evidence. If a run is needed, state the decision it informs, the comparison conditions, and success criteria. Submit comparable candidate and control commands in execution order, with their inputs, resources, and artifact destinations. If review and existing evidence are enough, omit `experiment_commands` or pass `[]`, and explain why in the working record. Use `{{ tool }}` either way to submit the work for Checker review.
+Write a JSON object in `{{ submission_path }}`:
+
+- `exploration_id`: `{{ exploration_item.exploration_id }}`.
+- `record`: Markdown explaining what you delivered, the source revision, supporting evidence, and what remains unknown. If requesting a run, state the decision, comparison conditions and success criteria.
+- `experiment_commands`: commands in execution order with the inputs, resources and artifact destinations from the plan, or `[]` when no run is needed.
+- `target_metrics` (optional): updated list of `{"condition": ..., "metric": ..., "unit": ..., "direction": "higher" | "lower"}` targets when declaring or correcting canonical comparison keys.
+- `parent_notes` (optional): findings about any of the listed ancestors (including baseline `#0` and direct parents). Give `exploration_id`, `note` and `evidence` for each finding; identify the ancestor configuration the evidence actually describes. Do not edit an ancestor's checkout or record. The Checker reviews these findings before the workflow adds them to the identified ancestors' records.
+
+After writing the file, call `{{ tool }}` without arguments. If rejected, correct that file and resubmit the same item.

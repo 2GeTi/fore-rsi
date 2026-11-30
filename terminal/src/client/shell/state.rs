@@ -4,6 +4,7 @@ pub(super) const MIN_TAB_WIDTH: u16 = 8;
 pub(super) const NEW_TAB_WIDTH: u16 = 3;
 pub(super) const WORKSPACE_HEADER_ROWS: u16 = 2;
 const ENDPOINT_ERROR_TIMEOUT_SECS: u64 = 5;
+const FORE_RSI_STOP_ARM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClientShellKeybindingSource {
@@ -13,7 +14,9 @@ pub(crate) enum ClientShellKeybindingSource {
 }
 
 pub(crate) struct ClientShellConfig {
-    pub(super) fore_rsi_labels: render::sidebar_fore_rsi::SidebarLabels,
+    pub(in crate::client) fore_rsi: bool,
+    pub(in crate::client) fore_rsi_confirm_stop: bool,
+    pub(in crate::client) fore_rsi_progress: bool,
     pub(super) sidebar_width: u16,
     pub(super) sidebar_min_width: u16,
     pub(super) sidebar_max_width: u16,
@@ -261,7 +264,7 @@ pub(crate) enum ClientShellAction {
 
 #[derive(Default)]
 pub(crate) struct ClientShellInput {
-    pub detach: bool,
+    pub(in crate::client) exit: Option<crate::client::ClientExit>,
     pub repaint: bool,
     pub resize: bool,
     pub query_host_appearance: bool,
@@ -557,6 +560,7 @@ pub(super) enum ClientContextMenuTarget {
 pub(super) struct ClientContextMenuOverlay {
     pub(super) target: ClientContextMenuTarget,
     pub(super) close_protected: bool,
+    pub(super) fore_rsi: bool,
     pub(super) x: u16,
     pub(super) y: u16,
     pub(super) highlighted: usize,
@@ -962,7 +966,9 @@ pub(crate) struct ClientShellState {
     pub(super) config_diagnostic: Option<String>,
     pub(super) endpoint_error: Option<String>,
     pub(super) endpoint_error_deadline: Option<std::time::Instant>,
+    pub(super) fore_rsi_stop_armed_until: Option<std::time::Instant>,
     pub(super) dismissed_product_announcement: Option<(String, String)>,
+    pub(super) saw_fore_rsi_agents: bool,
 }
 
 pub(super) fn product_announcement_state(
@@ -1130,8 +1136,39 @@ impl ClientShellState {
             local_config_diagnostic,
             endpoint_error: None,
             endpoint_error_deadline: None,
+            fore_rsi_stop_armed_until: None,
             dismissed_product_announcement: None,
+            saw_fore_rsi_agents: false,
         }
+    }
+
+    /// Return whether `Ctrl+C` requires a second press before stopping a ForeRSI session.
+    pub(super) fn fore_rsi_stop_needs_confirmation(&self) -> bool {
+        if !self.config.fore_rsi || !self.config.fore_rsi_confirm_stop {
+            return false;
+        }
+        if !self.saw_fore_rsi_agents {
+            return !self.config.fore_rsi_progress;
+        }
+        self.snapshot
+            .as_deref()
+            .is_some_and(render::sidebar_fore_rsi::has_active_workflow_agents)
+    }
+
+    /// Arm the short Claude Code-style `Ctrl+C` confirmation window at `now`.
+    pub(super) fn arm_fore_rsi_stop(&mut self, now: std::time::Instant) {
+        self.fore_rsi_stop_armed_until = Some(now + FORE_RSI_STOP_ARM_TIMEOUT);
+    }
+
+    /// Return whether a second `Ctrl+C` at `now` should stop the active ForeRSI session.
+    pub(super) fn fore_rsi_stop_armed(&self, now: std::time::Instant) -> bool {
+        self.fore_rsi_stop_armed_until
+            .is_some_and(|deadline| now < deadline)
+    }
+
+    /// Clear any armed `Ctrl+C` window and report whether the status bar needs repainting.
+    pub(super) fn disarm_fore_rsi_stop(&mut self) -> bool {
+        self.fore_rsi_stop_armed_until.take().is_some()
     }
 
     pub(super) fn resume_mobile_switcher_if_ready(&mut self) -> bool {
@@ -1284,6 +1321,7 @@ impl ClientShellState {
         self.visible_endpoint_notice = None;
         self.endpoint_error = None;
         self.endpoint_error_deadline = None;
+        self.fore_rsi_stop_armed_until = None;
         self.navigate_workspace_id = None;
         self.pending_workspace_highlight = None;
         self.overlay = self
@@ -1602,6 +1640,7 @@ impl ClientShellState {
                 Some(_) => {}
             }
         }
+        self.saw_fore_rsi_agents |= render::sidebar_fore_rsi::has_workflow_agent_panes(&snapshot);
         self.snapshot = Some(snapshot);
         self.reconcile_pending_workspace_highlight();
         let pending_surface = self.pending_pane_surface.take();
@@ -1895,11 +1934,24 @@ impl ClientShellState {
         false
     }
 
+    /// Expire the `Ctrl+C` confirmation window once `now` reaches its deadline.
+    pub(crate) fn tick_fore_rsi_stop_arm(&mut self, now: std::time::Instant) -> bool {
+        if self
+            .fore_rsi_stop_armed_until
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.fore_rsi_stop_armed_until = None;
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn timer_delay(&self, now: std::time::Instant) -> std::time::Duration {
         let default = std::time::Duration::from_millis(100);
         self.selection_autoscroll_deadline
             .into_iter()
             .chain(self.selection_repaint_deadline)
+            .chain(self.fore_rsi_stop_armed_until)
             .min()
             .map(|deadline| deadline.saturating_duration_since(now).min(default))
             .unwrap_or(default)

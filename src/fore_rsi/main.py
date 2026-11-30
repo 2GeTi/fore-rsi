@@ -1,83 +1,111 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""ForeRSI application startup shared by installed and module entry points."""
+"""Top-level command dispatch for the `fore-rsi` CLI."""
 
-import asyncio
 import sys
 from collections.abc import Sequence
-from typing import cast
+from typing import NoReturn
 
 from fore_rsi.cli.parser import parse_args
-from fore_rsi.config import Config
+from fore_rsi.config import Config, WorkflowConfig
 from fore_rsi.logging import setup_logging
-from fore_rsi.session_manager import (
-    bind_session_storage,
+from fore_rsi.sessions import (
     delete_session,
-    get_workflow_session_directory,
     list_sessions,
     resolve_session_storage,
+    resume_existing_workflow,
+    run_new_workflow,
+    session_startup,
     stop_session,
 )
-from fore_rsi.ui.launch_ui import InterfaceClosed, create_ui_runner
-from fore_rsi.ui.tui.work_progress.work_progress_runner import run_work_progress
+from fore_rsi.ui.tui.tui_runner import TuiRunner
 from fore_rsi.utils.paths import resolve_project_path
+from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 
 async def main(args: Sequence[str] | None = None) -> None:
-    """Dispatch session commands and supervise workflow execution alongside the foreground UI."""
-    config = parse_args(args)
-    setup_logging(config.logging)
-    if config.session_action == "workprogress":
-        await run_work_progress(get_workflow_session_directory(cast(str, config.session)))
+    """Parse CLI arguments and dispatch session management or interactive workspace startup.
+
+    Called by `fore_rsi.__main__.cli`.
+
+    Execution flow:
+        parse_args --> session_action == "list"             --> print session inventory --> END
+                   +-> session_action in ("stop", "delete") --> lock session --> stop/delete --> END
+                   +-> interactive session route            --> require TTY
+                           +-- session_action == "resume"   --> resume_existing_workflow(standby=False)
+                           +-- saved workflow record exists --> resume_existing_workflow(standby=True)
+                           +-- new session name             --> run_new_workflow (detached host)
+                       --> attach terminal client
+                           +-- user detaches (Ctrl+B, q)    --> leave host running --> END
+                           +-- user interrupts (Ctrl+C)     --> stop_session --> END
+    """
+    arguments = args if args is not None else sys.argv[1:]
+    config = parse_args(arguments)
+    config.cache_dir = resolve_project_path(config.cache_dir)
+    name = config.session if config.session is not None else Config.DEFAULT_SESSION_NAME
+
+    # Route 1: non-interactive session inventory and lifecycle commands.
+    if config.session_action == "list":
+        setup_logging(config.logging)
+        await list_sessions(config.cache_dir)
+        return
+    if config.session_action in ("stop", "delete"):
+        setup_logging(config.logging)
+        try:
+            with session_startup(name):
+                command = stop_session if config.session_action == "stop" else delete_session
+                await command(name, config.cache_dir)
+        except (ValueError, RuntimeError) as error:
+            raise SystemExit(f"fore-rsi: {error}") from None
         return
 
-    config.cache_dir = resolve_project_path(config.cache_dir)
-    if config.workflow.task is not None:
-        config.workflow.task = config.workflow.task.resolve()
-    match config.session_action:
-        case "list":
-            await list_sessions(config.cache_dir)
-            return
-        case "stop":
-            await stop_session(cast(str, config.session), config.cache_dir)
-            return
-        case "delete":
-            await delete_session(cast(str, config.session), config.cache_dir)
-            return
+    # Route 2: starting, resuming, or viewing a session requires an interactive TTY.
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        usage_error("Starting or opening a ForeRSI session requires an interactive terminal.")
 
-    config.workflow.interactive = sys.stdin.isatty() and sys.stdout.isatty()
-    if not config.workflow.interactive and config.workflow.task is None:
-        print("fore-rsi: run without a terminal requires --task FILE.", file=sys.stderr)
-        raise SystemExit(2)
+    config.session = name
+    config.cache_dir = resolve_session_storage(name, config.cache_dir)
+    record = WorkflowRunner.session_record_path(
+        config.cache_dir / WorkflowConfig.SESSIONS_DIR_NAME, name,
+    )
+    saved = record.is_file()
+    if saved and config.session_action == "run":
+        usage_error(
+            f"Session {name!r} already exists; use 'fore-rsi resume --session {name}' "
+            "or choose a new session name."
+        )
+    if not saved and config.session_action == "resume":
+        usage_error(f"Session {name!r} does not exist.")
 
-    # Only a workflow host needs agent SDKs and custom workflow discovery.
-    from fore_rsi.agent_runtimes import get_agent_runtime_class
-    from fore_rsi.rsi_workflows import create_workflow_runner
-
-    if config.session is None:
-        config.session = Config.DEFAULT_SESSION_NAME
-    config.cache_dir = resolve_session_storage(config.session, config.cache_dir)
-    ui_runner = create_ui_runner(config.session)
-    workflow_runner = create_workflow_runner(config)
-    await get_agent_runtime_class(workflow_runner.workflow.default_agent_config.harness).ensure_installed()
-
-    # Finish preparation before recording a new binding; keep subprocess waits outside its transaction.
-    await ui_runner.start_server()
-    bind_session_storage(config.session, config.cache_dir)
-    workspace_id = await ui_runner.prepare()
-    if config.workflow.interactive and sys.stderr.isatty():
-        setup_logging(config.logging, interactive_log=workflow_runner.workflow.session_directory / "workflow.log")
-    async with workflow_runner.workflow.tool_mcp_host.serve():
-        if not config.workflow.interactive:
-            # Agent panes have their own PTYs. A batch caller waits for the workflow, not a UI attachment.
-            outcome = await workflow_runner.run(workspace_id)
-            print(f"{outcome.value} session {config.session}: {workflow_runner.workflow.session_directory}")
-            return
+    terminal = TuiRunner(name)
+    if config.session_action == "resume":
         try:
-            async with asyncio.TaskGroup() as tasks:
-                tasks.create_task(workflow_runner.run(workspace_id), name="workflow")
-                await ui_runner.run()
-                raise InterfaceClosed()  # Closing the foreground client cancels any remaining workflow work.
-        except* InterfaceClosed:
-            pass
+            live = await resume_existing_workflow(config, terminal, arguments, standby=False)
+        except ValueError as error:
+            usage_error(str(error))
+        focus_progress = False
+    elif saved:
+        try:
+            live = await resume_existing_workflow(config, terminal, arguments, standby=True)
+        except ValueError as error:
+            usage_error(str(error))
+        focus_progress = True
+    else:
+        try:
+            await run_new_workflow(config, terminal, arguments)
+        except ValueError as error:
+            usage_error(str(error))
+        live = True
+        focus_progress = False
+
+    # Attach the foreground client; `terminal.run` returns True when exited via Ctrl+C.
+    if await terminal.run(progress=focus_progress, live=live):
+        with session_startup(name):
+            await stop_session(name, config.cache_dir)
+
+
+def usage_error(message: str) -> NoReturn:
+    """Print a CLI usage error to stderr and exit with status 2 before mutating state."""
+    print(f"fore-rsi: {message}", file=sys.stderr)
+    raise SystemExit(2)

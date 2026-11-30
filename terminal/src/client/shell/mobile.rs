@@ -748,11 +748,13 @@ fn mobile_items(
     }
 
     items.push(MobileItem::section("spaces", palette));
-    items.push(MobileItem::action(
-        "  + new workspace",
-        ClientMobileTarget::NewWorkspace,
-        palette,
-    ));
+    if !config.fore_rsi {
+        items.push(MobileItem::action(
+            "  + new workspace",
+            ClientMobileTarget::NewWorkspace,
+            palette,
+        ));
+    }
     for endpoint in super::aggregate_navigation::cached_endpoint_snapshots(endpoints) {
         for entry in super::render::workspace_entries(endpoint.snapshot, &HashSet::new()) {
             let Some(workspace) = endpoint.snapshot.workspaces.get(entry.index) else {
@@ -881,11 +883,13 @@ fn mobile_items(
 
     if let Some(workspace_id) = snapshot.focused_workspace_id.as_deref() {
         items.push(MobileItem::section("tabs", palette));
-        items.push(MobileItem::action(
-            "  + new tab",
-            ClientMobileTarget::NewTab,
-            palette,
-        ));
+        if !config.fore_rsi {
+            items.push(MobileItem::action(
+                "  + new tab",
+                ClientMobileTarget::NewTab,
+                palette,
+            ));
+        }
         for (index, tab) in snapshot
             .tabs
             .iter()

@@ -1,5 +1,16 @@
-# Documentation / 文档
+# ForeRSI Documentation
 
-- [English README](../README.md) · [中文 README](../README_zh.md)
-- [CLI reference](cli.md) · [命令行参考](cli_zh.md)
-- [Contributing](../CONTRIBUTING.md) · [贡献指南](../CONTRIBUTING_zh.md)
+English | [简体中文](README_zh.md)
+
+Use the guides below to install ForeRSI, run and steer agent teams, look up command-line flags, or build custom workflows.
+
+| Guide | Purpose |
+| --- | --- |
+| [Quick Start](../README.md#quick-start) | Install `fore-rsi`, launch your first task, detach from the workspace, and stop or delete a session |
+| [User Guide](guide.md) | Author effective tasks, configure `pi`, `codex`, `claude`, and `antigravity` backends, steer a running team through the Coordinator, and inspect `Work progress` and `report.md` |
+| [CLI Reference](cli.md) | Command synopsis, `list` state tables, session, workflow, and logging options, exit codes, and session directory layout |
+| [Custom Workflows](workflows.md) | Implement and register custom RSI workflows, agent roles, scheduling subflows, and MCP tools |
+| [Example Tasks](../tasks/README.md) | Runnable inference optimization tasks for SGLang on multi-GPU and single-GPU setups |
+| [Contributing](../CONTRIBUTING.md) | Editable source installation, pre-commit checks, distribution builds, and pull request workflow |
+| [Code and Documentation Style](code-style.md) | Package boundaries, core-logic-first ordering, function docstrings, ASCII workflow diagrams, and documentation rules |
+| [Testing, CI, and CD](ci-cd.md) | End-to-end session verification (`verify_e2e.py`), single-job CI gate, and multi-platform wheel/sdist CD pipeline |

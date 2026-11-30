@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Keep one Watchdog on duty for scheduled progress reviews while its role is enabled."""
+"""Periodic Watchdog supervision loop for the built-in `default` workflow.
+
+Maintains at most one resident `WatchdogAgent` in the dedicated `watchdog` workgroup,
+scheduling progress reviews every `watchdog_interval_seconds` and retiring or replacing
+the session cleanly at review boundaries when task revisions alter role allocations.
+"""
 
 import asyncio
 from typing import TYPE_CHECKING
@@ -17,17 +22,18 @@ if TYPE_CHECKING:
 
 
 async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -> None:
-    """Start a resident Watchdog when enabled and retire it at a review boundary.
+    """Keep one resident `WatchdogAgent` running scheduled reviews while its role is enabled.
 
-    [role enabled] --> start Watchdog --> wait for review time or task revision
-        +-- review due --> review_progress --> wait in the same session after the review
-        +-- allocation still fits --> keep the same session and review time
-        +-- role disabled or model removed --> retire member --> wait for an eligible allocation
+    Supervised as a background task by `DefaultWorkflow.run_workflow`.
 
-    [inspect evidence] --> write report --> send any reminders to teammates --> submit report path
-        +-- submitted --> report appears in the session's review history
-        +-- missing, attempts remain --> finish and submit the same report
-        +-- attempts exhausted --> log the missing submission
+    Scheduling and review flow:
+        [Watchdog enabled] --> start `watchdog` workgroup --> wait until `last_review_at + interval`
+            +-- review due       --> `watchdog.review_progress(revision)` --> reset `last_review_at`
+            +-- task updated     --> keep session & schedule if still eligible; else close at boundary
+            +-- role disabled    --> close `watchdog` members --> wait on `workflow.task.changed`
+
+        [inside `review_progress`] --> inspect transcripts & pool --> write Markdown report
+            --> optionally message teammates --> publish report path via `submit_watchdog_report`
     """
     scheduler = workflow.agent_scheduler
     loop = asyncio.get_running_loop()
@@ -35,25 +41,48 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
     group = None
     try:
         while not workflow.task.submissions_closed and not workflow.task.should_stop:
-            # Recheck after startup, each wakeup and each settled review before assigning another turn.
+            # Stage 1: Re-evaluate role eligibility at startup, after wakeups, and after each review.
             task_changed = workflow.task.changed
             revision = task_for_review(workflow)
-            if group is not None and group.agents and (revision is None or not scheduler.can_reuse_workgroup(group)):
+            if group is not None and group.agents and (
+                revision is None or not scheduler.can_reuse_workgroup(group)
+            ):
                 await group.close_members()
                 continue
             if revision is None:
                 await task_changed.wait()
                 last_review_at = loop.time()
                 continue
+
+            # Stage 2: Ensure the `watchdog` workgroup has a live `WatchdogAgent` session.
             if group is None:
-                group = await workflow.workgroups.create(workspace_id=workspace_id, workgroup_name="watchdog")
+                saved_wd = workflow.checkpoint.watchdog
+                saved_names = (
+                    {WatchdogAgent.role_name: saved_wd[1]} if saved_wd is not None else None
+                )
+                group = workflow.workgroups.workgroups_by_name.get("watchdog")
+                if group is None:
+                    group = await workflow.workgroups.create(
+                        workspace_id=workspace_id,
+                        workgroup_name="watchdog",
+                        saved_agent_names=saved_names,
+                    )
+                elif saved_names and not group.saved_agent_names:
+                    group.saved_agent_names.update(saved_names)
             if not group.agents:
                 await group.start_members(workflow, (WatchdogAgent,), workspace_id=workspace_id)
+                watchdog = group.member(WatchdogAgent)
+                if workflow.checkpoint.watchdog is not None:
+                    watchdog.review_number = max(
+                        watchdog.review_number, workflow.checkpoint.watchdog[2]
+                    )
+                workflow.save_checkpoint()
                 continue
 
-            # A model replacement can wake the timer but must not postpone a scheduled inspection.
+            # Stage 3: Wait until the next scheduled review timestamp without resetting `last_review_at`
+            # on intermediate task revisions, so model/quota edits do not starve due inspections.
             interval = revision.task_submission.agent_team.watchdog_interval_seconds
-            assert interval is not None  # Required when the Coordinator enables the Watchdog.
+            assert interval is not None  # Enforced by `submit_task` whenever Watchdog has nonzero quota.
             next_review_at = last_review_at + interval
             if loop.time() < next_review_at:
                 try:
@@ -62,10 +91,17 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                 except TimeoutError:
                     pass
                 continue
+
+            # Stage 4: Run one scheduled review turn and log if attempts exhausted without a report.
             watchdog = group.member(WatchdogAgent)
-            if not await watchdog.review_progress(revision):
-                logger.warning("{} did not submit a report for task revision {}.", watchdog.agent_name,
-                               revision.revision_number)
+            ok = await watchdog.review_progress(revision)
+            workflow.save_checkpoint()
+            if not ok:
+                logger.warning(
+                    "{} did not submit a report for task revision {}.",
+                    watchdog.agent_name,
+                    revision.revision_number,
+                )
             last_review_at = loop.time()
     finally:
         if group is not None:
@@ -73,7 +109,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
 
 
 def task_for_review(workflow: "DefaultWorkflow") -> "TaskRevision | None":
-    """Return the current revision if it requests a Watchdog with a nonzero role quota."""
+    """Return `workflow.task.current_task` when `Watchdog` is declared with a nonzero quota, else `None`."""
     revision = workflow.task.current_task
     if (
         revision is not None

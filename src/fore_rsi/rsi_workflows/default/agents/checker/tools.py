@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Accept the Checker's decision for the review requested in its current turn."""
+"""MCP tool handlers and review verdict types for `CheckerAgent`.
+
+MCP tool docstrings (`submit_direction_check`, `submit_exploration_check`,
+`submit_progress_check`, `submit_finish_check`) are exposed directly to the Checker LLM;
+checkout reservation and staged task-stop invariants are documented in `#` comments.
+"""
 
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict
@@ -11,6 +16,8 @@ from pydantic import BaseModel
 
 from fore_rsi.workflow_runtimes.types import RequiredText
 
+from ..explorer.tools import release_empty_checkout
+
 if TYPE_CHECKING:
     from .agent import CheckerAgent
 
@@ -19,7 +26,7 @@ ExplorationCheckResult = Literal["continue_exploration", "approve", "retire_work
 
 
 class ExplorationCheck(TypedDict):
-    """Decision and feedback returned to an Explorer after reviewing work on an item."""
+    """Structured implementation review verdict returned by `CheckerAgent.review_exploration`."""
 
     result: ExplorationCheckResult
     reason: str
@@ -27,7 +34,7 @@ class ExplorationCheck(TypedDict):
 
 
 class FinishCheck(TypedDict):
-    """A branch's finish verdict, independent progress finding and consumed review attempts."""
+    """Structured branch-finish review verdict returned by `CheckerAgent.review_finish`."""
 
     approved: bool
     made_progress: bool
@@ -36,7 +43,7 @@ class FinishCheck(TypedDict):
 
 
 class TaskStopConfirmation(BaseModel):
-    """A recommendation to stop the whole task, independent of the branch decision."""
+    """Evidence-backed confirmation of a declared whole-task stop condition."""
 
     condition: RequiredText
     reason: RequiredText
@@ -55,27 +62,35 @@ async def submit_direction_check(approved: bool, reason: RequiredText, *, checke
     assert checker.current_review is not None
     _, exploration_item_id = checker.current_review
     verdict = "approved" if approved else "rejected"
-    checkout = None  # A rejected proposal gives up its unimplemented workspace.
+    checkout = exploration_pool.get(exploration_item_id).code_workspace_path
+
+    # Stage 1: Ensure the reserved checkout directory exists on approval; clear and release it on rejection.
     if approved:
-        # Before releasing the selection lock, give the reservation a physical identity.
-        # Peers then see the same directory through any filesystem alias, even before sources are copied.
-        checkout = exploration_pool.get(exploration_item_id).code_workspace_path
         assert checkout is not None
         try:
             Path(checkout).mkdir(parents=True, exist_ok=True)
         except OSError as error:
             raise ToolError(f"Cannot reserve the proposed checkout {checkout}: {error}") from error
-    exploration_pool.append_record(exploration_item_id, f"\n**Direction {verdict}:** {reason}\n")
     exploration_pool.update(
-        exploration_item_id, status=verdict, code_workspace_path=checkout, analysis_summary=None if approved else reason,
+        exploration_item_id,
+        status=verdict,
+        code_workspace_path=checkout if approved else None,
+        analysis_summary=None if approved else reason,
+        record_entry=f"\n**Direction {verdict}:** {reason}\n",
     )
+    if not approved:
+        release_empty_checkout(checkout, checker.workflow.session_directory / "code")
     checker.direction_check = approved, reason
     return {"submitted": True}
 
 
 async def submit_exploration_check(
-    result: ExplorationCheckResult, reason: RequiredText, *, made_progress: bool = False,
-    task_stop: TaskStopConfirmation | None = None, checker: "CheckerAgent",
+    result: ExplorationCheckResult,
+    reason: RequiredText,
+    *,
+    made_progress: bool = False,
+    task_stop: TaskStopConfirmation | None = None,
+    checker: "CheckerAgent",
 ) -> dict[str, bool]:
     """Review the completed work and the Explorer's decision to request or omit a measurement.
 
@@ -88,6 +103,7 @@ async def submit_exploration_check(
     A retirement may also confirm a declared whole-task stop condition via task_stop.
     """
     checker.require_tool_submission(submit_exploration_check.__name__)
+    # Stage `task_stop` only on terminal `retire_workgroup` reviews; `approve` defers stop checks to conclusion.
     if task_stop is not None:
         if result != "retire_workgroup":
             raise ToolError("Only a final implementation review (retire_workgroup) can confirm task_stop here.")
@@ -97,7 +113,11 @@ async def submit_exploration_check(
 
 
 async def submit_progress_check(
-    made_progress: bool, reason: RequiredText, task_stop: TaskStopConfirmation | None = None, *, checker: "CheckerAgent",
+    made_progress: bool,
+    reason: RequiredText,
+    task_stop: TaskStopConfirmation | None = None,
+    *,
+    checker: "CheckerAgent",
 ) -> dict[str, bool]:
     """Assess what this completed item added before the branch starts another round.
 
@@ -113,8 +133,12 @@ async def submit_progress_check(
 
 
 async def submit_finish_check(
-    approved: bool, reason: RequiredText, task_stop: TaskStopConfirmation | None = None,
-    *, made_progress: bool = False, checker: "CheckerAgent",
+    approved: bool,
+    reason: RequiredText,
+    task_stop: TaskStopConfirmation | None = None,
+    *,
+    made_progress: bool = False,
+    checker: "CheckerAgent",
 ) -> dict[str, bool]:
     """Approve or reject the request to finish this workgroup based on the reviewed evidence.
 
@@ -125,7 +149,12 @@ async def submit_finish_check(
     checker.require_tool_submission(submit_finish_check.__name__)
     if task_stop is not None:
         checker.submit_task_stop(task_stop)
-    assert checker.step_tool_calls is not None  # Bound to this review by require_tool_submission.
-    checker.finish_check = FinishCheck(approved=approved, made_progress=made_progress, reason=reason,
-                                       attempts_used=checker.step_tool_calls.attempt_number)
+    # Record `attempt_number` so `ExplorationSubflow.conclude_item` deducts consumed retries from the group budget.
+    assert checker.step_tool_calls is not None
+    checker.finish_check = FinishCheck(
+        approved=approved,
+        made_progress=made_progress,
+        reason=reason,
+        attempts_used=checker.step_tool_calls.attempt_number,
+    )
     return {"submitted": True}

@@ -1000,11 +1000,13 @@ impl ClientShellState {
         outcome.repaint = true;
     }
 
-    /// Read the active endpoint's close policy for menu and shortcut targets.
+    /// Hide or reject explicit close actions in ForeRSI and for managed panes on native clients.
     pub(super) fn close_is_protected(&self, target: &str) -> bool {
-        self.snapshot
-            .as_deref()
-            .is_some_and(|s| s.protected_close_targets.contains(target))
+        self.config.fore_rsi
+            || self
+                .snapshot
+                .as_deref()
+                .is_some_and(|s| s.protected_close_targets.contains(target))
     }
 
     pub(super) fn reject_protected_close(
@@ -1015,7 +1017,16 @@ impl ClientShellState {
         if !self.close_is_protected(target) {
             return false;
         }
-        self.set_endpoint_error(crate::app::workflow_panes::CLOSE_MESSAGE);
+        let message = if self.config.fore_rsi {
+            if super::render::sidebar_fore_rsi::ui_language_is_chinese() {
+                "ForeRSI 不单独关闭某个窗口；按 Ctrl+C 停止整个会话，或按 Ctrl+B 再按 q 分离客户端。"
+            } else {
+                "ForeRSI does not close individual windows. Press Ctrl+C to stop the session, or Ctrl+B then q to detach."
+            }
+        } else {
+            crate::app::workflow_panes::CLOSE_MESSAGE
+        };
+        self.set_endpoint_error(message);
         outcome.repaint = true;
         true
     }

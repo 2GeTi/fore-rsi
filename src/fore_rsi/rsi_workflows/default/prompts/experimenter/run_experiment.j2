@@ -8,8 +8,17 @@ Measure item {{ exploration_item.exploration_id }} ({{ exploration_item.name }})
 Task: `{{ task_file }}`
 Checkout: `{{ exploration_item.code_workspace_path }}`
 Exploration record: `{{ exploration_record_path }}`
+Direct parents: {{ exploration_item.parent_exploration_ids | tojson }}
+Ancestors: {{ ancestor_ids | tojson }}
 Current resource grant: {{ resource_grant }}
 Team allocations: {{ allocations | tojson }}
+{% if comparison_catalog %}
+Canonical comparison keys and `#0` baselines: {{ comparison_catalog | tojson }}
+{% endif %}
+{% if resumed_interrupted %}
+
+A previous measurement of this item was interrupted when the session stopped without tearing down running processes. Before launching commands, inspect your held resources, active processes or services, and existing run logs/artifacts: clean up any lingering processes from the interrupted run, verify the resources are clear, and reuse completed artifacts only if they finished cleanly under the exact approved scope; otherwise run the approved commands from scratch.
+{% endif %}
 
 Approved commands, in execution order:
 {% for command in exploration_item.experiment_commands %}
@@ -21,8 +30,17 @@ Read the current task and the experiment plan in the record. Confirm the checkou
 
 Check for benchmark gaming before accepting a gain. Compare the candidate's evaluation path with the task's trusted baseline: did both do the required work on the same inputs, with the same scoring and quality criteria? Verify the result against raw output, accounting for missing or failed cases rather than relying on a candidate's own success message. Describe discrepancies in the report; only mark a result `valid` when the comparison and required checks hold.
 
-Run the approved scope from the assigned checkout, whether it is a focused probe or a full evaluation. Keep the source and configuration unchanged. Report the actual workload and sample size in the measurement condition, including any shortfall from the plan. When submitting a job or service, record its run-specific name and location before launch so it can be found if the submission response is lost. Check that an existing job belongs to this run before using its logs. Keep the evidence at the task's artifact location or in `artifacts/` beside the exploration record. Record which commands completed and which measurements actually produced data; an overall exit code alone does not establish every result.
+Run the approved scope from the assigned checkout, whether it is a focused probe or a full evaluation. Keep the source and model/engine configuration unchanged. You may adapt runtime execution mechanics to your held grant—binding `CUDA_VISIBLE_DEVICES` to your claimed units, choosing an unused local port, setting working directory or artifact paths, waiting for server `/health` readiness, and retrying once locally on a transient port or startup collision—while keeping model weights, precision, engine flags, dataset, random seed, warmup, concurrency, and request counts strictly invariant. Report the actual workload and sample size in the measurement condition, reusing matching `(condition, metric, unit, direction)` strings from the canonical comparison catalog verbatim whenever runs are comparable. When submitting a job or service, record its run-specific name and location before launch so it can be found if the submission response is lost. Check that an existing job belongs to this run before using its logs. Keep the evidence at the task's artifact location or in `artifacts/` beside the exploration record. Record which commands completed and which measurements actually produced data; an overall exit code alone does not establish every result.
 
 Before submitting the report, finish or stop work started solely for this run, preserve its artifacts, and verify that the allocation can be reused. Leave other work and shared services intact. If cleanup cannot be confirmed, name what remains and where to check it.
 
-Call `{{ tool }}` with the detailed report, cleanup status, a short `experiment_summary` for the node, and the `measurements` list. For each condition and metric, give the absolute observed value and cite its artifact or log. Keep incompatible workloads or environments in different conditions. Use `reference` for observations that do not yet establish a valid comparison, and `failed` with no value for a known failed attempt. Use an empty list when there are neither quantitative observations nor identifiable metric attempts. Include a parent only when a direct parent configuration was actually measured for that same condition and metric in the same unit; cite that measurement separately. Do not infer a measurement from lineage or from the short node label.
+Write the JSON report in `{{ report_path }}`:
+
+- `exploration_id`: `{{ exploration_item.exploration_id }}`.
+- `report`: Markdown with the measured revision, completed commands, raw evidence, and outstanding work if any.
+- `experiment_summary`: a short, single-line result for the node.
+- `resources_released`: `true` only when the allocation is safe to reuse.
+- `measurements`: list each `condition` and `metric` once, with `unit`, `direction` (`higher` or `lower`), `status`, absolute `value`, and `evidence`. Separate incompatible workloads or environments. Use `valid` for comparable results satisfying task constraints, `reference` for reference-only results, and `failed` with no value for known failed attempts. Use `[]` for no quantitative results or identifiable attempts.
+- A measurement can include `parents`: for each ancestor configuration (such as baseline `#0` or a direct parent) measured on the same basis, supply its own `exploration_id`, `value` and `evidence`. Identify the exact configuration in the report; do not substitute the child's result or change any ancestor checkout or history.
+
+After writing the file, call `{{ tool }}` without arguments. If rejected, correct the same file and resubmit; do not rerun measurements merely to fix a report.

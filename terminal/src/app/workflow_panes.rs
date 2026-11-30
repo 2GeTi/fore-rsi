@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the Herdr and ForeRSI projects
 
-//! Launch and close policies scoped to ForeRSI's workflow-owned panes.
+//! Protect ForeRSI's workflow-owned panes from user close requests.
 
 use std::collections::BTreeSet;
 
@@ -9,28 +9,6 @@ use super::App;
 use crate::terminal::WORK_PROGRESS_PANE_KEY;
 
 pub(crate) const CLOSE_MESSAGE: &str = "This would close a workflow-managed pane.";
-
-/// Resolve a saved progress invocation for this launch. Keep the module command in the
-/// snapshot so the same pane can be restored from either an editable or a wheel install.
-pub(crate) fn launch_argv<'a>(
-    key: Option<&str>,
-    argv: &'a [String],
-) -> std::borrow::Cow<'a, [String]> {
-    if cfg!(target_os = "macos")
-        && key == Some(WORK_PROGRESS_PANE_KEY)
-        && argv
-            .get(1..5)
-            .is_some_and(|args| args == ["-P", "-m", "fore_rsi", "workprogress"])
-    {
-        let app = crate::session::data_dir().join("work-progress.pyz");
-        if app.is_file() {
-            let mut command = argv.to_vec();
-            command.splice(2..4, [app.to_string_lossy().into_owned()]);
-            return command.into();
-        }
-    }
-    argv.into()
-}
 
 pub(super) fn close_error(id: String) -> String {
     super::api::responses::encode_error(id, "workflow_pane_protected", CLOSE_MESSAGE)

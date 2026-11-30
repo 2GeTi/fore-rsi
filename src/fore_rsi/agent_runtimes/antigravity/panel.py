@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Display an Antigravity member's workflow-owned ACP conversation in its pane."""
+"""Textual pane UI streaming an Antigravity ACP conversation and submitting operator commands."""
 
 import argparse
 import asyncio
@@ -21,21 +21,27 @@ from textual.worker import Worker
 from fore_rsi.utils.terminal import run_terminal
 
 PANE_SOURCE = "fore-rsi:antigravity-panel"
-# The panel renders plain text. Do not pass terminal controls (including C1
-# escape introducers) through to the host terminal.
+# Strip C0 and C1 control characters (preserving tab `\t` and newline `\n`) so untrusted
+# model output cannot inject terminal escape sequences into the pane.
 PLAIN_TEXT = dict.fromkeys(
     code for code in (*range(32), *range(127, 160)) if code not in (9, 10)
 )
 
 
-class MemberPanel(App[str | None]):
-    """Stream a member's answers while keeping operator input in a separate editor."""
+class MemberPanel(App[str | None], inherit_bindings=False):
+    """Render live ACP transcript chunks above an isolated operator message composer.
+
+    Launched inside each Antigravity member's terminal pane by
+    `AntigravityAgentRuntime.build_launch_command()`. Connects to `GET /panel` on the workflow's
+    loopback MCP host, registers `"agy"` agent readiness with the terminal server, and posts
+    manual prompts or turn-interrupt requests to `POST /panel`.
+    """
 
     ENABLE_COMMAND_PALETTE = False
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("enter", "submit", "Send", priority=True),
         Binding("shift+enter", "newline", "New line", priority=True),
-        Binding("ctrl+c", "interrupt", "Interrupt", priority=True),
+        Binding("escape", "interrupt", "Interrupt", priority=True),
     ]
     CSS = """
     #member-name { height: 1; padding: 0 1; text-style: bold; }
@@ -45,9 +51,12 @@ class MemberPanel(App[str | None]):
     """
 
     def __init__(
-        self, client: httpx2.AsyncClient, endpoint: str, display_name: str
+        self,
+        client: httpx2.AsyncClient,
+        endpoint: str,
+        display_name: str,
     ) -> None:
-        """Bind an existing ACP panel route and inherit the pane's terminal identity."""
+        """Configure ANSI palette inheritance, widgets, and connection tracking for `endpoint`."""
         use_terminal_colors = not os.environ.get("TEXTUAL_THEME")
         super().__init__(ansi_color=True if use_terminal_colors else None)
         if use_terminal_colors:
@@ -68,7 +77,7 @@ class MemberPanel(App[str | None]):
         self.connection_status = Static("Connecting…", id="panel-status", markup=False)
 
     def compose(self) -> ComposeResult:
-        """Keep the scrollable transcript above the operator's persistent draft."""
+        """Mount the header, read-only transcript, status bar, message editor, and footer."""
         yield Static(self.display_name, id="member-name", markup=False)
         yield self.transcript
         yield self.connection_status
@@ -76,12 +85,17 @@ class MemberPanel(App[str | None]):
         yield Footer()
 
     def on_mount(self) -> None:
-        """Start the HTTP stream without holding the UI message loop."""
+        """Focus the message editor and start `read_transcript()` in a background worker."""
         self.editor.focus()
         self.run_worker(self.read_transcript())
 
     async def read_transcript(self) -> None:
-        """Consume the workflow's text stream until its explicit close marker."""
+        """Stream NDJSON fragments from `GET /panel` until the `null` close sentinel arrives.
+
+        Reports `pane report-agent` once HTTP 200 headers arrive so `AgentRuntime.start()` releases
+        `wait_for_terminal_ready` only after the panel route is live. Auto-scrolls when pinned to
+        the bottom while preserving manual scrollback inspection.
+        """
         try:
             async with self.client.stream(
                 "GET", self.endpoint, timeout=httpx2.Timeout(5, read=None)
@@ -141,21 +155,15 @@ class MemberPanel(App[str | None]):
         self.exit("The Antigravity transcript ended before its close marker.")
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        """Route submit and newline only to the editor, and interrupt only to a live route."""
+        """Enable `submit`/`newline` only when the editor is focused and `interrupt` when connected."""
         if action in ("submit", "newline"):
             return self.editor.has_focus
         if action == "interrupt":
             return self.connected
         return super().check_action(action, parameters)
 
-    def action_newline(self) -> None:
-        """Allow multiline operator messages without sending a partial draft."""
-        self.editor.replace(
-            "\n", *self.editor.selection, maintain_selection_offset=False
-        )
-
     def action_submit(self) -> None:
-        """Send the current draft once; a rejected request leaves it editable."""
+        """POST the current non-empty draft to `/panel`, preserving the draft if rejected."""
         if not self.connected or (
             self.submission is not None and not self.submission.is_finished
         ):
@@ -164,11 +172,17 @@ class MemberPanel(App[str | None]):
             self.submission = self.run_worker(self.post_command(draft))
 
     def action_interrupt(self) -> None:
-        """Ask the workflow owner to cancel a turn without touching the draft."""
+        """POST `{cancel: true}` to `/panel` without altering any text in `self.editor`."""
         self.run_worker(self.post_command())
 
+    def action_newline(self) -> None:
+        """Insert a literal newline at the current editor selection (`Shift+Enter`)."""
+        self.editor.replace(
+            "\n", *self.editor.selection, maintain_selection_offset=False
+        )
+
     async def post_command(self, message: str | None = None) -> None:
-        """Return after the owner accepts a message or cancellation request."""
+        """Send an operator prompt or cancel request to `POST /panel` and update `#panel-status`."""
         payload = {"cancel": True} if message is None else {"message": message}
         action = "Interrupt" if message is None else "Send"
         try:
@@ -176,7 +190,9 @@ class MemberPanel(App[str | None]):
             response.raise_for_status()
         except httpx2.HTTPStatusError as error:
             detail = error.response.text.translate(PLAIN_TEXT).strip()
-            self.connection_status.update(detail or f"{action} rejected (HTTP {error.response.status_code}).")
+            self.connection_status.update(
+                detail or f"{action} rejected (HTTP {error.response.status_code})."
+            )
         except httpx2.RequestError:
             self.connection_status.update(f"{action} was not confirmed.")
         else:
@@ -187,7 +203,7 @@ class MemberPanel(App[str | None]):
             )
 
     async def release_pane(self) -> bool:
-        """Clear only this panel's report after Textual stops its workers."""
+        """Clear this panel's `report-agent` registration with the terminal server on exit."""
         if not self.report_attempted or not self.pane_id:
             return True
         try:
@@ -208,25 +224,12 @@ class MemberPanel(App[str | None]):
         return True
 
 
-def panel_endpoint(address_file: Path) -> str:
-    """Derive the sibling panel route without exposing the private discovery URL."""
-    address = address_file.read_text(encoding="utf-8").strip()
-    url = urlsplit(address)
-    if (
-        url.scheme != "http"
-        or url.port is None
-        or url.netloc != f"127.0.0.1:{url.port}"
-        or not url.path.endswith("/mcp")
-        or url.query
-        or url.fragment
-    ):
-        raise ValueError("Expected a local ForeRSI MCP URL")
-    return url._replace(path=url.path.removesuffix("/mcp") + "/panel").geturl()
-
-
 async def run_panel(endpoint: str, display_name: str) -> str | None:
-    """Run the pane UI, returning a diagnostic for a failed connection or cleanup."""
-    # Like the progress pane, handle Ctrl+C as a Textual key, not a process signal.
+    """Execute `MemberPanel` against `endpoint` and ensure `release_pane()` runs on exit.
+
+    Called by `main()`. Temporarily strips `TEXTUAL_ALLOW_SIGNALS` so session-level `Ctrl+C`
+    interrupts remain owned by the enclosing ForeRSI terminal client.
+    """
     allow_signals = os.environ.pop("TEXTUAL_ALLOW_SIGNALS", None)
     try:
         async with httpx2.AsyncClient(trust_env=False) as client:
@@ -243,8 +246,24 @@ async def run_panel(endpoint: str, display_name: str) -> str | None:
             os.environ["TEXTUAL_ALLOW_SIGNALS"] = allow_signals
 
 
+def panel_endpoint(address_file: Path) -> str:
+    """Convert a `127.0.0.1` `<token>/mcp` URL from `address_file` into `<token>/panel`."""
+    address = address_file.read_text(encoding="utf-8").strip()
+    url = urlsplit(address)
+    if (
+        url.scheme != "http"
+        or url.port is None
+        or url.netloc != f"127.0.0.1:{url.port}"
+        or not url.path.endswith("/mcp")
+        or url.query
+        or url.fragment
+    ):
+        raise ValueError("Expected a local ForeRSI MCP URL")
+    return url._replace(path=url.path.removesuffix("/mcp") + "/panel").geturl()
+
+
 def main() -> None:
-    """Open the member pane using the workflow's MCP discovery file."""
+    """CLI entry point invoked as `python -I -m fore_rsi.agent_runtimes.antigravity.panel`."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "address_file", type=Path, help="Member's .mcp-url discovery file"

@@ -64,6 +64,8 @@ fn fast_path_blocker(
         Some("client_surface_patch.fallback.overlay")
     } else if state.endpoint_error.is_some() {
         Some("client_surface_patch.fallback.endpoint_error")
+    } else if state.fore_rsi_stop_armed_until.is_some() {
+        Some("client_surface_patch.fallback.fore_rsi_stop_armed")
     } else if state.config_diagnostic.is_some() {
         Some("client_surface_patch.fallback.config_diagnostic")
     } else if state.visible_endpoint_notice.is_some() {

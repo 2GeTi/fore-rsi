@@ -145,6 +145,7 @@ impl ClientShellState {
             self.mode,
             None,
             self.endpoint_error.as_deref(),
+            self.fore_rsi_stop_armed_until.is_some(),
             false,
             &self.config.keybinds,
             &self.config.palette,
@@ -329,9 +330,11 @@ impl ClientShellState {
         } else {
             layout.pane_surface
         };
+        let stop_armed = self.fore_rsi_stop_armed_until.is_some();
         let mobile_navigate_panel = !layout.mobile_header.is_empty()
             && self.mode == ClientShellMode::Navigate
-            && self.endpoint_error.is_none();
+            && self.endpoint_error.is_none()
+            && !stop_armed;
         let mode_bar = if mobile_navigate_panel || self.overlay.is_some() {
             None
         } else {
@@ -341,6 +344,7 @@ impl ClientShellState {
                 self.mode,
                 self.copy_mode.as_ref(),
                 self.endpoint_error.as_deref(),
+                stop_armed,
                 snapshot.update_available.is_some(),
                 &self.config.keybinds,
                 &self.config.palette,

@@ -4,7 +4,7 @@
 [{{ markdown_cell(label) }}]({{ url }})
 {%- endmacro -%}
 {% macro measured_value(group, item, result) -%}
-  {%- if item.is_baseline and group.baseline is not none -%}{{ group.baseline }}
+  {%- if item.is_baseline and group.baseline is not none -%}{{ group.baseline }}{{ ' (control)' if group.baseline_source != item.id else '' }}
   {%- elif result is none -%}—
   {%- elif result.measurement.status == 'failed' -%}Failed
   {%- elif result.measurement.status == 'reference' -%}Reference ({{ result.measurement.value if result.measurement.value is not none else 'no value' }})
@@ -25,7 +25,7 @@
 ## Explorations
 
 {% if explorations -%}
-| Node | Exploration | Status | Experiment | Conclusion | Adopted conditions |
+| Node | Exploration | Status | Reported outcome | Conclusion | Adopted conditions |
 | --- | --- | --- | --- | --- | --- |
 {% for item in explorations -%}
 | {{ report_link('#' ~ item.id, item.progress_url) }} | {{ report_link(item.name, item.record_url) }}{% if item.is_baseline %} (baseline){% endif %} | {{ item.status }}{% if item.branch_stop_reason %} · Stopped{% endif %} | {{ markdown_cell(item.experiment) }} | {{ markdown_cell(item.analysis or '—') }} | {{ markdown_cell(item.adopted_conditions | join(', ') or '—') }} |
@@ -54,17 +54,17 @@ No explorations recorded yet.
 {% if comparisons %}
 ## Measurements
 
-Each gain compares the value immediately to its left with the baseline for that metric. Positive means better (↑ higher, ↓ lower). If the baseline was not measured separately, the table uses the first reported baseline control. A dash (—) means no value or gain is available.
+Gains compare valid measurements with baseline #0 from the same pool, under the same condition, metric, unit, and direction. Positive means better (↑ higher, ↓ lower). A missing or zero baseline leaves the gain blank (—). Parent links show lineage; the search chart's best value is a single observed result, not a sum of gains.
 
-| Exploration |{% for group in comparisons %} {{ markdown_cell(group.title) }} {{ '↑' if group.direction == 'higher' else '↓' }} | Gain vs baseline |{% endfor %}
+| Exploration |{% for group in comparisons %} {{ markdown_cell(group.title) }} {{ '↑' if group.direction == 'higher' else '↓' }} | Gain vs #0 |{% endfor %}
 | --- |{% for group in comparisons %} ---: | ---: |{% endfor %}
 {% for item in explorations -%}
-| {{ report_link('Baseline' if item.is_baseline else '#' ~ item.id ~ ' ' ~ item.name, item.progress_url) }} |{% for group in comparisons %}{% set result = group.results.get(item.id) %} {{ measured_value(group, item, result) }} | {{ '%+.3g%%' | format(result.improvement) if result is not none and result.improvement is not none else '—' }} |{% endfor %}
+| {{ report_link('#' ~ item.id ~ ' ' ~ ('Baseline' if item.is_baseline else item.name), item.progress_url) }} |{% for group in comparisons %}{% set result = group.results.get(item.id) %} {{ measured_value(group, item, result) }} | {{ '%+.3g%%' | format(result.improvement) if result is not none and result.improvement is not none else '—' }} |{% endfor %}
 {% endfor %}
 {% for group in comparisons %}
 ### {{ markdown_cell(group.title) }}
 
-{{ group.objective }}.
+{{ group.objective }}.{% if group.baseline_source is not none and group.baseline_source != '0' %} The baseline control was measured with exploration #{{ markdown_cell(group.baseline_source) }}.{% endif %}
 
 ![Adopted milestones: {{ markdown_cell(group.title) }}]({{ group.milestones_url }})
 
