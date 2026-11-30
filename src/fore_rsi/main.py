@@ -3,6 +3,7 @@
 
 """Top-level command dispatch for the `fore-rsi` CLI."""
 
+import asyncio
 import sys
 from collections.abc import Sequence
 from typing import NoReturn
@@ -102,7 +103,12 @@ async def main(args: Sequence[str] | None = None) -> None:
     # Attach the foreground client; `terminal.run` returns True when exited via Ctrl+C.
     if await terminal.run(progress=focus_progress, live=live):
         with session_startup(name):
-            await stop_session(name, config.cache_dir)
+            stopping = asyncio.create_task(stop_session(name, config.cache_dir))
+            try:
+                await asyncio.shield(stopping)
+            except asyncio.CancelledError:
+                await stopping
+                raise
 
 
 def usage_error(message: str) -> NoReturn:

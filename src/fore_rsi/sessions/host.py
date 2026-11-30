@@ -13,6 +13,7 @@ from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from threading import Thread
+from time import monotonic
 from typing import cast
 
 import psutil
@@ -35,6 +36,8 @@ from fore_rsi.utils.paths import resolve_project_path, write_private_text
 from fore_rsi.utils.terminal import run_terminal
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
 from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+STANDBY_RESUME_TIMEOUT_SECONDS = 10.0
 
 
 async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Sequence[str]) -> None:
@@ -109,10 +112,14 @@ async def resume_existing_workflow(
     Resume and standby routing:
         lock session name --> read workflow.json
             +-- observed RUNNING  --> attach existing terminal server --> return True
-            +-- standby_live      --> standby=True: attach; standby=False & no overrides: write .resume-request;
+            +-- standby_live      --> standby=True: attach
+                                      standby=False & no overrides: write .resume-request
+                                          --> wait until the standby host reports RUNNING --> attach
+                                          +-- standby host exited instead --> continue below
                                       standby=False & overrides: stop standby host & restart below
             +-- stopped / finished
-                +-- standby=True & backend unavailable --> start saved terminal viewer --> return False
+                +-- standby=True & (workflow lacks standby or backend unavailable)
+                |                                      --> start saved terminal viewer --> return False
                 +-- otherwise                          --> verify CLI/auth (if resume)
                                                        --> reset stopped terminal snapshot
                                                        --> start terminal & spawn host(mode="standby"|"resume")
@@ -157,26 +164,27 @@ async def resume_existing_workflow(
                 return True
             if not has_cli_overrides:
                 setup_logging(config.logging)
-                write_private_text(
-                    record.parent / WorkflowConfig.RESUME_REQUEST_NAME, "resume\n"
-                )
-                await terminal.start_server()
-                bind_session_storage(name, config.cache_dir)
-                await terminal.prepare()
-                return True
-            existing_terminal = await find_terminal_session(name)
-            await stop_workflow_and_terminal(name, config.cache_dir, existing_terminal)
+                if await request_standby_resume(record):
+                    await terminal.start_server()
+                    bind_session_storage(name, config.cache_dir)
+                    await terminal.prepare()
+                    return True
+            else:
+                existing_terminal = await find_terminal_session(name)
+                await stop_workflow_and_terminal(name, config.cache_dir, existing_terminal)
 
         _, workflow_spec, merged_workflow = WorkflowRunner.resolve_saved_config(
             record, config.workflow, supplied_options
         )
         config.workflow = merged_workflow
-        load_workflow_class(workflow_spec)
+        workflow_class = load_workflow_class(workflow_spec)
         runtime_class = get_agent_runtime_class(merged_workflow.harness_or_default)
 
         setup_logging(replace(config.logging, file=None))
         if standby:
-            if not await runtime_class.can_open_standby(model=merged_workflow.entry_model):
+            if not workflow_class.supports_standby or not await runtime_class.can_open_standby(
+                model=merged_workflow.entry_model
+            ):
                 await terminal.start_server(saved=True)
                 bind_session_storage(name, config.cache_dir)
                 await terminal.prepare()
@@ -327,8 +335,41 @@ async def run_interactive_host(
 
 
 # ------------------------------------------------------------------
-# Terminal startup and rollback helpers
+# Standby handshake, terminal startup, and rollback helpers
 # ------------------------------------------------------------------
+
+
+async def request_standby_resume(record: Path) -> bool:
+    """Ask the live standby host of `record`'s session to activate and wait for its answer.
+
+    Called by `resume_existing_workflow` for `fore-rsi resume` while a standby host is open.
+    Returns True once the host consumes `.resume-request` (either promoting `workflow.json` to
+    `RUNNING` when auto-runnable, or unpausing and focusing the Coordinator when a completed or
+    stopped task awaits user instructions), or False when the standby host exits without
+    consuming the request so the caller can spawn a fresh resume host instead.
+    """
+    request = record.parent / WorkflowConfig.RESUME_REQUEST_NAME
+    write_private_text(request, "resume\n")
+    deadline = monotonic() + STANDBY_RESUME_TIMEOUT_SECONDS
+    while (
+        request.is_file()
+        and (session := WorkflowRunner.read_workflow_session(record.parent)) is not None
+        and session.get("standby_live")
+    ):
+        if monotonic() >= deadline:
+            request.unlink(missing_ok=True)
+            raise ValueError(
+                f"The standby workflow host did not resume within {STANDBY_RESUME_TIMEOUT_SECONDS:.0f}s; "
+                f"see {record.parent / 'workflow.log'}."
+            )
+        await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
+    session = WorkflowRunner.read_workflow_session(record.parent)
+    if session is not None and (
+        session.get("state") == WorkflowState.RUNNING.value or session.get("standby_live")
+    ):
+        return True
+    request.unlink(missing_ok=True)
+    return False
 
 
 async def ensure_unused_terminal_session(name: str) -> Path:

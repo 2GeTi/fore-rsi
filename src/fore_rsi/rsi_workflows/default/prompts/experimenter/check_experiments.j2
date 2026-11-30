@@ -1,0 +1,30 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Check your background experiment(s) now due for inspection.
+
+Task: `{{ task_file }}`
+Held resources: {{ your_resources | tojson }}
+Team allocations: {{ allocations | tojson }}
+Due or exited experiments to settle or refresh in this turn:
+{% for run in due_runs %}
+- Item {{ run.exploration_id }} ({{ run.name }}): elapsed {{ run.elapsed_seconds }}s, {% if run.pid is not none %}PID {{ run.pid }} ({% if run.pid_running %}still running{% else %}exited{% endif %}){% else %}no local PID{% endif %}, note={{ run.note | tojson }}, checkout=`{{ run.code_workspace_path }}`, record=`{{ run.exploration_record_path }}`, report=`{{ run.report_path }}`
+{% endfor %}
+{% if other_active_runs %}
+Other background experiments currently running on your session: {{ other_active_runs | tojson }}
+{% endif %}
+{% if comparison_catalog %}
+Canonical comparison keys and `#0` baselines: {{ comparison_catalog | tojson }}
+{% endif %}
+
+Inspect the live process/job state and log or artifact files for every item listed above (you may call `list_experiments` anytime to re-check your session state). Keep other active runs and shared services undisturbed, and do not re-launch commands that are still executing or already completed.
+
+For each due item:
+
+1. If the approved commands completed, failed, or stalled irrecoverably: stop any remaining processes or services started solely for that item, verify its raw output against the task's evaluation criteria and canonical comparison keys, write its JSON report (`exploration_id`, `report`, `experiment_summary`, `resources_released`, `measurements`, and optional `parents`) at its `report` path, and call `{{ tool }}(exploration_id=...)`. Set `resources_released` to `true` once that item's own processes and resources are clear for reuse (even if your other tracked background runs are still using separate resources).
+2. If an earlier command in a multi-step sequence finished cleanly and the next approved command in its exploration record is ready to run: launch that next step in the background with isolated devices, ports, and logs, then call `{{ track_tool }}(exploration_id=..., state="running", note=..., pid=..., check_after_seconds=...)` (pass the new local `pid`, or `pid=0` if no local PID applies).
+3. If the run is still healthy and making progress: call `{{ track_tool }}(exploration_id=..., state="running", note=..., pid=..., check_after_seconds=...)` with an updated one-line progress note from its logs and an appropriate `check_after_seconds` reminder interval (5-1800s).
+
+Account for every due item before ending your turn.

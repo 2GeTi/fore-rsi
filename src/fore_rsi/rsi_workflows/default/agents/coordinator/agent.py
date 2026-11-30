@@ -14,7 +14,11 @@ from fore_rsi.agent_runtimes.tool_mcp import register_agent_tool
 from fore_rsi.config import AgentConfig
 from fore_rsi.rsi_workflows.default import PROMPTS_DIR
 from fore_rsi.utils.prompt_renderer import merge_prompts, render_prompt
-from fore_rsi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
+from fore_rsi.workflow_runtimes.base_agent import (
+    BaseAgent,
+    ExpectedToolCalls,
+    first_recoverable_fault,
+)
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import (
@@ -22,6 +26,7 @@ from .tools import (
     relay_experiment_result,
     request_exploration_direction,
     resume_workflow,
+    stop_workflow,
     submit_task,
 )
 
@@ -57,6 +62,7 @@ class CoordinatorAgent(BaseAgent):
             for tool in (
                 submit_task,
                 resume_workflow,
+                stop_workflow,
                 request_exploration_direction,
                 relay_experiment_result,
                 confirm_experiment_cleanup,
@@ -100,7 +106,13 @@ class CoordinatorAgent(BaseAgent):
                 ),
             ]
         )
-        if not await self.request_submission(prompt, self.parse_task_tools):
+        try:
+            submitted = await self.request_submission(prompt, self.parse_task_tools)
+        except BaseException as error:
+            if first_recoverable_fault(error) is not None:
+                self.workflow.shutting_down = True
+            raise
+        if not submitted:
             raise RuntimeError(
                 f"{self.agent_name} did not submit {task_file} after {self.workflow_config.max_attempts} attempts."
             )

@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from fore_rsi.agent_runtimes.context_window import (
+    infer_model_context_capacity,
     normalize_model_slug,
-    resolve_model_context_window,
 )
 from fore_rsi.config import AgentConfig
 
@@ -37,11 +37,11 @@ def resolve_claude_launch_context(
             --> determine configured model (CLI/role `requested_model`, or env/settings on fresh/fork)
             --> upgrade eligible 200K-default models (`opus-4-6`, `sonnet-4-6`/`4-5`, `opus`, `sonnet`)
                 to `[1m]` when active credentials allow 1M without billing errors
-            --> non-Claude gateway model?
+            --> recognized non-Claude gateway model?
                 +-- Yes --> set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` = `min(target, model_capacity)`
                 +-- No  --> rely on Claude Code's native model window
-            --> set `--autocompact` (capped per model by Claude Code) and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=80`
-                unless already configured by the operator
+            --> set `--autocompact` = `min(target, capacity)` when `capacity` is known (`>= 100K`)
+                and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=80` unless already configured by the operator
     """
     settings, effective_env, oauth_account = load_claude_context_settings(
         profile, working_directory
@@ -78,26 +78,28 @@ def resolve_claude_launch_context(
     )
 
     active_model = upgraded_model or configured_model
+    capacity = resolve_claude_context_capacity(active_model)
+    clamped_window = min(target, capacity) if capacity is not None else None
     env_overrides: dict[str, str] = {}
-    non_claude_window: int | None = None
     if (
         active_model is not None
         and "[1m]" not in active_model.lower()
         and not is_recognized_claude_model(active_model)
+        and clamped_window is not None
+        and "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in effective_env
     ):
-        non_claude_window = resolve_model_context_window(active_model, target=target)
-        if "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in effective_env:
-            max_tokens = non_claude_window if non_claude_window is not None else target
-            env_overrides["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(max_tokens)
+        env_overrides["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(clamped_window)
 
     if "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE" not in effective_env:
         env_overrides["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = str(AgentConfig.AUTO_COMPACT_PERCENT)
 
     auto_compact_window: int | None = None
-    if not has_configured_autocompact_window(active_model, settings, effective_env):
-        desired_window = non_claude_window if non_claude_window is not None else target
-        if desired_window >= 100_000:
-            auto_compact_window = desired_window
+    if (
+        clamped_window is not None
+        and clamped_window >= 100_000
+        and not has_configured_autocompact_window(active_model, settings, effective_env)
+    ):
+        auto_compact_window = clamped_window
 
     return selected_model, auto_compact_window, env_overrides
 
@@ -183,6 +185,22 @@ def upgrade_claude_1m_variant(
     if slug in {"claude-sonnet-4-6", "claude-sonnet-4-5"} and full_1m_access:
         return f"{stripped}[1m]"
     return stripped
+
+
+def resolve_claude_context_capacity(model: str | None) -> int | None:
+    """Return the effective Claude Code context capacity for `model`, or `None` if unknown."""
+    if not model:
+        return None
+    lowered = model.strip().lower()
+    if "[1m]" in lowered:
+        return 1_000_000
+    if normalize_model_slug(lowered) in {
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "claude-sonnet-4-5",
+    }:
+        return 200_000
+    return infer_model_context_capacity(model)
 
 
 def is_recognized_claude_model(model: str) -> bool:

@@ -37,7 +37,7 @@ fore-rsi run --session sglang-throughput \
 - Omitting the positional command starts a new workflow when the session name (`default` if `--session` is omitted) has no saved `workflow.json`, or opens `Work progress` when `workflow.json` already exists and no workflow options were supplied. If the existing session is stopped and backend credentials are available, ForeRSI mounts the Coordinator in standby so you can resume execution anytime by pressing `R` in `Work progress` or messaging the Coordinator.
 - Passing `run` or any workflow option (`--workflow`, `--task`, `--harness`, `--model`, `--effort`, `--max-attempts`, `--max-rounds-without-progress`) without `resume` requests a new workflow and fails with exit code `2` (or `1` if only a terminal snapshot exists) when the session name is already in use.
 - Before creating a new session, ForeRSI installs the selected backend CLI if absent and runs its credential check (`ensure_authenticated`), prompting interactively in the terminal when login or workspace trust is required.
-- Inside the attached ForeRSI terminal, all session panes are managed as a single workspace: press `Ctrl+B` then `q` to detach while keeping the session running, or press `Ctrl+C` twice in an active session (once in a standby or archived view) to stop the workflow and terminal server while retaining checkpoints and session files.
+- Inside the attached ForeRSI terminal, all session panes are managed as a single workspace: press `Ctrl+B` then `q` to detach while keeping the session running, or press `Ctrl+C` twice in a live or standby workspace (once in an offline archived view) to stop the workflow and terminal server while retaining checkpoints and session files.
 
 ### `resume`
 
@@ -53,7 +53,7 @@ fore-rsi resume --session sglang-throughput --model gpt-5.4 --effort high
 
 - Requires an interactive terminal and an existing saved session (`default` when `--session` is omitted); exits with code `2` if the session does not exist or if `--workflow`, `--task`, or `--harness` is supplied.
 - Reattaches directly when the session is already `running`, or verifies backend CLI authentication and resumes execution when `stopped`, `interrupted`, `failed`, or `completed`.
-- Continues in-flight exploration workgroups, candidate checkouts, and queued/interrupted experiments automatically when no task-wide stop was latched (having Experimenters inspect and clean up interrupted test resources on restart), or opens in interactive Coordinator mode when a prior `time_budget` / `stop_conditions` latch or `completed` state awaits updated user instructions.
+- Continues in-flight exploration workgroups, candidate checkouts, and queued/interrupted experiments automatically when no task-wide stop was latched (having Experimenters inspect and clean up interrupted test resources on restart), or opens in interactive Coordinator mode when a prior `time_budget`, `stop_conditions`, or user `stop_workflow` (`operator`) latch or `completed` state awaits updated user instructions.
 
 ### `list`
 
@@ -71,7 +71,7 @@ fore-rsi list
 | --- | --- |
 | `running` | Saved state is `running`, and the local host process matching the recorded PID and creation timestamp is alive |
 | `completed` | Workflow finished all scheduled work normally |
-| `stopped` | Workflow stopped cleanly via `fore-rsi stop`, `Ctrl+C`, an elapsed time budget, or a confirmed stop condition |
+| `stopped` | Workflow stopped cleanly via `fore-rsi stop`, `Ctrl+C`, a Coordinator stop/pause request, an elapsed time budget, a confirmed stop condition, or a resumable quota/network pause |
 | `failed` | Workflow host exited with an unhandled exception |
 | `interrupted` | Saved state is `running`, but the recorded host process exited or its PID was reused without recording shutdown |
 | `unknown` | Host PID or creation timestamp is missing, or the OS denied process inspection |
@@ -192,7 +192,7 @@ Each workflow session stores its state, logs, exploration database, and reports 
 | `checkpoint.json` | Saved workgroup, fork-snapshot, and subflow resume state for `fore-rsi resume` (`default` workflow) |
 | `task_revision_<N>.json` | Immutable task declarations published by the Coordinator in revision order (`default` workflow) |
 | `task_elapsed.json` | Accumulated active runtime seconds across starts and resumes (`default` workflow) |
-| `task_stop.json` | Latched task-wide stop cause (`deadline` or `condition`), reason, revision number, and evidence when triggered |
+| `task_stop.json` | Latched task-wide stop cause (`deadline`, `condition`, or `operator`), reason, revision number, and evidence when triggered |
 | `report.md` | Live task report with exploration table, baseline `#0` comparisons, chart embeds, and CSV links (`default` workflow) |
 | `code/` | Isolated candidate source checkouts and worktrees claimed by Explorers (`default` workflow) |
 | `figures/progress/` | Generated PNG milestone and search charts plus companion `.csv` measurement tables |

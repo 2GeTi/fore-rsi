@@ -10,6 +10,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import ClassVar, Literal
 
+from loguru import logger
+
 from fore_rsi.agent_runtimes.tool_mcp import ToolMcpHost
 from fore_rsi.config import AgentConfig, WorkflowConfig
 from fore_rsi.workflow_runtimes.agent_scheduler import AgentScheduler
@@ -38,6 +40,9 @@ class BaseWorkflow(ABC):
 
     workflow_name: ClassVar[str]
     agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {}
+    # Opening a saved session runs `run_workflow` in standby only when the workflow keeps its
+    # team idle until `self.standby` clears; other workflows open the read-only viewer instead.
+    supports_standby: ClassVar[bool] = False
 
     def __init__(self, config: WorkflowConfig, session_directory: Path) -> None:
         """Initialize workflow settings, MCP tool hosting, role scheduling, and workgroups."""
@@ -53,6 +58,7 @@ class BaseWorkflow(ABC):
         self.prior_state: WorkflowState | None = None
         self.on_resumed: Callable[[], None] | None = None
         self.shutting_down = False
+        self.stop_reason: str | None = None
 
     async def run(self, workspace_id: str) -> WorkflowState:
         """Execute `run_workflow`, drain `subflow_tasks`, and close all agent sessions concurrently.
@@ -76,8 +82,10 @@ class BaseWorkflow(ABC):
                     return_exceptions=True,
                 )
                 for result in results:
-                    if isinstance(result, BaseException):
+                    if isinstance(result, asyncio.CancelledError):
                         raise result
+                    if isinstance(result, BaseException):
+                        logger.warning("Workgroup member cleanup failed during shutdown: {}", result)
         return outcome or WorkflowState.COMPLETED
 
     async def start_entry_agent[AgentT: BaseAgent](

@@ -102,8 +102,7 @@ class ExplorerAgent(BaseAgent):
                 render_prompt(PROMPTS_DIR / "explorer/study_framework.j2", {"task_file": task_file}),
             ]
         )
-        await self.send_message(prompt)
-        await self.wait_for_settle()
+        await self.run_unstructured_turn(prompt, step="study_framework")
 
     async def prepare_baseline(self) -> None:
         """Prepare the shared baseline checkout under `<session>/code/` and register item `#0`.

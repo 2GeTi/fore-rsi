@@ -38,6 +38,7 @@ class WorkflowConfig:
     SESSION_RECORD_NAME: ClassVar[str] = "workflow.json"
     RESUME_REQUEST_NAME: ClassVar[str] = ".resume-request"
     STOP_POLL_INTERVAL_SECONDS: ClassVar[float] = 0.1
+    STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
 
     # Registered workflow name or module:ClassName target.
     workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = "default"

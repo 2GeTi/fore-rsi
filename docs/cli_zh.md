@@ -37,7 +37,7 @@ fore-rsi run --session sglang-throughput \
 - 省略位置子命令时：若目标会话（省略 `--session` 时为 `default`）尚无 `workflow.json` 记录，则创建并启动新工作流；若已有 `workflow.json` 且未传入任何工作流启动选项，则打开该会话的 `Work progress` 页面。对于已停止的会话，在后端凭据就绪时会同步挂载待命的 Coordinator，可在浏览进展时随时按 `R` 或向 Coordinator 发消息触发全面恢复运行。
 - 未指定 `resume` 时传入 `run` 或任一工作流选项（`--workflow`、`--task`、`--harness`、`--model`、`--effort`、`--max-attempts`、`--max-rounds-without-progress`）表示创建新会话；若同名会话已存在工作流记录会以退出码 `2` 报错退出（若仅存在同名终端快照则以退出码 `1` 退出）。
 - 启动新会话前，若所选后端 CLI 尚未安装，ForeRSI 会自动安装并执行凭据检查（`ensure_authenticated`），按需在当前终端引导完成原生登录或工作区信任确认。
-- 在已连接的 ForeRSI 终端内，所有窗口作为统一整体管理：按 `Ctrl+B` 松开再按 `q` 可脱离终端并保持会话后台运行；在活跃运行的会话里连按两次 `Ctrl+C`（待命查看或已归档会话按一次 `Ctrl+C`）则快速停止工作流宿主与终端服务，并保留检查点与会话文件。
+- 在已连接的 ForeRSI 终端内，所有窗口作为统一整体管理：按 `Ctrl+B` 松开再按 `q` 可脱离终端并保持会话后台运行；在活跃或待命工作区连按两次 `Ctrl+C`（离线归档视图按一次 `Ctrl+C`）则快速停止工作流宿主与终端服务，并保留检查点与会话文件。
 
 ### `resume`
 
@@ -53,7 +53,7 @@ fore-rsi resume --session sglang-throughput --model gpt-5.4 --effort high
 
 - 要求在交互式终端中执行且目标会话已存在（省略 `--session` 时为 `default`）；会话不存在或传入 `--workflow`、`--task`、`--harness` 时以退出码 `2` 退出。
 - 若会话已在 `running` 状态则直接重连；若处于 `stopped`、`interrupted`、`failed` 或 `completed` 状态，则先校验后端 CLI 登录凭据再恢复运行。
-- 未触发全任务停止锁时会自动续跑在途探索工作组、候选代码目录及排队/中断的实验（重启后由 Experimenter 自检并清理上次中断残留的测试进程）；若上次因 `time_budget` 到期、满足 `stop_conditions` 或已 `completed` 结束，则进入 Coordinator 交互态等待用户补充指令后继续执行。
+- 未触发全任务停止锁时会自动续跑在途探索工作组、候选代码目录及排队/中断的实验（重启后由 Experimenter 自检并清理上次中断残留的测试进程）；若上次因 `time_budget` 到期、满足 `stop_conditions`、用户通过 `stop_workflow` 结束任务（`operator`）或已 `completed` 结束，则进入 Coordinator 交互态等待用户补充指令后继续执行。
 
 ### `list`
 
@@ -71,7 +71,7 @@ fore-rsi list
 | --- | --- |
 | `running` | 记录状态为 `running`，且本机存在与记录的 PID 及进程创建时间一致的存活宿主进程 |
 | `completed` | 工作流已正常完成全部计划工作 |
-| `stopped` | 工作流已通过 `fore-rsi stop`、`Ctrl+C`、时间预算到期或经确认的停止条件正常结束 |
+| `stopped` | 工作流已通过 `fore-rsi stop`、`Ctrl+C`、Coordinator 暂停/停止指令、时间预算到期、经确认的停止条件，或因模型额度/网络中断触发安全断点挂起而正常停止 |
 | `failed` | 工作流宿主进程因未处理异常退出 |
 | `interrupted` | 记录状态为 `running`，但宿主进程已退出或 PID 已被其他进程复用，未能写入结束状态 |
 | `unknown` | 记录缺少宿主进程身份信息，或操作系统拒绝查询该进程状态 |
@@ -192,7 +192,7 @@ fore-rsi delete --session sglang-throughput
 | `checkpoint.json` | `default` 工作流保存的工作组、分叉快照与子流程断点状态，供 `fore-rsi resume` 恢复运行 |
 | `task_revision_<N>.json` | `default` 工作流中由 Coordinator 按版本顺序发布的只读任务声明文件 |
 | `task_elapsed.json` | `default` 工作流跨多次启停与恢复累计的活跃运行时长（秒） |
-| `task_stop.json` | 触发整项任务停止时记录的原因类别（`deadline` 或 `condition`）、说明、对应任务版本号及证据 |
+| `task_stop.json` | 触发整项任务停止时记录的原因类别（`deadline`、`condition` 或 `operator`）、说明、对应任务版本号及证据 |
 | `report.md` | `default` 工作流实时更新的任务汇总报告，包含探索总表、基线 `#0` 对比、图表嵌入与 CSV 链接 |
 | `code/` | `default` 工作流中由各 Explorer 申领并隔离维护的候选源码目录与工作树 |
 | `figures/progress/` | 自动生成的采纳里程碑图、搜索历史图（PNG）及配套 `.csv` 测量数据表 |

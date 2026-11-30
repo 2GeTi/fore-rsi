@@ -14,8 +14,10 @@ from secrets import token_urlsafe
 from typing import Any, Literal
 from uuid import uuid4
 
+import psutil
 from loguru import logger
 from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import WebSocketException
 
 from fore_rsi.agent_runtimes.codex.threads import CodexThread
 from fore_rsi.agent_runtimes.context_window import resolve_model_context_window
@@ -49,6 +51,7 @@ class CodexAppServer:
     """
 
     TOKEN_ENV = "FORE_RSI_CODEX_REMOTE_TOKEN"
+    TERMINATE_TIMEOUT_SECONDS = 5.0
 
     def __init__(self) -> None:
         """Allocate a fresh capability token and empty RPC/turn tracking tables."""
@@ -80,7 +83,8 @@ class CodexAppServer:
     ) -> None:
         """Spawn `codex app-server` on an ephemeral loopback port and complete `initialize`.
 
-        Called by `CodexAgentRuntime.start()`, `is_authenticated()`, and `remove_workflow_storage()`.
+        Called by `CodexAgentRuntime.start_app_server()`, `is_authenticated()`, and
+        `remove_workflow_storage()`.
         """
         self.process = await asyncio.create_subprocess_exec(
             str(executable),
@@ -257,18 +261,29 @@ class CodexAppServer:
                 raise failure
 
     async def close(self) -> None:
-        """Close the WebSocket connection, terminate this `app-server` process, and await tasks."""
-        if self.connection is not None:
-            await self.connection.close()
-        if self.reader is not None:
-            await self.reader
-        if self.process is not None:
-            if self.process.returncode is None:
-                with suppress(ProcessLookupError):
-                    self.process.terminate()
-            await self.process.wait()
-        if self.diagnostics is not None:
-            await self.diagnostics
+        """Close the WebSocket, stop the `app-server` process tree within bounded time, and await tasks.
+
+        The app-server runs the agent's shell commands as its own descendants, so a server that
+        ignores `SIGTERM` is killed after `TERMINATE_TIMEOUT_SECONDS` and any surviving tool
+        processes are reaped with it. Workflow shutdown therefore never waits on a hung server.
+        """
+        connection, self.connection = self.connection, None
+        reader, self.reader = self.reader, None
+        process, self.process = self.process, None
+        diagnostics, self.diagnostics = self.diagnostics, None
+        try:
+            if connection is not None:
+                with suppress(OSError, WebSocketException):
+                    await connection.close()
+            if reader is not None:
+                await asyncio.gather(reader, return_exceptions=True)
+        finally:
+            try:
+                if process is not None:
+                    await terminate_process_tree(process, timeout=self.TERMINATE_TIMEOUT_SECONDS)
+            finally:
+                if diagnostics is not None:
+                    await asyncio.gather(diagnostics, return_exceptions=True)
 
     # -------------------------------------------------------------------------
     # JSON-RPC transport, event correlation, and unattended request replies
@@ -433,7 +448,7 @@ class CodexAppServer:
                 +-- No  --> OpenAI catalog provider (`models_cache.json`)?
                                 +-- Hit  --> `min(target, entry.max_context_window or entry.context_window)`
                                 +-- Miss --> `resolve_model_context_window(active_model, target=target)`
-                                             (falls back to `target` on OpenAI catalog, `None` on custom)
+                                             (`None` when unrecognized so Codex keeps its native window)
         """
         target = AgentConfig.CONTEXT_WINDOW_TOKENS
         if catalog_setting := native.get("model_catalog_json"):
@@ -455,16 +470,57 @@ class CodexAppServer:
             )
             if cached is not None:
                 return cached
-        resolved = resolve_model_context_window(active_model, target=target)
-        if resolved is not None:
-            return resolved
-        return target if uses_openai_catalog else None
+        return resolve_model_context_window(active_model, target=target)
 
     @staticmethod
     async def read_diagnostics(stream: asyncio.StreamReader) -> None:
         """Forward `codex app-server` stderr lines to `logger.debug` until EOF."""
         async for line in stream:
             logger.debug("Codex app-server: {}", line.decode(errors="replace").rstrip())
+
+
+async def terminate_process_tree(
+    process: asyncio.subprocess.Process,
+    *,
+    timeout: float,
+) -> None:
+    """Terminate `process` gracefully, escalating to `SIGKILL` on its tree after `timeout`.
+
+    Called by `CodexAppServer.close()`. Gives `codex app-server` `timeout` seconds to exit cleanly
+    after `terminate()`; if it hangs or teardown is cancelled, force-kills surviving child tool
+    processes and the server before reaping.
+    """
+    if process.returncode is not None:
+        await process.wait()
+        return
+    with suppress(ProcessLookupError):
+        process.terminate()
+    try:
+        async with asyncio.timeout(timeout):
+            await process.wait()
+            return
+    except TimeoutError:
+        pass
+    except BaseException:
+        await kill_process_tree(process)
+        raise
+    await kill_process_tree(process)
+
+
+async def kill_process_tree(process: asyncio.subprocess.Process) -> None:
+    """Force-kill `process` and any surviving `psutil` descendants, then reap them."""
+    children: list[psutil.Process] = []
+    if process.returncode is None:
+        with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+            children = psutil.Process(process.pid).children(recursive=True)
+        for child in children:
+            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                child.kill()
+        with suppress(ProcessLookupError):
+            process.kill()
+    await process.wait()
+    if children:
+        await asyncio.to_thread(psutil.wait_procs, children, timeout=1.0)
 
 
 def catalog_context_window(

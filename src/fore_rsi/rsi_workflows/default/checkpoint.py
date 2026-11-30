@@ -42,18 +42,37 @@ class ExplorationGroupCheckpoint(BaseModel):
     awaiting_implementation_review: bool = False
     suggested_direction: str | None = None
     required_parent_exploration_id: str | None = None
+    direction_feedback: str | None = None
     submitted_parent_entries: dict[str, str] = Field(default_factory=dict)
     continuation_conclusion: str | None = None
     continuation_publish: bool = False
 
 
 class ExperimenterGroupCheckpoint(BaseModel):
-    """Saved workgroup and member name for one resident Experimenter."""
+    """Saved workgroup, member name, and held resource units for one resident Experimenter."""
 
     model_config = ConfigDict(extra="ignore")
 
     workgroup_name: str
     experimenter_name: str
+    units: list[str] = Field(default_factory=list)
+
+
+class InterruptedRunCheckpoint(BaseModel):
+    """Owner, held resource units, and tracked process of a measurement interrupted by a session stop.
+
+    `ExperimentSubflow` uses it on resume to settle a finished report, re-attach a still-running
+    process, or hand the item back to its owner with the same units instead of re-running it
+    elsewhere while the original job may still occupy them.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    owner: str | None = None
+    units: list[str] = Field(default_factory=list)
+    pid: int | None = None
+    pid_created_at: float | None = None
+    note: str = ""
 
 
 class DefaultWorkflowCheckpoint(BaseModel):
@@ -76,7 +95,8 @@ class DefaultWorkflowCheckpoint(BaseModel):
     previous_quota: int | Literal["unlimited"] = 0
     new_slot_searches: int = 0
     replacement_searches: int = 0
-    interrupted_experiments: list[str] = Field(default_factory=list)
+    backfilled_experiments: list[str] = Field(default_factory=list)
+    interrupted_runs: dict[str, InterruptedRunCheckpoint] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
 
 

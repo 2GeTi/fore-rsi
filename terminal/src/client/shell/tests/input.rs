@@ -1074,8 +1074,25 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
     agent_pane.tokens = vec![
         ("fore_rsi_group".into(), "global".into()),
         ("fore_rsi_member".into(), "coordinator".into()),
+        ("fore_rsi_state".into(), "running".into()),
     ];
     snap.panes.push(agent_pane);
+    snap.agents.push(crate::protocol::ClientShellAgent {
+        pane_id: "pane_agent".into(),
+        workspace_id: snap.workspaces[0].workspace_id.clone(),
+        tab_id: snap.tabs[0].tab_id.clone(),
+        name: Some("coordinator".into()),
+        display_agent: Some("pi".into()),
+        agent: Some("pi".into()),
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: None,
+        agent_status: crate::api::schema::AgentStatus::Working,
+        state_change_seq: 1,
+        state_labels: Vec::new(),
+        tokens: Vec::new(),
+        focused: false,
+    });
 
     let mut state = ClientShellState::new(config);
     state.set_snapshot(Box::new(snap.clone()));
@@ -1167,38 +1184,66 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
     let confirmed = state.handle_input_bytes(&[0x03]);
     assert_eq!(confirmed.exit, Some(crate::client::ClientExit::StopSession));
 
-    // Standby `--progress` sessions (`fore_rsi_state == "paused"`) exit on a single Ctrl+C,
-    // and automatically engage confirmation once resumed to an active agent state.
-    let mut progress_config = ClientShellConfig::from_config(&Config::default());
-    progress_config.fore_rsi = true;
-    progress_config.fore_rsi_confirm_stop = true;
-    progress_config.fore_rsi_progress = true;
-    let mut standby_snap = snap.clone();
-    standby_snap.panes[1]
-        .tokens
-        .push(("fore_rsi_state".into(), "paused".into()));
-    let mut standby_state = ClientShellState::new(progress_config);
-    standby_state.set_snapshot(Box::new(standby_snap.clone()));
-    standby_state.set_pane_surface(surface());
-    let standby_exit = standby_state.handle_input_bytes(&[0x03]);
+    // Standby, ready, retired, and failed states exit on a single Ctrl+C, whereas active
+    // `queued` / `running` / `sleeping` / `pausing` states on a live agent require two presses.
+    let make_progress_config = || {
+        let mut progress_config = ClientShellConfig::from_config(&Config::default());
+        progress_config.fore_rsi = true;
+        progress_config.fore_rsi_confirm_stop = true;
+        progress_config.fore_rsi_progress = true;
+        progress_config
+    };
+    for immediate_state in ["paused", "ready", "retired", "failed"] {
+        let mut immediate_snap = snap.clone();
+        immediate_snap.panes[1]
+            .tokens
+            .retain(|(k, _)| k != "fore_rsi_state");
+        immediate_snap.panes[1]
+            .tokens
+            .push(("fore_rsi_state".into(), immediate_state.into()));
+        let mut immediate_shell = ClientShellState::new(make_progress_config());
+        immediate_shell.set_snapshot(Box::new(immediate_snap));
+        immediate_shell.set_pane_surface(surface());
+        let exit = immediate_shell.handle_input_bytes(&[0x03]);
+        assert_eq!(
+            exit.exit,
+            Some(crate::client::ClientExit::StopSession),
+            "{immediate_state} should exit on a single Ctrl+C"
+        );
+    }
+
+    for active_state in ["queued", "running", "sleeping", "pausing"] {
+        let mut active_snap = snap.clone();
+        active_snap.panes[1]
+            .tokens
+            .retain(|(k, _)| k != "fore_rsi_state");
+        active_snap.panes[1]
+            .tokens
+            .push(("fore_rsi_state".into(), active_state.into()));
+        let mut active_shell = ClientShellState::new(make_progress_config());
+        active_shell.set_snapshot(Box::new(active_snap));
+        active_shell.set_pane_surface(surface());
+        let first_press = active_shell.handle_input_bytes(&[0x03]);
+        assert!(
+            first_press.exit.is_none(),
+            "{active_state} should arm confirmation on first Ctrl+C"
+        );
+        assert!(active_shell.fore_rsi_stop_armed_until.is_some());
+    }
+
+    // Once the live agent process exits (even if stale `running` metadata remains) or all
+    // workflow agent panes close, Ctrl+C exits immediately.
+    let mut exited_agent_snap = snap.clone();
+    exited_agent_snap.agents.clear();
+    state.set_snapshot(Box::new(exited_agent_snap));
+    let exited_agent_ctrl_c = state.handle_input_bytes(&[0x03]);
     assert_eq!(
-        standby_exit.exit,
+        exited_agent_ctrl_c.exit,
         Some(crate::client::ClientExit::StopSession)
     );
 
-    standby_snap.panes[1]
-        .tokens
-        .retain(|(k, _)| k != "fore_rsi_state");
-    standby_snap.panes[1]
-        .tokens
-        .push(("fore_rsi_state".into(), "ready".into()));
-    standby_state.set_snapshot(Box::new(standby_snap));
-    let resumed_ctrl_c = standby_state.handle_input_bytes(&[0x03]);
-    assert!(resumed_ctrl_c.exit.is_none());
-    assert!(standby_state.fore_rsi_stop_armed_until.is_some());
-
-    // Once all workflow agent panes close (or on `--archived`), Ctrl+C exits immediately.
     snap.panes.retain(|pane| pane.pane_id != "pane_agent");
+    snap.agents.clear();
     state.set_snapshot(Box::new(snap));
     let finished_exit = state.handle_input_bytes(&[0x03]);
     assert_eq!(

@@ -26,7 +26,7 @@ __all__ = ["ExplorationGraph"]
 BOX_WIDTH = 24
 COLUMN_STEP = BOX_WIDTH + 6
 SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
-ANIMATION_INTERVAL_SECONDS = 0.12
+ANIMATION_INTERVAL_SECONDS = 0.6
 
 
 @dataclass(slots=True, frozen=True)
@@ -194,7 +194,7 @@ class ExplorationGraph(ScrollableContainer):
         """Run the periodic animation timer only while at least one visible node is actively working."""
         if self.anim_timer is None:
             return
-        if self.active_nodes:
+        if self.active_nodes and self.display:
             self.anim_timer.resume()
         else:
             self.anim_timer.pause()
@@ -204,6 +204,8 @@ class ExplorationGraph(ScrollableContainer):
         if not self.active_nodes or not self.display:
             if self.anim_timer is not None:
                 self.anim_timer.pause()
+            return
+        if not self.is_mounted or not self.is_on_screen:
             return
         if not self.app.show_live_progress:
             for node in self.active_nodes:

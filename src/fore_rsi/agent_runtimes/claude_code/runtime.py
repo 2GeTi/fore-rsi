@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sys
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
@@ -68,6 +69,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     """
 
     harness_name = "claude"
+    START_ACK_TIMEOUT_SECONDS = 30.0
 
     def __init__(
         self,
@@ -93,13 +95,19 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.profile_environment: dict[str, str] = {}
         self.conversation_id: str | None = None
         self.changed = asyncio.Condition()
-        self.connected = False
+        self.active_input_stream: object | None = None
         self.queue: deque[str] = deque()
         self.steers: deque[str] = deque()
         self.awaiting_start = False
+        self.awaiting_start_deadline: float | None = None
         self.active_turn: str | None = None
         self.workflow_turn: str | None = None
         self.failure: str | None = None
+
+    @property
+    def connected(self) -> bool:
+        """Return whether an active `turn_events` `/inputs` stream is attached."""
+        return self.active_input_stream is not None
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation and interactive authentication
@@ -308,6 +316,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         """
         if mode not in {"queue", "steer"} or not message.strip():
             raise ValueError("Claude Code requires a nonempty queue or steer message.")
+        if mode == "queue":
+            self.last_prompt_accepted = False
         async with self.changed:
             if not self.connected or self.terminal_id is None:
                 raise RuntimeError("Claude Code's input channel is not connected.")
@@ -317,27 +327,41 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     async def wait_for_settle(self) -> None:
         """Wait until all queued/steered prompts have started and `self.workflow_turn` completes.
 
-        Called by `BaseAgent.wait_for_settle`. Raises `RuntimeError` if the turn ends abnormally
-        or if the `turn_events` plugin disconnects mid-turn.
+        Called by `BaseAgent.wait_for_settle`. Enforces `START_ACK_TIMEOUT_SECONDS` while a
+        streamed prompt awaits `turn.start` (`self.awaiting_start`) so paused plugin prompts raise
+        a descriptive `RuntimeError` instead of stalling forever, while letting active workflow
+        and manual operator turns run without a wall-clock deadline.
         """
         async with self.changed:
-            await self.changed.wait_for(
-                lambda: (
-                    self.failure is not None
-                    or not self.connected
-                    or (
-                        not self.steers
-                        and not self.queue
-                        and not self.awaiting_start
-                        and self.workflow_turn is None
-                    )
-                )
-            )
-            if self.failure is not None:
-                failure, self.failure = self.failure, None
-                raise RuntimeError(failure)
-            if not self.connected:
-                raise RuntimeError("Claude Code's input channel closed.")
+            while True:
+                if self.failure is not None:
+                    failure, self.failure = self.failure, None
+                    raise RuntimeError(failure)
+                if not self.connected:
+                    raise RuntimeError("Claude Code's input channel closed.")
+                if (
+                    not self.steers
+                    and not self.queue
+                    and not self.awaiting_start
+                    and self.workflow_turn is None
+                ):
+                    return
+                if self.awaiting_start and self.awaiting_start_deadline is not None:
+                    remaining = self.awaiting_start_deadline - time.monotonic()
+                    if remaining <= 0:
+                        self.awaiting_start = False
+                        self.awaiting_start_deadline = None
+                        self.changed.notify_all()
+                        raise RuntimeError(
+                            "Claude Code did not start the workflow turn within "
+                            f"{self.START_ACK_TIMEOUT_SECONDS:.0f}s; plugin input may be paused."
+                        )
+                    try:
+                        await asyncio.wait_for(self.changed.wait(), timeout=remaining)
+                    except TimeoutError:
+                        continue
+                else:
+                    await self.changed.wait()
 
     async def stop_agent_runtime(self, *, fast: bool = False) -> None:
         """Close the `/inputs` stream, stop the Claude TUI pane, and reset latched turn errors."""
@@ -348,6 +372,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     def has_saved_conversation(self) -> bool:
         """Return whether this Claude member already owns a `.session` binding file."""
         return self.get_agent_file_path(".session").is_file()
+
+    async def is_healthy(self) -> bool:
+        """Return whether both the terminal pane and the `turn_events` `/inputs` stream are live."""
+        return self.connected and await super().is_healthy()
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return this member's workflow-owned `<conversation_id>.jsonl` transcript if present."""
@@ -386,38 +414,45 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         """Stream NDJSON `{mode, text}` prompts to this member's `turn_events` plugin.
 
         Mounted at `GET /inputs` on `self.tool_mcp`. Rejects duplicate connections with HTTP 409,
-        holds ordinary `"queue"` messages until `self.active_turn is None` (so manual foreground
-        turns finish uninterrupted), and calls `disconnect()` when the stream closes.
+        binds a unique `stream_token` so a closing prior stream after `reconnect()` cannot clobber
+        a newly attached stream, holds ordinary `"queue"` messages until `self.active_turn is None`
+        (so manual foreground turns finish uninterrupted), and calls `disconnect(stream_token)` on
+        exit.
         """
-        if self.connected:
+        if self.active_input_stream is not None:
             return Response(status_code=409)
-        self.connected = True
+        stream_token = object()
+        self.active_input_stream = stream_token
 
         async def inputs() -> AsyncIterator[bytes]:
             try:
                 async with self.changed:
                     self.changed.notify_all()
-                while self.connected:
+                while self.active_input_stream is stream_token:
                     async with self.changed:
                         await self.changed.wait_for(
                             lambda: (
-                                not self.connected
+                                self.active_input_stream is not stream_token
                                 or (
                                     not self.awaiting_start
                                     and (self.steers or (self.active_turn is None and self.queue))
                                 )
                             )
                         )
-                        if not self.connected:
+                        if self.active_input_stream is not stream_token:
                             return
                         mode, messages = (
                             ("steer", self.steers) if self.steers else ("queue", self.queue)
                         )
                         self.awaiting_start = True
+                        self.awaiting_start_deadline = (
+                            time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
+                        )
+                        self.changed.notify_all()
                         line = json.dumps({"mode": mode, "text": messages.popleft()}) + "\n"
                     yield line.encode()
             finally:
-                await self.disconnect()
+                await self.disconnect(stream_token)
 
         return StreamingResponse(inputs(), media_type="application/x-ndjson")
 
@@ -439,7 +474,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 self.active_turn = event["turnId"]
                 if event["workflow"]:
                     self.workflow_turn = self.active_turn
+                    self.last_prompt_accepted = True
                     self.awaiting_start = False
+                    self.awaiting_start_deadline = None
             elif kind == "complete":
                 turn = event["turnId"]
                 if self.active_turn == turn:
@@ -451,16 +488,24 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             elif kind == "failed":
                 self.failure = event["error"]
                 self.awaiting_start = False
+                self.awaiting_start_deadline = None
             self.changed.notify_all()
         return Response(status_code=200)
 
-    async def disconnect(self) -> None:
-        """Mark the plugin stream disconnected, clear pending queues, and wake all turn waiters."""
+    async def disconnect(self, stream_token: object | None = None) -> None:
+        """Detach the matching plugin stream, clear pending queues, and wake all turn waiters.
+
+        When `stream_token` is supplied by `open_inputs`, leaves state untouched if a newer
+        reconnected stream has already replaced it.
+        """
         async with self.changed:
-            self.connected = False
+            if stream_token is not None and self.active_input_stream is not stream_token:
+                return
+            self.active_input_stream = None
             self.queue.clear()
             self.steers.clear()
             self.awaiting_start = False
+            self.awaiting_start_deadline = None
             self.active_turn = self.workflow_turn = None
             self.changed.notify_all()
 

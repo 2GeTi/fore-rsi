@@ -96,18 +96,22 @@ prose in each language.
 
 ## Validation, Testing, and Two-Pass Review
 
-Follow [docs/ci-cd.md](docs/ci-cd.md) for testing and CI/CD discipline: verify only real end-to-end user paths and
-stateful critical-component boundaries (`fore-rsi` CLI/terminal session lifecycle, `WorkflowRunner` + loopback MCP +
-`ExplorationPool` + `report.md` + `Work progress`, and `terminal/` cross-process contracts). Never invoke paid external
-LLM APIs in automated tests or CI, never add micro-unit tests for getters, field forwarding, or internal helpers, never
-mock runtime/store boundaries, and do not add permanent CI jobs, matrices, or merge gates without maintainer review.
+Follow [docs/ci-cd.md](docs/ci-cd.md) for testing and CI/CD discipline: keep verification coarse-grained, necessary, and
+concise. Compare sibling workflows and verification targets in the repository/monorepo before designing new automation.
+Verify one unified end-to-end session lifecycle (`fore-rsi` CLI, `fore-rsi-terminal` workspace, loopback MCP,
+`ExplorationPool`, `report.md`, `Work progress`, and teardown) rather than splitting into multiple synthetic sessions or
+preflight file/symbol-existence checks. Keep routine CI on a single Linux job reusing warm caches (reserving multi-OS
+matrices for release CD), never invoke paid external LLM APIs in automated tests or CI, never add micro-unit tests or
+mocks, and do not add permanent CI jobs, matrices, or merge gates without maintainer review.
 
 Before reporting completion or committing, perform two full review passes over the final diff:
 
 1. Functional pass: Trace end-to-end startup, concurrency, cancellation, error handling, session cleanup, and
    producer-consumer contracts across Python, MCP tools, terminal panes, and documentation.
-2. Maintainability pass: Check ownership boundaries, API minimalism, naming, docstrings, link accuracy, bilingual
-   alignment, and repository hygiene.
+2. Structural deletion and maintainability pass: Challenge unit and job counts first—collapse redundant workflows, CI
+   jobs, stages, synthetic test sessions, or shell wrappers into the smallest cohesive implementation, eliminate paid
+   API or unnecessary matrix spend, and check ownership boundaries, API minimalism, naming, docstrings, link accuracy,
+   bilingual alignment, and repository hygiene.
 
 Run the checks covering your changes and report the actual results:
 

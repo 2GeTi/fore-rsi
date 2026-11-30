@@ -59,6 +59,7 @@ class AgentRuntime(ABC):
     `Workgroup`. Construction binds configuration, identity, and an in-memory `MCPServer`
     without spawning processes; `start()` acquires all live execution resources, and `close()`
     releases the pane and tool route while preserving saved conversation transcripts on disk.
+    `close()` is final: a closed runtime never starts or reconnects again.
     """
 
     harness_name: ClassVar[str]
@@ -93,10 +94,15 @@ class AgentRuntime(ABC):
         self.tool_mcp = create_tool_mcp(self.tools)
         self.harness_directory = workflow_directory / "harnesses" / self.harness_name
         self.pane_id: str | None = None
+        self.workspace_id: str | None = None
+        self.is_entry_pane = False
+        self.system_prompt_text: str | None = None
         self.message_lock = asyncio.Lock()
         self.pane_state_lock = asyncio.Lock()
         self.lifecycle = asyncio.Lock()
         self.failed_pane_id: str | None = None
+        self.last_prompt_accepted = True
+        self.closed = False
 
     # -------------------------------------------------------------------------
     # Core workflow lifecycle (startup, turn dispatch, settlement, teardown)
@@ -115,8 +121,36 @@ class AgentRuntime(ABC):
         """Open this member's native conversation, launch its pane, and wait until dispatch-ready.
 
         Called by `AgentScheduler.create_agent` once a role/model slot is granted. Serialized by
-        `self.lifecycle`; if any stage raises or is cancelled, `rollback_failed_start` tears down
-        protocol connections, newly created panes, and published MCP routes before re-raising.
+        `self.lifecycle`; refuses to run after `close()`. See `open_runtime` for the stages and
+        the rollback contract.
+        """
+        async with self.lifecycle:
+            if self.closed:
+                raise RuntimeError("This runtime was closed and cannot start again.")
+            await self.open_runtime(
+                workspace_id,
+                initial_state=initial_state,
+                is_entry=is_entry,
+                focus_pane=focus_pane,
+                system_prompt=system_prompt,
+                fork_source=fork_source,
+            )
+
+    async def open_runtime(
+        self,
+        workspace_id: str,
+        *,
+        initial_state: str,
+        is_entry: bool,
+        focus_pane: bool | None,
+        system_prompt: str | None,
+        fork_source: Self | RuntimeForkSource | None,
+    ) -> None:
+        """Acquire the MCP route, native conversation, and pane while `self.lifecycle` is held.
+
+        Called by `start()` and `reconnect()`. If any stage raises or is cancelled,
+        `rollback_failed_start` tears down protocol connections, newly created panes, and
+        published MCP routes before re-raising.
 
         Startup sequence:
             remove_failed_pane & ensure_installed
@@ -129,68 +163,71 @@ class AgentRuntime(ABC):
                 --> wait_for_terminal_ready --> wait_for_dispatch_ready --> READY
                     (on any BaseException --> rollback_failed_start --> re-raise)
         """
-        async with self.lifecycle:
-            if self.terminal_id is not None:
-                raise RuntimeError("This runtime already controls a terminal.")
-            if isinstance(fork_source, RuntimeForkSource):
-                if fork_source.harness_name != self.harness_name:
-                    raise TypeError("A conversation can only be forked by the same harness.")
-                if fork_source.workflow_directory.resolve() != self.workflow_directory.resolve():
-                    raise ValueError("A fork snapshot must belong to the same workflow.")
-            elif fork_source is not None:
-                if type(fork_source) is not type(self):
-                    raise TypeError("A conversation can only be forked by the same harness.")
-                if fork_source.lifecycle.locked() or fork_source.terminal_id is not None:
-                    raise RuntimeError("A fork source must be an immutable snapshot or a closed session.")
+        if self.terminal_id is not None:
+            raise RuntimeError("This runtime already controls a terminal.")
+        self.workspace_id = workspace_id
+        self.is_entry_pane = is_entry
+        if system_prompt is not None:
+            self.system_prompt_text = system_prompt
+        if isinstance(fork_source, RuntimeForkSource):
+            if fork_source.harness_name != self.harness_name:
+                raise TypeError("A conversation can only be forked by the same harness.")
+            if fork_source.workflow_directory.resolve() != self.workflow_directory.resolve():
+                raise ValueError("A fork snapshot must belong to the same workflow.")
+        elif fork_source is not None:
+            if type(fork_source) is not type(self):
+                raise TypeError("A conversation can only be forked by the same harness.")
+            if fork_source.lifecycle.locked() or fork_source.terminal_id is not None:
+                raise RuntimeError("A fork source must be an immutable snapshot or a closed session.")
 
-            # Step 1: Remove any pane left by an aborted startup and resolve the CLI binary.
-            await self.remove_failed_pane()
-            executable = await self.ensure_installed()
+        # Step 1: Remove any pane left by an aborted startup and resolve the CLI binary.
+        await self.remove_failed_pane()
+        executable = await self.ensure_installed()
 
+        try:
+            # Step 2: Expose this member's MCP tools on loopback and write its `.mcp-url` file.
+            await self.tool_mcp_host.publish(
+                self.tool_mcp,
+                address_file=self.get_agent_file_path(".mcp-url"),
+            )
+
+            # Step 3: Initialize or resume the conversation, or branch from a settled fork seed.
+            if fork_source is None:
+                await self.open_conversation()
+            else:
+                await self.fork_from(fork_source)
+
+            # Step 4: Build the replayable CLI command and claim the terminal pane under a
+            # cancellation shield so `pane_id` and `terminal_id` are bound atomically.
+            command = self.build_launch_command(executable, system_prompt=self.system_prompt_text)
+            claim = asyncio.create_task(
+                self.launch_agent_pane(workspace_id, command, initial_state, is_entry)
+            )
             try:
-                # Step 2: Expose this member's MCP tools on loopback and write its `.mcp-url` file.
-                await self.tool_mcp_host.publish(
-                    self.tool_mcp,
-                    address_file=self.get_agent_file_path(".mcp-url"),
-                )
-
-                # Step 3: Initialize or resume the conversation, or branch from a settled fork seed.
-                if fork_source is None:
-                    await self.open_conversation()
-                else:
-                    await self.fork_from(fork_source)
-
-                # Step 4: Build the replayable CLI command and claim the terminal pane under a
-                # cancellation shield so `pane_id` and `terminal_id` are bound atomically.
-                command = self.build_launch_command(executable, system_prompt=system_prompt)
-                claim = asyncio.create_task(
-                    self.launch_agent_pane(workspace_id, command, initial_state, is_entry)
-                )
+                pane = await asyncio.shield(claim)
+            except asyncio.CancelledError as cancellation:
                 try:
-                    pane = await asyncio.shield(claim)
-                except asyncio.CancelledError as cancellation:
-                    try:
-                        await claim
-                    except Exception as error:
-                        raise cancellation from error
-                    raise
-
-                # Step 5: Focus the entry pane before waiting so workspace-trust or hook-review
-                # dialogs are immediately visible to the human operator.
-                if focus_pane if focus_pane is not None else is_entry:
-                    await run_terminal(
-                        ["agent", "focus", pane["terminal_id"]],
-                        self.terminal_session_name,
-                        capture_output=True,
-                    )
-
-                # Step 6: Wait for both the native CLI pane and the workflow input channel.
-                agent = await self.wait_for_terminal_ready(pane, is_entry=is_entry)
-                await self.wait_for_dispatch_ready(agent)
-                self.failed_pane_id = None
-            except BaseException as error:
-                await self.rollback_failed_start(error)
+                    await claim
+                except Exception as error:
+                    raise cancellation from error
                 raise
+
+            # Step 5: Focus the entry pane before waiting so workspace-trust or hook-review
+            # dialogs are immediately visible to the human operator.
+            if focus_pane if focus_pane is not None else is_entry:
+                await run_terminal(
+                    ["agent", "focus", pane["terminal_id"]],
+                    self.terminal_session_name,
+                    capture_output=True,
+                )
+
+            # Step 6: Wait for both the native CLI pane and the workflow input channel.
+            agent = await self.wait_for_terminal_ready(pane, is_entry=is_entry)
+            await self.wait_for_dispatch_ready(agent)
+            self.failed_pane_id = None
+        except BaseException:
+            await self.rollback_failed_start()
+            raise
 
     async def wait_for_operator_turn(self) -> None:
         """Wait for any human-submitted turn to settle before arming the next workflow step.
@@ -240,20 +277,54 @@ class AgentRuntime(ABC):
         """Stop the running agent process and unpublish its MCP route while keeping saved transcripts.
 
         Called by `BaseAgent.close` during workgroup teardown or session shutdown (`fast=True`).
-        Acquires both `self.lifecycle` and `self.message_lock` so no concurrent prompt dispatch can
-        race teardown, and always unpublishes `self.tool_mcp` even if stopping the pane fails.
+        Acquires both `self.lifecycle` and `self.message_lock` so no concurrent prompt dispatch or
+        `reconnect()` can race teardown, and latches `self.closed` so neither can reopen the
+        member afterwards.
         """
         async with self.lifecycle, self.message_lock:
-            try:
-                await self.remove_failed_pane()
-                await self.stop_agent_runtime(fast=fast)
-                self.pane_id = self.terminal_id = None
-            finally:
-                await self.tool_mcp_host.unpublish(self.tool_mcp)
+            self.closed = True
+            await self.release_runtime(fast=fast)
 
     def has_saved_conversation(self) -> bool:
         """Return whether this `(workgroup_name, agent_name)` already owns a persisted conversation."""
         return False
+
+    async def is_healthy(self) -> bool:
+        """Return whether this member's terminal pane and control transport are still live."""
+        try:
+            return await self.get_agent() is not None
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            return False
+
+    async def reconnect(self, *, initial_state: str) -> bool:
+        """Restart a disconnected member runtime in place when a saved conversation exists.
+
+        Called by `BaseAgent` during transient network/process recovery. Teardown and reopen run
+        under one `self.lifecycle` acquisition, so a concurrent `close()` either waits for the
+        restart and then tears it down, or wins first and makes this call raise. Reopens the
+        persisted conversation inside `self.workspace_id` without stealing focus. Returns `True`
+        if reconnected, or `False` when the member has nothing saved to reopen.
+
+        Restart flow:
+            lifecycle --> closed? raise --> no workspace or saved conversation? return False
+                      --> [message_lock] release_runtime(fast=True) --> open_runtime(...) --> True
+        """
+        async with self.lifecycle:
+            if self.closed:
+                raise RuntimeError("This runtime was closed and cannot reconnect.")
+            if self.workspace_id is None or not self.has_saved_conversation():
+                return False
+            async with self.message_lock:
+                await self.release_runtime(fast=True)
+            await self.open_runtime(
+                self.workspace_id,
+                initial_state=initial_state,
+                is_entry=self.is_entry_pane,
+                focus_pane=False,
+                system_prompt=self.system_prompt_text,
+                fork_source=None,
+            )
+            return True
 
     @classmethod
     def has_fork_snapshot(cls, workflow_directory: Path, identifier: str) -> bool:
@@ -315,7 +386,7 @@ class AgentRuntime(ABC):
     async def ensure_installed(cls) -> Path:
         """Locate the backend's native CLI executable, installing it if missing.
 
-        Called during pre-session setup (`sessions.host`) and inside `start()`. Returns an
+        Called during pre-session setup (`sessions.host`) and inside `open_runtime()`. Returns an
         absolute `Path` to the executable launcher.
         """
         ...
@@ -333,7 +404,7 @@ class AgentRuntime(ABC):
     async def open_conversation(self) -> None:
         """Prepare a fresh or resumed native conversation before launching the member's pane.
 
-        Called by `start()` when `fork_source is None` while `self.lifecycle` is held and MCP tools
+        Called by `open_runtime()` when `fork_source is None` while `self.lifecycle` is held and MCP tools
         are already published. Backends that open conversations directly via CLI flags may leave
         this as a no-op.
         """
@@ -351,7 +422,7 @@ class AgentRuntime(ABC):
     async def fork_from(self, seed: Self | RuntimeForkSource) -> None:
         """Branch an independent child conversation from a snapshot or closed `seed` of the same harness.
 
-        Called by `start()` when `fork_source` is provided while `self.lifecycle` is held and the
+        Called by `open_runtime()` when `fork_source` is provided while `self.lifecycle` is held and the
         child's own MCP tools are published. Implementations must preserve `seed`'s transcript
         untouched and bind the child to its own conversation ID and tool endpoint.
         """
@@ -366,7 +437,7 @@ class AgentRuntime(ABC):
     ) -> list[str]:
         """Return the replayable argv command line used by the terminal server to run this pane.
 
-        Called by `start()` after conversation preparation. Because the terminal server replays
+        Called by `open_runtime()` after conversation preparation. Because the terminal server replays
         this command if a pane is restarted, arguments must reference stable discovery files rather
         than ephemeral ports or single-use fork flags.
         """
@@ -382,15 +453,16 @@ class AgentRuntime(ABC):
     async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:
         """Wait until the backend's private workflow input channel is connected and bound.
 
-        Called at the end of `start()` after `wait_for_terminal_ready()` confirms the TUI is live.
+        Called at the end of `open_runtime()` after `wait_for_terminal_ready()` confirms the TUI is live.
         """
 
     async def stop_agent_runtime(self, *, fast: bool = False) -> None:
         """Exit the live CLI in this member's pane without submitting any buffered operator draft.
 
-        Called by `close()` and `rollback_failed_start()`. During whole-workflow shutdown (`fast=True`),
+        Called by `release_runtime()` and `rollback_failed_start()`. During shutdown (`fast=True`),
         bounds the graceful `Ctrl+C` wait to 1.5 seconds and removes the pane immediately if a running
-        tool call prevents the CLI from exiting promptly.
+        tool call prevents the CLI from exiting promptly. Backends that own a protocol process or
+        private endpoint outside the pane extend this hook to release it.
         """
         agent = await self.get_agent()
         if agent is None:
@@ -454,7 +526,7 @@ class AgentRuntime(ABC):
     ) -> PaneLocation:
         """Ensure the member's terminal pane and start its CLI process as one shielded unit.
 
-        Called by `start()` inside `asyncio.shield` so `self.pane_id`, `self.terminal_id`, and
+        Called by `open_runtime()` inside `asyncio.shield` so `self.pane_id`, `self.terminal_id`, and
         `self.failed_pane_id` stay synchronized with the terminal server if cancelled mid-flight.
         """
         pane = await self.get_pane(workspace_id, command, initial_state=initial_state)
@@ -578,7 +650,7 @@ class AgentRuntime(ABC):
         return None
 
     async def remove_failed_pane(self) -> None:
-        """Remove a newly created terminal pane left behind by an incomplete `start()` attempt."""
+        """Remove a newly created terminal pane left behind by an incomplete `open_runtime()` attempt."""
         if self.failed_pane_id is not None:
             await run_terminal(
                 ["pane", "remove", "--key", self.pane_key, "--terminal-id", self.failed_pane_id],
@@ -587,12 +659,26 @@ class AgentRuntime(ABC):
             )
             self.failed_pane_id = None
 
-    async def rollback_failed_start(self, error: BaseException) -> None:
-        """Tear down partial runtime state, failed panes, and MCP routes after `start()` fails.
+    async def release_runtime(self, *, fast: bool) -> None:
+        """Stop the native CLI and its pane, then always unpublish this member's MCP route.
+
+        Called by `close()` and `reconnect()` while they hold `self.lifecycle` and
+        `self.message_lock`. Clears `pane_id` / `terminal_id` only after the CLI stopped.
+        """
+        try:
+            await self.remove_failed_pane()
+            await self.stop_agent_runtime(fast=fast)
+            self.pane_id = self.terminal_id = None
+        finally:
+            await self.tool_mcp_host.unpublish(self.tool_mcp)
+
+    async def rollback_failed_start(self) -> None:
+        """Tear down partial runtime state, failed panes, and MCP routes after `open_runtime` fails.
 
         Executes cleanup in reverse acquisition order: stops any partially opened agent runtime or
         protocol connection, removes any newly created pane, unpublishes the MCP route, and clears
-        `pane_id` / `terminal_id`. Chains any cleanup exception onto `error`.
+        `pane_id` / `terminal_id`. The caller re-raises the original startup error; a secondary
+        cleanup failure is logged rather than replacing it.
         """
         try:
             async with AsyncExitStack() as rollback:
@@ -600,7 +686,11 @@ class AgentRuntime(ABC):
                 rollback.push_async_callback(self.remove_failed_pane)
                 # A backend protocol connection can already exist even when pane creation fails.
                 await self.stop_agent_runtime()
-        except Exception as cleanup_error:
-            raise error from cleanup_error
+        except Exception as cleanup_error:  # noqa: BLE001 -- preserve the original startup error.
+            logger.opt(exception=cleanup_error).warning(
+                "Could not fully roll back {} after a failed start: {}",
+                self.agent_name,
+                cleanup_error,
+            )
         finally:
             self.pane_id = self.terminal_id = None

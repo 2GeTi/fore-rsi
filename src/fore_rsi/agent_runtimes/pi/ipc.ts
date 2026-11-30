@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 // Expose the interactive Pi session's state and message delivery through local IPC.
-import { chmodSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { dirname } from "node:path";
 import {
   DEFAULT_COMPACTION_SETTINGS,
   getAgentDir,
@@ -25,12 +26,12 @@ type MessageRequest = {
 export default function serveIpc(pi: ExtensionAPI): void {
   const socketFlag = "fore-rsi-ipc-socket";
   const portFlag = "fore-rsi-ipc-port";
-  const tokenFlag = "fore-rsi-ipc-token";
+  const tokenFileFlag = "fore-rsi-ipc-token-file";
   const windowFlag = "fore-rsi-context-window";
   const compactPercentFlag = "fore-rsi-auto-compact-percent";
   pi.registerFlag(socketFlag, { type: "string", description: "Private IPC socket for this workflow member" });
   pi.registerFlag(portFlag, { type: "string", description: "Private IPC port for this workflow member" });
-  pi.registerFlag(tokenFlag, { type: "string", description: "Private IPC token for this workflow member" });
+  pi.registerFlag(tokenFileFlag, { type: "string", description: "File containing this member's private IPC token" });
   pi.registerFlag(windowFlag, { type: "string", description: "Workflow context window target in tokens" });
   pi.registerFlag(compactPercentFlag, { type: "string", description: "Workflow compaction threshold as a percentage" });
 
@@ -46,6 +47,8 @@ export default function serveIpc(pi: ExtensionAPI): void {
   let settledSequence = 0;
   let settling = false;
   let aborted = false;
+  let lastRunError: string | undefined;
+  let settledError: string | undefined;
   let inputRequired: string | undefined;
   const settledWaiters = new Map<ServerResponse, number>();
 
@@ -72,7 +75,13 @@ export default function serveIpc(pi: ExtensionAPI): void {
 
   function finishWait(response: ServerResponse, problem?: string): void {
     acknowledgeStart(response);
-    response.end(JSON.stringify(problem === undefined ? { settled_seq: settledSequence, aborted } : { input_required: problem }));
+    response.end(
+      JSON.stringify(
+        problem === undefined
+          ? { settled_seq: settledSequence, aborted, ...(settledError ? { error: settledError } : {}) }
+          : { input_required: problem },
+      ),
+    );
   }
 
   function notifyWaiters(problem?: string): void {
@@ -84,7 +93,15 @@ export default function serveIpc(pi: ExtensionAPI): void {
   }
 
   pi.on("agent_start", () => {
+    lastRunError = undefined;
     for (const response of settledWaiters.keys()) acknowledgeStart(response);
+  });
+  pi.on("message_end", ({ message }) => {
+    if (message.role === "assistant") {
+      lastRunError = message.stopReason === "error"
+        ? (message.errorMessage || "Pi assistant request failed.")
+        : undefined;
+    }
   });
   pi.on("session_before_compact", (_event, context) => {
     // Do not retry a native attempt against the same context, even if it failed or was cancelled.
@@ -95,13 +112,14 @@ export default function serveIpc(pi: ExtensionAPI): void {
     try {
       const percent = pi.getFlag(compactPercentFlag);
       // Wait before publishing settlement so workflow prompts do not race Pi's compaction.
-      if (!event.aborted && typeof percent === "string" && lastCompactionAttempt !== context.sessionManager.getLeafId()) {
+      if (!event.aborted && !lastRunError && typeof percent === "string" && lastCompactionAttempt !== context.sessionManager.getLeafId()) {
         await compactAtTarget(pi, context, Number(percent));
       }
     } finally {
       settledSequence++;
       settling = false;
       aborted = event.aborted;
+      settledError = lastRunError;
       notifyWaiters();
     }
   });
@@ -115,12 +133,15 @@ export default function serveIpc(pi: ExtensionAPI): void {
     if (context.mode !== "tui") return;
     const configuredSocket = pi.getFlag(socketFlag);
     const configuredPort = pi.getFlag(portFlag);
-    const configuredToken = pi.getFlag(tokenFlag);
+    const configuredTokenFile = pi.getFlag(tokenFileFlag);
     const port = typeof configuredPort === "string" ? Number.parseInt(configuredPort, 10) : undefined;
     if (
-      typeof configuredToken !== "string" ||
+      typeof configuredTokenFile !== "string" ||
       (typeof configuredSocket !== "string" && !Number.isInteger(port))
     ) return;
+    const configuredToken = readIpcToken(configuredTokenFile);
+    if (!configuredToken) return;
+    if (typeof configuredSocket === "string" && !existsSync(dirname(configuredSocket))) return;
 
     if (server) {
       const prior = server;
@@ -226,6 +247,19 @@ async function readMessageRequest(request: IncomingMessage): Promise<MessageRequ
     throw new Error("message requests require non-empty message and queue or steer mode");
   }
   return { message: value.message, mode: value.mode };
+}
+
+function readIpcToken(tokenFile: string): string | undefined {
+  try {
+    const token = readFileSync(tokenFile, "utf8").trim();
+    return token.length > 0 ? token : undefined;
+  } catch (error) {
+    // A native pane reopened after its workflow stopped has no live IPC token file.
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+      return undefined;
+    }
+    throw error;
+  }
 }
 
 function sendJson(response: ServerResponse, status: number, value: object): void {

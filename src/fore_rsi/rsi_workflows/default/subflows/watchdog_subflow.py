@@ -13,6 +13,11 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
+from fore_rsi.workflow_runtimes.base_agent import (
+    AgentQuotaExhaustedError,
+    AgentTransientTurnError,
+)
+
 from ..agents.watchdog.agent import WatchdogAgent
 
 if TYPE_CHECKING:
@@ -70,7 +75,15 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                 elif saved_names and not group.saved_agent_names:
                     group.saved_agent_names.update(saved_names)
             if not group.agents:
-                await group.start_members(workflow, (WatchdogAgent,), workspace_id=workspace_id)
+                try:
+                    await group.start_members(workflow, (WatchdogAgent,), workspace_id=workspace_id)
+                except AgentQuotaExhaustedError:
+                    workflow.shutting_down = True
+                    raise
+                except AgentTransientTurnError as error:
+                    logger.warning("Watchdog startup deferred after transient error: {}", error)
+                    last_review_at = loop.time()
+                    continue
                 watchdog = group.member(WatchdogAgent)
                 if workflow.checkpoint.watchdog is not None:
                     watchdog.review_number = max(
@@ -94,7 +107,16 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
 
             # Stage 4: Run one scheduled review turn and log if attempts exhausted without a report.
             watchdog = group.member(WatchdogAgent)
-            ok = await watchdog.review_progress(revision)
+            try:
+                ok = await watchdog.review_progress(revision)
+            except AgentQuotaExhaustedError:
+                workflow.shutting_down = True
+                raise
+            except AgentTransientTurnError as error:
+                logger.warning("Watchdog review interrupted by transient error: {}", error)
+                await group.close_members()
+                last_review_at = loop.time()
+                continue
             workflow.save_checkpoint()
             if not ok:
                 logger.warning(

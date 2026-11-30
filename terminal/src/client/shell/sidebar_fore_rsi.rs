@@ -101,15 +101,23 @@ pub(in crate::client::shell) fn has_workflow_agent_panes(snapshot: &ClientShellS
     })
 }
 
-/// Return whether any workflow-managed agent pane is actively running (not in standby `paused`).
+/// Return whether any workflow-managed pane owns a live agent in an active execution state.
 pub(in crate::client::shell) fn has_active_workflow_agents(snapshot: &ClientShellSnapshot) -> bool {
     snapshot.panes.iter().any(|pane| {
-        (token(&pane.tokens, GROUP_TOKEN).is_some() || token(&pane.tokens, MEMBER_TOKEN).is_some())
-            && token(&pane.tokens, AGENT_STATE_METADATA_KEY) != Some("paused")
-    }) || snapshot.agents.iter().any(|agent| {
-        (token(&agent.tokens, GROUP_TOKEN).is_some()
-            || token(&agent.tokens, MEMBER_TOKEN).is_some())
-            && token(&agent.tokens, AGENT_STATE_METADATA_KEY) != Some("paused")
+        let Some(agent) = snapshot
+            .agents
+            .iter()
+            .find(|agent| agent.pane_id == pane.pane_id)
+        else {
+            return false;
+        };
+        let is_workflow_member = token(&pane.tokens, GROUP_TOKEN).is_some()
+            || token(&pane.tokens, MEMBER_TOKEN).is_some()
+            || token(&agent.tokens, GROUP_TOKEN).is_some()
+            || token(&agent.tokens, MEMBER_TOKEN).is_some();
+        let state = token(&pane.tokens, AGENT_STATE_METADATA_KEY)
+            .or_else(|| token(&agent.tokens, AGENT_STATE_METADATA_KEY));
+        is_workflow_member && matches!(state, Some("queued" | "running" | "sleeping" | "pausing"))
     })
 }
 

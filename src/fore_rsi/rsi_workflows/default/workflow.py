@@ -9,14 +9,25 @@ and keeps `<session>/report.md` synchronized with live and terminal pool updates
 """
 
 import asyncio
+import sqlite3
 from pathlib import Path
+from time import monotonic
 from typing import ClassVar, Literal
+
+from loguru import logger
 
 from fore_rsi.config import WorkflowConfig
 from fore_rsi.reporting import BASELINE_ID
 from fore_rsi.reporting.task_report import write_task_report
 from fore_rsi.utils.terminal import run_terminal
-from fore_rsi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from fore_rsi.workflow_runtimes.base_agent import (
+    TURN_RUNTIME_EXCEPTIONS,
+    AgentQuotaExhaustedError,
+    AgentState,
+    AgentTransientTurnError,
+    BaseAgent,
+    first_recoverable_fault,
+)
 from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
 from fore_rsi.workflow_runtimes.exploration_pool import ExplorationPool
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
@@ -50,6 +61,7 @@ class DefaultWorkflow(BaseWorkflow):
     """
 
     workflow_name = "default"
+    supports_standby = True
 
     exploration_roles = (ExplorerAgent, CheckerAgent)
     agent_roles: ClassVar[dict[str, type[BaseAgent]]] = {
@@ -65,6 +77,9 @@ class DefaultWorkflow(BaseWorkflow):
         self.checkpoint = DefaultWorkflowCheckpoint()
         self.subflows_restored = True
         self.active_gate = asyncio.Event()
+        self.was_activated = False
+        self.stop_requested = asyncio.Event()
+        self.operator_pause_reason: str | None = None
         self.can_clear_task_stop = False
         self.force_search_slots = False
         self.coordinator: CoordinatorAgent | None = None
@@ -76,11 +91,21 @@ class DefaultWorkflow(BaseWorkflow):
 
     async def run(self, workspace_id: str) -> WorkflowState:
         """Execute `BaseWorkflow.run` and write the final `report.md` snapshot after all agents close."""
+        paused_by_fault = False
         try:
-            return await super().run(workspace_id)
+            try:
+                return await super().run(workspace_id)
+            except* (AgentQuotaExhaustedError, AgentTransientTurnError) as faults:
+                first_fault = faults.exceptions[0]
+                if not self.stop_reason:
+                    self.stop_reason = str(first_fault)
+                logger.error("Workflow paused on runtime/quota fault: {}", first_fault)
+                paused_by_fault = True
         finally:
-            if self.report_outcome is not None:
+            if self.report_outcome is not None and self.task.current_task is not None:
                 await self.publish_task_report(outcome=self.report_outcome)
+        assert paused_by_fault
+        return WorkflowState.STOPPED
 
     async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
         """Supervise Coordinator task intake, standby/resume activation, and team subflows.
@@ -97,7 +122,6 @@ class DefaultWorkflow(BaseWorkflow):
                     `Watchdog`, `relay_task_revisions`, and `publish_task_reports`
                 --> [finally] pause clock, cancel workers, and `finalize_progress`
         """
-        (self.session_directory / WorkflowConfig.RESUME_REQUEST_NAME).unlink(missing_ok=True)
         self.exploration = ExplorationSubflow(self, workspace_id)
         self.experiments = ExperimentSubflow(self, workspace_id)
         self.subflows_restored = not self.resume
@@ -128,51 +152,83 @@ class DefaultWorkflow(BaseWorkflow):
         if self.resume:
             coordinator.add_to_inbox(self.build_resume_notice(needs_operator_update))
 
+        operator_stop_waiter = self.subflow_tasks.create_task(self.stop_requested.wait())
         workers: list[asyncio.Task[object]] = [
+            operator_stop_waiter,
             self.subflow_tasks.create_task(self.watch_resume_requests()),
             self.subflow_tasks.create_task(coordinator.receive_task()),
         ]
         completed = False
+        paused_by_fault = False
         try:
             if not self.standby and not needs_operator_update:
                 await self.activate_from_coordinator()
             await self.wait_until_active()
-            self.ensure_subflows_restored()
+            if not self.stop_requested.is_set():
+                self.ensure_subflows_restored()
 
-            self.task.start_clock()
-            task_stop_waiter = self.subflow_tasks.create_task(self.task.wait_for_stop())
-            workers.append(task_stop_waiter)
-
-            # Stage 2: Start team subflows once revision 1 (or the resumed revision) is active.
-            start_revision = await self.task.wait_for_revision()
-            if start_revision is not None:
                 self.task.start_clock()
-                workers.extend((
-                    self.subflow_tasks.create_task(self.relay_task_revisions(start_revision)),
-                    self.subflow_tasks.create_task(self.experiments.run()),
-                    self.subflow_tasks.create_task(run_watchdog_subflow(self, workspace_id)),
-                    self.subflow_tasks.create_task(self.publish_task_reports()),
-                ))
-                exploration = self.subflow_tasks.create_task(self.exploration.run())
-                workers.append(exploration)
-                await asyncio.wait((exploration, task_stop_waiter), return_when=asyncio.FIRST_COMPLETED)
-                if not self.task.should_stop:
-                    exploration.result()
-                    completed = True
-        except BaseException:
+                task_stop_waiter = self.subflow_tasks.create_task(self.task.wait_for_stop())
+                workers.append(task_stop_waiter)
+
+                # Stage 2: Start team subflows once revision 1 (or the resumed revision) is active.
+                start_revision = await self.task.wait_for_revision()
+                if start_revision is not None and not self.stop_requested.is_set():
+                    self.task.start_clock()
+                    workers.extend((
+                        self.subflow_tasks.create_task(self.relay_task_revisions(start_revision)),
+                        self.subflow_tasks.create_task(self.experiments.run()),
+                        self.subflow_tasks.create_task(run_watchdog_subflow(self, workspace_id)),
+                        self.subflow_tasks.create_task(self.publish_task_reports()),
+                    ))
+                    exploration = self.subflow_tasks.create_task(self.exploration.run())
+                    workers.append(exploration)
+                    await asyncio.wait(
+                        (exploration, task_stop_waiter, operator_stop_waiter),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not self.task.should_stop and not self.stop_requested.is_set():
+                        exploration.result()
+                        completed = True
+        except BaseException as error:
             self.shutting_down = True
-            raise
+            if (fault := first_recoverable_fault(error)) is not None:
+                paused_by_fault = True
+                self.stop_reason = str(fault)
+                self.operator_pause_reason = (
+                    f"{fault} Run `fore-rsi resume` after resolving the issue to continue."
+                )
+                logger.error("Workflow paused on recoverable fault: {}", fault)
+            else:
+                raise
         finally:
             # Stage 3: Pause active clock, close intake, cancel workers, and persist checkpoint / outcome.
+            self.shutting_down = True
             self.task.close_submissions()
-            task_stop = None if completed or not self.active_gate.is_set() else self.task.stop_decision
+            task_stop = None if completed or not self.was_activated else self.task.stop_decision
             for worker in workers:
                 if not worker.done() and not worker.cancelling():
                     worker.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
-            if self.active_gate.is_set():
+            results = await asyncio.gather(*workers, return_exceptions=True)
+            for res in results:
+                if isinstance(res, BaseException) and (fault := first_recoverable_fault(res)) is not None:
+                    paused_by_fault = True
+                    if not self.stop_reason:
+                        self.stop_reason = str(fault)
+                    if not self.operator_pause_reason:
+                        self.operator_pause_reason = (
+                            f"{fault} Run `fore-rsi resume` after resolving the issue to continue."
+                        )
+            if self.was_activated or paused_by_fault:
                 self.finalize_progress(completed=completed, task_stop=task_stop)
-        return WorkflowState.STOPPED if task_stop is not None else None
+            if self.stop_requested.is_set():
+                # Give `ToolMcpHost` time to flush the `stop_workflow` HTTP reply to the Coordinator CLI.
+                await asyncio.sleep(0.25)
+        if not self.was_activated and not paused_by_fault and self.prior_state is not None:
+            return self.prior_state  # type: ignore[return-value]
+        if task_stop is not None or self.stop_requested.is_set() or paused_by_fault:
+            return WorkflowState.STOPPED
+        return None
 
     async def wait_until_active(self) -> None:
         """Block until the workflow transitions out of standby or awaiting-update mode."""
@@ -186,8 +242,14 @@ class DefaultWorkflow(BaseWorkflow):
         if self.resume and self.task.current_task is not None:
             self.experiments.restore_from_checkpoint(self.checkpoint)
             self.exploration.restore_from_checkpoint(self.checkpoint)
-            if self.experiments.experimenter_fork_source is not None and not (
-                self.experiments.team_experiments.keys() - self.experiments.awaiting_cleanup
+            if (
+                self.experiments.experimenter_fork_source is not None
+                and not (
+                    self.experiments.team_experiments.keys()
+                    - self.experiments.awaiting_cleanup
+                )
+                and not self.experiments.interrupted_runs
+                and not self.experiments.running_experiments
             ):
                 self.experiments.resume_team_deferred = True
             else:
@@ -197,41 +259,74 @@ class DefaultWorkflow(BaseWorkflow):
         """Promote a standby or awaiting-update workflow into live `RUNNING` execution."""
         if force_search_slots:
             self.force_search_slots = True
+        self.operator_pause_reason = None
+        self.stop_reason = None
         self.ensure_subflows_restored()
         if self.on_resumed is not None:
             self.on_resumed()
         if self.coordinator is not None and self.coordinator.state == AgentState.PAUSED:
             await self.coordinator.set_state(AgentState.READY)
+        self.was_activated = True
         self.active_gate.set()
         self.save_checkpoint()
 
+    def request_operator_stop(
+        self,
+        reason: str,
+        *,
+        finish_task: bool,
+    ) -> Literal["paused", "finished"]:
+        """Handle `stop_workflow` from the Coordinator by pausing resumably or latching `TaskStop`."""
+        cleaned = reason.strip()
+        if finish_task and self.task.current_task is not None:
+            self.ensure_subflows_restored()
+            self.standby = False
+            self.was_activated = True
+            stop = self.task.record_operator_stop(cleaned)
+            self.stop_reason = stop.reason
+            mode: Literal["paused", "finished"] = "finished"
+        else:
+            if self.was_activated or self.prior_state != WorkflowState.COMPLETED:
+                self.operator_pause_reason = f"Paused by user request: {cleaned}"
+                self.stop_reason = self.operator_pause_reason
+            mode = "paused"
+        self.shutting_down = True
+        self.task.close_submissions()
+        self.stop_requested.set()
+        self.active_gate.set()
+        return mode
+
     async def watch_resume_requests(self) -> None:
-        """Watch `<session>/.resume-request` from `WorkProgressApp` while awaiting activation."""
+        """Watch `<session>/.resume-request` from `WorkProgressApp` or `fore-rsi resume` while in standby.
+
+        When the session can continue automatically, activates team execution immediately; when
+        a completed or stopped task awaits user instructions, unpauses and focuses the Coordinator
+        while keeping standby `prior_state` intact until `activate_from_coordinator` runs.
+        """
         request_file = self.session_directory / WorkflowConfig.RESUME_REQUEST_NAME
         while not self.active_gate.is_set() and not self.shutting_down:
             if request_file.is_file():
-                request_file.unlink(missing_ok=True)
-                can_auto_run = (
-                    (self.task.current_task is not None or self.config.task is not None)
-                    and self.task.recorded_stop is None
-                    and self.prior_state != WorkflowState.COMPLETED
-                )
-                if can_auto_run:
-                    await self.activate_from_coordinator()
-                    return
-                if self.on_resumed is not None:
-                    self.on_resumed()
-                if self.coordinator is not None:
-                    if self.coordinator.state == AgentState.PAUSED:
-                        await self.coordinator.set_state(AgentState.READY)
-                    terminal_id = self.coordinator.agent_runtime.terminal_id
-                    if terminal_id is not None:
-                        await run_terminal(
-                            ["agent", "focus", terminal_id],
-                            self.coordinator.agent_runtime.terminal_session_name,
-                            capture_output=True,
-                        )
-                return
+                try:
+                    can_auto_run = (
+                        (self.task.current_task is not None or self.config.task is not None)
+                        and self.task.recorded_stop is None
+                        and self.prior_state != WorkflowState.COMPLETED
+                    )
+                    if can_auto_run:
+                        await self.activate_from_coordinator()
+                        return
+                    if self.coordinator is not None:
+                        if self.coordinator.state == AgentState.PAUSED:
+                            await self.coordinator.set_state(AgentState.READY)
+                        terminal_id = self.coordinator.agent_runtime.terminal_id
+                        if terminal_id is not None:
+                            await run_terminal(
+                                ["agent", "focus", terminal_id],
+                                self.coordinator.agent_runtime.terminal_session_name,
+                                capture_output=True,
+                            )
+                finally:
+                    request_file.unlink(missing_ok=True)
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
 
     def prepare_resumed_identities(self) -> None:
@@ -270,15 +365,19 @@ class DefaultWorkflow(BaseWorkflow):
                 "the user asks to continue (call `resume_workflow` or `submit_task`)."
             )
         elif needs_operator_update:
+            recorded_stop = self.task.recorded_stop
             reason = (
-                self.task.recorded_stop.reason
-                if self.task.recorded_stop is not None
+                recorded_stop.reason
+                if recorded_stop is not None
                 else "All prior exploration branches finished."
             )
-            mode = (
-                f"Session resumed in interactive mode ({reason}). Wait for the user's instructions, "
-                "then call `submit_task` (or `resume_workflow` / `request_exploration_direction`) to continue."
-            )
+            if recorded_stop is None:
+                next_action = "call `resume_workflow`, `submit_task`, or `request_exploration_direction` to continue."
+            elif recorded_stop.cause == "operator":
+                next_action = "call `resume_workflow` to continue under the current task, or `submit_task` to revise requirements."
+            else:
+                next_action = "call `submit_task` with updated `time_budget` or `stop_conditions` to continue."
+            mode = f"Session resumed in interactive mode ({reason}). Wait for the user's instructions, then {next_action}"
         else:
             mode = "Session resumed; in-flight workgroups and experiments are continuing."
         return (
@@ -287,7 +386,12 @@ class DefaultWorkflow(BaseWorkflow):
         )
 
     def save_checkpoint(self) -> None:
-        """Persist `checkpoint.json` capturing current identities, fork snapshots, and active group stages."""
+        """Persist `checkpoint.json` and the task clock, capturing identities, fork snapshots, and group stages.
+
+        Flushing `task_elapsed.json` at the same cadence bounds how much active runtime a host
+        crash or forced kill can lose before `time_budget` is re-evaluated on resume.
+        """
+        self.task.flush_elapsed()
         if not hasattr(self, "exploration") or not hasattr(self, "experiments"):
             return
         explorer_snapshot = (
@@ -333,8 +437,9 @@ class DefaultWorkflow(BaseWorkflow):
             ExperimenterGroupCheckpoint(
                 workgroup_name=member.workgroup.workgroup_name,
                 experimenter_name=member.agent_name,
+                units=list(held or ()),
             )
-            for member in self.experiments.member_resources
+            for member, held in self.experiments.member_resources.items()
         ]
         seen_wg = {entry.workgroup_name for entry in experimenter_groups}
         for pending in self.experiments.saved_experimenter_groups:
@@ -363,7 +468,11 @@ class DefaultWorkflow(BaseWorkflow):
             previous_quota=self.exploration.previous_quota,
             new_slot_searches=self.exploration.new_slot_searches,
             replacement_searches=self.exploration.replacement_searches,
-            interrupted_experiments=sorted(self.experiments.interrupted_experiments),
+            backfilled_experiments=sorted(
+                self.exploration.backfilled_experiments,
+                key=lambda item_id: (0, int(item_id)) if item_id.isdecimal() else (1, item_id),
+            ),
+            interrupted_runs=self.experiments.snapshot_interrupted_runs(),
             retired_records=retired_records,
         )
         save_checkpoint(self.session_directory, self.checkpoint)
@@ -406,7 +515,9 @@ class DefaultWorkflow(BaseWorkflow):
         """Send a `task_revision` notice to every active agent via live `steer` or turn inbox.
 
         Retained fork seeds are excluded from `agent_scheduler.active_agents` so their
-        shared baseline histories remain untouched.
+        shared baseline histories remain untouched. A steer that cannot reach its agent (control
+        channel lost, or the agent retired while delivery yielded) falls back to the inbox so one
+        unreachable pane never cancels the team's subflows.
         """
         message = (
             f"Task revision {task_revision.revision_number} is available. "
@@ -417,16 +528,31 @@ class DefaultWorkflow(BaseWorkflow):
                 return
             if agent not in self.agent_scheduler.active_agents:
                 continue  # Agent retired while an earlier `send_message` yielded.
+            agent_message = message
+            if steer and isinstance(agent, ExperimenterAgent):
+                agent_message += (
+                    " Do not restart a measurement already issued. If its authorization or limits "
+                    "changed, stop the affected work and report the actual outcome and cleanup status."
+                )
             if steer and agent.state == AgentState.RUNNING:
-                update = message
-                if isinstance(agent, ExperimenterAgent):
-                    update += (
-                        " Do not restart a measurement already issued. If its authorization or limits "
-                        "changed, stop the affected work and report the actual outcome and cleanup status."
+                try:
+                    await agent.send_message(agent_message, mode="steer")
+                except TURN_RUNTIME_EXCEPTIONS as error:
+                    logger.warning(
+                        "Could not steer {} with task revision {}; queued it instead: {}",
+                        agent.get_full_name(),
+                        task_revision.revision_number,
+                        error,
                     )
-                await agent.send_message(update, mode="steer")
+                    agent.add_to_inbox(agent_message)
             elif agent.state not in (AgentState.RETIRED, AgentState.FAILED):
-                agent.add_to_inbox(message)
+                agent.add_to_inbox(agent_message)
+        if steer and hasattr(self, "experiments") and self.experiments.running_experiments:
+            now = monotonic()
+            for run in self.experiments.running_experiments.values():
+                run.next_check_at = min(run.next_check_at, now)
+            self.experiments.tracking_changed.set()
+            self.experiments.dispatch_requested.set()
 
     def finalize_progress(self, *, completed: bool, task_stop: TaskStop | None) -> None:
         """Finalize exploration items on completion/task-stop, or checkpoint resumable state on pause."""
@@ -434,14 +560,17 @@ class DefaultWorkflow(BaseWorkflow):
             return
         if completed:
             self.exploration.group_states.clear()
+            self.experiments.interrupted_runs.clear()
             self.save_checkpoint()
             self.report_outcome = "Exploration finished. No further work was scheduled."
             return
         if task_stop is None:
-            # Session pause (`Ctrl+C` / `fore-rsi stop`): keep in-flight items resumable on disk.
+            # Session pause (`Ctrl+C` / `fore-rsi stop` / Coordinator pause / quota or network pause):
+            # keep in-flight items resumable on disk.
             self.save_checkpoint()
             self.report_outcome = (
-                "Workflow paused before exploration finished. Run `fore-rsi resume` to continue."
+                self.operator_pause_reason
+                or "Workflow paused before exploration finished. Run `fore-rsi resume` to continue."
             )
             return
 
@@ -468,7 +597,12 @@ class DefaultWorkflow(BaseWorkflow):
             await self.report_requested.wait()
 
     async def publish_task_report(self, *, outcome: str | None = None) -> None:
-        """Render `<session>/report.md` and progress charts on a worker thread, shielded from mid-write cancel."""
+        """Render `<session>/report.md` and progress charts on a worker thread, shielded from mid-write cancel.
+
+        Called by `publish_task_reports` on pool updates and by `run` for the final outcome.
+        `report.md` is a projection of `ExplorationPool`, so a rendering failure is logged and
+        retried on the next update instead of cancelling the team's subflows.
+        """
         revision = self.task.current_task
         assert revision is not None
         publication = asyncio.create_task(
@@ -483,5 +617,7 @@ class DefaultWorkflow(BaseWorkflow):
         try:
             await asyncio.shield(publication)
         except asyncio.CancelledError:
-            await publication
+            await asyncio.gather(publication, return_exceptions=True)
             raise
+        except (OSError, sqlite3.Error, RuntimeError, ValueError, ArithmeticError):
+            logger.exception("Could not refresh {}", self.session_directory / "report.md")

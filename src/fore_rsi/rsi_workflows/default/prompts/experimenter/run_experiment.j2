@@ -12,12 +12,15 @@ Direct parents: {{ exploration_item.parent_exploration_ids | tojson }}
 Ancestors: {{ ancestor_ids | tojson }}
 Current resource grant: {{ resource_grant }}
 Team allocations: {{ allocations | tojson }}
+{% if active_experiments %}
+Your active background experiments (keep their devices, ports, services, and logs isolated): {{ active_experiments | tojson }}
+{% endif %}
 {% if comparison_catalog %}
 Canonical comparison keys and `#0` baselines: {{ comparison_catalog | tojson }}
 {% endif %}
 {% if resumed_interrupted %}
 
-A previous measurement of this item was interrupted when the session stopped without tearing down running processes. Before launching commands, inspect your held resources, active processes or services, and existing run logs/artifacts: clean up any lingering processes from the interrupted run, verify the resources are clear, and reuse completed artifacts only if they finished cleanly under the exact approved scope; otherwise run the approved commands from scratch.
+A previous measurement of this item was interrupted when the session stopped without tearing down running processes.{% if interrupted_note %} Last recorded status before shutdown: `{{ interrupted_note }}`.{% endif %} Before launching commands, inspect your held resources, active processes or services, and existing run logs/artifacts: if the approved run is still healthy and running cleanly, resume tracking it with `{{ track_tool }}(exploration_id={{ exploration_item.exploration_id | tojson }}, state="running", ...)`; if it already finished cleanly under the exact approved scope, stop any leftover processes and submit its report; otherwise clean up lingering processes, verify the resources are clear, and run the approved commands from scratch.
 {% endif %}
 
 Approved commands, in execution order:
@@ -32,15 +35,19 @@ Check for benchmark gaming before accepting a gain. Compare the candidate's eval
 
 Run the approved scope from the assigned checkout, whether it is a focused probe or a full evaluation. Keep the source and model/engine configuration unchanged. You may adapt runtime execution mechanics to your held grant—binding `CUDA_VISIBLE_DEVICES` to your claimed units, choosing an unused local port, setting working directory or artifact paths, waiting for server `/health` readiness, and retrying once locally on a transient port or startup collision—while keeping model weights, precision, engine flags, dataset, random seed, warmup, concurrency, and request counts strictly invariant. Report the actual workload and sample size in the measurement condition, reusing matching `(condition, metric, unit, direction)` strings from the canonical comparison catalog verbatim whenever runs are comparable. When submitting a job or service, record its run-specific name and location before launch so it can be found if the submission response is lost. Check that an existing job belongs to this run before using its logs. Keep the evidence at the task's artifact location or in `artifacts/` beside the exploration record. Record which commands completed and which measurements actually produced data; an overall exit code alone does not establish every result.
 
-Before submitting the report, finish or stop work started solely for this run, preserve its artifacts, and verify that the allocation can be reused. Leave other work and shared services intact. If cleanup cannot be confirmed, name what remains and where to check it.
+Choose how to settle this turn based on the command duration and your active runs (you can call `list_experiments` anytime):
 
-Write the JSON report in `{{ report_path }}`:
+1. Capacity occupied by your other active runs: if your currently running background experiments already occupy the devices or memory this item requires, do not start its commands yet—call `{{ track_tool }}(exploration_id={{ exploration_item.exploration_id | tojson }}, state="waiting_for_capacity", note=...)` explaining what resource capacity is busy, and the workflow will re-dispatch this item automatically once one of your active runs finishes.
+2. Non-trivial or background-capable run: if the commands take more than a brief moment and fit cleanly alongside your active runs without device, port, or directory interference, launch the run in the background with isolated bindings and a dedicated log path, verify the process or job started cleanly, and immediately call `{{ track_tool }}(exploration_id={{ exploration_item.exploration_id | tojson }}, state="running", note=..., pid=..., check_after_seconds=...)` (pass the local `pid` when applicable for instant exit wakeup, plus a 5-1800s `check_after_seconds` reminder interval). Ending the launch turn immediately lets new experiments enter in parallel while the workflow tracks every active run to completion.
+3. Quick run or already completed run: finish or stop work started solely for this run, preserve its artifacts, and verify that its resources are clear for reuse while leaving your other active runs and shared services intact. If cleanup cannot be confirmed, name what remains and where to check it.
+
+When finishing an item, write its JSON report in `{{ report_path }}`:
 
 - `exploration_id`: `{{ exploration_item.exploration_id }}`.
 - `report`: Markdown with the measured revision, completed commands, raw evidence, and outstanding work if any.
 - `experiment_summary`: a short, single-line result for the node.
-- `resources_released`: `true` only when the allocation is safe to reuse.
+- `resources_released`: `true` only when the resources used by this item are safe to reuse.
 - `measurements`: list each `condition` and `metric` once, with `unit`, `direction` (`higher` or `lower`), `status`, absolute `value`, and `evidence`. Separate incompatible workloads or environments. Use `valid` for comparable results satisfying task constraints, `reference` for reference-only results, and `failed` with no value for known failed attempts. Use `[]` for no quantitative results or identifiable attempts.
 - A measurement can include `parents`: for each ancestor configuration (such as baseline `#0` or a direct parent) measured on the same basis, supply its own `exploration_id`, `value` and `evidence`. Identify the exact configuration in the report; do not substitute the child's result or change any ancestor checkout or history.
 
-After writing the file, call `{{ tool }}` without arguments. If rejected, correct the same file and resubmit; do not rerun measurements merely to fix a report.
+After writing `{{ report_path }}`, call `{{ tool }}(exploration_id={{ exploration_item.exploration_id | tojson }})` (or `{{ tool }}` without arguments when only one item is assigned to you). If rejected, correct the same file and resubmit; do not rerun measurements merely to fix a report.

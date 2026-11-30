@@ -43,6 +43,7 @@ from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
 
 EXPLORATION_RECORD_FILENAME = "exploration_record.md"
 PROGRESS_FILENAME = "progress.md"
+SQLITE_BUSY_TIMEOUT_SECONDS = 30.0
 
 ExplorationItemStatus = Literal[
     "pending_confirmation",
@@ -321,20 +322,16 @@ class ExplorationPool:
         return updated
 
     def append_record(self, exploration_id: str, record_entry: str) -> None:
-        """Append Markdown working notes to `exploration_record.md` without modifying SQLite state.
+        """Append Markdown working notes to `exploration_record.md` under SQLite's write lock.
 
         Called by `ExplorationSubflow`, `ExperimentSubflow`, and `CheckerAgent` to log
-        review verdicts, resource grants, and stop-condition evaluations in place.
+        review verdicts, resource grants, and stop-condition evaluations in place without
+        triggering `report.md` rebuilds.
         """
-        if self.read_only:
-            raise PermissionError(
-                "Cannot append notes through a read-only exploration pool."
-            )
-        item = self.get(exploration_id)
-        path = self.item_directory(exploration_id, item.name) / EXPLORATION_RECORD_FILENAME
-        with ExitStack() as undo:
+        with self.write_transaction(notify=False) as (database, undo):
+            item = self.fetch_item(database, exploration_id)
+            path = self.item_directory(exploration_id, item.name) / EXPLORATION_RECORD_FILENAME
             self.append_record_file(path, record_entry, undo)
-            undo.pop_all()
 
     def get(self, exploration_id: str) -> ExplorationItem:
         """Fetch one registered `ExplorationItem` by ID, raising `FileNotFoundError` if absent."""
@@ -512,10 +509,12 @@ class ExplorationPool:
 
         Invoked via `AgentScheduler.on_capacity_change` (`ExplorationSubflow.publish_explorer_slots`).
         """
-        with self.connection() as database, database:
-            database.execute("""UPDATE session_progress SET active_explorers = ?, explorer_quota = ?
-                          WHERE active_explorers IS NOT ? OR explorer_quota IS NOT ?""",
-                       (active, quota, active, quota))
+        with self.write_transaction(notify=False) as (database, _):
+            database.execute(
+                """UPDATE session_progress SET active_explorers = ?, explorer_quota = ?
+                   WHERE active_explorers IS NOT ? OR explorer_quota IS NOT ?""",
+                (active, quota, active, quota),
+            )
 
     def set_experiment_blocker(self, reason: str | None, queued_items: set[str]) -> None:
         """Publish an experiment-team coordination blocker and waiting item IDs for live viewers.
@@ -523,22 +522,25 @@ class ExplorationPool:
         Called by `ExperimentSubflow.run` on each dispatch cycle and cleared on subflow exit.
         """
         blocked = json.dumps(sorted(queued_items) if reason is not None else [])
-        with self.connection() as database, database:
-            database.execute("""UPDATE session_progress SET experiment_blocker = ?, blocked_experiments = ?
-                          WHERE experiment_blocker IS NOT ? OR blocked_experiments != ?""",
-                       (reason, blocked, reason, blocked))
+        with self.write_transaction(notify=False) as (database, _):
+            database.execute(
+                """UPDATE session_progress SET experiment_blocker = ?, blocked_experiments = ?
+                   WHERE experiment_blocker IS NOT ? OR blocked_experiments != ?""",
+                (reason, blocked, reason, blocked),
+            )
 
     def changes(self) -> Generator[bool]:
         """Yield True whenever another connection commits to the SQLite pool, or False if unchanged.
 
-        Consumed by `WorkProgressApp` on a periodic timer; close the generator on viewer exit
-        so its dedicated read connection closes cleanly.
+        Consumed by `WorkProgressApp` on a periodic timer (serialized across worker threads);
+        close the generator on viewer exit so its dedicated read connection closes cleanly.
 
         Polling flow:
             stat DB file --> open connection --> poll `PRAGMA data_version` while inode matches
-                +-- version changed --> yield True
-                +-- inode replaced  --> reopen connection against the new session DB
-                +-- DB missing      --> yield True once on disappearance, then False
+                +-- version changed     --> yield True
+                +-- inode replaced      --> reopen connection against the new session DB
+                +-- DB missing          --> yield True once on disappearance, then False
+                +-- transient lock err  --> close, yield False, and resync on next poll
         """
         previous = None
         while True:
@@ -546,7 +548,8 @@ class ExplorationPool:
                 identity = self.database_path.stat()
                 # Invariant: SQLite `PRAGMA data_version` is connection-local; keep one connection
                 # open across polls and reconnect only if a recreated session replaces the file inode.
-                with self.connection() as database:
+                # `check_same_thread=False` allows serialized `asyncio.to_thread` callers in `WorkProgressApp`.
+                with self.connection(check_same_thread=False) as database:
                     previous = None
                     while samestat(identity, self.database_path.stat()):
                         version = database.execute("PRAGMA data_version").fetchone()[0]
@@ -557,6 +560,8 @@ class ExplorationPool:
                 changed = previous is not None
                 previous = None
                 yield changed
+            except sqlite3.OperationalError:
+                yield False
 
     # ------------------------------------------------------------------
     # Item paths, SQLite transactions, and schema setup
@@ -585,12 +590,17 @@ class ExplorationPool:
         return self.item_file(exploration_id, EXPLORATION_RECORD_FILENAME, name=name)
 
     @contextmanager
-    def connection(self) -> Iterator[sqlite3.Connection]:
-        """Open a thread-local SQLite connection (`ro` for viewers, `rwc` for workflow writers) and close on exit."""
+    def connection(self, *, check_same_thread: bool = True) -> Iterator[sqlite3.Connection]:
+        """Open a SQLite connection (`ro` for viewers, `rwc` for workflow writers) and close on exit."""
         mode = "ro" if self.read_only else "rwc"
         uri = f"{self.database_path.resolve().as_uri()}?mode={mode}"
         try:
-            connection = sqlite3.connect(uri, uri=True)
+            connection = sqlite3.connect(
+                uri,
+                uri=True,
+                timeout=SQLITE_BUSY_TIMEOUT_SECONDS,
+                check_same_thread=check_same_thread,
+            )
         except sqlite3.OperationalError as error:
             if self.read_only and not self.database_path.exists():
                 raise FileNotFoundError(self.database_path) from error
@@ -600,17 +610,22 @@ class ExplorationPool:
             yield database
 
     @contextmanager
-    def write_transaction(self) -> Iterator[tuple[sqlite3.Connection, ExitStack]]:
+    def write_transaction(
+        self, *, notify: bool = True,
+    ) -> Iterator[tuple[sqlite3.Connection, ExitStack]]:
         """Run a `BEGIN IMMEDIATE` transaction paired with an `ExitStack` that rolls back file edits on error.
 
-        Fires `self.on_update()` after both the SQLite commit and filesystem changes succeed.
+        Fires `self.on_update()` after both the SQLite commit and filesystem changes succeed
+        unless `notify=False` (used for live slot/blocker badges and working-note appends).
         """
+        if self.read_only:
+            raise PermissionError("Cannot modify a read-only exploration pool.")
         with self.connection() as database, ExitStack() as undo:
             database.execute("BEGIN IMMEDIATE")
             yield database, undo
             database.commit()
             undo.pop_all()
-        if self.on_update is not None:
+        if notify and self.on_update is not None:
             self.on_update()
 
     def fetch_item(

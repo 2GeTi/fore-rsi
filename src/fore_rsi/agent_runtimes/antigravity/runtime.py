@@ -48,15 +48,13 @@ class AntigravityAgentRuntime(AgentRuntime):
     manual operator messages or cancellations.
 
     Conversation, fork, and turn lifecycle:
-        start()
-            --> bind workflow-shared `mcp-name`
-            --> AgentRuntime.start():
-                +-- fresh / resume --> open_conversation() --> AgyConnection.open()
-                +-- fork_source    --> fork_from(seed):
-                                       close `seed.connection` (releases single-writer lock)
-                                       --> `fork_conversation()` in private PTY (`/fork`)
-                                       --> persist child `.id` --> open_conversation()
-                --> launch `panel.py` in pane --> wait_for_dispatch_ready (`panel_connected`)
+        AgentRuntime.open_runtime():
+            +-- fresh / resume --> open_conversation() --> bind `mcp-name` & `AgyConnection.open()`
+            +-- fork_source    --> fork_from(seed):
+                                   close `seed.connection` (releases single-writer lock)
+                                   --> `fork_conversation()` in private PTY (`/fork`)
+                                   --> persist child `.id` --> open_conversation()
+            --> launch `panel.py` in pane --> wait_for_dispatch_ready (`panel_connected`)
         send_message(mode) --> spawn `run_prompt()` in `workflow_turns`
             +-- "queue"        --> serialize on `ordinary_turn` lock
             +-- "steer"        --> bypass `ordinary_turn` when locked to steer active ACP turn
@@ -86,7 +84,6 @@ class AntigravityAgentRuntime(AgentRuntime):
         )
         self.tool_mcp.custom_route("/panel", methods=["GET"])(self.open_panel)
         self.tool_mcp.custom_route("/panel", methods=["POST"])(self.panel_input)
-        self.instructions: str | None = None
         self.server_name = ""
         self.conversation_id: str | None = None
         self.connection: AgyConnection | None = None
@@ -235,30 +232,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                 )
 
     # -------------------------------------------------------------------------
-    # Core member lifecycle (startup, ACP open/fork, prompt dispatch, teardown)
+    # Core member lifecycle (ACP open/fork, prompt dispatch, teardown)
     # -------------------------------------------------------------------------
-
-    async def start(
-        self,
-        workspace_id: str,
-        *,
-        initial_state: str,
-        is_entry: bool = False,
-        focus_pane: bool | None = None,
-        system_prompt: str | None = None,
-        fork_source: Self | RuntimeForkSource | None = None,
-    ) -> None:
-        """Bind the workflow's shared MCP server name and instructions, then run `AgentRuntime.start`."""
-        self.server_name = self.ensure_mcp_server_name()
-        self.instructions = system_prompt
-        await super().start(
-            workspace_id,
-            initial_state=initial_state,
-            is_entry=is_entry,
-            focus_pane=focus_pane,
-            system_prompt=system_prompt,
-            fork_source=fork_source,
-        )
 
     @staticmethod
     def agy_environment() -> dict[str, str]:
@@ -273,9 +248,11 @@ class AntigravityAgentRuntime(AgentRuntime):
     async def open_conversation(self) -> None:
         """Spawn an `AgyConnection`, create or load `self.conversation_id`, and save `<member>.id`.
 
-        Called by `AgentRuntime.start()` and at the end of `fork_from()`. Enforces a 90-second
-        startup deadline on ACP initialization, session load, and model/effort selection.
+        Called by `AgentRuntime.open_runtime()` and at the end of `fork_from()`. Enforces a
+        90-second startup deadline on ACP initialization, session load, and model/effort selection.
         """
+        if not self.server_name:
+            self.server_name = self.ensure_mcp_server_name()
         record = self.get_agent_file_path(".id")
         if record.is_file():
             self.conversation_id = str(UUID(record.read_text(encoding="utf-8").strip()))
@@ -290,7 +267,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     environment=self.agy_environment(),
                     session_id=self.conversation_id,
                     mcp_server=server,
-                    system_prompt=self.instructions,
+                    system_prompt=self.system_prompt_text,
                     model=self.agent_config.model,
                     effort=self.agent_config.effort,
                     additional_directories=[self.workflow_directory.resolve()],
@@ -410,7 +387,11 @@ class AntigravityAgentRuntime(AgentRuntime):
         Called by `BaseAgent.send_message`. Requires both an open ACP connection and an attached
         member panel so live streaming output is visible in the workspace.
         """
-        if self.connection is None or not self.panel_connected.is_set():
+        if (
+            self.connection is None
+            or not self.connection.is_running()
+            or not self.panel_connected.is_set()
+        ):
             raise RuntimeError("Antigravity workflow dispatch requires a connected ACP member.")
         if mode not in ("queue", "steer") or not message.strip():
             raise ValueError("Expected a nonempty queue or steer message.")
@@ -431,10 +412,12 @@ class AntigravityAgentRuntime(AgentRuntime):
                     self.workflow_turns.remove(task)
 
     async def stop_agent_runtime(self, *, fast: bool = False) -> None:
-        """Send the `None` EOF sentinel to close `MemberPanel`, then close `self.connection`."""
+        """Detach and send EOF to `MemberPanel`, wait for pane stop, then close `self.connection`."""
         try:
-            if self.panel_output is not None:
-                self.panel_output.put_nowait(None)
+            queue, self.panel_output = self.panel_output, None
+            self.panel_connected.clear()
+            if queue is not None:
+                queue.put_nowait(None)
                 if self.terminal_id is not None:
                     timeout_ms = "1500" if fast else "30000"
                     try:
@@ -453,12 +436,36 @@ class AntigravityAgentRuntime(AgentRuntime):
                     except subprocess.CalledProcessError:
                         if not fast:
                             raise
+                        try:
+                            await run_terminal(
+                                [
+                                    "pane",
+                                    "remove",
+                                    "--key",
+                                    self.pane_key,
+                                    "--terminal-id",
+                                    self.terminal_id,
+                                ],
+                                self.terminal_session_name,
+                                capture_output=True,
+                            )
+                        except subprocess.CalledProcessError:
+                            pass
         finally:
             await self.close_connection()
 
     def has_saved_conversation(self) -> bool:
         """Return whether this Antigravity member already owns a persisted `<member>.id` UUID."""
         return self.get_agent_file_path(".id").is_file()
+
+    async def is_healthy(self) -> bool:
+        """Return whether the ACP subprocess, `MemberPanel` stream, and terminal pane are live."""
+        return (
+            self.connection is not None
+            and self.connection.is_running()
+            and self.panel_connected.is_set()
+            and await super().is_healthy()
+        )
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return native `transcript.jsonl` files for this member's bound `conversation_id`."""
@@ -503,11 +510,17 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Stream live NDJSON transcript chunks to the attached `MemberPanel` (`GET /panel`).
 
         Emits an initial `""` heartbeat line so `MemberPanel` immediately confirms connection and
-        reports the pane ready to the terminal server; terminates cleanly when `None` is enqueued.
+        reports the pane ready to the terminal server; terminates cleanly when `None` is enqueued
+        and clears panel state in `finally` only if this `queue` is still the active stream.
         """
-        if self.connection is None or self.panel_output is not None:
+        if (
+            self.connection is None
+            or not self.connection.is_running()
+            or self.panel_output is not None
+        ):
             return Response(status_code=409)
-        queue = self.panel_output = asyncio.Queue()
+        queue: asyncio.Queue[str | None] = asyncio.Queue()
+        self.panel_output = queue
         self.panel_connected.set()
 
         async def events() -> AsyncIterator[str]:
@@ -519,8 +532,9 @@ class AntigravityAgentRuntime(AgentRuntime):
                     if text is None:
                         return
             finally:
-                self.panel_output = None
-                self.panel_connected.clear()
+                if self.panel_output is queue:
+                    self.panel_output = None
+                    self.panel_connected.clear()
 
         return StreamingResponse(events(), media_type="application/x-ndjson")
 

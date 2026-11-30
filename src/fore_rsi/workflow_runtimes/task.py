@@ -98,9 +98,9 @@ class TaskRevision:
 
 @dataclass(frozen=True)
 class TaskStop:
-    """Latched task-wide stop decision (`deadline` or `condition`) persisted to `task_stop.json`."""
+    """Latched task-wide stop decision (`deadline`, `condition`, or `operator`) persisted to `task_stop.json`."""
 
-    cause: Literal["deadline", "condition"]
+    cause: Literal["deadline", "condition", "operator"]
     reason: str
     revision_number: int
     evidence: str | None = None
@@ -223,6 +223,18 @@ class Task:
             return False
         self.record_stop(TaskStop("condition", f"Confirmed task stop condition: {condition}", revision.revision_number, reason))
         return True
+
+    def record_operator_stop(self, reason: str) -> TaskStop:
+        """Latch an explicit user-requested whole-task stop routed via the Coordinator."""
+        cleaned = reason.strip()
+        if not cleaned:
+            raise ValueError("A non-empty stop reason is required.")
+        if self.recorded_stop is not None:
+            return self.recorded_stop
+        revision_number = self.current_task.revision_number if self.current_task is not None else 0
+        stop = TaskStop("operator", f"Stopped by user request: {cleaned}", revision_number)
+        self.record_stop(stop)
+        return stop
 
     def close_submissions(self) -> None:
         """Pause the active clock, close task intake, and wake pending `wait_for_revision` callers."""

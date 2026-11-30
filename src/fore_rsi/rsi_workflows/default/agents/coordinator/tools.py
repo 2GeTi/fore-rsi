@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from fore_rsi.agent_runtimes import get_agent_runtime_class
 from fore_rsi.workflow_runtimes.task import TaskSubmission
 from fore_rsi.workflow_runtimes.types import RequiredText
 
@@ -35,6 +36,22 @@ async def submit_task(
     returns the same revision number and can retry a blocked experiment allocation.
     """
     roles = task_submission.agent_team.roles
+    if workflow.default_agent_config.harness == "pi":
+        runtime_class = get_agent_runtime_class("pi")
+        distinct_models = list(
+            dict.fromkeys(
+                allocation.model
+                for allocations in roles.values()
+                for allocation in allocations
+                if allocation.model and allocation.quota != 0
+            )
+        )
+        for model in distinct_models:
+            if not await runtime_class.can_open_standby(model=model):
+                raise ToolError(
+                    f"Task declaration was not accepted: Pi credentials are missing for model "
+                    f"{model!r} (configure its provider with `pi auth login` or select an authenticated model)."
+                )
     try:
         # Stage 1: Validate role contracts, Watchdog cadence, and experiment execution mode inside the
         # scheduler's transactional quota update so rejected declarations roll back quota changes.
@@ -63,7 +80,7 @@ async def submit_task(
 
 
 async def resume_workflow(*, workflow: "DefaultWorkflow") -> dict[str, object]:
-    """Resume team execution of a paused or completed session under its current accepted task.
+    """Resume team execution of a paused, stopped, or completed session under its current accepted task.
 
     Call this when the user asks to continue a stopped, paused, or completed session without
     changing the task declaration. If the task previously stopped due to an exhausted time_budget
@@ -72,15 +89,38 @@ async def resume_workflow(*, workflow: "DefaultWorkflow") -> dict[str, object]:
     revision = workflow.task.current_task
     if revision is None:
         raise ToolError("No accepted task exists yet; call submit_task to start the team.")
-    if workflow.task.recorded_stop is not None:
-        raise ToolError(
-            f"{workflow.task.recorded_stop.reason} Update constraints.time_budget or "
-            "constraints.stop_conditions with submit_task to continue."
-        )
     if workflow.task.submissions_closed:
         raise ToolError("This workflow is shutting down and cannot be resumed.")
+    recorded_stop = workflow.task.recorded_stop
+    if recorded_stop is not None:
+        if recorded_stop.cause == "operator":
+            workflow.task.clear_stop()
+        else:
+            raise ToolError(
+                f"{recorded_stop.reason} Update constraints.time_budget or "
+                "constraints.stop_conditions with submit_task to continue."
+            )
     await workflow.activate_from_coordinator(force_search_slots=True)
     return {"resumed": True, "revision_number": revision.revision_number}
+
+
+async def stop_workflow(
+    reason: RequiredText,
+    finish_task: bool = False,
+    *,
+    workflow: "DefaultWorkflow",
+) -> dict[str, object]:
+    """Stop or pause the workflow when the user asks to halt execution.
+
+    Leave finish_task false when the user asks to pause or stop for now so in-flight explorations
+    and checkpoints remain resumable via `fore-rsi resume` or `resume_workflow`. Set finish_task
+    true when the user asks to end or conclude the entire task, retiring unfinished branches and
+    writing the final report.
+    """
+    if workflow.shutting_down:
+        return {"stopping": True, "mode": "finished" if finish_task else "paused"}
+    mode = workflow.request_operator_stop(reason, finish_task=finish_task)
+    return {"stopping": True, "mode": mode, "reason": reason}
 
 
 async def request_exploration_direction(direction: RequiredText, *, workflow: "DefaultWorkflow") -> dict[str, str]:

@@ -39,6 +39,7 @@ class AgyConnection:
         self.session_id: str | None = None
         self.mcp_server_name: str | None = None
         self.connection: ClientSideConnection | None = None
+        self.process: asyncio.subprocess.Process | None = None
         self.resources = AsyncExitStack()
         self.context_used = 0
         self.context_size: int | None = None
@@ -80,8 +81,9 @@ class AgyConnection:
             transport_kwargs={"stderr": None},
         )
         try:
-            connection, _ = await self.resources.enter_async_context(process)
+            connection, agent_process = await self.resources.enter_async_context(process)
             self.connection = connection
+            self.process = agent_process
             initialization = await connection.initialize(
                 protocol_version=PROTOCOL_VERSION,
                 client_info=schema.Implementation(
@@ -145,8 +147,17 @@ class AgyConnection:
         except BaseException:
             self.session_id = None
             self.connection = None
+            self.process = None
             await self.resources.aclose()
             raise
+
+    def is_running(self) -> bool:
+        """Return whether the `agy acp` subprocess and client connection are both active."""
+        return (
+            self.connection is not None
+            and self.process is not None
+            and self.process.returncode is None
+        )
 
     async def prompt(self, message: str) -> None:
         """Submit `message` to `self.session_id` and await `end_turn` completion.
@@ -161,7 +172,7 @@ class AgyConnection:
                 session_id=self.session_id,
                 prompt=[schema.TextContentBlock(text=message)],
             )
-        except RequestError as error:
+        except (RequestError, OSError, EOFError, asyncio.IncompleteReadError) as error:
             raise RuntimeError(f"Antigravity prompt failed: {error}") from error
         if response.stop_reason != "end_turn":
             raise RuntimeError(f"Antigravity turn ended: {response.stop_reason}.")
@@ -172,19 +183,20 @@ class AgyConnection:
         context_window_tokens: int,
         auto_compact_percent: int,
     ) -> None:
-        """Compact via ACP `/compact` when active usage reaches `auto_compact_percent` of `min(size, target)`.
+        """Compact via ACP `/compact` when a `> 1M` model reaches `auto_compact_percent` of `target`.
 
         Called by `AntigravityAgentRuntime.run_prompt()` while holding `ordinary_turn` when the
-        operator has not set `AGY_CLI_AUTO_COMPACT_OVERRIDE`. Enforces the `context_window_tokens`
-        cap on models whose native window exceeds 1M while letting `AGY_CLI_AUTO_COMPACT_OVERRIDE`
-        handle mid-turn compaction up to each smaller model's native limit.
+        operator has not set `AGY_CLI_AUTO_COMPACT_OVERRIDE`. Models with `context_size <= 1M`
+        rely exclusively on `AGY_CLI_AUTO_COMPACT_OVERRIDE=80%` so they never double-compact,
+        while models exceeding `context_window_tokens` (such as Gemini 1,048,576) are clamped to
+        the `context_window_tokens` budget post-turn.
         """
         if (
             self.connection is None
             or self.session_id is None
             or not self.has_compact_command
             or self.context_size is None
-            or self.context_size <= 0
+            or self.context_size <= context_window_tokens
             or self.context_used <= 0
         ):
             return
@@ -214,11 +226,25 @@ class AgyConnection:
         """Close the ACP session (with a 5-second bound) and reap the `agy` subprocess."""
         connection, self.connection = self.connection, None
         session_id, self.session_id = self.session_id, None
+        process, self.process = self.process, None
         try:
-            if connection is not None and session_id is not None:
-                # Bound graceful session close so a hung worker cannot stall workflow teardown.
-                async with asyncio.timeout(5):
-                    await connection.close_session(session_id=session_id)
+            if (
+                connection is not None
+                and session_id is not None
+                and (process is None or process.returncode is None)
+            ):
+                # Bound graceful session close so a hung or crashed worker cannot stall teardown.
+                try:
+                    async with asyncio.timeout(5):
+                        await connection.close_session(session_id=session_id)
+                except (
+                    TimeoutError,
+                    RequestError,
+                    OSError,
+                    EOFError,
+                    asyncio.IncompleteReadError,
+                ) as error:
+                    logger.debug("Antigravity ACP close_session skipped: {}", error)
         finally:
             await self.resources.aclose()
 

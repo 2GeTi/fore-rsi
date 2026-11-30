@@ -123,6 +123,13 @@ You can bound the entire task by wall-clock duration, evidence-based criteria, o
 - Time budget: Tell the Coordinator, for example, "Use a total time budget of 6 hours." Active runtime is accumulated across runs from when the first task revision was accepted (offline time while a session is stopped does not consume the budget). You can shorten, extend, or clear the budget (`null`) during execution or when resuming without resetting prior active runtime.
 - Evidence-based stop condition: Tell the Coordinator, for example, "Stop the entire task once a candidate improves C16 output throughput by 15% over baseline #0 while passing GSM8K." A Checker verifies the condition against recorded measurements before ForeRSI stops all branches.
 
+### Pause, stop, or recover from network and quota interruptions
+
+You can stop a running session at any time—either from the Coordinator conversation, from the terminal, or automatically when external faults occur:
+
+- Pause or finish via the Coordinator: Tell the Coordinator "Pause the workflow for now" to stop active work while keeping all in-flight branches and checkpoints resumable, or tell it "Stop and finish the task now" to retire unfinished branches and write the final `report.md`.
+- Network and quota resilience: Transient network drops, stream disconnects, and burst rate limits (`429`) trigger automatic exponential backoff and native conversation reconnection without losing in-flight progress. If model or subscription credits are exhausted (`402` / quota or auth limit) or connectivity remains down across retries, ForeRSI pauses the clock, checkpoints all active branches, records the cause in `Work progress` and `report.md`, and transitions cleanly to `stopped` so you can continue later with `fore-rsi resume` (including `--model` or Coordinator role updates to switch models).
+
 ### Run experiments yourself (external operator mode)
 
 If benchmarks must run on an external system or under manual operator control, tell the Coordinator to omit the `Experimenter` role (if Experimenters are currently active, let queued team runs finish first).
@@ -165,7 +172,7 @@ When an exploration item is approved for measurement, its status changes to `que
 
 ### Navigate the ForeRSI terminal and Work progress
 
-Select `Work progress` at the top of the ForeRSI sidebar, reopen any saved session from your shell with `fore-rsi --session NAME`, or resume execution directly with `fore-rsi resume --session NAME`. ForeRSI manages all session panes as a unified workspace: use the sidebar or native navigation shortcuts to switch between `Work progress` and agent panes, press `Ctrl+B` then `q` to detach while leaving the team running, or press `Ctrl+C` twice in an active session (once in a standby or archived view) to stop the session. When viewing a stopped session via `fore-rsi --session NAME`, press `R` (or click `Resume (R)`) in `Work progress` or send a message to the standby Coordinator to trigger full resumption.
+Select `Work progress` at the top of the ForeRSI sidebar, reopen any saved session from your shell with `fore-rsi --session NAME`, or resume execution directly with `fore-rsi resume --session NAME`. ForeRSI manages all session panes as a unified workspace: use the sidebar or native navigation shortcuts to switch between `Work progress` and agent panes, press `Ctrl+B` then `q` to detach while leaving the team running, or press `Ctrl+C` twice in a live or standby workspace (once in an offline archived view) to stop the session. When viewing a stopped session via `fore-rsi --session NAME`, press `R` (or click `Resume (R)`) in `Work progress` or send a message to the standby Coordinator to trigger full resumption.
 
 Inside `Work progress`:
 

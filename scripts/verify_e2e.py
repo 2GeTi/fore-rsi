@@ -30,11 +30,12 @@ def main(argv: list[str] | None = None) -> int:
 
     Execution flow:
         SANDBOX_SENTINEL unset --> create short-path temp sandbox --> isolate env --> re-exec
-        inside sandbox         --> verify CLI/package provenance & runtime entry points
+        inside sandbox         --> verify CLI/package provenance & fault classification
                                --> start `fore-rsi-terminal` & prepare `Work progress` pane
                                --> run `WorkflowRunner` + `ToolMcpHost`/`tool_stdio.py` MCP
+                                   (`record_candidate_report`, `stop_workflow`, `resume_workflow`)
                                    + `ExplorationPool` + `WatchdogReports` + `report.md`/charts
-                               --> mount headless `WorkProgressApp` TUI & verify DAG rendering
+                               --> mount headless `WorkProgressApp` TUI & verify DAG/banner
                                --> run `fore-rsi list` -> `fore-rsi stop` -> `fore-rsi delete`
     """
     parser = argparse.ArgumentParser(description=__doc__)
@@ -59,47 +60,90 @@ def main(argv: list[str] | None = None) -> int:
 
 async def verify_end_to_end(cache_dir: Path, *, expect_version: str | None) -> None:
     """Exercise packaged CLI, terminal workspace, MCP bridge, SQLite pool, report, TUI, and cleanup."""
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-    from mcp.server.mcpserver.exceptions import ToolError
-    from textual.widgets import Static
-
-    import fore_rsi
-    from fore_rsi import (
-        BaseWorkflow,
-        WorkflowConfig,
-        WorkflowState,
-        register_agent_tool,
-    )
-    from fore_rsi.agent_runtimes import AGENT_ENTRY_POINTS, get_agent_runtime_class
-    from fore_rsi.agent_runtimes.tool_mcp import create_tool_mcp
-    from fore_rsi.reporting.task_report import write_task_report
-    from fore_rsi.rsi_workflows import load_workflow_class
+    from fore_rsi import WorkflowConfig, WorkflowState
     from fore_rsi.sessions.manager import bind_session_storage, read_session_bindings
     from fore_rsi.ui.tui.tui_runner import TuiRunner
-    from fore_rsi.ui.tui.work_progress.app import WorkProgressApp
-    from fore_rsi.ui.tui.work_progress.exploration_graph import ExplorationGraph
     from fore_rsi.utils.paths import write_private_text
-    from fore_rsi.utils.terminal import run_terminal, terminal_executable
-    from fore_rsi.workflow_runtimes import (
-        ExperimentMetricResult,
-        ExperimentReport,
-        ExplorationItem,
-        ExplorationPool,
-        Task,
-        WatchdogReports,
-        WorkflowRunner,
-    )
-    from fore_rsi.workflow_runtimes.experiment_report import ParentMetricValue
-    from fore_rsi.workflow_runtimes.task import (
-        AgentTeam,
-        ExperimentResources,
-        Resource,
-        TaskConstraints,
-        TaskSubmission,
+    from fore_rsi.utils.terminal import run_terminal
+    from fore_rsi.workflow_runtimes import WorkflowRunner
+
+    verify_cli_and_fault_contracts(expect_version=expect_version)
+
+    session_name = "e2e-session"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    session_dir = cache_dir / WorkflowConfig.SESSIONS_DIR_NAME / session_name
+    terminal = TuiRunner(session_name)
+    workflow_class = build_e2e_workflow_class()
+
+    try:
+        await terminal.start_server()
+        bind_session_storage(session_name, cache_dir)
+        workspace_id = await terminal.prepare()
+
+        panes_res = await run_terminal(
+            ["pane", "list", "--workspace", workspace_id], session_name, capture_output=True
+        )
+        panes = json.loads(panes_res.stdout)["result"]["panes"]
+        if not any(dict(pane.get("tokens", ())).get("fore_rsi_view") == "progress" for pane in panes):
+            raise AssertionError(f"Work progress pane missing in terminal workspace: {panes}")
+
+        runner = WorkflowRunner(
+            workflow_class,
+            WorkflowConfig(workflow_name="e2e-contract"),
+            session_name,
+            cache_dir,
+        )
+        if await runner.run(workspace_id) != WorkflowState.STOPPED:
+            raise AssertionError("WorkflowRunner did not reach STOPPED state after `stop_workflow`.")
+
+        await verify_outputs_and_tui(session_dir)
+
+        list_proc = await asyncio.to_thread(run_cli, ["list", "--cache-dir", str(cache_dir)])
+        if list_proc.returncode != 0 or session_name not in list_proc.stdout:
+            raise AssertionError(f"`fore-rsi list` missing {session_name}: {list_proc.stdout}")
+
+        record_file = session_dir / WorkflowConfig.SESSION_RECORD_NAME
+        saved_record = json.loads(record_file.read_text(encoding="utf-8"))
+        expected_reason = "Stopped by user request: Target speedup reached; user requested stop."
+        if saved_record.get("stop_reason") != expected_reason:
+            raise AssertionError(f"Unexpected persisted stop_reason: {saved_record.get('stop_reason')!r}")
+
+        # Simulate a dead host PID in `workflow.json` and verify `fore-rsi stop` reconciles it to `stopped`.
+        write_private_text(
+            record_file,
+            json.dumps({**saved_record, "state": "running", "pid": 99999999, "process_created_at": 1.0}) + "\n",
+        )
+        stop_proc = await asyncio.to_thread(
+            run_cli, ["stop", "--session", session_name, "--cache-dir", str(cache_dir)]
+        )
+        reconciled = json.loads(record_file.read_text(encoding="utf-8"))
+        if stop_proc.returncode != 0 or reconciled.get("state") != WorkflowState.STOPPED:
+            raise AssertionError(f"`fore-rsi stop` failed to reconcile interrupted host: {stop_proc.stderr}")
+
+        delete_proc = await asyncio.to_thread(
+            run_cli, ["delete", "--session", session_name, "--cache-dir", str(cache_dir)]
+        )
+        if delete_proc.returncode != 0 or session_dir.exists() or session_name in read_session_bindings():
+            raise AssertionError(f"`fore-rsi delete` left residual session state: {delete_proc.stderr}")
+    finally:
+        if session_dir.exists() or session_name in read_session_bindings():
+            await asyncio.to_thread(
+                run_cli, ["delete", "--session", session_name, "--cache-dir", str(cache_dir)]
+            )
+
+
+def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
+    """Verify CLI version/validation, runtime entry points, and quota vs burst/network classification."""
+    import fore_rsi
+    from fore_rsi.agent_runtimes import AGENT_ENTRY_POINTS, get_agent_runtime_class
+    from fore_rsi.rsi_workflows import load_workflow_class
+    from fore_rsi.workflow_runtimes.base_agent import (
+        AgentQuotaExhaustedError,
+        AgentTransientTurnError,
+        classify_turn_error,
+        first_recoverable_fault,
     )
 
-    # 1. Verify CLI entry point, version provenance, DefaultWorkflow, and all runtime adapters.
     dist_version = distribution("fore-rsi").version
     version_proc = run_cli(["--version"])
     reported_version = version_proc.stdout.strip().removeprefix("fore-rsi ").strip()
@@ -115,10 +159,63 @@ async def verify_end_to_end(cache_dir: Path, *, expect_version: str | None) -> N
     for harness_name in AGENT_ENTRY_POINTS:
         get_agent_runtime_class(harness_name)
 
-    # 2. Start a real detached `fore-rsi-terminal` workspace and mount `Work progress`.
-    session_name = "e2e-session"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    terminal = TuiRunner(session_name)
+    quota_err, quota_delay = classify_turn_error(
+        "workgroup-1/explorer-1", RuntimeError("Error: credit balance is too low (HTTP 402)")
+    )
+    rpm_substring_err, _ = classify_turn_error(
+        "workgroup-1/explorer-1", RuntimeError("Quota exceeded while fetching build.rpm")
+    )
+    burst_err, burst_delay = classify_turn_error(
+        "workgroup-1/explorer-1", RuntimeError("429 quota exceeded: 60 requests/min")
+    )
+    port_err, port_delay = classify_turn_error(
+        "workgroup-1/explorer-1", ConnectionResetError("Connection reset on 127.0.0.1:42910")
+    )
+    nested = ExceptionGroup("subflows", [quota_err])
+    if (
+        not isinstance(quota_err, AgentQuotaExhaustedError)
+        or quota_delay != 0.0
+        or not isinstance(rpm_substring_err, AgentQuotaExhaustedError)
+        or not isinstance(burst_err, AgentTransientTurnError)
+        or burst_delay != 5.0
+        or not isinstance(port_err, AgentTransientTurnError)
+        or port_delay != 2.0
+        or first_recoverable_fault(nested) is not quota_err
+    ):
+        raise AssertionError("Turn error classification failed quota vs burst/port invariants.")
+
+
+def build_e2e_workflow_class() -> type:
+    """Build the deterministic `BaseWorkflow` subclass exercising MCP tools, pool, and operator stop."""
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from fore_rsi import BaseWorkflow, WorkflowState, register_agent_tool
+    from fore_rsi.agent_runtimes.tool_mcp import create_tool_mcp
+    from fore_rsi.reporting.task_report import write_task_report
+    from fore_rsi.rsi_workflows.default.agents.coordinator.tools import (
+        resume_workflow,
+        stop_workflow,
+    )
+    from fore_rsi.utils.paths import write_private_text
+    from fore_rsi.utils.terminal import terminal_executable
+    from fore_rsi.workflow_runtimes import (
+        ExperimentMetricResult,
+        ExperimentReport,
+        ExplorationItem,
+        ExplorationPool,
+        Task,
+        WatchdogReports,
+    )
+    from fore_rsi.workflow_runtimes.experiment_report import ParentMetricValue
+    from fore_rsi.workflow_runtimes.task import (
+        AgentTeam,
+        ExperimentResources,
+        Resource,
+        TaskConstraints,
+        TaskSubmission,
+    )
 
     async def record_candidate_report(
         exploration_id: str,
@@ -172,9 +269,9 @@ async def verify_end_to_end(cache_dir: Path, *, expect_version: str | None) -> N
         workflow_name = "e2e-contract"
         agent_roles: ClassVar[dict[str, type]] = {}
 
-        async def run_workflow(self, workspace_id: str) -> None:
+        async def run_workflow(self, workspace_id: str) -> WorkflowState | None:
             task = Task(self.session_directory)
-            revision = task.publish_task(
+            task.publish_task(
                 TaskSubmission(
                     goal="Maximize single-node output throughput under 256K context.",
                     constraints=TaskConstraints(
@@ -191,6 +288,8 @@ async def verify_end_to_end(cache_dir: Path, *, expect_version: str | None) -> N
                     task_comments=[],
                 )
             )
+            self.task = task
+            self.stop_requested = asyncio.Event()
             pool = ExplorationPool(self.session_directory)
             pool.set_explorer_slots(1, 2)
 
@@ -228,9 +327,14 @@ async def verify_end_to_end(cache_dir: Path, *, expect_version: str | None) -> N
             pool.update(candidate_id, status="exploring")
             pool.update(candidate_id, status="experimenting")
 
-            # Exercise the real `ToolMcpHost` <-> `libexec/fore-rsi/tool_stdio.py` subprocess path.
             mcp_server = create_tool_mcp(
-                (register_agent_tool(record_candidate_report, pool=pool, baseline_evidence=str(baseline_file)),)
+                (
+                    register_agent_tool(
+                        record_candidate_report, pool=pool, baseline_evidence=str(baseline_file)
+                    ),
+                    register_agent_tool(stop_workflow, workflow=self),
+                    register_agent_tool(resume_workflow, workflow=self),
+                )
             )
             address_file = self.session_directory / "e2e-agent.mcp-url"
             await self.tool_mcp_host.publish(mcp_server, address_file=address_file)
@@ -245,8 +349,6 @@ async def verify_end_to_end(cache_dir: Path, *, expect_version: str | None) -> N
                     ClientSession(read_stream, write_stream) as client,
                 ):
                     await client.initialize()
-
-                    # Missing evidence must fail over MCP without mutating SQLite/Markdown state.
                     rejected = await client.call_tool(
                         "record_candidate_report",
                         {
@@ -273,6 +375,18 @@ async def verify_end_to_end(cache_dir: Path, *, expect_version: str | None) -> N
                     )
                     if accepted.is_error:
                         raise AssertionError(f"Valid MCP submission failed: {accepted.content}")
+
+                    stopped = await client.call_tool(
+                        "stop_workflow",
+                        {"reason": "Target speedup reached; user requested stop.", "finish_task": True},
+                    )
+                    if stopped.is_error:
+                        raise AssertionError(f"Coordinator `stop_workflow` failed: {stopped.content}")
+
+                    # `resume_workflow` while `submissions_closed` must fail without clearing `task_stop.json`.
+                    resume_while_stopping = await client.call_tool("resume_workflow", {})
+                    if not resume_while_stopping.is_error or self.task.recorded_stop is None:
+                        raise AssertionError("Expected `resume_workflow` during shutdown to preserve `TaskStop`.")
             finally:
                 await self.tool_mcp_host.unpublish(mcp_server)
 
@@ -282,69 +396,59 @@ async def verify_end_to_end(cache_dir: Path, *, expect_version: str | None) -> N
             write_private_text(review_path, "# Watchdog Review #1\n\nAll branches healthy.\n")
             watchdog.publish(review_path, review_dir)
 
-            if not task.confirm_stop_condition(
-                revision, "Throughput >= 1200 tok/s", "1250.0 tok/s in exploration #1"
-            ):
-                raise AssertionError("Failed to confirm task stop condition.")
-            write_task_report(pool, "Maximize single-node output throughput under 256K context.")
+            if self.task.recorded_stop is None or self.task.recorded_stop.cause != "operator":
+                raise AssertionError(f"Expected operator TaskStop, got {self.task.recorded_stop}")
+            write_task_report(
+                pool,
+                "Maximize single-node output throughput under 256K context.",
+                outcome=self.stop_reason,
+            )
+            return WorkflowState.STOPPED
 
-    try:
-        await terminal.start_server()
-        bind_session_storage(session_name, cache_dir)
-        workspace_id = await terminal.prepare()
+        def request_operator_stop(self, reason: str, *, finish_task: bool) -> str:
+            if finish_task:
+                stop = self.task.record_operator_stop(reason)
+                self.stop_reason = stop.reason
+                mode = "finished"
+            else:
+                self.stop_reason = f"Paused by user request: {reason.strip()}"
+                mode = "paused"
+            self.shutting_down = True
+            self.task.close_submissions()
+            self.stop_requested.set()
+            return mode
 
-        panes_res = await run_terminal(
-            ["pane", "list", "--workspace", workspace_id], session_name, capture_output=True
-        )
-        panes = json.loads(panes_res.stdout)["result"]["panes"]
-        if not any(dict(pane.get("tokens", ())).get("fore_rsi_view") == "progress" for pane in panes):
-            raise AssertionError(f"Work progress pane missing in terminal workspace: {panes}")
+    return EndToEndWorkflow
 
-        # 3. Execute the workflow on `workspace_id` and verify persisted artifacts + headless TUI.
-        session_dir = cache_dir / WorkflowConfig.SESSIONS_DIR_NAME / session_name
-        runner = WorkflowRunner(
-            EndToEndWorkflow,
-            WorkflowConfig(workflow_name="e2e-contract"),
-            session_name,
-            cache_dir,
-        )
-        if await runner.run(workspace_id) != WorkflowState.COMPLETED:
-            raise AssertionError("WorkflowRunner did not reach COMPLETED state.")
 
-        report_md = (session_dir / "report.md").read_text(encoding="utf-8")
-        figures_dir = session_dir / "figures" / "progress"
-        if "+25%" not in report_md or not list(figures_dir.glob("*.png")) or not list(figures_dir.glob("*.csv")):
-            raise AssertionError("Expected gain summary, CSV exports, and PNG charts in session output.")
+async def verify_outputs_and_tui(session_dir: Path) -> None:
+    """Verify `report.md`, PNG/CSV charts, and headless `WorkProgressApp` operator-stop rendering."""
+    from textual.widgets import Static
 
-        app = WorkProgressApp(session_dir)
-        async with app.run_test(size=(110, 30)) as pilot:
-            await pilot.pause()
-            canvas_text = str(app.query_one(ExplorationGraph).query_one(Static).render())
-            if "#0 Baseline" not in canvas_text or "#1 Fused QKV Rope" not in canvas_text:
-                raise AssertionError(f"WorkProgressApp DAG missing expected nodes:\n{canvas_text}")
-            if len(app.report_paths) != 1:
-                raise AssertionError(f"Expected 1 Watchdog report in TUI, got {app.report_paths}")
+    from fore_rsi.ui.tui.work_progress.app import WorkProgressApp
+    from fore_rsi.ui.tui.work_progress.exploration_graph import ExplorationGraph
 
-        # 4. Verify `fore-rsi list`, `stop`, and `delete` clean up terminal and storage bindings.
-        list_proc = await asyncio.to_thread(run_cli, ["list", "--cache-dir", str(cache_dir)])
-        if list_proc.returncode != 0 or session_name not in list_proc.stdout:
-            raise AssertionError(f"`fore-rsi list` missing {session_name}: {list_proc.stdout}")
+    report_md = (session_dir / "report.md").read_text(encoding="utf-8")
+    figures_dir = session_dir / "figures" / "progress"
+    if (
+        "+25%" not in report_md
+        or "Stopped by user request" not in report_md
+        or not list(figures_dir.glob("*.png"))
+        or not list(figures_dir.glob("*.csv"))
+    ):
+        raise AssertionError("Expected gain summary, user stop reason, CSVs, and PNGs in session output.")
 
-        stop_proc = await asyncio.to_thread(
-            run_cli, ["stop", "--session", session_name, "--cache-dir", str(cache_dir)]
-        )
-        if stop_proc.returncode != 0:
-            raise AssertionError(f"`fore-rsi stop` failed: {stop_proc.stderr}")
-
-        delete_proc = await asyncio.to_thread(
-            run_cli, ["delete", "--session", session_name, "--cache-dir", str(cache_dir)]
-        )
-        if delete_proc.returncode != 0 or session_dir.exists() or session_name in read_session_bindings():
-            raise AssertionError(f"`fore-rsi delete` left residual session state: {delete_proc.stderr}")
-    finally:
-        await asyncio.to_thread(
-            run_cli, ["delete", "--session", session_name, "--cache-dir", str(cache_dir)]
-        )
+    app = WorkProgressApp(session_dir)
+    async with app.run_test(size=(110, 30)) as pilot:
+        await pilot.pause()
+        status_banner = str(app.query_one("#session-status", Static).render())
+        canvas_text = str(app.query_one(ExplorationGraph).query_one(Static).render())
+        if "Stopped by user" not in status_banner:
+            raise AssertionError(f"Expected operator stop banner in TUI, got: {status_banner!r}")
+        if "#0 Baseline" not in canvas_text or "#1 Fused QKV Rope" not in canvas_text:
+            raise AssertionError(f"WorkProgressApp DAG missing expected nodes:\n{canvas_text}")
+        if len(app.report_paths) != 1:
+            raise AssertionError(f"Expected 1 Watchdog report in TUI, got {app.report_paths}")
 
 
 def run_in_isolated_sandbox(raw_args: list[str]) -> int:

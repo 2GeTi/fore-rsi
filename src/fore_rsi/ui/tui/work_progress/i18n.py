@@ -87,6 +87,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Task stopped": "任务已停止",
     "Time budget exhausted": "时间预算已用完",
     "Stop condition met": "已满足停止条件",
+    "Stopped by user": "已按用户要求停止",
     "Workflow completed": "工作流已完成",
     "Workflow stopped": "工作流已停止",
     "Workflow failed": "工作流失败",

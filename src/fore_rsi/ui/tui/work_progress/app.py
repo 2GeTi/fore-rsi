@@ -108,9 +108,12 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.session_directory = session_directory
         self.pool = ExplorationPool(session_directory, read_only=True)
         self.pool_changes = self.pool.changes()
+        self.refresh_lock = asyncio.Lock()
+        self.refresh_pending = False
         self.session_progress = SessionProgress()
         self.task_stop: TaskStop | None = None
         self.workflow_state: WorkflowState | None = None
+        self.stop_reason: str | None = None
         self.standby_live = False
         self.watchdog_reports = WatchdogReports(session_directory)
         self.report_paths: list[Path] = []
@@ -179,19 +182,38 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.set_interval(3, self.refresh_items)
         self.call_after_refresh(self.apply_split)
 
-    def on_unmount(self) -> None:
-        """Close the read-only SQLite `PRAGMA data_version` change generator on exit."""
-        self.pool_changes.close()
+    async def on_unmount(self) -> None:
+        """Close the read-only SQLite `PRAGMA data_version` change generator after any in-flight poll."""
+        self.refresh_pending = False
+        async with self.refresh_lock:
+            await asyncio.to_thread(self.pool_changes.close)
 
     async def refresh_items(self) -> None:
+        """Serialize and coalesce incremental session polls across the 3-second timer and manual wakes.
+
+        Invoked once in `on_mount()`, every 3 seconds thereafter, and shortly after pressing `R`
+        to resume. Coalescing behind `self.refresh_lock` prevents overlapping ticks from calling
+        `next(self.pool_changes)` concurrently across worker threads.
+        """
+        if self.refresh_lock.locked():
+            self.refresh_pending = True
+            return
+        async with self.refresh_lock:
+            while True:
+                self.refresh_pending = False
+                await self.poll_session_state()
+                if not self.refresh_pending:
+                    break
+
+    async def poll_session_state(self) -> None:
         """Poll language, SQLite pool revisions, Watchdog reports, and workflow state incrementally.
 
-        Invoked once in `on_mount()` and every 3 seconds thereafter. Preserves the operator's
+        Called under `self.refresh_lock` by `refresh_items()`. Preserves the operator's
         current exploration or Watchdog selection across refreshes.
 
         Incremental refresh pipeline:
             sync external UI language change (from `ui_language_path`)
-                --> `next(pool_changes)` changed?
+                --> `asyncio.to_thread(next, pool_changes, False)` changed?
                     +-- True  --> `pool.read_progress()` --> recompute `#0` `baselines` per metric group
                     +-- False --> reuse cached `items` and `baselines`
                 --> gather `watchdog_reports.list()`, `read_task_stop()`, `read_workflow_session()`
@@ -203,7 +225,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         if language != self.language:
             self.apply_language(language)
 
-        changed = next(self.pool_changes)
+        changed = await asyncio.to_thread(next, self.pool_changes, False)
         if changed:
             self.items, self.session_progress = await asyncio.to_thread(self.pool.read_progress)
             baseline_index, groups = group_measurements(self.items)
@@ -224,15 +246,22 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             else WorkflowState(str(workflow.get("state", WorkflowState.UNKNOWN)))
         )
         standby_live = bool(workflow.get("standby_live")) if workflow is not None else False
-        if (task_stop, state, standby_live) != (
+        stop_reason = (
+            str(workflow["stop_reason"])
+            if workflow is not None and workflow.get("stop_reason")
+            else None
+        )
+        if (task_stop, state, standby_live, stop_reason) != (
             self.task_stop,
             self.workflow_state,
             self.standby_live,
+            self.stop_reason,
         ):
-            self.task_stop, self.workflow_state, self.standby_live = (
+            self.task_stop, self.workflow_state, self.standby_live, self.stop_reason = (
                 task_stop,
                 state,
                 standby_live,
+                stop_reason,
             )
             changed = True
 
@@ -389,13 +418,14 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         details: list[str] = []
         if self.task_stop is not None:
             title = self.tr("Task stopped")
-            cause = self.tr(
-                "Time budget exhausted"
-                if self.task_stop.cause == "deadline"
-                else "Stop condition met"
-            )
+            cause_key = {
+                "deadline": "Time budget exhausted",
+                "condition": "Stop condition met",
+                "operator": "Stopped by user",
+            }.get(self.task_stop.cause, "Task stopped")
+            cause = self.tr(cause_key)
             line = Text.assemble((title + ": ", "bold"), cause)
-            if self.standby_live and self.can_resume_session:
+            if self.can_resume_session:
                 line.append(
                     f"  ·  {self.tr('Press R or message Coordinator to resume')}",
                     style="dim",
@@ -408,7 +438,12 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             )
         elif self.workflow_state in WORKFLOW_STATUS_LABELS:
             line = Text(self.tr(WORKFLOW_STATUS_LABELS[self.workflow_state]), style="bold")
-            if self.standby_live and self.can_resume_session:
+            if self.stop_reason:
+                one_line = " ".join(self.stop_reason.split())
+                short = one_line if len(one_line) <= 72 else f"{one_line[:69]}..."
+                line.append(f": {short}")
+                details.append(self.stop_reason)
+            if self.can_resume_session:
                 line.append(
                     f"  ·  {self.tr('Press R or message Coordinator to resume')}",
                     style="dim",
