@@ -26,6 +26,7 @@ from . import (
     BASELINE_ID,
     ComparisonKey,
     Observation,
+    comparable_groups,
     comparison_baseline,
     group_measurements,
     improvement_percent,
@@ -61,6 +62,8 @@ def write_task_report(
     report_path = directory / "report.md"
     items = pool.list()
     baseline_index, groups = group_measurements(items)
+    groups = comparable_groups(items, groups)
+    is_zh = contains_cjk(goal)
     explorations = []
     for item in items:
         exploration_id = item.exploration_id
@@ -73,10 +76,10 @@ def write_task_report(
                 "progress_url": progress_url,
                 "name": item.name,
                 "record_url": quote((location / item.exploration_record_path).as_posix()),
-                "status": item.status.replace("_", " "),
+                "status": format_report_status(item.status, is_zh=is_zh),
                 "branch_stop_reason": item.branch_stop_reason,
                 "cleanup_pending": item.cleanup_pending,
-                "experiment": experiment_outcome(item),
+                "experiment": experiment_outcome(item, is_zh=is_zh),
                 "analysis": item.analysis_summary,
                 "adopted_conditions": item.adopted_conditions,
                 "is_baseline": exploration_id == BASELINE_ID,
@@ -101,6 +104,7 @@ def write_task_report(
             REPORT_TEMPLATE,
             {
                 "goal": goal.strip(),
+                "is_zh": is_zh,
                 "outcome": outcome,
                 "explorations": explorations,
                 "comparisons": comparisons,
@@ -218,15 +222,57 @@ def render_comparisons(
     return sections
 
 
-def experiment_outcome(item: ExplorationItem) -> str:
+ZH_STATUS_NAMES: dict[str, str] = {
+    "pending_confirmation": "待确认",
+    "approved": "已批准",
+    "rejected": "已拒绝",
+    "exploring": "探索中",
+    "queued_for_experiment": "实验排队中",
+    "experimenting": "实验中",
+    "retired": "已归档",
+    "mature": "已成熟",
+}
+
+
+def contains_cjk(text: str) -> bool:
+    """Return whether `text` contains any CJK Unified Ideograph characters."""
+    return any("\u4e00" <= char <= "\u9fff" for char in text)
+
+
+def format_report_status(status: str, *, is_zh: bool) -> str:
+    """Return a localized exploration status label for `report.md`."""
+    if is_zh:
+        return ZH_STATUS_NAMES.get(status, status)
+    return status.replace("_", " ")
+
+
+ZH_TIER_NAMES: dict[str, str] = {
+    "micro": "微基准",
+    "probe": "快速探针",
+    "full": "完整评测",
+}
+
+
+def experiment_outcome(item: ExplorationItem, *, is_zh: bool = False) -> str:
     """Return the concise experiment-column label for `item` in `report.md`'s summary table."""
     if item.experiment_summary:
         return item.experiment_summary
     if item.measurements:
-        return "See measurements"
+        return "见下方测量表" if is_zh else "See measurements"
     if item.experiment_result:
-        return "See exploration record"
-    return "Not measured"
+        return "见探索记录" if is_zh else "See exploration record"
+    if item.status == "experimenting":
+        return "评测运行中" if is_zh else "Running"
+    if item.status == "queued_for_experiment":
+        return "排队待测" if is_zh else "Queued"
+    if item.prior_experiment_tiers:
+        if is_zh:
+            stages = " → ".join(ZH_TIER_NAMES.get(t, t) for t in item.prior_experiment_tiers)
+            next_tier = ZH_TIER_NAMES.get(item.experiment_tier, item.experiment_tier)
+            return f"已筛查（{stages}）；待测：{next_tier}"
+        stages = " -> ".join(item.prior_experiment_tiers)
+        return f"Screened ({stages}); next: {item.experiment_tier}"
+    return "待测量" if is_zh else "Not measured"
 
 
 def escape_markdown_cell(text: str) -> str:

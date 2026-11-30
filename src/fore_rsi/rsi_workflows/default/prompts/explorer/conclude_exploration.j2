@@ -9,8 +9,14 @@ Conclude item {{ exploration_item.exploration_id }}, **{{ exploration_item.name 
 Checker feedback: {{ feedback }}
 Reconsider your conclusion in light of this feedback. Use the working record for supporting evidence.
 {% elif exploration_item.experiment_result %}
+Experiment tier completed: `{{ exploration_item.experiment_tier }}`{% if exploration_item.prior_experiment_tiers %} (prior stages: {{ exploration_item.prior_experiment_tiers | tojson }}){% endif %}.
 Read the experiment result in the working record and the exact values and references in `progress.md` beside it. Compare measured outcomes only on the tested workloads and quality criteria. Include failures or uncertainty that affect the decision.
 Conditions eligible for adoption: {{ exploration_item.adoptable_conditions | tojson }}.
+{% if exploration_item.exploration_id != "0" and exploration_item.experiment_tier != "full" %}
+This was a `{{ exploration_item.experiment_tier }}` screening stage:
+- If correctness held and the screening signal justifies broader evaluation, promote this same item in place by setting `action` to `"advance_experiment"`, `adopted_conditions` to `[]`, and `publish` to `false`.
+- If the screening stage showed a regression, numerical mismatch, or negligible gain, stop here without running `"full"`—set `publish` to `false` and choose `continue_exploration` (to test a revised hypothesis in a child item), `start_new_round`, or `finish`.
+{% endif %}
 {% else %}
 No experiment was run for this item. Read the working record and the Checker's review to determine what the work delivered, what the evidence supports, and what remains unknown. Do not claim measurements, experiment results, or adoption for this item.
 {% endif %}
@@ -30,7 +36,7 @@ Write a JSON object in `{{ submission_path }}` with:
 - `exploration_id`: `{{ exploration_item.exploration_id }}`.
 - `analysis_summary`: one or two sentences explaining the result and decision. Include supporting Markdown in `record` if needed.
 - `adopted_conditions`: measured conditions in which you adopt this configuration, or `[]` for none.
-- `publish`: whether to preserve this checkout as a fixed starting point (`true` is required when finalizing baseline `#0`).
-- `action`: `continue_exploration` to build on this item, `start_new_round` to choose from mature parents, `finish` to ask the Checker to end this group's work{% if exploration_item.exploration_id == "0" %}, or `retry_experiment` (baseline `#0` only) to fix broken baseline `experiment_commands` and re-run `#0`{% endif %}. For another round, identify a concrete question and deliverable that differ from completed work.
+- `publish`: whether to preserve this checkout as a fixed `mature` starting point (`true` is required when finalizing baseline `#0`; candidate items with experiments must complete `"full"` evaluation before setting `publish: true`, and `advance_experiment` requires `publish: false`).
+- `action`: {% if exploration_item.exploration_id != "0" and exploration_item.experiment_result and exploration_item.experiment_tier != "full" %}`advance_experiment` to escalate this item in place to `"probe"` or `"full"`, {% endif %}`continue_exploration` to build on this item in a child node, `start_new_round` to choose from mature parents, `finish` to ask the Checker to end this group's work{% if exploration_item.exploration_id == "0" %}, or `retry_experiment` (baseline `#0` only) to fix broken baseline `experiment_commands` and re-run `#0`{% endif %}. For another round, identify a concrete question and deliverable that differ from completed work.
 
 Call `{{ tool }}` without arguments. If rejected, correct the same file and resubmit.

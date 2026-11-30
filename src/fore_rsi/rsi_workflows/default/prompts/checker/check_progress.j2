@@ -8,8 +8,8 @@ Before this workgroup starts another round, check what this item added toward th
 {{ exploration_item }}
 
 Explorer's conclusion: {{ conclusion }}
-Check the evidence in `{{ exploration_record_path }}` against the starting point and earlier work. For measurement claims, read `progress.md` beside that record and verify each cited value against the configuration it describes. A usable implementation, a new finding, or evidence that rules out a route counts as progress without a speedup or even a measurement. Repeating a known result, renaming a direction or proposing future work does not.
+Check the evidence in `{{ exploration_record_path }}` against the starting point and earlier work. For measurement claims, read `progress.md` beside that record and verify each cited value against the configuration and `experiment_tier` it describes. A usable implementation, a new finding, or a fast `"micro"`/`"probe"` screen that cleanly rules out a route counts as progress without a speedup or a `"full"` run. Repeating a known result, renaming a direction or proposing future work does not.
 {% if stop_conditions %}
-Whole-task stop conditions: {{ stop_conditions | tojson }}
+Whole-task stop conditions (confirmable only after `"full"` evaluation when experiments are used): {{ stop_conditions | tojson }}
 {% endif %}
 Call `{{ tool }}` with your finding and the evidence for it.

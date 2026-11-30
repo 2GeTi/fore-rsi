@@ -1230,3 +1230,69 @@ fn context_menu_keyboard_and_outside_click_are_client_owned() {
     assert!(outside.repaint);
     assert!(state.overlay.is_none());
 }
+
+// Ensure Shift + Left-drag activates native terminal selection and copy-on-select inside
+// mouse-reporting TUI panes (such as Work progress, codex, and pi) while keeping unmodified
+// clicks forwarded to the pane application.
+#[test]
+fn shift_drag_selects_and_copies_inside_mouse_reporting_pane() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    let mut pane_surface = surface();
+    pane_surface.panes[0].mouse_reporting = true;
+    state.set_pane_surface(pane_surface);
+    state.compose(106, 20).expect("mouse reporting pane frame");
+    let pane = state.hits.panes[0].clone();
+
+    // Unmodified click still goes to the mouse-reporting pane application.
+    let plain_down = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: pane.inner_rect.x,
+        row: pane.inner_rect.y,
+        modifiers: KeyModifiers::empty(),
+    };
+    let forwarded = state.handle_raw_events(vec![RawInputEvent::Mouse(plain_down)]);
+    assert_eq!(forwarded.requests.len(), 1);
+    assert!(state.selection.is_none());
+    state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        ..plain_down
+    })]);
+
+    // Shift + Left-drag bypasses pane mouse reporting and copies the selected range.
+    let mut shift_mouse = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: pane.inner_rect.x,
+        row: pane.inner_rect.y,
+        modifiers: KeyModifiers::SHIFT,
+    };
+    let down = state.handle_raw_events(vec![RawInputEvent::Mouse(shift_mouse)]);
+    assert!(down.requests.is_empty());
+    assert!(state.pane_mouse_gesture.is_none());
+    assert!(state.selection.is_some());
+
+    shift_mouse.kind = MouseEventKind::Drag(MouseButton::Left);
+    shift_mouse.column += 3;
+    let drag = state.handle_raw_events(vec![RawInputEvent::Mouse(shift_mouse)]);
+    assert!(drag.requests.is_empty());
+    assert!(state
+        .selection
+        .as_ref()
+        .is_some_and(crate::selection::Selection::is_dragging));
+
+    shift_mouse.kind = MouseEventKind::Up(MouseButton::Left);
+    let release = state.handle_raw_events(vec![RawInputEvent::Mouse(shift_mouse)]);
+    assert!(release.requests.is_empty());
+    assert!(release.repaint);
+    assert!(release.actions.iter().any(|action| matches!(
+        action,
+        ClientShellAction::Endpoint { request, .. }
+            if matches!(
+                &request.method,
+                crate::api::schema::Method::PaneSelectionRead(params)
+                    if params.pane_id == "pane_1"
+                        && params.anchor == crate::api::schema::PaneTextPoint { row: 0, col: 0 }
+                        && params.cursor == crate::api::schema::PaneTextPoint { row: 0, col: 3 }
+            )
+    )));
+}

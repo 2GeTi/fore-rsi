@@ -4,35 +4,39 @@
 [{{ markdown_cell(label) }}]({{ url }})
 {%- endmacro -%}
 {% macro measured_value(group, item, result) -%}
-  {%- if item.is_baseline and group.baseline is not none -%}{{ group.baseline }}{{ ' (control)' if group.baseline_source != item.id else '' }}
+  {%- if item.is_baseline and group.baseline is not none -%}{{ group.baseline }}{{ ('（对照）' if is_zh else ' (control)') if group.baseline_source != item.id else '' }}
   {%- elif result is none -%}—
-  {%- elif result.measurement.status == 'failed' -%}Failed
-  {%- elif result.measurement.status == 'reference' -%}Reference ({{ result.measurement.value if result.measurement.value is not none else 'no value' }})
+  {%- elif result.measurement.status == 'failed' -%}{{ '失败' if is_zh else 'Failed' }}
+  {%- elif result.measurement.status == 'reference' -%}{{ '参考' if is_zh else 'Reference' }} ({{ result.measurement.value if result.measurement.value is not none else ('无数值' if is_zh else 'no value') }})
   {%- else -%}{{ result.measurement.value }}
   {%- endif -%}
 {%- endmacro -%}
-# Task report
+# {{ '任务概览' if is_zh else 'Overview' }}
 
-## Goal
+## {{ '优化目标' if is_zh else 'Goal' }}
 
 {{ goal }}
 {% if outcome %}
-## Outcome
+## {{ '运行状态' if is_zh else 'Outcome' }}
 
 {{ outcome }}
 {% endif %}
 
-## Explorations
+## {{ '探索进展' if is_zh else 'Explorations' }}
 
 {% if explorations -%}
+{% if is_zh -%}
+| 节点 | 方案 | 状态 | 实验结果 | 结论 | 采纳工况 |
+{% else -%}
 | Node | Exploration | Status | Reported outcome | Conclusion | Adopted conditions |
+{% endif -%}
 | --- | --- | --- | --- | --- | --- |
 {% for item in explorations -%}
-| {{ report_link('#' ~ item.id, item.progress_url) }} | {{ report_link(item.name, item.record_url) }}{% if item.is_baseline %} (baseline){% endif %} | {{ item.status }}{% if item.branch_stop_reason %} · Stopped{% endif %} | {{ markdown_cell(item.experiment) }} | {{ markdown_cell(item.analysis or '—') }} | {{ markdown_cell(item.adopted_conditions | join(', ') or '—') }} |
+| {{ report_link('#' ~ item.id, item.progress_url) }} | {{ report_link(item.name, item.record_url) }}{% if item.is_baseline %} ({{ '基线' if is_zh else 'baseline' }}){% endif %} | {{ item.status }}{% if item.branch_stop_reason %} · {{ '已停止' if is_zh else 'Stopped' }}{% endif %} | {{ markdown_cell(item.experiment) }} | {{ markdown_cell(item.analysis or '—') }} | {{ markdown_cell(item.adopted_conditions | join(', ') or '—') }} |
 {% endfor -%}
 {% set stopped = explorations | selectattr('branch_stop_reason') | list %}
 {% if stopped %}
-## Stopped branches
+## {{ '提前停止的分支' if is_zh else 'Stopped branches' }}
 
 {% for reason, items in stopped | groupby('branch_stop_reason', case_sensitive=true) -%}
 - {% for item in items %}{{ report_link('#' ~ item.id, item.progress_url) }}{% if not loop.last %}, {% endif %}{% endfor %}: {{ markdown_cell(reason) }}
@@ -40,36 +44,35 @@
 {% endif -%}
 {% set pending = explorations | selectattr('cleanup_pending') | list %}
 {% if pending %}
-## Experiment cleanup unconfirmed
+## {{ '待确认资源清理' if is_zh else 'Experiment cleanup unconfirmed' }}
 
-Check each experiment's record and verify its work has stopped before reusing its resources.
+{{ '复用相关资源前，请先核对以下实验作业是否已停止并释放设备：' if is_zh else "Verify each experiment's work has stopped before reusing its resources:" }}
 
 {% for item in pending -%}
 - {{ report_link('#' ~ item.id, item.record_url) }}: {{ markdown_cell(item.name) }}
 {% endfor -%}
 {% endif -%}
 {% else -%}
-No explorations recorded yet.
+{{ '暂无探索记录。' if is_zh else 'No explorations recorded yet.' }}
 {% endif -%}
 {% if comparisons %}
-## Measurements
+## {{ '实测对比' if is_zh else 'Measurements' }}
 
-Gains compare valid measurements with baseline #0 from the same pool, under the same condition, metric, unit, and direction. Positive means better (↑ higher, ↓ lower). A missing or zero baseline leaves the gain blank (—). Parent links show lineage; the search chart's best value is a single observed result, not a sum of gains.
-
-| Exploration |{% for group in comparisons %} {{ markdown_cell(group.title) }} {{ '↑' if group.direction == 'higher' else '↓' }} | Gain vs #0 |{% endfor %}
+| {{ '方案' if is_zh else 'Exploration' }} |{% for group in comparisons %} {{ markdown_cell(group.title) }} {{ '↑' if group.direction == 'higher' else '↓' }} | {{ '较 #0 提升' if is_zh else 'Gain vs #0' }} |{% endfor %}
 | --- |{% for group in comparisons %} ---: | ---: |{% endfor %}
 {% for item in explorations -%}
-| {{ report_link('#' ~ item.id ~ ' ' ~ ('Baseline' if item.is_baseline else item.name), item.progress_url) }} |{% for group in comparisons %}{% set result = group.results.get(item.id) %} {{ measured_value(group, item, result) }} | {{ '%+.3g%%' | format(result.improvement) if result is not none and result.improvement is not none else '—' }} |{% endfor %}
+| {{ report_link('#' ~ item.id ~ ' ' ~ (('基线' if is_zh else 'Baseline') if item.is_baseline else item.name), item.progress_url) }} |{% for group in comparisons %}{% set result = group.results.get(item.id) %} {{ measured_value(group, item, result) }} | {{ '%+.3g%%' | format(result.improvement) if result is not none and result.improvement is not none else '—' }} |{% endfor %}
 {% endfor %}
 {% for group in comparisons %}
 ### {{ markdown_cell(group.title) }}
 
-{{ group.objective }}.{% if group.baseline_source is not none and group.baseline_source != '0' %} The baseline control was measured with exploration #{{ markdown_cell(group.baseline_source) }}.{% endif %}
+{% if group.baseline_source is not none and group.baseline_source != '0' %}{{ ('基线对照由 #' ~ markdown_cell(group.baseline_source) ~ ' 测得。') if is_zh else ('Baseline control measured in #' ~ markdown_cell(group.baseline_source) ~ '.') }}
 
-![Adopted milestones: {{ markdown_cell(group.title) }}]({{ group.milestones_url }})
+{% endif -%}
+![{{ ('采纳里程碑' if is_zh else 'Adopted milestones') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.milestones_url }})
 
-![Search history: {{ markdown_cell(group.title) }}]({{ group.search_url }})
+![{{ ('搜索历史' if is_zh else 'Search history') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.search_url }})
 
-[Measurement data (CSV)]({{ group.data_url }})
+[{{ '导出 CSV 数据' if is_zh else 'Measurement data (CSV)' }}]({{ group.data_url }})
 {% endfor -%}
 {% endif -%}

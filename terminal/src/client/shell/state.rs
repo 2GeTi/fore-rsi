@@ -117,6 +117,8 @@ pub(super) struct ShellHitMap {
     pub(super) mobile_close: Rect,
     pub(super) mobile_targets: Vec<(Rect, ClientMobileTarget)>,
     pub(super) mobile_max_scroll: usize,
+    pub(super) sidebar_detach: Rect,
+    pub(super) language_toggle: Rect,
     pub(super) global_launcher: Rect,
     pub(super) notification_toast: Rect,
     pub(super) global_menu_rows: Vec<(Rect, usize)>,
@@ -405,13 +407,18 @@ impl ClientSettingsSection {
         Self::Integrations,
     ];
 
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Theme => "theme",
-            Self::Indicators => "indicators",
-            Self::Sound => "sound",
-            Self::Toast => "toasts",
-            Self::Integrations => "integrations",
+    pub(super) fn localized_label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::Theme, false) => "theme",
+            (Self::Theme, true) => "主题",
+            (Self::Indicators, false) => "indicators",
+            (Self::Indicators, true) => "状态图标",
+            (Self::Sound, false) => "sound",
+            (Self::Sound, true) => "提示音",
+            (Self::Toast, false) => "toasts",
+            (Self::Toast, true) => "通知弹窗",
+            (Self::Integrations, false) => "integrations",
+            (Self::Integrations, true) => "集成",
         }
     }
 }
@@ -967,6 +974,7 @@ pub(crate) struct ClientShellState {
     pub(super) endpoint_error: Option<String>,
     pub(super) endpoint_error_deadline: Option<std::time::Instant>,
     pub(super) fore_rsi_stop_armed_until: Option<std::time::Instant>,
+    pub(super) fore_rsi_language_is_zh: bool,
     pub(super) dismissed_product_announcement: Option<(String, String)>,
     pub(super) saw_fore_rsi_agents: bool,
 }
@@ -1039,6 +1047,8 @@ impl ClientShellState {
                 .or_default()
                 .extend(saved.collapsed_groups);
         }
+        let fore_rsi_language_is_zh =
+            config.fore_rsi && render::sidebar_fore_rsi::ui_language_is_chinese();
         Self {
             machine_diagnostics: Default::default(),
             config,
@@ -1137,6 +1147,7 @@ impl ClientShellState {
             endpoint_error: None,
             endpoint_error_deadline: None,
             fore_rsi_stop_armed_until: None,
+            fore_rsi_language_is_zh,
             dismissed_product_announcement: None,
             saw_fore_rsi_agents: false,
         }
@@ -1879,8 +1890,14 @@ impl ClientShellState {
         if !self.config.clipboard_toast_enabled {
             return false;
         }
+        let message = if self.config.fore_rsi && render::sidebar_fore_rsi::ui_language_is_chinese()
+        {
+            "已复制到剪贴板"
+        } else {
+            "copied to clipboard"
+        };
         self.copy_feedback = Some(crate::app::state::CopyFeedback {
-            message: "copied to clipboard".to_owned(),
+            message: message.to_owned(),
         });
         self.copy_feedback_deadline = Some(now + std::time::Duration::from_secs(2));
         true
@@ -1934,16 +1951,24 @@ impl ClientShellState {
         false
     }
 
-    /// Expire the `Ctrl+C` confirmation window once `now` reaches its deadline.
+    /// Expire the `Ctrl+C` confirmation window and pick up external ForeRSI UI language changes.
     pub(crate) fn tick_fore_rsi_stop_arm(&mut self, now: std::time::Instant) -> bool {
+        let mut repaint = false;
         if self
             .fore_rsi_stop_armed_until
             .is_some_and(|deadline| now >= deadline)
         {
             self.fore_rsi_stop_armed_until = None;
-            return true;
+            repaint = true;
         }
-        false
+        if self.config.fore_rsi {
+            let is_zh = render::sidebar_fore_rsi::ui_language_is_chinese();
+            if self.fore_rsi_language_is_zh != is_zh {
+                self.fore_rsi_language_is_zh = is_zh;
+                repaint = true;
+            }
+        }
+        repaint
     }
 
     pub(crate) fn timer_delay(&self, now: std::time::Instant) -> std::time::Duration {

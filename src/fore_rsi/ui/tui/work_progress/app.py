@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Interactive Textual viewer for session exploration lineage, measurements, and Watchdog reports."""
+"""Two-pane Textual viewer for exploration lineage, Watchdog review nodes, and session `Overview`."""
 
 import asyncio
 import os
@@ -14,15 +14,13 @@ from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Button, Footer, OptionList, Static, Tab, Tabs
-from textual.widgets.option_list import Option
+from textual.widgets import Button, Footer, Static, Tab
 
 from fore_rsi.config import (
     UiLanguage,
     WorkflowConfig,
     read_ui_language,
     ui_language_path,
-    write_ui_language,
 )
 from fore_rsi.reporting import (
     ComparisonKey,
@@ -42,9 +40,8 @@ from fore_rsi.workflow_runtimes.watchdog_reports import WatchdogReports
 from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .details import ProgressDetails
-from .exploration_graph import ExplorationGraph
+from .exploration_graph import ExplorationGraph, GraphNode, nodes_equal
 from .i18n import (
-    LANGUAGE_BUTTON_LABELS,
     STATUS_STYLES,
     WORKFLOW_STATUS_LABELS,
     DisplayStatus,
@@ -53,44 +50,36 @@ from .i18n import (
 
 
 class WorkProgressApp(App[None], inherit_bindings=False):
-    """Render live or archived exploration DAGs, Watchdog reports, and detail tabs for one session.
+    """Render the upper exploration/Watchdog graph and lower `Overview` / `Proposal` / `Experiments` pane.
 
     Launched inside the `Work progress` terminal pane by `work_progress_runner.run_embedded_page()`.
     Opens `ExplorationPool` in read-only SQLite mode, polls incremental updates every 3 seconds via
-    `refresh_items()`, and synchronizes the shared UI language preference with the terminal client.
+    `refresh_items()`, syncs the shared UI language preference (`~/.config/fore-rsi/ui-language`)
+    toggled from the terminal sidebar, and forwards mouse text selections to the system clipboard.
     """
 
     ENABLE_COMMAND_PALETTE = False
     BINDINGS: ClassVar[list[BindingType]] = [
         ("r", "resume_session", "Resume"),
-        ("f", "filter", "Toggle filter"),
         ("d", "toggle_details", "Toggle details"),
     ]
 
     CSS = """
     Screen { background: $background; color: $text; }
-    #masthead { height: auto; min-height: 1; padding: 0 1; }
-    #session-status { width: 1fr; height: auto; padding-right: 1; text-wrap: nowrap; text-overflow: ellipsis; }
-    #resume-session, #toggle-language, #toggle-details { height: 1; border: none; background: $background; color: $primary; }
+    Screen * { scrollbar-size: 1 1; }
+    #masthead { height: 1; padding: 0 1; }
+    #session-status { width: 1fr; height: 1; padding-right: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+    #resume-session, #toggle-details { height: 1; border: none; background: $background; color: $primary; }
     #resume-session { width: auto; min-width: 10; padding: 0 1; color: $success; text-style: bold; }
-    #toggle-language { width: auto; min-width: 8; padding: 0 1; }
     #toggle-details { width: 3; min-width: 3; padding: 0; }
     #progress-panels { height: 1fr; }
-    #graphs, #details { height: 1fr; }
-    #lineage { width: 2fr; padding: 0 1; }
-    #report-history { width: 1fr; padding: 0 1; border-left: solid $panel; }
-    #report-chain { height: 1fr; background: $background; }
-    #reports-title, #explorations-title { height: 1; text-style: bold; }
-    #details { padding: 0 1; }
+    #graphs, #details { height: 1fr; padding: 0 1; }
+    #empty { height: 1fr; content-align: center middle; color: $text-muted; }
     #panel-divider { height: 1; }
     #resize-handle { height: 1; width: 1fr; color: $text-muted; }
     #resize-handle:hover { color: $primary; }
     #divider-end { height: 1; width: 1; color: $text-muted; }
-    #legend { height: auto; }
-    #empty { height: 1fr; content-align: center middle; color: $text-muted; }
     #detail-bar { height: 2; }
-    #details.-report #detail-bar { height: 1; }
-    #details.-report #detail-name { max-width: 100%; }
     #detail-tabs { height: 2; width: 1fr; }
     #detail-name { width: auto; max-width: 40%; height: 1; padding-right: 2; text-style: bold; text-overflow: ellipsis; text-wrap: nowrap; }
     #detail-parents { width: auto; max-width: 35%; height: 1; padding-left: 2; text-align: right; color: $text-muted; text-overflow: ellipsis; text-wrap: nowrap; }
@@ -100,13 +89,13 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     """
 
     def __init__(self, session_directory: Path) -> None:
-        """Bind read-only pool, Watchdog, and language readers for `session_directory`."""
-        # Inherit the host terminal's ANSI palette unless `TEXTUAL_THEME` overrides it.
+        """Bind read-only pool, Watchdog, report, and language readers for `session_directory`."""
         super().__init__(ansi_color=True if not os.environ.get("TEXTUAL_THEME") else None)
         if not os.environ.get("TEXTUAL_THEME"):
             self.theme = "ansi-dark"
-        self.session_directory = session_directory
-        self.pool = ExplorationPool(session_directory, read_only=True)
+        self.session_directory = session_directory.resolve()
+        self.task_report_path = self.session_directory / "report.md"
+        self.pool = ExplorationPool(self.session_directory, read_only=True)
         self.pool_changes = self.pool.changes()
         self.refresh_lock = asyncio.Lock()
         self.refresh_pending = False
@@ -115,26 +104,32 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.workflow_state: WorkflowState | None = None
         self.stop_reason: str | None = None
         self.standby_live = False
-        self.watchdog_reports = WatchdogReports(session_directory)
+        self.has_task_report = False
+        self.watchdog_reports = WatchdogReports(self.session_directory)
         self.report_paths: list[Path] = []
         self.language_path = ui_language_path()
-        self.language = read_ui_language(self.language_path)
+        self.language_mtime_ns: int | None = None
+        self.language = self.poll_language_file()
         self.last_filter: str = "retired"
         self.hidden_status: str | None = None
         self.items: list[ExplorationItem] = []
         self.baselines: dict[ComparisonKey, MeasuredBaseline] = {}
-        self.selected: ExplorationItem | Path | None = None
+        self.selected: GraphNode | None = None
         self.details_visible = True
-        self.split_ratio = 0.5
+        self.split_ratio = 0.46
+        self.applied_split_key: tuple[int, bool, int] | None = None
+        self.last_can_resume: bool | None = None
 
     # -------------------------------------------------------------------------
     # App composition, lifecycle, polling (`refresh_items`), and node selection
     # -------------------------------------------------------------------------
 
     def compose(self) -> ComposeResult:
-        """Assemble the status/language masthead, upper lineage/Watchdog panes, divider, and detail pane."""
+        """Assemble the single-row masthead, upper graph pane, draggable divider, and lower tab pane."""
         with Horizontal(id="masthead"):
-            yield Static(id="session-status", markup=False)
+            status = Static(id="session-status", markup=False)
+            status.auto_links = False
+            yield status
             resume_btn = Button(
                 self.tr("Resume (R)"),
                 id="resume-session",
@@ -142,23 +137,10 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             )
             resume_btn.display = False
             yield resume_btn
-            yield Button(
-                LANGUAGE_BUTTON_LABELS[self.language],
-                id="toggle-language",
-                tooltip=self.tr("Switch language"),
-            )
         with ProgressPanels(id="progress-panels"):
-            with Horizontal(id="graphs"):
-                with Vertical(id="lineage"):
-                    yield Static(self.tr("Explorations"), id="explorations-title")
-                    legend = Static(self.legend(), id="legend")
-                    legend.auto_links = False
-                    yield legend
-                    yield Static(self.tr("No explorations to display"), id="empty")
-                    yield ExplorationGraph()
-                with Vertical(id="report-history"):
-                    yield Static(self.tr("Watchdog reports"), id="reports-title")
-                    yield OptionList(id="report-chain", compact=True)
+            with Vertical(id="graphs"):
+                yield Static(self.tr("No explorations to display"), id="empty")
+                yield ExplorationGraph()
             with Horizontal(id="panel-divider"):
                 yield ProgressDivider()
                 yield Button(
@@ -171,15 +153,14 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         yield ProgressFooter()
 
     async def on_mount(self) -> None:
-        """Load the initial session snapshot, focus the active pane, and start 3-second polling."""
+        """Load the initial session snapshot, focus the graph, and start state/language timers."""
         self.graph = self.query_one(ExplorationGraph)
-        self.report_chain = self.query_one("#report-chain", OptionList)
         self.details = self.query_one(ProgressDetails)
         await self.refresh_items()
-        if self.selected is not None:
-            target = self.report_chain if isinstance(self.selected, Path) else self.graph
-            target.focus()
+        if self.graph.display:
+            self.graph.focus()
         self.set_interval(3, self.refresh_items)
+        self.set_interval(1.0, self.sync_language)
         self.call_after_refresh(self.apply_split)
 
     async def on_unmount(self) -> None:
@@ -188,13 +169,31 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         async with self.refresh_lock:
             await asyncio.to_thread(self.pool_changes.close)
 
-    async def refresh_items(self) -> None:
-        """Serialize and coalesce incremental session polls across the 3-second timer and manual wakes.
+    def poll_language_file(self) -> UiLanguage:
+        """Read `self.language_path` only when its `st_mtime_ns` changed on disk."""
+        try:
+            mtime_ns: int | None = self.language_path.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = None
+        if mtime_ns == self.language_mtime_ns and hasattr(self, "language"):
+            return self.language
+        self.language_mtime_ns = mtime_ns
+        return read_ui_language(self.language_path)
 
-        Invoked once in `on_mount()`, every 3 seconds thereafter, and shortly after pressing `R`
-        to resume. Coalescing behind `self.refresh_lock` prevents overlapping ticks from calling
-        `next(self.pool_changes)` concurrently across worker threads.
-        """
+    def sync_language(self) -> None:
+        """Apply sidebar language switches within 1 second without re-reading unchanged files."""
+        language = self.poll_language_file()
+        if language != self.language:
+            self.apply_language(language)
+
+    @on(events.TextSelected)
+    def copy_selected_text(self) -> None:
+        """Copy mouse-selected text to the clipboard via OSC 52 (forwarded by Herdr to OS clipboard)."""
+        if selected := self.screen.get_selected_text():
+            self.copy_to_clipboard(selected)
+
+    async def refresh_items(self) -> None:
+        """Serialize and coalesce incremental session polls across the 3-second timer and manual wakes."""
         if self.refresh_lock.locked():
             self.refresh_pending = True
             return
@@ -206,24 +205,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                     break
 
     async def poll_session_state(self) -> None:
-        """Poll language, SQLite pool revisions, Watchdog reports, and workflow state incrementally.
-
-        Called under `self.refresh_lock` by `refresh_items()`. Preserves the operator's
-        current exploration or Watchdog selection across refreshes.
-
-        Incremental refresh pipeline:
-            sync external UI language change (from `ui_language_path`)
-                --> `asyncio.to_thread(next, pool_changes, False)` changed?
-                    +-- True  --> `pool.read_progress()` --> recompute `#0` `baselines` per metric group
-                    +-- False --> reuse cached `items` and `baselines`
-                --> gather `watchdog_reports.list()`, `read_task_stop()`, `read_workflow_session()`
-                --> append newly published Watchdog options (or rebuild if list prefix changed)
-                --> [any state changed or `selected is None`] `redraw()`
-                --> [`details_visible`] `details.refresh_file()`
-        """
-        language = read_ui_language(self.language_path)
-        if language != self.language:
-            self.apply_language(language)
+        """Poll language, SQLite pool revisions, Watchdog reports, `report.md`, and workflow state."""
+        self.sync_language()
 
         changed = await asyncio.to_thread(next, self.pool_changes, False)
         if changed:
@@ -235,10 +218,11 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 if (baseline := comparison_baseline(observations, baseline_index)) is not None
             }
 
-        paths, task_stop, workflow = await asyncio.gather(
+        paths, task_stop, workflow, has_report = await asyncio.gather(
             asyncio.to_thread(self.watchdog_reports.list),
             asyncio.to_thread(read_task_stop, self.session_directory),
             asyncio.to_thread(WorkflowRunner.read_workflow_session, self.session_directory),
+            asyncio.to_thread(self.task_report_path.is_file),
         )
         state = (
             None
@@ -251,51 +235,38 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             if workflow is not None and workflow.get("stop_reason")
             else None
         )
-        if (task_stop, state, standby_live, stop_reason) != (
+        if (task_stop, state, standby_live, stop_reason, paths, has_report) != (
             self.task_stop,
             self.workflow_state,
             self.standby_live,
             self.stop_reason,
+            self.report_paths,
+            self.has_task_report,
         ):
-            self.task_stop, self.workflow_state, self.standby_live, self.stop_reason = (
+            (
+                self.task_stop,
+                self.workflow_state,
+                self.standby_live,
+                self.stop_reason,
+                self.report_paths,
+                self.has_task_report,
+            ) = (
                 task_stop,
                 state,
                 standby_live,
                 stop_reason,
+                paths,
+                has_report,
             )
             changed = True
 
-        if paths != self.report_paths:
-            start = len(self.report_paths)
-            if paths[:start] != self.report_paths:
-                self.report_chain.clear_options()
-                start = 0
-            self.report_chain.add_options(
-                Option(
-                    Text(
-                        ("↓\n" if report_index else "") + f"● #{report_index + 1}  {path.name}",
-                        no_wrap=True,
-                        overflow="ellipsis",
-                    ),
-                    id=str(path),
-                )
-                for report_index, path in enumerate(paths[start:], start)
-            )
-            self.report_paths = paths
-            changed = True
-
-        if changed or self.selected is None:
+        if changed or (self.selected is None and (self.items or self.report_paths)):
             self.redraw()
         if self.details_visible:
             await self.details.refresh_file()
 
-    def redraw(self, selection: ExplorationItem | Path | None = None) -> None:
-        """Re-render the status banner, DAG canvas, Watchdog highlight, legend, and detail header.
-
-        Resolves `selection` (or `self.selected`) by `exploration_id` or report `Path` so pool
-        updates never reset the operator's active node; falls back to the first visible item or
-        Watchdog report when the prior selection is filtered out.
-        """
+    def redraw(self, selection: GraphNode | None = None, *, node_clicked: bool = False) -> None:
+        """Re-render the single-row top bar, exploration/Watchdog graph, and lower detail tabs."""
         self.show_session_status()
         hidden = {
             item.exploration_id
@@ -310,67 +281,55 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             selection = next((item for item in visible if item.exploration_id == old_id), None)
             if selection is None:
                 selection = visible[0] if visible else next(iter(self.report_paths), None)
-        if selection != self.selected:
-            self.details.file = None
+        if not nodes_equal(selection, self.selected):
+            self.details.commands_expanded = False
+            self.details.controls_expanded = False
             self.details.read_error = ""
         self.selected = selection
-        selected_id = selection.exploration_id if isinstance(selection, ExplorationItem) else None
-        self.graph.show_items(self.items, selected_id, hidden)
-        self.graph.display = bool(visible)
-        self.query_one("#empty").display = not visible
-        self.query_one("#lineage").display = bool(self.items) or not self.report_paths
-        self.query_one("#explorations-title").display = bool(self.report_paths)
-        self.query_one("#report-history").display = bool(self.report_paths)
-        with self.report_chain.prevent(OptionList.OptionHighlighted):
-            self.report_chain.highlighted = (
-                self.report_paths.index(selection) if isinstance(selection, Path) else None
-            )
-        legend = self.query_one("#legend", Static)
-        legend.display = bool(self.items)
-        legend.update(self.legend())
+        has_graph_nodes = bool(visible or self.report_paths)
+        self.graph.display = has_graph_nodes
+        self.query_one("#empty").display = not has_graph_nodes
+        self.graph.show_items(self.items, selection, hidden, self.report_paths)
+        self.details.sync_tabs_for_selection(node_clicked=node_clicked)
         self.apply_split()
         self.details.show_selection()
 
-    async def select_node(self, selection: ExplorationItem | Path) -> None:
-        """Activate an exploration node or Watchdog report, expanding and scrolling `#details`."""
-        changed = selection != self.selected
-        if changed:
-            self.redraw(selection)
+    async def select_node(self, selection: GraphNode) -> None:
+        """Select a graph node in O(1) without recomputing DAG layout or recomposing footer keys."""
+        node_changed = not nodes_equal(selection, self.selected)
+        leaving_overview = self.details.tab == "overview-tab"
+        if node_changed:
+            self.details.commands_expanded = False
+            self.details.controls_expanded = False
+            self.details.read_error = ""
+        self.selected = selection
+        self.graph.update_selection(selection)
+        self.details.sync_tabs_for_selection(node_clicked=True)
+        self.apply_split()
+        self.details.show_selection()
+        if node_changed or leaving_overview:
             self.query_one("#detail-scroll", VerticalScroll).scroll_home(animate=False)
         if not self.details_visible:
             await self.action_toggle_details()
-        elif changed:
+        else:
             await self.details.refresh_file()
 
     async def on_exploration_graph_selected(self, event: ExplorationGraph.Selected) -> None:
         """Handle mouse click or arrow-key selection emitted by `ExplorationGraph`."""
         await self.select_node(event.item)
 
-    async def on_exploration_graph_inspect(self) -> None:
-        """Handle `Enter` on `ExplorationGraph` by expanding details and focusing `#detail-tabs`."""
-        if not isinstance(self.selected, ExplorationItem):
-            if not self.graph.node_regions:
-                return
-            await self.select_node(next(iter(self.graph.node_regions.values())))
-        if not self.details_visible:
-            await self.action_toggle_details()
-        self.query_one("#detail-tabs", Tabs).focus()
+    def action_toggle_commands(self) -> None:
+        """Expand or collapse the execution-command block inside `ProgressDetails`."""
+        self.details.commands_expanded = not self.details.commands_expanded
+        self.details.show_selection()
 
-    @on(OptionList.OptionHighlighted, "#report-chain")
-    @on(OptionList.OptionSelected, "#report-chain")
-    async def select_report(self, event: OptionList.OptionMessage) -> None:
-        """Display a Watchdog report in `#details` when highlighted or selected in `#report-chain`."""
-        if event.option_id is not None and (path := Path(event.option_id)) in self.report_paths:
-            await self.select_node(path)
-
-    @on(events.DescendantFocus, "#report-chain")
-    def focus_report_chain(self) -> None:
-        """Select the first Watchdog report automatically when `#report-chain` receives focus."""
-        if self.report_chain.highlighted is None:
-            self.report_chain.action_first()
+    def action_toggle_controls(self) -> None:
+        """Expand or collapse measured parent control baselines inside `ProgressDetails`."""
+        self.details.controls_expanded = not self.details.controls_expanded
+        self.details.show_selection()
 
     # -------------------------------------------------------------------------
-    # Session status banner, blocker diagnostics, status legend, and filtering
+    # Single-row status + filter masthead, blocker diagnostics, and filtering
     # -------------------------------------------------------------------------
 
     @property
@@ -410,12 +369,16 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.set_timer(0.3, self.refresh_items)
 
     def show_session_status(self) -> None:
-        """Render workflow stop reasons, active Explorer slot usage, and Experiment blockers."""
-        self.query_one("#resume-session", Button).display = self.can_resume_session
-        self.refresh_bindings()
+        """Render workflow status, active Explorer slots, blockers, and status filters on one row."""
+        can_resume = self.can_resume_session
+        self.query_one("#resume-session", Button).display = can_resume
+        if can_resume != self.last_can_resume:
+            self.last_can_resume = can_resume
+            self.refresh_bindings()
         status = self.query_one("#session-status", Static)
-        lines: list[Text] = []
+        segments: list[Text] = []
         details: list[str] = []
+
         if self.task_stop is not None:
             title = self.tr("Task stopped")
             cause_key = {
@@ -423,49 +386,72 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 "condition": "Stop condition met",
                 "operator": "Stopped by user",
             }.get(self.task_stop.cause, "Task stopped")
-            cause = self.tr(cause_key)
-            line = Text.assemble((title + ": ", "bold"), cause)
-            if self.can_resume_session:
-                line.append(
-                    f"  ·  {self.tr('Press R or message Coordinator to resume')}",
+            segment = Text.assemble((title + ": ", "bold"), self.tr(cause_key))
+            if can_resume:
+                segment.append(
+                    f" · {self.tr('Press R or message Coordinator to resume')}",
                     style="dim",
                 )
-            lines.append(line)
+            segments.append(segment)
             details.append(
                 "\n\n".join(
                     part for part in (self.task_stop.reason, self.task_stop.evidence) if part
                 )
             )
         elif self.workflow_state in WORKFLOW_STATUS_LABELS:
-            line = Text(self.tr(WORKFLOW_STATUS_LABELS[self.workflow_state]), style="bold")
+            segment = Text(self.tr(WORKFLOW_STATUS_LABELS[self.workflow_state]), style="bold")
             if self.stop_reason:
                 one_line = " ".join(self.stop_reason.split())
-                short = one_line if len(one_line) <= 72 else f"{one_line[:69]}..."
-                line.append(f": {short}")
+                short = one_line if len(one_line) <= 56 else f"{one_line[:53]}..."
+                segment.append(f": {short}")
                 details.append(self.stop_reason)
-            if self.can_resume_session:
-                line.append(
-                    f"  ·  {self.tr('Press R or message Coordinator to resume')}",
+            if can_resume:
+                segment.append(
+                    f" · {self.tr('Press R or message Coordinator to resume')}",
                     style="dim",
                 )
-            lines.append(line)
+            segments.append(segment)
 
         if self.show_live_progress and (slots := self.session_progress.explorer_slots) is not None:
             active, quota = slots
             quota_text = quota if quota != "unlimited" else "∞"
             label = f"{self.tr('Exploration groups')} {active}/{quota_text}"
             if quota == 0:
-                label += f" · {self.tr('Paused')}"
-            lines.append(Text(label))
+                label += f" ({self.tr('Paused')})"
+            segments.append(Text(label, style="bold"))
 
         if self.show_live_progress and self.session_progress.experiment_blocker:
             title = self.tr("Experiment team blocked")
-            reason = self.session_progress.experiment_blocker
-            lines.append(Text.assemble((title + ": ", "bold magenta"), " ".join(reason.split())))
-            details.append(f"{title}: {reason}")
+            reason = " ".join(self.session_progress.experiment_blocker.split())
+            short_reason = reason if len(reason) <= 44 else f"{reason[:41]}..."
+            segments.append(Text.assemble((title + ": ", "bold magenta"), short_reason))
+            details.append(f"{title}: {self.session_progress.experiment_blocker}")
 
-        status.update(Text("\n").join(lines))
+        if filters := self.status_filters():
+            segments.append(filters)
+
+        line = Text(no_wrap=True)
+        for index, part in enumerate(segments):
+            if index:
+                line.append("  ·  ", style="dim")
+            line.append_text(part)
+        status.update(line)
         status.tooltip = Text("\n\n".join(details)) if details else None
+
+    def status_filters(self) -> Text:
+        """Build inline clickable status-filter badges (`● Exploring  ○ Retired`) for `#masthead`."""
+        badges = Text(no_wrap=True)
+        present = {self.display_status(item) for item in self.items}
+        for status, (label, color) in STATUS_STYLES.items():
+            if status not in present:
+                continue
+            if badges:
+                badges.append("  ")
+            hidden = status == self.hidden_status
+            click = {"@click": f"app.filter('{status}')"}
+            badges.append("○" if hidden else "●", Style(color=color, meta=click))
+            badges.append(" " + self.tr(label), Style(dim=hidden, strike=hidden, meta=click))
+        return badges
 
     def display_status(self, item: ExplorationItem) -> DisplayStatus:
         """Return `"blocked"` when `item_blocker(item)` is active, otherwise `item.status`."""
@@ -490,25 +476,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             )
         return None
 
-    def legend(self) -> Text:
-        """Build the interactive status legend whose badges toggle `app.filter('<status>')`."""
-        legend = Text()
-        present = {self.display_status(item) for item in self.items}
-        for status, (label, color) in STATUS_STYLES.items():
-            if status not in present:
-                continue
-            if legend:
-                legend.append("  ")
-            hidden = status == self.hidden_status
-            click = {"@click": f"app.filter('{status}')"}
-            legend.append("○" if hidden else "●", Style(color=color, meta=click))
-            legend.append(" " + self.tr(label), Style(dim=hidden, strike=hidden, meta=click))
-        if any(item.parent_exploration_ids for item in self.items):
-            legend.append("  ·  " + self.tr("Links show lineage"), style="dim")
-        return legend
-
     async def action_filter(self, status: str | None = None) -> None:
-        """Toggle filtering out explorations matching `status` (defaults to `self.last_filter`)."""
+        """Toggle filtering out explorations matching `status` when clicked in `#masthead`."""
         self.last_filter = status or self.last_filter
         self.hidden_status = None if self.hidden_status == self.last_filter else self.last_filter
         self.redraw()
@@ -519,23 +488,29 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     # -------------------------------------------------------------------------
 
     def apply_split(self) -> None:
-        """Partition vertical height between `#graphs` and `#details` using `self.split_ratio`."""
+        """Partition vertical height between `#graphs` and `#details`, skipping redundant updates."""
         panels = self.query_one("#progress-panels")
-        has_selection = self.selected is not None
-        self.query_one("#panel-divider").display = has_selection
-        details = self.query_one("#details")
-        details.display = has_selection and self.details_visible
-        available = max(0, panels.content_size.height - int(has_selection))
+        has_lower = self.selected is not None or self.has_task_report
+        show_details = has_lower and self.details_visible
+        available = max(0, panels.content_size.height - int(has_lower))
         if not available:
             return
-        graphs = self.query_one("#graphs")
-        if details.display:
+        if show_details:
             minimum = min(6, available // 2)
             upper = max(minimum, min(available - minimum, round(available * self.split_ratio)))
-            graphs.styles.height = upper
-            details.styles.height = available - upper
         else:
-            graphs.styles.height = available
+            upper = available
+        split_key = (available, show_details, upper)
+        self.query_one("#panel-divider").display = has_lower
+        details = self.query_one("#details")
+        details.display = show_details
+        if split_key == self.applied_split_key:
+            return
+        self.applied_split_key = split_key
+        graphs = self.query_one("#graphs")
+        graphs.styles.height = upper
+        if show_details:
+            details.styles.height = available - upper
 
     def resize_panels(self, screen_y: int) -> None:
         """Recompute `self.split_ratio` from a mouse-drag `screen_y` coordinate on `ProgressDivider`."""
@@ -563,38 +538,20 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         if self.details_visible:
             await self.details.refresh_file()
         else:
-            target = self.report_chain if isinstance(self.selected, Path) else self.graph
-            target.focus()
-
-    @on(Button.Pressed, "#toggle-language")
-    def action_toggle_language(self) -> None:
-        """Switch between English (`en`) and Chinese (`zh`) and persist to `ui_language_path`."""
-        language: UiLanguage = "en" if self.language == "zh" else "zh"
-        try:
-            write_ui_language(self.language_path, language)
-        except OSError as exc:
-            self.notify(
-                f"{self.tr('Cannot save interface language')}: {exc}", severity="error"
-            )
-            return
-        self.apply_language(language)
+            self.graph.focus()
 
     def apply_language(self, language: UiLanguage) -> None:
         """Update all static headings, tab titles, tooltips, and footer keys to `language`."""
         self.language = language
-        button = self.query_one("#toggle-language", Button)
-        button.label = LANGUAGE_BUTTON_LABELS[language]
-        button.tooltip = self.tr("Switch language")
         resume_btn = self.query_one("#resume-session", Button)
         resume_btn.label = self.tr("Resume (R)")
         resume_btn.tooltip = self.tr("Resume workflow execution")
-        self.query_one("#explorations-title", Static).update(self.tr("Explorations"))
-        self.query_one("#reports-title", Static).update(self.tr("Watchdog reports"))
         self.query_one("#empty", Static).update(self.tr("No explorations to display"))
         for tab_id, label in (
             ("overview-tab", "Overview"),
+            ("proposal-tab", "Proposal"),
             ("experiment", "Experiments"),
-            ("record", "Exploration log"),
+            ("watchdog-tab", "Watchdog report"),
         ):
             self.query_one(f"#{tab_id}", Tab).label = self.tr(label)
         toggle_tooltip = (

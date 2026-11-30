@@ -215,6 +215,10 @@ pub fn spawn_server_daemon(seed_workspace: bool) -> io::Result<u32> {
     let mut command = build_server_daemon_command(exe);
     if !seed_workspace {
         command.env_remove(STARTUP_CWD_ENV_VAR);
+        let data_dir = crate::session::data_dir();
+        if std::fs::create_dir_all(&data_dir).is_ok() {
+            command.current_dir(data_dir);
+        }
     }
 
     let pid =

@@ -18,19 +18,22 @@ if TYPE_CHECKING:
     from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
 
 
+type WorkgroupForkSource = BaseAgent | ForkSnapshot | Mapping[str, ForkSnapshot] | None
+
+
 class Workgroup:
     """Own the collaborating agent instances belonging to one logical workgroup.
 
-    When `fork_source` is set (to a `ForkSnapshot` or a closed `BaseAgent`), starting a
-    member of the matching role forks its native conversation from `fork_source`; other
-    roles in the same group (such as `Checker`) open fresh conversations.
+    When `fork_source` is set (to a `ForkSnapshot`, a per-harness `Mapping[str, ForkSnapshot]`,
+    or a closed `BaseAgent`), starting a member of the matching role and harness forks its
+    native conversation from that snapshot; other roles or harnesses open fresh conversations.
     """
 
     def __init__(
         self,
         workgroup_name: str,
         *,
-        fork_source: BaseAgent | ForkSnapshot | None = None,
+        fork_source: WorkgroupForkSource = None,
         saved_agent_names: Mapping[str, str] | None = None,
     ) -> None:
         """Bind `workgroup_name`, optional `fork_source`, and saved resume member names."""
@@ -62,7 +65,9 @@ class Workgroup:
         try:
             async with asyncio.TaskGroup() as startup:
                 for role in agents:
-                    if isinstance(self.fork_source, ForkSnapshot):
+                    if isinstance(self.fork_source, Mapping):
+                        fork_runtime = self.fork_source
+                    elif isinstance(self.fork_source, ForkSnapshot):
                         fork_runtime = (
                             self.fork_source.runtime_source
                             if issubclass(role, self.fork_source.role)
@@ -111,8 +116,10 @@ class Workgroup:
         try:
             await agent.close()
         finally:
-            self.retired_records[agent.get_full_name()] = (
-                agent.agent_runtime.conversation_files() or prior_files
+            key = agent.get_full_name()
+            current_files = agent.agent_runtime.conversation_files() or prior_files
+            self.retired_records[key] = tuple(
+                dict.fromkeys((*self.retired_records.get(key, ()), *current_files))
             )
             self.agents.pop(agent.agent_name, None)
 
@@ -142,7 +149,7 @@ class Workgroups(Mapping[str, Workgroup]):
         workspace_id: str,
         workgroup_name: str | None = None,
         agents: Sequence[type[BaseAgent]] = (),
-        fork_source: BaseAgent | ForkSnapshot | None = None,
+        fork_source: WorkgroupForkSource = None,
         saved_agent_names: Mapping[str, str] | None = None,
     ) -> Workgroup:
         """Register a new `Workgroup` (`workgroup-N` by default) and start any requested `agents`."""

@@ -46,14 +46,14 @@ repos:
 
       - id: fore-rsi-terminal-format
         name: ForeRSI terminal rustfmt
-        entry: cargo fmt --manifest-path terminal/Cargo.toml --check
+        entry: uv run --no-sync python -c 'import subprocess; raise SystemExit(subprocess.call(["cargo", "fmt", "--check"], cwd="terminal"))'
         language: system
         files: ^terminal/
         pass_filenames: false
 
       - id: fore-rsi-terminal-clippy
         name: ForeRSI terminal clippy
-        entry: cargo clippy --manifest-path terminal/Cargo.toml --all-targets --locked -- -D warnings
+        entry: uv run --no-sync python -c 'import subprocess; raise SystemExit(subprocess.call(["cargo", "clippy", "--all-targets", "--locked", "--", "-D", "warnings"], cwd="terminal"))'
         language: system
         files: ^terminal/
         pass_filenames: false

@@ -35,6 +35,7 @@ from fore_rsi.agent_runtimes.codex.threads import (
 from fore_rsi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
 from fore_rsi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from fore_rsi.config import AgentConfig
+from fore_rsi.utils.paths import write_private_text
 
 
 class CodexAgentRuntime(AgentRuntime):
@@ -346,13 +347,14 @@ class CodexAgentRuntime(AgentRuntime):
                 server, self.app_server = self.app_server, None
                 await server.close()
 
-    def has_saved_conversation(self) -> bool:
+    @classmethod
+    def has_saved_member(
+        cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
+    ) -> bool:
         """Return whether this Codex member already owns a registered native thread ID."""
         try:
-            return (
-                member_thread_id(self.workflow_directory, self.get_agent_file_path(".id"))
-                is not None
-            )
+            record = cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".id")
+            return member_thread_id(workflow_directory, record) is not None
         except ValueError:
             return False
 
@@ -445,6 +447,8 @@ class CodexAgentRuntime(AgentRuntime):
             except Exception:
                 await server.request("thread/delete", {"threadId": thread.id})
                 raise
+        else:
+            write_private_text(self.get_agent_file_path(".id"), f"{thread.id}\n")
         self.thread = thread
         await server.request(
             "thread/name/set", {"threadId": thread.id, "name": self.session_display_name}

@@ -110,7 +110,7 @@ def comparison_baseline(
     # Seed `#0` often records code state without running benchmarks; accept the first descendant run
     # that measured `#0` as a control under the identical comparison basis.
     for row in observations:
-        if BASELINE_ID in row.ancestor_ids:
+        if row.measurement.status == "valid" and BASELINE_ID in row.ancestor_ids:
             for control in row.measurement.parents:
                 if control.exploration_id == BASELINE_ID:
                     return MeasuredBaseline(control.value, row)
@@ -135,6 +135,33 @@ def improvement_percent(
         else baseline.value - result.value
     )
     return change / abs(baseline.value) * 100
+
+
+def comparable_groups(
+    items: list[ExplorationItem],
+    groups: dict[ComparisonKey, list[Observation]],
+) -> dict[ComparisonKey, list[Observation]]:
+    """Filter `groups` to cross-exploration comparison series, excluding screening-only metrics.
+
+    Retains `(condition, metric, unit, direction)` keys declared in `target_metrics`, measured on
+    baseline `#0`, or containing at least one `"valid"` observation so one-off `"micro"` / `"probe"`
+    `reference` checks stay in per-item records without bloating global charts or prompt catalogs.
+    """
+    target_keys = {
+        target.comparison_key()
+        for item in items
+        if item.status != "rejected" and item.experiment_tier == "full"
+        for target in item.target_metrics
+    }
+    return {
+        key: observations
+        for key, observations in groups.items()
+        if key in target_keys
+        or any(
+            obs.measurement.status == "valid" or obs.exploration_id == BASELINE_ID
+            for obs in observations
+        )
+    }
 
 
 def comparison_key(result: ExperimentMetricResult) -> ComparisonKey:

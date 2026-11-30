@@ -11,7 +11,8 @@ Write the baseline as a JSON object in `{{ submission_path }}`:
 - `description`: briefly identify the source revision, configuration and what later directions will compare against.
 - `parent_exploration_ids`: `[]` because this is the starting point.
 - `code_workspace_path`: the absolute path to the prepared source directory.
-- `experiment_commands`: commands in execution order for the Experimenter to measure the task's routine iteration baseline workloads on `#0` (keep runtime port and device slot bindings adaptable to the Experimenter's held grant rather than hardcoding a single host port or GPU), or `[]` when no runnable baseline benchmark applies or a heavy suite is deferred to final validation.
+- `experiment_commands`: commands in execution order for the Experimenter to measure the task's routine iteration baseline workloads on `#0` (keep runtime port and device slot bindings adaptable to the Experimenter's leased units rather than hardcoding a single host port or GPU), or `[]` when no runnable baseline benchmark applies or a heavy suite is deferred to final validation.
+- `required_units` (optional): integer count of units from `experiment_resources.units` required concurrently to run `experiment_commands` (defaults to `1`; set higher such as `2` or `4` for multi-GPU runs).
 - `target_metrics`: canonical `{"condition": ..., "metric": ..., "unit": ..., "direction": "higher" | "lower"}` entries for the task's target comparison conditions and metrics so parallel branches report identical comparison keys.
 - `record`: Markdown explaining where the source came from, the checked-out revision and local state, relevant settings, baseline measurement commands and expected artifacts, and how to reproduce the starting point.
 

@@ -22,7 +22,11 @@ pub(crate) fn copy_feedback_rect(
         return Rect::default();
     }
 
-    let content_width = feedback.message.len() as u16 + 4;
+    let content_width = u16::try_from(unicode_width::UnicodeWidthStr::width(
+        feedback.message.as_str(),
+    ))
+    .unwrap_or(u16::MAX)
+    .saturating_add(4);
     let width = content_width.min(area.width);
     let height = 3u16.min(area.height);
     let x = match position {

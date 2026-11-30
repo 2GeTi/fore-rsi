@@ -81,11 +81,45 @@ impl ClientContextMenuOverlay {
             }
         };
         if self.fore_rsi {
-            items.retain(|item| {
-                matches!(
-                    item.action,
-                    Action::Zoom | Action::ToggleGroup | Action::ToggleRightClickPassthrough
-                )
+            let is_zh = super::render::sidebar_fore_rsi::ui_language_is_chinese();
+            let collapsed = matches!(
+                &self.target,
+                ClientContextMenuTarget::Workspace {
+                    collapsed: true,
+                    ..
+                }
+            );
+            let right_click_passthrough = matches!(
+                &self.target,
+                ClientContextMenuTarget::Pane {
+                    right_click_passthrough: true,
+                    ..
+                }
+            );
+            items.retain_mut(|item| match item.action {
+                Action::Zoom => {
+                    if is_zh {
+                        item.label = "缩放窗格";
+                    }
+                    true
+                }
+                Action::ToggleGroup => {
+                    if is_zh {
+                        item.label = if collapsed { "展开" } else { "收起" };
+                    }
+                    true
+                }
+                Action::ToggleRightClickPassthrough => {
+                    if is_zh {
+                        item.label = if right_click_passthrough {
+                            "使用工作区右键菜单"
+                        } else {
+                            "将右键转发给窗格"
+                        };
+                    }
+                    true
+                }
+                _ => false,
             });
         } else if self.close_protected {
             items.retain(|item| {

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Literal
@@ -49,13 +50,12 @@ class ExplorationGroupCheckpoint(BaseModel):
 
 
 class ExperimenterGroupCheckpoint(BaseModel):
-    """Saved workgroup, member name, and held resource units for one resident Experimenter."""
+    """Saved workgroup and member identity for one resident Experimenter."""
 
     model_config = ConfigDict(extra="ignore")
 
     workgroup_name: str
     experimenter_name: str
-    units: list[str] = Field(default_factory=list)
 
 
 class InterruptedRunCheckpoint(BaseModel):
@@ -83,6 +83,8 @@ class DefaultWorkflowCheckpoint(BaseModel):
     workgroup_sequence: int = 0
     agent_name_counters: dict[str, int] = Field(default_factory=dict)
     coordinator_name: str | None = None
+    explorer_fork_snapshots: dict[str, str] = Field(default_factory=dict)
+    experimenter_fork_snapshots: dict[str, str] = Field(default_factory=dict)
     explorer_fork_snapshot: str | None = None
     experimenter_fork_snapshot: str | None = None
     baseline_workgroup: str | None = None
@@ -100,36 +102,100 @@ class DefaultWorkflowCheckpoint(BaseModel):
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
 
 
-def load_checkpoint(session_directory: Path, harness: str) -> DefaultWorkflowCheckpoint:
-    """Load `<session>/checkpoint.json` (if present) and reconcile sequence floors from `harnesses/`.
+def load_checkpoint(
+    session_directory: Path, default_harness: str | None = None,
+) -> DefaultWorkflowCheckpoint:
+    """Load `<session>/checkpoint.json` (if present) and reconcile sequence floors across all harnesses.
 
     Called by `DefaultWorkflow` when resuming or opening an existing session in standby mode.
-    Scanning `harnesses/<harness>/member-*` ensures `workgroup_sequence`, `agent_name_counters`,
-    and `coordinator_name` / `watchdog` bindings stay accurate even after an abrupt crash.
+    Scanning every `<session>/harnesses/<backend>/member-*` entry ensures `workgroup_sequence`,
+    `agent_name_counters`, and `coordinator_name` / `watchdog` bindings stay accurate across
+    heterogeneous per-agent backends even after an abrupt crash.
     """
     path = session_directory / CHECKPOINT_FILENAME
+    is_legacy_checkpoint = False
     if path.is_file():
-        checkpoint = DefaultWorkflowCheckpoint.model_validate_json(
-            path.read_text(encoding="utf-8")
+        raw_parsed = json.loads(path.read_text(encoding="utf-8"))
+        is_legacy_checkpoint = (
+            isinstance(raw_parsed, dict) and "explorer_fork_snapshots" not in raw_parsed
         )
+        checkpoint = DefaultWorkflowCheckpoint.model_validate(raw_parsed)
     else:
         checkpoint = DefaultWorkflowCheckpoint()
 
-    runtime_harness = get_agent_runtime_class(harness).harness_name
-    discovered_members = scan_harness_members(
-        session_directory / "harnesses" / runtime_harness
-    )
-    for workgroup_name, agent_name in discovered_members:
+    if default_harness is not None:
+        default_runtime_class = get_agent_runtime_class(default_harness)
+        runtime_harness = default_runtime_class.harness_name
+        if checkpoint.explorer_fork_snapshot and not checkpoint.explorer_fork_snapshots:
+            checkpoint.explorer_fork_snapshots[runtime_harness] = checkpoint.explorer_fork_snapshot
+        if checkpoint.experimenter_fork_snapshot and not checkpoint.experimenter_fork_snapshots:
+            checkpoint.experimenter_fork_snapshots[runtime_harness] = (
+                checkpoint.experimenter_fork_snapshot
+            )
+        if is_legacy_checkpoint:
+            pool_dir = session_directory / "exploration_pool"
+            pool_has_items = pool_dir.is_dir() and any(pool_dir.glob("*-*"))
+            if checkpoint.explorer_fork_snapshots or pool_has_items:
+                for exp_group in checkpoint.exploration_groups:
+                    if exp_group.explorer_name and default_runtime_class.has_saved_member(
+                        session_directory, exp_group.workgroup_name, exp_group.explorer_name
+                    ):
+                        write_private_text(
+                            default_runtime_class.member_file_path(
+                                session_directory,
+                                exp_group.workgroup_name,
+                                exp_group.explorer_name,
+                                ".studied",
+                            ),
+                            "1\n",
+                        )
+            if checkpoint.experimenter_fork_snapshots:
+                for exp_member in checkpoint.experimenter_groups:
+                    if default_runtime_class.has_saved_member(
+                        session_directory, exp_member.workgroup_name, exp_member.experimenter_name
+                    ):
+                        write_private_text(
+                            default_runtime_class.member_file_path(
+                                session_directory,
+                                exp_member.workgroup_name,
+                                exp_member.experimenter_name,
+                                ".studied",
+                            ),
+                            "1\n",
+                        )
+    checkpoint.explorer_fork_snapshot = None
+    checkpoint.experimenter_fork_snapshot = None
+
+    harnesses_root = session_directory / "harnesses"
+    discovered_members: set[tuple[str, str]] = set()
+    if harnesses_root.is_dir():
+        for subdir in harnesses_root.iterdir():
+            if subdir.is_dir():
+                discovered_members |= scan_harness_members(subdir)
+
+    for workgroup_name, agent_name in sorted(discovered_members):
         if match := re.fullmatch(r"workgroup-(\d+)", workgroup_name):
             checkpoint.workgroup_sequence = max(checkpoint.workgroup_sequence, int(match[1]))
-        if match := re.fullmatch(r"([a-z0-9_]+)-(\d+)", agent_name):
+        if agent_name == "coordinator":
+            checkpoint.agent_name_counters["coordinator"] = max(
+                checkpoint.agent_name_counters.get("coordinator", 0), 1
+            )
+        elif match := re.fullmatch(r"([a-z0-9_]+)-(\d+)", agent_name):
             role_prefix, index = match[1], int(match[2])
             checkpoint.agent_name_counters[role_prefix] = max(
                 checkpoint.agent_name_counters.get(role_prefix, 0), index
             )
-        if workgroup_name == "global" and agent_name.startswith("coordinator-") and checkpoint.coordinator_name is None:
+        if (
+            workgroup_name == "global"
+            and (agent_name == "coordinator" or agent_name.startswith("coordinator-"))
+            and checkpoint.coordinator_name is None
+        ):
             checkpoint.coordinator_name = agent_name
-        if workgroup_name == "watchdog" and agent_name.startswith("watchdog-") and checkpoint.watchdog is None:
+        if (
+            workgroup_name == "watchdog"
+            and agent_name.startswith("watchdog-")
+            and checkpoint.watchdog is None
+        ):
             checkpoint.watchdog = (
                 workgroup_name,
                 agent_name,
@@ -151,7 +217,7 @@ def save_checkpoint(session_directory: Path, checkpoint: DefaultWorkflowCheckpoi
     session_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_private_text(
         session_directory / CHECKPOINT_FILENAME,
-        checkpoint.model_dump_json(indent=2) + "\n",
+        checkpoint.model_dump_json(indent=2, exclude_none=True) + "\n",
     )
 
 

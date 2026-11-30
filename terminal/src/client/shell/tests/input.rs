@@ -1251,3 +1251,260 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
         Some(crate::client::ClientExit::StopSession)
     );
 }
+
+// Verify ForeRSI sidebar renders Work progress as a clickable shortcut without a horizontal
+// rule, keeps detach + language toggle + menu non-overlapping on the footer down to minimum
+// width, omits duplicate detach from the popup menu, and switches chrome between English and
+// Chinese atomically via the shared ui-language file.
+#[test]
+fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
+    struct TempDirCleanup(std::path::PathBuf);
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "fore-rsi-shell-ui-language-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let _cleanup = TempDirCleanup(temp_dir.clone());
+    let ui_lang_path = temp_dir.join("fore-rsi").join("ui-language");
+
+    let rendered_lines = |frame: &FrameData| -> Vec<String> {
+        frame
+            .cells
+            .chunks(usize::from(frame.width))
+            .map(|row| {
+                let mut line = String::new();
+                let mut skip = 0usize;
+                for cell in row {
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    skip = UnicodeWidthStr::width(cell.symbol.as_str()).saturating_sub(1);
+                    line.push_str(&cell.symbol);
+                }
+                line
+            })
+            .collect()
+    };
+
+    super::render::sidebar_fore_rsi::with_test_ui_language_path(&ui_lang_path, || {
+        let mut config = ClientShellConfig::from_config(&Config::default());
+        config.fore_rsi = true;
+        let mut snap = snapshot();
+        snap.focused_pane_id = Some("pane_coord".into());
+        snap.panes[0].focused = false;
+        snap.panes[0].tokens = vec![("fore_rsi_view".into(), "progress".into())];
+
+        let template_pane = snap.panes[0].clone();
+        let make_member =
+            |pane_id: &str, group: &str, order: &str, member: &str, state: &str, focused: bool| {
+                let mut pane = template_pane.clone();
+                pane.pane_id = pane_id.into();
+                pane.terminal_id = format!("term_{pane_id}");
+                pane.focused = focused;
+                pane.tokens = vec![
+                    ("fore_rsi_group".into(), group.into()),
+                    ("fore_rsi_group_order".into(), order.into()),
+                    ("fore_rsi_member".into(), member.into()),
+                    ("fore_rsi_state".into(), state.into()),
+                ];
+                pane
+            };
+        snap.panes.push(make_member(
+            "pane_coord",
+            "global",
+            "0",
+            "coordinator",
+            "running",
+            true,
+        ));
+        snap.panes.push(make_member(
+            "pane_watchdog",
+            "watchdog",
+            "1",
+            "watchdog",
+            "sleeping",
+            false,
+        ));
+        snap.panes.push(make_member(
+            "pane_exp",
+            "workgroup-1",
+            "2",
+            "explorer-1",
+            "ready",
+            false,
+        ));
+
+        let mut state = ClientShellState::new(config);
+        state.set_snapshot(Box::new(snap.clone()));
+        state.set_pane_surface(surface());
+
+        // Check minimum sidebar width (18) with update attention badge: footer controls must
+        // never overlap each other or the collapse toggle.
+        state.sidebar_width = 18;
+        state.sidebar_width_manual = true;
+        let mut attention_snap = snap.clone();
+        attention_snap.update_available = Some("0.9.9".into());
+        state.set_snapshot(Box::new(attention_snap));
+        let mut narrow_surface = surface();
+        narrow_surface.projection_revision = snap.revision;
+        state.set_pane_surface(narrow_surface);
+        state.compose(106, 24).expect("compose narrow fore-rsi");
+        assert!(!state.hits.language_toggle.is_empty());
+        assert!(!state.hits.sidebar_detach.is_empty());
+        assert!(!state.hits.global_launcher.is_empty());
+        assert!(state.hits.language_toggle.right() < state.hits.sidebar_detach.x);
+        assert!(state.hits.sidebar_detach.right() < state.hits.global_launcher.x);
+        assert!(state.hits.global_launcher.right() <= state.hits.sidebar_toggle.x);
+
+        // Restore default width (26) and normal snapshot.
+        state.sidebar_width = 26;
+        state.sidebar_width_manual = false;
+        snap.revision = 2;
+        let mut default_surface = surface();
+        default_surface.projection_revision = 2;
+        state.set_snapshot(Box::new(snap.clone()));
+        state.set_pane_surface(default_surface);
+        let en_frame = state
+            .compose(106, 24)
+            .expect("compose english fore-rsi")
+            .frame;
+        let en_rows = rendered_lines(&en_frame);
+        let sidebar_content_w = usize::from(state.hits.sidebar_divider.x);
+        let row0_sidebar: String = en_rows[0].chars().take(sidebar_content_w).collect();
+        let row1_sidebar: String = en_rows[1].chars().take(sidebar_content_w).collect();
+        assert!(row0_sidebar.contains("◈ Work progress"), "{row0_sidebar:?}");
+        assert!(!row1_sidebar.contains('─'), "{row1_sidebar:?}");
+        assert!(row1_sidebar.trim().is_empty(), "{row1_sidebar:?}");
+        assert!(state.hits.language_toggle.right() < state.hits.sidebar_detach.x);
+        assert!(state.hits.sidebar_detach.right() < state.hits.global_launcher.x);
+        let en_text = en_rows.join("\n");
+        assert!(en_text.contains("global"));
+        assert!(en_text.contains("coordinator  running"));
+        assert!(en_text.contains("EN/中文"), "{en_text}");
+        assert!(en_text.contains("detach"));
+        assert!(en_text.contains("menu"));
+
+        // Open global menu: ForeRSI omits duplicate "detach" from popup menu.
+        let launcher = state.hits.global_launcher;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: launcher.x,
+            row: launcher.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        let en_menu = state.compose(106, 24).expect("compose english menu").frame;
+        assert_eq!(state.hits.global_menu_rows.len(), 3);
+        let en_menu_text = rendered_lines(&en_menu).join("\n");
+        assert!(en_menu_text.contains("settings"));
+        assert!(en_menu_text.contains("keybinds"));
+        assert!(en_menu_text.contains("reload config"));
+
+        // Click the persistent language toggle in the footer while the menu is open:
+        // persists "zh\n" with owner-only permissions and translates both sidebar and menu.
+        let toggle = state.hits.language_toggle;
+        let toggled = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle.x,
+            row: toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert!(toggled.repaint);
+        assert_eq!(
+            std::fs::read_to_string(&ui_lang_path).expect("saved zh preference"),
+            "zh\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file_mode = std::fs::metadata(&ui_lang_path)
+                .expect("ui-language metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
+
+        let zh_frame = state.compose(106, 24).expect("compose chinese menu").frame;
+        let zh_text = rendered_lines(&zh_frame).join("\n");
+        assert!(zh_text.contains("◈ 工作进展"), "{zh_text}");
+        assert!(zh_text.contains("全局"), "{zh_text}");
+        assert!(zh_text.contains("coordinator  运行中"), "{zh_text}");
+        assert!(zh_text.contains("巡查"), "{zh_text}");
+        assert!(zh_text.contains("watchdog  休眠"), "{zh_text}");
+        assert!(zh_text.contains("工作组-1"), "{zh_text}");
+        assert!(zh_text.contains("explorer-1  就绪"), "{zh_text}");
+        assert!(zh_text.contains("EN/中文"), "{zh_text}");
+        assert!(zh_text.contains("分离"), "{zh_text}");
+        assert!(zh_text.contains("菜单"), "{zh_text}");
+        assert!(zh_text.contains("设置"), "{zh_text}");
+        assert!(zh_text.contains("快捷键"), "{zh_text}");
+        assert!(zh_text.contains("重载配置"), "{zh_text}");
+
+        // Focusing Work progress switches the leading shortcut badge from ◈ to ◉.
+        snap.revision = 3;
+        snap.focused_pane_id = Some("pane_1".into());
+        snap.panes[0].focused = true;
+        snap.panes[1].focused = false;
+        let mut focused_progress_surface = surface();
+        focused_progress_surface.projection_revision = 3;
+        state.overlay = None;
+        state.set_snapshot(Box::new(snap));
+        state.set_pane_surface(focused_progress_surface);
+        let focused_zh_frame = state
+            .compose(106, 24)
+            .expect("compose focused progress")
+            .frame;
+        let focused_zh_text = rendered_lines(&focused_zh_frame).join("\n");
+        assert!(focused_zh_text.contains("◉ 工作进展"), "{focused_zh_text}");
+
+        // Right-click context menu and Prefix mode bar also localize in Chinese.
+        let pane_rect = state.hits.panes[0].rect;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: pane_rect.x + 1,
+            row: pane_rect.y + 1,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        let ctx_frame = state.compose(106, 24).expect("chinese context menu").frame;
+        let ctx_text = rendered_lines(&ctx_frame).join("\n");
+        assert!(ctx_text.contains("缩放窗格"), "{ctx_text}");
+        assert!(ctx_text.contains("将右键转发给窗格"), "{ctx_text}");
+
+        // Clicking footer detach closes the open context menu and detaches cleanly.
+        let detach_hit = state.hits.sidebar_detach;
+        let detached = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: detach_hit.x + 1,
+            row: detach_hit.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert!(state.overlay.is_none());
+        assert_eq!(detached.exit, Some(crate::client::ClientExit::Closed));
+
+        // Prefix mode bar renders Chinese hints, and clicking EN switches back to English.
+        state.mode = ClientShellMode::Prefix;
+        let prefix_frame = state.compose(106, 24).expect("chinese prefix bar").frame;
+        let prefix_bottom = rendered_lines(&prefix_frame).pop().unwrap_or_default();
+        assert!(prefix_bottom.contains("前缀"), "{prefix_bottom}");
+        assert!(prefix_bottom.contains("取消"), "{prefix_bottom}");
+
+        let toggle_en = state.hits.language_toggle;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle_en.x,
+            row: toggle_en.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert_eq!(
+            std::fs::read_to_string(&ui_lang_path).expect("saved en preference"),
+            "en\n"
+        );
+    });
+}

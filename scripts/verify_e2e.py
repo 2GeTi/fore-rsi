@@ -191,13 +191,24 @@ def build_e2e_workflow_class() -> type:
     from mcp.client.stdio import stdio_client
     from mcp.server.mcpserver.exceptions import ToolError
 
-    from fore_rsi import BaseWorkflow, WorkflowState, register_agent_tool
+    from fore_rsi import (
+        AgentAllocation,
+        BaseAgent,
+        BaseWorkflow,
+        WorkflowState,
+        register_agent_tool,
+    )
+    from fore_rsi.agent_runtimes import (
+        find_saved_member_harnesses,
+        get_agent_runtime_class,
+    )
     from fore_rsi.agent_runtimes.tool_mcp import create_tool_mcp
     from fore_rsi.reporting.task_report import write_task_report
     from fore_rsi.rsi_workflows.default.agents.coordinator.tools import (
         resume_workflow,
         stop_workflow,
     )
+    from fore_rsi.rsi_workflows.default.checkpoint import load_checkpoint
     from fore_rsi.utils.paths import write_private_text
     from fore_rsi.utils.terminal import terminal_executable
     from fore_rsi.workflow_runtimes import (
@@ -249,6 +260,7 @@ def build_e2e_workflow_class() -> type:
                 {"0"},
                 local_roots=(pool.directory.parent,),
                 relative_base=item_dir,
+                experiment_tier=item.experiment_tier,
             )
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
@@ -263,31 +275,102 @@ def build_e2e_workflow_class() -> type:
         )
         return {"exploration_id": exploration_id, "gain_verified": True}
 
+    class SampleExplorer(BaseAgent):
+        role_name = "Explorer"
+
+    class SampleChecker(BaseAgent):
+        role_name = "Checker"
+
     class EndToEndWorkflow(BaseWorkflow):
         """Deterministic workflow exercising `ToolMcpHost`, `tool_stdio.py`, `ExplorationPool`, and reports."""
 
         workflow_name = "e2e-contract"
-        agent_roles: ClassVar[dict[str, type]] = {}
+        agent_roles: ClassVar[dict[str, type[BaseAgent]]] = {
+            SampleExplorer.role_name: SampleExplorer,
+            SampleChecker.role_name: SampleChecker,
+        }
 
         async def run_workflow(self, workspace_id: str) -> WorkflowState | None:
-            task = Task(self.session_directory)
-            task.publish_task(
-                TaskSubmission(
-                    goal="Maximize single-node output throughput under 256K context.",
-                    constraints=TaskConstraints(
-                        common_constraints={"accuracy": "preserve baseline"},
-                        resources=Resource(
-                            deployment_resources={"gpu": "1xA100"},
-                            experiment_resources=ExperimentResources(units={"gpu0": "A100-80GB"}),
+            roles = {
+                "Explorer": [
+                    AgentAllocation(harness="claude", model="opus", effort="high", quota=1),
+                    AgentAllocation(harness="codex", model="gpt-5.4", effort="xhigh", quota=1),
+                ],
+                "Checker": [
+                    AgentAllocation(harness="agy", model="gemini-4-neon", effort="high", quota=2),
+                ],
+            }
+            async with self.agent_scheduler.role_quota_update(roles):
+                task = Task(self.session_directory)
+                task.publish_task(
+                    TaskSubmission(
+                        goal="Maximize single-node output throughput under 256K context.",
+                        constraints=TaskConstraints(
+                            common_constraints={"accuracy": "preserve baseline"},
+                            resources=Resource(
+                                deployment_resources={"gpu": "1xA100"},
+                                experiment_resources=ExperimentResources(units={"gpu0": "A100-80GB"}),
+                            ),
+                            stop_conditions=["Throughput >= 1200 tok/s"],
+                            time_budget=300.0,
                         ),
-                        stop_conditions=["Throughput >= 1200 tok/s"],
-                        time_budget=300.0,
-                    ),
-                    agent_team=AgentTeam(roles={}, watchdog_interval_seconds=None, team_comments=[]),
-                    environment_variables={},
-                    task_comments=[],
+                        agent_team=AgentTeam(roles=roles, watchdog_interval_seconds=None, team_comments=[]),
+                        environment_variables={},
+                        task_comments=[],
+                    )
                 )
+            if self.agent_scheduler.max_concurrent_workgroups((SampleExplorer, SampleChecker)) != 2:
+                raise AssertionError("Heterogeneous per-agent harness quotas did not sum to 2 workgroups.")
+
+            # Verify cross-harness saved-member recency ordering, legacy `.studied` migration, and checkpoint scan.
+            claude_rt = get_agent_runtime_class("claude")
+            agy_rt = get_agent_runtime_class("antigravity")
+            claude_session = claude_rt.member_file_path(
+                self.session_directory, "workgroup-2", "explorer-2", ".session"
             )
+            agy_explorer_id = agy_rt.member_file_path(
+                self.session_directory, "workgroup-2", "explorer-2", ".id"
+            )
+            write_private_text(
+                claude_session,
+                '{"id": "00000000-0000-0000-0000-000000000002", "native_profile": true}\n',
+            )
+            write_private_text(agy_explorer_id, "00000000-0000-0000-0000-000000000022\n")
+            os.utime(claude_session, (100.0, 100.0))
+            os.utime(agy_explorer_id, (200.0, 200.0))
+            if find_saved_member_harnesses(self.session_directory, "workgroup-2", "explorer-2") != (
+                "antigravity",
+                "claude",
+            ):
+                raise AssertionError("Saved-member discovery did not sort most-recent backend first.")
+            os.utime(claude_session, (300.0, 300.0))
+            if find_saved_member_harnesses(self.session_directory, "workgroup-2", "explorer-2") != (
+                "claude",
+                "antigravity",
+            ):
+                raise AssertionError("Reopening earlier backend did not advance recency ordering.")
+            write_private_text(
+                agy_rt.member_file_path(self.session_directory, "watchdog", "watchdog-3", ".id"),
+                "00000000-0000-0000-0000-000000000003\n",
+            )
+            write_private_text(
+                self.session_directory / "checkpoint.json",
+                '{"explorer_fork_snapshot": "snap-legacy", '
+                '"exploration_groups": [{"workgroup_name": "workgroup-2", "explorer_name": "explorer-2"}]}\n',
+            )
+            scanned = load_checkpoint(self.session_directory, "claude")
+            studied_marker = claude_rt.member_file_path(
+                self.session_directory, "workgroup-2", "explorer-2", ".studied"
+            )
+            if (
+                scanned.workgroup_sequence < 2
+                or scanned.agent_name_counters.get("explorer") != 2
+                or scanned.watchdog != ("watchdog", "watchdog-3", 0)
+                or scanned.explorer_fork_snapshots != {"claude": "snap-legacy"}
+                or not studied_marker.is_file()
+            ):
+                raise AssertionError(f"Multi-harness checkpoint scan/migration failed: {scanned}")
+
             self.task = task
             self.stop_requested = asyncio.Event()
             pool = ExplorationPool(self.session_directory)
@@ -324,7 +407,33 @@ def build_e2e_workflow_class() -> type:
                 ),
                 task_revision_number=1,
             )
-            pool.update(candidate_id, status="exploring")
+            pool.update(candidate_id, status="exploring", experiment_tier="micro")
+            candidate_dir = pool.item_directory(candidate_id, "Fused QKV Rope")
+            write_private_text(candidate_dir / "artifacts" / "micro.json", '{"latency_us": 28.4}\n')
+            write_private_text(candidate_dir / "experiment_report.json", '{"exploration_id": "1"}\n')
+            pool.update(
+                candidate_id,
+                status="exploring",
+                experiment_result="Standalone kernel microbench 1.32x faster.",
+                experiment_summary="28.4 us (micro)",
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="qkv-rope-micro",
+                        metric="kernel latency",
+                        unit="us",
+                        direction="lower",
+                        status="reference",
+                        value=28.4,
+                        evidence="artifacts/micro.json",
+                    )
+                ],
+            )
+            promoted = pool.advance_experiment_stage(candidate_id)
+            if (
+                promoted.prior_experiment_tiers != ["micro"]
+                or not (candidate_dir / "experiment_report.stage-1-micro.json").is_file()
+            ):
+                raise AssertionError("`advance_experiment_stage` did not archive micro stage.")
             pool.update(candidate_id, status="experimenting")
 
             mcp_server = create_tool_mcp(
@@ -349,6 +458,27 @@ def build_e2e_workflow_class() -> type:
                     ClientSession(read_stream, write_stream) as client,
                 ):
                     await client.initialize()
+                    candidate_dir = pool.item_directory(candidate_id, "Fused QKV Rope")
+                    write_private_text(
+                        candidate_dir / "artifacts" / "metrics.json",
+                        '{"output_throughput": 1250.0}\n',
+                    )
+                    # Candidate is still at `probe` tier after promoting from `micro`; `valid` must be rejected
+                    # until promoted to `full`.
+                    premature_valid = await client.call_tool(
+                        "record_candidate_report",
+                        {
+                            "exploration_id": candidate_id,
+                            "value": 1250.0,
+                            "evidence_relpath": "artifacts/metrics.json",
+                        },
+                    )
+                    if not premature_valid.is_error or "Screening tier 'probe'" not in str(
+                        premature_valid.content
+                    ):
+                        raise AssertionError("Expected `status='valid'` to be rejected on `probe` tier.")
+
+                    pool.update(candidate_id, experiment_tier="full")
                     rejected = await client.call_tool(
                         "record_candidate_report",
                         {
@@ -359,12 +489,6 @@ def build_e2e_workflow_class() -> type:
                     )
                     if not rejected.is_error or pool.get(candidate_id).status != "experimenting":
                         raise AssertionError("Invalid MCP report did not roll back cleanly.")
-
-                    candidate_dir = pool.item_directory(candidate_id, "Fused QKV Rope")
-                    write_private_text(
-                        candidate_dir / "artifacts" / "metrics.json",
-                        '{"output_throughput": 1250.0}\n',
-                    )
                     accepted = await client.call_tool(
                         "record_candidate_report",
                         {
@@ -423,7 +547,7 @@ def build_e2e_workflow_class() -> type:
 
 async def verify_outputs_and_tui(session_dir: Path) -> None:
     """Verify `report.md`, PNG/CSV charts, and headless `WorkProgressApp` operator-stop rendering."""
-    from textual.widgets import Static
+    from textual.widgets import Static, Tabs
 
     from fore_rsi.ui.tui.work_progress.app import WorkProgressApp
     from fore_rsi.ui.tui.work_progress.exploration_graph import ExplorationGraph
@@ -442,13 +566,28 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
     async with app.run_test(size=(110, 30)) as pilot:
         await pilot.pause()
         status_banner = str(app.query_one("#session-status", Static).render())
-        canvas_text = str(app.query_one(ExplorationGraph).query_one(Static).render())
+        canvas_text = str(app.query_one(ExplorationGraph).canvas_surface.render())
         if "Stopped by user" not in status_banner:
             raise AssertionError(f"Expected operator stop banner in TUI, got: {status_banner!r}")
-        if "#0 Baseline" not in canvas_text or "#1 Fused QKV Rope" not in canvas_text:
-            raise AssertionError(f"WorkProgressApp DAG missing expected nodes:\n{canvas_text}")
+        if (
+            "#0 Baseline" not in canvas_text
+            or "#1 Fused QKV Rope" not in canvas_text
+            or "Watchdog #1" not in canvas_text
+            or "►" not in canvas_text
+        ):
+            raise AssertionError(f"WorkProgressApp DAG missing expected nodes/arrows:\n{canvas_text}")
         if len(app.report_paths) != 1:
             raise AssertionError(f"Expected 1 Watchdog report in TUI, got {app.report_paths}")
+        if str(app.query_one("#detail-parents", Static).render()) != "report.md":
+            raise AssertionError("Expected leftmost `overview-tab` to open `report.md` initially.")
+        await pilot.press("right")
+        await pilot.pause()
+        app.query_one("#detail-tabs", Tabs).active = "experiment"
+        await pilot.pause()
+        app.action_toggle_commands()
+        await pilot.pause()
+        if not app.details.commands_expanded:
+            raise AssertionError("Expected `action_toggle_commands` to expand commands.")
 
 
 def run_in_isolated_sandbox(raw_args: list[str]) -> int:

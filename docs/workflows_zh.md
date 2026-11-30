@@ -12,7 +12,7 @@ ForeRSI 将团队编排逻辑与底层原生 Agent CLI、会话存储解耦。�
 
 | 层次 | 核心类型与模块 | 职责边界 |
 | --- | --- | --- |
-| 工作流编排层 | `BaseWorkflow`、`WorkflowRunner`、`Workgroups`、`Workgroup`、`AgentScheduler`、`BaseAgent`、`ForkSnapshot`、`ExpectedToolCalls`、`register_agent_tool` | 管理角色注册、模型与推理强度配额、工作组生命周期、成员间消息传递、按步骤校验的 MCP 工具提交以及工作流运行状态。 |
+| 工作流编排层 | `BaseWorkflow`、`WorkflowRunner`、`Workgroups`、`Workgroup`、`AgentScheduler`、`BaseAgent`、`ForkSnapshot`、`ExpectedToolCalls`、`register_agent_tool` | 管理角色注册、按配额项解耦的后端/模型/推理强度并发上限、工作组生命周期、成员间消息传递、按步骤校验的 MCP 工具提交以及工作流运行状态。 |
 | 原生 Agent 运行时 | `AgentRuntime` 各后端实现（`pi`、`codex`、`claude`、`antigravity`）、`ToolMcpHost` | 检查并准备所选 CLI 与登录凭据，在内置终端（`fore-rsi-terminal`）中分配独立窗格，挂载单成员专属的本地回环 MCP 端点，投递排队消息或实时引导消息，检测轮次结束，并执行原生会话分叉（fork）。 |
 | 会话存储与视图 | `Task`、`ExplorationPool`、`ExperimentReport`、`WatchdogReports`、`write_task_report`、`Work progress` 终端界面 | 在 `<cache-dir>/workflows/<session>/` 下持久化 `workflow.json`、任务版本历史、SQLite 探索谱系图、单条目 Markdown 记录、实时更新的 `report.md` 汇总表与趋势图，以及交互式进度界面。 |
 
@@ -36,9 +36,9 @@ ForeRSI 将团队编排逻辑与底层原生 Agent CLI、会话存储解耦。�
 | 角色 | 工作组归属 | 核心职责 | 角色专属 MCP 工具 |
 | --- | --- | --- | --- |
 | `Coordinator` | `global` 工作组（入口 Agent，接收 CLI `--model` 与 `--effort` 参数） | 将 `--task` 文件或用户的实时对话解析为结构化 `TaskSubmission` 任务版本，更新角色配额与资源预算，暂停、停止或恢复会话，下发用户追加的探索方向，并转交外部实验报告或资源清理确认。 | `submit_task`、`resume_workflow`、`stop_workflow`、`request_exploration_direction`、`relay_experiment_result`、`confirm_experiment_cleanup` |
-| `Explorer` | 在探索工作组中与 `Checker` 一对一配对（`workgroup-1` 先负责基线 `#0`） | `workgroup-1` 研读目标仓库、登记带规范 `target_metrics` 的基线 `#0`、生成 `ForkSnapshot` 供并行工作组立即分叉，并在 `#0` 评测完成后结项（若基线命令有误可原地修正重试）后继续常规探索轮次；所有探索工作组提出方向、在 `code/` 下的隔离工作树中编码实现、声明 `experiment_commands` 并依据实测证据总结结论。 | `submit_exploration_item`、`report_no_viable_direction`、`submit_exploration_update`、`submit_next_action` |
-| `Checker` | 在每个探索工作组中与 `Explorer` 一对一配对 | 审查基线 `#0` 配置、方向提案、代码改动与实验方案、轮次实质进展、分支结束申请，以及是否满足全局 `stop_conditions` 停止条件。 | `submit_direction_check`、`submit_exploration_check`、`submit_progress_check`、`submit_finish_check` |
-| `Experimenter` | 每位常驻成员独占一个工作组 | 首位常驻 `Experimenter` 研读部署与评测链路并生成 `ForkSnapshot` 供其余队友分叉复用，随后留在常驻池中与队友协商划分 `experiment_resources.units` 资源单元，按序执行获批的 `experiment_commands`（优先置顶执行基线 `#0`），支持在无资源冲突时后台并行挂载多项实验并按进程退出或定时提醒巡检状态，确认环境清理后写入 `experiment_report.json`。 | `set_experiment_resources`、`track_experiment`、`list_experiments`、`submit_experiment_report` |
+| `Explorer` | 在探索工作组中与 `Checker` 一对一配对（`workgroup-1` 先负责基线 `#0`） | `workgroup-1` 研读目标仓库、登记带规范 `target_metrics` 的基线 `#0`、生成 `ForkSnapshot` 供并行工作组立即分叉，并在 `#0` 评测完成后结项（若基线命令有误可原地修正重试）后继续常规探索轮次；所有探索工作组提出方向、在 `code/` 下的隔离工作树中编码实现、按 `micro` -> `probe` -> `full` 分层编排实验并通过 `advance_experiment` 原地升档，最终依据实测证据总结结论。 | `submit_exploration_item`、`report_no_viable_direction`、`submit_exploration_update`、`submit_next_action` |
+| `Checker` | 在每个探索工作组中与 `Explorer` 一对一配对 | 审查基线 `#0` 配置、方向提案、代码改动与分层 `experiment_tier` 实验方案、轮次实质进展、分支结束申请，以及是否满足全局 `stop_conditions` 停止条件。 | `submit_direction_check`、`submit_exploration_check`、`submit_progress_check`、`submit_finish_check` |
+| `Experimenter` | 每位常驻成员独占一个工作组 | 常驻 `Experimenter` 研读部署与评测链路并按后端生成 `ForkSnapshot` 供队友分叉复用，从共享的 `experiment_resources.units` 资源池按实验动态租用资源单元（结合 `required_units` 防饿死攒卡），按优先级执行获批 `experiment_commands`（基线 `#0` 与中断续跑置顶，其后按带防饥饿上限的 `micro` < `probe` < `full` 快车道调度），支持在无资源冲突时后台并行挂载多项实验并按进程退出或定时提醒巡检状态，确认清理后写入 `experiment_report.json` 并自动归还资源。 | `set_experiment_resources`、`track_experiment`、`list_experiments`、`submit_experiment_report` |
 | `Watchdog` | 独立的 `watchdog` 工作组 | 按 `watchdog_interval_seconds` 周期唤醒，审查成员对话记录与 `ExplorationPool` 进展，通过 `send_team_message` 提醒停滞或偏离目标的成员，并发布巡查报告。 | `submit_watchdog_report` |
 
 ### 执行流程
@@ -62,12 +62,13 @@ flowchart TD
     Implement --> ImplCheck{"Checker 审查代码实现与实验方案"}
     ImplCheck -->|"退回修改"| Implement
     ImplCheck -->|"通过（无需实验命令）"| Conclude["Explorer 分析结果并提交下一步动作"]
-    ImplCheck -->|"通过（含实验命令）"| ExpQueue["Experimenter 团队认领资源并执行命令"]
+    ImplCheck -->|"通过（含实验命令）"| ExpQueue["Experimenter 池动态租用共享资源并执行命令"]
     ExpQueue --> ExpReport["Experimenter 写入 experiment_report.json 并确认清理"]
     ExpReport --> Pool["ExplorationPool 更新 SQLite、progress.md 与 exploration_record.md"]
     Pool --> Report["DefaultWorkflow 刷新 report.md 与趋势图表"]
     Pool --> Conclude
-    Conclude --> NextStep{"继续深化、开启新轮次或结束分支"}
+    Conclude --> NextStep{"升档复测、继续深化、新轮次或结束"}
+    NextStep -->|"原地升档 (advance_experiment)"| Implement
     NextStep -->|"下一轮探索"| Propose
     NextStep -->|"分支结束"| Done["释放工作组槽位或补充新分支"]
     Start --> Watchdog["Watchdog 定期巡查对话记录与探索池"]
@@ -77,8 +78,8 @@ flowchart TD
 
 1. 任务发布与动态修订：`CoordinatorAgent` 在 `global` 工作组启动。一旦 `submit_task` 发布首个 `TaskRevision`（`task_revision_1.json`）并在 `AgentScheduler` 中写入角色配额，工作流立即并发启动探索、实验、Watchdog 巡查与报告生成子流程。后续修订若改动了任务需求或约束，会通过 `mode="steer"` 实时引导正在运行的成员；若仅调整配额、资源池或时间预算，则写入成员收件箱供下一轮读取，避免中断在途实验。
 2. 非阻塞基线闭环、弹性递补与并行探索：`ExplorationSubflow` 先启动 `workgroup-1`（`Explorer` + `Checker`）研读代码库，在 `<session>/code/` 下准备未修改的基线工作树，向 `ExplorationPool` 注册包含常规评测 `experiment_commands` 与规范 `target_metrics` 的基线 `#0`，并执行 `Checker` 静态审查。静态审查一通过，`workgroup-1` 立即调用 `snapshot_fork_source()` 生成 `ForkSnapshot` 并将 `#0` 置顶送入 `ExperimentSubflow`，使其余探索工作组无需等待 `#0` 的 GPU 实测即可立即分叉并基于 `#0` 的只读工作树并行推进候选开发。每当探索工作组进入实验等待期且 `ExperimentSubflow` 队列仍有背压余量时，其空闲窗格按需懒休眠释放槽位，由递补工作组补位以保持全部 `Explorer` 配额满载工作；当实验结果返回时，`ExplorationSubflow` 直接沿用既有队列顺序（`exploration_items_ready_for_analysis` 优先于 `resumed_rounds` 与 `directions_to_select`），在 `select_direction` 提案前边界协作式抢占方向选择工作组（优先让等待选向锁或最晚启动的递补组让位），绝不打断在途编码回合。待 `#0` 实验结束后，`workgroup-1` 对 `#0` 结项：若因命令或参数失误报错则通过 `retry_experiment` 原地修正并置顶重测；基线有效或确认属实后将 `#0` 标记为 `mature`，刷新带完整基线数据的 `ForkSnapshot`、通知在途同伴，并在原窗格直接进入后续候选轮次。
-3. 资源协调与多路并发实验：首位常驻 `Experimenter` 完成部署与评测链路研读后生成 `ForkSnapshot` 供其余队友分叉，并留在常驻池中参与领单。常驻 `Experimenter` 成员通过 `set_experiment_resources` 划分互不重叠的 `experiment_resources.units` 单元，在不修改候选代码的前提下运行评测命令，对齐 `ExplorationPool.comparison_catalog()` 中的指标键并写入 `experiment_report.json`。对于耗时但未占满所持资源的评测，成员可在后台隔离启动后调用 `track_experiment` 立即结束当前轮次，从而在原资源份额内并行承接新实验（资源已满时则通过 `waiting_for_capacity` 暂缓直至在途实验释放容量），工作流会在受跟踪本地进程退出或定时巡检到期时自动唤醒该成员检查进展（成员也可随时调用 `list_experiments` 查询状态）。确认资源释放后，原探索工作组被唤醒继续分析（仅当带有效指标的候选早于 `#0` 跑完时在结项前短暂等待 `#0` 定稿）。
-4. 谱系存储、实时报告与巡查监督：`ExplorationPool` 的每次写入都会在同一事务中更新 `exploration_pool/exploration_status.sqlite3` 以及对应条目的 `progress.md` 和 `exploration_record.md`，同时触发 `DefaultWorkflow` 重新渲染 `report.md`、CSV 数据表与 `figures/progress/` 下的进度图表。与此同时，`WatchdogAgent` 定期检查各成员原生对话文件与探索记录，向相关成员发送提醒并在 `watchdog_reports/` 下归档巡查报告。
+3. 分层推进、共享池动态租约与多路并发实验：候选实验按 `micro`（免起完整服务的独立算子或模块正确性与微基准验证）、`probe`（单并发或短时窗服务探路）与 `full`（与 `#0` 同口径的完整端到端验收）三级递进。当 `micro` 或 `probe` 筛查展现出明确正向信号时，`Explorer` 可选择 `advance_experiment` 将当前报告归档为 `experiment_report.stage-<k>-<tier>.json`，并在同一谱系节点原地升档至 `probe` 或 `full`；仅 `full` 评测可记录 `valid` 正式指标并解锁 `publish: true`、`adopted_conditions` 及全任务 `stop_conditions`。`experiment_resources.units` 统一保存在全队共享空闲池中并按单个实验动态租用：调度器结合候选声明的 `required_units` 为多卡作业执行防饿死攒卡，成员可通过 `set_experiment_resources` 直接从空闲池扩缩当前实验租约而无需消息协商，并在 `submit_experiment_report` 确认 `resources_released: true` 后自动归还资源。常驻 `Experimenter` 在置顶执行 `#0` 与中断续跑任务后按带防饥饿上限的快车道优先级（`micro` 优先于 `probe` 优先于 `full`）领单评测；耗时评测可在后台隔离启动后调用 `track_experiment`（`state="running"`）立即结束启动轮次以并行承接后续实验（全队在途实验占满所需容量时则通过 `state="waiting_for_capacity"` 归还预租单元并排队攒卡），工作流会在受跟踪本地进程退出或定时巡检到期时自动唤醒成员检查进展（也可随时调用 `list_experiments` 查询状态）。确认资源释放后，原探索工作组被唤醒继续分析（仅当带有效指标的候选早于 `#0` 跑完时在结项前短暂等待 `#0` 定稿）。
+4. 谱系存储、实时报告与巡查监督：`ExplorationPool` 的每次写入都会在同一事务中更新 `exploration_pool/exploration_status.sqlite3` 以及对应条目的 `progress.md` 和 `exploration_record.md`，同时触发 `DefaultWorkflow` 重新渲染 `report.md`、CSV 数据表与 `figures/progress/` 下的进度图表（单次 `micro`/`probe` 的 `reference` 筛查数据保留在节点自身记录中，避免污染全局横向对比表与趋势图）。与此同时，`WatchdogAgent` 定期检查各成员原生对话文件与探索记录，向相关成员发送提醒并在 `watchdog_reports/` 下归档巡查报告。
 
 ## 构建自定义工作流
 

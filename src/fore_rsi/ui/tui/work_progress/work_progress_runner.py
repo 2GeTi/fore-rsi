@@ -20,10 +20,11 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
     using `archive` (`.pyz`) on macOS when provided by `prepare_progress_runtime()`.
     """
     entry = [str(archive)] if archive is not None else ["-m", __name__]
+    cwd = archive.parent if archive is not None else Path.cwd()
     pane = await ensure_terminal_pane(
         session_name,
         key=Config.WORK_PROGRESS_PANE_KEY,
-        working_directory=Path.cwd(),
+        working_directory=cwd,
         label=Config.WORK_PROGRESS_LABEL,
         tokens={"fore_rsi_view": "progress"},
         command=[sys.executable, "-P", *entry, session_name],
@@ -32,12 +33,19 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
 
 
 def run_embedded_page() -> None:
-    """Resolve `session_name`'s workflow directory and run `WorkProgressApp` inside the pane.
+    """Run `WorkProgressApp` or a read-only `--transcript` member viewer inside a terminal pane.
 
-    Invoked either via `python -P -m fore_rsi.ui.tui.work_progress.work_progress_runner <session>`
+    Invoked either via `python -P -m fore_rsi.ui.tui.work_progress.work_progress_runner ...`
     or from the macOS `work-progress-pane.pyz` `__main__.py` bootstrap. Clears
     `TEXTUAL_ALLOW_SIGNALS` so `Ctrl+C` is handled by the enclosing ForeRSI terminal client.
     """
+    if len(sys.argv) == 5 and sys.argv[1] == "--transcript":
+        from fore_rsi.agent_runtimes.saved_transcript import run_saved_transcript_pane
+
+        _, _, session_name, workgroup_name, agent_name = sys.argv
+        run_saved_transcript_pane(session_name, workgroup_name, agent_name)
+        return
+
     from fore_rsi.ui.tui.work_progress.app import WorkProgressApp
 
     (session_name,) = sys.argv[1:]

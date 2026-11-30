@@ -20,8 +20,6 @@ ACTIVE_STATUSES: frozenset[DisplayStatus] = frozenset(
     }
 )
 
-LANGUAGE_BUTTON_LABELS: dict[UiLanguage, str] = {"en": "中文", "zh": "English"}
-
 STATUS_STYLES: dict[DisplayStatus, tuple[str, str]] = {
     "pending_confirmation": ("Pending confirmation", "default"),
     "approved": ("Approved", "green"),
@@ -42,6 +40,12 @@ WORKFLOW_STATUS_LABELS: dict[WorkflowState, str] = {
     WorkflowState.UNKNOWN: "Workflow state unknown",
 }
 
+TIER_LABELS: dict[str, str] = {
+    "micro": "Micro",
+    "probe": "Probe",
+    "full": "Full",
+}
+
 
 def translate(text: str, language: UiLanguage) -> str:
     """Return the localized UI string for `text` in `language` (`"en"` or `"zh"`).
@@ -57,32 +61,41 @@ def translate(text: str, language: UiLanguage) -> str:
 
 ZH_TRANSLATIONS: dict[str, str] = {
     "No explorations to display": "暂无可显示的探索节点",
-    "Explorations": "探索图",
-    "Watchdog reports": "巡查报告",
+    "Overview": "概览",
+    "No overview report yet": "暂无概览报告",
+    "Proposal": "节点方案",
+    "Experiments": "实验数据",
     "Watchdog report": "巡查报告",
+    "Watchdog #{number}": "巡查报告 #{number}",
+    "Review #{number}": "第 {number} 次巡查",
     "Cannot read file": "无法读取文件",
     "Loading report…": "正在读取报告…",
-    "Overview": "概览",
-    "Experiments": "实验",
-    "Exploration log": "探索记录",
     "Parents": "父节点",
-    "Links show lineage": "连线表示父子关系",
-    "Reported outcome": "实验结果",
-    "Measurements": "测量",
+    "Outcome": "实验结论",
+    "Experiment details": "实验记录",
+    "Experiment running…": "评测运行中…",
+    "Evaluation scope": "评测粒度",
+    "Screened": "已筛查",
+    "Micro": "微基准",
+    "Probe": "快速探针",
+    "Full": "完整评测",
+    "Adopted conditions": "采纳工况",
+    "Conclusion": "方案结论",
+    "Commands ({count})": "执行命令（{count} 条）",
+    "Parent controls ({count})": "父节点实测对照（{count} 项）",
+    "click to expand": "点击展开",
+    "click to collapse": "点击收起",
+    "Measurements": "测量指标",
+    "Metric": "指标",
     "Measured value": "实测值",
     "Baseline": "基线",
     "Baseline #0": "基线 #0",
-    "Gain vs #0": "较 #0 的提升",
+    "Gain vs #0": "较 #0 提升",
     "{gain:+.3g}% vs #0": "较 #0 {gain:+.3g}%",
     "reported by #{source}": "由 #{source} 报告",
-    "Positive means better. No gain is shown if the baseline is missing or zero.": (
-        "正值表示改善；基线缺失或为零时不显示提升率。"
-    ),
     "Failed": "失败",
     "Reference only": "仅供参考",
-    "Measured parent controls": "实测的父节点对照",
-    "Task revision": "任务版本",
-    "Code workspace": "代码工作区",
+    "Code workspace": "代码目录",
     "Stopped": "已停止",
     "Task stopped": "任务已停止",
     "Time budget exhausted": "时间预算已用完",
@@ -103,16 +116,11 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Experiment cleanup is unconfirmed.": "实验资源清理尚未确认。",
     "Verify cleanup and notify the Coordinator.": "请核实清理后通知协调者。",
     "Check that jobs stopped and resources were released.": "请核实作业是否结束、资源是否释放。",
-    "No experiment result yet": "暂无实验结果",
-    "No exploration log yet": "暂无探索记录",
+    "No experiment result yet": "暂无实验数据",
     "External reference": "外部引用",
     "Collapse details (D)": "收起详情（D）",
     "Expand details (D)": "展开详情（D）",
-    "Switch language": "切换语言",
-    "Cannot save interface language": "无法保存界面语言",
-    "Toggle filter": "切换过滤",
     "Toggle details": "收起/展开详情",
-    "View details": "查看详情",
     "Resume": "恢复运行",
     "Resume (R)": "恢复运行 (R)",
     "Resume workflow execution": "恢复工作流运行",

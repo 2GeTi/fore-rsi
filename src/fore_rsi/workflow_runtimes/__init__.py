@@ -21,9 +21,11 @@ if TYPE_CHECKING:
     )
     from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
     from fore_rsi.workflow_runtimes.experiment_report import (
+        EXPERIMENT_TIER_ORDER,
         ExperimentMetricResult,
         ExperimentReport,
         ExperimentReportSubmission,
+        ExperimentTier,
         MetricTarget,
     )
     from fore_rsi.workflow_runtimes.exploration_pool import (
@@ -48,10 +50,12 @@ _EXPORTS = {
     "AgentState": "fore_rsi.workflow_runtimes.base_agent:AgentState",
     "BaseAgent": "fore_rsi.workflow_runtimes.base_agent:BaseAgent",
     "BaseWorkflow": "fore_rsi.workflow_runtimes.base_workflow:BaseWorkflow",
+    "EXPERIMENT_TIER_ORDER": "fore_rsi.workflow_runtimes.experiment_report:EXPERIMENT_TIER_ORDER",
     "ExpectedToolCalls": "fore_rsi.workflow_runtimes.base_agent:ExpectedToolCalls",
     "ExperimentMetricResult": "fore_rsi.workflow_runtimes.experiment_report:ExperimentMetricResult",
     "ExperimentReport": "fore_rsi.workflow_runtimes.experiment_report:ExperimentReport",
     "ExperimentReportSubmission": "fore_rsi.workflow_runtimes.experiment_report:ExperimentReportSubmission",
+    "ExperimentTier": "fore_rsi.workflow_runtimes.experiment_report:ExperimentTier",
     "ExplorationItem": "fore_rsi.workflow_runtimes.exploration_pool:ExplorationItem",
     "ExplorationPool": "fore_rsi.workflow_runtimes.exploration_pool:ExplorationPool",
     "ExplorationSubmission": "fore_rsi.workflow_runtimes.exploration_pool:ExplorationSubmission",
@@ -71,6 +75,7 @@ _EXPORTS = {
 }
 
 __all__ = [
+    "EXPERIMENT_TIER_ORDER",
     "AgentAllocation",
     "AgentScheduler",
     "AgentState",
@@ -80,6 +85,7 @@ __all__ = [
     "ExperimentMetricResult",
     "ExperimentReport",
     "ExperimentReportSubmission",
+    "ExperimentTier",
     "ExplorationItem",
     "ExplorationPool",
     "ExplorationSubmission",

@@ -37,6 +37,7 @@ pub(super) fn render_settings_overlay(
     buffer: &mut Buffer,
     settings: &ClientSettingsOverlay,
     integration_updates_available: bool,
+    is_zh: bool,
     palette: &Palette,
 ) -> Option<OverlayRender> {
     let integration_height = 14u16
@@ -58,7 +59,7 @@ pub(super) fn render_settings_overlay(
         inner.x,
         inner.y,
         inner.width,
-        " settings",
+        if is_zh { " 设置" } else { " settings" },
         Style::default()
             .fg(palette.text)
             .bg(palette.panel_bg)
@@ -75,9 +76,9 @@ pub(super) fn render_settings_overlay(
     for section in ClientSettingsSection::ALL {
         let badge = *section == ClientSettingsSection::Integrations && integration_badge;
         let label = if badge {
-            format!(" ● {} ", section.label())
+            format!(" ● {} ", section.localized_label(is_zh))
         } else {
-            format!(" {} ", section.label())
+            format!(" {} ", section.localized_label(is_zh))
         };
         let width = display_width(&label).min(inner.right().saturating_sub(tab_x));
         let rect = Rect::new(tab_x, inner.y + 1, width, 1);
@@ -162,9 +163,21 @@ pub(super) fn render_settings_overlay(
             render_choice_section(
                 buffer,
                 content,
-                "agent status indicators",
-                "choose color dots or distinct symbols for each state",
-                &["color dots  ● ● ● ○ ·", "distinct symbols  × ◐ ✓ ○ ·"],
+                if is_zh {
+                    "智能体状态图标"
+                } else {
+                    "agent status indicators"
+                },
+                if is_zh {
+                    "选择彩色圆点或区分各状态的符号"
+                } else {
+                    "choose color dots or distinct symbols for each state"
+                },
+                if is_zh {
+                    &["彩色圆点  ● ● ● ○ ·", "状态符号  × ◐ ✓ ○ ·"]
+                } else {
+                    &["color dots  ● ● ● ○ ·", "distinct symbols  × ◐ ✓ ○ ·"]
+                },
                 settings.selected,
                 palette,
                 &mut choice_hits,
@@ -174,9 +187,17 @@ pub(super) fn render_settings_overlay(
             render_choice_section(
                 buffer,
                 content,
-                "sound alerts",
-                "play sounds when agents change state in background",
-                &["on", "off"],
+                if is_zh { "提示音" } else { "sound alerts" },
+                if is_zh {
+                    "后台智能体状态变化时播放提示音"
+                } else {
+                    "play sounds when agents change state in background"
+                },
+                if is_zh {
+                    &["开启", "关闭"]
+                } else {
+                    &["on", "off"]
+                },
                 settings.selected,
                 palette,
                 &mut choice_hits,
@@ -186,16 +207,28 @@ pub(super) fn render_settings_overlay(
             render_choice_section(
                 buffer,
                 content,
-                "notification popups",
-                "choose where background popup notifications should appear",
-                &["off", "inside ForeRSI", "via terminal", "via system"],
+                if is_zh {
+                    "通知弹窗"
+                } else {
+                    "notification popups"
+                },
+                if is_zh {
+                    "选择后台状态弹窗通知的显示位置"
+                } else {
+                    "choose where background popup notifications should appear"
+                },
+                if is_zh {
+                    &["关闭", "ForeRSI 内显示", "终端通知", "系统通知"]
+                } else {
+                    &["off", "inside ForeRSI", "via terminal", "via system"]
+                },
                 settings.selected,
                 palette,
                 &mut choice_hits,
             );
         }
         ClientSettingsSection::Integrations => {
-            render_integrations(buffer, content, settings, palette);
+            render_integrations(buffer, content, settings, is_zh, palette);
         }
     }
 
@@ -211,10 +244,14 @@ pub(super) fn render_settings_overlay(
         button(
             buffer,
             primary,
-            if settings.section == ClientSettingsSection::Integrations {
-                " ↵ install "
-            } else {
-                " ↵ apply "
+            match (
+                settings.section == ClientSettingsSection::Integrations,
+                is_zh,
+            ) {
+                (true, true) => " ↵ 安装 ",
+                (false, true) => " ↵ 应用 ",
+                (true, false) => " ↵ install ",
+                (false, false) => " ↵ apply ",
             },
             Style::default()
                 .fg(contrast(palette))
@@ -228,7 +265,7 @@ pub(super) fn render_settings_overlay(
     button(
         buffer,
         close,
-        " esc close ",
+        if is_zh { " esc 关闭 " } else { " esc close " },
         Style::default()
             .fg(palette.text)
             .bg(palette.surface0)
@@ -239,7 +276,11 @@ pub(super) fn render_settings_overlay(
         inner.x,
         inner.bottom().saturating_sub(2),
         inner.width,
-        " ↑↓ select  tab section",
+        if is_zh {
+            " ↑↓ 选择  tab 切换分类"
+        } else {
+            " ↑↓ select  tab section"
+        },
         Style::default().fg(palette.overlay1).bg(palette.panel_bg),
     );
 
@@ -299,6 +340,7 @@ fn render_integrations(
     buffer: &mut Buffer,
     area: Rect,
     settings: &ClientSettingsOverlay,
+    is_zh: bool,
     palette: &Palette,
 ) {
     put_text(
@@ -306,7 +348,11 @@ fn render_integrations(
         area.x,
         area.y,
         area.width,
-        "agent integrations",
+        if is_zh {
+            "智能体集成"
+        } else {
+            "agent integrations"
+        },
         Style::default()
             .fg(palette.text)
             .bg(palette.panel_bg)
@@ -317,7 +363,11 @@ fn render_integrations(
         area.x,
         area.y + 1,
         area.width,
-        "enable session restore and, where supported, direct status updates",
+        if is_zh {
+            "启用会话恢复并在受支持的终端中同步状态"
+        } else {
+            "enable session restore and, where supported, direct status updates"
+        },
         Style::default().fg(palette.overlay1).bg(palette.panel_bg),
     );
     if settings.loading_integrations {
@@ -326,7 +376,11 @@ fn render_integrations(
             area.x,
             area.y + 3,
             area.width,
-            " loading integrations…",
+            if is_zh {
+                " 正在加载集成…"
+            } else {
+                " loading integrations…"
+            },
             Style::default().fg(palette.overlay1).bg(palette.panel_bg),
         );
         return;
@@ -337,7 +391,11 @@ fn render_integrations(
             area.x,
             area.y + 3,
             area.width,
-            " no integration targets available",
+            if is_zh {
+                " 暂无可用集成目标"
+            } else {
+                " no integration targets available"
+            },
             Style::default().fg(palette.overlay1).bg(palette.panel_bg),
         );
         return;
@@ -348,16 +406,30 @@ fn render_integrations(
             break;
         }
         let (marker, color, status) = match integration.state {
-            crate::api::schema::IntegrationState::Current => ("✓", palette.green, "installed"),
-            crate::api::schema::IntegrationState::Outdated => {
-                ("↻", palette.yellow, "update available")
-            }
-            crate::api::schema::IntegrationState::NotInstalled if integration.available => {
-                ("+", palette.accent, "available")
-            }
-            crate::api::schema::IntegrationState::NotInstalled => {
-                ("–", palette.overlay0, "not found")
-            }
+            crate::api::schema::IntegrationState::Current => (
+                "✓",
+                palette.green,
+                if is_zh { "已安装" } else { "installed" },
+            ),
+            crate::api::schema::IntegrationState::Outdated => (
+                "↻",
+                palette.yellow,
+                if is_zh {
+                    "可更新"
+                } else {
+                    "update available"
+                },
+            ),
+            crate::api::schema::IntegrationState::NotInstalled if integration.available => (
+                "+",
+                palette.accent,
+                if is_zh { "可安装" } else { "available" },
+            ),
+            crate::api::schema::IntegrationState::NotInstalled => (
+                "–",
+                palette.overlay0,
+                if is_zh { "未检测到" } else { "not found" },
+            ),
         };
         put_text(
             buffer,
@@ -408,7 +480,11 @@ fn render_integrations(
             area.x,
             message_y,
             area.width,
-            " installing…",
+            if is_zh {
+                " 正在安装…"
+            } else {
+                " installing…"
+            },
             Style::default().fg(palette.overlay1).bg(palette.panel_bg),
         );
     }

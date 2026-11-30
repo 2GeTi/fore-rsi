@@ -154,29 +154,19 @@ async def resume_existing_workflow(
             await terminal.prepare()
             return True
 
-        # Standby host already open: attach if also standby, wake if no CLI overrides, else restart.
-        if session.get("standby_live"):
-            if standby:
-                setup_logging(config.logging)
-                await terminal.start_server()
-                bind_session_storage(name, config.cache_dir)
-                await terminal.prepare()
-                return True
-            if not has_cli_overrides:
-                setup_logging(config.logging)
-                if await request_standby_resume(record):
-                    await terminal.start_server()
-                    bind_session_storage(name, config.cache_dir)
-                    await terminal.prepare()
-                    return True
-            else:
-                existing_terminal = await find_terminal_session(name)
-                await stop_workflow_and_terminal(name, config.cache_dir, existing_terminal)
+        if session.get("standby_live") and standby:
+            setup_logging(config.logging)
+            await terminal.start_server()
+            bind_session_storage(name, config.cache_dir)
+            await terminal.prepare()
+            return True
 
         _, workflow_spec, merged_workflow = WorkflowRunner.resolve_saved_config(
             record, config.workflow, supplied_options
         )
         config.workflow = merged_workflow
+        if isinstance(saved_wd := session.get("working_directory"), str) and Path(saved_wd).is_dir():
+            os.chdir(saved_wd)
         workflow_class = load_workflow_class(workflow_spec)
         runtime_class = get_agent_runtime_class(merged_workflow.harness_or_default)
 
@@ -185,15 +175,67 @@ async def resume_existing_workflow(
             if not workflow_class.supports_standby or not await runtime_class.can_open_standby(
                 model=merged_workflow.entry_model
             ):
+                from fore_rsi.agent_runtimes.saved_transcript import (
+                    discover_saved_members,
+                    mount_saved_member_panes,
+                )
+
+                await reset_stopped_terminal_session(name)
                 await terminal.start_server(saved=True)
                 bind_session_storage(name, config.cache_dir)
-                await terminal.prepare()
+                workspace_id = await terminal.prepare()
+                paused = (
+                    discover_saved_members(record.parent)
+                    if observed_state != WorkflowState.COMPLETED
+                    else set()
+                )
+                await mount_saved_member_panes(
+                    name,
+                    record.parent,
+                    workspace_id,
+                    archive=terminal.progress_archive,
+                    paused_members=paused,
+                )
                 return False
         else:
-            executable = await runtime_class.ensure_installed()
-            await runtime_class.ensure_authenticated(
-                executable, model=merged_workflow.entry_model
-            )
+            from fore_rsi.agent_runtimes import canonical_harness_name
+            from fore_rsi.workflow_runtimes.task import Task
+
+            default_harness = canonical_harness_name(merged_workflow.harness_or_default)
+            targets: list[tuple[str, str | None]] = [(default_harness, merged_workflow.entry_model)]
+            if (saved_revision := Task(record.parent, auto_start_clock=False).current_task) is not None:
+                for role_name, allocations in saved_revision.task_submission.agent_team.roles.items():
+                    if role_name == "Coordinator":
+                        continue
+                    for allocation in allocations:
+                        if allocation.quota != 0:
+                            role_harness = (
+                                canonical_harness_name(allocation.harness)
+                                if allocation.harness is not None
+                                else default_harness
+                            )
+                            pair = (role_harness, allocation.model)
+                            if pair not in targets:
+                                targets.append(pair)
+            env_before = dict(os.environ)
+            for target_harness, target_model in targets:
+                target_runtime = get_agent_runtime_class(target_harness)
+                executable = await target_runtime.ensure_installed()
+                await target_runtime.ensure_authenticated(executable, model=target_model)
+            env_changed = dict(os.environ) != env_before
+
+            # Wake an already-open standby host once foreground CLI/auth checks pass, or restart on overrides/new env.
+            if session.get("standby_live"):
+                if not has_cli_overrides and not env_changed:
+                    setup_logging(config.logging)
+                    if await request_standby_resume(record):
+                        await terminal.start_server()
+                        bind_session_storage(name, config.cache_dir)
+                        await terminal.prepare()
+                        return True
+                else:
+                    existing_terminal = await find_terminal_session(name)
+                    await stop_workflow_and_terminal(name, config.cache_dir, existing_terminal)
 
         await reset_stopped_terminal_session(name)
         started = False
@@ -321,6 +363,10 @@ async def run_interactive_host(
     setup_logging(config.logging, interactive_log=record.parent / "workflow.log")
     resume = mode in ("resume", "standby")
     if resume:
+        if (saved_session := WorkflowRunner.read_workflow_session(record.parent)) is not None:
+            saved_wd = saved_session.get("working_directory")
+            if isinstance(saved_wd, str) and Path(saved_wd).is_dir():
+                os.chdir(saved_wd)
         supplied_options = supplied_option_names(arguments)
         _, _, config.workflow = WorkflowRunner.resolve_saved_config(
             record, config.workflow, supplied_options

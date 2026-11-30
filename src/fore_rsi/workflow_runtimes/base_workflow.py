@@ -51,7 +51,10 @@ class BaseWorkflow(ABC):
         self.session_directory = session_directory
         self.subflow_tasks = asyncio.TaskGroup()
         self.tool_mcp_host = ToolMcpHost()
-        self.agent_scheduler = AgentScheduler(role_classes=self.agent_roles)
+        self.agent_scheduler = AgentScheduler(
+            role_classes=self.agent_roles,
+            default_harness=self.default_agent_config.harness,
+        )
         self.workgroups = Workgroups(self)
         self.resume = False
         self.standby = False

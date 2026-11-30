@@ -7,7 +7,11 @@
 //! A progress view is an ordinary pane, so selecting it uses the same focus path
 //! as selecting an agent.
 
-use std::collections::BTreeMap;
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use super::super::agent_sidebar::ordered_agent_pane_ids;
 use super::sidebar::{
@@ -24,9 +28,25 @@ const ENTRY_TOKEN: &str = "fore_rsi_entry";
 const VIEW_TOKEN: &str = "fore_rsi_view";
 const AGENT_STATE_METADATA_KEY: &str = "fore_rsi_state";
 const WORK_PROGRESS_LABEL: &str = "Work progress";
+const WORK_PROGRESS_LABEL_ZH: &str = "工作进展";
 const TERMINAL_LABEL: &str = "Terminal";
+const TERMINAL_LABEL_ZH: &str = "终端";
 const NEW_WORKSPACE_LABEL: &str = "new";
+const DETACH_LABEL: &str = "detach";
+const DETACH_LABEL_ZH: &str = "分离";
 const MENU_LABEL: &str = "menu";
+const MENU_LABEL_ZH: &str = "菜单";
+const UI_LANGUAGE_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
+
+static NEXT_UI_LANGUAGE_TEMP: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static UI_LANGUAGE_CACHE: std::cell::Cell<Option<(std::time::Instant, bool)>> =
+        const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static TEST_UI_LANGUAGE_PATH: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// Pane identity is available before the harness has been detected as an agent.
 #[derive(Clone, Copy)]
@@ -75,14 +95,84 @@ enum EndpointNavigationRow<'a> {
     },
 }
 
-/// Return whether the user's shared ForeRSI UI language preference is set to Chinese (`"zh"`).
+/// Return whether the shared ForeRSI UI language preference is set to Chinese (`"zh"`).
 ///
-/// Called on demand by ForeRSI confirmation and topology-protection prompts (`input`, `actions`,
-/// `overlay_input`); sidebar chrome stays in English alongside workflow group and role names.
+/// Called by ForeRSI sidebar, menu, overlay, mode-bar, and confirmation renderers. Caches the
+/// file check per thread for `UI_LANGUAGE_CACHE_TTL` so 60 FPS frame composition avoids per-frame
+/// filesystem reads while still syncing external `Work progress` toggles within 500 ms.
 pub(in crate::client::shell) fn ui_language_is_chinese() -> bool {
-    // Matches the preference written by fore_rsi.config, not the session or daemon locale.
-    let path = crate::config::config_dir().join("ui-language");
-    std::fs::read(path).is_ok_and(|value| value.trim_ascii() == b"zh")
+    let Some(path) = ui_language_path() else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    if let Some((checked_at, is_zh)) = UI_LANGUAGE_CACHE.with(|cache| cache.get()) {
+        if now.saturating_duration_since(checked_at) < UI_LANGUAGE_CACHE_TTL {
+            return is_zh;
+        }
+    }
+    let is_zh = std::fs::read(path).is_ok_and(|value| value.trim_ascii() == b"zh");
+    UI_LANGUAGE_CACHE.with(|cache| cache.set(Some((now, is_zh))));
+    is_zh
+}
+
+/// Toggle the shared ForeRSI UI language (`"en"` <-> `"zh"`) atomically on disk and refresh cache.
+///
+/// Called by `ClientShellState::handle_mouse` when clicking the sidebar footer language button.
+/// Writes `<config_dir>/ui-language` via a private (`0o600`) sibling staging file in a `0o700`
+/// parent directory, matching `fore_rsi.config.write_ui_language`, and returns whether the newly
+/// persisted preference is Chinese.
+pub(in crate::client::shell) fn toggle_ui_language() -> std::io::Result<bool> {
+    use std::io::Write as _;
+
+    let path = ui_language_path().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "ui-language path is not configured",
+        )
+    })?;
+    let next_is_zh = !std::fs::read(&path).is_ok_and(|value| value.trim_ascii() == b"zh");
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ui-language path has no parent directory",
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(parent)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let sequence = NEXT_UI_LANGUAGE_TEMP.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent.join(format!(
+        ".ui-language.tmp-{}-{sequence}",
+        std::process::id()
+    ));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp_path)?;
+        file.write_all(if next_is_zh { b"zh\n" } else { b"en\n" })?;
+        file.flush()?;
+        drop(file);
+        std::fs::rename(&temp_path, &path)
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+        return write_result.map(|()| next_is_zh);
+    }
+    UI_LANGUAGE_CACHE.with(|cache| cache.set(Some((std::time::Instant::now(), next_is_zh))));
+    Ok(next_is_zh)
 }
 
 fn token<'a>(tokens: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -165,19 +255,50 @@ pub(super) fn render_progress_shortcuts(
         &config.palette,
     );
     let row = Rect::new(area.x, area.y, area.width - 1, 1);
+    let label = if config.fore_rsi && ui_language_is_chinese() {
+        WORK_PROGRESS_LABEL_ZH
+    } else {
+        WORK_PROGRESS_LABEL
+    };
     if pane.focused {
         buffer.set_style(row, Style::default().bg(config.palette.active_row_bg));
+        let marker_end = put_segment(
+            buffer,
+            row.x,
+            row.y,
+            row.right(),
+            " ◉ ",
+            Style::default()
+                .fg(config.palette.accent)
+                .add_modifier(Modifier::BOLD),
+        );
+        put_text(
+            buffer,
+            marker_end,
+            row.y,
+            row.right().saturating_sub(marker_end),
+            label,
+            Style::default()
+                .fg(config.palette.text)
+                .add_modifier(Modifier::BOLD),
+        );
+    } else {
+        if config.palette.surface0 != ratatui::style::Color::Reset {
+            buffer.set_style(row, Style::default().bg(config.palette.surface0));
+        }
+        let shortcut_style = Style::default()
+            .fg(config.palette.accent)
+            .add_modifier(Modifier::BOLD);
+        let marker_end = put_segment(buffer, row.x, row.y, row.right(), " ◈ ", shortcut_style);
+        put_text(
+            buffer,
+            marker_end,
+            row.y,
+            row.right().saturating_sub(marker_end),
+            label,
+            shortcut_style,
+        );
     }
-    put_text(
-        buffer,
-        row.x,
-        row.y,
-        row.width,
-        WORK_PROGRESS_LABEL,
-        Style::default()
-            .fg(config.palette.text)
-            .add_modifier(Modifier::BOLD),
-    );
     if workflow_sidebar && config.mouse_capture && !config.fore_rsi {
         let label = format!("+ {TERMINAL_LABEL}");
         let width = display_width(&label).min(row.width);
@@ -189,15 +310,6 @@ pub(super) fn render_progress_shortcuts(
             width,
             &label,
             Style::default().fg(config.palette.overlay1),
-        );
-    } else if height == 2 {
-        put_text(
-            buffer,
-            row.x,
-            row.y + 1,
-            row.width,
-            &"─".repeat(row.width as usize),
-            Style::default().fg(config.palette.surface_dim),
         );
     }
     if state.endpoints.len() > 1 {
@@ -474,19 +586,22 @@ fn render_row(
             });
         }
         NavigationRow::Group { label, depth } => {
+            let is_zh = context.config.fore_rsi && ui_language_is_chinese();
+            let display_label = localized_group_label(label, is_zh);
             let x = rect.x.saturating_add(depth.saturating_mul(2));
             put_text(
                 buffer,
                 x,
                 rect.y,
                 rect.width.saturating_sub(x.saturating_sub(rect.x)),
-                label,
+                &display_label,
                 Style::default()
                     .fg(palette.overlay1)
                     .add_modifier(Modifier::BOLD),
             );
         }
         NavigationRow::Member { member, depth } => {
+            let is_zh = context.config.fore_rsi && ui_language_is_chinese();
             let Member {
                 pane,
                 agent,
@@ -499,6 +614,11 @@ fn render_row(
                 rect.width.saturating_sub(x.saturating_sub(rect.x)),
                 rect.height,
             );
+            let default_terminal_label = if is_zh {
+                TERMINAL_LABEL_ZH
+            } else {
+                TERMINAL_LABEL
+            };
             let label = member
                 .token(MEMBER_TOKEN)
                 .or_else(|| {
@@ -513,7 +633,7 @@ fn render_row(
                 })
                 .or(pane.label.as_deref())
                 .or(tab_label)
-                .unwrap_or(TERMINAL_LABEL);
+                .unwrap_or(default_terminal_label);
             let agent_state = member.token(AGENT_STATE_METADATA_KEY);
             let state_color = match agent_state {
                 Some("ready") => palette.blue,
@@ -524,7 +644,8 @@ fn render_row(
                 Some("failed") => palette.red,
                 _ => palette.subtext0,
             };
-            let label_with_state = agent_state.map(|state| format!("{label}  {state}"));
+            let label_with_state = agent_state
+                .map(|state| format!("{label}  {}", localized_agent_state(state, is_zh)));
             if context.endpoint_active && pane.focused {
                 buffer.set_style(rect, Style::default().bg(palette.active_row_bg));
             }
@@ -980,17 +1101,19 @@ fn render_footer(
     if area.width == 0 || !config.mouse_capture {
         return;
     }
-    if !config.fore_rsi {
-        hits.new_workspace = Rect::new(area.x, area.y, 5.min(area.width), 1);
-        put_text(
-            buffer,
-            area.x + 1,
-            area.y,
-            area.width.saturating_sub(1),
-            NEW_WORKSPACE_LABEL,
-            Style::default().fg(config.palette.overlay0),
-        );
+    if config.fore_rsi {
+        render_fore_rsi_footer(buffer, area, config, attention, hits);
+        return;
     }
+    hits.new_workspace = Rect::new(area.x, area.y, 5.min(area.width), 1);
+    put_text(
+        buffer,
+        area.x + 1,
+        area.y,
+        area.width.saturating_sub(1),
+        NEW_WORKSPACE_LABEL,
+        Style::default().fg(config.palette.overlay0),
+    );
     let menu_width = display_width(MENU_LABEL)
         .saturating_add(if attention { 4 } else { 2 })
         .min(area.width);
@@ -1029,4 +1152,192 @@ fn render_footer(
             Style::default().fg(config.palette.overlay0),
         );
     }
+}
+
+/// Lay out `EN/中文`, `detach` (`分离`), and `menu` (`菜单`) on the bottom sidebar row.
+fn render_fore_rsi_footer(
+    buffer: &mut Buffer,
+    area: Rect,
+    config: &ClientShellConfig,
+    attention: bool,
+    hits: &mut ShellHitMap,
+) {
+    let is_zh = ui_language_is_chinese();
+    let detach_label = if is_zh { DETACH_LABEL_ZH } else { DETACH_LABEL };
+    let menu_label = if is_zh { MENU_LABEL_ZH } else { MENU_LABEL };
+    let detach_w = display_width(detach_label);
+    let menu_w = display_width(menu_label).saturating_add(if attention { 2 } else { 0 });
+    let zh_part = if area.width >= detach_w.saturating_add(menu_w).saturating_add(9) {
+        Some("中文")
+    } else if area.width >= detach_w.saturating_add(menu_w).saturating_add(7) {
+        Some("中")
+    } else {
+        None
+    };
+    let lang_w = match zh_part {
+        Some(zh) => 3_u16.saturating_add(display_width(zh)),
+        None => 2,
+    };
+    let total_text = lang_w.saturating_add(detach_w).saturating_add(menu_w);
+    let left_pad = u16::from(area.width >= total_text.saturating_add(3));
+    let right_pad = u16::from(area.width >= total_text.saturating_add(4));
+    let button_style = Style::default().fg(config.palette.subtext0);
+    let active_lang_style = Style::default()
+        .fg(config.palette.text)
+        .add_modifier(Modifier::BOLD);
+    let separator_style = Style::default().fg(config.palette.overlay0);
+
+    let menu_slot_w = menu_w.saturating_add(right_pad).min(area.width);
+    let menu_x = area.right().saturating_sub(menu_slot_w);
+    hits.global_launcher = Rect::new(menu_x, area.y, menu_slot_w, 1);
+    if attention {
+        let dot_end = put_segment(
+            buffer,
+            menu_x,
+            area.y,
+            hits.global_launcher.right(),
+            "● ",
+            Style::default()
+                .fg(config.palette.accent)
+                .add_modifier(Modifier::BOLD),
+        );
+        put_text(
+            buffer,
+            dot_end,
+            area.y,
+            hits.global_launcher.right().saturating_sub(dot_end),
+            menu_label,
+            button_style,
+        );
+    } else {
+        put_text(
+            buffer,
+            menu_x,
+            area.y,
+            hits.global_launcher.width,
+            menu_label,
+            button_style,
+        );
+    }
+
+    let left_span = menu_x.saturating_sub(area.x);
+    if left_span > lang_w {
+        let lang_x = area
+            .x
+            .saturating_add(left_pad)
+            .min(menu_x.saturating_sub(lang_w + 1));
+        hits.language_toggle = Rect::new(
+            area.x,
+            area.y,
+            lang_x.saturating_sub(area.x).saturating_add(lang_w),
+            1,
+        );
+        let lang_right = lang_x.saturating_add(lang_w);
+        if let Some(zh) = zh_part {
+            let en_end = put_segment(
+                buffer,
+                lang_x,
+                area.y,
+                lang_right,
+                "EN",
+                if is_zh {
+                    button_style
+                } else {
+                    active_lang_style
+                },
+            );
+            let slash_end = put_segment(buffer, en_end, area.y, lang_right, "/", separator_style);
+            put_text(
+                buffer,
+                slash_end,
+                area.y,
+                lang_right.saturating_sub(slash_end),
+                zh,
+                if is_zh {
+                    active_lang_style
+                } else {
+                    button_style
+                },
+            );
+        } else {
+            let compact_lang = if is_zh { "EN" } else { "中" };
+            put_text(buffer, lang_x, area.y, lang_w, compact_lang, button_style);
+        }
+
+        let lang_end = hits.language_toggle.right();
+        let mid_span = menu_x.saturating_sub(lang_end);
+        if mid_span >= detach_w.saturating_add(2) {
+            let detach_x = lang_end.saturating_add((mid_span - detach_w) / 2);
+            hits.sidebar_detach = Rect::new(detach_x, area.y, detach_w, 1);
+            put_text(
+                buffer,
+                detach_x,
+                area.y,
+                detach_w,
+                detach_label,
+                button_style,
+            );
+        }
+    }
+}
+
+fn localized_group_label(label: &str, is_zh: bool) -> Cow<'_, str> {
+    if !is_zh {
+        return Cow::Borrowed(label);
+    }
+    match label {
+        "global" => Cow::Borrowed("全局"),
+        "watchdog" => Cow::Borrowed("巡查"),
+        _ => match label.strip_prefix("workgroup-") {
+            Some(suffix) if !suffix.is_empty() => Cow::Owned(format!("工作组-{suffix}")),
+            _ => Cow::Borrowed(label),
+        },
+    }
+}
+
+fn localized_agent_state(state: &str, is_zh: bool) -> &str {
+    if !is_zh {
+        return state;
+    }
+    match state {
+        "ready" => "就绪",
+        "queued" => "排队中",
+        "running" => "运行中",
+        "sleeping" => "休眠",
+        "pausing" => "暂停中",
+        "paused" => "已暂停",
+        "retired" => "已归档",
+        "failed" => "失败",
+        _ => state,
+    }
+}
+
+fn ui_language_path() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    {
+        TEST_UI_LANGUAGE_PATH.with(|slot| slot.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        // Matches the preference written by fore_rsi.config, not the session or daemon locale.
+        Some(crate::config::config_dir().join("ui-language"))
+    }
+}
+
+#[cfg(test)]
+pub(in crate::client::shell) fn with_test_ui_language_path<T>(
+    path: &std::path::Path,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct ResetGuard(Option<std::path::PathBuf>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            TEST_UI_LANGUAGE_PATH.with(|slot| *slot.borrow_mut() = self.0.take());
+            UI_LANGUAGE_CACHE.with(|cache| cache.set(None));
+        }
+    }
+    let previous = TEST_UI_LANGUAGE_PATH.with(|slot| slot.borrow_mut().replace(path.to_path_buf()));
+    UI_LANGUAGE_CACHE.with(|cache| cache.set(None));
+    let _guard = ResetGuard(previous);
+    run()
 }

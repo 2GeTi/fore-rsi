@@ -5,13 +5,13 @@
   </picture>
 </h1>
 
-<p align="center">An open-source Recursive Self-Improvement (RSI) framework for agent teams that explore, implement, and run experiments in parallel.</p>
+<p align="center">An open-source Recursive Self-Improvement (RSI) framework for Agent Teams.</p>
 
 <p align="center">English | <a href="README_zh.md">简体中文</a></p>
 
-ForeRSI coordinates teams of coding agents in a feedback-driven improvement loop. Given an objective, resource budget, and evaluation commands, the team proposes approaches in parallel, implements changes in isolated workspaces, runs benchmarks or tests, and feeds measured results into the next round.
+ForeRSI organizes multiple agents into an autonomous Agent Team that improves across nested feedback loops. In the inner task loop—where a single run often spans hours of sustained work—the team explores ideas in parallel, implements changes, and tests them on real experiments, using measured feedback to drive each next round while an independent Watchdog oversees progress and flags stalls or repeated mistakes.
 
-Agents run in native CLI sessions inside the ForeRSI terminal and communicate directly without routing every message through a single bottleneck. At any point, you can inspect the exploration lineage graph, read live agent conversations, or message the Coordinator to refine goals and resource quotas.
+Because each inner run is long-running, compute-intensive, and subject to natural exploration variance, the outer loop avoids reacting to one-off outcomes and instead cautiously targets recurring bottlenecks across runs to evolve the workflow itself (the task loop and Watchdog rules): candidate workflow code must prove clear net gains on real tasks, undergo clean re-engineering, and receive human confirmation before being committed to the repository as reusable workflows; at the underlying framework layer, humans and agents also evolve ForeRSI itself. Agents in the same team can run across `Pi`, `Codex`, `Claude Code`, and `Antigravity` harnesses and different models for long-horizon work in inference optimization, software engineering, and scientific research.
 
 ## Quick start
 
@@ -97,7 +97,7 @@ For an editable `pip` environment, rerun `pip install -e .` inside that virtual 
 <details>
 <summary>Use an HTTP proxy</summary>
 
-If your network requires a proxy to download agent CLIs or reach model APIs, export proxy variables before installing or starting a session. Replace `http://127.0.0.1:7890` with your proxy address:
+If your network requires a proxy to download harness CLIs or reach model APIs, export proxy variables before installing or starting a session. Replace `http://127.0.0.1:7890` with your proxy address:
 
 ```bash
 export HTTP_PROXY=http://127.0.0.1:7890
@@ -109,14 +109,14 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### Start a task
 
-Open an interactive terminal in your project directory and launch a named session with a Markdown task file. For example, run the [SGLang throughput task](tasks/inference-optimization/sglang-throughput.md) from the ForeRSI root:
+Open an interactive terminal in your target project directory and launch a named session with a Markdown task file. For example, run the [SGLang throughput task](tasks/inference-optimization/sglang-throughput.md) from the ForeRSI root:
 
 ```bash
 fore-rsi --session sglang-throughput \
   --task tasks/inference-optimization/sglang-throughput.md
 ```
 
-Before opening a new session, ForeRSI installs the selected agent CLI (`pi` by default, or `codex`, `claude`, or `antigravity` via `--harness`) if missing, checks authentication, and walks you through native sign-in right in the terminal when needed. Once the workspace opens, ForeRSI sends the task file to the Coordinator and starts the team automatically.
+Before opening a new session, ForeRSI installs the selected harness (`pi` by default, or `codex`, `claude`, or `antigravity` via `--harness`) if missing, checks authentication, guides you through native sign-in right in the terminal when needed, and starts the Agent Team automatically.
 
 To describe your task interactively instead of passing a file, omit `--task`:
 
@@ -124,11 +124,11 @@ To describe your task interactively instead of passing a file, omit `--task`:
 fore-rsi --session my-task
 ```
 
-This opens a new session with the Coordinator in focus so you can state your objective, constraints, evaluation commands, and team concurrency in chat. See the [User Guide](docs/guide.md) for task templates, backend options, and runtime steering.
+This opens a new session focused on the entry chat pane so you can state your objective, constraints, and evaluation commands directly. See the [User Guide](docs/guide.md) for task templates, mixing harnesses and models, and runtime steering.
 
 ### Detach and inspect progress
 
-To leave the workflow running in the background and return to your shell, press `Ctrl+B`, release, then press `q`. Pressing `Ctrl+C` twice inside a running ForeRSI session (or once after it finishes) stops the entire session while keeping its saved data.
+To leave the task running in the background and return to your shell, press `Ctrl+B`, release, then press `q`. Pressing `Ctrl+C` twice inside a running session (or once after it finishes) stops the entire session while keeping its saved data.
 
 Check session status or reopen the workspace from your shell:
 
@@ -137,7 +137,7 @@ fore-rsi list
 fore-rsi --session sglang-throughput
 ```
 
-When `sglang-throughput` already exists, `fore-rsi --session sglang-throughput` opens `Work progress` in the ForeRSI terminal (with the Coordinator mounted in standby when authenticated, so you can browse the exploration lineage graph, measured gains over baseline `#0`, and Watchdog reviews, then press `R` or message the Coordinator to resume execution). ForeRSI also updates a Markdown report at `cache/workflows/sglang-throughput/report.md`.
+When `sglang-throughput` already exists, `fore-rsi --session sglang-throughput` opens `Work progress` in the terminal while continuously updating the summary report at `cache/workflows/sglang-throughput/report.md`.
 
 ### Stop, resume, or delete a session
 
@@ -157,30 +157,44 @@ fore-rsi delete --session sglang-throughput
 ## How ForeRSI works
 
 <p align="center">
-  <img src="docs/assets/improvement-loop.png" alt="Agent teams explore approaches, execute changes, and run experiments in a feedback loop; the Watchdog audits progress and reminds teammates; humans and agents refine both the task workflow and the Watchdog." width="720">
+  <img src="docs/assets/improvement-loop.png" alt="In the inner loop, an Agent Team explores approaches, executes work, and runs experiments under Watchdog oversight; in the outer loop, validated and engineered workflows are committed to the repository; at the framework layer, humans and agents evolve ForeRSI itself." width="720">
 </p>
 
-Each task progresses through an iterative loop:
+ForeRSI evolves across the inner task loop, the outer workflow loop, and the framework layer:
 
-1. Explore: Study the codebase, baseline, and prior measurements to propose a concrete candidate direction within the task constraints.
-2. Execute: Implement code, configuration, or analysis changes in an isolated candidate workspace and prepare reproducible experiment commands.
-3. Experiment: Run approved benchmarks, tests, or evaluations, verify resource cleanup, and compare results against baseline `#0` and ancestor nodes to guide subsequent branches.
+### Inner loop: task iteration and live oversight
 
-In the built-in `default` workflow, five specialized roles collaborate on the loop:
+For a target problem, the Agent Team iterates through three stages:
+
+1. Explore: Study the problem, baseline, and prior measurements to propose a concrete candidate direction within the task constraints.
+2. Execute: Implement code, configuration, or design changes in an isolated candidate workspace and prepare reproducible evaluation commands.
+3. Experiment: Run approved benchmarks or checks, confirm resource cleanup, and compare measured results against the baseline and prior versions to retain real improvements and guide the next iteration.
+
+In the built-in `default` workflow, five roles divide the work:
 
 | Role | Responsibility |
 | --- | --- |
-| Coordinator | Converts user prompts or `--task` files into versioned task declarations, updates quotas or constraints during execution, and relays external operator reports |
-| Explorer | Analyzes code and prior evidence, proposes candidate directions, implements changes, and decides which measured conditions to adopt |
-| Checker | Reviews proposed directions, implementations, experiment commands, progress claims, and task-wide stop conditions against concrete evidence |
-| Experimenter | Claims authorized test resources, runs approved experiment commands, confirms cleanup, and records structured metric reports |
-| Watchdog | Periodically inspects exploration records and agent transcripts, alerts teammates when branches stall or repeat failed ideas, and publishes review reports |
+| Coordinator | Parses task requirements and updates objectives, budgets, or team settings as needed during a run |
+| Explorer | Analyzes the problem and prior evidence, proposes directions, implements candidates, and summarizes conclusions from data |
+| Checker | Independently checks proposed directions, changes, experiment plans, and stop conditions against constraints and evidence |
+| Experimenter | Manages test resources, runs approved experiments, verifies cleanup, and records structured metric reports |
+| Watchdog | Periodically oversees exploration records and transcripts, reminds teammates when work stalls or repeats mistakes, and publishes review reports |
 
-Humans and agents can also use completed session reports and Watchdog findings to refine both the task workflow and Watchdog rules for future runs.
+### Outer loop: evolve workflows
+
+Inner-loop tasks typically run for hours on real hardware or clusters, leaving few repeated samples and significant run-to-run exploration variance. Reacting to every single run by adding rules or gates turns chance events into rigid overhead that slows collaboration and restricts model exploration. Incidental mistakes within a run are therefore handled on the spot by the inner-loop Checker and Watchdog, while the outer loop intervenes conservatively only when a structural bottleneck recurs across multiple long-horizon runs:
+
+1. Targeted iteration and separation: Test one attributable mechanism change at a time. Domain-agnostic improvements go to the default workflow, while stack-specific strategies are separated into dedicated domain workflows so the core loop stays lean.
+2. Real-task validation against prior runs: Reuse archived long-horizon runs as baselines and evaluate candidate workflows under matching task constraints across convergence speed, final results, and resource cost—stopping early when regressions appear up front and discarding changes that add complexity without clear net gains.
+3. Re-engineer and commit: Strip temporary experimental scaffolding, refactor validated workflow code into a clean, maintainable implementation alongside updated documentation, and commit it to the repository after human confirmation.
+
+### Framework layer: evolve ForeRSI itself
+
+When evolving workflows call for stronger foundational capabilities, humans and agents collaborate to improve the ForeRSI framework itself—such as multi-agent scheduling primitives, harness adapters, the terminal workspace, and session storage—expanding what upper-layer workflows can express.
 
 ## Custom workflows
 
-A ForeRSI workflow is a Python class that defines roles, MCP tools, prompt templates, and scheduling subflows for domains such as software development, inference system optimization, and scientific research. You can pass a local class directly with `--workflow module:ClassName` or register reusable workflows via Python entry points. See [Custom Workflows](docs/workflows.md) for architecture and implementation details.
+Beyond the built-in workflow, you can adapt or write workflows in Python to define custom roles, tools, and prompt templates for your domain, and run them via `--workflow module:ClassName` or Python entry points. See [Custom Workflows](docs/workflows.md) for details.
 
 ## Documentation
 
@@ -188,7 +202,7 @@ Browse the [Documentation Index](docs/README.md) or jump directly to a guide:
 
 | Guide | Contents |
 | --- | --- |
-| [User Guide](docs/guide.md) | Task authoring, agent backends (`pi`, `codex`, `claude`, `antigravity`), steering a running team, and reading `Work progress` and `report.md` |
+| [User Guide](docs/guide.md) | Task authoring, supported harnesses (`pi`, `codex`, `claude`, `antigravity`), steering a running team, and reading `Work progress` and `report.md` |
 | [CLI Reference](docs/cli.md) | Command synopsis, `list` state tables, startup and logging options, exit codes, and session directory layout |
 | [Custom Workflows](docs/workflows.md) | Designing and registering custom RSI workflows, roles, subflows, and MCP tools |
 | [Example Tasks](tasks/README.md) | Maintained inference optimization tasks ready to run with `--task` |

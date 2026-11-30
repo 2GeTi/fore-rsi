@@ -21,6 +21,9 @@ fn restore_mode_bar(
 
 impl ClientShellState {
     fn compose_unavailable(&mut self, cols: u16, rows: u16) -> FrameData {
+        if self.config.fore_rsi {
+            self.fore_rsi_language_is_zh = render::sidebar_fore_rsi::ui_language_is_chinese();
+        }
         let layout = self.layout(cols, rows);
         let mut buffer = Buffer::empty(Rect::new(0, 0, cols, rows));
         buffer.set_style(
@@ -145,6 +148,7 @@ impl ClientShellState {
             self.mode,
             None,
             self.endpoint_error.as_deref(),
+            self.config.fore_rsi,
             self.fore_rsi_stop_armed_until.is_some(),
             false,
             &self.config.keybinds,
@@ -169,6 +173,9 @@ impl ClientShellState {
     ) -> Option<crate::client::frame_output::ComposedFrame> {
         self.last_composed_at = Some(std::time::Instant::now());
         self.selection_repaint_deadline = None;
+        if self.config.fore_rsi {
+            self.fore_rsi_language_is_zh = render::sidebar_fore_rsi::ui_language_is_chinese();
+        }
         if self.last_composed_size != Some((cols, rows)) && self.mode == ClientShellMode::Navigate {
             self.reveal_navigation_workspace = true;
             self.reveal_mobile_workspace = true;
@@ -344,6 +351,7 @@ impl ClientShellState {
                 self.mode,
                 self.copy_mode.as_ref(),
                 self.endpoint_error.as_deref(),
+                self.config.fore_rsi,
                 stop_armed,
                 snapshot.update_available.is_some(),
                 &self.config.keybinds,
@@ -674,6 +682,7 @@ impl ClientShellState {
                     self.hits.global_launcher,
                     menu,
                     snapshot,
+                    self.config.fore_rsi,
                     &self.config.palette,
                 )?;
                 occlusion.cover(rendered.area);
@@ -686,6 +695,7 @@ impl ClientShellState {
                     snapshot,
                     &self.endpoints,
                     &self.active_endpoint_id,
+                    self.config.fore_rsi,
                     &self.config.keybinds,
                     &self.config.palette,
                 )?;

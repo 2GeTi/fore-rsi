@@ -35,6 +35,7 @@ from fore_rsi.workflow_runtimes.task import Task, TaskRevision, TaskStop
 
 from .agents.checker import CheckerAgent
 from .agents.coordinator import CoordinatorAgent
+from .agents.coordinator.tools import check_team_backends_ready
 from .agents.experimenter import ExperimenterAgent
 from .agents.explorer import ExplorerAgent
 from .agents.watchdog.agent import WatchdogAgent
@@ -56,7 +57,7 @@ class DefaultWorkflow(BaseWorkflow):
         Coordinator  --> parse user prompts / `--task` file into versioned `TaskSubmission`s
         Explorer     --> study codebase, propose directions, implement changes, conclude items
         Checker      --> gate proposals, implementations, progress claims, and whole-task stops
-        Experimenter --> claim test resources, run approved commands, verify cleanup & metrics
+        Experimenter --> lease shared test resources, run approved commands, verify cleanup & metrics
         Watchdog     --> audit records and transcripts on a timer, remind peers, publish reviews
     """
 
@@ -129,9 +130,12 @@ class DefaultWorkflow(BaseWorkflow):
         if self.resume:
             self.prepare_resumed_identities()
             if (existing_revision := self.task.current_task) is not None:
-                async with self.agent_scheduler.role_quota_update(
-                    existing_revision.task_submission.agent_team.roles
-                ):
+                team_roles = {
+                    role_name: allocations
+                    for role_name, allocations in existing_revision.task_submission.agent_team.roles.items()
+                    if role_name != CoordinatorAgent.role_name
+                }
+                async with self.agent_scheduler.role_quota_update(team_roles):
                     pass
 
         needs_operator_update = self.resume and (
@@ -147,7 +151,24 @@ class DefaultWorkflow(BaseWorkflow):
             initial_state=AgentState.PAUSED if self.standby else None,
         )
         self.coordinator = coordinator
-        if not self.standby:
+        if self.standby:
+            from fore_rsi.agent_runtimes.saved_transcript import (
+                mount_saved_member_panes,
+            )
+            from fore_rsi.ui.tui.work_progress.work_progress_runtime import (
+                prepare_progress_runtime,
+            )
+
+            archive = await prepare_progress_runtime(self.session_directory.name)
+            await mount_saved_member_panes(
+                self.session_directory.name,
+                self.session_directory,
+                workspace_id,
+                archive=archive,
+                paused_members=self.paused_checkpoint_members(),
+                skip_members=((coordinator.workgroup.workgroup_name, coordinator.agent_name),),
+            )
+        else:
             self.save_checkpoint()
         if self.resume:
             coordinator.add_to_inbox(self.build_resume_notice(needs_operator_update))
@@ -234,6 +255,25 @@ class DefaultWorkflow(BaseWorkflow):
         """Block until the workflow transitions out of standby or awaiting-update mode."""
         await self.active_gate.wait()
 
+    def paused_checkpoint_members(self) -> set[tuple[str, str]]:
+        """Return `(workgroup_name, agent_name)` pairs active at pause when not `COMPLETED`."""
+        if self.prior_state == WorkflowState.COMPLETED:
+            return set()
+        paused: set[tuple[str, str]] = set()
+        if self.checkpoint.coordinator_name:
+            paused.add((self.config.GLOBAL_WORKGROUP_NAME, self.checkpoint.coordinator_name))
+        if self.checkpoint.watchdog is not None:
+            wg_name, wd_name, _ = self.checkpoint.watchdog
+            paused.add((wg_name, wd_name))
+        for exp_member in self.checkpoint.experimenter_groups:
+            paused.add((exp_member.workgroup_name, exp_member.experimenter_name))
+        for group in self.checkpoint.exploration_groups:
+            if group.explorer_name:
+                paused.add((group.workgroup_name, group.explorer_name))
+            if group.checker_name:
+                paused.add((group.workgroup_name, group.checker_name))
+        return paused
+
     def ensure_subflows_restored(self) -> None:
         """Restore subflow queues and group checkpoints once before mutating resumed subflows."""
         if self.subflows_restored:
@@ -243,7 +283,7 @@ class DefaultWorkflow(BaseWorkflow):
             self.experiments.restore_from_checkpoint(self.checkpoint)
             self.exploration.restore_from_checkpoint(self.checkpoint)
             if (
-                self.experiments.experimenter_fork_source is not None
+                self.experiments.experimenter_fork_sources
                 and not (
                     self.experiments.team_experiments.keys()
                     - self.experiments.awaiting_cleanup
@@ -313,8 +353,15 @@ class DefaultWorkflow(BaseWorkflow):
                         and self.prior_state != WorkflowState.COMPLETED
                     )
                     if can_auto_run:
-                        await self.activate_from_coordinator()
-                        return
+                        problem = await check_team_backends_ready(self)
+                        if problem is None:
+                            await self.activate_from_coordinator()
+                            return
+                        if self.coordinator is not None:
+                            self.coordinator.add_to_inbox(
+                                f"Cannot auto-resume session: {problem} Run `fore-rsi resume` in a terminal "
+                                "to authenticate interactively, or update `agent_team.roles` with `submit_task`."
+                            )
                     if self.coordinator is not None:
                         if self.coordinator.state == AgentState.PAUSED:
                             await self.coordinator.set_state(AgentState.READY)
@@ -394,16 +441,20 @@ class DefaultWorkflow(BaseWorkflow):
         self.task.flush_elapsed()
         if not hasattr(self, "exploration") or not hasattr(self, "experiments"):
             return
-        explorer_snapshot = (
-            self.exploration.explorer_fork_source.runtime_source.identifier
-            if self.exploration.explorer_fork_source is not None
-            else self.checkpoint.explorer_fork_snapshot
-        )
-        experimenter_snapshot = (
-            self.experiments.experimenter_fork_source.runtime_source.identifier
-            if self.experiments.experimenter_fork_source is not None
-            else self.checkpoint.experimenter_fork_snapshot
-        )
+        explorer_snapshots = {
+            **self.checkpoint.explorer_fork_snapshots,
+            **{
+                harness_name: snap.runtime_source.identifier
+                for harness_name, snap in self.exploration.explorer_fork_sources.items()
+            },
+        }
+        experimenter_snapshots = {
+            **self.checkpoint.experimenter_fork_snapshots,
+            **{
+                harness_name: snap.runtime_source.identifier
+                for harness_name, snap in self.experiments.experimenter_fork_sources.items()
+            },
+        }
         watchdog_entry = self.checkpoint.watchdog
         if (wd_group := self.workgroups.workgroups_by_name.get("watchdog")) is not None:
             wd_name = wd_group.saved_agent_names.get(WatchdogAgent.role_name)
@@ -413,11 +464,16 @@ class DefaultWorkflow(BaseWorkflow):
                     review_num = max(review_num, wd_group.member(WatchdogAgent).review_number)
                 watchdog_entry = ("watchdog", wd_name, review_num)
 
-        retired_records: dict[str, list[str]] = dict(self.checkpoint.retired_records)
+        retired_records: dict[str, list[str]] = {
+            name: list(paths) for name, paths in self.checkpoint.retired_records.items()
+        }
         for group in self.workgroups.values():
             for name, paths in group.retired_records.items():
                 if paths:
-                    retired_records[name] = [str(path) for path in paths]
+                    existing_paths = retired_records.get(name, [])
+                    retired_records[name] = list(
+                        dict.fromkeys((*existing_paths, *(str(path) for path in paths)))
+                    )
 
         if not self.subflows_restored:
             self.checkpoint = self.checkpoint.model_copy(
@@ -437,9 +493,8 @@ class DefaultWorkflow(BaseWorkflow):
             ExperimenterGroupCheckpoint(
                 workgroup_name=member.workgroup.workgroup_name,
                 experimenter_name=member.agent_name,
-                units=list(held or ()),
             )
-            for member, held in self.experiments.member_resources.items()
+            for member in self.experiments.members
         ]
         seen_wg = {entry.workgroup_name for entry in experimenter_groups}
         for pending in self.experiments.saved_experimenter_groups:
@@ -452,8 +507,8 @@ class DefaultWorkflow(BaseWorkflow):
             coordinator_name=self.workgroups.global_workgroup.saved_agent_names.get(
                 CoordinatorAgent.role_name, self.checkpoint.coordinator_name
             ),
-            explorer_fork_snapshot=explorer_snapshot,
-            experimenter_fork_snapshot=experimenter_snapshot,
+            explorer_fork_snapshots=dict(sorted(explorer_snapshots.items())),
+            experimenter_fork_snapshots=dict(sorted(experimenter_snapshots.items())),
             baseline_workgroup=(
                 self.exploration.baseline_group.workgroup_name
                 if self.exploration.baseline_group is not None

@@ -22,6 +22,13 @@ from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
 
 EXPERIMENT_REPORT_FILENAME = "experiment_report.json"
 
+ExperimentTier = Literal["micro", "probe", "full"]
+EXPERIMENT_TIER_ORDER: dict[ExperimentTier, int] = {
+    "micro": 0,
+    "probe": 1,
+    "full": 2,
+}
+
 
 class MetricTarget(BaseModel):
     """Canonical `(condition, metric, unit, direction)` key declared for comparable runs."""
@@ -115,15 +122,29 @@ class ExperimentReport:
         *,
         local_roots: Sequence[Path] = (),
         relative_base: Path | None = None,
+        experiment_tier: ExperimentTier = "full",
     ) -> None:
-        """Verify unique `(condition, metric)` keys, ancestor references, and local evidence paths.
+        """Verify tier status rules, unique `(condition, metric)` keys, ancestors, and evidence paths.
 
         Called by `ExperimentSubflow.read_experiment_report` before accepting a report.
 
         Validation pipeline per `ExperimentMetricResult`:
-            check unique (condition, metric) --> check unique & valid ancestor `parents` IDs
+            reject `status='valid'` on non-`full` screening tiers --> check unique (condition, metric)
+                --> check unique & valid ancestor `parents` IDs
                 --> verify candidate `evidence` path --> verify each parent's `evidence` path
         """
+        if experiment_tier != "full":
+            invalid_valid = [
+                f"{m.condition} / {m.metric}"
+                for m in self.measurements
+                if m.status == "valid"
+            ]
+            if invalid_valid:
+                raise ValueError(
+                    f"Screening tier {experiment_tier!r} cannot record status='valid'; "
+                    "use status='reference' (or 'failed'), reserving status='valid' for 'full' "
+                    f"evaluations. Offending metrics: {', '.join(invalid_valid)}."
+                )
         seen: set[tuple[str, str]] = set()
         for measurement in self.measurements:
             # Stage 1: Reject duplicate metric rows within the same report.

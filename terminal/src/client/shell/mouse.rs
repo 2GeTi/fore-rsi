@@ -5,6 +5,45 @@ const SELECTION_AUTOSCROLL_INTERVAL: std::time::Duration = std::time::Duration::
 const SELECTION_REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 
 impl ClientShellState {
+    /// Dispatch clicks on the ForeRSI sidebar footer (`detach` and `EN` / `中文` toggle).
+    fn handle_fore_rsi_footer_click(
+        &mut self,
+        point: (u16, u16),
+        outcome: &mut ClientShellInput,
+    ) -> bool {
+        if super::contains(self.hits.sidebar_detach, point) {
+            self.overlay = None;
+            self.record_binding(
+                crate::input::KeybindMatch::Action(crate::input::KeybindAction::Detach),
+                outcome,
+            );
+            outcome.repaint = true;
+            return true;
+        }
+        if super::contains(self.hits.language_toggle, point) {
+            if matches!(self.overlay, Some(ClientShellOverlay::ContextMenu(_))) {
+                self.overlay = None;
+            }
+            match super::render::sidebar_fore_rsi::toggle_ui_language() {
+                Ok(is_zh) => {
+                    self.fore_rsi_language_is_zh = is_zh;
+                }
+                Err(_) => {
+                    self.set_endpoint_error(
+                        if super::render::sidebar_fore_rsi::ui_language_is_chinese() {
+                            "无法保存界面语言"
+                        } else {
+                            "Cannot save interface language"
+                        },
+                    );
+                }
+            }
+            outcome.repaint = true;
+            return true;
+        }
+        false
+    }
+
     fn set_sidebar_width_from_column(&mut self, column: u16, outcome: &mut ClientShellInput) {
         let (min, max) = crate::config::validated_sidebar_bounds(
             self.config.sidebar_min_width,
@@ -1405,7 +1444,7 @@ impl ClientShellState {
                         outcome.repaint = true;
                     } else if let Some((_, index)) = row_hit {
                         self.activate_global_menu_item(index, outcome);
-                    } else {
+                    } else if !self.handle_fore_rsi_footer_click(point, outcome) {
                         self.overlay = None;
                         outcome.repaint = true;
                     }
@@ -1433,7 +1472,7 @@ impl ClientShellState {
                 MouseEventKind::Down(MouseButton::Left) => {
                     if let Some((_, index)) = row_hit {
                         self.activate_context_menu_item(index, outcome);
-                    } else {
+                    } else if !self.handle_fore_rsi_footer_click(point, outcome) {
                         self.overlay = None;
                         outcome.repaint = true;
                     }
@@ -2046,6 +2085,9 @@ impl ClientShellState {
                     outcome.repaint = true;
                     return;
                 }
+                if self.handle_fore_rsi_footer_click(point, outcome) {
+                    return;
+                }
                 if super::contains(self.hits.new_workspace, point) {
                     self.record_binding(
                         crate::input::KeybindMatch::Action(
@@ -2233,7 +2275,12 @@ impl ClientShellState {
                     .find(|hit| super::contains(hit.rect, point))
                     .cloned();
                 if let Some(hit) = pane_hit {
-                    if hit.mouse_reporting && super::contains(hit.inner_rect, point) {
+                    if hit.mouse_reporting
+                        && !mouse
+                            .modifiers
+                            .contains(crossterm::event::KeyModifiers::SHIFT)
+                        && super::contains(hit.inner_rect, point)
+                    {
                         self.push_pane_mouse_event(&hit, mouse, mouse.modifiers, outcome);
                         self.pane_mouse_gesture = Some(ClientPaneMouseGesture {
                             last_position: self.pane_mouse_position(&hit, mouse),
@@ -2249,7 +2296,10 @@ impl ClientShellState {
                             col: mouse.column.saturating_sub(hit.inner_rect.x),
                             at: std::time::Instant::now(),
                         };
-                        if mouse.modifiers.is_empty()
+                        let allows_word_click = mouse.modifiers.is_empty()
+                            || (hit.mouse_reporting
+                                && mouse.modifiers == crossterm::event::KeyModifiers::SHIFT);
+                        if allows_word_click
                             && previous_pane_click
                                 .as_ref()
                                 .is_some_and(|previous| previous.is_double_click_for(&click))
@@ -2261,7 +2311,7 @@ impl ClientShellState {
                                 outcome,
                             );
                         } else {
-                            if mouse.modifiers.is_empty() {
+                            if allows_word_click {
                                 self.last_pane_click = Some(click);
                             }
                             self.selection = Some(crate::selection::Selection::anchor(

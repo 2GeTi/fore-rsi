@@ -369,9 +369,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         await super().stop_agent_runtime(fast=fast)
         self.failure = None
 
-    def has_saved_conversation(self) -> bool:
+    @classmethod
+    def has_saved_member(
+        cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
+    ) -> bool:
         """Return whether this Claude member already owns a `.session` binding file."""
-        return self.get_agent_file_path(".session").is_file()
+        return cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".session").is_file()
 
     async def is_healthy(self) -> bool:
         """Return whether both the terminal pane and the `turn_events` `/inputs` stream are live."""

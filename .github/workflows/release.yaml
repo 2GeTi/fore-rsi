@@ -166,6 +166,14 @@ jobs:
             ~/AppData/Local/fore-rsi/zig
           key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('terminal/crates/ghostty-vt/build.rs', 'terminal/scripts/ensure_zig.py') }}
 
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN=$(uv run --no-project python -c 'import tomllib; print(tomllib.load(open("terminal/rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+
       - name: Cache Cargo build
         uses: Swatinem/rust-cache@v2
         with:
@@ -214,8 +222,11 @@ jobs:
       - name: Verify inventory and generate SHA256SUMS
         run: |
           set -euo pipefail
-          test "$(ls -1 dist/*.whl | wc -l)" -eq 5
-          test "$(ls -1 dist/*.tar.gz | wc -l)" -eq 1
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+          test "${#wheels[@]}" -eq 5
+          test "${#sdists[@]}" -eq 1
           (cd dist && sha256sum ./*.whl ./*.tar.gz > SHA256SUMS)
 
       - uses: pypa/gh-action-pypi-publish@release/v1

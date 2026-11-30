@@ -146,6 +146,23 @@ class CheckerAgent(BaseAgent):
         revision, exploration_item_id = self.current_review
         if confirmation.condition not in revision.task_submission.constraints.stop_conditions:
             raise ToolError("task_stop.condition must match a declared whole-task stop condition verbatim.")
+        item = self.workflow.exploration_pool.get(exploration_item_id)
+        if exploration_item_id != "0" and (
+            (item.experiment_result is not None and item.experiment_tier != "full")
+            or (
+                item.experiment_result is None
+                and (bool(item.prior_experiment_tiers) or bool(item.experiment_commands))
+            )
+        ):
+            stage_label = (
+                item.experiment_tier
+                if item.experiment_result is not None or item.experiment_commands
+                else item.prior_experiment_tiers[-1]
+            )
+            raise ToolError(
+                f"Whole-task stop conditions cannot be confirmed from an unmeasured or {stage_label!r} "
+                "screening stage; complete 'full' evaluation first."
+            )
         self.workflow.exploration_pool.append_record(exploration_item_id, (
             f"\n**Task stop condition reviewed (revision {revision.revision_number}):** {confirmation.condition}\n\n"
             f"{confirmation.reason}\n"
@@ -188,7 +205,8 @@ class CheckerAgent(BaseAgent):
         context.update(
             exploration_item=exploration_item.model_dump_json(include={
                 "exploration_id", "name", "description", "parent_exploration_ids", "code_workspace_path",
-                "experiment_commands", "target_metrics", "experiment_summary",
+                "experiment_commands", "experiment_tier", "prior_experiment_tiers",
+                "required_units", "target_metrics", "experiment_summary",
             }, exclude_none=True),
             exploration_record_path=exploration_pool.exploration_record_path(
                 exploration_item_id, name=exploration_item.name,

@@ -13,8 +13,8 @@
 | 目标与指标 | 目标系统或模型、量化指标、优化方向（越大越好或越小越好）以及目标评测工况 |
 | 固定约束 | 所有候选方案必须保持不变的前提，例如模型权重、数值精度、接口兼容性或部署资源上限 |
 | 实验资源 | 可用硬件或集群总容量、可独立分配的设备槽位或并发名额（permits），以及作业清理核验要求 |
-| 评测命令 | 建立基线 `#0` 和评估候选方案所用的完整命令、数据集、随机种子、预热请求数及质量检查方法 |
-| 团队与排期 | 各角色配额（`Explorer`、`Checker`、`Experimenter` 及可选 `Watchdog`）、可选的角色模型与推理强度、巡查间隔、总时间预算或全任务停止条件 |
+| 评测命令 | 建立基线 `#0` 和 `full` 正式验收所用的完整命令、数据集、随机种子、预热请求数及质量检查方法，以及可选的 `micro` 算子微基准或 `probe` 快速探路方式 |
+| 团队与排期 | 各角色配额（`Explorer`、`Checker`、`Experimenter` 及可选 `Watchdog`）、可选的角色后端（`harness`）与模型及推理强度、巡查间隔、总时间预算或全任务停止条件 |
 
 ### 最小可用任务模板
 
@@ -53,13 +53,13 @@ python benchmarks/run_load.py --concurrency 16 --requests 200 --seed 0
 
 ## 选择 Agent 后端
 
-启动新会话时通过 `--harness` 选择原生 Agent CLI，并可按需指定入口 Agent 的模型与推理强度：
+启动新会话时通过 `--harness` 选择默认原生 Agent CLI（供入口 Coordinator 以及未单独指定后端的角色使用），并可按需指定入口 Agent 的模型与推理强度：
 
 ```bash
 fore-rsi --session my-task --harness claude --model sonnet --effort high
 ```
 
-创建新会话前，ForeRSI 会检查所选后端 CLI 是否已安装，缺失时自动运行官方用户级安装脚本；随后检测订阅或 API 凭据状态，未就绪时直接在当前终端引导完成原生登录，再打开工作区。进入会话后，ForeRSI 会在全部后端禁用交互式问卷提问与计划审批弹窗，确保工作流自动推进不被阻塞。
+同一个会话内的不同角色——甚至同一角色下的不同并发配额——也可以在任务文件或 Coordinator 对话中各自指定不同的后端（`pi`、`codex`、`claude` 或 `antigravity`）协同运行。创建新会话前，ForeRSI 会检查启动后端 CLI 是否已安装，缺失时自动运行官方用户级安装脚本，并在当前终端引导完成原生登录；当任务声明为团队角色分配了其他后端时，ForeRSI 也会在采纳修订前自动准备对应 CLI 并校验凭据。进入会话后，ForeRSI 会在全部后端禁用交互式问卷提问与计划审批弹窗，确保工作流自动推进不被阻塞。
 
 | `--harness` | 原生 CLI | 支持的认证方式 | 说明 |
 | --- | --- | --- | --- |
@@ -73,7 +73,7 @@ fore-rsi --session my-task --harness claude --model sonnet --effort high
 - Pi（`--harness pi`）：未检测到可用模型凭据，或 `--model` 指定的提供商尚未配置认证时，ForeRSI 会在启动前打开 Pi 提供商选择界面并调用 `pi auth login` 完成配置。
 - Codex（`--harness codex`）：各成员沿用你现有的 Codex 配置与 hook 授权记录；遇到新增或变更的项目 hook 时，在原生界面确认即可。若自定义 `model_provider` 声明了必需的环境变量（`env_key`）但当前环境未设置，ForeRSI 会在启动前直接提示缺失的变量名。
 - Claude Code（`--harness claude`）：默认启动 `claude`；若使用会将参数转发给 Claude Code 的封装命令，可将 `FORE_RSI_CLAUDE_EXECUTABLE` 设为该命令在 `PATH` 中的名称或绝对路径。工作流消息会直接注入成员会话，不占用底部输入框。如果在某个 Claude Code 窗格中按 `Esc` 手动中断了回合，Claude Code 会暂停接收插件派工；在该窗格手动发送一条消息后即可恢复自动派工。
-- Antigravity（`--harness antigravity`）：默认复用已登录的 Google 或 Gemini Enterprise 账号，未登录时运行 `agy acp --login` 引导登录；也可直接设置 `GEMINI_API_KEY`，或开启 `AGY_ADC_AUTH=true` 使用 [Google Cloud 应用默认凭据](https://antigravity.google/docs/install/#application-default-credentials-adc)（未配置时会引导执行 `gcloud auth application-default login`）。若当前工作目录尚未在 Antigravity 中完成信任确认，启动前会先打开一次 `agy`，确认信任后退出（输入 `/exit` 或连按两次 `Ctrl+D`）即可继续。进入会话后，每个成员窗格均配有独立消息框：`Enter` 发送消息，`Shift+Enter` 换行，`Esc` 中断当前回合并保留编辑框中的草稿。
+- Antigravity（`--harness antigravity`）：默认复用已登录的 Google 或 Gemini Enterprise 账号，未登录时运行 `agy acp --login` 引导登录；也可直接设置 `GEMINI_API_KEY`，或开启 `AGY_ADC_AUTH=true` 使用 [Google Cloud 应用默认凭据](https://antigravity.google/docs/install/#application-default-credentials-adc)（未配置时会引导执行 `gcloud auth application-default login`）。若当前工作目录尚未在 Antigravity 中完成信任确认，启动前会先打开一次 `agy`，确认信任后退出（输入 `/exit` 或连按两次 `Ctrl+D`）即可继续。进入会话后，每个成员窗格直接将对话与历史记录内联输出到原生终端滚动缓冲区，底部配有输入栏：`Enter` 发送消息，`Ctrl+J`（或 `Alt+Enter`）换行，`Esc` 中断当前回合并保留草稿。
 
 ### 上下文窗口与自动压缩
 
@@ -92,13 +92,13 @@ ForeRSI 会根据所选模型的容量上限尽可能按最大窗口自动配置
 
 当优化指标、允许改动的范围或评测口径变化时，直接在对话中告知 Coordinator。需求变更会立即引导（steer）正在执行的成员回合；Experimenter 不会重跑已发出的测试，仅在资源授权或配额上限变动波及当前作业时停止受影响任务并汇报清理状态。
 
-### 调整团队规模、模型配置或 Watchdog 巡查频率
+### 调整团队规模、混搭后端与模型，或配置 Watchdog 巡查频率
 
-你可以随时让 Coordinator 增减各角色并发数、为不同角色指定模型与推理强度，或启用及调整 Watchdog 巡查周期。例如：
+你可以随时让 Coordinator 增减各角色并发数、为不同角色（或同一角色的不同槽位）指定后端（`pi`、`codex`、`claude`、`antigravity`）、模型与推理强度，或启用及调整 Watchdog 巡查周期。例如：
 
-> 将 Explorer 和 Checker 调整为各 4 个，使用 sonnet 模型与 high 推理强度；配置 2 个 Experimenter 共用 4 张 GPU，并让 Watchdog 每 20 分钟巡查一次进展。
+> 配置 2 个 Explorer 使用 claude 的 opus、2 个 Explorer 使用 codex 的 gpt-5.4（均为 high 推理强度），4 个 Checker 使用 codex 的 gpt-5.4，2 个 Experimenter 使用 pi 共用 4 张 GPU，并让 Watchdog 每 20 分钟巡查一次进展。
 
-当 Experimenter 人数或实验资源池发生变更时，ForeRSI 会先暂停新实验领单，等待正在运行的测试及清理收尾后调整团队规模，由 Experimenter 重新划分资源单元后再恢复派发队列中的实验。
+当 Experimenter 人数或实验资源池发生变更时，ForeRSI 会先暂停新实验派发，等待正在运行的测试收尾后刷新共享资源池并调整团队规模，随后恢复执行队列中的实验。
 
 ### 暂停启动新实验
 
@@ -166,34 +166,32 @@ Coordinator 会将该方向加入待探索队列，交给下一组空闲的 Expl
 }
 ```
 
-3. 在对话中通知 Coordinator（例如「探索项 #1 的实验报告已写好，请转交结果」），Coordinator 校验通过后会将报告发回对应的 Explorer 继续分析。无量化指标的定性验证可填 `"measurements": []`，不可直接横向对比的辅助诊断填 `"status": "reference"`，执行失败则填 `"status": "failed"` 且 `"value": null`。
+3. 在对话中通知 Coordinator（例如「探索项 #1 的实验报告已写好，请转交结果」），Coordinator 校验通过后会将报告发回对应的 Explorer 继续分析。在 `micro` 与 `probe` 筛查阶段，量化指标须填 `"status": "reference"`（定性检查可填 `"measurements": []`，执行失败填 `"status": "failed"` 且 `"value": null`）；`"status": "valid"` 仅用于 `full` 正式评测（及基线 `#0`）。
 
 ## 查看进展与实验结果
 
 ### 浏览终端与工作进展页
 
-在 ForeRSI 侧栏顶部选择 `Work progress`，在 Shell 中执行 `fore-rsi --session NAME` 重新打开已有会话，或执行 `fore-rsi resume --session NAME` 直接从断点恢复运行。ForeRSI 将会话内的所有窗口作为完整整体统一管理：可通过侧栏或原生导航快捷键在进展视图与各成员对话窗格之间切换；按 `Ctrl+B` 松开再按 `q` 可脱离终端保持后台运行，在活跃或待命工作区连按两次 `Ctrl+C`（离线归档视图按一次 `Ctrl+C`）则停止整个会话。通过 `fore-rsi --session NAME` 查看已停止会话时，可在 `Work progress` 顶栏点击 `恢复运行 (R)`（或按 `R`），也可切换到侧栏待命的 Coordinator 发送消息触发全面恢复。
+在 ForeRSI 侧栏顶部点击 `工作进展`（`Work progress`），在 Shell 中执行 `fore-rsi --session NAME` 重新打开已有会话，或执行 `fore-rsi resume --session NAME` 直接从断点恢复运行。ForeRSI 将会话内的所有窗格统一管理：可通过侧栏或导航快捷键在工作进展与各成员窗格之间切换（查看已停止会话时，侧栏同样保留 `coordinator`、巡查及各 `workgroup-*` 的历史对话窗格）；点击左下角侧栏底部的 `EN/中文` 可随时切换整个终端与进展页的中英文界面，点击底栏中间的 `分离`（或按 `Ctrl+B` 松开再按 `q`）可脱离终端保持后台运行，在活跃或待命工作区连按两次 `Ctrl+C`（离线归档视图按一次 `Ctrl+C`）则停止整个会话。通过 `fore-rsi --session NAME` 查看已停止会话时，可在进展页顶栏点击 `恢复运行 (R)`（或按 `R`），也可切换到侧栏待命的 `coordinator` 发送消息触发恢复。
 
-`Work progress` 界面包含以下区域与快捷操作：
+`工作进展` 界面由上下两部分组成：
 
-- 顶部状态栏：运行时展示活跃探索组数与配额上限（如 `3/4`，配额为 `0` 时显示 `已暂停`）以及实验受阻提示；结束或停止后展示最终状态，将鼠标悬停在任务停止提示上可阅读完整停止原因与核验证据。
-- 探索谱系图（左侧）：按代数从左向右展示根基线 `#0` 与后续派生节点，连线表示父子继承关系，正在执行的节点带有动态边框流光与旋转指示。点击节点或使用方向键移动选中项，按 `Enter` 进入下方详情标签页（`概览`、`实验`、`探索记录`）。
-- 状态过滤与面板缩放：按 `f` 切换隐藏或显示某类状态（默认过滤 `已归档` 节点），也可直接点击图上方的状态图例切换过滤；按 `d`（或点击分隔栏箭头）收起或展开详情区，拖动水平分隔线可调整上下区域高度比例。
-- Watchdog 巡查报告链（右侧）：按发布时间顺序排列历次巡查报告（`#1`、`#2` 等），点选任一条目即可在下方详情区阅读完整 Markdown 报告。
-- 界面语言切换：点击右上角的 `中文` 或 `English` 按钮可在中英文之间切换进展页与会话提示语言，偏好设置会自动跨会话保留。
+- 顶栏单行状态与过滤：同一行展示活跃探索组配额（如 `3/4`，配额为 `0` 时显示 `已暂停`）、受阻或停止状态，以及可点击的状态圆点（如 `● 探索中`、`● 实验中`、`○ 已归档`）。直接用鼠标点击任一状态标签即可隐藏或恢复对应节点；将鼠标悬停在停止或受阻提示上可阅读完整说明。
+- 探索与巡查进展图（上方区域）：上半部分按代数从左向右展示根基线 `#0` 与派生候选节点，以统一配色的正交箭头连接各代节点并用边框颜色区分状态；启用 Watchdog 时，图下方并列展示独立的横向巡查节点链（`巡查报告 #1` ──► `巡查报告 #2`）。点击任一节点或用方向键切换选中项，按 `d`（或点击分隔栏箭头）收起或展开下方区域，拖动分隔线可调整上下高度比例。
+- 概览与详情标签页（下方区域）：最左侧的 `概览` 标签展示实时汇总的会话 `report.md`；点选探索节点可查看其 `节点方案` 与 `实验数据`（含代码目录高亮、指标涨跌着色及可点击展开/收起的执行命令与父节点对照）；点选巡查节点可阅读对应的 `巡查报告`。在进展页或任意成员窗格中用鼠标拖拽框选文字即可直接复制到系统剪贴板。
 
 ### 处理受阻项与资源清理确认
 
 当节点显示 `Blocked`（`受阻`）标记时，说明存在需要人工核实或 Coordinator 介入处理的阻塞：
 
 - 实验资源清理未确认：若实验因中断等原因未能确认资源释放（`resources_released: false`），ForeRSI 会保留该项占用，防止其他成员误用残留进程或未释放的 GPU 租约。请检查宿主机或集群，确认相关作业已退出、设备已释放；若任务仍在运行，将核实情况告知 Coordinator，由其调用清理确认工具即可放行原有实验报告，无需重跑测试。
-- 实验资源分配失败：若排队中的实验因无人认领可用资源而受阻，请释放或调整实验资源配置，然后让 Coordinator 重新提交任务声明以重试资源分配。
+- 共享资源容量不足：若排队实验所需的单元被未确认清理的旧实验锁住，或任务配置的 `experiment_resources.units` 总数少于多卡评测需求，请先完成清理确认，或让 Coordinator 更新任务中的 `experiment_resources` 配置。
 
 ### 阅读任务报告与导出数据
 
 内置 `default` 工作流会在 `<cache-dir>/workflows/<session>/report.md` 实时生成汇总报告，并在 `<cache-dir>/workflows/<session>/figures/progress/` 下输出配套图表与 CSV 数据：
 
 - 任务概览与探索清单：汇总任务目标、终止原因（任务停止或完成时）、提前停止分支的原因说明、清理未确认的实验链接，以及 `Explorations` 总表（直接链接到每个节点的 `progress.md` 与 `exploration_record.md`，并列出实验结果摘要、分析结论与采纳工况）。
-- 根基线 `#0` 与收益百分比：`Measurements` 表以每个探索节点为一行，将每个评测组 `(condition, metric, unit)` 的实测值与 `Gain vs #0` 相邻排列。收益率仅在相同工况、指标、单位与优化方向下将 `valid` 实测结果与根基线 `#0` 对比；正百分比始终代表指标改善（`↑` 越高越好，`↓` 越低越好），基线缺失或为零时显示 `—`。
+- 根基线 `#0` 与收益百分比：`Measurements` 表以每个探索节点为一行，将每个目标或含 `valid` 实测值的评测组 `(condition, metric, unit)` 与 `Gain vs #0` 相邻排列（单次 `micro`、`probe` 筛查产生的临时 `reference` 指标保留在节点自身的 `progress.md`、`exploration_record.md` 与 `experiment_report.stage-<k>-<tier>.json` 中，不挤占全局对比表）。收益率仅在相同工况、指标、单位与优化方向下将 `valid` 实测结果与根基线 `#0` 对比；正百分比始终代表指标改善（`↑` 越高越好，`↓` 越低越好），基线缺失或为零时显示 `—`。
 - 采纳里程碑图与搜索历史图：每个评测指标小节均内嵌两张 PNG 图表——`Adopted milestones` 展示沿谱系实际采纳的里程碑演进，`Search history` 展示整个会话期间报告的所有尝试点。
 - CSV 数据导出：每个评测小节底部均链接到 `figures/progress/` 下对应的 `.csv` 文件，包含探索项编号、原始数值、测量状态（`valid`、`reference`、`failed`）、证据引用路径、采纳标记、JSON 格式的实测父节点对照数据、基线 `#0` 数值及提升百分比，便于后续制表或二次分析。

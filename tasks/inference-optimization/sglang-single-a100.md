@@ -8,15 +8,15 @@ Optimize BF16 streaming inference for `Qwen/Qwen3.5-35B-A3B` on a single NVIDIA 
 
 - Target model: `Qwen/Qwen3.5-35B-A3B`, preserving original model weights and BF16 precision. [Fixed]
 - Inference engine: SGLang `v0.5.23` (`297e54fd105e974cdf401e5b4d20253a22c16f90`) with `TP=1` per service instance. [Fixed]
-- Workload: `agentx-harness==1.0.12` replaying the official `semianalysis_cc_traces_weka_062126_256k` corpus aligned with the model's native `262,144`-token (256K) context window (the unfiltered default corpus reaches 1M tokens), evaluated at `1` and `16` concurrent agent sessions with a `180`-second timed window per concurrency level. [Fixed]
-- Optimization objectives: increase output throughput (`output_token_throughput`, tokens/s) and P95 interactivity (tok/s derived from `full_response_inter_token_latency`), and reduce mean and P95 time to first token (TTFT, ms) and inter-token latency (ITL, ms/token). Report concurrency `1` and `16` separately. [Fixed]
-- Allowed changes: within single-GPU 80GB capacity and the fixed constraints, modify SGLang implementation and launch flags at any layer (prefix caching, attention and linear kernels, CUDA graphs, batch scheduling, memory pools, speculative decoding, etc.).
+- Workload: `agentx-harness==1.0.12` replaying the official 256K dataset `semianalysis_cc_traces_weka_062126_256k` (matched to the model's `262,144`-token context window) at `1` and `16` concurrent sessions, with a `180`-second timed window per concurrency level. [Fixed]
+- Optimization objectives: increase output throughput (`output_token_throughput`, tokens/s) and P95 interactivity (tok/s from `full_response_inter_token_latency`), and reduce mean and P95 TTFT (ms) and ITL (ms/token), reported separately at concurrency `1` and `16`. [Fixed]
+- Allowed changes: within single-GPU 80GB capacity and fixed constraints, modify SGLang implementation and launch flags at any layer (prefix caching, attention and linear kernels, CUDA graphs, batch scheduling, memory pools, speculative decoding, etc.).
 - Experiment resources: 1 idle NVIDIA A100 80GB per candidate service, and at most 2 concurrent single-GPU instances across the team. [Fixed]
 - Time budget: 8 hours total. [Fixed]
 
 ## Agent team
 
-2 Explorers, 2 Checkers, up to 2 Experimenters.
+Use backend `agy` with model `gemini-4-neon` and `high` reasoning effort across all roles: 4 Explorers (paired with 4 Checkers) and up to 2 Experimenters.
 
 ## Launch a candidate
 
@@ -40,7 +40,7 @@ PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}" \
 
 ## Evaluate
 
-Read timed profiling throughput, TTFT, and ITL metrics from `profile_export_aiperf.json` and confirm `error_request_count` is `0`. Exploratory probes may use a shorter single-concurrency window (for example `--concurrency 16 --benchmark-duration 90 --warmup-requests-per-lane 1`), while baseline `#0` and final acceptance must cover concurrency `1` and `16`:
+Read timed throughput, TTFT, and ITL metrics from `profile_export_aiperf.json` and confirm `error_request_count` is `0`. Check kernel and custom-operator edits first with standalone `micro` correctness and latency scripts without launching `sglang.launch_server`, screen serving or post-`micro` integration changes with a short single-concurrency `probe` (such as `--concurrency 16 --benchmark-duration 60 --warmup-requests-per-lane 1`), and run the full `1` and `16` concurrency suite (`full`) for baseline `#0` and promoted candidates:
 
 ```bash
 for concurrency in 1 16; do

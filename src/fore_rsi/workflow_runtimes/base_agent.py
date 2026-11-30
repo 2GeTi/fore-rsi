@@ -246,6 +246,7 @@ class BaseAgent:
         self.agent_scheduler = workflow.agent_scheduler
         self.workflow_config = workflow.config
         self.system_prompt: str | None = None
+        self.needs_seed_study = False
         self.state = AgentState.READY
         self.inbox: list[InboxMessage] = []
         self.last_dispatched_inbox: list[InboxMessage] = []
@@ -624,16 +625,18 @@ class BaseAgent:
         return ForkSnapshot(role=type(self), runtime_source=runtime_source)
 
     async def close(self) -> None:
-        """Retire the agent, close its native runtime, and release its scheduler slot."""
+        """Retire or pause the agent, close its native runtime, and release its scheduler slot."""
         self.step_tool_calls = None
         fast = self.base_workflow.shutting_down
+        final_state = (
+            AgentState.PAUSED
+            if fast and bool(self.base_workflow.stop_reason)
+            else AgentState.RETIRED
+        )
         async with AsyncExitStack() as cleanup:
             cleanup.push_async_callback(self.agent_scheduler.release, self)
             cleanup.push_async_callback(self.agent_runtime.close, fast=fast)
-            if not fast:
-                await self.set_state(AgentState.RETIRED)
-            else:
-                self.state = AgentState.RETIRED
+            await self.set_state(final_state)
 
     def get_full_name(self) -> str:
         """Return the agent's workgroup-qualified address (`workgroup_name/agent_name`)."""

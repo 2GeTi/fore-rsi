@@ -4,6 +4,8 @@
 """Private stdio ACP client owning one `agy acp --process-per-session` subprocess."""
 
 import asyncio
+import re
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from importlib.metadata import version
@@ -13,6 +15,13 @@ from typing import Any, cast
 from acp import PROTOCOL_VERSION, Client, RequestError, schema, spawn_agent_process
 from acp.client import ClientSideConnection
 from loguru import logger
+
+USER_REQUEST_OPEN = "<USER_REQUEST>"
+USER_REQUEST_CLOSE = "</USER_REQUEST>"
+MCP_TOOL_PREFIX_PATTERN = re.compile(
+    r"^(?:mcp__.+?__|mcp_(?:frsi_[0-9a-f]+|fore_rsi_[0-9a-f]+|[^_]+)_)"
+)
+MAX_TRACKED_TOOL_CALLS = 512
 
 
 class AgyConnection:
@@ -45,6 +54,10 @@ class AgyConnection:
         self.context_size: int | None = None
         self.has_compact_command = False
         self.last_compacted_used: int | None = None
+        self.loading_session = False
+        self.suppress_load_replay = False
+        self.seen_tool_calls: deque[str] = deque(maxlen=MAX_TRACKED_TOOL_CALLS)
+        self.failed_tool_calls: deque[str] = deque(maxlen=MAX_TRACKED_TOOL_CALLS)
 
     # -------------------------------------------------------------------------
     # Session lifecycle (open, prompt, cancel, close, and credential probes)
@@ -62,11 +75,14 @@ class AgyConnection:
         model: str | None,
         effort: str | None,
         additional_directories: Sequence[Path] = (),
+        suppress_load_replay: bool = False,
     ) -> str:
         """Spawn `agy acp`, open or load `session_id`, apply model/effort, and return `session_id`.
 
-        Called by `AntigravityAgentRuntime.open_conversation()`. Closes the spawned subprocess via
-        `self.resources` if any handshake or configuration step fails.
+        Called by `AntigravityAgentRuntime.open_conversation()`. When `suppress_load_replay` is
+        `True` (such as reconnecting after `capture_fork_snapshot()`), message and tool chunks
+        streamed during `load_session` are suppressed so an already-populated transcript buffer is
+        not duplicated. Closes the spawned subprocess via `self.resources` if any handshake fails.
         """
         if self.connection is not None:
             raise RuntimeError("This member already owns an ACP connection.")
@@ -127,7 +143,13 @@ class AgyConnection:
             else:
                 # Bind `self.session_id` before `load_session` so replayed history chunks stream to the panel.
                 self.session_id = session_id
-                await connection.load_session(session_id=session_id, **session_parameters)
+                self.loading_session = True
+                self.suppress_load_replay = suppress_load_replay
+                try:
+                    await connection.load_session(session_id=session_id, **session_parameters)
+                finally:
+                    self.loading_session = False
+                    self.suppress_load_replay = False
 
             # Set `model` before `thought_level` because switching models updates valid effort choices.
             for option, value in (("model", model), ("thought_level", effort)):
@@ -306,6 +328,7 @@ class AgyConnection:
         match update:
             case schema.AvailableCommandsUpdate(available_commands=commands):
                 self.has_compact_command = any(command.name == "compact" for command in commands)
+                return
             case schema.UsageUpdate(used=used, size=size):
                 if self.last_compacted_used is not None and (
                     used < self.last_compacted_used or size != self.context_size
@@ -313,13 +336,34 @@ class AgyConnection:
                     self.last_compacted_used = None
                 self.context_used = used
                 self.context_size = size
+                return
+
+        if self.loading_session and self.suppress_load_replay:
+            return
+
+        match update:
+            case schema.UserMessageChunk(content=schema.TextContentBlock(text=text)) if (
+                self.loading_session
+            ):
+                if prompt := extract_user_request(text):
+                    self.display(f"\n> {prompt}\n")
             case schema.AgentMessageChunk(content=schema.TextContentBlock(text=text)):
                 self.display(text)
-            case schema.ToolCallStart() | schema.ToolCallProgress() if (
-                update.title or update.status
-            ):
-                name = update.title or update.tool_call_id
-                self.display(f"\n[{update.status or 'tool'}] {name}\n")
+            case schema.ToolCallStart() | schema.ToolCallProgress():
+                summary = tool_call_summary(update, mcp_server_name=self.mcp_server_name)
+                if not summary:
+                    return
+                call_id = update.tool_call_id
+                if call_id not in self.seen_tool_calls:
+                    self.seen_tool_calls.append(call_id)
+                    if update.status == "failed":
+                        self.failed_tool_calls.append(call_id)
+                        self.display(f"\n  • {summary} (failed)\n")
+                    else:
+                        self.display(f"\n  • {summary}\n")
+                elif update.status == "failed" and call_id not in self.failed_tool_calls:
+                    self.failed_tool_calls.append(call_id)
+                    self.display(f"\n  • {summary} (failed)\n")
 
     async def request_permission(
         self,
@@ -331,6 +375,7 @@ class AgyConnection:
         """Auto-approve tools on this workflow's `mcp_server_name` and deny all other prompts."""
         if session_id == self.session_id and self.mcp_server_name:
             prefixes = (
+                f"mcp_{self.mcp_server_name}_",
                 f"mcp__{self.mcp_server_name}__",
                 f"{self.mcp_server_name}:",
                 f"{self.mcp_server_name}/",
@@ -342,8 +387,11 @@ class AgyConnection:
                             outcome=schema.AllowedOutcome(option_id=option.option_id),
                         )
         if session_id == self.session_id:
-            name = tool_call.title or tool_call.tool_call_id
-            self.display(f"\nPermission required: {name}\n")
+            label = format_tool_label(
+                tool_call.title or tool_call.name or tool_call.tool_call_id,
+                mcp_server_name=self.mcp_server_name,
+            )
+            self.display(f"\n  • Permission denied: {label}\n")
         return schema.RequestPermissionResponse(outcome=schema.DeniedOutcome())
 
     async def create_elicitation(
@@ -354,3 +402,45 @@ class AgyConnection:
     ) -> schema.DeclineElicitationResponse:
         """Decline interactive ACP elicitation forms during unattended workflow execution."""
         return schema.DeclineElicitationResponse()
+
+
+def extract_user_request(content: str) -> str:
+    """Extract the inner prompt from `<USER_REQUEST>...</USER_REQUEST>`, or strip `content`."""
+    start = content.find(USER_REQUEST_OPEN)
+    if start != -1:
+        inner_start = start + len(USER_REQUEST_OPEN)
+        end = content.find(USER_REQUEST_CLOSE, inner_start)
+        if end != -1:
+            return content[inner_start:end].strip()
+    return content.strip()
+
+
+def format_tool_label(raw_name: str, *, mcp_server_name: str | None = None) -> str:
+    """Strip MCP server namespace prefixes (`mcp_<server>_`, `<server>:`) from `raw_name`."""
+    cleaned = raw_name.strip()
+    if mcp_server_name:
+        for prefix in (
+            f"mcp_{mcp_server_name}_",
+            f"mcp__{mcp_server_name}__",
+            f"{mcp_server_name}:",
+            f"{mcp_server_name}/",
+        ):
+            if cleaned.startswith(prefix):
+                return cleaned.removeprefix(prefix)
+    return MCP_TOOL_PREFIX_PATTERN.sub("", cleaned)
+
+
+def tool_call_summary(
+    update: schema.ToolCallStart | schema.ToolCallProgress,
+    *,
+    mcp_server_name: str | None = None,
+) -> str:
+    """Derive a concise `agy`-style step summary for an ACP tool call event."""
+    if isinstance(update.raw_input, Mapping):
+        raw_summary = update.raw_input.get("toolSummary")
+        if isinstance(raw_summary, str) and raw_summary.strip():
+            return raw_summary.strip()
+    candidate = update.title or update.name
+    if not candidate and update.status in ("completed", "failed"):
+        candidate = update.tool_call_id
+    return format_tool_label(candidate, mcp_server_name=mcp_server_name) if candidate else ""

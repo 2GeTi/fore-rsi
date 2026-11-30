@@ -53,6 +53,7 @@ class WorkflowRunner:
         self.resume = resume
         self.prior_state: WorkflowState | None = None
         self.workflow_spec = workflow_spec or workflow_config.workflow_name
+        self.working_directory = Path.cwd().resolve()
         saved_reason: object = None
         if not resume:
             if self.record_path.exists():
@@ -63,6 +64,10 @@ class WorkflowRunner:
             if not self.record_path.is_file():
                 raise FileNotFoundError(f"Session {self.session_name!r} does not exist.")
             record = json.loads(self.record_path.read_text(encoding="utf-8"))
+            if isinstance(saved_wd := record.get("working_directory"), str) and saved_wd:
+                candidate_wd = Path(saved_wd)
+                if candidate_wd.is_dir():
+                    self.working_directory = candidate_wd.resolve()
             observed = self.observe_workflow_state(
                 WorkflowState(record.get("state", WorkflowState.UNKNOWN)),
                 record.get("pid"),
@@ -192,6 +197,8 @@ class WorkflowRunner:
             ).value
         if isinstance(stop_reason := record.get("stop_reason"), str) and stop_reason:
             session["stop_reason"] = stop_reason
+        if isinstance(working_dir := record.get("working_directory"), str) and working_dir:
+            session["working_directory"] = working_dir
         standby_pid = record.get("standby_pid")
         standby_created_at = record.get("standby_created_at")
         standby_live = False
@@ -392,12 +399,20 @@ class WorkflowRunner:
             cache_dir / WorkflowConfig.SESSIONS_DIR_NAME, session_name,
         )
         record = json.loads(record_path.read_text(encoding="utf-8"))
-        harness = record.get("harness", AgentConfig.harness)
-        if not isinstance(harness, str):
+        recorded_harness = record.get("harness", AgentConfig.harness)
+        if not isinstance(recorded_harness, str):
             raise TypeError(f"Workflow session {session_name!r} has an invalid harness.")
-        from fore_rsi.agent_runtimes import get_agent_runtime_class
+        from fore_rsi.agent_runtimes import AGENT_ENTRY_POINTS, get_agent_runtime_class
 
-        await get_agent_runtime_class(harness).remove_workflow_storage(record_path.parent)
+        harnesses_root = record_path.parent / "harnesses"
+        runtime_classes = {get_agent_runtime_class(recorded_harness)}
+        if harnesses_root.is_dir():
+            for harness_key in AGENT_ENTRY_POINTS:
+                runtime_class = get_agent_runtime_class(harness_key)
+                if (harnesses_root / runtime_class.harness_name).is_dir():
+                    runtime_classes.add(runtime_class)
+        for runtime_class in runtime_classes:
+            await runtime_class.remove_workflow_storage(record_path.parent)
         try:
             shutil.rmtree(record_path.parent)
         except FileNotFoundError:
@@ -495,6 +510,7 @@ class WorkflowRunner:
             "max_attempts": cfg.max_attempts,
             "max_rounds_without_progress": cfg.max_rounds_without_progress,
             "task": str(cfg.task) if cfg.task is not None else None,
+            "working_directory": str(self.working_directory),
             "state": state,
         }
         if state != WorkflowState.RUNNING and self.workflow.stop_reason:

@@ -132,7 +132,7 @@ fore-rsi delete --session sglang-throughput
 | --- | --- | --- |
 | `--workflow NAME \| MODULE:CLASS` | `default` | 已注册工作流名称（内置 `default` 或通过 `fore_rsi.workflows` entry point 安装的插件名），或从当前目录/项目根目录解析的 Python `module:ClassName` 类路径 |
 | `--task PATH` | 无 | 按当前工作目录解析的 Markdown 任务文件路径，启动后自动交由入口 Agent 读取并启动团队 |
-| `--harness {pi,codex,claude,antigravity}` | `pi` | 原生 Agent CLI 运行时后端（`agy` 可作为 `antigravity` 的别名） |
+| `--harness {pi,codex,claude,antigravity}` | `pi` | 入口 Agent 及未单独指定 `harness` 的角色默认使用的原生 CLI 后端（`agy` 可作为 `antigravity` 的别名） |
 | `--model STR` | 后端默认 | 指定入口 Agent（如 `default` 工作流中的 Coordinator）使用的模型名称 |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | 后端默认 | 指定入口 Agent 的推理强度档位 |
 | `--max-attempts INT` | `3` | 每次必需工具提交、每轮方向提议、每个探索项实现审核以及每个工作组累计结束审核的最大尝试次数（最小为 `1`，含首次尝试） |

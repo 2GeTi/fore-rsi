@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Role, model, and reasoning-effort slot scheduler for workflow agents."""
+"""Role, backend harness, model, and reasoning-effort slot scheduler for workflow agents."""
 
 import asyncio
 from collections import Counter, deque
@@ -10,26 +10,39 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, NonNegativeInt
+from pydantic import BaseModel, Field, NonNegativeInt
 
-from fore_rsi.config import AgentConfig, ReasoningEffort
-from fore_rsi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from fore_rsi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
+from fore_rsi.agent_runtimes.base_runtime import RuntimeForkSource
+from fore_rsi.config import AgentConfig, AgentHarness, CanonicalHarness, ReasoningEffort
+from fore_rsi.workflow_runtimes.base_agent import AgentState, BaseAgent, ForkSnapshot
 from fore_rsi.workflow_runtimes.types import RequiredText
 
 if TYPE_CHECKING:
-    from fore_rsi.agent_runtimes.base_runtime import AgentRuntime, RuntimeForkSource
+    from fore_rsi.agent_runtimes.base_runtime import AgentRuntime
     from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
     from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
 
 type Quota = int | Literal["unlimited"]
-type ModelSettings = tuple[str | None, ReasoningEffort | None]
+type ModelSettings = tuple[CanonicalHarness, str | None, ReasoningEffort | None]
 type Slot = tuple[type[BaseAgent], ModelSettings]
+type SchedulerForkSource = (
+    "AgentRuntime | RuntimeForkSource | Mapping[str, ForkSnapshot] | None"
+)
 
 
 class AgentAllocation(BaseModel):
-    """Declared model, reasoning effort, and concurrency quota for one agent role."""
+    """Declared backend harness, model, reasoning effort, and concurrency quota for one role."""
 
+    harness: AgentHarness | None = Field(
+        default=None,
+        description=(
+            "Optional native agent CLI backend ('pi', 'codex', 'claude', or 'antigravity'). "
+            "Omit or use null when no role-specific backend was requested so the role inherits "
+            "the session's default --harness."
+        ),
+    )
     model: RequiredText
     effort: ReasoningEffort
     quota: NonNegativeInt | Literal["unlimited"]
@@ -37,22 +50,23 @@ class AgentAllocation(BaseModel):
 
 @dataclass(eq=False)
 class AgentCreationRequest:
-    """Pending request to launch an agent of `role`, optionally pinned to `settings`."""
+    """Pending request to launch an agent of `role`, optionally pinned or affine to saved harnesses."""
 
     role: type[BaseAgent]
     settings: ModelSettings | None
+    preferred_harnesses: tuple[CanonicalHarness, ...] = ()
 
 
 class AgentScheduler:
-    """Admit agent startups against configured role, model, and effort quotas.
+    """Admit agent startups against configured role, harness, model, and effort quotas.
 
     Workflows query `max_concurrent_workgroups` to plan concurrency, update quotas
     atomically via `role_quota_update`, and launch agents through `create_agent`.
 
     Slot lifecycle:
         create_agent() --> enqueue AgentCreationRequest --> wait under scheduler_condition
-                       --> reserve (role, (model, effort)) slot --> release condition lock
-                       --> start native AgentRuntime
+                       --> reserve (role, (harness, model, effort)) slot --> release condition lock
+                       --> resolve harness-matching ForkSnapshot (if any) --> start AgentRuntime
                            +-- startup succeeds --> slot held until close
                            +-- startup fails    --> mark FAILED & release slot immediately
     """
@@ -60,12 +74,16 @@ class AgentScheduler:
     def __init__(
         self,
         role_classes: Mapping[str, type[BaseAgent]] | None = None,
+        *,
+        default_harness: str = AgentConfig.harness,
     ) -> None:
         """Initialize each registered role with a default quota of 1 native-model slot."""
         self.role_classes = dict(role_classes or {})
+        self.default_harness: CanonicalHarness = canonical_harness_name(default_harness)
+        self.entry_roles: set[type[BaseAgent]] = set()
         self.agent_name_counters: Counter[str] = Counter()
         self.quotas: dict[type[BaseAgent], dict[ModelSettings, Quota]] = {
-            role: {(None, None): 1} for role in self.role_classes.values()
+            role: {(self.default_harness, None, None): 1} for role in self.role_classes.values()
         }
         self.quota_changed = asyncio.Event()
         self.on_capacity_change: Callable[[], None] | None = None
@@ -79,7 +97,7 @@ class AgentScheduler:
         agent_class: type[AgentT],
         workgroup: "Workgroup",
         agent_config: AgentConfig | None = None,
-        fork_source: "AgentRuntime | RuntimeForkSource | None" = None,
+        fork_source: SchedulerForkSource = None,
         workflow: "BaseWorkflow",
         workspace_id: str,
         is_entry_agent: bool,
@@ -89,13 +107,31 @@ class AgentScheduler:
         """Reserve an eligible role slot, construct the agent, and start its native runtime.
 
         Called by `BaseWorkflow.start_entry_agent` and `Workgroup.start_members`. Reuses any
-        `saved_agent_names` recorded on `workgroup` so resumed sessions attach to their exact
-        prior conversations rather than allocating duplicate member names.
+        `saved_agent_names` recorded on `workgroup` and prefers slots matching that member's
+        saved harness whenever that harness still has configured quota.
         """
-        requested_settings = (
-            (agent_config.model, agent_config.effort) if agent_config is not None else None
+        requested_settings: ModelSettings | None = (
+            (
+                canonical_harness_name(agent_config.harness),
+                agent_config.model,
+                agent_config.effort,
+            )
+            if agent_config is not None
+            else None
         )
-        request = AgentCreationRequest(agent_class, requested_settings)
+        saved_name = workgroup.saved_agent_names.get(agent_class.role_name)
+        preferred_harnesses = (
+            find_saved_member_harnesses(
+                workflow.session_directory, workgroup.workgroup_name, saved_name
+            )
+            if saved_name is not None and requested_settings is None
+            else ()
+        )
+        request = AgentCreationRequest(
+            agent_class,
+            requested_settings,
+            preferred_harnesses=preferred_harnesses,
+        )
 
         # Stage 1: wait for an available quota slot and reserve it atomically under the condition lock.
         async with self.scheduler_condition:
@@ -103,20 +139,29 @@ class AgentScheduler:
                 raise ValueError(
                     f"Agent role {agent_class.role_name!r} is not registered in workflow agent_roles."
                 )
+            default_slot: ModelSettings = (self.default_harness, None, None)
             if is_entry_agent:
+                self.entry_roles.add(agent_class)
                 existing_settings, existing_quota = next(
-                    iter(self.quotas[agent_class].items()), ((None, None), 1)
+                    iter(self.quotas[agent_class].items()), (default_slot, 1)
                 )
                 entry_quota: Quota = (
                     "unlimited" if existing_quota == "unlimited" else max(1, existing_quota)
                 )
                 effective_settings: ModelSettings = (
-                    requested_settings[0]
-                    if requested_settings is not None and requested_settings[0] is not None
-                    else existing_settings[0],
+                    existing_settings[0]
+                    if existing_settings != default_slot
+                    else (
+                        requested_settings[0]
+                        if requested_settings is not None
+                        else self.default_harness
+                    ),
                     requested_settings[1]
                     if requested_settings is not None and requested_settings[1] is not None
                     else existing_settings[1],
+                    requested_settings[2]
+                    if requested_settings is not None and requested_settings[2] is not None
+                    else existing_settings[2],
                 )
                 request.settings = effective_settings
                 current_limit = self.quotas[agent_class].get(effective_settings)
@@ -126,9 +171,11 @@ class AgentScheduler:
                 agent_config is not None
                 and requested_settings is not None
                 and requested_settings not in self.quotas[agent_class]
-                and (None, None) in self.quotas[agent_class]
+                and default_slot in self.quotas[agent_class]
             ):
-                self.quotas[agent_class] = {requested_settings: self.quotas[agent_class][None, None]}
+                self.quotas[agent_class] = {
+                    requested_settings: self.quotas[agent_class][default_slot]
+                }
 
             self.waiting_requests.append(request)
             try:
@@ -138,9 +185,10 @@ class AgentScheduler:
                 ):
                     await self.scheduler_condition.wait()
                 _, settings = selected
-                model, effort = settings
+                slot_harness, model, effort = settings
                 config = replace(
                     agent_config or workflow.default_agent_config,
+                    harness=slot_harness,
                     model=model,
                     effort=effort,
                 )
@@ -148,11 +196,20 @@ class AgentScheduler:
                 saved_name = workgroup.saved_agent_names.get(agent_class.role_name)
                 if saved_name is not None:
                     agent_name = saved_name
-                    suffix = saved_name.removeprefix(f"{role_prefix}-")
-                    if suffix.isdecimal():
+                    if saved_name == role_prefix:
                         self.agent_name_counters[role_prefix] = max(
-                            self.agent_name_counters[role_prefix], int(suffix)
+                            self.agent_name_counters[role_prefix], 1
                         )
+                    else:
+                        suffix = saved_name.removeprefix(f"{role_prefix}-")
+                        if suffix.isdecimal():
+                            self.agent_name_counters[role_prefix] = max(
+                                self.agent_name_counters[role_prefix], int(suffix)
+                            )
+                elif is_entry_agent and self.agent_name_counters[role_prefix] == 0:
+                    self.agent_name_counters[role_prefix] = 1
+                    agent_name = role_prefix
+                    workgroup.saved_agent_names[agent_class.role_name] = agent_name
                 else:
                     self.agent_name_counters[role_prefix] += 1
                     agent_name = f"{role_prefix}-{self.agent_name_counters[role_prefix]}"
@@ -170,9 +227,22 @@ class AgentScheduler:
         try:
             if self.on_capacity_change is not None:
                 self.on_capacity_change()
-            effective_fork = (
-                None if agent.agent_runtime.has_saved_conversation() else fork_source
-            )
+            had_saved = agent.agent_runtime.has_saved_conversation()
+            effective_fork: AgentRuntime | RuntimeForkSource | None = None
+            if not had_saved:
+                if isinstance(fork_source, Mapping):
+                    matched = fork_source.get(agent.agent_runtime.harness_name)
+                    if matched is not None and issubclass(agent_class, matched.role):
+                        effective_fork = matched.runtime_source
+                elif isinstance(fork_source, RuntimeForkSource):
+                    if fork_source.harness_name == agent.agent_runtime.harness_name:
+                        effective_fork = fork_source
+                elif fork_source is not None and type(fork_source) is type(agent.agent_runtime):
+                    effective_fork = fork_source
+            if effective_fork is not None:
+                agent.needs_seed_study = False
+            else:
+                agent.needs_seed_study = not agent.agent_runtime.has_completed_seed_study()
             await agent.agent_runtime.start(
                 workspace_id,
                 initial_state=agent.state.value,
@@ -181,6 +251,8 @@ class AgentScheduler:
                 system_prompt=agent.system_prompt,
                 fork_source=effective_fork,
             )
+            if effective_fork is not None:
+                agent.agent_runtime.mark_seed_study_completed()
         except BaseException:
             workgroup.agents.pop(agent_name, None)
             try:
@@ -210,8 +282,8 @@ class AgentScheduler:
         """Validate `role_allocations` before the caller commits, then publish new quotas.
 
         Used as an async context manager around `Task.publish_task` in `submit_task` so
-        invalid role names fail before writing a task revision, and quota updates only
-        take effect once task validation succeeds. Running agents finish their turns on
+        invalid role or harness names fail before writing a task revision, and quota updates
+        only take effect once task validation succeeds. Running agents finish their turns on
         their existing reservations; idle over-quota groups are retired at turn boundaries.
         """
         for role_name in role_allocations:
@@ -223,10 +295,23 @@ class AgentScheduler:
 
         updated: dict[type[BaseAgent], dict[ModelSettings, Quota]] = {}
         for name, role in self.role_classes.items():
-            updated[role] = {
-                (allocation.model, allocation.effort): allocation.quota
-                for allocation in role_allocations.get(name, ())
-            } or {(None, None): 1}
+            if name not in role_allocations and role in self.entry_roles:
+                updated[role] = dict(self.quotas[role])
+                continue
+            merged_role: dict[ModelSettings, Quota] = {}
+            for allocation in role_allocations.get(name, ()):
+                norm_harness = (
+                    canonical_harness_name(allocation.harness)
+                    if allocation.harness is not None
+                    else self.default_harness
+                )
+                key: ModelSettings = (norm_harness, allocation.model, allocation.effort)
+                prior = merged_role.get(key, 0)
+                if prior == "unlimited" or allocation.quota == "unlimited":
+                    merged_role[key] = "unlimited"
+                else:
+                    merged_role[key] = prior + allocation.quota
+            updated[role] = merged_role or {(self.default_harness, None, None): 1}
 
         async with self.scheduler_condition:
             yield
@@ -293,9 +378,22 @@ class AgentScheduler:
         return retiring
 
     def select_next_agent_to_start(self) -> tuple[AgentCreationRequest, ModelSettings] | None:
-        """Return the earliest waiting request whose role/model/effort slot has free capacity."""
+        """Return the earliest waiting request whose role/harness/model/effort slot has capacity.
+
+        Prefers free slots matching `request.preferred_harnesses` (ordered most-recently-used first)
+        so resumed members stay on their latest saved conversation whenever capacity allows, while
+        falling back to another configured harness with free capacity instead of deadlocking.
+        """
         occupied = Counter(self.active_agents.values())
         for request in self.waiting_requests:
+            for preferred in request.preferred_harnesses:
+                for settings, limit in self.quotas[request.role].items():
+                    if request.settings is not None and request.settings != settings:
+                        continue
+                    if settings[0] == preferred and (
+                        limit == "unlimited" or occupied[request.role, settings] < limit
+                    ):
+                        return request, settings
             for settings, limit in self.quotas[request.role].items():
                 if request.settings is not None and request.settings != settings:
                     continue

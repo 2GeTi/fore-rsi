@@ -379,9 +379,13 @@ class PiAgentRuntime(AgentRuntime):
         finally:
             self.cleanup_ipc_endpoint()
 
-    def has_saved_conversation(self) -> bool:
+    @classmethod
+    def has_saved_member(
+        cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
+    ) -> bool:
         """Return whether this Pi member already materialized `session.jsonl` or `fork.json`."""
-        return self.binding_file.is_file() or (self.session_directory / "session.jsonl").is_file()
+        directory = cls.member_file_path(workflow_directory, workgroup_name, agent_name)
+        return (directory / "fork.json").is_file() or (directory / "session.jsonl").is_file()
 
     async def is_healthy(self) -> bool:
         """Return whether both the Pi pane and its private `ipc.ts` `/state` listener are live."""

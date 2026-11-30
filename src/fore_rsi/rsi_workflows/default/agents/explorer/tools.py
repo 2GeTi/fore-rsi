@@ -15,10 +15,12 @@ from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 from fore_rsi.reporting import BASELINE_ID
 from fore_rsi.workflow_runtimes.experiment_report import (
+    EXPERIMENT_TIER_ORDER,
+    ExperimentTier,
     MetricTarget,
     validate_local_evidence,
 )
@@ -36,6 +38,7 @@ if TYPE_CHECKING:
 type NextAction = Literal[
     "continue_exploration",
     "start_new_round",
+    "advance_experiment",
     "retry_experiment",
     "finish",
 ]
@@ -68,6 +71,8 @@ class ExplorationUpdate(BaseModel):
     exploration_id: RequiredText
     record: RequiredText
     experiment_commands: list[RequiredText]
+    experiment_tier: ExperimentTier | None = None
+    required_units: PositiveInt = 1
     target_metrics: list[MetricTarget] | None = None
     parent_notes: list[ParentNote] = Field(default_factory=list)
 
@@ -103,6 +108,15 @@ async def submit_exploration_item(*, explorer: "ExplorerAgent") -> dict[str, str
     exploration_pool = explorer.workflow.exploration_pool
     revision = explorer.workflow.task.current_task
     assert revision is not None
+    if revision.task_submission.agent_team.roles.get("Experimenter"):
+        configured_units = max(
+            1, len(revision.task_submission.constraints.resources.experiment_resources.units)
+        )
+        if item.required_units > configured_units:
+            raise ToolError(
+                f"required_units ({item.required_units}) exceeds the {configured_units} configured "
+                "experiment_resources.units; keep required_units within the declared pool."
+            )
     if not item.code_workspace_path or not Path(item.code_workspace_path).is_absolute():
         raise ToolError("Supply an absolute code_workspace_path.")
     checkout = Path(item.code_workspace_path).resolve()
@@ -113,6 +127,8 @@ async def submit_exploration_item(*, explorer: "ExplorerAgent") -> dict[str, str
             raise ToolError("Use a baseline checkout, not the shared code directory itself.")
         if item.parent_exploration_ids:
             raise ToolError("The baseline must be the first item and have no parents.")
+        if item.experiment_tier != "full":
+            raise ToolError("Baseline item '0' must use experiment_tier='full'.")
         require_populated_checkout(checkout)
         status = "exploring"  # Baseline `#0` enters static Checker review and optional measurement.
     else:
@@ -193,6 +209,21 @@ async def submit_exploration_update(*, explorer: "ExplorerAgent") -> dict[str, s
         update = read_submission(explorer.submission_path, ExplorationUpdate)
         if update.exploration_id != exploration_item_id:
             raise ValueError(f"This file must describe exploration {exploration_item_id!r}.")
+        effective_units = update.required_units if update.experiment_commands else 1
+        revision = explorer.workflow.task.current_task
+        if (
+            update.experiment_commands
+            and revision is not None
+            and revision.task_submission.agent_team.roles.get("Experimenter")
+        ):
+            configured_units = max(
+                1, len(revision.task_submission.constraints.resources.experiment_resources.units)
+            )
+            if effective_units > configured_units:
+                raise ValueError(
+                    f"required_units ({effective_units}) exceeds the {configured_units} configured "
+                    "experiment_resources.units; keep required_units within the declared pool."
+                )
         ancestors = exploration_pool.ancestor_ids(exploration_item_id) if update.parent_notes else set()
         notes: dict[str, list[str]] = {}
         for note in update.parent_notes:
@@ -204,7 +235,40 @@ async def submit_exploration_update(*, explorer: "ExplorerAgent") -> dict[str, s
             )
             notes.setdefault(note.exploration_id, []).append(f"{note.note}\n\nEvidence: {note.evidence}")
         parent_entries = {parent_id: "\n\n".join(entries) for parent_id, entries in notes.items()}
-        heading = "Baseline command revision" if exploration_item_id == BASELINE_ID else "Implementation submission"
+        if exploration_item_id == BASELINE_ID:
+            if update.experiment_tier is not None and update.experiment_tier != "full":
+                raise ValueError(
+                    "Baseline item '0' must use experiment_tier='full' (or omit experiment_tier)."
+                )
+            heading = "Baseline command revision"
+        else:
+            if update.experiment_commands:
+                if update.experiment_tier is None:
+                    raise ValueError(
+                        "Specify experiment_tier ('micro', 'probe', or 'full') whenever experiment_commands is non-empty."
+                    )
+                if exploration_item.prior_experiment_tiers:
+                    last_tier = exploration_item.prior_experiment_tiers[-1]
+                    if EXPERIMENT_TIER_ORDER[update.experiment_tier] <= EXPERIMENT_TIER_ORDER[last_tier]:
+                        higher = [
+                            repr(tier)
+                            for tier, rank in EXPERIMENT_TIER_ORDER.items()
+                            if rank > EXPERIMENT_TIER_ORDER[last_tier]
+                        ]
+                        raise ValueError(
+                            f"Stage promotion must escalate experiment_tier above {last_tier!r} "
+                            f"(choose {' or '.join(higher)})."
+                        )
+            stage_number = len(exploration_item.prior_experiment_tiers) + 1
+            if exploration_item.prior_experiment_tiers and update.experiment_commands and update.experiment_tier is not None:
+                heading = f"Stage {stage_number} submission (tier: `{update.experiment_tier}`)"
+            elif exploration_item.prior_experiment_tiers and not update.experiment_commands:
+                heading = f"Stage {stage_number} conclusion submission (no additional experiment)"
+            elif update.experiment_commands and update.experiment_tier is not None:
+                heading = f"Implementation submission (tier: `{update.experiment_tier}`)"
+            else:
+                heading = "Implementation submission"
+
         record = f"\n## {heading}\n\n{update.record}\n"
         for parent_id, entry in parent_entries.items():
             record += f"\n**Finding about parent #{parent_id}:**\n\n{entry}\n"
@@ -217,10 +281,15 @@ async def submit_exploration_update(*, explorer: "ExplorerAgent") -> dict[str, s
                 exploration_item_id,
                 experiment_commands=update.experiment_commands,
                 record_entry=record,
+                required_units=effective_units,
                 target_metrics=update.target_metrics,
             )
         else:
-            extra = {"target_metrics": update.target_metrics} if update.target_metrics is not None else {}
+            extra: dict[str, object] = {"required_units": effective_units}
+            if update.experiment_tier is not None:
+                extra["experiment_tier"] = update.experiment_tier
+            if update.target_metrics is not None:
+                extra["target_metrics"] = update.target_metrics
             exploration_pool.update(
                 exploration_item_id,
                 record_entry=record,
@@ -260,11 +329,55 @@ async def submit_next_action(*, explorer: "ExplorerAgent") -> dict[str, str]:
                 raise ValueError(
                     "Do not adopt conditions while requesting 'retry_experiment'; retry first."
                 )
+        elif conclusion.action == "advance_experiment":
+            if item_id == BASELINE_ID:
+                raise ValueError(
+                    "Baseline item '0' already runs at 'full' tier; use 'retry_experiment' only for broken baseline commands."
+                )
+            if item.experiment_result is None:
+                raise ValueError(
+                    "Cannot use 'advance_experiment' when no experiment report has been recorded on this item."
+                )
+            if item.experiment_tier == "full":
+                raise ValueError(
+                    "Item already ran at 'full' tier; choose 'continue_exploration', 'start_new_round', or 'finish'."
+                )
+            if item.measurements and all(m.status == "failed" for m in item.measurements):
+                raise ValueError(
+                    "Cannot promote an item via 'advance_experiment' when all recorded screening measurements failed; "
+                    "conclude this item and revise the implementation in a child exploration."
+                )
+            if conclusion.adopted_conditions:
+                raise ValueError(
+                    "Do not adopt conditions on a screening stage; escalate to 'full' evaluation first."
+                )
+            if conclusion.publish:
+                raise ValueError(
+                    "Set publish=false when requesting 'advance_experiment'; publish only when finalizing the item."
+                )
         elif item_id == BASELINE_ID and not conclusion.publish:
             raise ValueError(
                 "Baseline item '0' must set publish=true so descendants retain the root reference node "
                 "(or use action='retry_experiment' to fix broken baseline commands)."
             )
+        elif item_id != BASELINE_ID:
+            only_screened = (
+                item.experiment_result is not None and item.experiment_tier != "full"
+            ) or (bool(item.prior_experiment_tiers) and item.experiment_result is None)
+            if conclusion.publish and only_screened:
+                stage_label = (
+                    item.experiment_tier
+                    if item.experiment_result is not None
+                    else item.prior_experiment_tiers[-1]
+                )
+                raise ValueError(
+                    f"Cannot publish item {item_id!r} as mature from a {stage_label!r} screening run; "
+                    "escalate with action='advance_experiment' to 'full' before publishing, or set publish=false."
+                )
+            if conclusion.adopted_conditions and (only_screened or item.experiment_tier != "full"):
+                raise ValueError(
+                    "Only 'full' evaluations may adopt conditions; leave adopted_conditions empty on screening items."
+                )
         adoptable_conditions = item.adoptable_conditions if item.experiment_result else []
         if unknown := set(conclusion.adopted_conditions).difference(adoptable_conditions):
             raise ValueError(f"Only conditions with valid measurements can be adopted. Check: {', '.join(sorted(unknown))}.")

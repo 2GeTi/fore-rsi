@@ -7,11 +7,12 @@ Each function's docstring is served directly to the Coordinator LLM over MCP; in
 scheduling, transaction, and ordering invariants are documented in inline `#` comments.
 """
 
+from subprocess import CalledProcessError
 from typing import TYPE_CHECKING
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from fore_rsi.agent_runtimes import get_agent_runtime_class
+from fore_rsi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from fore_rsi.workflow_runtimes.task import TaskSubmission
 from fore_rsi.workflow_runtimes.types import RequiredText
 
@@ -29,41 +30,48 @@ async def submit_task(
     """Convert the user's requirements into a complete and accurate task declaration for the team.
 
     Submit every field on the first submission and on updates. Preserve unchanged requirements. Use empty
-    collections where appropriate. In agent_team.roles, provide at least one model, effort, and quota
-    allocation for both Explorer and Checker. Use quota 0 to pause a role. Keep credentials in the host environment.
+    collections where appropriate. In agent_team.roles, provide at least one allocation (model, effort,
+    quota, and optional harness: 'pi', 'codex', 'claude', or 'antigravity', or null to inherit the session
+    default --harness) for both Explorer and Checker. Use quota 0 to pause a role. Keep credentials in the
+    host environment.
 
     The tool returns revision_number after publication and quota application. An unchanged declaration
     returns the same revision number and can retry a blocked experiment allocation.
     """
     roles = task_submission.agent_team.roles
-    if workflow.default_agent_config.harness == "pi":
-        runtime_class = get_agent_runtime_class("pi")
-        distinct_models = list(
-            dict.fromkeys(
-                allocation.model
-                for allocations in roles.values()
-                for allocation in allocations
-                if allocation.model and allocation.quota != 0
-            )
+    if "Coordinator" in roles:
+        raise ToolError(
+            "Task declaration was not accepted: omit Coordinator from agent_team.roles "
+            "(Coordinator uses the session's entry --harness / --model / --effort)."
         )
-        for model in distinct_models:
-            if not await runtime_class.can_open_standby(model=model):
-                raise ToolError(
-                    f"Task declaration was not accepted: Pi credentials are missing for model "
-                    f"{model!r} (configure its provider with `pi auth login` or select an authenticated model)."
-                )
+    for role_name in roles:
+        if role_name not in workflow.agent_scheduler.role_classes:
+            available = ", ".join(sorted(workflow.agent_scheduler.role_classes))
+            raise ToolError(
+                f"Task declaration was not accepted: Unknown agent role {role_name!r}. Available roles: {available}."
+            )
+    for role in workflow.exploration_roles:
+        if not roles.get(role.role_name):
+            raise ToolError(
+                f"Task declaration was not accepted: agent_team.roles.{role.role_name} must contain at least one allocation."
+            )
+    watchdog_enabled = any(allocation.quota for allocation in roles.get(WatchdogAgent.role_name, ()))
+    if watchdog_enabled and task_submission.agent_team.watchdog_interval_seconds is None:
+        raise ToolError(
+            "Task declaration was not accepted: agent_team.watchdog_interval_seconds is required when Watchdog is enabled."
+        )
+    workflow.ensure_subflows_restored()
     try:
-        # Stage 1: Validate role contracts, Watchdog cadence, and experiment execution mode inside the
-        # scheduler's transactional quota update so rejected declarations roll back quota changes.
+        workflow.experiments.validate_execution_mode(task_submission)
+    except ValueError as error:
+        raise ToolError(f"Task declaration was not accepted: {error}") from error
+
+    if problem := await check_team_backends_ready(workflow, roles):
+        raise ToolError(f"Task declaration was not accepted: {problem}")
+
+    try:
+        # Commit quotas and the persisted revision atomically under `role_quota_update`.
         async with workflow.agent_scheduler.role_quota_update(roles):
-            for role in workflow.exploration_roles:
-                if not roles.get(role.role_name):
-                    raise ValueError(f"agent_team.roles.{role.role_name} must contain at least one allocation.")
-            watchdog_enabled = any(allocation.quota for allocation in roles.get(WatchdogAgent.role_name, ()))
-            if watchdog_enabled and task_submission.agent_team.watchdog_interval_seconds is None:
-                raise ValueError("agent_team.watchdog_interval_seconds is required when Watchdog is enabled.")
-            workflow.ensure_subflows_restored()
-            workflow.experiments.validate_execution_mode(task_submission)
             previous = workflow.task.current_task
             task_revision = workflow.task.publish_task(
                 task_submission,
@@ -79,6 +87,48 @@ async def submit_task(
     return {"revision_number": task_revision.revision_number}
 
 
+async def check_team_backends_ready(
+    workflow: "DefaultWorkflow",
+    roles: dict[str, list] | None = None,
+) -> str | None:
+    """Install any missing team CLIs and verify non-interactive credentials, returning a blocker or `None`."""
+    if roles is None:
+        revision = workflow.task.current_task
+        if revision is None:
+            return None
+        roles = revision.task_submission.agent_team.roles
+    default_harness = canonical_harness_name(workflow.default_agent_config.harness)
+    distinct_targets = list(
+        dict.fromkeys(
+            (
+                canonical_harness_name(allocation.harness)
+                if allocation.harness is not None
+                else default_harness,
+                allocation.model,
+            )
+            for role_name, allocations in roles.items()
+            if role_name != "Coordinator"
+            for allocation in allocations
+            if allocation.quota != 0
+        )
+    )
+    installed_harnesses: set[str] = set()
+    for target_harness, model in distinct_targets:
+        runtime_class = get_agent_runtime_class(target_harness)
+        if target_harness not in installed_harnesses:
+            try:
+                await runtime_class.ensure_installed()
+            except (OSError, CalledProcessError, RuntimeError) as error:
+                return f"could not install or locate {target_harness!r} CLI: {error}"
+            installed_harnesses.add(target_harness)
+        if not await runtime_class.can_open_standby(model=model):
+            return (
+                f"{target_harness!r} credentials (or workspace trust) are missing for model {model!r}. "
+                f"Authenticate {target_harness!r} in a shell or select an authenticated backend/model."
+            )
+    return None
+
+
 async def resume_workflow(*, workflow: "DefaultWorkflow") -> dict[str, object]:
     """Resume team execution of a paused, stopped, or completed session under its current accepted task.
 
@@ -91,6 +141,8 @@ async def resume_workflow(*, workflow: "DefaultWorkflow") -> dict[str, object]:
         raise ToolError("No accepted task exists yet; call submit_task to start the team.")
     if workflow.task.submissions_closed:
         raise ToolError("This workflow is shutting down and cannot be resumed.")
+    if problem := await check_team_backends_ready(workflow):
+        raise ToolError(f"Cannot resume workflow: {problem}")
     recorded_stop = workflow.task.recorded_stop
     if recorded_stop is not None:
         if recorded_stop.cause == "operator":
@@ -146,8 +198,9 @@ async def relay_experiment_result(exploration_id: RequiredText, *, workflow: "De
     report (Markdown), experiment_summary (one line), resources_released (true after operator confirmation),
     and measurements (each condition, metric, unit, direction higher/lower, status valid/reference/failed,
     value or null, evidence, and optional parents with exploration_id, value and evidence for measured
-    ancestor configurations such as baseline #0 or direct parents). Use [] if there are no quantitative
-    measurements or identifiable metric attempts.
+    ancestor configurations such as baseline #0 or direct parents; use status='reference' or 'failed' on
+    'micro'/'probe' screening stages and reserve status='valid' for 'full' evaluations). Use [] if there
+    are no quantitative measurements or identifiable metric attempts.
     """
     # Validates `<item>/experiment_report.json` and resolves the waiting Explorer's Future.
     try:

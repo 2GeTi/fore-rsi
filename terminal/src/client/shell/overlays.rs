@@ -39,9 +39,11 @@ pub(crate) fn render_client_overlay(
     s: &ClientShellSnapshot,
     endpoints: &[ClientShellEndpoint],
     active_endpoint_id: &ClientEndpointId,
+    fore_rsi: bool,
     k: &LiveKeybindConfig,
     p: &Palette,
 ) -> Option<OverlayRender> {
+    let is_zh = fore_rsi && super::sidebar_fore_rsi::ui_language_is_chinese();
     if !matches!(
         o,
         ClientShellOverlay::Navigator(_)
@@ -59,17 +61,21 @@ pub(crate) fn render_client_overlay(
         ClientShellOverlay::Onboarding => render_onboarding_overlay(b, k, p),
         ClientShellOverlay::ProductAnnouncement(v) => render_product_announcement_overlay(b, v, p),
         ClientShellOverlay::ReleaseNotes(v) => {
-            render_release_notes_overlay(b, v, &s.update_install_command, p)
+            render_release_notes_overlay(b, v, &s.update_install_command, is_zh, p)
         }
         ClientShellOverlay::Rename(v) => render_rename_overlay(b, v, p),
         ClientShellOverlay::ConfirmClose(v) => render_confirm_close_overlay(b, v, p),
-        ClientShellOverlay::Help(v) => render_help_overlay(b, v, k, p),
+        ClientShellOverlay::Help(v) => render_help_overlay(b, v, k, is_zh, p),
         ClientShellOverlay::Navigator(v) => {
-            render_navigator_overlay(b, v, endpoints, active_endpoint_id, p)
+            render_navigator_overlay(b, v, endpoints, active_endpoint_id, is_zh, p)
         }
-        ClientShellOverlay::Settings(v) => {
-            settings_overlay::render_settings_overlay(b, v, s.integration_updates_available, p)
-        }
+        ClientShellOverlay::Settings(v) => settings_overlay::render_settings_overlay(
+            b,
+            v,
+            s.integration_updates_available,
+            is_zh,
+            p,
+        ),
         ClientShellOverlay::WorktreeCreate(v) => {
             worktree_overlays::render_worktree_create_overlay(b, v, p)
         }
@@ -88,9 +94,10 @@ pub(crate) fn render_global_menu(
     launcher: Rect,
     menu: &ClientGlobalMenuOverlay,
     snapshot: &ClientShellSnapshot,
+    fore_rsi: bool,
     palette: &Palette,
 ) -> Option<OverlayRender> {
-    let items = super::super::global_menu::global_menu_items(snapshot);
+    let items = super::super::global_menu::global_menu_items(snapshot, fore_rsi);
     let screen = buffer.area;
     let width = items
         .iter()
@@ -309,6 +316,7 @@ fn render_release_notes_overlay(
     b: &mut Buffer,
     notes: &crate::app::state::ReleaseNotesState,
     install_command: &str,
+    is_zh: bool,
     p: &Palette,
 ) -> Option<OverlayRender> {
     let outer = popup(
@@ -353,10 +361,11 @@ fn render_release_notes_overlay(
         subtitle_area.x,
         subtitle_area.y,
         subtitle_area.width,
-        if notes.preview {
-            "update ready"
-        } else {
-            "what's new in this release"
+        match (notes.preview, is_zh) {
+            (true, true) => "可更新",
+            (false, true) => "本版本更新内容",
+            (true, false) => "update ready",
+            (false, false) => "what's new in this release",
         },
         base.fg(p.overlay1),
     );
@@ -369,7 +378,7 @@ fn render_release_notes_overlay(
     button(
         b,
         close,
-        " esc close ",
+        if is_zh { " esc 关闭 " } else { " esc close " },
         Style::default()
             .fg(contrast(p))
             .bg(p.accent)
@@ -706,6 +715,7 @@ fn render_navigator_overlay(
     n: &ClientNavigatorOverlay,
     endpoints: &[ClientShellEndpoint],
     active_endpoint_id: &ClientEndpointId,
+    is_zh: bool,
     p: &Palette,
 ) -> Option<OverlayRender> {
     let a = b.area;
@@ -727,7 +737,7 @@ fn render_navigator_overlay(
         q.x + 2,
         q.y,
         q.width.saturating_sub(4),
-        " Go to ",
+        if is_zh { " 跳转 " } else { " Go to " },
         Style::default().fg(p.accent).bg(p.panel_bg),
     );
     let rows = super::aggregate_navigation::navigator_rows(endpoints, active_endpoint_id, n);
@@ -736,15 +746,23 @@ fn render_navigator_overlay(
     } else if let Some(f) = n.filter {
         format!(
             " / {}",
-            match f {
-                ClientNavigatorFilter::Blocked => "blocked",
-                ClientNavigatorFilter::Working => "working",
-                ClientNavigatorFilter::Idle => "idle",
-                ClientNavigatorFilter::Done => "done",
+            match (f, is_zh) {
+                (ClientNavigatorFilter::Blocked, false) => "blocked",
+                (ClientNavigatorFilter::Blocked, true) => "受阻",
+                (ClientNavigatorFilter::Working, false) => "working",
+                (ClientNavigatorFilter::Working, true) => "运行中",
+                (ClientNavigatorFilter::Idle, false) => "idle",
+                (ClientNavigatorFilter::Idle, true) => "空闲",
+                (ClientNavigatorFilter::Done, false) => "done",
+                (ClientNavigatorFilter::Done, true) => "完成",
             }
         )
     } else if n.query.is_empty() {
-        " / search agents and terminals".to_owned()
+        if is_zh {
+            " / 搜索智能体和终端".to_owned()
+        } else {
+            " / search agents and terminals".to_owned()
+        }
     } else {
         format!(" / {}", n.query)
     };
@@ -752,14 +770,18 @@ fn render_navigator_overlay(
         .iter()
         .filter(|row| matches!(row.target, ClientNavigatorTarget::Pane { .. }))
         .count();
-    let count = format!(
-        "{terminal_count} {}",
-        if terminal_count == 1 {
-            "terminal"
-        } else {
-            "terminals"
-        }
-    );
+    let count = if is_zh {
+        format!("{terminal_count} 个终端")
+    } else {
+        format!(
+            "{terminal_count} {}",
+            if terminal_count == 1 {
+                "terminal"
+            } else {
+                "terminals"
+            }
+        )
+    };
     put_text(
         b,
         i.x,
@@ -823,7 +845,11 @@ fn render_navigator_overlay(
             body.x,
             body.y,
             body.width,
-            " No matching agents or terminals",
+            if is_zh {
+                " 无匹配的智能体或终端"
+            } else {
+                " No matching agents or terminals"
+            },
             Style::default().fg(p.overlay0).bg(p.panel_bg),
         );
     }
@@ -1026,10 +1052,15 @@ fn render_navigator_overlay(
         i.x,
         i.bottom() - 1,
         i.width,
-        if n.search_focused {
-            " search type · move ↑↓/ctrl+n/p · open enter · back esc"
-        } else {
-            " ↑↓/j/k rows · ←→ workspace · / search · a/b/w/i/d filter · enter open · esc close"
+        match (n.search_focused, is_zh) {
+            (true, true) => " 输入搜索 · 移动 ↑↓/ctrl+n/p · 打开 enter · 返回 esc",
+            (false, true) => {
+                " ↑↓/j/k 选择 · ←→ 工作区 · / 搜索 · a/b/w/i/d 筛选 · enter 打开 · esc 关闭"
+            }
+            (true, false) => " search type · move ↑↓/ctrl+n/p · open enter · back esc",
+            (false, false) => {
+                " ↑↓/j/k rows · ←→ workspace · / search · a/b/w/i/d filter · enter open · esc close"
+            }
         },
         Style::default().fg(p.overlay0).bg(p.panel_bg),
     );
@@ -1053,6 +1084,7 @@ fn render_navigator_overlay(
 fn help_lines(
     keybinds: &LiveKeybindConfig,
     query: &str,
+    is_zh: bool,
     palette: &Palette,
 ) -> Vec<(usize, ratatui::text::Line<'static>)> {
     use ratatui::text::{Line, Span};
@@ -1067,9 +1099,13 @@ fn help_lines(
         .max()
         .unwrap_or(8);
     if groups.is_empty() {
-        let message = " no matching keybinds";
+        let message = if is_zh {
+            " 无匹配的快捷键"
+        } else {
+            " no matching keybinds"
+        };
         return vec![(
-            message.chars().count(),
+            UnicodeWidthStr::width(message),
             Line::from(Span::styled(
                 message,
                 Style::default().fg(palette.overlay1).bg(palette.panel_bg),
@@ -1118,6 +1154,7 @@ fn render_help_overlay(
     b: &mut Buffer,
     h: &ClientHelpOverlay,
     k: &LiveKeybindConfig,
+    is_zh: bool,
     p: &Palette,
 ) -> Option<OverlayRender> {
     use ratatui::widgets::{Paragraph, Widget, Wrap};
@@ -1132,7 +1169,7 @@ fn render_help_overlay(
         i.x,
         i.y,
         i.width,
-        "keybinds",
+        if is_zh { "快捷键" } else { "keybinds" },
         Style::default()
             .fg(p.text)
             .bg(p.panel_bg)
@@ -1142,10 +1179,11 @@ fn render_help_overlay(
     button(
         b,
         close,
-        if h.search_focused {
-            " esc back "
-        } else {
-            " esc close "
+        match (h.search_focused, is_zh) {
+            (true, true) => " esc 返回 ",
+            (false, true) => " esc 关闭 ",
+            (true, false) => " esc back ",
+            (false, false) => " esc close ",
         },
         Style::default()
             .fg(contrast(p))
@@ -1158,10 +1196,12 @@ fn render_help_overlay(
         i.x,
         sy,
         i.width,
-        &if h.search_focused {
-            " / ".to_owned()
+        if h.search_focused {
+            " / "
+        } else if is_zh {
+            " / 按 / 搜索命令或快捷键"
         } else {
-            " / press / to filter by command or shortcut".to_owned()
+            " / press / to filter by command or shortcut"
         },
         Style::default()
             .fg(if h.search_focused { p.text } else { p.overlay0 })
@@ -1179,7 +1219,7 @@ fn render_help_overlay(
     };
 
     let body = Rect::new(i.x, i.y + 3, i.width, i.height.saturating_sub(5));
-    let lines = help_lines(k, &h.query, p);
+    let lines = help_lines(k, &h.query, is_zh, p);
     let viewport_rows = usize::from(body.height.max(1));
     let wrapped_rows = |width: u16| {
         let width = usize::from(width.max(1));
@@ -1235,10 +1275,11 @@ fn render_help_overlay(
         i.x,
         i.bottom() - 1,
         i.width,
-        if h.search_focused {
-            " edit ←→/home/end · kill ^u/^k · yank ^y · scroll ↑↓ · back esc"
-        } else {
-            " search / · scroll j/k/↑↓/pgup/pgdn · close esc/enter"
+        match (h.search_focused, is_zh) {
+            (true, true) => " 编辑 ←→/home/end · 删除 ^u/^k · 粘贴 ^y · 滚动 ↑↓ · 返回 esc",
+            (false, true) => " 搜索 / · 滚动 j/k/↑↓/pgup/pgdn · 关闭 esc/enter",
+            (true, false) => " edit ←→/home/end · kill ^u/^k · yank ^y · scroll ↑↓ · back esc",
+            (false, false) => " search / · scroll j/k/↑↓/pgup/pgdn · close esc/enter",
         },
         Style::default().fg(p.overlay0).bg(p.panel_bg),
     );

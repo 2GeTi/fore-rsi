@@ -22,7 +22,8 @@ from fore_rsi.agent_runtimes.tool_mcp import (
     ToolMcpHost,
     create_tool_mcp,
 )
-from fore_rsi.config import AgentConfig, WorkflowConfig
+from fore_rsi.config import AgentConfig
+from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.terminal import (
     PaneLocation,
     ensure_terminal_pane,
@@ -285,9 +286,46 @@ class AgentRuntime(ABC):
             self.closed = True
             await self.release_runtime(fast=fast)
 
+    @classmethod
+    def has_saved_member(
+        cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
+    ) -> bool:
+        """Return whether `cls` already owns a persisted conversation for `(workgroup_name, agent_name)`."""
+        return False
+
+    @classmethod
+    def saved_member_mtime(
+        cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
+    ) -> float:
+        """Return the latest filesystem modification timestamp across this member's harness entries."""
+        base = cls.member_file_path(workflow_directory, workgroup_name, agent_name)
+        parent = base.parent
+        if not parent.is_dir():
+            return 0.0
+        latest = 0.0
+        prefix = base.name
+        for entry in parent.iterdir():
+            if entry.name == prefix or entry.name.startswith(f"{prefix}."):
+                try:
+                    latest = max(latest, entry.stat().st_mtime)
+                    if entry.is_dir():
+                        for child in entry.iterdir():
+                            latest = max(latest, child.stat().st_mtime)
+                except OSError:
+                    continue
+        return latest
+
     def has_saved_conversation(self) -> bool:
         """Return whether this `(workgroup_name, agent_name)` already owns a persisted conversation."""
-        return False
+        return self.has_saved_member(self.workflow_directory, self.workgroup_name, self.agent_name)
+
+    def has_completed_seed_study(self) -> bool:
+        """Return whether this member's conversation has already completed `study_framework`."""
+        return self.get_agent_file_path(".studied").is_file()
+
+    def mark_seed_study_completed(self) -> None:
+        """Record that this member's conversation completed `study_framework` (or forked from a studied seed)."""
+        write_private_text(self.get_agent_file_path(".studied"), "1\n")
 
     async def is_healthy(self) -> bool:
         """Return whether this member's terminal pane and control transport are still live."""
@@ -507,15 +545,24 @@ class AgentRuntime(ABC):
             "args": ["-I", "-S", str(bridge), str(self.get_agent_file_path(".mcp-url"))],
         }
 
+    @classmethod
+    def member_file_path(
+        cls, workflow_directory: Path, workgroup_name: str, agent_name: str, suffix: str = "",
+    ) -> Path:
+        """Return `<workflow>/harnesses/<harness>/member-<group_hex>-<agent_hex><suffix>`."""
+        group = workgroup_name.encode().hex()
+        member = agent_name.encode().hex()
+        return workflow_directory / "harnesses" / cls.harness_name / f"member-{group}-{member}{suffix}"
+
     def get_agent_file_path(self, suffix: str) -> Path:
         """Return a collision-free path under `self.harness_directory` for `(workgroup, agent)`.
 
         Hex-encoding both names preserves case distinctions on macOS/Windows filesystems and avoids
         path-separator hazards from arbitrary workgroup or agent identifiers.
         """
-        group = self.workgroup_name.encode().hex()
-        member = self.agent_name.encode().hex()
-        return self.harness_directory / f"member-{group}-{member}{suffix}"
+        return self.member_file_path(
+            self.workflow_directory, self.workgroup_name, self.agent_name, suffix
+        )
 
     async def launch_agent_pane(
         self,
@@ -542,16 +589,22 @@ class AgentRuntime(ABC):
     ) -> PaneLocation:
         """Create or reuse this member's keyed terminal pane and publish its initial sidebar tokens.
 
-        Records `self.failed_pane_id` whenever a brand-new pane is created so `rollback_failed_start`
-        can remove an orphaned pane if startup fails before completion.
+        Replaces any read-only standby preview pane (`preview-<group>-<agent>`) before ensuring
+        `self.pane_key`, and records `self.failed_pane_id` whenever a brand-new pane is created so
+        `rollback_failed_start` can remove an orphaned pane if startup fails before completion.
         """
+        from fore_rsi.agent_runtimes.saved_transcript import (
+            remove_preview_pane,
+            workgroup_order,
+        )
+
+        await remove_preview_pane(self.terminal_session_name, self.workgroup_name, self.agent_name)
         pane_metadata = {
             "fore_rsi_group": self.workgroup_name,
+            "fore_rsi_group_order": workgroup_order(self.workgroup_name),
             "fore_rsi_member": self.agent_name,
             AGENT_STATE_METADATA_KEY: initial_state,
         }
-        if self.workgroup_name == WorkflowConfig.GLOBAL_WORKGROUP_NAME:
-            pane_metadata["fore_rsi_group_order"] = "0"
         pane = await ensure_terminal_pane(
             self.terminal_session_name,
             key=self.pane_key,

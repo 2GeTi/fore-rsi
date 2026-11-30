@@ -4,33 +4,28 @@ English | [简体中文](sglang-throughput_zh.md)
 
 ## Task requirements
 
-- Target model: `Qwen/Qwen3.5-35B-A3B`. [Fixed]
+- Target model: `Qwen/Qwen3.5-35B-A3B` in BF16 precision. [Fixed]
 - Inference engine: SGLang, using the CUDA environment supplied for the task. [Fixed]
-- Optimization objectives: increase aggregate output throughput (tokens/s) and reduce mean time per output token (TPOT, ms/token) at request concurrency 1 and 16. Report each concurrency separately. [Fixed]
-- Precision: BF16. [Fixed]
-- Starting configuration: two-way tensor parallelism (TP2) and a 262,144-token context. Parallelism, context length, cache settings, and stage placement may change while preserving the evaluation workloads and fixed requirements.
-- Final deployment budget: at most 2 NVIDIA A100 GPUs on one host. Target-model, auxiliary-model, and frontend workloads together must stay within 32 CPU cores and 250G host memory, counted from their container resource limits. [Fixed]
-- Experiment sizing: service candidates must fit the final deployment budget. Kernel, compilation, and correctness experiments may use fewer resources, including one GPU.
-- Available resources: at most 4 NVIDIA A100 GPUs across all experiments. Schedule CPU, memory, and storage within actual host capacity and the cluster, namespace, and host access provided at task startup. [Fixed]
-- Allowed changes: implementation and configuration at any layer within the fixed requirements and authorized resources, including algorithms, auxiliary models and their weights, and execution layout.
-- Work duration: a total budget of 24 hours from the start of task execution. [Fixed]
+- Optimization objectives: increase output throughput (tokens/s) and reduce mean time per output token (TPOT, ms/token) at request concurrency 1 and 16, reported separately. [Fixed]
+- Starting configuration: two-way tensor parallelism (`TP=2`) with a `262,144`-token context. Parallelism, context length, cache settings, and execution layout may change while preserving fixed requirements and workloads.
+- Single-instance deployment budget: at most 2 NVIDIA A100 GPUs, 32 CPU cores, and 250G host memory on one host (summed across all service containers). [Fixed]
+- Available experiment resources: at most 4 NVIDIA A100 GPUs concurrently across the team; kernel and correctness microbenchmarks may use a single GPU. [Fixed]
+- Allowed changes: algorithms, kernels, auxiliary models, and runtime configuration at any layer within fixed constraints and authorized resources.
+- Time budget: 24 hours total. [Fixed]
 
 ## Agent team
 
 4 Explorers, 4 Checkers, up to 2 Experimenters.
 
-## Deployment and measurement
+## Measurement rules
 
-- Give each candidate its own source checkout, service address, and iteration name. Keep that binding for deployment and measurement; repeat measurements use the same iteration.
-- After changing source or configuration, deploy the candidate and confirm that the intended source and settings are active before measuring it. Reuse compatible build environments, images, model files, and caches.
-- Size each experiment for its hypothesis. For example, probe a batching change at C16 with a small, fixed random sample and a matching control. Report that scope, then expand to both target concurrencies for a final performance claim. Use StudyChat for multi-turn hypotheses and final review, and GSM8K when a change needs additional answer-quality evidence. Reuse results obtained under matching conditions.
-- Match datasets, request ranges, random seeds, concurrency, and sampling settings between a candidate and its controls. Keep additional diagnostics separate from the specified workloads.
-- Report aggregate output tokens/s and mean TPOT (ms/token) separately for C1, C16, and each workload. Include failures and regressions; do not combine the groups into a weighted score.
-- Show gains against the original baseline under the same workload and metric. Record all direct parents and retain the raw values and sources of any measured parent controls.
+- Give each candidate its own source checkout, port, and `ITERATION` name; confirm changed code and flags are active before measuring, and reuse compatible environments, model weights, and build caches.
+- Screen in stages: validate kernel and numerical edits first with single-GPU `micro` correctness and latency scripts; screen scheduler, cache, or batching hypotheses with a short single-concurrency `probe` (such as 24–32 prompts at concurrency 16); run full concurrency 1 and 16 suites (`full`) once screening succeeds. Use StudyChat for multi-turn hypotheses and final review, and GSM8K when a change may affect answer quality.
+- Match datasets, request ranges, random seeds, concurrency, and sampling settings between candidates and controls; record failures and regressions plainly without combining metrics into a weighted score.
 
-## Shared task configuration
+## Shared environment
 
-Initialize these values once in the task's working directory, before switching to candidate checkouts. Every candidate uses the same absolute results directory. The execution environment supplies `WANDB_API_KEY`.
+Initialize the shared results directory in the task working directory (`WANDB_API_KEY` is provided by the environment):
 
 ```bash
 export MODEL_ID="Qwen/Qwen3.5-35B-A3B"
@@ -39,13 +34,9 @@ export WANDB_PROJECT="fore-rsi-inference"
 export WANDB_GROUP="qwen35-sglang-a100-bf16"
 ```
 
-Measurements use the Foretoken CLI against SGLang's OpenAI-compatible endpoint. The benchmark client must have access to the model's tokenizer and the selected datasets.
+## Launch a candidate
 
-## Deploy a candidate
-
-Run from the candidate's SGLang source root, in its allocated environment with the corresponding GPU visibility and container resource limits. Use the environment's process or job manager to keep the service running during measurements. Rebuild changed compiled components through SGLang's native build path.
-
-The initial candidate uses the following settings. Parallel candidates choose distinct service ports and iteration names. The loopback example assumes the server and benchmark client share a network namespace. For a separate client, configure the server's listening address and set `MODEL_SERVICE_URL` to the authorized service endpoint.
+Start the server from the candidate's SGLang root in its assigned GPU environment (use distinct ports and `ITERATION` names for parallel runs):
 
 ```bash
 export ITERATION="tp2-bf16"
@@ -61,7 +52,7 @@ PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}" \
 
 ## Evaluate
 
-### Routine performance: random
+### Routine throughput: random
 
 ```bash
 for concurrency in 1 16; do
@@ -76,7 +67,7 @@ for concurrency in 1 16; do
 done
 ```
 
-### Multi-turn hypotheses and final review: StudyChat
+### Multi-turn and final review: StudyChat
 
 ```bash
 for concurrency in 1 16; do

@@ -10,6 +10,9 @@ Parents: {{ exploration_item.parent_exploration_ids | tojson }}
 Ancestors: {{ ancestor_ids | tojson }}
 Writable checkout: `{{ exploration_item.code_workspace_path }}`
 Accepted record (read only): `{{ exploration_record_path }}`
+{% if exploration_item.prior_experiment_tiers %}
+Completed screening stages on this item: {{ exploration_item.prior_experiment_tiers | tojson }}
+{% endif %}
 {% if comparison_catalog %}
 Canonical comparison targets and resolved `#0` baselines: {{ comparison_catalog | tojson }}
 {% endif %}
@@ -18,20 +21,28 @@ You are revising baseline `#0`'s experiment plan or command invocation ({{ feedb
 {% elif feedback %}
 The Checker requested changes: {{ feedback }}
 Revise the work in this checkout. Keep the same item and build on the work already here.
+{% elif exploration_item.prior_experiment_tiers %}
+You are escalating this item to a higher experiment tier after completing stage(s) {{ exploration_item.prior_experiment_tiers | tojson }}. Read the archived stage findings in `{{ exploration_record_path }}`, preserve the validated candidate implementation in this checkout (adding only minimal integration glue if promoting from an isolated `micro` harness), set `experiment_tier` to a higher tier (`"probe"` or `"full"`), and update `experiment_commands` and `required_units` for that tier.
 {% else %}
 Read the approved proposal and parent records. If this item took over its direct parent's checkout, build on the files already there. Otherwise make an independent working copy of the recorded parent version, including the relevant local source and configuration changes. Leave other checkouts unchanged. For a validation-only follow-up, preserve the configuration and change only the evaluation scope.
 {% endif %}
 
 {% if exploration_item.exploration_id != "0" %}
-Investigate the question, compare plausible designs, and carry out the approved work in this checkout. Reuse applicable evidence. Request a new experiment only when it would resolve a concrete uncertainty or the task requires it. When baseline `#0` already has a `baseline_value` in the comparison catalog (or `#0` is already measuring that workload), measure only this candidate's checkout rather than re-running `#0`; measure `#0` as a `parents` control only when introducing a new or deferred workload that `#0` did not run.
+Investigate the question, compare plausible designs, and carry out the approved work in this checkout. Reuse applicable evidence. Request a new experiment only when it would resolve a concrete uncertainty or the task requires it, and match `experiment_tier` to the smallest run that tests the current uncertainty (you can promote the same item in place via `advance_experiment` once a fast screen succeeds):
+- `"micro"`: standalone correctness check and shape-matched operator/kernel/module microbenchmark (typically `required_units: 1`, without booting the full serving stack). Start at `"micro"` for kernel, custom operator, quantization/numerical, memory-layout, or local algorithm edits so broken or slower kernels fail in seconds.
+- `"probe"`: single-slice or reduced-window end-to-end check (such as one target concurrency or a short timed window, or an integration check after `"micro"`). Start at `"probe"` for batching, scheduler, cache, or launch-flag changes.
+- `"full"`: complete canonical benchmark suite across required concurrencies, datasets, and quality checks on an apples-to-apples basis with `#0`. Reserve `"full"` for promoting candidates that passed `"micro"`/`"probe"` screening, or changes whose effect only exists under the full suite.
+When baseline `#0` already has a `baseline_value` in the comparison catalog (or `#0` is already measuring that workload), measure only this candidate's checkout rather than re-running `#0`; measure `#0` as a `parents` control only when introducing a new or local `micro`/`probe` reference that neither `#0` nor an existing follow-up note in `#0`'s `exploration_record.md` has measured yet.
 {% endif %}
 
 Write a JSON object in `{{ submission_path }}`:
 
 - `exploration_id`: `{{ exploration_item.exploration_id }}`.
-- `record`: Markdown explaining what you delivered, the source revision, supporting evidence, and what remains unknown. If requesting a run, state the decision, comparison conditions and success criteria.
+- `record`: Markdown explaining what you delivered, the source revision, supporting evidence, and what remains unknown. If requesting a run, state the tier rationale, comparison conditions, and promotion or stop criteria.
 - `experiment_commands`: commands in execution order with the inputs, resources and artifact destinations from the plan, or `[]` when no run is needed.
-- `target_metrics` (optional): updated list of `{"condition": ..., "metric": ..., "unit": ..., "direction": "higher" | "lower"}` targets when declaring or correcting canonical comparison keys.
+- `experiment_tier` (required on candidate items when `experiment_commands` is non-empty): `"micro"`, `"probe"`, or `"full"`. Stage promotions after `advance_experiment` must strictly increase the tier (`micro` -> `probe` or `full`, `probe` -> `full`).
+- `required_units` (optional): integer count of units from `experiment_resources.units` required concurrently to run `experiment_commands` (defaults to this item's current `{{ exploration_item.required_units }}`; keep `1` for single-device `micro` tests when possible, and set higher such as `2` or `4` when a `probe` or `full` service run needs multiple units at once).
+- `target_metrics` (optional): updated list of `{"condition": ..., "metric": ..., "unit": ..., "direction": "higher" | "lower"}` targets for canonical `"full"` task comparisons (do not add one-off `"micro"` or `"probe"` screening metrics here).
 - `parent_notes` (optional): findings about any of the listed ancestors (including baseline `#0` and direct parents). Give `exploration_id`, `note` and `evidence` for each finding; identify the ancestor configuration the evidence actually describes. Do not edit an ancestor's checkout or record. The Checker reviews these findings before the workflow adds them to the identified ancestors' records.
 
 After writing the file, call `{{ tool }}` without arguments. If rejected, correct that file and resubmit the same item.

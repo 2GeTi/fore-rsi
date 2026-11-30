@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from loguru import logger
 
-from fore_rsi.agent_runtimes import get_agent_runtime_class
 from fore_rsi.agent_runtimes.base_runtime import RuntimeForkSource
 from fore_rsi.reporting import BASELINE_ID
 from fore_rsi.workflow_runtimes.agent_scheduler import Quota
@@ -77,6 +76,8 @@ class ExplorationSubflow:
             +-- commands empty     --> `#0` mature & Snapshot v1 --> continue into `explore_new_round`
         [candidate rounds] `explore_new_round` (propose & review direction --> implement & review item)
             +-- experiment queued --> sleep until `ExperimentSubflow` resolves Future --> `conclude_item`
+            |                         +-- `advance_experiment` (`micro` -> `probe` -> `full` in place)
+            |                         +-- `continue_exploration` / `start_new_round` / `finish`
             +-- no commands       --> `conclude_item` immediately
     """
 
@@ -85,7 +86,8 @@ class ExplorationSubflow:
         self.workflow = workflow
         self.workspace_id = workspace_id
         self.tasks = asyncio.TaskGroup()
-        self.explorer_fork_source: ForkSnapshot | None = None
+        self.explorer_fork_sources: dict[str, ForkSnapshot] = {}
+        self.explorer_seed_locks: dict[str, asyncio.Lock] = {}
         self.baseline_group: Workgroup | None = None
         self.baseline_settled = False
         self.baseline_attempts = 0
@@ -123,13 +125,13 @@ class ExplorationSubflow:
         if self.workflow.task.should_stop:
             return
         try:
-            if self.explorer_fork_source is None:
+            if not self.explorer_fork_sources:
                 await self.initialize_explorers()
-                if self.explorer_fork_source is None:
+                if not self.explorer_fork_sources:
                     return
                 for group in self.group_states:
                     if group.fork_source is None:
-                        group.fork_source = self.explorer_fork_source
+                        group.fork_source = self.explorer_fork_sources
             else:
                 await self.wait_for_team_quota()
             scheduler = self.workflow.agent_scheduler
@@ -182,23 +184,22 @@ class ExplorationSubflow:
         await self.wait_for_team_quota()
         if self.workflow.task.should_stop:
             return
-        created_fresh_seed = False
         if self.baseline_group is not None:
             baseline_group = self.baseline_group
-            if not await self.ensure_group_members(baseline_group):
+            if not await self.ensure_group_members(baseline_group, seed_new_explorer=False):
                 return
         elif (
             (saved_wg := self.workflow.checkpoint.baseline_workgroup)
             and saved_wg in self.workflow.workgroups.workgroups_by_name
         ):
             baseline_group = self.workflow.workgroups.workgroups_by_name[saved_wg]
-            if not await self.ensure_group_members(baseline_group):
+            if not await self.ensure_group_members(baseline_group, seed_new_explorer=False):
                 return
         else:
-            created_fresh_seed = True
             baseline_group = await self.workflow.workgroups.create(
                 workspace_id=self.workspace_id,
                 agents=self.workflow.exploration_roles,
+                fork_source=self.explorer_fork_sources,
             )
             if not self.baseline_settled:
                 self.baseline_group = baseline_group
@@ -209,18 +210,16 @@ class ExplorationSubflow:
         explorer = baseline_group.member(ExplorerAgent)
         pool = self.workflow.exploration_pool
         try:
+            if explorer.needs_seed_study:
+                await explorer.study_framework(self.workflow.task.current_revision_file)
+                explorer.agent_runtime.mark_seed_study_completed()
+                explorer.needs_seed_study = False
+                if self.workflow.task.should_stop:
+                    await baseline_group.close_members()
+                    return
             if pool.is_empty():
                 self.resumed_rounds.pop(baseline_group, None)
-                await explorer.study_framework(self.workflow.task.current_revision_file)
-                if self.workflow.task.should_stop:
-                    await baseline_group.close_members()
-                    return
                 await explorer.prepare_baseline()
-            elif created_fresh_seed:
-                await explorer.study_framework(self.workflow.task.current_revision_file)
-                if self.workflow.task.should_stop:
-                    await baseline_group.close_members()
-                    return
 
             baseline_item = pool.get(BASELINE_ID)
             if baseline_item.status == "exploring" and baseline_item.experiment_result is None:
@@ -238,8 +237,7 @@ class ExplorationSubflow:
                     await baseline_group.close_members()
                     return
                 baseline_item = pool.get(BASELINE_ID)
-                self.explorer_fork_source = await explorer.snapshot_fork_source()
-                baseline_group.fork_source = self.explorer_fork_source
+                self.record_explorer_snapshot(await explorer.snapshot_fork_source())
                 if baseline_item.experiment_commands:
                     self.record_group_stage(baseline_group, "await_experiment", item_id=BASELINE_ID)
                     completion = self.workflow.experiments.queue_exploration_item_for_experiment(
@@ -257,8 +255,7 @@ class ExplorationSubflow:
                     await self.activate_initial_workgroup(baseline_group)
                 self.workflow.save_checkpoint()
             else:
-                self.explorer_fork_source = await explorer.snapshot_fork_source()
-                baseline_group.fork_source = self.explorer_fork_source
+                self.record_explorer_snapshot(await explorer.snapshot_fork_source())
                 if baseline_item.status in ("mature", "retired"):
                     self.mark_baseline_settled()
                 group_is_tracked = (
@@ -438,6 +435,7 @@ class ExplorationSubflow:
             group,
             cp.item_id,
             skip_initial_explore=cp.awaiting_implementation_review,
+            initial_feedback=cp.direction_feedback,
         )
 
     async def select_direction(
@@ -572,7 +570,12 @@ class ExplorationSubflow:
             if workflow.task.should_stop:
                 return "leave_slot_open"
             if not (skip_initial_explore and attempt_index == 0):
-                self.record_group_stage(group, "implement", item_id=exploration_item_id)
+                self.record_group_stage(
+                    group,
+                    "implement",
+                    item_id=exploration_item_id,
+                    direction_feedback=feedback,
+                )
                 if not await explorer.explore_item(exploration_item_id, feedback):
                     return self.stop_branch(
                         exploration_item_id, "Explorer did not submit the implementation for review.",
@@ -600,9 +603,7 @@ class ExplorationSubflow:
             )
             if approved:
                 if exploration_item_id == BASELINE_ID:
-                    self.explorer_fork_source = await explorer.snapshot_fork_source()
-                    for peer_group in self.group_states:
-                        peer_group.fork_source = self.explorer_fork_source
+                    self.record_explorer_snapshot(await explorer.snapshot_fork_source())
                     self.broadcast_baseline_notice(
                         f"[Baseline #{BASELINE_ID} command update] Baseline #{BASELINE_ID} revised its "
                         "experiment_commands after an execution error; check exploration #0's record "
@@ -667,6 +668,10 @@ class ExplorationSubflow:
             if self.workflow.task.should_stop:
                 return "leave_slot_open"
             action, conclusion, publish = decision
+            if action == "advance_experiment":
+                pool.advance_experiment_stage(exploration_item_id)
+                self.record_group_stage(group, "implement", item_id=exploration_item_id)
+                return await self.implement_and_review_item(group, exploration_item_id)
             if action != "finish":
                 required_parent = exploration_item_id if action == "continue_exploration" else None
                 self.record_group_stage(
@@ -900,9 +905,7 @@ class ExplorationSubflow:
 
     async def settle_baseline_and_snapshot(self, explorer: ExplorerAgent) -> None:
         """Capture Snapshot v2 after `#0` concludes, notify active Explorers, and release parked conclusions."""
-        self.explorer_fork_source = await explorer.snapshot_fork_source()
-        for peer_group in self.group_states:
-            peer_group.fork_source = self.explorer_fork_source
+        self.record_explorer_snapshot(await explorer.snapshot_fork_source())
         self.mark_baseline_settled()
 
         baseline_item = self.workflow.exploration_pool.get(BASELINE_ID)
@@ -1039,7 +1042,7 @@ class ExplorationSubflow:
             extra_slots_needed=len(desired_waiting) + pending_new_group,
         )
         if retiring is not None:
-            retiring.fork_source = self.explorer_fork_source
+            retiring.fork_source = self.explorer_fork_sources
             self.continuing_direction_groups.discard(retiring)
             await retiring.close_members()
             self.workflow.save_checkpoint()
@@ -1289,8 +1292,11 @@ class ExplorationSubflow:
         elif active_assigned + pending_primary >= quota:
             return None
         for item_id in self.waiting_experiment_item_ids():
-            if item_id not in self.backfilled_experiments:
-                return item_id
+            if item_id in self.backfilled_experiments:
+                continue
+            if self.workflow.exploration_pool.get(item_id).experiment_tier == "micro":
+                continue
+            return item_id
         return None
 
     def has_openable_search(self, quota: Quota) -> bool:
@@ -1460,18 +1466,17 @@ class ExplorationSubflow:
         }
         if BASELINE_ID in items_by_id:
             self.baseline_settled = items_by_id[BASELINE_ID].status in ("mature", "retired")
-        if BASELINE_ID in items_by_id and checkpoint.explorer_fork_snapshot is not None:
-            runtime_class = get_agent_runtime_class(self.workflow.default_agent_config.harness)
-            snapshot = ForkSnapshot(
-                role=ExplorerAgent,
-                runtime_source=RuntimeForkSource(
-                    runtime_class.harness_name,
-                    self.workflow.session_directory,
-                    checkpoint.explorer_fork_snapshot,
-                ),
-            )
-            if snapshot.is_available():
-                self.explorer_fork_source = snapshot
+            for harness_name, identifier in checkpoint.explorer_fork_snapshots.items():
+                snapshot = ForkSnapshot(
+                    role=ExplorerAgent,
+                    runtime_source=RuntimeForkSource(
+                        harness_name,
+                        self.workflow.session_directory,
+                        identifier,
+                    ),
+                )
+                if snapshot.is_available():
+                    self.explorer_fork_sources[harness_name] = snapshot
 
         claimed_items: set[str] = set()
         reconciled_groups: list[ExplorationGroupCheckpoint] = []
@@ -1561,7 +1566,7 @@ class ExplorationSubflow:
                 saved_names[CheckerAgent.role_name] = cp.checker_name
             group = Workgroup(
                 cp.workgroup_name,
-                fork_source=self.explorer_fork_source,
+                fork_source=self.explorer_fork_sources,
                 saved_agent_names=saved_names,
             )
             self.workflow.workgroups.workgroups_by_name[cp.workgroup_name] = group
@@ -1666,7 +1671,13 @@ class ExplorationSubflow:
             or self.replacement_searches
         )
 
-    async def ensure_group_members(self, group: Workgroup) -> bool:
+    def record_explorer_snapshot(self, snapshot: ForkSnapshot) -> None:
+        """Store `snapshot` under its runtime `harness_name` for matching peer Explorers."""
+        self.explorer_fork_sources[snapshot.runtime_source.harness_name] = snapshot
+
+    async def ensure_group_members(
+        self, group: Workgroup, *, seed_new_explorer: bool = True,
+    ) -> bool:
         """Start any missing `Explorer` or `Checker` sessions for `group`; return False if task stopped."""
         if self.workflow.task.should_stop:
             return False
@@ -1682,7 +1693,32 @@ class ExplorationSubflow:
                 workspace_id=self.workspace_id,
             )
             self.workflow.save_checkpoint()
-        return True
+        if seed_new_explorer:
+            explorer = group.member(ExplorerAgent)
+            if (
+                explorer.needs_seed_study
+                or explorer.agent_runtime.harness_name not in self.explorer_fork_sources
+            ):
+                await self.seed_unforked_explorer(explorer)
+        return not self.workflow.task.should_stop
+
+    async def seed_unforked_explorer(self, explorer: ExplorerAgent) -> None:
+        """Run `study_framework` (when unstudied) and capture a per-harness `ForkSnapshot`."""
+        harness_name = explorer.agent_runtime.harness_name
+        if self.workflow.task.should_stop:
+            return
+        if explorer.needs_seed_study:
+            await explorer.study_framework(self.workflow.task.current_revision_file)
+            explorer.agent_runtime.mark_seed_study_completed()
+            explorer.needs_seed_study = False
+            if self.workflow.task.should_stop:
+                return
+        if harness_name not in self.explorer_fork_sources:
+            lock = self.explorer_seed_locks.setdefault(harness_name, asyncio.Lock())
+            async with lock:
+                if harness_name not in self.explorer_fork_sources:
+                    self.record_explorer_snapshot(await explorer.snapshot_fork_source())
+                    self.workflow.save_checkpoint()
 
     def retire_pending_direction(self, exploration_item_id: str, reason: str) -> None:
         """Retire an unconfirmed direction proposal and remove any empty checkout directory it reserved."""
@@ -1806,7 +1842,7 @@ class ExplorationSubflow:
         ):
             group = await self.workflow.workgroups.create(
                 workspace_id=self.workspace_id,
-                fork_source=self.explorer_fork_source,
+                fork_source=self.explorer_fork_sources,
             )
             suggestion = (
                 self.requested_directions.popleft() if self.requested_directions else None

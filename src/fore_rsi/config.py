@@ -13,6 +13,8 @@ from tyro.conf import Positional, arg
 
 from fore_rsi.utils.paths import write_private_text
 
+type AgentHarness = Literal["pi", "codex", "claude", "antigravity", "agy"]
+type CanonicalHarness = Literal["pi", "codex", "claude", "antigravity"]
 type ReasoningEffort = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 type UiLanguage = Literal["en", "zh"]
 

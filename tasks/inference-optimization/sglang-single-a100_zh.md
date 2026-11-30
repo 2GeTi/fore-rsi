@@ -8,15 +8,16 @@
 
 - 目标模型：`Qwen/Qwen3.5-35B-A3B`，保持原始模型权重与 BF16 精度。[固定]
 - 推理引擎：SGLang `v0.5.23`（提交 `297e54fd105e974cdf401e5b4d20253a22c16f90`），单实例 `TP=1`。[固定]
-- 评测负载：使用 `agentx-harness==1.0.12` 回放与模型原生 `262,144`（256K）上下文窗口匹配的官方数据集 `semianalysis_cc_traces_weka_062126_256k`（默认全量集含最高 1M 上下文，超出模型原生 256K 窗口），分别评测活跃会话并发 `1` 和 `16`，将单档正式计时窗口控制在 `180` 秒。[固定]
-- 优化指标：提高输出吞吐（`output_token_throughput`，tokens/s）与 P95 交互速度（由 `full_response_inter_token_latency` 换算的 tok/s），降低平均与 P95 首 token 延迟（TTFT，ms）及 token 间延迟（ITL，ms/token）。并发 `1` 与 `16` 分别报告结果。[固定]
-- 允许修改的范围：在单卡 80GB 与固定约束内，可修改 SGLang 任意层级的实现与启动参数（前缀缓存、注意力与线性层算子、CUDA Graph、调度批处理、内存池、推测解码等）。
+- 评测负载：使用 `agentx-harness==1.0.12` 回放官方 256K 数据集 `semianalysis_cc_traces_weka_062126_256k`（匹配模型原生 `262,144` 上下文窗口），分别评测并发 `1` 和 `16`，每档正式计时 `180` 秒。[固定]
+- 优化指标：提高输出吞吐（`output_token_throughput`，tokens/s）与 P95 交互速度（tok/s，由 `full_response_inter_token_latency` 换算），降低平均及 P95 首 token 延迟（TTFT，ms）和 token 间延迟（ITL，ms/token）；并发 `1` 与 `16` 分别报告。[固定]
+- 允许修改的范围：在单卡 80GB 与固定约束内，可修改 SGLang 任意层级的实现与启动参数（如前缀缓存、注意力与线性层算子、CUDA Graph、调度批处理、显存池、推测解码等）。
 - 实验资源：每个候选服务使用 1 张空闲 NVIDIA A100 80GB；全队同时最多运行 2 个单卡实验实例。[固定]
 - 时间预算：总计 8 小时。[固定]
+- 记录语言：所有面向读者的文本（任务目标、候选方案说明与结论、实验摘要与报告、巡查报告）均使用简洁易懂的简体中文撰写；命令行参数、指标键名、代码符号与路径保留原样。
 
 ## Agent 团队
 
-2 个 Explorer、2 个 Checker、最多 2 个 Experimenter。
+所有角色使用 `agy` 后端、主力模型 `gemini-4-neon` 与 `high` 推理强度：4 个 Explorer（各配 1 个 Checker，共 4 个 Checker）、最多 2 个 Experimenter。
 
 ## 启动候选服务
 
@@ -40,7 +41,7 @@ PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}" \
 
 ## 运行评测
 
-从导出的 `profile_export_aiperf.json` 读取正式计时阶段的吞吐、TTFT 与 ITL 指标，并核对 `error_request_count` 为 `0`。探索阶段快速筛选假设时可只跑单档短窗（例如 `--concurrency 16 --benchmark-duration 90 --warmup-requests-per-lane 1`）；基线 `#0` 与正式验收须覆盖并发 `1` 和 `16`：
+从导出的 `profile_export_aiperf.json` 读取正式计时阶段的吞吐、TTFT 与 ITL 指标，并确认 `error_request_count` 为 `0`。算子与内核改动先通过免起服务的独立 `micro` 脚本验证正确性与耗时；服务层改动或 `micro` 通过后的集成验证先跑单档短窗 `probe`（如 `--concurrency 16 --benchmark-duration 60 --warmup-requests-per-lane 1`）；基线 `#0` 与筛查通过后的正式验收（`full`）覆盖并发 `1` 和 `16`：
 
 ```bash
 for concurrency in 1 16; do

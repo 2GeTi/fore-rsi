@@ -364,6 +364,14 @@ impl HerdrPath {
                         }
                     }
                 }
+                ClientShellAction::Endpoint { request, .. }
+                    if matches!(
+                        request.method,
+                        crate::api::schema::Method::PaneSelectionRead(_)
+                    ) =>
+                {
+                    owned = true;
+                }
                 ClientShellAction::Endpoint { .. } => {}
                 ClientShellAction::ReplayMouse(mouse) => replay.extend(mouse),
                 _ => owned = true,
@@ -406,7 +414,10 @@ impl HerdrPath {
         for outcome in outcomes {
             herdr_owned |= self.absorb(outcome, &mut events);
         }
-        herdr_owned |= self.state.mode != ClientShellMode::Terminal || self.state.overlay.is_some();
+        herdr_owned |= self.state.mode != ClientShellMode::Terminal
+            || self.state.overlay.is_some()
+            || self.state.selection.is_some()
+            || self.state.word_selection_gesture.is_some();
         if herdr_owned {
             return None;
         }

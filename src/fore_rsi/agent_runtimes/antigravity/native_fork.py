@@ -177,17 +177,18 @@ class ForkTerminal:
             raise RuntimeError(
                 f"Antigravity exited before completing /fork (status {self.process.exitstatus})."
             )
+        rows = [row.strip() for row in self.screen.display]
+        if "Do you trust the contents of this project?" in rows or (
+            "Welcome to Antigravity CLI!" in rows
+            and any(row.startswith("Choose your color scheme:") for row in rows)
+        ):
+            raise RuntimeError(
+                "Antigravity needs first-run or workspace-trust setup for this directory. "
+                "Run 'agy' once in the working directory and approve workspace trust."
+            )
         try:
             state = json.loads(self.report.read_bytes())
         except FileNotFoundError:
-            rows = [row.strip() for row in self.screen.display]
-            if "Welcome to Antigravity CLI!" in rows and any(
-                row.startswith("Choose your color scheme:") for row in rows
-            ):
-                raise RuntimeError(
-                    "Antigravity needs first-run or workspace-trust setup. "
-                    "Run 'agy' once in this directory."
-                ) from None
             return {}
         if (
             state["tool_confirmation_pending"]
@@ -221,10 +222,12 @@ class ForkTerminal:
         return rows[bottom - 1][1:].removeprefix(" ")
 
     def drain_output(self) -> None:
-        """Non-blockingly feed any readable PTY chunks into `self.stream` (`pyte.Screen`)."""
-        if self.reader.select(0):
+        """Non-blockingly feed all readable PTY chunks into `self.stream` (`pyte.Screen`)."""
+        while self.reader.select(0):
             try:
                 output = self.process.read(65536)
             except EOFError:
+                return
+            if not output:
                 return
             self.stream.feed(output)

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Experimenter role executing approved experiment commands and reporting measured evidence.
+"""Experimenter role executing approved experiment commands under dynamic shared-pool leases.
 
-The first resident `ExperimenterAgent` studies the task's deployment and measurement setup
-and captures a `ForkSnapshot` for additional teammates; all resident Experimenters claim
-resource units, run assigned commands without modifying checkouts, and submit `experiment_report.json`.
+The first resident `ExperimenterAgent` per backend studies the task's deployment and measurement
+setup and captures a `ForkSnapshot` for teammates; resident Experimenters receive per-experiment
+resource leases from the shared pool, run assigned commands without modifying checkouts, and
+submit `experiment_report.json` (returning released units automatically to the shared pool).
 """
 
 from pathlib import Path
@@ -25,7 +26,6 @@ from fore_rsi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     ExperimentReport,
 )
-from fore_rsi.workflow_runtimes.task import TaskRevision
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import (
@@ -40,18 +40,14 @@ if TYPE_CHECKING:
 
 
 class ExperimenterAgent(BaseAgent):
-    """Execute assigned measurements concurrently in authorized resource shares and report outcomes.
+    """Execute assigned measurements under dynamic per-experiment leases and report outcomes.
 
     Session lifecycle managed by `ExperimentSubflow`:
         [first Experimenter]    `study_framework` --> `snapshot_fork_source` --> joins resident pool
-        [resident Experimenter] `choose_resources`
-            --> [loop: `run_experiment` | `check_experiments` | `reply_to_teammates`]
+        [resident Experimenter] [loop: `run_experiment` | `check_experiments` | `reply_to_teammates`]
     """
 
     role_name = "Experimenter"
-    resource_request_tools = ExpectedToolCalls(
-        step="set_experiment_resources", tools=frozenset({set_experiment_resources.__name__}),
-    )
     dispatch_tools = ExpectedToolCalls(
         step="run_experiment",
         tools=frozenset({track_experiment.__name__, submit_experiment_report.__name__}),
@@ -66,9 +62,8 @@ class ExperimenterAgent(BaseAgent):
     def __init__(
         self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: "DefaultWorkflow",
     ) -> None:
-        """Bind resource-claim, background-tracking, status-query, and report MCP tools to `self`."""
+        """Bind per-experiment lease, background-tracking, status-query, and report MCP tools to `self`."""
         self.workflow = workflow
-        self.choosing_for: TaskRevision | None = None
         self.allow_resource_changes = False
         self.turn_settled_ids: set[str] = set()
         tools = [
@@ -85,59 +80,29 @@ class ExperimenterAgent(BaseAgent):
             render_prompt(PROMPTS_DIR / "common/system.j2"),
             (
                 "You are the Experimenter. Keep each candidate checkout unchanged and measure only "
-                "the exploration items assigned to you within your held resources. When an experiment "
-                "runs beyond a brief command, launch it cleanly in the background with isolated devices, "
-                "ports, and log files, then call `track_experiment` so your turn ends immediately and "
-                "non-conflicting experiments can run in parallel. Use `list_experiments` to inspect "
-                "active runs and `submit_experiment_report` to publish verified results."
+                "the exploration items assigned to you within their leased resources. Resource units "
+                "live in a shared pool and are leased per experiment: claim additional free units "
+                "directly with `set_experiment_resources`, launch non-trivial runs in the background "
+                "with isolated devices, ports, and logs before calling `track_experiment` (`state='running'`), "
+                "or defer unstarted items with `track_experiment` (`state='waiting_for_capacity'`) when "
+                "active runs across the team occupy needed capacity. Use `list_experiments` to inspect "
+                "live leases and runs, and `submit_experiment_report` to publish verified results."
             ),
         ])
 
     # ------------------------------------------------------------------
-    # Seed study, resource selection, launch, and status-check turns
+    # Seed study, launch, status-check, and teammate-reply turns
     # ------------------------------------------------------------------
 
     async def study_framework(self, task_file: Path) -> None:
         """Study the task's build, deployment, and benchmark scripts before snapshotting for teammates.
 
-        Called once on the first resident Experimenter by `ExperimentSubflow.prepare_experiment_team`.
+        Called once on the first resident Experimenter per backend by `ExperimentSubflow.start_experimenter`.
         """
         prompt = render_prompt(PROMPTS_DIR / "experimenter/study_framework.j2", {
             "task_file": task_file,
         })
         await self.run_unstructured_turn(prompt, step="study_framework")
-
-    async def choose_resources(
-        self, allocation_revision: TaskRevision, *, queued_record: Path | None,
-    ) -> str | None:
-        """Claim this member's resource unit share for `allocation_revision`; return `None` or blocker text.
-
-        Called sequentially across resident Experimenters by `ExperimentSubflow.coordinate_resources`:
-            render `choose_resources.j2` (inventory + prior teammate claims + optional queued item)
-                --> `request_submission(set_experiment_resources)`
-                +-- submitted       --> return `None`
-                +-- missing/error   --> mark `FAILED` on transient error & return diagnostic blocker
-        """
-        team = self.workflow.experiments
-        self.choosing_for = allocation_revision
-        try:
-            prompt = render_prompt(PROMPTS_DIR / "experimenter/choose_resources.j2", {
-                "task_file": self.workflow.task.current_revision_file,
-                "inventory": team.resource_units,
-                "allocations": team.resource_assignments(),
-                "queued_record": queued_record,
-            })
-            submitted = await self.request_submission(
-                prompt,
-                self.resource_request_tools,
-                retry_prompt="Complete your choice using `set_experiment_resources`.",
-            )
-            return None if submitted else "No resource allocation was submitted."
-        except AgentTransientTurnError as error:
-            await self.set_state(AgentState.FAILED)
-            return f"Resource selection interrupted: {error}"
-        finally:
-            self.choosing_for = None
 
     async def run_experiment(self, exploration_item_id: str, resource_grant: str) -> str | None:
         """Start, defer, or complete `exploration_item_id`; return `None` when settled or failure text.
@@ -146,10 +111,10 @@ class ExperimenterAgent(BaseAgent):
 
         Execution and retry safety flow:
             [attempt 1: `run_experiment.j2`]
-                +-- quick run finished           --> `submit_experiment_report(exploration_id)`
-                +-- launched in background       --> `track_experiment(exploration_id, state="running", ...)`
-                +-- held resources currently full -> `track_experiment(exploration_id, state="waiting_for_capacity", ...)`
-                +-- target item still unsettled  --> retry prompt collects existing run/artifacts ONLY (never reruns!)
+                +-- quick run finished          --> `submit_experiment_report(exploration_id)`
+                +-- launched in background      --> `track_experiment(exploration_id, state="running", ...)`
+                +-- team capacity currently full -> `track_experiment(exploration_id, state="waiting_for_capacity", ...)`
+                +-- target item still unsettled --> retry prompt collects existing run/artifacts ONLY (never reruns!)
         """
         team = self.workflow.experiments
         self.turn_settled_ids = set()
@@ -166,7 +131,9 @@ class ExperimenterAgent(BaseAgent):
         )
         interrupted_run = team.interrupted_runs.get(exploration_item_id)
         resumed_interrupted = interrupted_run is not None
-        interrupted_note = interrupted_run.note if interrupted_run is not None and interrupted_run.note else None
+        interrupted_note = (
+            interrupted_run.note if interrupted_run is not None and interrupted_run.note else None
+        )
         current_prompt = render_prompt(PROMPTS_DIR / "experimenter/run_experiment.j2", {
             "task_file": self.workflow.task.current_revision_file,
             "exploration_item": exploration_item,
@@ -176,6 +143,9 @@ class ExperimenterAgent(BaseAgent):
             ),
             "report_path": report_path,
             "resource_grant": resource_grant,
+            "inventory": team.resource_units,
+            "leased_units": list(team.experiment_leases.get(exploration_item_id, ())),
+            "free_units": list(team.free_units()),
             "allocations": team.resource_assignments(),
             "active_experiments": team.describe_member_runs(self, exclude_id=exploration_item_id),
             "comparison_catalog": exploration_pool.comparison_catalog(),
@@ -191,8 +161,8 @@ class ExperimenterAgent(BaseAgent):
             f"Settle item {exploration_item_id} without starting or repeating commands: "
             f"if its job is actively running in the background, register it with "
             f"`{track_tool}(exploration_id={exploration_item_id!r}, state='running', note=..., pid=..., check_after_seconds=...)`; "
-            f"if you have not started it and your other active runs occupy the needed capacity, defer it with "
-            f"`{track_tool}(exploration_id={exploration_item_id!r}, state='waiting_for_capacity', note=...)`; "
+            f"if you have not started it and active runs across the team occupy the needed capacity, defer it with "
+            f"`{track_tool}(exploration_id={exploration_item_id!r}, state='waiting_for_capacity', required_units=..., note=...)`; "
             f"otherwise write or correct `{report_path}` from existing artifacts only and call "
             f"`{report_tool}(exploration_id={exploration_item_id!r})`. Set resources_released only if reuse is confirmed safe."
         )
@@ -236,14 +206,17 @@ class ExperimenterAgent(BaseAgent):
         due_runs = [entry for entry in all_runs if str(entry["exploration_id"]) in due_set]
         if not due_runs:
             return None
-        other_active_runs = [entry for entry in all_runs if str(entry["exploration_id"]) not in due_set]
+        other_active_runs = [
+            entry for entry in all_runs if str(entry["exploration_id"]) not in due_set
+        ]
         report_tool = submit_experiment_report.__name__
         track_tool = track_experiment.__name__
         current_prompt = render_prompt(PROMPTS_DIR / "experimenter/check_experiments.j2", {
             "task_file": self.workflow.task.current_revision_file,
             "due_runs": due_runs,
             "other_active_runs": other_active_runs,
-            "your_resources": list(team.member_resources.get(self) or ()),
+            "your_resources": list(team.member_leased_units(self)),
+            "free_units": list(team.free_units()),
             "allocations": team.resource_assignments(),
             "comparison_catalog": self.workflow.exploration_pool.comparison_catalog(),
             "tool": report_tool,
@@ -291,7 +264,9 @@ class ExperimenterAgent(BaseAgent):
                 if len(remaining) < previous_remaining:
                     attempts_used = 0
                 else:
-                    attempts_used += self.step_tool_calls.attempt_number if self.step_tool_calls else 1
+                    attempts_used += (
+                        self.step_tool_calls.attempt_number if self.step_tool_calls else 1
+                    )
                     if not submitted:
                         break
                 current_prompt = (
@@ -308,17 +283,18 @@ class ExperimenterAgent(BaseAgent):
         return "Experiment status-check attempts exhausted."
 
     async def reply_to_teammates(self) -> None:
-        """Answer unread peer messages and coordinate unit handoffs without starting a measurement.
+        """Answer unread peer messages and adjust active background-run leases if needed.
 
         Called by `ExperimentSubflow.handle_team_question` when `has_reply_request` is set.
         """
         self.allow_resource_changes = True
         try:
             await self.run_unstructured_turn(
-                "Answer the pending teammate questions using `send_team_message`. Do not start an experiment. "
-                "Coordinate resource changes with their owners; keep units pinned by your active background "
-                "runs, and record your own full set with `set_experiment_resources` before confirming a "
-                "release or using newly claimed units.",
+                "Answer pending teammate questions using `send_team_message`. Do not start a new experiment. "
+                "If one of your background runs holds an extra unit it no longer uses, verify its processes "
+                "are clear of that unit and shrink its lease with "
+                "`set_experiment_resources(resource_ids=..., exploration_id=..., reason=...)` so the unit "
+                "returns to the shared free pool.",
                 step="reply_to_teammates",
             )
         except AgentTransientTurnError:

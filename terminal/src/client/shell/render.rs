@@ -37,6 +37,7 @@ pub(super) fn render_mode_bar(
     mode: ClientShellMode,
     copy_mode: Option<&ClientCopyModeState>,
     endpoint_error: Option<&str>,
+    fore_rsi: bool,
     fore_rsi_stop_armed: bool,
     update_available: bool,
     keybinds: &LiveKeybindConfig,
@@ -47,6 +48,7 @@ pub(super) fn render_mode_bar(
     {
         return None;
     }
+    let is_zh = fore_rsi && sidebar_fore_rsi::ui_language_is_chinese();
 
     let bar = Rect::new(
         pane_area.x,
@@ -89,7 +91,7 @@ pub(super) fn render_mode_bar(
             .bg(palette.yellow)
             .add_modifier(Modifier::BOLD);
         let detach = prefix_rhs(&keybinds.keybinds.detach);
-        if sidebar_fore_rsi::ui_language_is_chinese() {
+        if is_zh {
             segments.extend([
                 (" 退出 ".to_owned(), stop_style),
                 (" 再按一次 ".to_owned(), base),
@@ -114,64 +116,119 @@ pub(super) fn render_mode_bar(
         }
     } else if let Some(error) = endpoint_error {
         segments.extend([
-            (" ERROR ".to_owned(), mode_style),
+            (
+                if is_zh { " 错误 " } else { " ERROR " }.to_owned(),
+                mode_style,
+            ),
             (format!(" {error}"), base),
         ]);
     } else {
         match mode {
             ClientShellMode::Prefix => {
-                segments.extend([
-                    (" PREFIX ".to_owned(), mode_style),
-                    (" ".to_owned(), base),
-                    ("esc".to_owned(), key),
-                    (" cancel  ".to_owned(), base),
-                    (prefix, key),
-                    (" send prefix  ".to_owned(), base),
-                    (prefix_rhs(&keybinds.keybinds.workspace_picker), key),
-                    (" workspace nav  ".to_owned(), base),
-                    (prefix_rhs(&keybinds.keybinds.help), key),
-                    (" keybinds".to_owned(), base),
-                ]);
+                if is_zh {
+                    segments.extend([
+                        (" 前缀 ".to_owned(), mode_style),
+                        (" ".to_owned(), base),
+                        ("esc".to_owned(), key),
+                        (" 取消  ".to_owned(), base),
+                        (prefix, key),
+                        (" 发送前缀  ".to_owned(), base),
+                        (prefix_rhs(&keybinds.keybinds.workspace_picker), key),
+                        (" 工作区导航  ".to_owned(), base),
+                        (prefix_rhs(&keybinds.keybinds.help), key),
+                        (" 快捷键".to_owned(), base),
+                    ]);
+                } else {
+                    segments.extend([
+                        (" PREFIX ".to_owned(), mode_style),
+                        (" ".to_owned(), base),
+                        ("esc".to_owned(), key),
+                        (" cancel  ".to_owned(), base),
+                        (prefix, key),
+                        (" send prefix  ".to_owned(), base),
+                        (prefix_rhs(&keybinds.keybinds.workspace_picker), key),
+                        (" workspace nav  ".to_owned(), base),
+                        (prefix_rhs(&keybinds.keybinds.help), key),
+                        (" keybinds".to_owned(), base),
+                    ]);
+                }
             }
             ClientShellMode::Navigate => {
-                segments.extend([
-                    (" NAVIGATE ".to_owned(), mode_style),
-                    (" esc back  ".to_owned(), base),
-                    ("↑/↓".to_owned(), key),
-                    (" workspace  ".to_owned(), base),
-                    ("tab".to_owned(), key),
-                    (" pane  ".to_owned(), base),
-                    (prefix_rhs(&keybinds.keybinds.help), key),
-                    (" keybinds".to_owned(), base),
-                ]);
+                if is_zh {
+                    segments.extend([
+                        (" 导航 ".to_owned(), mode_style),
+                        (" esc 返回  ".to_owned(), base),
+                        ("↑/↓".to_owned(), key),
+                        (" 工作区  ".to_owned(), base),
+                        ("tab".to_owned(), key),
+                        (" 窗格  ".to_owned(), base),
+                        (prefix_rhs(&keybinds.keybinds.help), key),
+                        (" 快捷键".to_owned(), base),
+                    ]);
+                } else {
+                    segments.extend([
+                        (" NAVIGATE ".to_owned(), mode_style),
+                        (" esc back  ".to_owned(), base),
+                        ("↑/↓".to_owned(), key),
+                        (" workspace  ".to_owned(), base),
+                        ("tab".to_owned(), key),
+                        (" pane  ".to_owned(), base),
+                        (prefix_rhs(&keybinds.keybinds.help), key),
+                        (" keybinds".to_owned(), base),
+                    ]);
+                }
             }
             ClientShellMode::Resize => {
-                segments.extend([
-                    (" RESIZE ".to_owned(), mode_style),
-                    ("  ".to_owned(), base),
-                    ("h/l".to_owned(), key),
-                    (" width  ".to_owned(), base),
-                    ("j/k".to_owned(), key),
-                    (" height  ".to_owned(), base),
-                    ("esc".to_owned(), key),
-                    (" done".to_owned(), base),
-                ]);
+                if is_zh {
+                    segments.extend([
+                        (" 缩放 ".to_owned(), mode_style),
+                        ("  ".to_owned(), base),
+                        ("h/l".to_owned(), key),
+                        (" 宽度  ".to_owned(), base),
+                        ("j/k".to_owned(), key),
+                        (" 高度  ".to_owned(), base),
+                        ("esc".to_owned(), key),
+                        (" 完成".to_owned(), base),
+                    ]);
+                } else {
+                    segments.extend([
+                        (" RESIZE ".to_owned(), mode_style),
+                        ("  ".to_owned(), base),
+                        ("h/l".to_owned(), key),
+                        (" width  ".to_owned(), base),
+                        ("j/k".to_owned(), key),
+                        (" height  ".to_owned(), base),
+                        ("esc".to_owned(), key),
+                        (" done".to_owned(), base),
+                    ]);
+                }
             }
             ClientShellMode::Copy => {
                 let copy_mode = copy_mode?;
+                let copy_badge = if is_zh { " 复制 " } else { " COPY " };
                 if let Some(prompt) = copy_mode.search_prompt.as_ref() {
                     let marker = match prompt.direction {
                         crate::api::schema::PaneCopySearchDirection::Forward => "/",
                         crate::api::schema::PaneCopySearchDirection::Backward => "?",
                     };
-                    buffer.set_stringn(bar.x, bar.y, " COPY ", usize::from(bar.width), mode_style);
+                    buffer.set_stringn(
+                        bar.x,
+                        bar.y,
+                        copy_badge,
+                        usize::from(bar.width),
+                        mode_style,
+                    );
                     let prefix = 8.min(bar.width);
                     if bar.width >= 8 {
                         buffer.set_string(bar.x + 7, bar.y, marker, key);
                     }
-                    let footer = "  enter search  esc cancel";
+                    let footer = if is_zh {
+                        "  enter 搜索  esc 取消"
+                    } else {
+                        "  enter search  esc cancel"
+                    };
                     let footer_width = if bar.width >= 50 {
-                        footer.len() as u16
+                        display_width(footer)
                     } else {
                         0
                     };
@@ -195,35 +252,46 @@ pub(super) fn render_mode_bar(
                     }
                     return Some(bar);
                 } else {
-                    let select = if copy_mode.selection.is_some() {
-                        "selecting"
-                    } else {
-                        "select"
+                    let select = match (copy_mode.selection.is_some(), is_zh) {
+                        (true, true) => "选择中",
+                        (false, true) => "选择",
+                        (true, false) => "selecting",
+                        (false, false) => "select",
                     };
                     let match_status = copy_mode
                         .search_current_global
                         .map(|current| format!(" {}/{}", current + 1, copy_mode.search_total))
                         .or_else(|| (!copy_mode.search_query.is_empty()).then(|| " 0/0".to_owned()))
                         .unwrap_or_default();
-                    let (exit_keys, exit_label) =
-                        if copy_mode.search_query.is_empty() && copy_mode.selection.is_none() {
-                            ("q/esc", " exit")
-                        } else {
-                            ("esc", " clear  q exit")
-                        };
+                    let (exit_keys, exit_label) = match (
+                        copy_mode.search_query.is_empty() && copy_mode.selection.is_none(),
+                        is_zh,
+                    ) {
+                        (true, true) => ("q/esc", " 退出"),
+                        (false, true) => ("esc", " 清除  q 退出"),
+                        (true, false) => ("q/esc", " exit"),
+                        (false, false) => ("esc", " clear  q exit"),
+                    };
                     segments.extend([
-                        (" COPY ".to_owned(), mode_style),
+                        (copy_badge.to_owned(), mode_style),
                         (" ".to_owned(), base),
                         ("h/j/k/l w/b/e { }".to_owned(), key),
-                        (" move  ".to_owned(), base),
+                        (if is_zh { " 移动  " } else { " move  " }.to_owned(), base),
                         ("/ ?".to_owned(), key),
-                        (" search  ".to_owned(), base),
+                        (if is_zh { " 搜索  " } else { " search  " }.to_owned(), base),
                         ("n/N".to_owned(), key),
-                        (format!(" repeat{match_status}  "), base),
+                        (
+                            if is_zh {
+                                format!(" 重复{match_status}  ")
+                            } else {
+                                format!(" repeat{match_status}  ")
+                            },
+                            base,
+                        ),
                         ("v/space".to_owned(), key),
                         (format!(" {select}  "), base),
                         ("y/enter".to_owned(), key),
-                        (" copy  ".to_owned(), base),
+                        (if is_zh { " 复制  " } else { " copy  " }.to_owned(), base),
                         (exit_keys.to_owned(), key),
                         (exit_label.to_owned(), base),
                     ]);
@@ -248,14 +316,15 @@ pub(super) fn render_mode_bar(
         );
     }
     if update_available && mode == ClientShellMode::Navigate {
-        let width = 13.min(bar.width);
+        let update_label = if is_zh { " 可更新" } else { " update ready" };
+        let width = display_width(update_label).min(bar.width);
         let area = Rect::new(bar.right().saturating_sub(width), bar.y, width, 1);
         buffer.set_style(area, Style::default().bg(palette.panel_bg));
         put_right_text(
             buffer,
             area,
             area.y,
-            " update ready",
+            update_label,
             Style::default()
                 .fg(palette.accent)
                 .bg(palette.panel_bg)
@@ -382,6 +451,9 @@ pub(super) fn render_shell(
         hits.agent_scrollbar = Rect::default();
         hits.agent_sort_toggle = Rect::default();
         hits.new_workspace = Rect::default();
+        hits.sidebar_detach = Rect::default();
+        hits.language_toggle = Rect::default();
+        hits.global_launcher = Rect::default();
         hits.machines.clear();
         hits.workspaces.clear();
         hits.agents.clear();

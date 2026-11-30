@@ -42,11 +42,10 @@ async def prepare_progress_runtime(session_name: str) -> Path | None:
     )
     session = json.loads(result.stdout)
     target = Path(session["session_dir"]) / "work-progress-pane.pyz"
-    if session["running"] and target.is_file():
-        return target
-
     origin = distribution("fore-rsi").read_text("direct_url.json")
     editable = origin and json.loads(origin).get("dir_info", {}).get("editable")
+    if session["running"] and target.is_file() and not editable:
+        return target
     # Switch out of the project working directory immediately so UI imports never probe cwd.
     bootstrap = "import os, sys\nos.chdir(os.path.dirname(sys.argv[0]))\n"
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

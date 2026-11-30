@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Antigravity CLI (`agy`) runtime adapter coordinating ACP sessions and Textual member panels."""
+"""Antigravity CLI (`agy`) runtime adapter coordinating ACP sessions and inline member panels."""
 
 import asyncio
 import json
@@ -11,7 +11,7 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
-from typing import Self
+from typing import ClassVar, Self
 from uuid import UUID, uuid4
 
 from starlette.requests import Request
@@ -35,26 +35,30 @@ from fore_rsi.config import AgentConfig
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.terminal import run_terminal
 
-from .acp import AgyConnection
+from .acp import AgyConnection, extract_user_request, format_tool_label
 from .native_fork import fork_conversation
+
+MAX_TRANSCRIPT_HISTORY_CHARS = 512 * 1024
 
 
 class AntigravityAgentRuntime(AgentRuntime):
-    """Own one native Antigravity ACP conversation (`AgyConnection`) and its attached `MemberPanel`.
+    """Own one native Antigravity ACP conversation (`AgyConnection`) and its attached inline panel.
 
     Antigravity runs its agent loop over stdio ACP (`agy acp --stdio --process-per-session`) owned
-    directly by the workflow host, while a lightweight Textual UI (`panel.py`) runs in the visible
-    terminal pane and attaches to `/panel` on `self.tool_mcp` to render live output and submit
-    manual operator messages or cancellations.
+    directly by the workflow host, while an inline terminal client (`panel.py`) runs in the visible
+    terminal pane on the primary screen buffer and attaches to `/panel` on `self.tool_mcp` to
+    stream full history + live output and submit manual operator messages or cancellations.
 
     Conversation, fork, and turn lifecycle:
         AgentRuntime.open_runtime():
             +-- fresh / resume --> open_conversation() --> bind `mcp-name` & `AgyConnection.open()`
+                                   --> [resumed & empty buffer] `load_native_transcript()`
             +-- fork_source    --> fork_from(seed):
                                    close `seed.connection` (releases single-writer lock)
                                    --> `fork_conversation()` in private PTY (`/fork`)
                                    --> persist child `.id` --> open_conversation()
-            --> launch `panel.py` in pane --> wait_for_dispatch_ready (`panel_connected`)
+            --> launch `panel.py` in pane --> `GET /panel` replays `transcript_history` + live queue
+            --> wait_for_dispatch_ready (`panel_connected`)
         send_message(mode) --> spawn `run_prompt()` in `workflow_turns`
             +-- "queue"        --> serialize on `ordinary_turn` lock
             +-- "steer"        --> bypass `ordinary_turn` when locked to steer active ACP turn
@@ -62,6 +66,7 @@ class AntigravityAgentRuntime(AgentRuntime):
     """
 
     harness_name = "agy"  # Canonical agent kind reported to the ForeRSI terminal server.
+    fork_locks: ClassVar[dict[str, asyncio.Lock]] = {}
 
     def __init__(
         self,
@@ -87,6 +92,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.server_name = ""
         self.conversation_id: str | None = None
         self.connection: AgyConnection | None = None
+        self.transcript_history: list[str] = []
+        self.transcript_history_chars = 0
         self.panel_output: asyncio.Queue[str | None] | None = None
         self.panel_connected = asyncio.Event()
         self.ordinary_turn = asyncio.Lock()
@@ -114,9 +121,9 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     @classmethod
     async def can_open_standby(cls, *, model: str | None = None) -> bool:
-        """Return non-interactively whether `agy` is installed, authenticated, and workspace-trusted."""
+        """Return non-interactively whether `agy` is installed and authenticated for standby."""
         executable = find_installed_cli("agy", cls.default_installed_path())
-        if executable is None or not cls.is_workspace_trusted(Path.cwd()):
+        if executable is None:
             return False
         try:
             if os.environ.get("AGY_ADC_AUTH", "").lower() == "true":
@@ -248,14 +255,18 @@ class AntigravityAgentRuntime(AgentRuntime):
     async def open_conversation(self) -> None:
         """Spawn an `AgyConnection`, create or load `self.conversation_id`, and save `<member>.id`.
 
-        Called by `AgentRuntime.open_runtime()` and at the end of `fork_from()`. Enforces a
-        90-second startup deadline on ACP initialization, session load, and model/effort selection.
+        Called by `AgentRuntime.open_runtime()`, `fork_from()`, and `capture_fork_snapshot()`.
+        Suppresses ACP replay when `self.transcript_history` is already populated, and falls back
+        to `load_native_transcript()` when resuming or forking an existing conversation whose ACP
+        `load_session` handshake did not emit prior turns.
         """
         if not self.server_name:
             self.server_name = self.ensure_mcp_server_name()
         record = self.get_agent_file_path(".id")
+        had_existing_conversation = self.conversation_id is not None or record.is_file()
         if record.is_file():
             self.conversation_id = str(UUID(record.read_text(encoding="utf-8").strip()))
+        suppress_load_replay = bool(self.transcript_history)
         connection = self.connection = AgyConnection(self.display)
         server = {"name": self.server_name, **self.tool_stdio_server()}
         executable = await self.ensure_installed()
@@ -271,11 +282,14 @@ class AntigravityAgentRuntime(AgentRuntime):
                     model=self.agent_config.model,
                     effort=self.agent_config.effort,
                     additional_directories=[self.workflow_directory.resolve()],
+                    suppress_load_replay=suppress_load_replay,
                 )
         except TimeoutError as error:
             raise RuntimeError("Timed out opening the Antigravity ACP conversation.") from error
         self.conversation_id = str(UUID(session_id))
         write_private_text(record, self.conversation_id + "\n")
+        if had_existing_conversation and not self.transcript_history:
+            self.load_native_transcript()
 
     async def capture_fork_snapshot(self) -> RuntimeForkSource:
         """Fork this settled Antigravity conversation into an immutable snapshot UUID and reconnect ACP."""
@@ -325,12 +339,14 @@ class AntigravityAgentRuntime(AgentRuntime):
             )
         if isinstance(seed, RuntimeForkSource):
             parent_id = str(UUID(seed.identifier))
-            self.conversation_id = await fork_conversation(
-                await self.ensure_installed(),
-                parent_id,
-                working_directory=Path.cwd(),
-                environment=self.agy_environment(),
-            )
+            lock = self.fork_locks.setdefault(parent_id, asyncio.Lock())
+            async with lock:
+                self.conversation_id = await fork_conversation(
+                    await self.ensure_installed(),
+                    parent_id,
+                    working_directory=Path.cwd(),
+                    environment=self.agy_environment(),
+                )
         else:
             if self.harness_directory != seed.harness_directory:
                 raise ValueError("An Antigravity fork must belong to the same workflow.")
@@ -358,7 +374,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         system_prompt: str | None = None,
     ) -> list[str]:
         """Return the Python command launching `antigravity.panel` against `.mcp-url`."""
-        return [
+        command = [
             sys.executable,
             "-I",
             "-m",
@@ -366,9 +382,14 @@ class AntigravityAgentRuntime(AgentRuntime):
             str(self.get_agent_file_path(".mcp-url")),
             self.session_display_name,
         ]
+        if self.agent_config.model:
+            command.extend(["--model", self.agent_config.model])
+        if self.agent_config.effort:
+            command.extend(["--effort", self.agent_config.effort])
+        return command
 
     async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:
-        """Wait up to 30 seconds for `MemberPanel` to connect to `GET /panel` before first dispatch."""
+        """Wait up to 30 seconds for `panel.py` to connect to `GET /panel` before first dispatch."""
         async with asyncio.timeout(30):
             await self.panel_connected.wait()
 
@@ -412,54 +433,42 @@ class AntigravityAgentRuntime(AgentRuntime):
                     self.workflow_turns.remove(task)
 
     async def stop_agent_runtime(self, *, fast: bool = False) -> None:
-        """Detach and send EOF to `MemberPanel`, wait for pane stop, then close `self.connection`."""
+        """Send EOF to the member panel, close `self.connection`, and wait for pane exit."""
         try:
             queue, self.panel_output = self.panel_output, None
             self.panel_connected.clear()
             if queue is not None:
                 queue.put_nowait(None)
-                if self.terminal_id is not None:
-                    timeout_ms = "1500" if fast else "30000"
-                    try:
-                        await run_terminal(
-                            [
-                                "agent",
-                                "wait",
-                                self.terminal_id,
-                                "--until-stopped",
-                                "--timeout",
-                                timeout_ms,
-                            ],
-                            self.terminal_session_name,
-                            capture_output=True,
-                        )
-                    except subprocess.CalledProcessError:
-                        if not fast:
-                            raise
-                        try:
-                            await run_terminal(
-                                [
-                                    "pane",
-                                    "remove",
-                                    "--key",
-                                    self.pane_key,
-                                    "--terminal-id",
-                                    self.terminal_id,
-                                ],
-                                self.terminal_session_name,
-                                capture_output=True,
-                            )
-                        except subprocess.CalledProcessError:
-                            pass
         finally:
             await self.close_connection()
+        if self.terminal_id is not None:
+            timeout_ms = "1500" if fast else "30000"
+            try:
+                await run_terminal(
+                    [
+                        "agent",
+                        "wait",
+                        self.terminal_id,
+                        "--until-stopped",
+                        "--timeout",
+                        timeout_ms,
+                    ],
+                    self.terminal_session_name,
+                    capture_output=True,
+                )
+            except subprocess.CalledProcessError:
+                if not fast:
+                    raise
 
-    def has_saved_conversation(self) -> bool:
+    @classmethod
+    def has_saved_member(
+        cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
+    ) -> bool:
         """Return whether this Antigravity member already owns a persisted `<member>.id` UUID."""
-        return self.get_agent_file_path(".id").is_file()
+        return cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".id").is_file()
 
     async def is_healthy(self) -> bool:
-        """Return whether the ACP subprocess, `MemberPanel` stream, and terminal pane are live."""
+        """Return whether the ACP subprocess, panel stream, and terminal pane are live."""
         return (
             self.connection is not None
             and self.connection.is_running()
@@ -507,11 +516,12 @@ class AntigravityAgentRuntime(AgentRuntime):
     # -------------------------------------------------------------------------
 
     async def open_panel(self, request: Request) -> Response:
-        """Stream live NDJSON transcript chunks to the attached `MemberPanel` (`GET /panel`).
+        """Stream buffered history + live NDJSON transcript chunks to `panel.py` (`GET /panel`).
 
-        Emits an initial `""` heartbeat line so `MemberPanel` immediately confirms connection and
-        reports the pane ready to the terminal server; terminates cleanly when `None` is enqueued
-        and clears panel state in `finally` only if this `queue` is still the active stream.
+        Snapshots `self.transcript_history` synchronously before binding `self.panel_output` so no
+        concurrent `display()` chunk can be dropped or duplicated between initial history and live
+        streaming. Terminates cleanly when `None` is enqueued and clears panel state in `finally`
+        only if this `queue` is still the active stream.
         """
         if (
             self.connection is None
@@ -520,12 +530,19 @@ class AntigravityAgentRuntime(AgentRuntime):
         ):
             return Response(status_code=409)
         queue: asyncio.Queue[str | None] = asyncio.Queue()
+        initial = "".join(self.transcript_history)
         self.panel_output = queue
         self.panel_connected.set()
 
+        headers: dict[str, str] = {}
+        if self.agent_config.model and self.agent_config.model.isascii():
+            headers["x-fore-rsi-model"] = self.agent_config.model
+        if self.agent_config.effort and self.agent_config.effort.isascii():
+            headers["x-fore-rsi-effort"] = self.agent_config.effort
+
         async def events() -> AsyncIterator[str]:
             try:
-                yield '""\n'
+                yield json.dumps(initial) + "\n"
                 while True:
                     text = await queue.get()
                     yield json.dumps(text) + "\n"
@@ -536,10 +553,10 @@ class AntigravityAgentRuntime(AgentRuntime):
                     self.panel_output = None
                     self.panel_connected.clear()
 
-        return StreamingResponse(events(), media_type="application/x-ndjson")
+        return StreamingResponse(events(), media_type="application/x-ndjson", headers=headers)
 
     async def panel_input(self, request: Request) -> Response:
-        """Handle operator message submissions or turn cancellations from `MemberPanel` (`POST /panel`)."""
+        """Handle operator message submissions or turn cancellations from `panel.py` (`POST /panel`)."""
         if self.connection is None or not self.panel_connected.is_set():
             return Response("This conversation is not accepting input.", status_code=409)
         data = await request.json()
@@ -592,9 +609,34 @@ class AntigravityAgentRuntime(AgentRuntime):
                         self.compacting = False
 
     def display(self, text: str) -> None:
-        """Push live text output to `self.panel_output` when `MemberPanel` is attached."""
+        """Append `text` to bounded `transcript_history` and stream it to `panel_output` if live."""
+        if not text:
+            return
+        if len(text) >= MAX_TRANSCRIPT_HISTORY_CHARS:
+            text = text[-MAX_TRANSCRIPT_HISTORY_CHARS:]
+            self.transcript_history.clear()
+            self.transcript_history_chars = 0
+        self.transcript_history.append(text)
+        self.transcript_history_chars += len(text)
+        while (
+            len(self.transcript_history) > 1
+            and self.transcript_history_chars > MAX_TRANSCRIPT_HISTORY_CHARS
+        ):
+            removed = self.transcript_history.pop(0)
+            self.transcript_history_chars -= len(removed)
         if self.panel_output is not None:
             self.panel_output.put_nowait(text)
+
+    def load_native_transcript(self) -> None:
+        """Seed `self.transcript_history` from Antigravity's on-disk `transcript.jsonl` log.
+
+        Called by `open_conversation()` when resuming or forking an existing conversation if ACP
+        `load_session` did not replay prior messages.
+        """
+        if self.conversation_id is None:
+            return
+        if text := format_native_transcript(self.conversation_id, server_name=self.server_name):
+            self.display(text)
 
     async def close_connection(self) -> None:
         """Close `self.connection` and cancel/reap all in-flight `workflow_turns` and `operator_turn`."""
@@ -614,15 +656,22 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.workflow_turns.clear()
 
     def ensure_mcp_server_name(self) -> str:
-        """Allocate or read one workflow-wide MCP server identifier (`fore_rsi_<uuid>`).
+        """Allocate or read one compact workflow-wide MCP server identifier (`frsi_<6hex>`).
 
-        Sharing the same server name across seeds and forked children ensures tool names preserved
-        in forked conversation history continue matching `AgyConnection.request_permission`.
+        Gemini / Antigravity caps declared function names (`mcp_<server>_<tool>`) at 64 characters;
+        keeping `<server>` to 11 characters leaves 48 characters for workflow tool names while
+        still scoping auto-approval in `AgyConnection.request_permission` to this workflow.
         """
         name_file = self.harness_directory / "mcp-name"
         if name_file.is_file():
-            return name_file.read_text(encoding="utf-8").strip()
-        name = f"fore_rsi_{uuid4().hex}"
+            existing = name_file.read_text(encoding="utf-8").strip()
+            if len(existing) <= 16:
+                return existing
+            suffix = existing.removeprefix("fore_rsi_")[:6] or uuid4().hex[:6]
+            migrated = f"frsi_{suffix}"
+            write_private_text(name_file, migrated + "\n")
+            return migrated
+        name = f"frsi_{uuid4().hex[:6]}"
         write_private_text(name_file, name + "\n")
         return name
 
@@ -651,7 +700,12 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     @staticmethod
     def is_workspace_trusted(working_directory: Path) -> bool:
-        """Return whether `working_directory` is covered by `trustedWorkspaces` in `settings.json`."""
+        """Return whether `working_directory` itself is listed in `trustedWorkspaces` in `settings.json`.
+
+        Antigravity's TUI (`agy --conversation` used during `/fork`) gates startup on exact folder
+        membership in `trustedWorkspaces`; `allowNonWorkspaceAccess` and parent-folder entries do
+        not bypass its startup folder-trust prompt.
+        """
         settings_path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
         if not settings_path.is_file():
             return False
@@ -659,8 +713,6 @@ class AntigravityAgentRuntime(AgentRuntime):
             settings = json.loads(settings_path.read_bytes())
         except (OSError, json.JSONDecodeError):
             return False
-        if settings.get("allowNonWorkspaceAccess") is True:
-            return True
         raw_trusted = settings.get("trustedWorkspaces")
         if isinstance(raw_trusted, dict):
             entries = [path for path, allowed in raw_trusted.items() if allowed]
@@ -670,7 +722,74 @@ class AntigravityAgentRuntime(AgentRuntime):
             return False
         resolved_cwd = working_directory.resolve()
         for entry in entries:
-            trusted_root = Path(entry).expanduser().resolve()
-            if resolved_cwd == trusted_root or resolved_cwd.is_relative_to(trusted_root):
+            if resolved_cwd == Path(entry).expanduser().resolve():
                 return True
         return False
+
+
+def format_native_transcript(conversation_id: str, *, server_name: str = "") -> str:
+    """Reconstruct chronological user prompts, tool bullets, and responses for `conversation_id`."""
+    native_root = Path.home() / ".gemini"
+    for store in ("antigravity-cli", "antigravity"):
+        transcript_path = (
+            native_root / store / "brain" / conversation_id / ".system_generated/logs/transcript.jsonl"
+        )
+        if not transcript_path.is_file():
+            continue
+        try:
+            raw_lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        parts: list[str] = []
+        for raw_line in raw_lines:
+            stripped_line = raw_line.strip()
+            if not stripped_line:
+                continue
+            try:
+                entry = json.loads(stripped_line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            entry_type = entry.get("type")
+            if entry_type == "USER_INPUT":
+                raw_content = entry.get("content")
+                if isinstance(raw_content, str) and (prompt := extract_user_request(raw_content)):
+                    parts.append(f"\n> {prompt}\n")
+            elif entry_type == "PLANNER_RESPONSE":
+                tool_calls = entry.get("tool_calls")
+                if isinstance(tool_calls, list):
+                    for call in tool_calls:
+                        if not isinstance(call, dict):
+                            continue
+                        summary = ""
+                        args = call.get("args")
+                        if isinstance(args, dict):
+                            raw_summary = args.get("toolSummary")
+                            if isinstance(raw_summary, str):
+                                summary = decode_transcript_arg(raw_summary)
+                        if not summary:
+                            raw_name = call.get("name")
+                            if isinstance(raw_name, str) and raw_name.strip():
+                                summary = format_tool_label(raw_name, mcp_server_name=server_name)
+                        if summary:
+                            parts.append(f"\n  • {summary}\n")
+                raw_content = entry.get("content")
+                if isinstance(raw_content, str) and (content := raw_content.strip()):
+                    parts.append(f"\n{content}\n")
+        if parts:
+            return "".join(parts)
+    return ""
+
+
+def decode_transcript_arg(value: str) -> str:
+    """Unwrap a JSON-encoded string argument from `transcript.jsonl` `tool_calls[].args`."""
+    stripped = value.strip()
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        try:
+            decoded = json.loads(stripped)
+            if isinstance(decoded, str):
+                return decoded.strip()
+        except json.JSONDecodeError:
+            return stripped[1:-1].strip()
+    return stripped

@@ -8,7 +8,6 @@ publish = false
 description = "ForeRSI terminal runtime"
 license = "Apache-2.0"
 repository = "https://github.com/shiweijiezero/fore-rsi"
-homepage = "https://github.com/shiweijiezero/fore-rsi"
 keywords = ["terminal", "tui", "ai", "agents", "multiplexer"]
 categories = ["command-line-utilities"]
 include = [

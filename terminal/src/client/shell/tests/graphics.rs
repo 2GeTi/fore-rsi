@@ -339,6 +339,7 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
                 state.hits.global_launcher,
                 menu,
                 snapshot,
+                state.config.fore_rsi,
                 &state.config.palette,
             ),
             _ => render::render_client_overlay(
@@ -347,6 +348,7 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
                 snapshot,
                 &state.endpoints,
                 &state.active_endpoint_id,
+                state.config.fore_rsi,
                 &state.config.keybinds,
                 &state.config.palette,
             ),

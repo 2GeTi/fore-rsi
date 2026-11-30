@@ -101,13 +101,19 @@ class WatchdogAgent(BaseAgent):
 
     def conversation_records(self) -> dict[str, tuple[str, tuple[Path, ...]]]:
         """Index `{full_member_name: (state_label, transcript_file_paths)}` across active and retired groups."""
-        records = {}
+        records: dict[str, tuple[str, tuple[Path, ...]]] = {}
         for group in self.workflow.workgroups.values():
             for name, paths in group.retired_records.items():
-                records[name] = "retired", tuple(path for path in paths if path.is_file())
-            for member in group.agents.values():
-                records[member.get_full_name()] = (
-                    member.state.value,
-                    member.agent_runtime.conversation_files(),
+                prior_state, prior_paths = records.get(name, ("retired", ()))
+                merged = tuple(
+                    dict.fromkeys((*prior_paths, *(path for path in paths if path.is_file())))
                 )
+                records[name] = (prior_state, merged)
+            for member in group.agents.values():
+                name = member.get_full_name()
+                _, prior_paths = records.get(name, ("retired", ()))
+                merged = tuple(
+                    dict.fromkeys((*prior_paths, *member.agent_runtime.conversation_files()))
+                )
+                records[name] = (member.state.value, merged)
         return records

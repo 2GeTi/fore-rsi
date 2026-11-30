@@ -9,6 +9,7 @@ __pycache__/
 build/
 dist/
 .DS_Store
+.idea/
 
 # Ghostty uses these directories for build source, not build output.
 !/terminal/vendor/libghostty-vt/src/build/

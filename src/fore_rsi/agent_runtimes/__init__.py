@@ -9,9 +9,9 @@ from pkgutil import resolve_name
 
 from fore_rsi.agent_runtimes.base_runtime import AgentRuntime
 from fore_rsi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
-from fore_rsi.config import AgentConfig
+from fore_rsi.config import AgentConfig, CanonicalHarness
 
-AGENT_ENTRY_POINTS = {
+AGENT_ENTRY_POINTS: dict[CanonicalHarness, str] = {
     "pi": "fore_rsi.agent_runtimes.pi:PiAgentRuntime",
     "codex": "fore_rsi.agent_runtimes.codex:CodexAgentRuntime",
     "claude": "fore_rsi.agent_runtimes.claude_code:ClaudeCodeAgentRuntime",
@@ -23,9 +23,20 @@ __all__ = [
     "AgentRuntime",
     "AgentTool",
     "ToolMcpHost",
+    "canonical_harness_name",
     "create_agent_runtime",
+    "find_saved_member_harnesses",
     "get_agent_runtime_class",
 ]
+
+
+def canonical_harness_name(harness_name: str) -> CanonicalHarness:
+    """Normalize `harness_name` (`"agy"` -> `"antigravity"`) and validate against registered backends."""
+    canonical = "antigravity" if harness_name == "agy" else harness_name
+    if canonical not in AGENT_ENTRY_POINTS:
+        available = ", ".join(AGENT_ENTRY_POINTS)
+        raise ValueError(f"Unknown harness {harness_name!r}. Available harnesses: {available}.")
+    return canonical  # type: ignore[return-value]
 
 
 def create_agent_runtime(
@@ -61,9 +72,24 @@ def get_agent_runtime_class(harness_name: str) -> type[AgentRuntime]:
     authentication checks in `sessions.host`, and storage teardown in `WorkflowRunner`. Accepts
     `"agy"` as an alias for `"antigravity"` to match the terminal's canonical agent kind.
     """
-    canonical_name = "antigravity" if harness_name == "agy" else harness_name
-    entry_point = AGENT_ENTRY_POINTS.get(canonical_name)
-    if entry_point is None:
-        available = ", ".join(AGENT_ENTRY_POINTS)
-        raise ValueError(f"Unknown harness {harness_name!r}. Available harnesses: {available}.")
-    return resolve_name(entry_point)
+    canonical_name = canonical_harness_name(harness_name)
+    return resolve_name(AGENT_ENTRY_POINTS[canonical_name])
+
+
+def find_saved_member_harnesses(
+    workflow_directory: Path, workgroup_name: str, agent_name: str,
+) -> tuple[CanonicalHarness, ...]:
+    """Return canonical harness names holding a saved conversation for `(workgroup_name, agent_name)`, newest first."""
+    harnesses_root = workflow_directory / "harnesses"
+    if not harnesses_root.is_dir():
+        return ()
+    found: list[tuple[float, CanonicalHarness]] = []
+    for harness_key in AGENT_ENTRY_POINTS:
+        runtime_class = get_agent_runtime_class(harness_key)
+        if (harnesses_root / runtime_class.harness_name).is_dir() and runtime_class.has_saved_member(
+            workflow_directory, workgroup_name, agent_name
+        ):
+            mtime = runtime_class.saved_member_mtime(workflow_directory, workgroup_name, agent_name)
+            found.append((mtime, harness_key))
+    found.sort(key=lambda item: item[0], reverse=True)
+    return tuple(harness_key for _, harness_key in found)

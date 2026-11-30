@@ -13,7 +13,12 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from fore_rsi.agent_runtimes.tool_mcp import AgentTool, register_agent_tool
-    from fore_rsi.config import AgentConfig, ReasoningEffort, WorkflowConfig
+    from fore_rsi.config import (
+        AgentConfig,
+        AgentHarness,
+        ReasoningEffort,
+        WorkflowConfig,
+    )
     from fore_rsi.rsi_workflows.default.workflow import DefaultWorkflow
     from fore_rsi.workflow_runtimes.agent_scheduler import (
         AgentAllocation,
@@ -34,6 +39,7 @@ if TYPE_CHECKING:
 _EXPORTS = {
     "AgentAllocation": "fore_rsi.workflow_runtimes.agent_scheduler:AgentAllocation",
     "AgentConfig": "fore_rsi.config:AgentConfig",
+    "AgentHarness": "fore_rsi.config:AgentHarness",
     "AgentScheduler": "fore_rsi.workflow_runtimes.agent_scheduler:AgentScheduler",
     "AgentState": "fore_rsi.workflow_runtimes.base_agent:AgentState",
     "AgentTool": "fore_rsi.agent_runtimes.tool_mcp:AgentTool",
@@ -55,6 +61,7 @@ _EXPORTS = {
 __all__ = [
     "AgentAllocation",
     "AgentConfig",
+    "AgentHarness",
     "AgentScheduler",
     "AgentState",
     "AgentTool",

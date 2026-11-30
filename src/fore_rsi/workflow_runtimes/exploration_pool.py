@@ -26,10 +26,11 @@ from textwrap import indent
 from typing import Literal
 from urllib.parse import quote
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError
 
 from fore_rsi.reporting import (
     ComparisonKey,
+    comparable_groups,
     comparison_baseline,
     group_measurements,
 )
@@ -37,6 +38,7 @@ from fore_rsi.utils.paths import write_private_text
 from fore_rsi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     ExperimentMetricResult,
+    ExperimentTier,
     MetricTarget,
 )
 from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
@@ -80,6 +82,17 @@ class ExplorationSubmission(BaseModel):
         default_factory=list,
         description="Commands for the Experimenter, in execution order.",
     )
+    experiment_tier: ExperimentTier = Field(
+        default="full",
+        description=(
+            "Experiment scope: 'micro' (isolated component/kernel check), "
+            "'probe' (single decisive end-to-end slice), or 'full' (complete target acceptance)."
+        ),
+    )
+    required_units: PositiveInt = Field(
+        default=1,
+        description="Number of units from experiment_resources.units required concurrently by experiment_commands.",
+    )
     target_metrics: list[MetricTarget] = Field(
         default_factory=list,
         description="Canonical (condition, metric, unit, direction) targets declared for comparable runs.",
@@ -106,6 +119,10 @@ class ExplorationItem(ExplorationSubmission):
         description="Why the workflow stopped this branch early, independent of the item's status.",
     )
     cleanup_pending: bool = False
+    prior_experiment_tiers: list[ExperimentTier] = Field(
+        default_factory=list,
+        description="Completed screening experiment tiers archived on this item before its current stage.",
+    )
     experiment_result: RequiredText | None = Field(
         default=None, description="The Experimenter's report for this command sequence."
     )
@@ -213,11 +230,13 @@ class ExplorationPool:
                 """INSERT INTO explorations
                    (exploration_id, task_revision_number, name, description, status, branch_stop_reason,
                     cleanup_pending, parent_exploration_ids, code_workspace_path, experiment_commands,
-                    target_metrics, experiment_result, experiment_summary, measurements, analysis_summary,
+                    experiment_tier, prior_experiment_tiers, required_units, target_metrics,
+                    experiment_result, experiment_summary, measurements, analysis_summary,
                     adopted_conditions)
                    VALUES (:exploration_id, :task_revision_number, :name, :description, :status, :branch_stop_reason,
                            :cleanup_pending, :parent_exploration_ids, :code_workspace_path, :experiment_commands,
-                           :target_metrics, :experiment_result, :experiment_summary, :measurements, :analysis_summary,
+                           :experiment_tier, :prior_experiment_tiers, :required_units, :target_metrics,
+                           :experiment_result, :experiment_summary, :measurements, :analysis_summary,
                            :adopted_conditions)""",
                 row_values(item),
             )
@@ -291,9 +310,11 @@ class ExplorationPool:
                    branch_stop_reason=:branch_stop_reason, cleanup_pending=:cleanup_pending,
                    task_revision_number=:task_revision_number, parent_exploration_ids=:parent_exploration_ids,
                    code_workspace_path=:code_workspace_path, experiment_commands=:experiment_commands,
-                   target_metrics=:target_metrics, experiment_result=:experiment_result,
-                   experiment_summary=:experiment_summary, measurements=:measurements,
-                   analysis_summary=:analysis_summary, adopted_conditions=:adopted_conditions
+                   experiment_tier=:experiment_tier, prior_experiment_tiers=:prior_experiment_tiers,
+                   required_units=:required_units, target_metrics=:target_metrics,
+                   experiment_result=:experiment_result, experiment_summary=:experiment_summary,
+                   measurements=:measurements, analysis_summary=:analysis_summary,
+                   adopted_conditions=:adopted_conditions
                    WHERE exploration_id=:exploration_id""",
                 row_values(updated),
             )
@@ -367,6 +388,7 @@ class ExplorationPool:
         *,
         experiment_commands: list[str],
         record_entry: str,
+        required_units: int | None = None,
         target_metrics: list[MetricTarget] | None = None,
     ) -> ExplorationItem:
         """Archive a failed root item's `experiment_report.json` and reset its state for a command retry.
@@ -395,12 +417,15 @@ class ExplorationPool:
             changes: dict[str, object] = {
                 "status": "exploring",
                 "experiment_commands": experiment_commands,
+                "experiment_tier": "full",
                 "experiment_result": None,
                 "experiment_summary": None,
                 "measurements": [],
                 "analysis_summary": None,
                 "adopted_conditions": [],
             }
+            if required_units is not None:
+                changes["required_units"] = required_units
             if target_metrics is not None:
                 changes["target_metrics"] = target_metrics
             updated = ExplorationItem.model_validate(
@@ -411,9 +436,11 @@ class ExplorationPool:
                    branch_stop_reason=:branch_stop_reason, cleanup_pending=:cleanup_pending,
                    task_revision_number=:task_revision_number, parent_exploration_ids=:parent_exploration_ids,
                    code_workspace_path=:code_workspace_path, experiment_commands=:experiment_commands,
-                   target_metrics=:target_metrics, experiment_result=:experiment_result,
-                   experiment_summary=:experiment_summary, measurements=:measurements,
-                   analysis_summary=:analysis_summary, adopted_conditions=:adopted_conditions
+                   experiment_tier=:experiment_tier, prior_experiment_tiers=:prior_experiment_tiers,
+                   required_units=:required_units, target_metrics=:target_metrics,
+                   experiment_result=:experiment_result, experiment_summary=:experiment_summary,
+                   measurements=:measurements, analysis_summary=:analysis_summary,
+                   adopted_conditions=:adopted_conditions
                    WHERE exploration_id=:exploration_id""",
                 row_values(updated),
             )
@@ -440,6 +467,111 @@ class ExplorationPool:
                 )
         return updated
 
+    def advance_experiment_stage(self, exploration_id: str) -> ExplorationItem:
+        """Archive a completed screening stage (`micro` or `probe`) and reopen `exploration_id` for escalation.
+
+        Called by `ExplorationSubflow.conclude_item` when `action == "advance_experiment"` so a
+        promising candidate promotes in place (`micro -> probe -> full`) on the same lineage node
+        without paying extra direction-proposal rounds or creating duplicate DAG nodes.
+
+        Write flow (atomic across SQLite and item files):
+            BEGIN IMMEDIATE --> verify candidate item, `not cleanup_pending`, unfinalized, & non-`full` report
+                --> append `experiment_tier` to `prior_experiment_tiers` & reset active report fields
+                --> rename `experiment_report.json` to `experiment_report.stage-<k>-<tier>.json`
+                --> rewrite `progress.md` & append stage archive note to `exploration_record.md`
+                --> COMMIT --> fire `on_update`
+        """
+        with self.write_transaction() as (database, undo):
+            item = self.fetch_item(database, exploration_id)
+            if item.cleanup_pending:
+                raise ValueError(
+                    "Confirm resource cleanup before escalating this exploration to a higher tier."
+                )
+            if item.status in ("mature", "retired"):
+                raise ValueError(
+                    f"Cannot escalate finalized exploration {exploration_id!r} (status={item.status!r})."
+                )
+            if not item.parent_exploration_ids:
+                raise ValueError(
+                    "Root baseline item cannot escalate experiment tiers; use prepare_experiment_retry instead."
+                )
+            if item.experiment_result is None:
+                raise ValueError(
+                    f"Exploration {exploration_id!r} has no completed stage report to archive before escalating."
+                )
+            if item.experiment_tier == "full":
+                raise ValueError(
+                    f"Exploration {exploration_id!r} already ran at 'full' tier; conclude it instead of escalating."
+                )
+
+            prior_tier = item.experiment_tier
+            stage_number = len(item.prior_experiment_tiers) + 1
+            next_tier: ExperimentTier = "probe" if prior_tier == "micro" else "full"
+            changes: dict[str, object] = {
+                "status": "exploring",
+                "experiment_commands": [],
+                "experiment_tier": next_tier,
+                "prior_experiment_tiers": [*item.prior_experiment_tiers, prior_tier],
+                "experiment_result": None,
+                "experiment_summary": None,
+                "measurements": [],
+                "analysis_summary": None,
+                "adopted_conditions": [],
+            }
+            updated = ExplorationItem.model_validate(
+                {**item.model_dump(), **changes, "exploration_id": exploration_id}
+            )
+            database.execute(
+                """UPDATE explorations SET name=:name, description=:description, status=:status,
+                   branch_stop_reason=:branch_stop_reason, cleanup_pending=:cleanup_pending,
+                   task_revision_number=:task_revision_number, parent_exploration_ids=:parent_exploration_ids,
+                   code_workspace_path=:code_workspace_path, experiment_commands=:experiment_commands,
+                   experiment_tier=:experiment_tier, prior_experiment_tiers=:prior_experiment_tiers,
+                   required_units=:required_units, target_metrics=:target_metrics,
+                   experiment_result=:experiment_result, experiment_summary=:experiment_summary,
+                   measurements=:measurements, analysis_summary=:analysis_summary,
+                   adopted_conditions=:adopted_conditions
+                   WHERE exploration_id=:exploration_id""",
+                row_values(updated),
+            )
+
+            directory = self.item_directory(exploration_id, updated.name)
+            report_file = directory / EXPERIMENT_REPORT_FILENAME
+            archived_name: str | None = None
+            if report_file.exists():
+                stem = f"experiment_report.stage-{stage_number}-{prior_tier}"
+                archived = directory / f"{stem}.json"
+                suffix = 2
+                while archived.exists():
+                    archived = directory / f"{stem}-{suffix}.json"
+                    suffix += 1
+                report_file.rename(archived)
+                undo.callback(archived.rename, report_file)
+                archived_name = archived.name
+
+            archive_summary = item.experiment_summary or "Completed screening stage"
+            archive_lines = [
+                f"\n**Archived stage {stage_number} (`{prior_tier}`) summary:** {archive_summary}"
+            ]
+            if archived_name is not None:
+                archive_lines.append(f"- Archived report: `{archived_name}`")
+            for measurement in item.measurements:
+                value = "No value" if measurement.value is None else str(measurement.value)
+                archive_lines.append(
+                    f"- `{measurement.condition} / {measurement.metric}`: "
+                    f"{value} {measurement.unit} ({measurement.status})"
+                )
+            self.append_record_file(
+                directory / EXPLORATION_RECORD_FILENAME, "\n".join(archive_lines) + "\n", undo
+            )
+
+            progress = directory / PROGRESS_FILENAME
+            before, after = progress_markdown(item), progress_markdown(updated)
+            if before != after:
+                write_private_text(progress, after)
+                undo.callback(write_private_text, progress, before)
+        return updated
+
     def comparison_catalog(self) -> list[dict[str, object]]:
         """Return canonical comparison keys across declared `target_metrics` and observed measurements.
 
@@ -450,15 +582,18 @@ class ExplorationPool:
         if not items:
             return []
         baseline_index, grouped = group_measurements(items)
+        comparable = comparable_groups(items, grouped)
         ordered_keys: list[ComparisonKey] = []
         seen: set[ComparisonKey] = set()
         for item in items:
+            if item.status == "rejected" or item.experiment_tier != "full":
+                continue
             for target in item.target_metrics:
                 key = target.comparison_key()
                 if key not in seen:
                     seen.add(key)
                     ordered_keys.append(key)
-        for key in grouped:
+        for key in comparable:
             if key not in seen:
                 seen.add(key)
                 ordered_keys.append(key)
@@ -669,6 +804,9 @@ class ExplorationPool:
             progress_columns = {
                 "branch_stop_reason": "TEXT",
                 "cleanup_pending": "INTEGER NOT NULL DEFAULT 0",
+                "experiment_tier": "TEXT NOT NULL DEFAULT 'full'",
+                "prior_experiment_tiers": "TEXT NOT NULL DEFAULT '[]'",
+                "required_units": "INTEGER NOT NULL DEFAULT 1",
                 "target_metrics": "TEXT NOT NULL DEFAULT '[]'",
                 "experiment_summary": "TEXT",
                 "measurements": "TEXT NOT NULL DEFAULT '[]'",
@@ -772,12 +910,20 @@ def progress_markdown(item: ExplorationItem) -> str:
     """Render `item`'s human-readable `progress.md` summary placed alongside `exploration_record.md`."""
     parents = ", ".join(f"#{parent}" for parent in item.parent_exploration_ids) or "None"
     checkout = f"`{item.code_workspace_path}`" if item.code_workspace_path else "Not assigned"
+    tier_line = ""
+    if item.experiment_commands or item.experiment_result or item.prior_experiment_tiers:
+        prior = (
+            f" (prior: {' -> '.join(item.prior_experiment_tiers)})"
+            if item.prior_experiment_tiers
+            else ""
+        )
+        tier_line = f"- Experiment tier: `{item.experiment_tier}`{prior}\n"
     summary = f"- Experiment: {item.experiment_summary}\n" if item.experiment_summary else ""
     status = "blocked" if item.cleanup_pending else item.status
     header = (
         f"# Exploration {item.exploration_id}: {item.name}\n\n{item.description}\n\n"
-        f"- Status: `{status}`\n- Task revision: {item.task_revision_number}\n"
-        f"- Parents: {parents}\n- Recorded checkout: {checkout}\n{summary}\n"
+        f"- Status: `{status}`\n"
+        f"- Parents: {parents}\n- Recorded checkout: {checkout}\n{tier_line}{summary}\n"
         f"[Detailed exploration record]({EXPLORATION_RECORD_FILENAME})\n"
     )
     sections = [header]
@@ -827,6 +973,9 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         ),
         "code_workspace_path": item.code_workspace_path,
         "experiment_commands": json.dumps(item.experiment_commands, ensure_ascii=False),
+        "experiment_tier": item.experiment_tier,
+        "prior_experiment_tiers": json.dumps(item.prior_experiment_tiers, ensure_ascii=False),
+        "required_units": item.required_units,
         "target_metrics": json.dumps(
             [target.model_dump(mode="json") for target in item.target_metrics],
             ensure_ascii=False,
@@ -845,6 +994,7 @@ def item_from_row(row: sqlite3.Row) -> ExplorationItem:
     for key in (
         "parent_exploration_ids",
         "experiment_commands",
+        "prior_experiment_tiers",
         "target_metrics",
         "measurements",
         "adopted_conditions",
@@ -857,6 +1007,8 @@ def item_from_row(row: sqlite3.Row) -> ExplorationItem:
             measurement.setdefault("parents", [] if parent is None else [parent])
     if "cleanup_pending" in fields:
         fields["cleanup_pending"] = bool(fields["cleanup_pending"])
+    if fields.get("required_units") is None:
+        fields["required_units"] = 1
     return ExplorationItem.model_validate(fields)
 
 

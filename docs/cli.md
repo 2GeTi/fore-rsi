@@ -132,7 +132,7 @@ fore-rsi delete --session sglang-throughput
 | --- | --- | --- |
 | `--workflow NAME \| MODULE:CLASS` | `default` | Registered workflow name (`default` or an installed `fore_rsi.workflows` entry-point plugin) or Python `module:ClassName` import target resolved from the working directory or project root |
 | `--task PATH` | None | Markdown task file resolved relative to the current working directory and sent automatically to the entry agent at startup |
-| `--harness {pi,codex,claude,antigravity}` | `pi` | Native agent CLI runtime (`agy` is also accepted as an alias for `antigravity`) |
+| `--harness {pi,codex,claude,antigravity}` | `pi` | Default native agent CLI runtime for the entry agent and roles without an explicit `harness` allocation (`agy` is accepted as an alias for `antigravity`) |
 | `--model STR` | Backend default | Model identifier passed to the entry agent (such as the Coordinator in `default`) |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | Backend default | Reasoning effort level passed to the entry agent |
 | `--max-attempts INT` | `3` | Maximum attempts (minimum `1`, including the initial try) per required tool submission, direction proposal round, implementation review, or cumulative workgroup finish review |

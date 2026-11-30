@@ -21,35 +21,49 @@ pub(super) fn global_menu_item_has_badge(
 
 pub(super) fn global_menu_items(
     snapshot: &ClientShellSnapshot,
+    fore_rsi: bool,
 ) -> Vec<(&'static str, ClientGlobalMenuAction)> {
+    let is_zh = fore_rsi && super::render::sidebar_fore_rsi::ui_language_is_chinese();
     let mut items = vec![
         (
-            "settings",
+            if is_zh { "设置" } else { "settings" },
             ClientGlobalMenuAction::Binding(crate::input::KeybindAction::Settings),
         ),
         (
-            "keybinds",
+            if is_zh { "快捷键" } else { "keybinds" },
             ClientGlobalMenuAction::Binding(crate::input::KeybindAction::Help),
         ),
         (
-            "reload config",
+            if is_zh {
+                "重载配置"
+            } else {
+                "reload config"
+            },
             ClientGlobalMenuAction::Binding(crate::input::KeybindAction::ReloadConfig),
         ),
     ];
     if snapshot.update_available.is_some() || snapshot.latest_release_notes_available {
         items.push((
             if snapshot.update_available.is_some() {
-                "update ready"
+                if is_zh {
+                    "可更新"
+                } else {
+                    "update ready"
+                }
+            } else if is_zh {
+                "更新日志"
             } else {
                 "what's new"
             },
             ClientGlobalMenuAction::WhatsNew,
         ));
     }
-    items.push((
-        "detach",
-        ClientGlobalMenuAction::Binding(crate::input::KeybindAction::Detach),
-    ));
+    if !fore_rsi {
+        items.push((
+            "detach",
+            ClientGlobalMenuAction::Binding(crate::input::KeybindAction::Detach),
+        ));
+    }
     items
 }
 
@@ -65,10 +79,11 @@ impl ClientShellState {
     }
 
     pub(super) fn move_global_menu_selection(&mut self, delta: isize) {
+        let fore_rsi = self.config.fore_rsi;
         let item_count = self
             .snapshot
             .as_deref()
-            .map(global_menu_items)
+            .map(|snapshot| global_menu_items(snapshot, fore_rsi))
             .map_or(0, |items| items.len());
         let Some(ClientShellOverlay::GlobalMenu(menu)) = self.overlay.as_mut() else {
             return;
@@ -82,8 +97,9 @@ impl ClientShellState {
         index: usize,
         outcome: &mut ClientShellInput,
     ) {
+        let fore_rsi = self.config.fore_rsi;
         let Some(action) = self.snapshot.as_deref().and_then(|snapshot| {
-            global_menu_items(snapshot)
+            global_menu_items(snapshot, fore_rsi)
                 .get(index)
                 .map(|(_, action)| *action)
         }) else {
