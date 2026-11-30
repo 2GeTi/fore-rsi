@@ -13,7 +13,8 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Collection, Set as AbstractSet
+from collections.abc import Collection
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 
 from fore_rsi.agent_runtimes import find_saved_member_harnesses, get_agent_runtime_class
