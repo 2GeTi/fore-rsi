@@ -1838,6 +1838,37 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "Finished" in team_canvas_text
         ):
             raise AssertionError(f"Expected 3-zone `Agent team` tab without `Finished` or divider jump, got:\n{team_canvas_text}")
+        from fore_rsi.ui.tui.work_progress.agent_team_graph import (
+            AgentMemberSnapshot,
+            AgentTeamSnapshot,
+        )
+
+        saved_stop, saved_state, saved_snap = app.task_stop, app.workflow_state, app.team_snapshot
+        try:
+            app.task_stop = None
+            app.workflow_state = None
+            app.team_snapshot = AgentTeamSnapshot(
+                members=(
+                    AgentMemberSnapshot(
+                        "workgroup-1", "explorer-1", "Explorer", "running", step="exploration", item_id="1"
+                    ),
+                    AgentMemberSnapshot(
+                        "workgroup-2", "explorer-2", "Explorer", "running", step="select_direction"
+                    ),
+                )
+            )
+            app.team_graph.show_team(app.team_snapshot, live=True)
+            live_team_text = str(app.team_graph.canvas_surface.render())
+            prenode = app.details.active_prenode_activities()
+            if (
+                "Implementing #1…" not in live_team_text
+                or "Selecting direction…" not in live_team_text
+                or prenode != [("workgroup-2 (explorer-2)", "Selecting direction…")]
+            ):
+                raise AssertionError(f"Unexpected live step labels: team={live_team_text!r}, prenode={prenode!r}")
+        finally:
+            app.task_stop, app.workflow_state, app.team_snapshot = saved_stop, saved_state, saved_snap
+            app.team_graph.show_team(app.team_snapshot, live=False)
         await pilot.click("#lineage-graph-tab")
         await pilot.pause()
         if app.query_one("#graphs").region.height != graphs_h_before:

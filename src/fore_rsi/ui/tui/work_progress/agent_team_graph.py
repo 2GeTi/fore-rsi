@@ -679,8 +679,14 @@ class AgentTeamGraph(ScrollView):
                     )
                 ),
                 "prepare_baseline": self.app.tr("Preparing #0 baseline…"),
-                "find_next_exploration": self.app.tr("Selecting new direction…"),
+                "select_direction": self.app.tr("Selecting direction…"),
+                "find_next_exploration": self.app.tr("Selecting direction…"),
                 "check_direction": self.app.tr("Reviewing direction…"),
+                "exploration": (
+                    self.app.tr("Implementing {item}…").format(item=item_tag)
+                    if item_tag
+                    else self.app.tr("Implementing…")
+                ),
                 "explore": (
                     self.app.tr("Implementing {item}…").format(item=item_tag)
                     if item_tag
@@ -706,6 +712,11 @@ class AgentTeamGraph(ScrollView):
                     self.app.tr("Auditing {item} conclusion…").format(item=item_tag)
                     if item_tag
                     else self.app.tr("Auditing conclusion…")
+                ),
+                "check_finish": (
+                    self.app.tr("Reviewing {item} finish…").format(item=item_tag)
+                    if item_tag
+                    else self.app.tr("Reviewing finish…")
                 ),
                 "review_workflow": self.app.tr("Cross-branch review…"),
             }

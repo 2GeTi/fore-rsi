@@ -746,12 +746,13 @@ class ProgressDetails(Vertical):
             if member.step in (
                 "study_framework",
                 "prepare_baseline",
+                "select_direction",
                 "find_next_exploration",
                 "check_direction",
             ):
                 wg_label = self.app.team_graph.localize_group_badge(member.workgroup)
                 actor = f"{wg_label} ({member.agent})"
-                activity = self.app.team_graph.describe_member_activity(member)
+                activity = self.app.team_graph.describe_member_activity(member, "running")
                 rows.append((actor, activity))
         return rows
 

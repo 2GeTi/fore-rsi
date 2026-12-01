@@ -702,7 +702,7 @@ class BaseAgent:
                     "{agent} turn still pending (step={step}, attempt={attempt}, elapsed={elapsed:.1f}s, "
                     "submitted_tools={submitted})",
                     agent=self.get_full_name(),
-                    step=calls.expected.step if calls else "unscoped",
+                    step=calls.expected.step if calls else (self.active_step_name or "unscoped"),
                     attempt=calls.attempt_number if calls else "-",
                     elapsed=time.monotonic() - started,
                     submitted=submitted,
