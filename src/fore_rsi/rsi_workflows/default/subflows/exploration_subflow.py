@@ -5,7 +5,7 @@
 
 `ExplorationSubflow` runs baseline `#0` setup and static Checker review in `workgroup-1`,
 captures progressive `ForkSnapshot`s so peer `Workgroup`s fork immediately without waiting
-for `#0`'s GPU benchmark, elastically backfills slots vacated during experiment waits while
+for `#0`'s baseline run, elastically backfills slots vacated during experiment waits while
 `ExperimentSubflow` has queue headroom, and cooperatively preempts `select_direction` rounds
 when finished experiments return for conclusion.
 """
@@ -23,9 +23,12 @@ from fore_rsi.agent_runtimes.base_runtime import RuntimeForkSource
 from fore_rsi.reporting import BASELINE_ID
 from fore_rsi.workflow_runtimes.agent_scheduler import Quota
 from fore_rsi.workflow_runtimes.base_agent import (
+    AgentQuotaExhaustedError,
     AgentState,
     AgentTransientTurnError,
+    BaseAgent,
     ForkSnapshot,
+    extract_quota_errors,
     first_recoverable_fault,
 )
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
@@ -33,7 +36,7 @@ from fore_rsi.workflow_runtimes.workgroup import Workgroup
 from ..agents.checker import CheckerAgent
 from ..agents.experimenter import ExperimenterAgent
 from ..agents.explorer import ExplorerAgent
-from ..agents.explorer.tools import release_empty_checkout
+from ..agents.explorer.tools import reclaim_retired_workspaces, release_empty_checkout
 from ..checkpoint import (
     DefaultWorkflowCheckpoint,
     ExplorationGroupCheckpoint,
@@ -60,16 +63,26 @@ class StepTransientFailure:
     error: AgentTransientTurnError
 
 
+@dataclass(frozen=True)
+class StepQuotaFailover:
+    """Returned when an exhausted `(harness, model)` fails over to remaining healthy model slots."""
+
+    error: AgentQuotaExhaustedError
+
+
 type GroupExit = Literal["try_refill", "leave_slot_open"]
 type RoundDecision = NewExplorationRound | GroupExit
-type ExplorationStepResult = asyncio.Future[str] | RoundDecision | StepTransientFailure
+type ExplorationStepResult = (
+    asyncio.Future[str] | RoundDecision | StepTransientFailure | StepQuotaFailover
+)
 
 
 class ExplorationSubflow:
-    """Own the baseline Explorer snapshot, active Explorer/Checker workgroups, and round dispatch queues.
+    """Own baseline `Explorer`/`Checker` snapshots, active workgroups, and round dispatch queues.
 
     Workgroup lifecycle:
-        [workgroup-1 baseline] `study_framework` --> `prepare_baseline` (`#0`) --> static Checker review
+        [workgroup-1 baseline] `study_framework` (`Explorer` + `Checker` in parallel)
+                                   --> `prepare_baseline` (`#0`) --> static Checker review
             +-- commands non-empty --> Snapshot v1 (peers fork immediately) --> head-queue `#0`
                                        --> `conclude_baseline_item` (retry broken command OR Snapshot v2 & mature)
                                        --> continue into `explore_new_round`
@@ -87,7 +100,13 @@ class ExplorationSubflow:
         self.workspace_id = workspace_id
         self.tasks = asyncio.TaskGroup()
         self.explorer_fork_sources: dict[str, ForkSnapshot] = {}
+        self.checker_fork_sources: dict[str, ForkSnapshot] = {}
+        self.exploration_fork_sources: dict[type[BaseAgent], dict[str, ForkSnapshot]] = {
+            ExplorerAgent: self.explorer_fork_sources,
+            CheckerAgent: self.checker_fork_sources,
+        }
         self.explorer_seed_locks: dict[str, asyncio.Lock] = {}
+        self.checker_seed_locks: dict[str, asyncio.Lock] = {}
         self.baseline_group: Workgroup | None = None
         self.baseline_settled = False
         self.baseline_attempts = 0
@@ -131,7 +150,7 @@ class ExplorationSubflow:
                     return
                 for group in self.group_states:
                     if group.fork_source is None:
-                        group.fork_source = self.explorer_fork_sources
+                        group.fork_source = self.exploration_fork_sources
             else:
                 await self.wait_for_team_quota()
             scheduler = self.workflow.agent_scheduler
@@ -174,104 +193,144 @@ class ExplorationSubflow:
 
         Baseline initialization flow:
             create/resume `workgroup-1` (`Explorer` + `Checker`, occupying 1 normal quota slot)
-                --> `study_framework` --> `prepare_baseline` (`#0`) --> `review_baseline_setup`
-                --> capture Snapshot v1 (`self.explorer_fork_source`)
-                    +-- `#0.experiment_commands` non-empty --> head-queue `#0` (`waiting_for_experiment`)
-                    |                                          & release slots `2..N` to fork immediately
-                    +-- `#0.experiment_commands` empty     --> mark `#0` `mature`, `baseline_settled=True`,
-                                                               & transition `workgroup-1` to `select_direction`
+                --> parallel `study_framework` (`Explorer` + `Checker`)
+                --> `prepare_baseline` (`#0`) --> `review_baseline_setup`
+                --> capture Snapshot v1 (`explorer_fork_sources` + `checker_fork_sources`)
+                    +-- `#0.experiment_spec` non-null --> head-queue `#0` (`waiting_for_experiment`)
+                    |                                     & release slots `2..N` to fork immediately
+                    +-- `#0.experiment_spec` null     --> mark `#0` `mature`, `baseline_settled=True`,
+                                                          & transition `workgroup-1` to `select_direction`
         """
         await self.wait_for_team_quota()
-        if self.workflow.task.should_stop:
-            return
-        if self.baseline_group is not None:
-            baseline_group = self.baseline_group
-            if not await self.ensure_group_members(baseline_group, seed_new_explorer=False):
-                return
-        elif (
-            (saved_wg := self.workflow.checkpoint.baseline_workgroup)
-            and saved_wg in self.workflow.workgroups.workgroups_by_name
-        ):
-            baseline_group = self.workflow.workgroups.workgroups_by_name[saved_wg]
-            if not await self.ensure_group_members(baseline_group, seed_new_explorer=False):
-                return
-        else:
-            baseline_group = await self.workflow.workgroups.create(
-                workspace_id=self.workspace_id,
-                agents=self.workflow.exploration_roles,
-                fork_source=self.explorer_fork_sources,
-            )
-            if not self.baseline_settled:
-                self.baseline_group = baseline_group
-        self.refill_eligible_groups.add(baseline_group)
-        if baseline_group not in self.group_states and self.workflow.exploration_pool.is_empty():
-            self.record_group_stage(baseline_group, "select_direction")
-
-        explorer = baseline_group.member(ExplorerAgent)
-        pool = self.workflow.exploration_pool
-        try:
-            if explorer.needs_seed_study:
-                await explorer.study_framework(self.workflow.task.current_revision_file)
-                explorer.agent_runtime.mark_seed_study_completed()
-                explorer.needs_seed_study = False
-                if self.workflow.task.should_stop:
-                    await baseline_group.close_members()
-                    return
-            if pool.is_empty():
-                self.resumed_rounds.pop(baseline_group, None)
-                await explorer.prepare_baseline()
-
-            baseline_item = pool.get(BASELINE_ID)
-            if baseline_item.status == "exploring" and baseline_item.experiment_result is None:
-                saved_cp = self.resumed_rounds.pop(baseline_group, None)
-                resume_explore = (
-                    saved_cp is not None
-                    and saved_cp.item_id == BASELINE_ID
-                    and not saved_cp.awaiting_implementation_review
-                )
-                if not await self.review_baseline_setup(
-                    baseline_group,
-                    resume_explore=resume_explore,
-                    initial_feedback=saved_cp.direction_feedback if saved_cp is not None else None,
+        while not self.workflow.task.should_stop:
+            baseline_group: Workgroup | None = None
+            try:
+                if self.baseline_group is not None:
+                    baseline_group = self.baseline_group
+                    if not await self.ensure_group_members(
+                        baseline_group, seed_new_members=False
+                    ):
+                        return
+                elif (
+                    (saved_wg := self.workflow.checkpoint.baseline_workgroup)
+                    and saved_wg in self.workflow.workgroups.workgroups_by_name
                 ):
-                    await baseline_group.close_members()
-                    return
-                baseline_item = pool.get(BASELINE_ID)
-                self.record_explorer_snapshot(await explorer.snapshot_fork_source())
-                if baseline_item.experiment_commands:
-                    self.record_group_stage(baseline_group, "await_experiment", item_id=BASELINE_ID)
-                    completion = self.workflow.experiments.queue_exploration_item_for_experiment(
-                        BASELINE_ID
+                    baseline_group = self.workflow.workgroups.workgroups_by_name[saved_wg]
+                    if not await self.ensure_group_members(
+                        baseline_group, seed_new_members=False
+                    ):
+                        return
+                else:
+                    baseline_group = await self.workflow.workgroups.create(
+                        workspace_id=self.workspace_id,
+                        agents=self.workflow.exploration_roles,
+                        fork_source=self.exploration_fork_sources,
                     )
-                    if completion is None:
+                    if not self.baseline_settled:
+                        self.baseline_group = baseline_group
+                self.refill_eligible_groups.add(baseline_group)
+                if (
+                    baseline_group not in self.group_states
+                    and self.workflow.exploration_pool.is_empty()
+                ):
+                    self.record_group_stage(baseline_group, "select_direction")
+
+                explorer = baseline_group.member(ExplorerAgent)
+                checker = baseline_group.member(CheckerAgent)
+                pool = self.workflow.exploration_pool
+                need_explorer_study = (
+                    explorer.needs_seed_study
+                    or not explorer.agent_runtime.has_saved_conversation()
+                )
+                need_checker_study = (
+                    checker.needs_seed_study
+                    or not checker.agent_runtime.has_saved_conversation()
+                )
+                if need_explorer_study or need_checker_study:
+                    async with asyncio.TaskGroup() as study_tasks:
+                        if need_explorer_study:
+                            study_tasks.create_task(self.run_seed_study(explorer))
+                        if need_checker_study:
+                            study_tasks.create_task(self.run_seed_study(checker))
+                    if self.workflow.task.should_stop:
                         await baseline_group.close_members()
                         return
-                    self.waiting_for_experiment[completion] = baseline_group
-                    if not self.workflow.agent_scheduler.can_reuse_workgroup(baseline_group):
+                if pool.is_empty():
+                    self.resumed_rounds.pop(baseline_group, None)
+                    await explorer.prepare_baseline()
+
+                baseline_item = pool.get(BASELINE_ID)
+                if baseline_item.status == "exploring" and baseline_item.experiment_result is None:
+                    saved_cp = self.resumed_rounds.pop(baseline_group, None)
+                    resume_explore = (
+                        saved_cp is not None
+                        and saved_cp.item_id == BASELINE_ID
+                        and not saved_cp.awaiting_implementation_review
+                    )
+                    if not await self.review_baseline_setup(
+                        baseline_group,
+                        resume_explore=resume_explore,
+                        initial_feedback=(
+                            saved_cp.direction_feedback if saved_cp is not None else None
+                        ),
+                    ):
                         await baseline_group.close_members()
-                else:
-                    pool.update(BASELINE_ID, status="mature")
-                    self.mark_baseline_settled()
-                    await self.activate_initial_workgroup(baseline_group)
-                self.workflow.save_checkpoint()
-            else:
-                self.record_explorer_snapshot(await explorer.snapshot_fork_source())
-                if baseline_item.status in ("mature", "retired"):
-                    self.mark_baseline_settled()
-                group_is_tracked = (
-                    baseline_group in self.waiting_for_experiment.values()
-                    or baseline_group in self.exploration_items_ready_for_analysis
-                    or baseline_group in self.resumed_rounds
-                )
-                if not group_is_tracked:
-                    if not self.group_states:
-                        await self.activate_initial_workgroup(baseline_group)
+                        return
+                    baseline_item = pool.get(BASELINE_ID)
+                    await self.snapshot_workgroup_roles(baseline_group)
+                    if baseline_item.experiment_spec:
+                        self.record_group_stage(
+                            baseline_group, "await_experiment", item_id=BASELINE_ID
+                        )
+                        completion = (
+                            self.workflow.experiments.queue_exploration_item_for_experiment(
+                                BASELINE_ID
+                            )
+                        )
+                        if completion is None:
+                            await baseline_group.close_members()
+                            return
+                        self.waiting_for_experiment[completion] = baseline_group
+                        if not self.workflow.agent_scheduler.can_reuse_workgroup(baseline_group):
+                            await baseline_group.close_members()
                     else:
-                        await baseline_group.close_members()
-                self.workflow.save_checkpoint()
-        except BaseException:
-            await baseline_group.close_members()
-            raise
+                        pool.update(BASELINE_ID, status="mature")
+                        self.mark_baseline_settled()
+                        await self.activate_initial_workgroup(baseline_group)
+                    self.workflow.save_checkpoint()
+                else:
+                    await self.snapshot_workgroup_roles(baseline_group)
+                    if baseline_item.status in ("mature", "retired"):
+                        self.mark_baseline_settled()
+                    group_is_tracked = (
+                        baseline_group in self.waiting_for_experiment.values()
+                        or baseline_group in self.exploration_items_ready_for_analysis
+                        or baseline_group in self.resumed_rounds
+                    )
+                    if not group_is_tracked:
+                        if not self.group_states:
+                            await self.activate_initial_workgroup(baseline_group)
+                        else:
+                            await baseline_group.close_members()
+                    self.workflow.save_checkpoint()
+                break
+            except BaseException as error:
+                if not isinstance(error, asyncio.CancelledError):
+                    quota_err = await self.try_recover_quota_fault(error)
+                    if quota_err is not None:
+                        if baseline_group is not None:
+                            await baseline_group.discard_failed_members()
+                        self.workflow.save_checkpoint()
+                        logger.warning(
+                            "Model quota exhausted during baseline setup; failing over to remaining healthy model slots: {}",
+                            quota_err,
+                        )
+                        continue
+                if baseline_group is not None:
+                    await baseline_group.close_members()
+                raise
+        if self.workflow.task.should_stop:
+            return
         await self.wait_for_team_quota()
 
     async def review_baseline_setup(
@@ -603,21 +662,29 @@ class ExplorationSubflow:
             )
             if approved:
                 if exploration_item_id == BASELINE_ID:
-                    self.record_explorer_snapshot(await explorer.snapshot_fork_source())
+                    await self.snapshot_workgroup_roles(group)
                     self.broadcast_baseline_notice(
-                        f"[Baseline #{BASELINE_ID} command update] Baseline #{BASELINE_ID} revised its "
-                        "experiment_commands after an execution error; check exploration #0's record "
-                        "if your branch uses the same benchmark invocation.",
-                        exclude=explorer,
+                        f"[Baseline #{BASELINE_ID} evaluation update] Baseline #{BASELINE_ID} revised its "
+                        "experiment_spec after an execution issue; check exploration #0's record "
+                        "if your branch relies on the same evaluation setup.",
+                        exclude_group=group,
                         include_experimenters=True,
                     )
-                if not item.experiment_commands:
+                if not item.experiment_spec:
                     return await self.conclude_item(group, exploration_item_id)
                 self.record_group_stage(group, "await_experiment", item_id=exploration_item_id)
                 experiment_completion = workflow.experiments.queue_exploration_item_for_experiment(
                     exploration_item_id,
                 )
                 return "leave_slot_open" if experiment_completion is None else experiment_completion
+            if review["result"] == "conclude_item":
+                exploration_pool.update(exploration_item_id, experiment_spec=None)
+                return await self.conclude_item(
+                    group,
+                    exploration_item_id,
+                    initial_feedback=feedback,
+                    allow_in_node_loop=False,
+                )
             if review["result"] == "retire_workgroup":
                 status = "mature" if exploration_item_id == BASELINE_ID else "retired"
                 exploration_pool.update(
@@ -635,29 +702,44 @@ class ExplorationSubflow:
             on_exit="try_refill",
         )
 
-    async def conclude_item(self, group: Workgroup, exploration_item_id: str) -> ExplorationStepResult:
+    async def conclude_item(
+        self,
+        group: Workgroup,
+        exploration_item_id: str,
+        *,
+        initial_feedback: str | None = None,
+        allow_in_node_loop: bool = True,
+    ) -> ExplorationStepResult:
         """Analyze completed evidence for `exploration_item_id` and decide the branch's next transition."""
         if exploration_item_id == BASELINE_ID:
-            return await self.conclude_baseline_item(group)
+            return await self.conclude_baseline_item(
+                group,
+                initial_feedback=initial_feedback,
+                allow_in_node_loop=allow_in_node_loop,
+            )
         if not await self.ensure_group_members(group):
             return "leave_slot_open"
+        feedback: str | None = initial_feedback
         saved_cp = self.group_states.get(group)
         if saved_cp is not None and saved_cp.stage == "review_continuation" and saved_cp.continuation_conclusion is not None:
             next_round = NewExplorationRound(
                 required_parent_exploration_id=saved_cp.required_parent_exploration_id,
             )
-            return await self.review_continuation(
+            outcome = await self.review_continuation(
                 group,
                 exploration_item_id,
                 saved_cp.continuation_conclusion,
                 saved_cp.continuation_publish,
                 next_round,
             )
+            if not (isinstance(outcome, tuple) and outcome[0] == "rejected"):
+                return outcome
+            self.finish_review_attempts[group] += 1
+            feedback = outcome[1]
         self.record_group_stage(group, "conclude", item_id=exploration_item_id)
         explorer = group.member(ExplorerAgent)
         checker = group.member(CheckerAgent)
         pool = self.workflow.exploration_pool
-        feedback: str | None = None
         limit = self.workflow.config.max_attempts
         while self.finish_review_attempts[group] < limit:
             if self.workflow.task.should_stop:
@@ -668,10 +750,26 @@ class ExplorationSubflow:
             if self.workflow.task.should_stop:
                 return "leave_slot_open"
             action, conclusion, publish = decision
-            if action == "advance_experiment":
-                pool.advance_experiment_stage(exploration_item_id)
-                self.record_group_stage(group, "implement", item_id=exploration_item_id)
-                return await self.implement_and_review_item(group, exploration_item_id)
+            if action in ("retry_experiment", "advance_experiment"):
+                if not allow_in_node_loop:
+                    self.finish_review_attempts[group] += 1
+                    feedback = (
+                        "Checker stopped further in-node experiment loops on this item; "
+                        "finalize this node with continue_exploration, start_new_round, or finish."
+                    )
+                    continue
+                self.finish_review_attempts[group] = 0
+                if action == "advance_experiment":
+                    pool.advance_experiment_stage(exploration_item_id)
+                self.record_group_stage(
+                    group,
+                    "implement",
+                    item_id=exploration_item_id,
+                    direction_feedback=conclusion,
+                )
+                return await self.implement_and_review_item(
+                    group, exploration_item_id, initial_feedback=conclusion
+                )
             if action != "finish":
                 required_parent = exploration_item_id if action == "continue_exploration" else None
                 self.record_group_stage(
@@ -683,9 +781,15 @@ class ExplorationSubflow:
                     continuation_publish=publish,
                 )
                 next_round = NewExplorationRound(required_parent_exploration_id=required_parent)
-                return await self.review_continuation(
+                outcome = await self.review_continuation(
                     group, exploration_item_id, conclusion, publish, next_round,
                 )
+                if isinstance(outcome, tuple) and outcome[0] == "rejected":
+                    self.finish_review_attempts[group] += 1
+                    self.record_group_stage(group, "conclude", item_id=exploration_item_id)
+                    feedback = outcome[1]
+                    continue
+                return outcome
 
             remaining = limit - self.finish_review_attempts[group]
             review = await checker.review_finish(
@@ -722,11 +826,12 @@ class ExplorationSubflow:
         conclusion: str,
         publish: bool,
         next_round: NewExplorationRound,
-    ) -> RoundDecision:
-        """Verify round progress with the Checker, finalize `exploration_item_id`, and gate the next round.
+    ) -> RoundDecision | tuple[Literal["rejected"], str]:
+        """Verify node-exit readiness and progress with the Checker before opening another round.
 
-        Progress gate:
+        Progress & exit gate:
             Checker `review_progress`
+                +-- `approved` False      --> keep node open, return `("rejected", reason)` for in-node iteration
                 +-- `made_progress` True  --> reset stall streak, mark group refill-eligible --> `next_round`
                 +-- `made_progress` False --> increment `rounds_without_progress`
                     +-- below `max_rounds_without_progress` --> `next_round`
@@ -738,9 +843,16 @@ class ExplorationSubflow:
             return self.stop_branch(
                 exploration_item_id, "Checker did not submit the progress review.",
             )
-        made_progress, reason = progress
-        label = "Progress" if made_progress else "No new progress"
+        reason = progress["reason"]
         pool = self.workflow.exploration_pool
+        if not progress["approved"]:
+            pool.append_record(
+                exploration_item_id,
+                f"\n**Node finalization rejected — continue current node:** {reason}\n",
+            )
+            return ("rejected", reason)
+        made_progress = progress["made_progress"]
+        label = "Progress" if made_progress else "No new progress"
         pool.append_record(exploration_item_id, f"\n**{label}:** {reason}\n")
 
         stop_reason: str | None = None
@@ -773,22 +885,30 @@ class ExplorationSubflow:
             self.workflow.save_checkpoint()
         return next_round
 
-    async def conclude_baseline_item(self, group: Workgroup) -> ExplorationStepResult:
-        """Conclude `#0`'s measurement, retrying broken baseline commands or capturing Snapshot v2.
+    async def conclude_baseline_item(
+        self,
+        group: Workgroup,
+        *,
+        initial_feedback: str | None = None,
+        allow_in_node_loop: bool = True,
+    ) -> ExplorationStepResult:
+        """Conclude `#0`'s measurement, iterating broken baseline configs or capturing Snapshot v2.
 
         Baseline conclusion flow:
             `explorer.conclude_exploration("0")`
-                +-- `retry_experiment` (command/flag error, attempts left)
-                |       --> `implement_and_review_item(group, "0")` --> head-queue `#0` retry
+                +-- `retry_experiment` / `advance_experiment`
+                |       --> `implement_and_review_item(group, "0")` --> head-queue `#0` run
                 +-- `continue_exploration` / `start_new_round`
-                |       --> `finalize_baseline_continuation` (Checker review --> `#0` mature
-                |           --> Snapshot v2 + peer inbox notice --> `workgroup-1` next round)
+                |       --> `finalize_baseline_continuation`
+                |           +-- `approved` False --> keep `#0` open & return Checker feedback
+                |           +-- `approved` True  --> `#0` mature + Snapshot v2 --> next round
                 +-- `finish`
                         --> Checker finish review --> `#0` mature + Snapshot v2 --> `try_refill`
         """
         if not await self.ensure_group_members(group):
             self.mark_baseline_settled()
             return "leave_slot_open"
+        feedback: str | None = initial_feedback
         saved_cp = self.group_states.get(group)
         if (
             saved_cp is not None
@@ -798,15 +918,18 @@ class ExplorationSubflow:
             next_round = NewExplorationRound(
                 required_parent_exploration_id=saved_cp.required_parent_exploration_id,
             )
-            return await self.finalize_baseline_continuation(
+            outcome = await self.finalize_baseline_continuation(
                 group, saved_cp.continuation_conclusion, next_round
             )
+            if not (isinstance(outcome, tuple) and outcome[0] == "rejected"):
+                return outcome
+            self.finish_review_attempts[group] += 1
+            feedback = outcome[1]
 
         self.record_group_stage(group, "conclude", item_id=BASELINE_ID)
         explorer = group.member(ExplorerAgent)
         checker = group.member(CheckerAgent)
         pool = self.workflow.exploration_pool
-        feedback: str | None = None
         limit = self.workflow.config.max_attempts
         while self.finish_review_attempts[group] < limit:
             if self.workflow.task.should_stop:
@@ -819,16 +942,24 @@ class ExplorationSubflow:
                 self.mark_baseline_settled()
                 return "leave_slot_open"
             action, conclusion, _publish = decision
-            if action == "retry_experiment":
-                if self.baseline_attempts >= limit:
-                    feedback = (
-                        f"Baseline experiment retry limit ({limit}) reached; summarize the observed "
-                        "outcome and finalize baseline #0 with start_new_round, continue_exploration, or finish."
-                    )
+            if action in ("retry_experiment", "advance_experiment"):
+                if not allow_in_node_loop:
                     self.finish_review_attempts[group] += 1
+                    feedback = (
+                        "Checker stopped further baseline retry loops; finalize baseline #0 "
+                        "with start_new_round, continue_exploration, or finish."
+                    )
                     continue
+                self.finish_review_attempts[group] = 0
+                if action == "advance_experiment":
+                    pool.advance_experiment_stage(BASELINE_ID)
                 self.baseline_attempts += 1
-                self.workflow.save_checkpoint()
+                self.record_group_stage(
+                    group,
+                    "implement",
+                    item_id=BASELINE_ID,
+                    direction_feedback=conclusion,
+                )
                 return await self.implement_and_review_item(
                     group, BASELINE_ID, initial_feedback=conclusion
                 )
@@ -844,7 +975,13 @@ class ExplorationSubflow:
                     continuation_publish=True,
                 )
                 next_round = NewExplorationRound(required_parent_exploration_id=required_parent)
-                return await self.finalize_baseline_continuation(group, conclusion, next_round)
+                outcome = await self.finalize_baseline_continuation(group, conclusion, next_round)
+                if isinstance(outcome, tuple) and outcome[0] == "rejected":
+                    self.finish_review_attempts[group] += 1
+                    self.record_group_stage(group, "conclude", item_id=BASELINE_ID)
+                    feedback = outcome[1]
+                    continue
+                return outcome
 
             remaining = limit - self.finish_review_attempts[group]
             review = await checker.review_finish(
@@ -859,7 +996,7 @@ class ExplorationSubflow:
             pool.append_record(BASELINE_ID, f"\n**Finish {verdict}:** {feedback}\n")
             if review["approved"]:
                 pool.update(BASELINE_ID, status="mature")
-                await self.settle_baseline_and_snapshot(explorer)
+                await self.settle_baseline_and_snapshot(group)
                 checker.apply_task_stop()
                 return "try_refill"
             if checker.apply_task_stop():
@@ -879,21 +1016,27 @@ class ExplorationSubflow:
         group: Workgroup,
         conclusion: str,
         next_round: NewExplorationRound,
-    ) -> RoundDecision:
-        """Verify `#0`'s baseline summary with Checker, publish Snapshot v2, and enter candidate rounds."""
-        explorer = group.member(ExplorerAgent)
+    ) -> RoundDecision | tuple[Literal["rejected"], str]:
+        """Verify `#0`'s baseline readiness with Checker, publish Snapshot v2, and enter candidate rounds."""
         checker = group.member(CheckerAgent)
         progress = await checker.review_progress(BASELINE_ID, conclusion)
         if progress is None:
             return self.stop_branch(
                 BASELINE_ID, "Checker did not submit the baseline progress review."
             )
-        made_progress, reason = progress
-        label = "Progress" if made_progress else "No new progress"
+        reason = progress["reason"]
         pool = self.workflow.exploration_pool
+        if not progress["approved"]:
+            pool.append_record(
+                BASELINE_ID,
+                f"\n**Baseline finalization rejected — continue #0:** {reason}\n",
+            )
+            return ("rejected", reason)
+        made_progress = progress["made_progress"]
+        label = "Progress" if made_progress else "No new progress"
         pool.append_record(BASELINE_ID, f"\n**{label}:** {reason}\n")
         pool.update(BASELINE_ID, status="mature")
-        await self.settle_baseline_and_snapshot(explorer)
+        await self.settle_baseline_and_snapshot(group)
         if checker.apply_task_stop() or self.workflow.task.should_stop:
             return "leave_slot_open"
         if self.requested_directions and next_round.suggested_direction is None:
@@ -903,9 +1046,9 @@ class ExplorationSubflow:
             )
         return next_round
 
-    async def settle_baseline_and_snapshot(self, explorer: ExplorerAgent) -> None:
-        """Capture Snapshot v2 after `#0` concludes, notify active Explorers, and release parked conclusions."""
-        self.record_explorer_snapshot(await explorer.snapshot_fork_source())
+    async def settle_baseline_and_snapshot(self, group: Workgroup) -> None:
+        """Capture Snapshot v2 after `#0` concludes, notify active peers, and release parked conclusions."""
+        await self.snapshot_workgroup_roles(group)
         self.mark_baseline_settled()
 
         baseline_item = self.workflow.exploration_pool.get(BASELINE_ID)
@@ -923,7 +1066,7 @@ class ExplorationSubflow:
         self.broadcast_baseline_notice(
             f"[Baseline #{BASELINE_ID} settled] Baseline #{BASELINE_ID} is now mature ({summary}). "
             "Use `comparison_catalog` / exploration #0's record for baseline comparisons.",
-            exclude=explorer,
+            exclude_group=group,
             include_experimenters=False,
         )
         self.workflow.save_checkpoint()
@@ -938,14 +1081,14 @@ class ExplorationSubflow:
         self,
         message: str,
         *,
-        exclude: ExplorerAgent | None = None,
+        exclude_group: Workgroup | None = None,
         include_experimenters: bool = False,
     ) -> None:
-        """Queue a baseline update in the inbox of active peer Explorers (and optionally Experimenters)."""
+        """Queue a baseline update in the inbox of active peer Explorers/Checkers (and optionally Experimenters)."""
         for agent in tuple(self.workflow.agent_scheduler.active_agents):
-            if agent is exclude or agent.state in (AgentState.RETIRED, AgentState.FAILED):
+            if agent.workgroup is exclude_group or agent.state in (AgentState.RETIRED, AgentState.FAILED):
                 continue
-            if isinstance(agent, ExplorerAgent) or (
+            if isinstance(agent, (ExplorerAgent, CheckerAgent)) or (
                 include_experimenters and isinstance(agent, ExperimenterAgent)
             ):
                 agent.add_to_inbox(message)
@@ -1042,7 +1185,7 @@ class ExplorationSubflow:
             extra_slots_needed=len(desired_waiting) + pending_new_group,
         )
         if retiring is not None:
-            retiring.fork_source = self.explorer_fork_sources
+            retiring.fork_source = self.exploration_fork_sources
             self.continuing_direction_groups.discard(retiring)
             await retiring.close_members()
             self.workflow.save_checkpoint()
@@ -1076,15 +1219,41 @@ class ExplorationSubflow:
                 step = self.explore_new_round(group, self.directions_to_select.pop(group))
             self.running_steps[self.tasks.create_task(self.guard_group_step(step))] = group
 
-    @staticmethod
     async def guard_group_step(
+        self,
         step: Coroutine[Any, Any, ExplorationStepResult],
     ) -> ExplorationStepResult:
-        """Capture `AgentTransientTurnError` as a step result so one offline pane does not cancel healthy peers."""
+        """Capture recoverable transient or model-quota faults so healthy sibling workgroups keep running."""
         try:
             return await step
         except AgentTransientTurnError as error:
             return StepTransientFailure(error)
+        except BaseException as error:
+            if (
+                not isinstance(error, asyncio.CancelledError)
+                and (quota_err := await self.try_recover_quota_fault(error)) is not None
+            ):
+                return StepQuotaFailover(quota_err)
+            raise
+
+    async def try_recover_quota_fault(
+        self, error: BaseException
+    ) -> AgentQuotaExhaustedError | None:
+        """Shift quotas off exhausted `(harness, model)` pairs when healthy role slots remain."""
+        quota_errors = extract_quota_errors(error)
+        if not quota_errors:
+            return None
+        scheduler = self.workflow.agent_scheduler
+        recovered = [
+            await scheduler.report_quota_exhausted(item.agent)
+            for item in quota_errors
+            if item.agent is not None
+        ]
+        if recovered and all(recovered) and scheduler.has_healthy_quota(
+            self.workflow.exploration_roles
+        ):
+            return quota_errors[0]
+        return None
 
     async def wait_for_progress(self, quota_changed: asyncio.Event) -> None:
         """Wait until any running step, queued experiment Future, quota update, or direction request fires."""
@@ -1104,10 +1273,12 @@ class ExplorationSubflow:
     async def collect_finished_work(self) -> int:
         """Route completed step tasks and experiment Futures to their next queues; return refillable exits."""
         exited_branches = 0
+        had_step_completion = False
         transient_errors: list[AgentTransientTurnError] = []
         for step in list(self.running_steps):
             if not step.done():
                 continue
+            had_step_completion = True
             group = self.running_steps.pop(step)
             self.preempted_groups.discard(group)
             result = step.result()
@@ -1143,6 +1314,39 @@ class ExplorationSubflow:
                     await group.close_members()
                     self.workflow.save_checkpoint()
                     transient_errors.append(error)
+                case StepQuotaFailover(error=error):
+                    self.continuing_direction_groups.discard(group)
+                    await group.discard_failed_members()
+                    cp = self.group_states.get(group)
+                    if (
+                        cp is not None
+                        and cp.stage in ("conclude", "review_continuation")
+                        and cp.item_id is not None
+                    ):
+                        if cp.item_id == BASELINE_ID:
+                            self.exploration_items_ready_for_analysis = {
+                                group: cp.item_id,
+                                **self.exploration_items_ready_for_analysis,
+                            }
+                        else:
+                            self.exploration_items_ready_for_analysis[group] = cp.item_id
+                    elif cp is not None:
+                        self.resumed_rounds[group] = cp
+                    self.workflow.save_checkpoint()
+                    logger.warning(
+                        "Model quota exhausted in {}; failing over to remaining healthy model slots: {}",
+                        group.workgroup_name,
+                        error,
+                    )
+
+        if had_step_completion:
+            await asyncio.to_thread(
+                reclaim_retired_workspaces,
+                self.workflow.exploration_pool,
+                self.workflow.workspaces_directory,
+                protected_parent_ids=self.active_continuation_parent_ids(),
+                shared_cache=self.workflow.shared_cache,
+            )
 
         for experiment_completion in list(self.waiting_for_experiment):
             if experiment_completion.done():
@@ -1291,10 +1495,19 @@ class ExplorationSubflow:
                 return None
         elif active_assigned + pending_primary >= quota:
             return None
+        experiments = self.workflow.experiments
         for item_id in self.waiting_experiment_item_ids():
             if item_id in self.backfilled_experiments:
                 continue
-            if self.workflow.exploration_pool.get(item_id).experiment_tier == "micro":
+            # Wait for an assigned Experimenter's initial launch turn to classify the run so fast
+            # inline checks or `<= 90s` runs never tear down and respawn the waiting workgroup panes.
+            if (
+                item_id in experiments.assigned_experiments
+                and item_id not in experiments.running_experiments
+            ):
+                continue
+            est = self.workflow.exploration_pool.get(item_id).estimated_seconds
+            if est is not None and est <= 90:
                 continue
             return item_id
         return None
@@ -1446,7 +1659,7 @@ class ExplorationSubflow:
         return ids
 
     def restore_from_checkpoint(self, checkpoint: DefaultWorkflowCheckpoint) -> None:
-        """Restore `explorer_fork_source`, in-flight `Workgroup`s, and reconciled pool items on session resume."""
+        """Restore `Explorer`/`Checker` fork snapshots, in-flight `Workgroup`s, and pool items on resume."""
         self.requested_directions = deque(checkpoint.requested_directions)
         self.new_slot_searches = checkpoint.new_slot_searches
         self.replacement_searches = checkpoint.replacement_searches
@@ -1477,6 +1690,17 @@ class ExplorationSubflow:
                 )
                 if snapshot.is_available():
                     self.explorer_fork_sources[harness_name] = snapshot
+            for harness_name, identifier in checkpoint.checker_fork_snapshots.items():
+                snapshot = ForkSnapshot(
+                    role=CheckerAgent,
+                    runtime_source=RuntimeForkSource(
+                        harness_name,
+                        self.workflow.session_directory,
+                        identifier,
+                    ),
+                )
+                if snapshot.is_available():
+                    self.checker_fork_sources[harness_name] = snapshot
 
         claimed_items: set[str] = set()
         reconciled_groups: list[ExplorationGroupCheckpoint] = []
@@ -1504,12 +1728,10 @@ class ExplorationSubflow:
                     cp.stage = "await_experiment"
                 elif item.status in ("approved", "exploring"):
                     if item.experiment_result is not None and not item.cleanup_pending:
-                        retrying_baseline = (
-                            cp.item_id == BASELINE_ID
-                            and cp.stage == "implement"
-                            and self.baseline_attempts > 0
+                        retrying = cp.stage == "implement" and (
+                            cp.item_id != BASELINE_ID or self.baseline_attempts > 0
                         )
-                        if not retrying_baseline and cp.stage not in (
+                        if not retrying and cp.stage not in (
                             "conclude",
                             "review_continuation",
                         ):
@@ -1566,7 +1788,7 @@ class ExplorationSubflow:
                 saved_names[CheckerAgent.role_name] = cp.checker_name
             group = Workgroup(
                 cp.workgroup_name,
-                fork_source=self.explorer_fork_sources,
+                fork_source=self.exploration_fork_sources,
                 saved_agent_names=saved_names,
             )
             self.workflow.workgroups.workgroups_by_name[cp.workgroup_name] = group
@@ -1675,8 +1897,32 @@ class ExplorationSubflow:
         """Store `snapshot` under its runtime `harness_name` for matching peer Explorers."""
         self.explorer_fork_sources[snapshot.runtime_source.harness_name] = snapshot
 
+    def record_checker_snapshot(self, snapshot: ForkSnapshot) -> None:
+        """Store `snapshot` under its runtime `harness_name` for matching peer Checkers."""
+        self.checker_fork_sources[snapshot.runtime_source.harness_name] = snapshot
+
+    async def snapshot_workgroup_roles(self, group: Workgroup) -> None:
+        """Capture per-harness `ForkSnapshot`s from `group`'s settled `Explorer` and `Checker`."""
+        explorer = group.member(ExplorerAgent)
+        checker = group.member(CheckerAgent)
+        explorer_snap, checker_snap = await asyncio.gather(
+            explorer.snapshot_fork_source(),
+            checker.snapshot_fork_source(),
+        )
+        self.record_explorer_snapshot(explorer_snap)
+        self.record_checker_snapshot(checker_snap)
+
+    async def run_seed_study(self, member: ExplorerAgent | CheckerAgent) -> None:
+        """Run `study_framework` on `member` when unstudied and persist its `.studied` marker."""
+        if self.workflow.task.should_stop:
+            return
+        if member.needs_seed_study or not member.agent_runtime.has_saved_conversation():
+            await member.study_framework(self.workflow.task.current_revision_file)
+            member.agent_runtime.mark_seed_study_completed()
+            member.needs_seed_study = False
+
     async def ensure_group_members(
-        self, group: Workgroup, *, seed_new_explorer: bool = True,
+        self, group: Workgroup, *, seed_new_members: bool = True,
     ) -> bool:
         """Start any missing `Explorer` or `Checker` sessions for `group`; return False if task stopped."""
         if self.workflow.task.should_stop:
@@ -1693,32 +1939,59 @@ class ExplorationSubflow:
                 workspace_id=self.workspace_id,
             )
             self.workflow.save_checkpoint()
-        if seed_new_explorer:
+        if seed_new_members:
             explorer = group.member(ExplorerAgent)
-            if (
+            checker = group.member(CheckerAgent)
+            need_explorer = (
                 explorer.needs_seed_study
                 or explorer.agent_runtime.harness_name not in self.explorer_fork_sources
-            ):
-                await self.seed_unforked_explorer(explorer)
+            )
+            need_checker = (
+                checker.needs_seed_study
+                or checker.agent_runtime.harness_name not in self.checker_fork_sources
+            )
+            if need_explorer or need_checker:
+                async with asyncio.TaskGroup() as seed_tasks:
+                    if need_explorer:
+                        seed_tasks.create_task(self.seed_unforked_member(explorer))
+                    if need_checker:
+                        seed_tasks.create_task(self.seed_unforked_member(checker))
         return not self.workflow.task.should_stop
 
-    async def seed_unforked_explorer(self, explorer: ExplorerAgent) -> None:
-        """Run `study_framework` (when unstudied) and capture a per-harness `ForkSnapshot`."""
-        harness_name = explorer.agent_runtime.harness_name
+    async def seed_unforked_member(self, member: ExplorerAgent | CheckerAgent) -> None:
+        """Run `study_framework` (when unstudied) and capture a per-harness `ForkSnapshot` for `member`'s role."""
+        harness_name = member.agent_runtime.harness_name
+        if isinstance(member, ExplorerAgent):
+            sources = self.explorer_fork_sources
+            locks = self.explorer_seed_locks
+        else:
+            sources = self.checker_fork_sources
+            locks = self.checker_seed_locks
         if self.workflow.task.should_stop:
             return
-        if explorer.needs_seed_study:
-            await explorer.study_framework(self.workflow.task.current_revision_file)
-            explorer.agent_runtime.mark_seed_study_completed()
-            explorer.needs_seed_study = False
-            if self.workflow.task.should_stop:
-                return
-        if harness_name not in self.explorer_fork_sources:
-            lock = self.explorer_seed_locks.setdefault(harness_name, asyncio.Lock())
+        await self.run_seed_study(member)
+        if self.workflow.task.should_stop:
+            return
+        if harness_name not in sources:
+            lock = locks.setdefault(harness_name, asyncio.Lock())
             async with lock:
-                if harness_name not in self.explorer_fork_sources:
-                    self.record_explorer_snapshot(await explorer.snapshot_fork_source())
+                if harness_name not in sources:
+                    sources[harness_name] = await member.snapshot_fork_source()
                     self.workflow.save_checkpoint()
+
+    def active_continuation_parent_ids(self) -> set[str]:
+        """Return `required_parent_exploration_id`s held by active, queued, resumed, or paused rounds."""
+        ids = {
+            cp.required_parent_exploration_id
+            for cp in (*self.group_states.values(), *self.resumed_rounds.values())
+            if cp.required_parent_exploration_id is not None
+        }
+        ids.update(
+            rnd.required_parent_exploration_id
+            for rnd in self.directions_to_select.values()
+            if rnd.required_parent_exploration_id is not None
+        )
+        return ids
 
     def retire_pending_direction(self, exploration_item_id: str, reason: str) -> None:
         """Retire an unconfirmed direction proposal and remove any empty checkout directory it reserved."""
@@ -1732,7 +2005,7 @@ class ExplorationSubflow:
                 branch_stop_reason=reason,
                 record_entry=f"\n**Direction review:** {reason}\n",
             )
-            release_empty_checkout(item.code_workspace_path, self.workflow.session_directory / "code")
+            release_empty_checkout(item.code_workspace_path, self.workflow.workspaces_directory)
 
     def stop_branch(
         self,
@@ -1785,7 +2058,7 @@ class ExplorationSubflow:
 
         Victim preference (rightmost in `ordered_resident` is paused first by `select_workgroup_to_retire`):
             1. Non-baseline `io_blocked` (`waiting_for_experiment` / `parked`) groups
-            2. Baseline `io_blocked` group (while `#0` is waiting on GPU and all slots are needed)
+            2. Baseline `io_blocked` group (while `#0` is waiting on experiment resources and all slots are needed)
             3. Tail `undesired` ready groups (newest `directions_to_select` before older rounds)
             4. Tail `desired` groups (only when `slots` shrank below `len(desired)`)
         """
@@ -1821,7 +2094,7 @@ class ExplorationSubflow:
     async def open_next_direction_workgroup(
         self, quota: Quota, free_slots: int | None, waiting: list[Workgroup],
     ) -> None:
-        """Create one new `Workgroup` forked from `explorer_fork_source` when capacity and budgets permit."""
+        """Create one new `Workgroup` forked from `exploration_fork_sources` when capacity and budgets permit."""
         backfill_id = (
             None
             if (self.new_slot_searches or self.replacement_searches or self.requested_directions)
@@ -1842,7 +2115,7 @@ class ExplorationSubflow:
         ):
             group = await self.workflow.workgroups.create(
                 workspace_id=self.workspace_id,
-                fork_source=self.explorer_fork_sources,
+                fork_source=self.exploration_fork_sources,
             )
             suggestion = (
                 self.requested_directions.popleft() if self.requested_directions else None

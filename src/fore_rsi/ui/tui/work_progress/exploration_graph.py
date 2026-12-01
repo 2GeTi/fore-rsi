@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Terminal lineage DAG and Watchdog chain canvas with uniform orthogonal connectors."""
+"""Terminal lineage DAG and Watchdog chain canvas with parent-aligned orthogonal routing."""
 
 from collections import defaultdict
 from collections.abc import Sequence
@@ -20,21 +20,51 @@ from textual.timer import Timer
 from textual.widgets import Static
 
 from fore_rsi.reporting import BASELINE_ID, comparison_key, improvement_percent
-from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem
+from fore_rsi.workflow_runtimes.experiment_report import ExperimentMetricResult
+from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem, format_seconds
 
-from .i18n import ACTIVE_STATUSES, STATUS_STYLES
+from .i18n import (
+    ACTIVE_STATUSES,
+    COLOR_AMBER,
+    COLOR_BLUE,
+    COLOR_GREEN,
+    COLOR_LAVENDER,
+    COLOR_ROSE,
+    COLOR_SKY,
+    STATUS_STYLES,
+    DisplayStatus,
+)
 
-__all__ = ["ExplorationGraph", "GraphNode"]
+__all__ = ["ExplorationGraph", "GraphNode", "nodes_equal"]
 
 type GraphNode = ExplorationItem | Path
 
-BOX_WIDTH = 24
-GUTTER_WIDTH = 6
+BOX_WIDTH = 32
+INNER_WIDTH = BOX_WIDTH - 4
+CARD_HEIGHT = 5
+WATCHDOG_CARD_HEIGHT = 4
+GUTTER_WIDTH = 8
 COLUMN_STEP = BOX_WIDTH + GUTTER_WIDTH
+ROW_GAP = 1
+CANVAS_PAD_X = 2
+CANVAS_PAD_Y = 1
+
 ARROWHEAD = "►"
 EDGE_STYLE = "dim"
 SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
-ANIMATION_INTERVAL_SECONDS = 0.15
+ANIMATION_INTERVAL_SECONDS = 0.20
+
+STATUS_GLYPHS: dict[DisplayStatus, str] = {
+    "pending_confirmation": "◌",
+    "approved": "●",
+    "rejected": "✕",
+    "exploring": "●",
+    "queued_for_experiment": "◷",
+    "experimenting": "●",
+    "blocked": "!",
+    "retired": "○",
+    "mature": "✓",
+}
 
 LINE_LEFT = 1
 LINE_RIGHT = 2
@@ -61,7 +91,7 @@ BOX_LINE_GLYPHS: dict[int, str] = {
 
 @dataclass(slots=True)
 class RenderedCard:
-    """Cached geometry, status color, labels, and live-working flag for one graph card."""
+    """Cached geometry, semantic styles, structured lines, and animation state for one card."""
 
     node: GraphNode | None
     x: int
@@ -69,16 +99,24 @@ class RenderedCard:
     height: int
     selected: bool
     color: str
-    labels: tuple[str, ...]
+    muted: bool
+    id_prefix: str
+    title: str
+    status_label: str
+    status_glyph: str
+    lineage_tag: str
+    footer_text: str
+    footer_style: str
     working: bool
 
 
 class ExplorationGraph(ScrollableContainer):
     """Interactive scrollable canvas rendering the exploration DAG and Watchdog report chain.
 
-    Mounted inside `WorkProgressApp`. Places exploration nodes left-to-right by topological depth
-    with uniform subtle orthogonal box-drawing arrows (`───►`), renders published Watchdog reviews
-    along an independent horizontal node track underneath, and updates selection or active-node
+    Mounted inside `WorkProgressApp`. Orders each generation by parent barycenter to avoid wire
+    crossings, aligns children and parents along shared horizontal centerlines (`y + height // 2`),
+    renders structured 5-row exploration cards with headline `% vs #0` gains, places Watchdog
+    reviews along an independent horizontal track underneath, and updates selection or active-node
     animations in place (`layout=False`) by rebuilding only the affected canvas rows.
     """
 
@@ -91,7 +129,7 @@ class ExplorationGraph(ScrollableContainer):
             self.item = item
 
     DEFAULT_CSS = """
-    ExplorationGraph { height: 1fr; }
+    ExplorationGraph { height: 1fr; align: left middle; }
     ExplorationGraph > Static { width: auto; height: auto; }
     """
 
@@ -134,50 +172,53 @@ class ExplorationGraph(ScrollableContainer):
         hidden=frozenset(),
         watchdog_reports: Sequence[Path] = (),
     ) -> None:
-        """Compute DAG and Watchdog chain geometry, rasterize uniform orthogonal arrows, and render.
+        """Compute parent-aligned DAG geometry, rasterize orthogonal arrows, and render cards.
 
         Called by `WorkProgressApp.redraw()`. Caches `RenderedCard` entries and `self.canvas_rows`
         so `update_selection()` and `advance_animation()` touch only the rows whose boxes changed.
 
         Rendering & animation pipeline:
-            compute `measurement_labels` per item --> `layout(items, hidden, measurement_labels)`
-                --> assign arrival `ports` & per-source vertical gutter channels
-                --> rasterize uniform `EDGE_STYLE` orthogonal connectors (`─│╭╮╰╯├┤┼`) + `►`
-                --> build exploration cards & Watchdog chain cards
+            `layout(items, hidden)` (barycenter ordering + bidirectional parent/child centering)
+                --> assign centered departure & symmetric arrival `ports`
+                --> rasterize pass-through rails & orthogonal connectors (`─│╭╮╰╯├┤┼`) + `►`
+                --> build structured exploration cards & Watchdog chain cards
                 --> `sync_animation_timer()` --> rebuild `canvas_rows` --> `flush_canvas`
         """
         old_size = (self.canvas_width, self.canvas_height)
         by_id = {item.exploration_id: item for item in items}
-        statuses = {key: self.app.display_status(item) for key, item in by_id.items()}
+        statuses: dict[str, DisplayStatus] = {
+            key: self.app.display_status(item) for key, item in by_id.items()
+        }
         styles = {key: STATUS_STYLES[status] for key, status in statuses.items()}
         self.selected = selected
         selected_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
         selected_report = selected if isinstance(selected, Path) else None
-        measurement_labels = {key: self.measurement_labels(item) for key, item in by_id.items()}
-        positions, edges, heights = layout(items, hidden, measurement_labels)
+        positions, edges, heights, visible_parents = layout(items, hidden)
 
-        incoming = defaultdict(list)
+        incoming: dict[str, list[object]] = defaultdict(list)
         for source, target in edges:
             if isinstance(target, str):
                 incoming[target].append(source)
-        ports = {}
+        ports: dict[tuple[object, str], int] = {}
         for target, sources in incoming.items():
-            sources.sort(key=lambda source: positions[source][1])
-            for row, source in enumerate(sources, start=1):
-                ports[source, target] = positions[target][1] + row
+            sources.sort(key=lambda source: node_midpoint(positions[source][1], heights[source]))
+            target_y = positions[target][1]
+            target_h = heights[target]
+            for port_y, source in zip(arrival_rows(target_y, target_h, len(sources)), sources):
+                ports[source, target] = port_y
 
         column_sources: dict[int, list[object]] = defaultdict(list)
         for source, _ in edges:
             source_x = positions[source][0]
             if source not in column_sources[source_x]:
                 column_sources[source_x].append(source)
-        source_channels = {
-            (source_x, source): index
-            for source_x, group in column_sources.items()
-            for index, source in enumerate(
-                sorted(group, key=lambda key: positions[key][1])
-            )
-        }
+        source_channels: dict[tuple[int, object], int] = {}
+        usable_channels = max(1, GUTTER_WIDTH - 3)
+        for source_x, group in column_sources.items():
+            ordered = sorted(group, key=lambda key: node_midpoint(positions[key][1], heights[key]))
+            start_lane = max(0, (usable_channels - min(len(ordered), usable_channels)) // 2)
+            for index, source in enumerate(ordered):
+                source_channels[source_x, source] = (start_lane + index) % usable_channels
 
         self.edge_cells = {}
         self.edge_arrows = set()
@@ -186,34 +227,34 @@ class ExplorationGraph(ScrollableContainer):
         self.active_nodes = []
         self.node_regions = {}
 
-        # Stage 1: Rasterize pass-through horizontal rails across skipped intermediate columns.
+        # Stage 1: Rasterize 1-row pass-through horizontal rails across skipped intermediate columns.
         for key, (wx, wy) in positions.items():
             if isinstance(key, tuple):
-                draw_horizontal_rail(self.edge_cells, wx, wx + BOX_WIDTH - 1, wy + 1)
+                draw_horizontal_rail(self.edge_cells, wx, wx + BOX_WIDTH - 1, wy)
 
-        # Stage 2: Rasterize uniform orthogonal connectors and `►` arrowheads across gutters.
-        usable_channels = max(1, GUTTER_WIDTH - 3)
+        # Stage 2: Rasterize centered orthogonal connectors and `►` arrowheads across gutters.
         for source, target in edges:
             source_x, source_y = positions[source]
             target_x, target_y = positions[target]
             start_x = source_x + BOX_WIDTH
+            start_y = node_midpoint(source_y, heights[source])
             channel = source_channels[source_x, source]
-            mid_x = start_x + 1 + (channel % usable_channels)
+            mid_x = start_x + 2 + channel
             if isinstance(target, str):
                 arrival_y = ports[source, target]
-                arrow_x = target_x - 1
+                arrow_x = target_x - 2
                 self.edge_arrows.add((arrow_x, arrival_y))
                 draw_orthogonal_edge(
                     self.edge_cells,
-                    (start_x, source_y + 1),
+                    (start_x, start_y),
                     (arrow_x - 1, arrival_y),
                     mid_x,
                 )
             else:
                 draw_orthogonal_edge(
                     self.edge_cells,
-                    (start_x, source_y + 1),
-                    (target_x - 1, target_y + 1),
+                    (start_x, start_y),
+                    (target_x - 1, target_y),
                     mid_x,
                 )
 
@@ -226,19 +267,19 @@ class ExplorationGraph(ScrollableContainer):
             height = heights[key]
             if item:
                 self.node_regions[Region(x, y, BOX_WIDTH, height)] = item
+            status = statuses.get(key)
             subtitle, color = styles.get(key, ("External reference", "default"))
-            title = f"#{key} {item.name}" if item else f"#{key}"
-            labels = [title, self.app.tr(subtitle)]
-            if item and item.branch_stop_reason:
-                labels.append(self.app.tr("Stopped"))
-            labels.extend(measurement_labels.get(key, ()))
             is_selected = key == selected_id
             working = (
                 live
                 and item is not None
                 and not item.branch_stop_reason
-                and statuses.get(key) in ACTIVE_STATUSES
+                and status in ACTIVE_STATUSES
             )
+            muted = status == "retired"
+            glyph = STATUS_GLYPHS.get(status, "◦") if status is not None else "◦"
+            lineage_tag = self.lineage_badge(key, visible_parents.get(key, ()))
+            footer_text, footer_style = self.card_footer(item, status)
             card = RenderedCard(
                 node=item,
                 x=x,
@@ -246,7 +287,14 @@ class ExplorationGraph(ScrollableContainer):
                 height=height,
                 selected=is_selected,
                 color=color,
-                labels=tuple(labels),
+                muted=muted,
+                id_prefix=f"#{key}",
+                title=item.name if item else "",
+                status_label=self.app.tr(subtitle),
+                status_glyph=glyph,
+                lineage_tag=lineage_tag,
+                footer_text=footer_text,
+                footer_style=footer_style,
                 working=working,
             )
             self.cards.append(card)
@@ -254,51 +302,56 @@ class ExplorationGraph(ScrollableContainer):
                 self.active_nodes.append(card)
             self.paint_card(card)
 
-        dag_width = max((x + BOX_WIDTH for x, _ in positions.values()), default=0)
-        dag_height = max(
-            (y + heights.get(key, 4) for key, (_, y) in positions.items()),
+        dag_width = max((x + BOX_WIDTH + CANVAS_PAD_X for x, _ in positions.values()), default=0)
+        dag_bottom = max(
+            (y + heights[key] for key, (_, y) in positions.items()),
             default=0,
         )
 
         # Stage 4: Append published Watchdog reports as an independent horizontal node chain.
         watchdog_width = 0
-        total_height = dag_height
+        total_height = dag_bottom + (CANVAS_PAD_Y if dag_bottom else 0)
         if watchdog_reports:
-            chain_y = dag_height + 2 if dag_height else 0
-            card_height = 4
+            chain_y = dag_bottom + 2 if dag_bottom else CANVAS_PAD_Y
             for index, report_path in enumerate(watchdog_reports):
-                x = index * COLUMN_STEP
+                x = CANVAS_PAD_X + index * COLUMN_STEP
                 number = index + 1
                 is_selected = report_path == selected_report
-                labels = (
-                    self.app.tr("Watchdog #{number}").format(number=number),
-                    self.app.tr("Review #{number}").format(number=number),
-                )
                 card = RenderedCard(
                     node=report_path,
                     x=x,
                     y=chain_y,
-                    height=card_height,
+                    height=WATCHDOG_CARD_HEIGHT,
                     selected=is_selected,
-                    color="cyan",
-                    labels=labels,
+                    color=COLOR_SKY,
+                    muted=False,
+                    id_prefix="",
+                    title=self.app.tr("Watchdog #{number}").format(number=number),
+                    status_label=self.app.tr("Review #{number}").format(number=number),
+                    status_glyph="✓",
+                    lineage_tag=self.app.tr("Published"),
+                    footer_text="",
+                    footer_style="",
                     working=False,
                 )
                 self.cards.append(card)
                 self.paint_card(card)
-                self.node_regions[Region(x, chain_y, BOX_WIDTH, card_height)] = report_path
+                self.node_regions[Region(x, chain_y, BOX_WIDTH, WATCHDOG_CARD_HEIGHT)] = report_path
                 if index > 0:
-                    prev_end = (index - 1) * COLUMN_STEP + BOX_WIDTH
-                    arrow_x = x - 1
-                    self.edge_arrows.add((arrow_x, chain_y + 1))
+                    prev_end = CANVAS_PAD_X + (index - 1) * COLUMN_STEP + BOX_WIDTH
+                    arrow_x = x - 2
+                    wire_y = node_midpoint(chain_y, WATCHDOG_CARD_HEIGHT)
+                    self.edge_arrows.add((arrow_x, wire_y))
                     draw_orthogonal_edge(
                         self.edge_cells,
-                        (prev_end, chain_y + 1),
-                        (arrow_x - 1, chain_y + 1),
-                        prev_end + 2,
+                        (prev_end, wire_y),
+                        (arrow_x - 1, wire_y),
+                        prev_end + 3,
                     )
-            watchdog_width = (len(watchdog_reports) - 1) * COLUMN_STEP + BOX_WIDTH
-            total_height = chain_y + card_height
+            watchdog_width = (
+                CANVAS_PAD_X + (len(watchdog_reports) - 1) * COLUMN_STEP + BOX_WIDTH + CANVAS_PAD_X
+            )
+            total_height = chain_y + WATCHDOG_CARD_HEIGHT + CANVAS_PAD_Y
 
         self.canvas_width = max(dag_width, watchdog_width)
         self.canvas_height = total_height
@@ -325,13 +378,7 @@ class ExplorationGraph(ScrollableContainer):
 
     def paint_card(self, card: RenderedCard) -> None:
         """Rasterize `card`'s box rows into `self.node_boxes`."""
-        lines = build_node_box(
-            card.labels,
-            card.height,
-            card.selected,
-            card.color,
-            self.anim_tick if card.working else None,
-        )
+        lines = build_node_box(card, self.anim_tick if card.working else None)
         for offset, line in enumerate(lines):
             self.node_boxes[card.x, card.y + offset] = line
 
@@ -411,23 +458,120 @@ class ExplorationGraph(ScrollableContainer):
         )
         self.canvas_surface.update(drawing, layout=layout_changed)
 
-    def measurement_labels(self, item: ExplorationItem) -> tuple[str, ...]:
-        """Return compact card subtitle lines summarizing `#0` or single-metric percentage gain."""
-        if item.exploration_id == BASELINE_ID:
-            return (self.app.tr("Baseline"),)
-        if not item.measurements:
-            return ()
-        if len(item.measurements) == 1:
-            measurement = item.measurements[0]
-            gain = improvement_percent(
-                measurement, self.app.baselines.get(comparison_key(measurement))
-            )
-            if gain is not None:
-                return (
-                    f"{measurement.metric} · {measurement.condition}",
-                    self.app.tr("{gain:+.3g}% vs #0").format(gain=gain),
+    def lineage_badge(self, key: str, parents: Sequence[str]) -> str:
+        """Return a compact right-side badge for row 2 (`Baseline` or parent IDs like `← #0`)."""
+        if key == BASELINE_ID:
+            return self.app.tr("Baseline")
+        if not parents:
+            return ""
+        if len(parents) <= 2:
+            return "← " + "+".join(f"#{parent}" for parent in parents)
+        return f"← #{parents[0]}+{len(parents) - 1}"
+
+    def card_footer(
+        self,
+        item: ExplorationItem | None,
+        status: DisplayStatus | None,
+    ) -> tuple[str, str]:
+        """Return `(footer_text, style)` for row 3 showing quantitative metrics or concise stage state."""
+        if item is None:
+            return ("", "dim")
+
+        valid_measured = [
+            m for m in item.measurements if m.status == "valid" and m.value is not None
+        ]
+        reference_measured = [
+            m for m in item.measurements if m.status == "reference" and m.value is not None
+        ]
+        failed_count = sum(1 for m in item.measurements if m.status == "failed")
+
+        if item.exploration_id != BASELINE_ID and valid_measured:
+            scored: list[tuple[float, ExperimentMetricResult]] = []
+            for measurement in valid_measured:
+                gain = improvement_percent(
+                    measurement, self.app.baselines.get(comparison_key(measurement))
                 )
-        return (self.app.tr("Measurements"),)
+                if gain is not None:
+                    scored.append((gain, measurement))
+            if scored:
+                best_gain, best_metric = max(scored, key=lambda pair: pair[0])
+                value_str = format_card_metric(best_metric.value, best_metric.unit)
+                if best_gain > 0.05:
+                    arrow, style = "↑ ", f"bold {COLOR_GREEN}"
+                elif best_gain < -0.05:
+                    arrow, style = "↓ ", COLOR_ROSE
+                else:
+                    arrow, style = "", "dim"
+                return (
+                    self.app.tr("{arrow}{gain:+.1f}% · {value}").format(
+                        arrow=arrow, gain=best_gain, value=value_str
+                    ),
+                    style,
+                )
+
+        if valid_measured:
+            lead = select_lead_measurement(valid_measured)
+            value_str = format_card_metric(lead.value, lead.unit)
+            if len(valid_measured) == 1:
+                return (f"{value_str} · {lead.condition}", COLOR_SKY)
+            return (
+                self.app.tr("{value} · {count} metrics").format(
+                    value=value_str, count=len(valid_measured)
+                ),
+                COLOR_SKY,
+            )
+
+        if reference_measured:
+            lead = select_lead_measurement(reference_measured)
+            value_str = format_card_metric(lead.value, lead.unit)
+            return (self.app.tr("{value} (ref)").format(value=value_str), COLOR_SKY)
+
+        if failed_count:
+            if status in ("pending_confirmation", "approved", "exploring"):
+                return (self.app.tr("Revising for retry"), COLOR_BLUE)
+            if item.exploration_id == BASELINE_ID and status == "mature":
+                return (
+                    self.app.tr("Default config OOM (see child control)"),
+                    COLOR_AMBER,
+                )
+            template = (
+                "Baseline failed ({count})"
+                if item.exploration_id == BASELINE_ID
+                else "Evaluation failed ({count})"
+            )
+            return (self.app.tr(template).format(count=failed_count), COLOR_ROSE)
+
+        if item.branch_stop_reason:
+            return (self.app.tr("Stopped"), "dim")
+        if status == "experimenting" and item.estimated_seconds:
+            return (
+                self.app.tr("Running · est. {duration}").format(
+                    duration=format_seconds(item.estimated_seconds)
+                ),
+                COLOR_SKY,
+            )
+        if status in ("approved", "exploring") and item.prior_stage_durations:
+            return (
+                self.app.tr("Stage {stage} · implementing").format(
+                    stage=len(item.prior_stage_durations)
+                ),
+                COLOR_BLUE,
+            )
+        if item.exploration_id == BASELINE_ID and status == "mature":
+            return (self.app.tr("Verified & adopted"), "dim")
+        stage_defaults: dict[DisplayStatus, str] = {
+            "pending_confirmation": "Awaiting direction review",
+            "approved": "Implementing & exploring",
+            "exploring": "Implementing & exploring",
+            "queued_for_experiment": "Waiting in experiment queue",
+            "experimenting": "Running evaluation…",
+            "mature": "Verified & adopted",
+            "retired": "Unadopted branch",
+            "rejected": "Rejected",
+            "blocked": "Blocked",
+        }
+        default_label = stage_defaults.get(status, "") if status is not None else ""
+        return (self.app.tr(default_label) if default_label else "", "dim")
 
     def action_move_node(self, direction: str) -> None:
         """Select and scroll to the nearest exploration or Watchdog card in `direction`."""
@@ -471,7 +615,7 @@ class ExplorationGraph(ScrollableContainer):
 
 
 # -----------------------------------------------------------------------------
-# Node card rendering, border-comet animation, topological layout, and edges
+# Node card rendering, border-comet animation, parent-aligned layout, and edges
 # -----------------------------------------------------------------------------
 
 
@@ -482,21 +626,98 @@ def nodes_equal(left: GraphNode | None, right: GraphNode | None) -> bool:
     return left == right
 
 
-def center_box_text(label: str, text_style: str = "") -> Text:
-    """Truncate and center `label` inside the `BOX_WIDTH - 2` interior width of a node card."""
-    content = Text(" ".join(label.split()), style=text_style)
-    content.truncate(BOX_WIDTH - 2, overflow="ellipsis")
-    content.align("center", BOX_WIDTH - 2)
-    return content
+def select_lead_measurement(
+    measurements: Sequence[ExperimentMetricResult],
+) -> ExperimentMetricResult:
+    """Pick the primary headline measurement (preferring throughput metrics under higher concurrency)."""
+    for candidate in reversed(measurements):
+        lowered = candidate.metric.lower()
+        if "throughput" in lowered or "吞吐" in lowered or "tps" in lowered:
+            return candidate
+    return measurements[0]
+
+
+def format_card_metric(value: float | None, unit: str) -> str:
+    """Format `(value, unit)` compactly (`1250 tok/s`, `28.4 us`) for 28-column node cards."""
+    if value is None:
+        return "—"
+    compact_unit = unit.strip().replace("tokens/s", "tok/s").replace("token/s", "tok/s")
+    if abs(value) >= 100 and value == round(value):
+        num = f"{round(value)}"
+    else:
+        num = f"{value:.4g}"
+    return f"{num} {compact_unit}" if compact_unit else num
+
+
+def padded_card_line(content: Text) -> Text:
+    """Truncate or right-pad `content` to `INNER_WIDTH` cells with 1-space inner card margins."""
+    fitted = content.copy()
+    fitted.no_wrap = True
+    fitted.truncate(INNER_WIDTH, overflow="ellipsis", pad=True)
+    return Text.assemble(" ", fitted, " ")
+
+
+def format_title_row(card: RenderedCard) -> Text:
+    """Build row 1 combining a bold `#ID` badge and the left-aligned node title."""
+    clean_title = " ".join(card.title.split())
+    row = Text(no_wrap=True)
+    if card.id_prefix:
+        badge_style = (
+            f"bold {card.color}"
+            if card.color != "default" and (card.selected or not card.muted)
+            else ("bold" if card.selected else ("dim" if card.muted else "bold"))
+        )
+        row.append(card.id_prefix, style=badge_style)
+        if clean_title:
+            title_style = "bold" if card.selected else ("dim" if card.muted else "")
+            row.append(" " + clean_title, style=title_style)
+    else:
+        title_style = f"bold {card.color}" if card.selected and card.color != "default" else "bold"
+        row.append(clean_title, style=title_style)
+    return padded_card_line(row)
+
+
+def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
+    """Build row 2 pairing the left status indicator with a right-aligned lineage tag."""
+    glyph = spinner if spinner is not None else card.status_glyph
+    if card.muted and not card.selected:
+        status_style = "dim"
+    elif card.color == "default":
+        status_style = "bold" if (card.selected or spinner is not None) else ""
+    elif card.selected or spinner is not None or card.color in (COLOR_GREEN, COLOR_LAVENDER):
+        status_style = f"bold {card.color}"
+    else:
+        status_style = card.color
+
+    left = Text(f"{glyph} {card.status_label}", style=status_style, no_wrap=True)
+    right = Text(card.lineage_tag, style="dim", no_wrap=True) if card.lineage_tag else Text()
+    if not right.plain:
+        return padded_card_line(left)
+
+    max_left = max(8, INNER_WIDTH - right.cell_len - 1)
+    if left.cell_len > max_left:
+        left.truncate(max_left, overflow="ellipsis")
+    gap = max(1, INNER_WIDTH - left.cell_len - right.cell_len)
+    combined = Text.assemble(left, " " * gap, right)
+    return padded_card_line(combined)
+
+
+def format_footer_row(card: RenderedCard) -> Text:
+    """Build row 3 showing headline `% vs #0` gain, experiment summary, or current stage."""
+    style = "dim" if (card.muted and not card.selected) else card.footer_style
+    text = Text(" ".join(card.footer_text.split()), style=style, no_wrap=True)
+    return padded_card_line(text)
 
 
 def active_comet_styles(color: str) -> tuple[str, str]:
     """Return `(head_style, tail_style)` for the animated border comet given base `color`."""
-    if color == "green":
-        return "bold bright_green", "bright_green"
-    if color in ("blue", "default"):
-        return "bold bright_cyan", "cyan"
-    return "bold bright_cyan", f"bold {color}"
+    if color == COLOR_GREEN:
+        return f"bold {COLOR_GREEN}", COLOR_GREEN
+    if color == COLOR_SKY:
+        return f"bold {COLOR_SKY}", COLOR_SKY
+    if color in (COLOR_BLUE, "default"):
+        return f"bold {COLOR_BLUE}", COLOR_BLUE
+    return f"bold {color}", color
 
 
 def comet_border_cell(
@@ -536,42 +757,40 @@ def append_coalesced_border(cells: Sequence[tuple[str, str]]) -> Text:
     return line
 
 
-def build_node_box(
-    labels: Sequence[str],
-    height: int,
-    selected: bool,
-    color: str,
-    anim_tick: int | None = None,
-) -> list[Text]:
-    """Build all `height` rows of one node card, optionally animating its border and status row."""
+def build_node_box(card: RenderedCard, anim_tick: int | None = None) -> list[Text]:
+    """Build all `card.height` rows of one node card, animating its border when `anim_tick` is set."""
     top_left, top_right, bottom_left, bottom_right, horizontal, vertical = (
-        "╔╗╚╝═║" if selected else "╭╮╰╯─│"
+        "╔╗╚╝═║" if card.selected else "╭╮╰╯─│"
     )
-    border_style = f"bold {color}" if selected and color != "default" else ("bold" if selected else color)
-    padded_labels = list(labels) + [""] * (height - 2 - len(labels))
+    if card.selected:
+        border_style = f"bold {card.color}" if card.color != "default" else "bold"
+    elif card.muted:
+        border_style = "dim"
+    else:
+        border_style = card.color
+
+    spinner = SPINNER_FRAMES[anim_tick % len(SPINNER_FRAMES)] if anim_tick is not None else None
+    interior_rows = [format_title_row(card), format_status_row(card, spinner)]
+    if card.height >= 5:
+        interior_rows.append(format_footer_row(card))
+    while len(interior_rows) < card.height - 2:
+        interior_rows.append(padded_card_line(Text()))
+
     if anim_tick is None:
         lines = [Text(top_left + horizontal * (BOX_WIDTH - 2) + top_right, style=border_style)]
-        for row_idx, label in enumerate(padded_labels):
-            label_style = "bold" if row_idx == 0 and selected else ""
-            lines.append(
-                Text.assemble(
-                    (vertical, border_style),
-                    center_box_text(label, label_style),
-                    (vertical, border_style),
-                )
-            )
+        for row in interior_rows:
+            lines.append(Text.assemble((vertical, border_style), row, (vertical, border_style)))
         lines.append(
             Text(bottom_left + horizontal * (BOX_WIDTH - 2) + bottom_right, style=border_style)
         )
         return lines
 
+    height = card.height
     half = BOX_WIDTH + height - 2
     head = anim_tick % half
-    head_style, tail_style = active_comet_styles(color)
-    heavy_h = horizontal if selected else "━"
-    heavy_v = vertical if selected else "┃"
-    spinner = SPINNER_FRAMES[anim_tick % len(SPINNER_FRAMES)]
-    status_style = "bold" if color == "default" else f"bold {color}"
+    head_style, tail_style = active_comet_styles(card.color)
+    heavy_h = horizontal if card.selected else "━"
+    heavy_v = vertical if card.selected else "┃"
 
     top_cells = []
     for col in range(BOX_WIDTH):
@@ -585,7 +804,7 @@ def build_node_box(
     lines = [append_coalesced_border(top_cells)]
 
     perimeter = 2 * half
-    for row_index, label in enumerate(padded_labels):
+    for row_index, row in enumerate(interior_rows):
         offset = row_index + 1
         left_glyph, left_style = comet_border_cell(
             perimeter - offset, half, head, vertical, heavy_v, head_style, tail_style, border_style
@@ -600,14 +819,7 @@ def build_node_box(
             tail_style,
             border_style,
         )
-        content = (
-            center_box_text(f"{spinner} {label}", status_style)
-            if row_index == 1
-            else center_box_text(label, "bold" if row_index == 0 and selected else "")
-        )
-        lines.append(
-            Text.assemble((left_glyph, left_style), content, (right_glyph, right_style))
-        )
+        lines.append(Text.assemble((left_glyph, left_style), row, (right_glyph, right_style)))
 
     bottom_cells = []
     for col in range(BOX_WIDTH):
@@ -632,9 +844,96 @@ def build_node_box(
     return lines
 
 
-def layout(items, hidden, measurement_labels):
-    """Compute `(positions, edges, heights)` placing each generation in its own vertical column."""
-    parents = {
+def node_sort_key(node: object) -> tuple[int, int, str]:
+    """Sort numeric exploration IDs naturally ahead of lexical IDs and pass-through tuples."""
+    if isinstance(node, str):
+        return (0, int(node), "") if node.isdecimal() else (1, 0, node)
+    return (2, 0, repr(node))
+
+
+def node_midpoint(y: int, height: int) -> int:
+    """Return the vertical center row of a card or 1-row pass-through rail."""
+    return y + height // 2
+
+
+def arrival_rows(target_y: int, target_height: int, count: int) -> list[int]:
+    """Return `count` incoming port rows centered symmetrically around `target_y`'s midpoint."""
+    if count <= 1:
+        return [node_midpoint(target_y, target_height)]
+    interior = max(1, target_height - 2)
+    if count == 2 and interior >= 3:
+        center = node_midpoint(target_y, target_height)
+        return [center - 1, center + 1]
+    start_offset = 1 + max(0, (interior - count) // 2)
+    return [target_y + min(interior, start_offset + idx) for idx in range(count)]
+
+
+def place_column_toward_targets(
+    column: Sequence[object],
+    heights: dict[object, int],
+    desired_centers: dict[object, float],
+) -> dict[object, int]:
+    """Place `column` items near `desired_centers` without overlap via colliding-block centering.
+
+    Merges adjacent items whenever their ideal positions would overlap (Pool Adjacent Violators),
+    centering each contiguous block on the mean of its members' `desired_centers` so fan-outs
+    straddle their parent symmetrically and 1-to-1 children align on straight horizontal lines.
+    """
+    blocks: list[list[object]] = []
+    block_starts: list[float] = []
+
+    def block_span(members: Sequence[object]) -> int:
+        return sum(heights[m] for m in members) + ROW_GAP * (len(members) - 1)
+
+    def ideal_block_start(members: Sequence[object]) -> float:
+        offsets: list[tuple[int, object]] = []
+        offset = 0
+        for member in members:
+            offsets.append((offset, member))
+            offset += heights[member] + ROW_GAP
+        deltas = [
+            desired_centers[member] - (rel_y + heights[member] // 2)
+            for rel_y, member in offsets
+            if member in desired_centers
+        ]
+        return sum(deltas) / len(deltas) if deltas else 0.0
+
+    for key in column:
+        blocks.append([key])
+        block_starts.append(ideal_block_start(blocks[-1]))
+        while len(blocks) >= 2:
+            prev_end = block_starts[-2] + block_span(blocks[-2]) + ROW_GAP
+            if prev_end <= block_starts[-1]:
+                break
+            merged = blocks[-2] + blocks[-1]
+            blocks[-2:] = [merged]
+            block_starts[-2:] = [ideal_block_start(merged)]
+
+    ys: dict[object, int] = {}
+    prev_bottom: int | None = None
+    for members, start in zip(blocks, block_starts):
+        cursor = round(start)
+        if prev_bottom is not None:
+            cursor = max(cursor, prev_bottom + ROW_GAP)
+        for member in members:
+            ys[member] = cursor
+            cursor += heights[member] + ROW_GAP
+        prev_bottom = cursor - ROW_GAP
+    return ys
+
+
+def layout(items: Sequence[ExplorationItem], hidden=frozenset()):
+    """Compute `(positions, edges, heights, parents)` with barycenter order and parent-child alignment.
+
+    Layout pipeline:
+        prune `hidden` nodes while preserving transitive edges
+            --> assign topological `depths` & 1-row pass-through `waypoints`
+            --> order each column by parent barycenter (minimizing edge crossings)
+            --> forward Y pass (align children with parent midpoints)
+            --> backward Y pass (center multi-child parents over their children)
+            --> forward polish pass & normalize `(CANVAS_PAD_X, CANVAS_PAD_Y)`
+    """
+    parents: dict[str, list[str]] = {
         item.exploration_id: list(dict.fromkeys(item.parent_exploration_ids))
         for item in items
     }
@@ -645,51 +944,116 @@ def layout(items, hidden, measurement_labels):
                     dict.fromkeys(
                         ancestor
                         for parent in parents[key]
-                        for ancestor in (parents[parent] if parent in hidden else [parent])
+                        for ancestor in (parents.get(parent, [parent]) if parent in hidden else [parent])
                     )
                 )
         parents = {key: sources for key, sources in parents.items() if key not in hidden}
 
-    columns = defaultdict(list)
-    depths = {}
+    if not parents:
+        return {}, [], {}, parents
+
+    columns: dict[int, list[object]] = defaultdict(list)
+    depths: dict[object, int] = {}
     for key in TopologicalSorter(parents).static_order():
-        depth = max((depths[parent] + 1 for parent in parents.get(key, ())), default=0)
+        depth = max((depths.get(parent, -1) + 1 for parent in parents.get(key, ())), default=0)
         depths[key] = depth
         columns[depth].append(key)
 
-    edges = []
+    edges: list[tuple[object, object]] = []
+    incoming_adj: dict[object, list[object]] = defaultdict(list)
+    outgoing_adj: dict[object, list[object]] = defaultdict(list)
     for child, sources in parents.items():
         for parent in sources:
-            previous = parent
+            if parent not in depths:
+                depths[parent] = 0
+                columns[0].append(parent)
+            previous: object = parent
             for depth in range(depths[parent] + 1, depths[child]):
                 waypoint = (parent, child, depth)
+                depths[waypoint] = depth
                 columns[depth].append(waypoint)
                 edges.append((previous, waypoint))
+                outgoing_adj[previous].append(waypoint)
+                incoming_adj[waypoint].append(previous)
                 previous = waypoint
             edges.append((previous, child))
+            outgoing_adj[previous].append(child)
+            incoming_adj[child].append(previous)
 
-    minimum_heights = {
-        item.exploration_id: (
-            4 + bool(item.branch_stop_reason) + len(measurement_labels[item.exploration_id])
+    heights: dict[object, int] = {}
+    for key in depths:
+        if isinstance(key, tuple):
+            heights[key] = 1
+        else:
+            heights[key] = max(CARD_HEIGHT, len(incoming_adj.get(key, ())) + 2)
+
+    max_depth = max(columns)
+    columns[0].sort(key=node_sort_key)
+    order_rank: dict[object, float] = {key: float(idx) for idx, key in enumerate(columns[0])}
+    for depth in range(1, max_depth + 1):
+        col = columns[depth]
+        col.sort(
+            key=lambda key: (
+                (
+                    sum(order_rank[src] for src in incoming_adj[key]) / len(incoming_adj[key])
+                    if incoming_adj.get(key)
+                    else float("inf")
+                ),
+                node_sort_key(key),
+            )
         )
-        for item in items
+        for idx, key in enumerate(col):
+            order_rank[key] = float(idx)
+
+    # Pass 1 (left-to-right): align children across from the average midpoint of their parents.
+    y_coords: dict[object, int] = {}
+    cursor = 0
+    for key in columns[0]:
+        y_coords[key] = cursor
+        cursor += heights[key] + ROW_GAP
+
+    for depth in range(1, max_depth + 1):
+        desired = {
+            key: sum(node_midpoint(y_coords[src], heights[src]) for src in incoming_adj[key])
+            / len(incoming_adj[key])
+            for key in columns[depth]
+            if incoming_adj.get(key)
+        }
+        y_coords.update(place_column_toward_targets(columns[depth], heights, desired))
+
+    # Pass 2 (right-to-left): center parents over the vertical span of their outgoing children.
+    for depth in range(max_depth - 1, -1, -1):
+        desired_parents: dict[object, float] = {}
+        for key in columns[depth]:
+            children = outgoing_adj.get(key, ())
+            if children:
+                child_mids = [node_midpoint(y_coords[ch], heights[ch]) for ch in children]
+                desired_parents[key] = (min(child_mids) + max(child_mids)) / 2.0
+            else:
+                desired_parents[key] = float(node_midpoint(y_coords[key], heights[key]))
+        y_coords.update(place_column_toward_targets(columns[depth], heights, desired_parents))
+
+    # Pass 3 (left-to-right): snap single-parent / leaf columns cleanly onto settled parent rows.
+    for depth in range(1, max_depth + 1):
+        desired_final: dict[object, float] = {}
+        for key in columns[depth]:
+            sources = incoming_adj.get(key, ())
+            children = outgoing_adj.get(key, ())
+            if sources and not children:
+                desired_final[key] = sum(
+                    node_midpoint(y_coords[src], heights[src]) for src in sources
+                ) / len(sources)
+            else:
+                desired_final[key] = float(node_midpoint(y_coords[key], heights[key]))
+        y_coords.update(place_column_toward_targets(columns[depth], heights, desired_final))
+
+    min_y = min(y_coords.values(), default=0)
+    shift_y = CANVAS_PAD_Y - min_y
+    positions = {
+        key: (CANVAS_PAD_X + depths[key] * COLUMN_STEP, y + shift_y)
+        for key, y in y_coords.items()
     }
-    heights = {
-        key: max(minimum_heights.get(key, 4), len(parents.get(key, ())) + 2)
-        for key in depths
-    }
-    column_heights = {
-        depth: sum(heights.get(key, 4) + 1 for key in column) - 1
-        for depth, column in columns.items()
-    }
-    height = max(column_heights.values(), default=0)
-    positions = {}
-    for depth, column in columns.items():
-        y = (height - column_heights[depth]) // 2
-        for key in column:
-            positions[key] = (depth * COLUMN_STEP, y)
-            y += heights.get(key, 4) + 1
-    return positions, edges, heights
+    return positions, edges, heights, parents
 
 
 def draw_horizontal_rail(

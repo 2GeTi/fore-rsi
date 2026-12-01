@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Headless PTY driver executing Antigravity's native `/fork` command on an idle seed."""
+"""Headless PTY driver executing Antigravity's native `/fork` command on an unlocked seed."""
 
 import asyncio
 import json
@@ -33,11 +33,11 @@ async def fork_conversation(
 ) -> str:
     """Open `parent_id` in a private PTY, execute `/fork`, close `agy`, and return the child UUID.
 
-    Called by `AntigravityAgentRuntime.fork_from()` after closing the parent's ACP writer.
+    Called by `AntigravityAgentRuntime.fork_from()` on an immutable snapshot or closed seed.
 
     Safe `/fork` PTY handshake (90s deadline):
-        spawn `agy --conversation <parent_id>` with custom status-line reporter
-            --> `wait_for_parent`: confirm status == idle, `conversation_id == parent_id`, empty `>` composer
+        spawn `agy --conversation <parent_id> --dangerously-skip-permissions` with status reporter
+            --> `wait_for_parent`: confirm status == idle, `conversation_id == parent_id`, active `>` composer
             --> write `"/fork"` (without Enter so modal trust/permission dialogs cannot be accepted)
             --> `wait_for_draft`: verify rendered composer contains exact `"/fork"`
             --> write `"\\r"` --> `wait_for_child`: wait for new idle `conversation_id != parent_id`
@@ -48,9 +48,10 @@ async def fork_conversation(
         selectors.DefaultSelector() as reader,
     ):
         report = Path(directory) / "status.json"
-        settings = status_line_settings() | {
+        settings = status_line_settings(stack_with_default=False) | {
             "editorMode": "default",
             "colorScheme": "dark",
+            "artifactReviewPolicy": "always-proceed",
         }
         if (
             environment.get("GEMINI_API_KEY")
@@ -59,15 +60,21 @@ async def fork_conversation(
             settings["modelProvider"] = "gemini"
         command = [
             str(executable),
+            "--dangerously-skip-permissions",
             "--conversation",
             parent_id,
             "--settings",
             json.dumps(settings),
         ]
         footer = report.parent.name
+        clean_environment = {
+            key: value
+            for key, value in environment.items()
+            if not key.startswith("ANTIGRAVITY_")
+        }
         # Force `TERM=vt100` for this private PTY even when the detached host runs with `TERM=dumb`.
         terminal_environment = (
-            environment
+            clean_environment
             | status_line_environment(report)
             | {FORK_FOOTER_ENV: footer, "TERM": "vt100"}
         )
@@ -88,7 +95,7 @@ async def fork_conversation(
                 await terminal.wait_for_draft(parent_id)
                 process.write("\r")
                 child_id = await terminal.wait_for_child(parent_id)
-                # Double Ctrl+D exits `agy` cleanly from an empty composer without starting a turn.
+                # Double Ctrl+D exits `agy` cleanly from an idle composer without starting a turn.
                 process.write("\x04\x04")
                 while process.isalive():
                     terminal.drain_output()
@@ -128,7 +135,7 @@ class ForkTerminal:
         self.stream = pyte.Stream(self.screen)
 
     async def wait_for_parent(self, parent_id: str) -> None:
-        """Wait until `parent_id` is open, idle, and showing an empty `>` composer box."""
+        """Wait until `parent_id` is open, idle, and showing an active `>` composer box."""
         while True:
             state = await self.next_status()
             if state.get("agent_state") == "idle" and state.get("conversation_id"):
@@ -136,13 +143,8 @@ class ForkTerminal:
                     raise RuntimeError(
                         "Antigravity resumed a different conversation instead of the requested fork source."
                     )
-                draft = self.active_draft(parent_id)
-                if draft == "":
+                if self.active_draft(parent_id) is not None:
                     return
-                if draft is not None:
-                    raise RuntimeError(
-                        "The Antigravity fork source has a draft; leaving it untouched."
-                    )
 
     async def wait_for_draft(self, parent_id: str) -> None:
         """Wait until `parent_id`'s composer box renders the exact draft `"/fork"`."""
@@ -156,7 +158,7 @@ class ForkTerminal:
                 return
 
     async def wait_for_child(self, parent_id: str) -> str:
-        """Wait until `/fork` switches the TUI to a new idle conversation with an empty composer."""
+        """Wait until `/fork` switches the TUI to a new idle conversation with an active composer."""
         while True:
             state = await self.next_status()
             active = state.get("conversation_id")
@@ -165,7 +167,7 @@ class ForkTerminal:
                 and isinstance(active, str)
                 and active
                 and active != parent_id
-                and self.active_draft(active) == ""
+                and self.active_draft(active) is not None
             ):
                 return active
 
@@ -188,7 +190,7 @@ class ForkTerminal:
             )
         try:
             state = json.loads(self.report.read_bytes())
-        except FileNotFoundError:
+        except (FileNotFoundError, json.JSONDecodeError):
             return {}
         if (
             state["tool_confirmation_pending"]
@@ -206,7 +208,7 @@ class ForkTerminal:
 
         Verifies that the bottom-most non-empty screen line carries this invocation's nonce footer
         and that the composer immediately above it is framed by horizontal `─` rules, preventing
-        menus or stale frames from being mistaken for an active prompt box.
+        menus or modal prompts from being mistaken for an active prompt box.
         """
         rows = [row.strip() for row in self.screen.display]
         while rows and not rows[-1]:

@@ -16,14 +16,12 @@ from fore_rsi.agent_runtimes.tool_mcp import (
     register_agent_tool,
 )
 from fore_rsi.config import AgentConfig
-from fore_rsi.rsi_workflows.default import PROMPTS_DIR
-from fore_rsi.utils.prompt_renderer import merge_prompts, render_prompt
+from fore_rsi.utils.prompt_renderer import merge_prompts
 from fore_rsi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
+from fore_rsi.workflow_runtimes.knowledge_base import record_knowledge_entry
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import (
-    EXPLORATION_CONCLUSION_FILENAME,
-    EXPLORATION_UPDATE_FILENAME,
     NextAction,
     report_no_viable_direction,
     submit_exploration_item,
@@ -56,7 +54,8 @@ class ExplorerAgent(BaseAgent):
     ) -> None:
         """Bind Explorer MCP tools to `self` so forked members never mutate the seed's state."""
         self.workflow = workflow
-        self.code_directory = (workflow.session_directory / "code").resolve()
+        self.workspaces_directory = workflow.workspaces_directory
+        self.drafts_directory = workflow.workflow_runtime_directory / "drafts"
         self.current_exploration_item_id: str | None = None
         self.required_parent_exploration_id: str | None = None
         self.submission_path: Path | None = None
@@ -73,15 +72,19 @@ class ExplorerAgent(BaseAgent):
             workgroup,
             agent_config,
             workflow=workflow,
-            tools=[register_agent_tool(tool, explorer=self) for tool in tools],
+            tools=[
+                *(register_agent_tool(tool, explorer=self) for tool in tools),
+                register_agent_tool(record_knowledge_entry, knowledge_base=workflow.knowledge_base),
+            ],
         )
         self.system_prompt = merge_prompts(
             [
-                render_prompt(PROMPTS_DIR / "common/system.j2"),
-                render_prompt(
-                    PROMPTS_DIR / "explorer/system.j2",
+                workflow.render_role_prompt("common/system.j2"),
+                workflow.render_role_prompt(
+                    "explorer/system.j2",
                     {
                         "exploration_database": workflow.exploration_pool.database_path.resolve(),
+                        "shared_cache": workflow.shared_cache,
                     },
                 ),
             ]
@@ -98,18 +101,24 @@ class ExplorerAgent(BaseAgent):
         """
         prompt = merge_prompts(
             [
-                render_prompt(PROMPTS_DIR / "common/user.j2"),
-                render_prompt(PROMPTS_DIR / "explorer/study_framework.j2", {"task_file": task_file}),
+                self.workflow.render_role_prompt("common/user.j2"),
+                self.workflow.render_role_prompt(
+                    "explorer/study_framework.j2",
+                    {
+                        "task_file": task_file,
+                        "shared_cache": self.workflow.shared_cache,
+                    },
+                ),
             ]
         )
         await self.run_unstructured_turn(prompt, step="study_framework")
 
     async def prepare_baseline(self) -> None:
-        """Prepare the shared baseline checkout under `<session>/code/` and register item `#0`.
+        """Prepare the shared baseline checkout and register item `#0`.
 
         Called once on the seed Explorer by `ExplorationSubflow.initialize_explorers`.
         """
-        self.code_directory.mkdir(parents=True, exist_ok=True)
+        self.workspaces_directory.mkdir(parents=True, exist_ok=True)
         if not await self.request_step("prepare_baseline", submit_exploration_item):
             raise RuntimeError(f"{self.agent_name} did not register the baseline.")
 
@@ -134,14 +143,14 @@ class ExplorerAgent(BaseAgent):
         return None
 
     async def explore_item(self, exploration_item_id: str, feedback: str | None) -> bool:
-        """Implement or revise `exploration_item_id` and submit `exploration_update.json` for review.
+        """Implement or revise `exploration_item_id` and submit its update draft for review.
 
         Called by `ExplorationSubflow.implement_and_review_item`; populates
         `self.submitted_parent_entries` for deferred parent attribution upon Checker approval.
         """
         self.current_exploration_item_id = exploration_item_id
         self.submitted_parent_entries = {}
-        path = self.workflow.exploration_pool.item_file(exploration_item_id, EXPLORATION_UPDATE_FILENAME)
+        path = self.drafts_directory / f"item-{exploration_item_id}-update.json"
         ancestors = sorted(
             self.workflow.exploration_pool.ancestor_ids(exploration_item_id),
             key=lambda key: (0, int(key)) if key.isdecimal() else (1, key),
@@ -161,7 +170,7 @@ class ExplorerAgent(BaseAgent):
         """
         self.current_exploration_item_id = exploration_item_id
         self.next_action = None
-        path = self.workflow.exploration_pool.item_file(exploration_item_id, EXPLORATION_CONCLUSION_FILENAME)
+        path = self.drafts_directory / f"item-{exploration_item_id}-conclusion.json"
         if await self.request_step(
             "conclude_exploration", submit_next_action, submission_path=path,
             exploration_item_id=exploration_item_id, feedback=feedback,
@@ -182,22 +191,28 @@ class ExplorerAgent(BaseAgent):
         submission_path: Path | None = None,
         **context: object,
     ) -> bool:
-        """Prepare `submission_path`, render `explorer/<step>.j2`, and await a valid MCP submission.
+        """Prepare `submission_path` under `runtime/workflow/drafts/`, render prompt, and await submission.
 
         Step execution flow:
-            clear stale `submission_path` --> render prompt with task, pool item & draft path
+            clear stale `submission_path` --> render prompt with task, cache, pool item & draft path
                 --> `request_submission` (keeps draft file intact across validation retries)
-                --> clear `self.submission_path` on exit
+                --> unlink consumed draft on success & clear `self.submission_path` on exit
         """
         name = tool.__name__
         if submission_path is None:
-            path = self.agent_runtime.get_agent_file_path(".exploration_proposal.json")
-            submission_path = path.parent.resolve() / path.name
+            submission_path = (
+                self.drafts_directory
+                / f"{self.workgroup.workgroup_name}-{self.agent_name}-proposal.json"
+            )
+        submission_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        submission_path = submission_path.resolve()
         submission_path.unlink(missing_ok=True)
+        await self.workflow.ensure_fresh_report()
         exploration_pool = self.workflow.exploration_pool
         context.update(
             task_file=self.workflow.task.current_revision_file,
-            code_directory=self.code_directory,
+            workspaces_directory=self.workspaces_directory,
+            shared_cache=self.workflow.shared_cache,
             tool=name,
             submission_path=submission_path,
             comparison_catalog=exploration_pool.comparison_catalog(),
@@ -210,12 +225,13 @@ class ExplorerAgent(BaseAgent):
                     exploration_item_id, name=exploration_item.name,
                 ),
             )
-        prompt = render_prompt(PROMPTS_DIR / "explorer" / f"{step}.j2", context)
+        prompt = self.workflow.render_role_prompt(f"explorer/{step}.j2", context)
         choices = [name, *(alternative.__name__ for alternative in alternatives)]
         expected = ExpectedToolCalls(step=step, tools=frozenset(choices), require_all=False)
         self.submission_path = submission_path
+        submitted = False
         try:
-            return await self.request_submission(
+            submitted = await self.request_submission(
                 prompt,
                 expected,
                 retry_prompt=(
@@ -223,5 +239,8 @@ class ExplorerAgent(BaseAgent):
                     + (f" If no viable direction remains, call `{choices[1]}` instead." if alternatives else "")
                 ),
             )
+            return submitted
         finally:
             self.submission_path = None
+            if submitted:
+                submission_path.unlink(missing_ok=True)

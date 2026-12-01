@@ -3,40 +3,47 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Conclude item {{ exploration_item.exploration_id }}, **{{ exploration_item.name }}**, against the task in `{{ task_file }}`. Use the working record at `{{ exploration_record_path }}` and leave the checkout at `{{ exploration_item.code_workspace_path }}` unchanged.
+Conclude item {{ exploration_item.exploration_id }}, **{{ exploration_item.name }}**, against the task in `{{ task_file }}`. Use the working record at `{{ exploration_record_path }}` and leave the workspace at `{{ exploration_item.code_workspace_path }}` unchanged.
 
 {% if feedback %}
 Checker feedback: {{ feedback }}
 Reconsider your conclusion in light of this feedback. Use the working record for supporting evidence.
 {% elif exploration_item.experiment_result %}
-Experiment tier completed: `{{ exploration_item.experiment_tier }}`{% if exploration_item.prior_experiment_tiers %} (prior stages: {{ exploration_item.prior_experiment_tiers | tojson }}){% endif %}.
-Read the experiment result in the working record and the exact values and references in `progress.md` beside it. Compare measured outcomes only on the tested workloads and quality criteria. Include failures or uncertainty that affect the decision.
-Conditions eligible for adoption: {{ exploration_item.adoptable_conditions | tojson }}.
-{% if exploration_item.exploration_id != "0" and exploration_item.experiment_tier != "full" %}
-This was a `{{ exploration_item.experiment_tier }}` screening stage:
-- If correctness held and the screening signal justifies broader evaluation, promote this same item in place by setting `action` to `"advance_experiment"`, `adopted_conditions` to `[]`, and `publish` to `false`.
-- If the screening stage showed a regression, numerical mismatch, or negligible gain, stop here without running `"full"`—set `publish` to `false` and choose `continue_exploration` (to test a revised hypothesis in a child item), `start_new_round`, or `finish`.
-{% endif %}
+Experiment completed{% if exploration_item.estimated_seconds or exploration_item.experiment_duration_seconds is not none or exploration_item.prior_stage_durations %} ({% if exploration_item.estimated_seconds %}estimated {{ exploration_item.estimated_seconds }}s{% endif %}{% if exploration_item.experiment_duration_seconds is not none %}{% if exploration_item.estimated_seconds %}, {% endif %}actual {{ exploration_item.experiment_duration_seconds }}s{% endif %}{% if exploration_item.prior_stage_durations %}, prior stages {{ exploration_item.prior_stage_durations | tojson }}s{% endif %}){% endif %}.
+Read the experiment result (including executed `experiment_commands`, time estimates, and efficiency notes from the Experimenter) in the working record and the exact values and references in `progress.md` beside it. Compare measured outcomes only on the tested conditions and quality criteria, accounting for failures or uncertainty.
+{% block conclusion_integrity_checks %}{% endblock %}Conditions eligible for formal adoption when finalizing this node (`valid` measurements only): {{ exploration_item.adoptable_conditions | tojson }}.
+
+Each node represents a cohesive exploration goal rather than a single one-shot run. Decide whether to **continue iterating inside this same node (`explore ⇄ experiment`)** or **finalize this node and move on**:
+{% if exploration_item.exploration_id == "0" %}
+- You are on root baseline `#0`, whose goal is to establish a **runnable, quantitatively measured baseline** on the unmodified starting codebase.
+- If `#0` failed to launch, hit startup/cache OOM under default flags, or missed valid baseline metrics due to runtime parameters or `experiment_spec` settings while valid CLI/runtime flags on the unedited source can make it run, **stay on `#0`**: set `action` to `"retry_experiment"`, `adopted_conditions` to `[]`, and `publish` to `false` (or `true`), stating the exact runtime/flag fix in `analysis_summary` so `#0` runs again without opening a broken baseline.
+- Finalize `#0` (`publish: true`, plus `start_new_round`, `continue_exploration`, or `finish`) once `#0` has recorded baseline measurements—or only when you have verified that the unedited binary genuinely cannot run the workload under any valid CLI/runtime configuration within the task's hardware limits.
 {% else %}
-No experiment was run for this item. Read the working record and the Checker's review to determine what the work delivered, what the evidence supports, and what remains unknown. Do not claim measurements, experiment results, or adoption for this item.
+- **Keep iterating inside this node (`retry_experiment` or `advance_experiment`, with `adopted_conditions: []` and `publish: false`)** whenever this node's own hypothesis is not yet settled:
+  - Choose `"retry_experiment"` if the run failed to launch, hit a config/flag/memory-allocation error, or missed testing the intended change due to a fixable workspace or `experiment_spec` issue.
+  - Choose `"advance_experiment"` after any completed run (`reference` screening OR `valid` full run) when you want another `explore -> experiment` cycle on **this same direction**—for example promoting a fast check to full task evaluation, tuning block sizes/thresholds/schedules to fix a partial regression on one concurrency while keeping gains on another, or refining this node's implementation before locking it down.
+- **Finalize this node and move to a new node (`continue_exploration` / `start_new_round`) or `finish`** only when this node's own direction has reached a clear engineering conclusion:
+  - Set `publish: true` (with any verified `adopted_conditions`) when this checkout delivers a clean, standalone milestone worth freezing as an immutable `mature` parent so sibling workgroups can branch from or merge it while you pursue a *distinct* next mechanism or multi-branch synthesis in a new node.
+  - Set `publish: false` (`adopted_conditions: []`) for pure diagnostic/helper-script studies or directions that have been cleanly falsified or hit their ceiling.
+{% endif %}
+{% elif exploration_item.prior_stage_durations %}
+No additional experiment was run on the latest stage after {{ exploration_item.prior_stage_durations | length }} completed exploratory stage(s) (`{{ exploration_item.prior_stage_durations | tojson }}`s). Summarize the cumulative findings from `{{ exploration_record_path }}` without claiming `adopted_conditions`.
+{% else %}
+No experiment was run for this item. Read the working record and the Checker's review to summarize what the research or implementation delivered, what the evidence supports, and what remains unknown. Do not claim measurements or `adopted_conditions`.
 {% endif %}
 
 {% if comparison_catalog %}
-Canonical comparison targets and resolved `#0` baselines: {{ comparison_catalog | tojson }}
-
-{% endif %}
-{% if exploration_item.exploration_id == "0" %}
-You are concluding root baseline `#0`. Distinguish broken command mechanics from authentic unmodified-baseline behavior:
-- If `#0`'s experiment failed due to a CLI flag, path, environment variable, launch script, or artifact-collection mistake (not an authentic limitation of the unedited source), set `action` to `"retry_experiment"`, `adopted_conditions` to `[]`, and `publish` to `true`, and state the exact command fix needed in `analysis_summary`.
-- If `#0` produced valid baseline measurements—or if the unmodified baseline genuinely fails under a workload (such as native OOM at high concurrency)—set `publish` to `true` and choose `start_new_round`, `continue_exploration`, or `finish` so `#0` settles as the mature root reference node.
+Target comparison keys and resolved `#0` baselines: {{ comparison_catalog | tojson }}
 
 {% endif %}
 Write a JSON object in `{{ submission_path }}` with:
 
 - `exploration_id`: `{{ exploration_item.exploration_id }}`.
-- `analysis_summary`: one or two sentences explaining the result and decision. Include supporting Markdown in `record` if needed.
-- `adopted_conditions`: measured conditions in which you adopt this configuration, or `[]` for none.
-- `publish`: whether to preserve this checkout as a fixed `mature` starting point (`true` is required when finalizing baseline `#0`; candidate items with experiments must complete `"full"` evaluation before setting `publish: true`, and `advance_experiment` requires `publish: false`).
-- `action`: {% if exploration_item.exploration_id != "0" and exploration_item.experiment_result and exploration_item.experiment_tier != "full" %}`advance_experiment` to escalate this item in place to `"probe"` or `"full"`, {% endif %}`continue_exploration` to build on this item in a child node, `start_new_round` to choose from mature parents, `finish` to ask the Checker to end this group's work{% if exploration_item.exploration_id == "0" %}, or `retry_experiment` (baseline `#0` only) to fix broken baseline `experiment_commands` and re-run `#0`{% endif %}. For another round, identify a concrete question and deliverable that differ from completed work.
+- `analysis_summary`: one or two plain-language sentences written for a human reader stating what happened, the key measured gain/regression or root cause, and the next decision—without stuffing source line numbers or internal flag dumps into the summary (put detailed diagnostics in `record`).
+- `adopted_conditions`: measured conditions backed by `valid` measurements that you formally adopt when finalizing this node, or `[]` when iterating in place (`retry_experiment` / `advance_experiment`) or adopting none.
+- `publish`: `true` to freeze a complete, standalone repository checkout as an immutable `mature` parent when finalizing (`true` is required when finalizing `#0`, must be `false` on candidate `advance_experiment` / `retry_experiment`, and must be `false` for empty or helper-script-only diagnostic workspaces and unadopted attempts).
+- `action`: {% if exploration_item.experiment_result %}`retry_experiment` to fix launch/config/setup and re-measure this node in place, `advance_experiment` to archive this stage and run another `explore -> experiment` iteration on this same node (promoting to full evaluation or refining parameters/implementation), {% endif %}`continue_exploration` to finalize this node and open a child node for a distinct next mechanism, `start_new_round` to finalize this node and choose from `mature` frontier parents, or `finish` to ask the Checker to end this group's work.
+
+When finalizing an item (`action` other than `retry_experiment` / `advance_experiment`) that establishes a reusable mechanism, empirical law, bottleneck attribution, or cleanly diagnosed negative result backed by measurements or verified source analysis, distill or update a topic entry at `{{ knowledge_base.kind_directory("knowledge") }}/<category>/<slug>.md` (check `{{ knowledge_base.session_index_path("knowledge") }}` first to update an existing topic rather than duplicating it) following the canonical template at `{{ knowledge_base.template_path("knowledge") }}` (or Chinese `{{ knowledge_base.template_path("knowledge", language="zh") }}`) and register it with `record_knowledge_entry(kind="knowledge", entry_path="<category>/<slug>.md", summary=...)` before calling `{{ tool }}`. Write in the task's language for a human reader, explaining concrete scenarios and why naive/prior approaches fall short in `Motivation` without hardcoding private host paths. Skip `record_knowledge_entry` for inconclusive or aborted attempts.
 
 Call `{{ tool }}` without arguments. If rejected, correct the same file and resubmit.

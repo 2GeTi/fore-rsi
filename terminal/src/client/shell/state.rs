@@ -1274,9 +1274,9 @@ impl ClientShellState {
     fn has_workflow_pane_tree(&self, snapshot: &ClientShellSnapshot) -> bool {
         !self.multi_endpoint_active()
             && snapshot.agent_view_label.is_none()
-            && render::sidebar_fore_rsi::progress_pane(snapshot).is_some_and(|pane| {
-                Some(pane.workspace_id.as_str()) == snapshot.focused_workspace_id.as_deref()
-            })
+            && render::sidebar_fore_rsi::workflow_workspace_id(snapshot)
+                == snapshot.focused_workspace_id.as_deref()
+            && snapshot.focused_workspace_id.is_some()
     }
 
     pub(super) fn layout(&self, cols: u16, rows: u16) -> ClientShellLayout {

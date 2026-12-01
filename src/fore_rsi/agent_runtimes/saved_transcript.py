@@ -85,23 +85,20 @@ async def mount_saved_member_panes(
     entry = [str(archive)] if archive is not None else ["-m", "fore_rsi.ui.tui.work_progress.work_progress_runner"]
     cwd = archive.parent if archive is not None else Path(tempfile.gettempdir())
     for workgroup_name, agent_name in ordered:
-        state = (
-            "paused"
-            if paused_members is not None and (workgroup_name, agent_name) in paused_members
-            else "retired"
-        )
+        tokens = {
+            "fore_rsi_group": workgroup_name,
+            "fore_rsi_group_order": workgroup_order(workgroup_name),
+            "fore_rsi_member": agent_name,
+        }
+        if paused_members is not None and (workgroup_name, agent_name) in paused_members:
+            tokens["fore_rsi_state"] = "paused"
         await ensure_terminal_pane(
             terminal_session_name,
             key=preview_pane_key(workgroup_name, agent_name),
             working_directory=cwd,
             workspace_id=workspace_id,
             label=f"{workgroup_name}/{agent_name}",
-            tokens={
-                "fore_rsi_group": workgroup_name,
-                "fore_rsi_group_order": workgroup_order(workgroup_name),
-                "fore_rsi_member": agent_name,
-                "fore_rsi_state": state,
-            },
+            tokens=tokens,
             command=[
                 sys.executable,
                 "-P",
@@ -208,24 +205,21 @@ def render_saved_member_transcript(
                         if text := format_jsonl_messages(candidate):
                             return text
         elif runtime_cls.harness_name == "codex":
-            from fore_rsi.agent_runtimes.codex.thread import (
-                CodexThread,
-                member_thread_id,
-            )
+            from fore_rsi.agent_runtimes.codex.threads import member_record_files
 
             id_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".id"
             )
-            try:
-                thread_id = member_thread_id(session_directory, id_path)
-            except ValueError:
-                thread_id = None
-            if thread_id is not None:
-                for rollout in CodexThread(session_directory, thread_id).record_files():
-                    if text := format_jsonl_messages(rollout):
-                        return text
+            for rollout in member_record_files(session_directory, id_path):
+                if text := format_jsonl_messages(rollout):
+                    return text
 
-    checkpoint_path = session_directory / "checkpoint.json"
+    checkpoint_path = (
+        session_directory
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "checkpoint.json"
+    )
     if checkpoint_path.is_file():
         try:
             retired = json.loads(checkpoint_path.read_text(encoding="utf-8")).get(
@@ -242,7 +236,9 @@ def render_saved_member_transcript(
 
 def discover_saved_members(session_directory: Path) -> set[tuple[str, str]]:
     """Return all `(workgroup_name, agent_name)` pairs that own saved harness conversations."""
-    harnesses_root = session_directory / "harnesses"
+    harnesses_root = (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.HARNESSES_DIR_NAME
+    )
     if not harnesses_root.is_dir():
         return set()
     pattern = re.compile(r"^member-([0-9a-f]+)-([0-9a-f]+)(?:\..+)?$")

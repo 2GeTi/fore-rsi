@@ -16,18 +16,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    PositiveInt,
+    model_validator,
+)
 
 from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
 
 EXPERIMENT_REPORT_FILENAME = "experiment_report.json"
-
-ExperimentTier = Literal["micro", "probe", "full"]
-EXPERIMENT_TIER_ORDER: dict[ExperimentTier, int] = {
-    "micro": 0,
-    "probe": 1,
-    "full": 2,
-}
 
 
 class MetricTarget(BaseModel):
@@ -81,8 +81,8 @@ class ExperimentMetricResult(BaseModel):
     )
 
     condition: SingleLineText = Field(description=(
-        "Name the dataset or workload, sample and execution conditions. Distinguish a focused probe "
-        "from the full evaluation; reuse the same name for comparable runs."
+        "Name the dataset or workload, sample and execution conditions. Distinguish an exploratory "
+        "slice from the canonical evaluation; reuse the exact name across comparable runs."
     ))
     metric: SingleLineText = Field(description="Metric name, including the statistic when relevant.")
     unit: SingleLineText
@@ -115,6 +115,8 @@ class ExperimentReport:
     summary: str | None
     resources_released: bool
     measurements: list[ExperimentMetricResult] = field(default_factory=list)
+    experiment_commands: list[str] = field(default_factory=list)
+    estimated_seconds: int | None = None
 
     def validate_measurements(
         self,
@@ -122,29 +124,15 @@ class ExperimentReport:
         *,
         local_roots: Sequence[Path] = (),
         relative_base: Path | None = None,
-        experiment_tier: ExperimentTier = "full",
     ) -> None:
-        """Verify tier status rules, unique `(condition, metric)` keys, ancestors, and evidence paths.
+        """Verify unique `(condition, metric)` keys, ancestor references, and local evidence paths.
 
         Called by `ExperimentSubflow.read_experiment_report` before accepting a report.
 
         Validation pipeline per `ExperimentMetricResult`:
-            reject `status='valid'` on non-`full` screening tiers --> check unique (condition, metric)
-                --> check unique & valid ancestor `parents` IDs
+            check unique (condition, metric) --> check unique & valid ancestor `parents` IDs
                 --> verify candidate `evidence` path --> verify each parent's `evidence` path
         """
-        if experiment_tier != "full":
-            invalid_valid = [
-                f"{m.condition} / {m.metric}"
-                for m in self.measurements
-                if m.status == "valid"
-            ]
-            if invalid_valid:
-                raise ValueError(
-                    f"Screening tier {experiment_tier!r} cannot record status='valid'; "
-                    "use status='reference' (or 'failed'), reserving status='valid' for 'full' "
-                    f"evaluations. Offending metrics: {', '.join(invalid_valid)}."
-                )
         seen: set[tuple[str, str]] = set()
         for measurement in self.measurements:
             # Stage 1: Reject duplicate metric rows within the same report.
@@ -189,6 +177,14 @@ class ExperimentReportSubmission(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     exploration_id: RequiredText
+    experiment_commands: list[RequiredText] = Field(
+        default_factory=list,
+        description="Concrete shell commands executed for this experiment, in execution order.",
+    )
+    estimated_seconds: PositiveInt | None = Field(
+        default=None,
+        description="Pre-run wall-clock estimate in seconds determined by the Experimenter.",
+    )
     report: RequiredText
     experiment_summary: SingleLineText
     resources_released: bool
@@ -198,7 +194,14 @@ class ExperimentReportSubmission(BaseModel):
         """Convert this JSON submission into an `ExperimentReport` after verifying `exploration_id` matches."""
         if self.exploration_id != exploration_id:
             raise ValueError(f"This file must describe exploration {exploration_id!r}, not {self.exploration_id!r}.")
-        return ExperimentReport(self.report, self.experiment_summary, self.resources_released, self.measurements)
+        return ExperimentReport(
+            self.report,
+            self.experiment_summary,
+            self.resources_released,
+            self.measurements,
+            self.experiment_commands,
+            self.estimated_seconds,
+        )
 
 
 def validate_local_evidence(

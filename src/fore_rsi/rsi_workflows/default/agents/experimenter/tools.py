@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""MCP tool handlers exposed to `ExperimenterAgent` for per-experiment leases, tracking, and reports.
+"""MCP tool handlers exposed to `ExperimenterAgent` for per-experiment leases, capacity, tracking, and reports.
 
-Docstrings on `set_experiment_resources`, `track_experiment`, `list_experiments`, and
-`submit_experiment_report` are surfaced directly to the Experimenter LLM; shared-pool
-exclusivity, anti-starvation coalescing, and PID/timer reminders live in `ExperimentSubflow`.
+Docstrings on `set_experiment_resources`, `set_experiment_capacity`, `track_experiment`,
+`list_experiments`, and `submit_experiment_report` are surfaced directly to the Experimenter LLM;
+shared-pool exclusivity, proactive concurrency opt-in, anti-starvation coalescing, and PID/timer
+reminders live in `ExperimentSubflow`.
 """
 
 from typing import TYPE_CHECKING, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import PositiveInt
 
 from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
 
@@ -41,10 +43,37 @@ async def set_experiment_resources(
         raise ToolError(str(error)) from error
 
 
+async def set_experiment_capacity(
+    accept_additional: bool,
+    reason: RequiredText,
+    *,
+    experimenter: "ExperimenterAgent",
+) -> dict[str, object]:
+    """Proactively advertise or pause capacity to take another concurrent experiment alongside active runs.
+
+    By default, once you track a background experiment, the scheduler never stuffs new experiments
+    onto your already-leased units. Call `set_experiment_capacity(accept_additional=True, reason=...)`
+    when your active background work leaves sufficient headroom (for example a CPU-only build phase,
+    a lightweight exploratory check, or spare cores/devices/memory within your leased share) and you
+    can safely accept another queued item concurrently; the grant is consumed when the next item is
+    dispatched so you can reassess load on each launch. Call `set_experiment_capacity(accept_additional=False,
+    reason=...)` when your active run saturates the host or session and no new items should be
+    dispatched to you until an active run finishes.
+    """
+    try:
+        return experimenter.workflow.experiments.set_member_capacity(
+            experimenter, accept_additional, reason
+        )
+    except ValueError as error:
+        raise ToolError(str(error)) from error
+
+
 async def track_experiment(
     exploration_id: RequiredText,
     state: Literal["running", "waiting_for_capacity"],
     note: SingleLineText,
+    experiment_commands: list[RequiredText] | None = None,
+    estimated_seconds: PositiveInt | None = None,
     pid: int | None = None,
     check_after_seconds: float = 60.0,
     resource_ids: list[RequiredText] | None = None,
@@ -54,16 +83,18 @@ async def track_experiment(
 ) -> dict[str, object]:
     """Register or refresh background execution or capacity deferral for an assigned exploration item.
 
-    Use `state="running"` after launching a non-trivial experiment in the background so your turn
-    settles immediately and additional non-conflicting experiments can run concurrently. Supply
-    `pid` for a local process to receive an immediate wakeup when it exits, set
-    `check_after_seconds` (5-1800s) for periodic status reminders (pass `pid=0` when no local PID
-    applies), and optionally pass `resource_ids` to adjust the exact units leased by this run.
+    Before starting commands, estimate the run's wall-clock duration (`estimated_seconds`). Use
+    `state="running"` after launching a non-trivial experiment in the background, passing the
+    concrete `experiment_commands` launched and your `estimated_seconds` on initial launch (optional
+    on later status refreshes unless adding commands). Supply `pid` for a local wrapper process to
+    receive an immediate wakeup when it exits, set `check_after_seconds` (5-1800s) for periodic
+    status reminders (pass `pid=0` when no local PID applies), and optionally pass `resource_ids`
+    to adjust the exact units leased by this run.
 
     Use `state="waiting_for_capacity"` before starting commands when active experiments across the
     team currently occupy the units or capacity this item requires; its pre-leased units return to
     the shared free pool immediately, and passing `required_units` (for example `2` or `4` for a
-    multi-GPU run) lets the scheduler coalesce enough free units without starvation before
+    multi-unit run) lets the scheduler coalesce enough free units without starvation before
     re-dispatching.
 
     Keep `note` a concise single-line summary of used devices/ports, log or job identifiers, and
@@ -76,6 +107,8 @@ async def track_experiment(
             exploration_id,
             state,
             note,
+            experiment_commands=experiment_commands,
+            estimated_seconds=estimated_seconds,
             pid=pid,
             check_after_seconds=check_after_seconds,
             resource_ids=resource_ids,

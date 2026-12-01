@@ -15,9 +15,9 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from fore_rsi.agent_runtimes.tool_mcp import register_agent_tool
 from fore_rsi.config import AgentConfig
-from fore_rsi.rsi_workflows.default import PROMPTS_DIR
-from fore_rsi.utils.prompt_renderer import merge_prompts, render_prompt
+from fore_rsi.utils.prompt_renderer import merge_prompts
 from fore_rsi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
+from fore_rsi.workflow_runtimes.knowledge_base import record_knowledge_entry
 from fore_rsi.workflow_runtimes.task import TaskRevision
 from fore_rsi.workflow_runtimes.watchdog_reports import WatchdogReports
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
@@ -41,17 +41,20 @@ class WatchdogAgent(BaseAgent):
         self.workflow = workflow
         self.reports = WatchdogReports(workflow.session_directory)
         self.review_number = 0
-        self.review_directory: Path
+        self.review_path: Path
         self.review_revision: TaskRevision | None = None
-        tool = register_agent_tool(submit_watchdog_report, watchdog=self)
-        super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=[tool])
+        tools = [
+            register_agent_tool(submit_watchdog_report, watchdog=self),
+            register_agent_tool(record_knowledge_entry, knowledge_base=workflow.knowledge_base),
+        ]
+        super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts([
-            render_prompt(PROMPTS_DIR / "common/system.j2"),
-            render_prompt(PROMPTS_DIR / "watchdog/system.j2"),
+            workflow.render_role_prompt("common/system.j2"),
+            workflow.render_role_prompt("watchdog/system.j2"),
         ])
 
     async def review_progress(self, revision: TaskRevision) -> bool:
-        """Create a fresh review directory, prompt `watchdog/review.j2`, and await report publication.
+        """Allocate `<session>/watchdog/<agent>-review-<n>.md`, prompt `watchdog/review.j2`, and await publication.
 
         Called by `run_watchdog_subflow` when `watchdog_interval_seconds` elapses.
 
@@ -62,14 +65,29 @@ class WatchdogAgent(BaseAgent):
                 +-- retries left     --> prompt to finish report without resending reminders
         """
         self.review_number += 1
-        self.review_directory = self.reports.start_review(self.agent_name, self.review_number)
-        prompt = render_prompt(PROMPTS_DIR / "watchdog/review.j2", {
+        self.review_path = self.reports.start_review(self.agent_name, self.review_number)
+        await self.workflow.ensure_fresh_report()
+        usage = self.workflow.flush_usage(
+            active_seconds=self.workflow.task.elapsed_seconds,
+            items=self.workflow.exploration_pool.list(),
+        )
+        prompt = self.workflow.render_role_prompt("watchdog/review.j2", {
             "revision": revision.revision_number,
             "task_file": revision.revision_file_path.resolve(),
             "pool": self.workflow.exploration_pool,
+            "experiment_runtime": self.workflow.experiments.watchdog_snapshot(),
+            "usage_summary": {
+                "total": usage.total.to_dict(),
+                "by_role": {role: u.to_dict() for role, u in usage.by_role.items()},
+                "by_model": {model: u.to_dict() for model, u in usage.by_model.items()},
+                "unpriced_models": list(usage.unpriced_models),
+                "active_seconds": round(usage.active_seconds, 1) if usage.active_seconds else 0,
+                "experiment_seconds": usage.experiment_seconds,
+                "experiment_unit_seconds": usage.experiment_unit_seconds,
+            },
             "members": self.conversation_records(),
             "reports": self.reports.list(),
-            "review_directory": self.review_directory,
+            "review_path": self.review_path,
             "tool": submit_watchdog_report.__name__,
         })
         self.review_revision = revision
@@ -78,7 +96,7 @@ class WatchdogAgent(BaseAgent):
                 prompt,
                 self.review_tools,
                 retry_prompt=(
-                    f"Finish the Markdown report under `{self.review_directory}` and submit its absolute path with "
+                    f"Finish the Markdown report at `{self.review_path}` and submit its absolute path with "
                     f"`{submit_watchdog_report.__name__}`. Do not resend reminders already delivered."
                 ),
             )

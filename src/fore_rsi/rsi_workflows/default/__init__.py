@@ -6,3 +6,4 @@
 from pathlib import Path
 
 PROMPTS_DIR = Path(__file__).with_name("prompts")
+KNOWLEDGE_BASE_DIR = Path(__file__).with_name("knowledge_base")

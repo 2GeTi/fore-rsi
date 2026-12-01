@@ -27,8 +27,8 @@ Before importing `fore_rsi`, the script re-executes inside a short-path disposab
 
 1. CLI and package provenance: Verify `fore-rsi --version`, argument validation exit status (`2`), `DefaultWorkflow` resolution, and all registered `AGENT_ENTRY_POINTS` adapters.
 2. Terminal workspace startup: Start a detached `fore-rsi-terminal` server via `TuiRunner`, bind `sessions.sqlite3`, and mount the `Work progress` pane.
-3. Workflow runtime, MCP bridge, store rollback, and reporting: Run a deterministic `BaseWorkflow` through `WorkflowRunner`, publish an `@register_agent_tool` server on `ToolMcpHost`, and call it through the bundled `libexec/fore-rsi/tool_stdio.py` subprocess—asserting that invalid evidence returns an MCP error without mutating `ExplorationPool`, valid `ExperimentReport` metrics and `WatchdogReports` commit cleanly, `write_task_report` emits `report.md`, CSVs, and PNG charts, and `WorkProgressApp` renders the resulting lineage graph headlessly.
-4. Session teardown: Run `fore-rsi list`, `fore-rsi stop`, and `fore-rsi delete`, verifying that the terminal daemon, session directory, and `sessions.sqlite3` binding are completely removed.
+3. Workflow runtime, MCP bridge, store rollback, and reporting: Run a deterministic `BaseWorkflow` through `WorkflowRunner`, publish an `@register_agent_tool` server on `ToolMcpHost`, and call it through the bundled `libexec/fore-rsi/tool_stdio.py` subprocess—asserting that invalid evidence returns an MCP error without mutating `ExplorationPool`, valid `ExperimentReport` metrics and `WatchdogReports` commit cleanly, `write_task_report` emits `report.md` and PNG charts, and `WorkProgressApp` renders the resulting lineage graph headlessly.
+4. Session teardown: Run `fore-rsi list`, `fore-rsi stop`, and `fore-rsi delete`, verifying that the terminal daemon, session output directory, stale cached-repo git worktrees, and `sessions.sqlite3` binding are removed while shared reusable assets in `--cache-dir` remain intact.
 
 ## Continuous Integration (`ci.yaml`)
 

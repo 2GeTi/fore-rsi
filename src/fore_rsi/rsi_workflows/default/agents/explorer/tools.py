@@ -9,6 +9,9 @@ LLM; filesystem reservation and rollback invariants are documented in `#` commen
 helper docstrings below.
 """
 
+import shutil
+import subprocess
+from collections.abc import Collection
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -18,20 +21,22 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 from fore_rsi.reporting import BASELINE_ID
+from fore_rsi.utils.paths import write_private_text
 from fore_rsi.workflow_runtimes.experiment_report import (
-    EXPERIMENT_TIER_ORDER,
-    ExperimentTier,
     MetricTarget,
     validate_local_evidence,
 )
 from fore_rsi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
+    ExplorationPool,
     ExplorationSubmission,
     read_submission,
 )
 from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
 
 if TYPE_CHECKING:
+    from fore_rsi.workflow_runtimes.base_workflow import SharedCache
+
     from .agent import ExplorerAgent
 
 
@@ -43,12 +48,9 @@ type NextAction = Literal[
     "finish",
 ]
 
-EXPLORATION_UPDATE_FILENAME = "exploration_update.json"
-EXPLORATION_CONCLUSION_FILENAME = "exploration_conclusion.json"
-
 
 class ExplorationProposal(ExplorationSubmission):
-    """JSON payload written to `.exploration_proposal.json` when registering baseline `#0` or a new direction."""
+    """JSON payload written to the proposal draft file when registering `#0` or a candidate direction."""
 
     record: RequiredText
 
@@ -64,15 +66,14 @@ class ParentNote(BaseModel):
 
 
 class ExplorationUpdate(BaseModel):
-    """JSON payload (`exploration_update.json`) submitting implementation notes and experiment commands."""
+    """JSON payload (`exploration_update.json`) submitting implementation notes and experiment requirements."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     exploration_id: RequiredText
     record: RequiredText
-    experiment_commands: list[RequiredText]
-    experiment_tier: ExperimentTier | None = None
-    required_units: PositiveInt = 1
+    experiment_spec: RequiredText | None = None
+    required_units: PositiveInt | None = None
     target_metrics: list[MetricTarget] | None = None
     parent_notes: list[ParentNote] = Field(default_factory=list)
 
@@ -96,7 +97,7 @@ class ExplorationConclusion(BaseModel):
 
 
 async def submit_exploration_item(*, explorer: "ExplorerAgent") -> dict[str, str]:
-    """Read the baseline or proposal from your assigned file and return the registered ID and record path."""
+    """Read the baseline or proposal from your assigned file and return the registered ID, workspace, and record path."""
     explorer.require_tool_submission(submit_exploration_item.__name__)
     if explorer.workflow.task.should_stop:
         raise ToolError("The task has stopped; no new exploration can be registered.")
@@ -108,27 +109,25 @@ async def submit_exploration_item(*, explorer: "ExplorerAgent") -> dict[str, str
     exploration_pool = explorer.workflow.exploration_pool
     revision = explorer.workflow.task.current_task
     assert revision is not None
-    if revision.task_submission.agent_team.roles.get("Experimenter"):
-        configured_units = max(
-            1, len(revision.task_submission.constraints.resources.experiment_resources.units)
-        )
-        if item.required_units > configured_units:
-            raise ToolError(
-                f"required_units ({item.required_units}) exceeds the {configured_units} configured "
-                "experiment_resources.units; keep required_units within the declared pool."
-            )
-    if not item.code_workspace_path or not Path(item.code_workspace_path).is_absolute():
-        raise ToolError("Supply an absolute code_workspace_path.")
-    checkout = Path(item.code_workspace_path).resolve()
+    try:
+        validate_required_units(revision.task_submission, item.required_units)
+    except ValueError as error:
+        raise ToolError(str(error)) from error
+
+    checkout: Path | None = None
+    if item.code_workspace_path is not None:
+        if not Path(item.code_workspace_path).is_absolute():
+            raise ToolError("Supply an absolute code_workspace_path, or null for an auto-allocated workspace.")
+        checkout = Path(item.code_workspace_path).resolve()
 
     # Stage 1: Validate parent lineage and workspace exclusivity (baseline `#0` vs candidate branch).
     if exploration_pool.is_empty():
-        if same_directory(checkout, explorer.code_directory):
-            raise ToolError("Use a baseline checkout, not the shared code directory itself.")
+        if checkout is None:
+            raise ToolError("Supply an absolute code_workspace_path for baseline #0.")
+        if same_directory(checkout, explorer.workspaces_directory):
+            raise ToolError("Use a baseline checkout, not the shared workspaces directory itself.")
         if item.parent_exploration_ids:
             raise ToolError("The baseline must be the first item and have no parents.")
-        if item.experiment_tier != "full":
-            raise ToolError("Baseline item '0' must use experiment_tier='full'.")
         require_populated_checkout(checkout)
         status = "exploring"  # Baseline `#0` enters static Checker review and optional measurement.
     else:
@@ -153,29 +152,43 @@ async def submit_exploration_item(*, explorer: "ExplorerAgent") -> dict[str, str
             if parent_id == required_parent_id:
                 raise ToolError(f"Continuation parent {parent_id!r} must be mature or a completed retired item.")
             raise ToolError(f"Parent {parent_id!r} is not mature. Choose a mature item in this pool.")
-        check_workspace_claim(checkout, existing_items, required_parent_id, explorer.code_directory)
+        if checkout is not None:
+            check_workspace_claim(
+                checkout, existing_items, required_parent_id, explorer.workspaces_directory
+            )
         status = "pending_confirmation"
 
-    # Stage 2: Create the checkout directory (for `samefile` alias detection by concurrent peers) and
-    # register the node in `ExplorationPool`, unwinding any empty checkout if SQLite registration fails.
+    # Stage 2: Reserve or auto-allocate `<session>/workspaces/<id>-<name>` and register the node in SQLite.
     exploration_item = ExplorationItem(
-        **(item.model_dump(exclude={"record"}) | {"code_workspace_path": str(checkout)}),
+        **(
+            item.model_dump(exclude={"record"})
+            | {"code_workspace_path": str(checkout) if checkout is not None else None}
+        ),
         status=status,
     )
     try:
         with ExitStack() as rollback:
-            if status == "pending_confirmation" and not checkout.exists():
+            if status == "pending_confirmation" and checkout is not None and not checkout.exists():
                 checkout.mkdir(parents=True, exist_ok=True)
-                rollback.callback(release_empty_checkout, str(checkout), explorer.code_directory)
+                rollback.callback(
+                    release_empty_checkout, str(checkout), explorer.workspaces_directory
+                )
             exploration_item_id = exploration_pool.add(
-                exploration_item, task_revision_number=revision.revision_number, record_entry=item.record,
+                exploration_item,
+                task_revision_number=revision.revision_number,
+                record_entry=item.record,
+                workspace_root=explorer.workspaces_directory if checkout is None else None,
             )
             rollback.pop_all()
     except (OSError, ValueError) as error:
         raise ToolError(str(error)) from error
     explorer.current_exploration_item_id = exploration_item_id
     exploration_record_path = exploration_pool.exploration_record_path(exploration_item_id, name=item.name)
-    return {"exploration_id": exploration_item_id, "exploration_record_path": str(exploration_record_path)}
+    return {
+        "exploration_id": exploration_item_id,
+        "code_workspace_path": str(exploration_item.code_workspace_path or ""),
+        "exploration_record_path": str(exploration_record_path),
+    }
 
 
 async def report_no_viable_direction(reason: RequiredText, *, explorer: "ExplorerAgent") -> dict[str, bool]:
@@ -195,12 +208,15 @@ async def submit_exploration_update(*, explorer: "ExplorerAgent") -> dict[str, s
     if exploration_item.status != "exploring":
         raise ToolError("Only an active exploration item can submit work for review.")
 
-    # Stage 1: Verify the claimed checkout still resolves to the registered path and contains source files.
+    # Stage 1: Verify the claimed workspace still resolves to the registered path.
     assert exploration_item.code_workspace_path is not None
     checkout = Path(exploration_item.code_workspace_path)
     if checkout.resolve() != checkout:
         raise ToolError("Restore the registered checkout; its path now resolves elsewhere.")
-    require_populated_checkout(checkout)
+    if exploration_item_id == BASELINE_ID:
+        require_populated_checkout(checkout)
+    elif not checkout.is_dir():
+        raise ToolError(f"Prepare the registered workspace directory {checkout} before submitting.")
 
     # Stage 2: Validate `exploration_update.json`, verify parent note citations, and persist to `ExplorationPool`.
     # Invariant: `submitted_parent_entries` are stashed on `explorer` and written to parent records only
@@ -209,21 +225,15 @@ async def submit_exploration_update(*, explorer: "ExplorerAgent") -> dict[str, s
         update = read_submission(explorer.submission_path, ExplorationUpdate)
         if update.exploration_id != exploration_item_id:
             raise ValueError(f"This file must describe exploration {exploration_item_id!r}.")
-        effective_units = update.required_units if update.experiment_commands else 1
+        has_experiment = bool(update.experiment_spec)
+        effective_units = (
+            (update.required_units or exploration_item.required_units)
+            if has_experiment
+            else 1
+        )
         revision = explorer.workflow.task.current_task
-        if (
-            update.experiment_commands
-            and revision is not None
-            and revision.task_submission.agent_team.roles.get("Experimenter")
-        ):
-            configured_units = max(
-                1, len(revision.task_submission.constraints.resources.experiment_resources.units)
-            )
-            if effective_units > configured_units:
-                raise ValueError(
-                    f"required_units ({effective_units}) exceeds the {configured_units} configured "
-                    "experiment_resources.units; keep required_units within the declared pool."
-                )
+        if has_experiment and revision is not None:
+            validate_required_units(revision.task_submission, effective_units)
         ancestors = exploration_pool.ancestor_ids(exploration_item_id) if update.parent_notes else set()
         notes: dict[str, list[str]] = {}
         for note in update.parent_notes:
@@ -236,64 +246,41 @@ async def submit_exploration_update(*, explorer: "ExplorerAgent") -> dict[str, s
             notes.setdefault(note.exploration_id, []).append(f"{note.note}\n\nEvidence: {note.evidence}")
         parent_entries = {parent_id: "\n\n".join(entries) for parent_id, entries in notes.items()}
         if exploration_item_id == BASELINE_ID:
-            if update.experiment_tier is not None and update.experiment_tier != "full":
-                raise ValueError(
-                    "Baseline item '0' must use experiment_tier='full' (or omit experiment_tier)."
-                )
-            heading = "Baseline command revision"
+            heading = "Baseline evaluation request"
         else:
-            if update.experiment_commands:
-                if update.experiment_tier is None:
-                    raise ValueError(
-                        "Specify experiment_tier ('micro', 'probe', or 'full') whenever experiment_commands is non-empty."
-                    )
-                if exploration_item.prior_experiment_tiers:
-                    last_tier = exploration_item.prior_experiment_tiers[-1]
-                    if EXPERIMENT_TIER_ORDER[update.experiment_tier] <= EXPERIMENT_TIER_ORDER[last_tier]:
-                        higher = [
-                            repr(tier)
-                            for tier, rank in EXPERIMENT_TIER_ORDER.items()
-                            if rank > EXPERIMENT_TIER_ORDER[last_tier]
-                        ]
-                        raise ValueError(
-                            f"Stage promotion must escalate experiment_tier above {last_tier!r} "
-                            f"(choose {' or '.join(higher)})."
-                        )
-            stage_number = len(exploration_item.prior_experiment_tiers) + 1
-            if exploration_item.prior_experiment_tiers and update.experiment_commands and update.experiment_tier is not None:
-                heading = f"Stage {stage_number} submission (tier: `{update.experiment_tier}`)"
-            elif exploration_item.prior_experiment_tiers and not update.experiment_commands:
+            stage_number = len(exploration_item.prior_stage_durations) + 1
+            if exploration_item.experiment_result is not None:
+                heading = "Experiment request revision"
+            elif exploration_item.prior_stage_durations and has_experiment:
+                heading = f"Stage {stage_number} submission"
+            elif exploration_item.prior_stage_durations and not has_experiment:
                 heading = f"Stage {stage_number} conclusion submission (no additional experiment)"
-            elif update.experiment_commands and update.experiment_tier is not None:
-                heading = f"Implementation submission (tier: `{update.experiment_tier}`)"
             else:
-                heading = "Implementation submission"
+                heading = "Exploration submission"
 
         record = f"\n## {heading}\n\n{update.record}\n"
         for parent_id, entry in parent_entries.items():
             record += f"\n**Finding about parent #{parent_id}:**\n\n{entry}\n"
-        if exploration_item_id == BASELINE_ID and exploration_item.experiment_result is not None:
-            if not update.experiment_commands:
+        if exploration_item.experiment_result is not None:
+            if not update.experiment_spec:
                 raise ValueError(
-                    "Baseline retry requires non-empty experiment_commands; conclude baseline #0 instead if no command should run."
+                    f"Experiment retry requires a non-null experiment_spec; conclude item #{exploration_item_id} instead if no run is needed."
                 )
             exploration_pool.prepare_experiment_retry(
                 exploration_item_id,
-                experiment_commands=update.experiment_commands,
+                experiment_spec=update.experiment_spec,
                 record_entry=record,
                 required_units=effective_units,
                 target_metrics=update.target_metrics,
             )
         else:
             extra: dict[str, object] = {"required_units": effective_units}
-            if update.experiment_tier is not None:
-                extra["experiment_tier"] = update.experiment_tier
             if update.target_metrics is not None:
                 extra["target_metrics"] = update.target_metrics
             exploration_pool.update(
                 exploration_item_id,
                 record_entry=record,
-                experiment_commands=update.experiment_commands,
+                experiment_spec=update.experiment_spec,
                 **extra,
             )
     except (OSError, ValueError) as error:
@@ -316,67 +303,30 @@ async def submit_next_action(*, explorer: "ExplorerAgent") -> dict[str, str]:
         conclusion = read_submission(explorer.submission_path, ExplorationConclusion)
         if conclusion.exploration_id != item_id:
             raise ValueError(f"This file must describe exploration {item_id!r}.")
-        if conclusion.action == "retry_experiment":
-            if item_id != BASELINE_ID:
-                raise ValueError(
-                    "Only baseline item '0' may use 'retry_experiment'; conclude this item and propose a child exploration instead."
-                )
+        if conclusion.action in ("retry_experiment", "advance_experiment"):
             if item.experiment_result is None:
                 raise ValueError(
-                    "Cannot retry baseline experiment when no experiment report has been recorded."
+                    f"Cannot use {conclusion.action!r} when no experiment report has been recorded on this item."
                 )
             if conclusion.adopted_conditions:
                 raise ValueError(
-                    "Do not adopt conditions while requesting 'retry_experiment'; retry first."
+                    f"Do not adopt conditions while requesting {conclusion.action!r}; continue iterating first and adopt when finalizing the node."
                 )
-        elif conclusion.action == "advance_experiment":
-            if item_id == BASELINE_ID:
+            if item_id != BASELINE_ID and conclusion.publish:
                 raise ValueError(
-                    "Baseline item '0' already runs at 'full' tier; use 'retry_experiment' only for broken baseline commands."
-                )
-            if item.experiment_result is None:
-                raise ValueError(
-                    "Cannot use 'advance_experiment' when no experiment report has been recorded on this item."
-                )
-            if item.experiment_tier == "full":
-                raise ValueError(
-                    "Item already ran at 'full' tier; choose 'continue_exploration', 'start_new_round', or 'finish'."
-                )
-            if item.measurements and all(m.status == "failed" for m in item.measurements):
-                raise ValueError(
-                    "Cannot promote an item via 'advance_experiment' when all recorded screening measurements failed; "
-                    "conclude this item and revise the implementation in a child exploration."
-                )
-            if conclusion.adopted_conditions:
-                raise ValueError(
-                    "Do not adopt conditions on a screening stage; escalate to 'full' evaluation first."
-                )
-            if conclusion.publish:
-                raise ValueError(
-                    "Set publish=false when requesting 'advance_experiment'; publish only when finalizing the item."
+                    f"Set publish=false when requesting {conclusion.action!r}; publish only when finalizing the node."
                 )
         elif item_id == BASELINE_ID and not conclusion.publish:
             raise ValueError(
                 "Baseline item '0' must set publish=true so descendants retain the root reference node "
-                "(or use action='retry_experiment' to fix broken baseline commands)."
+                "(or use action='retry_experiment' to fix broken baseline setup)."
             )
-        elif item_id != BASELINE_ID:
-            only_screened = (
-                item.experiment_result is not None and item.experiment_tier != "full"
-            ) or (bool(item.prior_experiment_tiers) and item.experiment_result is None)
-            if conclusion.publish and only_screened:
-                stage_label = (
-                    item.experiment_tier
-                    if item.experiment_result is not None
-                    else item.prior_experiment_tiers[-1]
-                )
+        elif item_id != BASELINE_ID and conclusion.publish:
+            assert item.code_workspace_path is not None
+            checkout = Path(item.code_workspace_path)
+            if not checkout.is_dir() or not any(path.name != ".git" for path in checkout.iterdir()):
                 raise ValueError(
-                    f"Cannot publish item {item_id!r} as mature from a {stage_label!r} screening run; "
-                    "escalate with action='advance_experiment' to 'full' before publishing, or set publish=false."
-                )
-            if conclusion.adopted_conditions and (only_screened or item.experiment_tier != "full"):
-                raise ValueError(
-                    "Only 'full' evaluations may adopt conditions; leave adopted_conditions empty on screening items."
+                    f"Workspace {checkout} is empty; set publish=false when concluding an item without a reusable source checkout."
                 )
         adoptable_conditions = item.adoptable_conditions if item.experiment_result else []
         if unknown := set(conclusion.adopted_conditions).difference(adoptable_conditions):
@@ -400,11 +350,11 @@ async def submit_next_action(*, explorer: "ExplorerAgent") -> dict[str, str]:
 
 
 def check_workspace_claim(
-    checkout: Path, existing_items: list[ExplorationItem], required_parent_id: str | None, code_directory: Path,
+    checkout: Path, existing_items: list[ExplorationItem], required_parent_id: str | None, workspaces_directory: Path,
 ) -> None:
-    """Verify `checkout` is either an unused path under `code_directory` or a valid retired-parent handoff.
+    """Verify `checkout` is either an unused path under `workspaces_directory` or a valid retired-parent handoff.
 
-    Called by `submit_exploration_item` for every non-baseline proposal.
+    Called by `submit_exploration_item` for every non-baseline proposal with an explicit path.
 
     Ownership rules:
         `checkout` overlaps another item's parent/child path --> reject (`ToolError`)
@@ -412,15 +362,15 @@ def check_workspace_claim(
             +-- single leaf owner is `required_parent_id` with `status == "retired"` --> allow handoff
             +-- otherwise (mature baseline, active peer, or already handed off)      --> reject
         `checkout` is unclaimed:
-            +-- empty/non-existent path inside `<session>/code/` --> allow new checkout
-            +-- outside `code_directory` or already non-empty    --> reject
+            +-- empty/non-existent path inside `<session>/workspaces/` --> allow new checkout
+            +-- outside `workspaces_directory` or already non-empty    --> reject
     """
     existing = next(path for path in (checkout, *checkout.parents) if path.exists())
     if not existing.is_dir():
         raise ToolError(f"Cannot create a checkout at {checkout}: {existing} is not a directory.")
-    if same_directory(checkout, code_directory) or inside_directory(code_directory, checkout):
-        raise ToolError("Choose a checkout for this item, not the shared code directory or its parent.")
-    managed = inside_directory(checkout, code_directory)
+    if same_directory(checkout, workspaces_directory) or inside_directory(workspaces_directory, checkout):
+        raise ToolError("Choose a checkout for this item, not the shared workspaces directory or its parent.")
+    managed = inside_directory(checkout, workspaces_directory)
     checkout_history = []
     for item in existing_items:
         if not item.code_workspace_path:
@@ -429,8 +379,8 @@ def check_workspace_claim(
         if same_directory(occupied, checkout):
             checkout_history.append(item)
         elif inside_directory(checkout, occupied) or inside_directory(occupied, checkout):
-            # Permit `<session>/code/<candidate>` when the session cache lives inside baseline `#0`'s repo.
-            if not item.parent_exploration_ids and managed and inside_directory(code_directory, occupied):
+            # Permit `<session>/workspaces/<candidate>` when session outputs live inside baseline `#0`'s repo.
+            if not item.parent_exploration_ids and managed and inside_directory(workspaces_directory, occupied):
                 continue
             raise ToolError(f"The checkout overlaps item {item.exploration_id} at {occupied}.")
     if checkout_history:
@@ -442,9 +392,10 @@ def check_workspace_claim(
             raise ToolError(
                 f"Only a continuation of the current retired owner can reuse {checkout}. Choose an independent checkout."
             )
-        require_populated_checkout(checkout)
+        if not checkout.is_dir():
+            raise ToolError(f"Prepare the workspace directory {checkout} before submitting.")
     elif not managed:
-        raise ToolError(f"Choose a new checkout under {code_directory} or reuse the continuation parent's checkout.")
+        raise ToolError(f"Choose a new checkout under {workspaces_directory} or reuse the continuation parent's checkout.")
     elif checkout.is_dir() and any(checkout.iterdir()):
         raise ToolError("Choose an unused directory for the new checkout.")
 
@@ -464,8 +415,11 @@ def inside_directory(path: Path, directory: Path) -> bool:
     return any(same_directory(parent, directory) for parent in path.parents)
 
 
-def release_empty_checkout(checkout_path: str | None, code_directory: Path) -> None:
-    """Remove an empty directory under `code_directory` when a direction proposal is rejected or rolled back.
+MAX_ARCHIVED_DIFF_BYTES = 512 * 1024
+
+
+def release_empty_checkout(checkout_path: str | None, workspaces_directory: Path) -> None:
+    """Remove an empty directory under `workspaces_directory` when a direction proposal is rejected or rolled back.
 
     Called by `submit_exploration_item`, `submit_direction_check`, and
     `ExplorationSubflow.retire_pending_direction`; never follows symlinks or deletes files.
@@ -476,8 +430,154 @@ def release_empty_checkout(checkout_path: str | None, code_directory: Path) -> N
     with suppress(OSError):
         if checkout.is_symlink():
             return
-        if inside_directory(checkout.resolve(), code_directory.resolve()):
+        if inside_directory(checkout.resolve(), workspaces_directory.resolve()):
             checkout.rmdir()
+
+
+def reclaim_retired_workspaces(
+    pool: ExplorationPool,
+    workspaces_directory: Path,
+    *,
+    protected_parent_ids: Collection[str] = (),
+    shared_cache: "SharedCache | None" = None,
+) -> list[str]:
+    """Archive diffs (`workspace.patch`) and delete unreferenced `retired` workspaces.
+
+    Called by `ExplorationSubflow.collect_finished_work` and `DefaultWorkflow.finalize_progress`
+    so `<session>/workspaces/` holds only `#0`, `mature` checkouts, active branches, and `retired`
+    parents awaiting an immediate `continue_exploration` handoff.
+    """
+    if not workspaces_directory.is_dir():
+        return []
+    code_root = workspaces_directory.resolve()
+    items = pool.list()
+    if not items:
+        return []
+
+    protected_ids = set(protected_parent_ids) | {BASELINE_ID}
+    live_paths: list[Path] = []
+    baseline_repo: Path | None = None
+    for item in items:
+        if not item.code_workspace_path:
+            continue
+        resolved = Path(item.code_workspace_path).resolve()
+        if item.exploration_id == BASELINE_ID and (resolved / ".git").exists():
+            baseline_repo = resolved
+        if (
+            item.exploration_id in protected_ids
+            or item.cleanup_pending
+            or item.status not in ("retired", "rejected")
+        ):
+            live_paths.append(resolved)
+
+    reclaimed: list[str] = []
+    seen_targets: set[Path] = set()
+    pruned_git = False
+    for item in reversed(items):
+        if (
+            item.status != "retired"
+            or item.cleanup_pending
+            or item.exploration_id is None
+            or item.exploration_id in protected_ids
+            or not item.code_workspace_path
+        ):
+            continue
+        raw_path = Path(item.code_workspace_path)
+        if raw_path.is_symlink() or not raw_path.is_dir():
+            continue
+        resolved = raw_path.resolve()
+        if resolved in seen_targets:
+            continue
+        seen_targets.add(resolved)
+        if not inside_directory(resolved, code_root) or same_directory(resolved, code_root):
+            continue
+        if any(
+            same_directory(resolved, live)
+            or inside_directory(live, resolved)
+            or inside_directory(resolved, live)
+            for live in live_paths
+        ):
+            continue
+
+        item_dir = pool.item_directory(item.exploration_id, item.name)
+        patch_file = item_dir / "workspace.patch"
+        if item_dir.is_dir() and not patch_file.exists() and (resolved / ".git").exists():
+            archive_retired_git_diff(resolved, patch_file)
+        if (resolved / ".git").is_file():
+            pruned_git = True
+        shutil.rmtree(resolved, ignore_errors=True)
+        if not resolved.exists():
+            reclaimed.append(item.exploration_id)
+
+    if pruned_git:
+        if baseline_repo is not None:
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    ["git", "-C", str(baseline_repo), "worktree", "prune"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+        if shared_cache is not None:
+            shared_cache.prune_worktrees()
+    return reclaimed
+
+
+def archive_retired_git_diff(checkout: Path, patch_file: Path) -> None:
+    """Save `git status --short` and `git diff HEAD` from `checkout` into `patch_file` before removal."""
+    with suppress(OSError, subprocess.SubprocessError):
+        status_proc = subprocess.run(
+            ["git", "-C", str(checkout), "status", "--short"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+        diff_proc = subprocess.run(
+            ["git", "-C", str(checkout), "diff", "HEAD", "--no-ext-diff"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+        sections: list[str] = []
+        if status_proc.stdout.strip():
+            sections.append(f"# git status --short\n{status_proc.stdout.rstrip()}\n")
+        if diff_proc.stdout.strip():
+            sections.append(diff_proc.stdout.rstrip() + "\n")
+        if not sections:
+            return
+        combined = "\n".join(sections)
+        encoded = combined.encode("utf-8")
+        if len(encoded) > MAX_ARCHIVED_DIFF_BYTES:
+            combined = (
+                encoded[:MAX_ARCHIVED_DIFF_BYTES].decode("utf-8", errors="ignore")
+                + "\n# [truncated]\n"
+            )
+        write_private_text(patch_file, combined)
+
+
+def validate_required_units(task_submission: object, required_units: int) -> None:
+    """Verify `required_units` fits within `experiment_resources.units` when Experimenters run in-team."""
+    from fore_rsi.workflow_runtimes.task import TaskSubmission
+
+    assert isinstance(task_submission, TaskSubmission)
+    if task_submission.agent_team.roles.get("Experimenter"):
+        configured_units = max(
+            1, len(task_submission.constraints.resources.experiment_resources.units)
+        )
+        if required_units > configured_units:
+            raise ValueError(
+                f"required_units ({required_units}) exceeds the {configured_units} configured "
+                "experiment_resources.units; keep required_units within the declared pool."
+            )
 
 
 def require_populated_checkout(checkout: Path) -> None:

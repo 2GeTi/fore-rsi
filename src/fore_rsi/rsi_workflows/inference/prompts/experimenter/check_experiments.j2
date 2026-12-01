@@ -1,0 +1,8 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/experimenter/check_experiments.j2" %}
+{% block domain_status_checks %}
+Verify `nvidia-smi` on leased GPUs before setting `resources_released: true` (terminating any lingering `sglang::scheduler`, `VLLM::EngineCore`, or worker spawns), call `/flush_cache` when advancing a warm server to its next sequential concurrency, and check raw `artifacts/` for `error_request_count == 0` and output token count parity vs `#0`.
+{% endblock %}

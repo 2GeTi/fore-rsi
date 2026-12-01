@@ -6,7 +6,7 @@
 import asyncio
 import json
 import os
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
 from pathlib import Path
@@ -53,9 +53,10 @@ class CodexAppServer:
     TOKEN_ENV = "FORE_RSI_CODEX_REMOTE_TOKEN"
     TERMINATE_TIMEOUT_SECONDS = 5.0
 
-    def __init__(self) -> None:
+    def __init__(self, *, on_activity: Callable[[bool], None] | None = None) -> None:
         """Allocate a fresh capability token and empty RPC/turn tracking tables."""
         self.codex_home: Path
+        self.on_activity = on_activity
         self.token = token_urlsafe(32)
         self.url: str | None = None
         self.process: asyncio.subprocess.Process | None = None
@@ -67,6 +68,8 @@ class CodexAppServer:
         self.thread_id: str | None = None
         # Maps each registered `clientUserMessageId` to the native `turnId` consuming it (`None` until started).
         self.pending_inputs: dict[str, str | None] = {}
+        self.completed_step_turns: set[str] = set()
+        self.in_flight_items: set[str] = set()
         self.settled = asyncio.Condition()
         self.turn_failure: CodexAppServerError | None = None
 
@@ -250,6 +253,23 @@ class CodexAppServer:
             if client_id in self.pending_inputs:
                 self.pending_inputs[client_id] = response["turn"]["id"]
 
+    async def interrupt_completed_turns(self) -> None:
+        """Interrupt active workflow turns in place via `turn/interrupt` once their step is complete."""
+        if self.thread_id is None or self.connection is None or self.in_flight_items:
+            return
+        active_turn_ids = {
+            turn_id for turn_id in self.pending_inputs.values() if turn_id is not None
+        }
+        for turn_id in active_turn_ids:
+            self.completed_step_turns.add(turn_id)
+            try:
+                await self.request(
+                    "turn/interrupt",
+                    {"threadId": self.thread_id, "turnId": turn_id},
+                )
+            except CodexAppServerError:
+                self.completed_step_turns.discard(turn_id)
+
     async def wait_for_settle(self) -> None:
         """Block until `pending_inputs` is empty or `turn_failure` is latched by `read_messages`."""
         async with self.settled:
@@ -352,16 +372,47 @@ class CodexAppServer:
             return
         if method == "item/started":
             item = parameters["item"]
+            item_type = item.get("type")
+            if item_type == "agentMessage":
+                self.in_flight_items.clear()
+            if self.on_activity is not None:
+                self.on_activity(item_type == "agentMessage")
+            if item_type not in (None, "userMessage", "agentMessage", "reasoning") and item.get("id"):
+                self.in_flight_items.add(str(item["id"]))
             client_id = item.get("clientId")
-            if item["type"] == "userMessage" and client_id in self.pending_inputs:
+            if item_type == "userMessage" and client_id in self.pending_inputs:
                 self.pending_inputs[client_id] = parameters["turnId"]
             return
+        if method == "item/completed":
+            item = parameters.get("item") or {}
+            if item.get("id"):
+                self.in_flight_items.discard(str(item["id"]))
+            if self.on_activity is not None:
+                self.on_activity(item.get("type") == "agentMessage")
+            return
+        is_agent_message = method.startswith("item/agentMessage")
+        if is_agent_message:
+            self.in_flight_items.clear()
+        if self.on_activity is not None:
+            self.on_activity(is_agent_message)
         if method == "turn/completed":
+            self.in_flight_items.clear()
             turn = parameters["turn"]
             turn_id = turn["id"]
-            error = None if turn["status"] == "completed" else f"{turn['status']}: {turn.get('error')}"
+            was_completed_step = turn_id in self.completed_step_turns
+            self.completed_step_turns.discard(turn_id)
+            accepted_statuses = (
+                {"completed", "interrupted", "cancelled"} if was_completed_step else {"completed"}
+            )
+            error = (
+                None
+                if turn["status"] in accepted_statuses
+                else f"{turn['status']}: {turn.get('error')}"
+            )
         elif method == "error" and not parameters["willRetry"]:
+            self.in_flight_items.clear()
             turn_id = parameters["turnId"]
+            self.completed_step_turns.discard(turn_id)
             error = parameters["error"]["message"]
         else:
             return

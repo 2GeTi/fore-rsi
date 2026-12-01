@@ -1,0 +1,9 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/experimenter/run_experiment.j2" %}
+{% block extra_run_context %}Model & engine profile: `{{ target_profile_path }}`
+Inference compiler/weight cache: `{{ inference_cache_dir }}`
+{% endblock %}
+{% block domain_execution_rules %}- Inference hardware, warm-server, and anti-gaming rules: check `nvidia-smi` (and `list_experiments` when leased units are floating shared-cluster permits rather than fixed GPU indices) before launch to pick genuinely idle physical GPUs with zero foreign/teammate processes and expected free VRAM, recording the chosen `CUDA_VISIBLE_DEVICES` in `track_experiment(..., note=...)`; bind `CUDA_VISIBLE_DEVICES` (plus NUMA affinity and unique HTTP/NCCL/ZMQ ports) strictly to those GPUs; export persistent `HF_HOME`, `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, `FLASHINFER_WORKSPACE_BASE`, and `CUDA_CACHE_PATH`; reuse ONE warm server across sequential concurrencies (`C=1`, `C=16`, quality evals) by polling `/health` and calling `/flush_cache` between conditions; verify `error_request_count == 0` and generated output token count parity vs `#0` in raw `{{ artifacts_directory }}` exports; and kill the entire server worker group (`sglang::scheduler`, `VLLM::EngineCore`, spawn children) and re-check `nvidia-smi` before setting `resources_released: true`.{% endblock %}

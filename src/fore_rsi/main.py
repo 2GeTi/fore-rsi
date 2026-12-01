@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from typing import NoReturn
 
 from fore_rsi.cli.parser import parse_args
-from fore_rsi.config import Config, WorkflowConfig
+from fore_rsi.config import Config
 from fore_rsi.logging import setup_logging
 from fore_rsi.sessions import (
     delete_session,
@@ -20,7 +20,7 @@ from fore_rsi.sessions import (
     session_startup,
     stop_session,
 )
-from fore_rsi.ui.tui.tui_runner import TuiRunner
+from fore_rsi.ui.tui.tui_runner import TuiRunner, nested_fore_rsi_blocked
 from fore_rsi.utils.paths import resolve_project_path
 from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -43,20 +43,21 @@ async def main(args: Sequence[str] | None = None) -> None:
     """
     arguments = args if args is not None else sys.argv[1:]
     config = parse_args(arguments)
+    config.output_dir = resolve_project_path(config.output_dir)
     config.cache_dir = resolve_project_path(config.cache_dir)
     name = config.session if config.session is not None else Config.DEFAULT_SESSION_NAME
 
     # Route 1: non-interactive session inventory and lifecycle commands.
     if config.session_action == "list":
         setup_logging(config.logging)
-        await list_sessions(config.cache_dir)
+        await list_sessions(config.output_dir)
         return
     if config.session_action in ("stop", "delete"):
         setup_logging(config.logging)
         try:
             with session_startup(name):
                 command = stop_session if config.session_action == "stop" else delete_session
-                await command(name, config.cache_dir)
+                await command(name, config.output_dir)
         except (ValueError, RuntimeError) as error:
             raise SystemExit(f"fore-rsi: {error}") from None
         return
@@ -64,12 +65,12 @@ async def main(args: Sequence[str] | None = None) -> None:
     # Route 2: starting, resuming, or viewing a session requires an interactive TTY.
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         usage_error("Starting or opening a ForeRSI session requires an interactive terminal.")
+    if nested_fore_rsi_blocked():
+        raise SystemExit("fore-rsi: Nested ForeRSI sessions are disabled by default.")
 
     config.session = name
-    config.cache_dir = resolve_session_storage(name, config.cache_dir)
-    record = WorkflowRunner.session_record_path(
-        config.cache_dir / WorkflowConfig.SESSIONS_DIR_NAME, name,
-    )
+    config.output_dir = resolve_session_storage(name, config.output_dir)
+    record = WorkflowRunner.session_record_path(config.output_dir, name)
     saved = record.is_file()
     if saved and config.session_action == "run":
         usage_error(
@@ -103,7 +104,7 @@ async def main(args: Sequence[str] | None = None) -> None:
     # Attach the foreground client; `terminal.run` returns True when exited via Ctrl+C.
     if await terminal.run(progress=focus_progress, live=live):
         with session_startup(name):
-            stopping = asyncio.create_task(stop_session(name, config.cache_dir))
+            stopping = asyncio.create_task(stop_session(name, config.output_dir))
             try:
                 await asyncio.shield(stopping)
             except asyncio.CancelledError:

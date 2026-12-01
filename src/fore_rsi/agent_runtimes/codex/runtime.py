@@ -201,7 +201,9 @@ class CodexAgentRuntime(AgentRuntime):
         """Launch this member's `CodexAppServer` with its MCP bridge and developer instructions."""
         if self.app_server is not None:
             raise RuntimeError("This runtime already owns a Codex app-server.")
-        server = self.app_server = CodexAppServer()
+        server = self.app_server = CodexAppServer(
+            on_activity=lambda assistant: self.record_stream_activity(assistant_output=assistant)
+        )
         settings = [*self.NON_INTERACTIVE_SETTINGS, *self.tool_mcp_args()]
         if self.system_prompt_text is not None:
             settings.extend(["-c", f"developer_instructions={json.dumps(self.system_prompt_text)}"])
@@ -244,7 +246,7 @@ class CodexAgentRuntime(AgentRuntime):
     @classmethod
     def has_fork_snapshot(cls, workflow_directory: Path, identifier: str) -> bool:
         """Return whether `identifier` points to a registered Codex snapshot `.id` file."""
-        harness_dir = (workflow_directory / "harnesses" / cls.harness_name).resolve()
+        harness_dir = cls.harness_dir(workflow_directory).resolve()
         record = Path(identifier).resolve()
         if not record.is_relative_to(harness_dir) or not record.is_file():
             return False
@@ -334,6 +336,15 @@ class CodexAgentRuntime(AgentRuntime):
         if self.app_server is None:
             raise RuntimeError("Submit a Codex message before waiting for settle.")
         await self.app_server.wait_for_settle()
+
+    def has_active_foreground_work(self) -> bool:
+        """Return whether `CodexAppServer` currently has an in-flight tool or command item."""
+        return self.app_server is not None and bool(self.app_server.in_flight_items)
+
+    async def interrupt_completed_turn(self) -> None:
+        """Interrupt an idle post-submission Codex turn in place via `turn/interrupt`."""
+        if self.app_server is not None:
+            await self.app_server.interrupt_completed_turns()
 
     async def stop_agent_runtime(self, *, fast: bool = False) -> None:
         """Stop the attached TUI pane, then close the member `CodexAppServer` and its tool processes.

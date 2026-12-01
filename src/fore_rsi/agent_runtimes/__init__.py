@@ -9,7 +9,7 @@ from pkgutil import resolve_name
 
 from fore_rsi.agent_runtimes.base_runtime import AgentRuntime
 from fore_rsi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
-from fore_rsi.config import AgentConfig, CanonicalHarness
+from fore_rsi.config import AgentConfig, CanonicalHarness, WorkflowConfig
 
 AGENT_ENTRY_POINTS: dict[CanonicalHarness, str] = {
     "pi": "fore_rsi.agent_runtimes.pi:PiAgentRuntime",
@@ -80,7 +80,9 @@ def find_saved_member_harnesses(
     workflow_directory: Path, workgroup_name: str, agent_name: str,
 ) -> tuple[CanonicalHarness, ...]:
     """Return canonical harness names holding a saved conversation for `(workgroup_name, agent_name)`, newest first."""
-    harnesses_root = workflow_directory / "harnesses"
+    harnesses_root = (
+        workflow_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.HARNESSES_DIR_NAME
+    )
     if not harnesses_root.is_dir():
         return ()
     found: list[tuple[float, CanonicalHarness]] = []

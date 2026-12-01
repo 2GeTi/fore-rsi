@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Experimenter role executing approved experiment commands under dynamic shared-pool leases.
+"""Experimenter role designing, estimating, and executing measurements under shared-pool leases.
 
-The first resident `ExperimenterAgent` per backend studies the task's deployment and measurement
-setup and captures a `ForkSnapshot` for teammates; resident Experimenters receive per-experiment
-resource leases from the shared pool, run assigned commands without modifying checkouts, and
-submit `experiment_report.json` (returning released units automatically to the shared pool).
+The first resident `ExperimenterAgent` per backend audits the task's evaluation pipeline, prepares
+shared native host environments/caches and an efficiency runbook up front, and captures a
+`ForkSnapshot` for teammates; resident Experimenters estimate runtime (`estimated_seconds`) before
+running, construct concrete `experiment_commands` on their leased units while keeping candidate
+checkouts untouched, reuse warm state to minimize turnaround time, and publish `experiment_report.json`.
 """
 
 from pathlib import Path
@@ -14,8 +15,7 @@ from typing import TYPE_CHECKING
 
 from fore_rsi.agent_runtimes.tool_mcp import register_agent_tool
 from fore_rsi.config import AgentConfig
-from fore_rsi.rsi_workflows.default import PROMPTS_DIR
-from fore_rsi.utils.prompt_renderer import merge_prompts, render_prompt
+from fore_rsi.utils.prompt_renderer import merge_prompts
 from fore_rsi.workflow_runtimes.base_agent import (
     AgentState,
     AgentTransientTurnError,
@@ -26,10 +26,12 @@ from fore_rsi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     ExperimentReport,
 )
+from fore_rsi.workflow_runtimes.knowledge_base import record_knowledge_entry
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import (
     list_experiments,
+    set_experiment_capacity,
     set_experiment_resources,
     submit_experiment_report,
     track_experiment,
@@ -67,27 +69,22 @@ class ExperimenterAgent(BaseAgent):
         self.allow_resource_changes = False
         self.turn_settled_ids: set[str] = set()
         tools = [
-            register_agent_tool(tool, experimenter=self)
-            for tool in (
-                set_experiment_resources,
-                track_experiment,
-                list_experiments,
-                submit_experiment_report,
-            )
+            *(
+                register_agent_tool(tool, experimenter=self)
+                for tool in (
+                    set_experiment_resources,
+                    set_experiment_capacity,
+                    track_experiment,
+                    list_experiments,
+                    submit_experiment_report,
+                )
+            ),
+            register_agent_tool(record_knowledge_entry, knowledge_base=workflow.knowledge_base),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts([
-            render_prompt(PROMPTS_DIR / "common/system.j2"),
-            (
-                "You are the Experimenter. Keep each candidate checkout unchanged and measure only "
-                "the exploration items assigned to you within their leased resources. Resource units "
-                "live in a shared pool and are leased per experiment: claim additional free units "
-                "directly with `set_experiment_resources`, launch non-trivial runs in the background "
-                "with isolated devices, ports, and logs before calling `track_experiment` (`state='running'`), "
-                "or defer unstarted items with `track_experiment` (`state='waiting_for_capacity'`) when "
-                "active runs across the team occupy needed capacity. Use `list_experiments` to inspect "
-                "live leases and runs, and `submit_experiment_report` to publish verified results."
-            ),
+            workflow.render_role_prompt("common/system.j2"),
+            workflow.render_role_prompt("experimenter/system.j2"),
         ])
 
     # ------------------------------------------------------------------
@@ -95,12 +92,14 @@ class ExperimenterAgent(BaseAgent):
     # ------------------------------------------------------------------
 
     async def study_framework(self, task_file: Path) -> None:
-        """Study the task's build, deployment, and benchmark scripts before snapshotting for teammates.
+        """Audit the evaluation setup, prepare shared host caches/environments, and plan fast reuse.
 
         Called once on the first resident Experimenter per backend by `ExperimentSubflow.start_experimenter`.
         """
-        prompt = render_prompt(PROMPTS_DIR / "experimenter/study_framework.j2", {
+        prompt = self.workflow.render_role_prompt("experimenter/study_framework.j2", {
             "task_file": task_file,
+            "runbook_path": self.workflow.runbook_path,
+            "shared_cache": self.workflow.shared_cache,
         })
         await self.run_unstructured_turn(prompt, step="study_framework")
 
@@ -134,8 +133,14 @@ class ExperimenterAgent(BaseAgent):
         interrupted_note = (
             interrupted_run.note if interrupted_run is not None and interrupted_run.note else None
         )
-        current_prompt = render_prompt(PROMPTS_DIR / "experimenter/run_experiment.j2", {
+        artifacts_directory = (
+            exploration_pool.item_directory(exploration_item_id, exploration_item.name) / "artifacts"
+        ).resolve()
+        current_prompt = self.workflow.render_role_prompt("experimenter/run_experiment.j2", {
             "task_file": self.workflow.task.current_revision_file,
+            "runbook_path": self.workflow.runbook_path,
+            "shared_cache": self.workflow.shared_cache,
+            "artifacts_directory": artifacts_directory,
             "exploration_item": exploration_item,
             "ancestor_ids": ancestors,
             "exploration_record_path": exploration_pool.exploration_record_path(
@@ -148,6 +153,9 @@ class ExperimenterAgent(BaseAgent):
             "free_units": list(team.free_units()),
             "allocations": team.resource_assignments(),
             "active_experiments": team.describe_member_runs(self, exclude_id=exploration_item_id),
+            "queued_experiments": team.queued_experiment_summaries(
+                self, exclude_id=exploration_item_id
+            ),
             "comparison_catalog": exploration_pool.comparison_catalog(),
             "resumed_interrupted": resumed_interrupted,
             "interrupted_note": interrupted_note,
@@ -160,7 +168,7 @@ class ExperimenterAgent(BaseAgent):
         settle_only = (
             f"Settle item {exploration_item_id} without starting or repeating commands: "
             f"if its job is actively running in the background, register it with "
-            f"`{track_tool}(exploration_id={exploration_item_id!r}, state='running', note=..., pid=..., check_after_seconds=...)`; "
+            f"`{track_tool}(exploration_id={exploration_item_id!r}, state='running', experiment_commands=[...], estimated_seconds=..., note=..., pid=..., check_after_seconds=...)`; "
             f"if you have not started it and active runs across the team occupy the needed capacity, defer it with "
             f"`{track_tool}(exploration_id={exploration_item_id!r}, state='waiting_for_capacity', required_units=..., note=...)`; "
             f"otherwise write or correct `{report_path}` from existing artifacts only and call "
@@ -211,13 +219,14 @@ class ExperimenterAgent(BaseAgent):
         ]
         report_tool = submit_experiment_report.__name__
         track_tool = track_experiment.__name__
-        current_prompt = render_prompt(PROMPTS_DIR / "experimenter/check_experiments.j2", {
+        current_prompt = self.workflow.render_role_prompt("experimenter/check_experiments.j2", {
             "task_file": self.workflow.task.current_revision_file,
             "due_runs": due_runs,
             "other_active_runs": other_active_runs,
             "your_resources": list(team.member_leased_units(self)),
             "free_units": list(team.free_units()),
             "allocations": team.resource_assignments(),
+            "queued_experiments": team.queued_experiment_summaries(self),
             "comparison_catalog": self.workflow.exploration_pool.comparison_catalog(),
             "tool": report_tool,
             "track_tool": track_tool,

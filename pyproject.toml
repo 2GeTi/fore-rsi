@@ -49,8 +49,9 @@ include = ["fore_rsi", "fore_rsi.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-"*" = ["prompts/**/*.j2"]
+"*" = ["prompts/**/*.j2", "knowledge_base/**/*.md"]
 "fore_rsi.reporting" = ["templates/*.j2"]
+"fore_rsi.workflow_runtimes" = ["templates/knowledge_base/*.md"]
 "fore_rsi.agent_runtimes.pi" = ["context_window.ts", "ipc.ts", "login.ts", "tool_mcp.ts"]
 "fore_rsi.agent_runtimes.claude_code" = [
     "turn_events/.claude-plugin/plugin.json",

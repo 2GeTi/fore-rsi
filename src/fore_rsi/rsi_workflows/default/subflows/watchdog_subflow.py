@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING
 from loguru import logger
 
 from fore_rsi.workflow_runtimes.base_agent import (
-    AgentQuotaExhaustedError,
     AgentTransientTurnError,
+    extract_quota_errors,
 )
 
 from ..agents.watchdog.agent import WatchdogAgent
@@ -77,13 +77,36 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
             if not group.agents:
                 try:
                     await group.start_members(workflow, (WatchdogAgent,), workspace_id=workspace_id)
-                except AgentQuotaExhaustedError:
-                    workflow.shutting_down = True
-                    raise
                 except AgentTransientTurnError as error:
                     logger.warning("Watchdog startup deferred after transient error: {}", error)
                     last_review_at = loop.time()
                     continue
+                except BaseException as error:
+                    if not isinstance(error, asyncio.CancelledError) and (
+                        quota_errors := extract_quota_errors(error)
+                    ):
+                        for item in quota_errors:
+                            if item.agent is not None:
+                                await scheduler.report_quota_exhausted(item.agent)
+                        group.saved_agent_names.pop(WatchdogAgent.role_name, None)
+                        await group.close_members()
+                        workflow.save_checkpoint()
+                        if scheduler.has_healthy_role_quota(WatchdogAgent):
+                            logger.warning(
+                                "Watchdog quota exhausted on startup; failing over to remaining healthy model slot: {}",
+                                quota_errors[0],
+                            )
+                            continue
+                        if scheduler.has_healthy_quota(workflow.exploration_roles):
+                            logger.warning(
+                                "Watchdog paused after model quota exhaustion while exploration team continues: {}",
+                                quota_errors[0],
+                            )
+                            await task_changed.wait()
+                            last_review_at = loop.time()
+                            continue
+                        workflow.shutting_down = True
+                    raise
                 watchdog = group.member(WatchdogAgent)
                 if workflow.checkpoint.watchdog is not None:
                     watchdog.review_number = max(
@@ -109,14 +132,37 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
             watchdog = group.member(WatchdogAgent)
             try:
                 ok = await watchdog.review_progress(revision)
-            except AgentQuotaExhaustedError:
-                workflow.shutting_down = True
-                raise
             except AgentTransientTurnError as error:
                 logger.warning("Watchdog review interrupted by transient error: {}", error)
                 await group.close_members()
                 last_review_at = loop.time()
                 continue
+            except BaseException as error:
+                if not isinstance(error, asyncio.CancelledError) and (
+                    quota_errors := extract_quota_errors(error)
+                ):
+                    for item in quota_errors:
+                        if item.agent is not None:
+                            await scheduler.report_quota_exhausted(item.agent)
+                    group.saved_agent_names.pop(WatchdogAgent.role_name, None)
+                    await group.close_members()
+                    workflow.save_checkpoint()
+                    if scheduler.has_healthy_role_quota(WatchdogAgent):
+                        logger.warning(
+                            "Watchdog quota exhausted during review; failing over to remaining healthy model slot: {}",
+                            quota_errors[0],
+                        )
+                        continue
+                    if scheduler.has_healthy_quota(workflow.exploration_roles):
+                        logger.warning(
+                            "Watchdog paused after model quota exhaustion while exploration team continues: {}",
+                            quota_errors[0],
+                        )
+                        await task_changed.wait()
+                        last_review_at = loop.time()
+                        continue
+                    workflow.shutting_down = True
+                raise
             workflow.save_checkpoint()
             if not ok:
                 logger.warning(

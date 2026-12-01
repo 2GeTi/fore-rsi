@@ -8,15 +8,18 @@ startup `--task` files and interactive user instructions into versioned `TaskSub
 declarations and relaying external experiment reports or resource-cleanup confirmations.
 """
 
+import asyncio
 from typing import TYPE_CHECKING
 
 from fore_rsi.agent_runtimes.tool_mcp import register_agent_tool
 from fore_rsi.config import AgentConfig
-from fore_rsi.rsi_workflows.default import PROMPTS_DIR
-from fore_rsi.utils.prompt_renderer import merge_prompts, render_prompt
+from fore_rsi.utils.prompt_renderer import merge_prompts
 from fore_rsi.workflow_runtimes.base_agent import (
+    AgentState,
+    AgentTransientTurnError,
     BaseAgent,
     ExpectedToolCalls,
+    InboxMessage,
     first_recoverable_fault,
 )
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
@@ -57,6 +60,7 @@ class CoordinatorAgent(BaseAgent):
         """Bind Coordinator MCP tools to `workflow` and render its system prompt."""
         self.workflow = workflow
         self.task = workflow.task
+        self.peer_inbox_ready = asyncio.Event()
         tools = [
             register_agent_tool(tool, workflow=workflow)
             for tool in (
@@ -71,48 +75,99 @@ class CoordinatorAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts(
             [
-                render_prompt(PROMPTS_DIR / "common/system.j2"),
-                render_prompt(
-                    PROMPTS_DIR / "coordinator/system.j2",
+                workflow.render_role_prompt("common/system.j2"),
+                workflow.render_role_prompt(
+                    "coordinator/system.j2",
                     {"role_name": self.role_name},
                 ),
             ]
         )
 
     async def receive_task(self) -> None:
-        """Parse and publish the startup `--task` file when configured; no-op in pure chat sessions.
+        """Parse `--task` when configured, then process teammate escalations while the run is active.
 
         Launched as a background task by `DefaultWorkflow.run_workflow`.
 
-        Startup task flow:
-            `--task` omitted  --> return immediately (user drives Coordinator interactively)
+        Coordinator loop:
             `--task` supplied --> render `parse_task.j2` --> `request_submission(submit_task)`
-                +-- submitted --> `Task.publish_task` wakes `DefaultWorkflow` to launch subflows
-                +-- exhausted --> raise `RuntimeError` to fail session startup cleanly
+            wait until workflow active & revision 1 published
+                --> `serve_team_inbox()`: wake on peer messages (e.g. Watchdog / Experimenter escalations)
+                    and execute authorized Coordinator actions (`request_exploration_direction`,
+                    `confirm_experiment_cleanup`, or `send_team_message`)
         """
         task_file = self.workflow_config.task
-        if task_file is None or self.task.current_task is not None:
+        if task_file is not None and self.task.current_task is None:
+            if self.workflow.standby:
+                await self.workflow.wait_until_active()
+            if not self.workflow.shutting_down and self.task.current_task is None:
+                prompt = merge_prompts(
+                    [
+                        self.workflow.render_role_prompt("common/user.j2"),
+                        self.workflow.render_role_prompt(
+                            "coordinator/parse_task.j2",
+                            {"startup_task_file": str(task_file)},
+                        ),
+                    ]
+                )
+                try:
+                    submitted = await self.request_submission(prompt, self.parse_task_tools)
+                except BaseException as error:
+                    if first_recoverable_fault(error) is not None:
+                        self.workflow.shutting_down = True
+                    raise
+                if not submitted:
+                    raise RuntimeError(
+                        f"{self.agent_name} did not submit {task_file} after {self.workflow_config.max_attempts} attempts."
+                    )
+
+        await self.workflow.wait_until_active()
+        if self.workflow.shutting_down or await self.task.wait_for_revision() is None:
             return
-        if self.workflow.standby:
-            await self.workflow.wait_until_active()
-            if self.task.current_task is not None:
-                return
-        prompt = merge_prompts(
-            [
-                render_prompt(PROMPTS_DIR / "common/user.j2"),
-                render_prompt(
-                    PROMPTS_DIR / "coordinator/parse_task.j2",
-                    {"startup_task_file": str(task_file)},
-                ),
-            ]
+        await self.serve_team_inbox()
+
+    async def serve_team_inbox(self) -> None:
+        """Wake the Coordinator only when teammates queue actionable escalations."""
+        prompt = (
+            "Handle the unread teammate message(s) above within the active task's authorized boundaries: "
+            "if a teammate or Watchdog identified a high-value synthesis or investigation to queue, call "
+            "`request_exploration_direction`; if a teammate provided verified evidence clearing a "
+            "`cleanup_pending` hold, call `confirm_experiment_cleanup`; and reply via `send_team_message` "
+            "when `request_reply` is true. Do not change user-declared goals, stop conditions, or resource "
+            "limits without user instructions."
         )
-        try:
-            submitted = await self.request_submission(prompt, self.parse_task_tools)
-        except BaseException as error:
-            if first_recoverable_fault(error) is not None:
-                self.workflow.shutting_down = True
-            raise
-        if not submitted:
-            raise RuntimeError(
-                f"{self.agent_name} did not submit {task_file} after {self.workflow_config.max_attempts} attempts."
-            )
+        while not self.workflow.shutting_down and not self.task.should_stop:
+            self.peer_inbox_ready.clear()
+            self.inbox[:] = [
+                entry for entry in self.inbox if self.is_actionable_inbox_entry(entry)
+            ]
+            if not self.inbox:
+                await self.peer_inbox_ready.wait()
+                continue
+            if self.state == AgentState.PAUSED:
+                await asyncio.sleep(1.0)
+                continue
+            try:
+                await self.run_unstructured_turn(prompt, step="handle_team_inbox")
+            except AgentTransientTurnError:
+                await asyncio.sleep(5.0)
+            except BaseException as error:
+                if first_recoverable_fault(error) is not None:
+                    self.workflow.shutting_down = True
+                raise
+
+    def is_actionable_inbox_entry(self, entry: InboxMessage) -> bool:
+        """Return whether `entry` warrants waking the user-facing Coordinator conversation pane.
+
+        Drops internal `"workflow"` revision echoes and passive (`request_reply=False`) status
+        broadcasts from non-Watchdog teammates unless an item has `cleanup_pending=True`.
+        """
+        sender = entry["sender"]
+        if sender == "workflow":
+            return False
+        if entry["request_reply"] or sender.startswith("watchdog/"):
+            return True
+        return any(item.cleanup_pending for item in self.workflow.exploration_pool.list())
+
+    def on_inbox_message(self, *, sender: BaseAgent | None, request_reply: bool) -> None:
+        """Wake `serve_team_inbox` whenever a message arrives so it can filter or handle it."""
+        self.peer_inbox_ready.set()

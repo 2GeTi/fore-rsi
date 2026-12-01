@@ -93,6 +93,31 @@ def member_thread_id(workflow: Path, record: Path) -> str | None:
     return registered
 
 
+def member_record_files(workflow: Path, record: Path) -> tuple[Path, ...]:
+    """Return saved rollout files for `(workflow, record)` from the SQLite ownership index."""
+    if not record.is_file():
+        return ()
+    with open_thread_index() as index:
+        row = index.execute(
+            "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
+            "WHERE workflow = ? AND member = ?",
+            (str(workflow), record.name),
+        ).fetchone()
+    if row is None:
+        return ()
+    thread_id, codex_home, sqlite_home, log_dir = row
+    if record.read_text(encoding="utf-8").strip() != thread_id:
+        return ()
+    home = Path(codex_home)
+    return CodexThread(
+        id=thread_id,
+        rollout=home / "sessions" / f"rollout-{thread_id}.jsonl",
+        home=home,
+        sqlite_home=Path(sqlite_home),
+        log_dir=log_dir,
+    ).record_files()
+
+
 @contextmanager
 def open_thread_index() -> Iterator[sqlite3.Connection]:
     """Open a SQLite transaction on `codex_threads` inside the user's ForeRSI session index.

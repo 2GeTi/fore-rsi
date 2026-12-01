@@ -23,6 +23,7 @@ WORKFLOW_ENTRY_POINT_GROUP = "fore_rsi.workflows"
 
 BUILTIN_WORKFLOWS = {
     "default": "fore_rsi.rsi_workflows.default.workflow:DefaultWorkflow",
+    "inference": "fore_rsi.rsi_workflows.inference.workflow:InferenceWorkflow",
 }
 
 
@@ -35,12 +36,13 @@ def create_workflow_runner(
     """Resolve `config.workflow.workflow_name` and build the session's `WorkflowRunner`.
 
     Called by the detached session host (`sessions/host.py`) to run or resume the selected
-    workflow inside `<cache_dir>/workflows/<session>/`.
+    workflow inside `<output_dir>/<session>/`.
     """
     return WorkflowRunner(
         workflow_class=load_workflow_class(config.workflow.workflow_name),
         workflow_config=config.workflow,
         session_name=config.session,
+        output_dir=config.output_dir,
         cache_dir=config.cache_dir,
         resume=resume,
         standby=standby,

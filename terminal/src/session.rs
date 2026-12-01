@@ -167,11 +167,19 @@ pub fn data_dir() -> PathBuf {
     data_dir_for(active_name().as_deref())
 }
 
+fn session_root_dir() -> PathBuf {
+    if crate::build_info::FORE_RSI_VERSION.is_some() {
+        crate::config::state_dir()
+    } else {
+        crate::config::config_dir()
+    }
+}
+
 pub fn data_dir_for(name: Option<&str>) -> PathBuf {
-    let config_dir = crate::config::config_dir();
+    let base_dir = session_root_dir();
     match name {
-        Some(name) => config_dir.join("sessions").join(name),
-        None => config_dir,
+        Some(name) => base_dir.join("sessions").join(name),
+        None => base_dir,
     }
 }
 
@@ -195,7 +203,7 @@ pub fn client_socket_path_for(name: Option<&str>) -> PathBuf {
 
 pub fn list_sessions() -> std::io::Result<Vec<SessionInfo>> {
     let mut sessions = vec![session_info(None)];
-    let sessions_dir = crate::config::config_dir().join("sessions");
+    let sessions_dir = session_root_dir().join("sessions");
     let entries = match std::fs::read_dir(&sessions_dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(sessions),
@@ -335,7 +343,7 @@ pub fn delete_session(name: &str) -> Result<SessionInfo, String> {
 }
 
 fn exact_session_dir_for_delete(name: &str) -> Result<Option<PathBuf>, String> {
-    let sessions_dir = crate::config::config_dir().join("sessions");
+    let sessions_dir = session_root_dir().join("sessions");
     let entries = match std::fs::read_dir(&sessions_dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),

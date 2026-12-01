@@ -208,7 +208,7 @@ class PiAgentRuntime(AgentRuntime):
     @classmethod
     def has_fork_snapshot(cls, workflow_directory: Path, identifier: str) -> bool:
         """Return whether the saved Pi snapshot `.jsonl` file still exists inside `workflow_directory`."""
-        snapshots_dir = (workflow_directory / "harnesses" / cls.harness_name / "snapshots").resolve()
+        snapshots_dir = (cls.harness_dir(workflow_directory) / "snapshots").resolve()
         candidate = Path(identifier).resolve()
         return candidate.is_relative_to(snapshots_dir) and candidate.is_file()
 
@@ -371,6 +371,14 @@ class PiAgentRuntime(AgentRuntime):
                         if result["aborted"]:
                             raise RuntimeError("Pi's workflow turn was aborted.")
                         return
+
+    async def interrupt_completed_turn(self) -> None:
+        """Settle an idle post-submission Pi turn in place via `POST /complete-step`."""
+        if self.ipc_endpoint is None or self.pending_settled_seq is None:
+            return
+        async with self.ipc_client() as client:
+            response = await client.post("/complete-step")
+            response.raise_for_status()
 
     async def stop_agent_runtime(self, *, fast: bool = False) -> None:
         """Stop the Pi pane and remove its private IPC socket directory and token file."""

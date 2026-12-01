@@ -10,23 +10,28 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING
 
-from fore_rsi.workflow_runtimes.base_agent import BaseAgent, ForkSnapshot
+from fore_rsi.workflow_runtimes.base_agent import AgentState, BaseAgent, ForkSnapshot
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from fore_rsi.workflow_runtimes.agent_scheduler import SchedulerForkSource
     from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
 
 
-type WorkgroupForkSource = BaseAgent | ForkSnapshot | Mapping[str, ForkSnapshot] | None
+type PerRoleForkSources = Mapping[type[BaseAgent], Mapping[str, ForkSnapshot]]
+type WorkgroupForkSource = (
+    BaseAgent | ForkSnapshot | Mapping[str, ForkSnapshot] | PerRoleForkSources | None
+)
 
 
 class Workgroup:
     """Own the collaborating agent instances belonging to one logical workgroup.
 
     When `fork_source` is set (to a `ForkSnapshot`, a per-harness `Mapping[str, ForkSnapshot]`,
-    or a closed `BaseAgent`), starting a member of the matching role and harness forks its
-    native conversation from that snapshot; other roles or harnesses open fresh conversations.
+    a per-role `Mapping[type[BaseAgent], Mapping[str, ForkSnapshot]]`, or a closed `BaseAgent`),
+    starting a member of the matching role and harness forks its native conversation from that
+    snapshot; other roles or harnesses open fresh conversations.
     """
 
     def __init__(
@@ -65,18 +70,7 @@ class Workgroup:
         try:
             async with asyncio.TaskGroup() as startup:
                 for role in agents:
-                    if isinstance(self.fork_source, Mapping):
-                        fork_runtime = self.fork_source
-                    elif isinstance(self.fork_source, ForkSnapshot):
-                        fork_runtime = (
-                            self.fork_source.runtime_source
-                            if issubclass(role, self.fork_source.role)
-                            else None
-                        )
-                    elif isinstance(self.fork_source, role):
-                        fork_runtime = self.fork_source.agent_runtime
-                    else:
-                        fork_runtime = None
+                    fork_runtime = self.resolve_role_fork_source(role)
                     task = startup.create_task(
                         workflow.agent_scheduler.create_agent(
                             agent_class=role,
@@ -122,6 +116,43 @@ class Workgroup:
                 dict.fromkeys((*self.retired_records.get(key, ()), *current_files))
             )
             self.agents.pop(agent.agent_name, None)
+
+    async def discard_failed_members(self) -> list[BaseAgent]:
+        """Close and remove any `FAILED` members, clearing their `saved_agent_names` for fresh replacement."""
+        failed = [
+            agent for agent in self.agents.values() if agent.state == AgentState.FAILED
+        ]
+        if not failed:
+            return []
+        for agent in failed:
+            if self.saved_agent_names.get(agent.role_name) == agent.agent_name:
+                self.saved_agent_names.pop(agent.role_name, None)
+        results = await asyncio.gather(
+            *(self.discard_member(agent) for agent in failed),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return failed
+
+    def resolve_role_fork_source(self, role: type[BaseAgent]) -> SchedulerForkSource:
+        """Select the fork source matching `role` from `self.fork_source`."""
+        source = self.fork_source
+        if isinstance(source, Mapping):
+            if any(isinstance(key, type) and issubclass(key, BaseAgent) for key in source):
+                if role in source:
+                    return source[role]  # type: ignore[index, return-value]
+                for role_key, role_sources in source.items():
+                    if isinstance(role_key, type) and issubclass(role, role_key):
+                        return role_sources  # type: ignore[return-value]
+                return None
+            return source  # type: ignore[return-value]
+        if isinstance(source, ForkSnapshot):
+            return source.runtime_source if issubclass(role, source.role) else None
+        if isinstance(source, role):
+            return source.agent_runtime
+        return None
 
 
 class Workgroups(Mapping[str, Workgroup]):

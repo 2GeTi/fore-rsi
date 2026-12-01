@@ -1,0 +1,14 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/explorer/exploration.j2" %}
+{% block extra_context_paths %}Model & engine profile: `{{ target_profile_path }}`
+Chip, cluster & warm-eval runbook: `{{ runbook_path }}`
+{% endblock %}
+{% block implementation_and_eval_guidance %}Engineer clean bespoke inference code locked to the target `(Model, Chip, Cluster State)` without fragile monkey-patches or dataset cheats: keep custom ops CUDA-Graph safe (static output buffers, zero `.item()` / `.cpu()` / dynamic boolean-mask syncs in captured regions), preserve checkpoint loading and `/flush_cache`, strip temporary profiling/debug syncs, and run zero-GPU local pre-flight checks (`py_compile`, imports, `config.json` shape math, reusing `{{ inference_cache_dir }}`) before requesting GPU time.
+
+Match `experiment_spec` proportionally—leaving `experiment_commands`, `estimated_seconds`, `CUDA_VISIBLE_DEVICES`/ports, and warm server reuse to the Experimenter:
+- Kernel, custom-op, fusion, or numerical edits: request a 5–20s standalone 1-GPU Python micro-benchmark + `torch.testing.assert_close` parity check (`required_units: 1`, `status: "reference"`) on exact model shapes (`C=1`, `C=batch`, prefill) BEFORE booting a full server, then promote via `advance_experiment`.
+- Unscreened serving/scheduler/speculative edits on heavy runs: screen on a fast single-concurrency slice (`status: "reference"`) first when crash/regression risk is high; request full warm-server multi-concurrency evaluation (`status: "valid"`, with `/flush_cache` between concurrencies and accuracy checks on non-exact math) for promoted stages, frontier syntheses, and full-load-only effects.
+Measure only this item whenever `#0` baselines are already recorded or running in the comparison catalog.{% endblock %}

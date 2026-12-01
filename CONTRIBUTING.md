@@ -18,13 +18,13 @@ Edits to Python modules under `src/fore_rsi/` take effect immediately on `fore-r
 
 | Path | Responsibility |
 | --- | --- |
-| `src/fore_rsi/__init__.py` | Lazy-loaded public SDK exports (`BaseWorkflow`, `BaseAgent`, `DefaultWorkflow`, `Workgroup`, `Workgroups`, `AgentScheduler`, `ExpectedToolCalls`, `register_agent_tool`, and configuration/state types). |
+| `src/fore_rsi/__init__.py` | Lazy-loaded public SDK exports (`BaseWorkflow`, `SharedCache`, `BaseAgent`, `DefaultWorkflow`, `InferenceWorkflow`, `KnowledgeBase`, `Workgroup`, `Workgroups`, `AgentScheduler`, `ExpectedToolCalls`, `record_knowledge_entry`, `register_agent_tool`, and configuration/state types). |
 | `src/fore_rsi/cli/`, `main.py` | Command-line option parsing, validation, and top-level command dispatch. |
 | `src/fore_rsi/sessions/` | Detached workflow host startup and resume/standby orchestration (`host.py`), per-session locks, and SQLite-backed session storage bindings (`manager.py`: `list`, `stop`, `delete`). |
-| `src/fore_rsi/workflow_runtimes/` | Workflow-neutral runtime primitives: `BaseWorkflow`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`, `Task`, `ExplorationPool`, `ExperimentReport`, and `WatchdogReports`. |
-| `src/fore_rsi/rsi_workflows/` | Workflow resolution (`fore_rsi.workflows` entry points and `module:ClassName` targets) and the built-in `default` workflow (`DefaultWorkflow`, roles, Jinja2 prompts, and subflows). See [docs/workflows.md](docs/workflows.md) for the architecture and extension API. |
+| `src/fore_rsi/workflow_runtimes/` | Workflow-neutral runtime primitives: `BaseWorkflow`, `SharedCache`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`, `Task`, `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, and `KnowledgeBase`. |
+| `src/fore_rsi/rsi_workflows/` | Workflow resolution (`fore_rsi.workflows` entry points and `module:ClassName` targets) and the built-in `default` (`DefaultWorkflow`, prompts, and built-in `knowledge_base/`) and `inference` (`InferenceWorkflow`, prompts, and inference playbooks) workflows. See [docs/workflows.md](docs/workflows.md) for the architecture and extension API. |
 | `src/fore_rsi/agent_runtimes/` | Native agent CLI adapters (`pi`, `codex`, `claude_code`, `antigravity`), installation and authentication checks, and the loopback MCP tool host ([tool_mcp.py](src/fore_rsi/agent_runtimes/tool_mcp.py), `tool_stdio.py`). |
-| `src/fore_rsi/reporting/` | Live `report.md` generation, baseline comparison tables, CSV exports, and Matplotlib progress charts. |
+| `src/fore_rsi/reporting/` | Live `report.md` generation, baseline comparison tables, and Matplotlib progress charts. |
 | `src/fore_rsi/ui/tui/` | Terminal workspace orchestration and the Textual `Work progress` lineage and Watchdog viewer. |
 | `terminal/` | Built-in Rust terminal multiplexer and workspace server (`terminal/vendor/` contains vendored upstream crates and patches). |
 | `docs/`, `tasks/` | User and developer guides (`guide`, `cli`, `workflows`, `code-style`, `ci-cd`) and maintained task examples. |
@@ -37,7 +37,7 @@ Follow [docs/code-style.md](docs/code-style.md) for full module layout, core-log
 - Diagnostics and output streams: Use `from loguru import logger` for Python diagnostics. Application entry points configure sinks through [src/fore_rsi/logging.py](src/fore_rsi/logging.py); Loguru closes synchronous sinks at process exit, and independent processes write to separate log files. Keep explicit command outputs (such as `fore-rsi list` tables) on stdout, usage errors on stderr, and agent transcripts or experiment outputs in their respective session stores.
 - Version metadata: [pyproject.toml](pyproject.toml) is the single source of truth for the package version. The CLI reads the installed version via `importlib.metadata`, and [setup.py](setup.py) passes `FORE_RSI_VERSION` to the Cargo build.
 - Bilingual documentation: Update English and Simplified Chinese documentation together (`README.md` and `README_zh.md`, `CONTRIBUTING.md` and `CONTRIBUTING_zh.md`, `docs/*.md` and `docs/*_zh.md`). Organize content for final-state readers with headings, paragraphs, lists, code blocks, and tables; do not use bold emphasis or defensive caveat piling. Write natural technical prose in each language while keeping commands, flags, API symbols, and file paths aligned.
-- Repository hygiene: Keep credentials, API keys, private hostnames, personal absolute paths, and local runtime artifacts (`cache/`, `build/`, `dist/`) out of Git history.
+- Repository hygiene: Keep credentials, API keys, private hostnames, personal absolute paths, and local runtime artifacts (`outputs/`, `cache/`, `build/`, `dist/`) out of Git history.
 
 ## Pre-commit and Verification
 

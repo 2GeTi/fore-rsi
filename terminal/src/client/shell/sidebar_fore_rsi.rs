@@ -232,6 +232,30 @@ pub(in crate::client::shell) fn progress_pane(
         })
 }
 
+/// Identify the workspace hosting a ForeRSI workflow even if the progress pane is restarting.
+pub(in crate::client::shell) fn workflow_workspace_id(
+    snapshot: &ClientShellSnapshot,
+) -> Option<&str> {
+    if let Some(pane) = progress_pane(snapshot) {
+        return Some(pane.workspace_id.as_str());
+    }
+    snapshot
+        .workspaces
+        .iter()
+        .find(|w| token(&w.tokens, ENTRY_TOKEN).is_some())
+        .map(|w| w.workspace_id.as_str())
+        .or_else(|| {
+            snapshot
+                .panes
+                .iter()
+                .find(|p| {
+                    token(&p.tokens, GROUP_TOKEN).is_some()
+                        || token(&p.tokens, MEMBER_TOKEN).is_some()
+                })
+                .map(|p| p.workspace_id.as_str())
+        })
+}
+
 /// Pin progress and terminal creation above the scrollable tree and register their hit targets.
 pub(super) fn render_progress_shortcuts(
     buffer: &mut Buffer,
@@ -344,7 +368,7 @@ fn navigation_rows<'a>(
         .iter()
         .filter_map(|w| token(&w.tokens, ENTRY_TOKEN))
         .collect();
-    let workflow_workspace = progress_pane(snapshot).map(|pane| pane.workspace_id.as_str());
+    let workflow_workspace = workflow_workspace_id(snapshot);
     let mut by_workspace = HashMap::<&str, BTreeMap<Option<&str>, ForeRsiGroup>>::new();
     for pane in &snapshot.panes {
         let mut member = Member {
@@ -1306,7 +1330,7 @@ fn localized_agent_state(state: &str, is_zh: bool) -> &str {
         "sleeping" => "休眠",
         "pausing" => "暂停中",
         "paused" => "已暂停",
-        "retired" => "已归档",
+        "retired" => "已结束",
         "failed" => "失败",
         _ => state,
     }

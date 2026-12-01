@@ -22,7 +22,12 @@ if TYPE_CHECKING:
     from .agent import CheckerAgent
 
 
-ExplorationCheckResult = Literal["continue_exploration", "approve", "retire_workgroup"]
+ExplorationCheckResult = Literal[
+    "continue_exploration",
+    "approve",
+    "conclude_item",
+    "retire_workgroup",
+]
 
 
 class ExplorationCheck(TypedDict):
@@ -31,6 +36,14 @@ class ExplorationCheck(TypedDict):
     result: ExplorationCheckResult
     reason: str
     made_progress: bool
+
+
+class ProgressCheck(TypedDict):
+    """Structured node-exit review verdict returned by `CheckerAgent.review_progress`."""
+
+    approved: bool
+    made_progress: bool
+    reason: str
 
 
 class FinishCheck(TypedDict):
@@ -79,7 +92,7 @@ async def submit_direction_check(approved: bool, reason: RequiredText, *, checke
         record_entry=f"\n**Direction {verdict}:** {reason}\n",
     )
     if not approved:
-        release_empty_checkout(checkout, checker.workflow.session_directory / "code")
+        release_empty_checkout(checkout, checker.workflow.workspaces_directory)
     checker.direction_check = approved, reason
     return {"submitted": True}
 
@@ -94,13 +107,13 @@ async def submit_exploration_check(
 ) -> dict[str, bool]:
     """Review the completed work and the Explorer's decision to request or omit a measurement.
 
-    Use approve when the work meets the proposal and the evidence supports the next step.
-    Approval dispatches the submitted experiment commands, if any; otherwise the item goes straight to its conclusion.
-    Use continue_exploration for a fixable problem, naming the change needed in reason.
-    Use retire_workgroup when further work on the direction is not justified. Its reason becomes
-    the item's conclusion in the task report. On retirement, set made_progress if the item
-    delivered something new, including evidence ruling out the direction. Cite it in reason.
-    A retirement may also confirm a declared whole-task stop condition via task_stop.
+    Use approve when the work meets the proposal and the evidence supports running the next step.
+    Approval dispatches the submitted experiment_spec, if any; otherwise the item goes straight to its conclusion.
+    Use continue_exploration for a fixable implementation or pre-flight gap on this step, naming the change needed in reason.
+    Use conclude_item to stop further in-node `explore -> experiment` looping when additional runs on this same node are repetitive, stalled, or unjustified—sending the item directly to finalization so the workgroup can conclude this node from existing evidence and move on.
+    Use retire_workgroup when no further work by this workgroup is justified at all. Its reason becomes
+    the item's conclusion in the task report; set made_progress if the item delivered something new,
+    and optionally confirm a declared whole-task stop condition via task_stop.
     """
     checker.require_tool_submission(submit_exploration_check.__name__)
     # Stage `task_stop` only on terminal `retire_workgroup` reviews; `approve` defers stop checks to conclusion.
@@ -117,18 +130,29 @@ async def submit_progress_check(
     reason: RequiredText,
     task_stop: TaskStopConfirmation | None = None,
     *,
+    approved: bool = True,
     checker: "CheckerAgent",
 ) -> dict[str, bool]:
-    """Assess what this completed item added before the branch starts another round.
+    """Review whether this node is ready to finalize (`approved`) and whether it added new progress.
 
-    Cite a usable implementation, new evidence or an eliminated hypothesis. If the outcome
-    merely repeats earlier work, report false and identify what remains unchanged. Include
-    task_stop only when evidence meets an exact stop condition for the whole task.
+    Set `approved=False` (`made_progress=False`) if the Explorer is abandoning or closing this node
+    prematurely—for example finalizing baseline `#0` over a fixable launch/memory/cache configuration
+    issue without establishing a runnable baseline, or closing a promising candidate before running
+    a clearly warranted in-node fix or validation stage—and explain what to iterate in `reason`.
+    When `approved=True`, cite a usable implementation, new evidence, or an eliminated hypothesis for
+    `made_progress=True` (or `False` if it merely repeats earlier work), and include `task_stop` only
+    when `valid` evidence meets an exact whole-task stop condition.
     """
     checker.require_tool_submission(submit_progress_check.__name__)
+    if not approved and task_stop is not None:
+        raise ToolError("Cannot confirm task_stop while rejecting node finalization (approved=False).")
     if task_stop is not None:
         checker.submit_task_stop(task_stop)
-    checker.progress_check = made_progress, reason
+    checker.progress_check = ProgressCheck(
+        approved=approved,
+        made_progress=made_progress,
+        reason=reason,
+    )
     return {"submitted": True}
 
 

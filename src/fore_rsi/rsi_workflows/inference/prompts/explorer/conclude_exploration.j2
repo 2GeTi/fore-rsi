@@ -1,0 +1,7 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/explorer/conclude_exploration.j2" %}
+{% block conclusion_integrity_checks %}- Verify inference evaluation integrity: confirm `error_request_count == 0`, check that generated output token counts match `#0` (ruling out premature EOS or truncation), verify numerical/accuracy parity where applicable, and assess trade-offs across both `C=1` interactivity (ITL/TPOT/TTFT) and `C=N` batched throughput (`tokens/s`).
+{% endblock %}

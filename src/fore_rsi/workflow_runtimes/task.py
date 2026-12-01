@@ -3,10 +3,11 @@
 
 """Versioned task declarations, monotonic time-budget tracking, and latched stop decisions.
 
-`Task` is the single runtime owner of `<session>/task_revision_<N>.json` and
-`<session>/task_stop.json`. The Coordinator publishes revisions via `publish_task()`,
-subflows subscribe to updates via `wait_for_revision()`, and workflow supervision awaits
-the terminal deadline or Checker-confirmed stop condition via `wait_for_stop()`.
+`Task` is the single runtime owner of `<session>/runtime/task/revision_<N>.json`,
+`<session>/runtime/task/elapsed.json`, and `<session>/runtime/task/stop.json`. The
+Coordinator publishes revisions via `publish_task()`, subflows subscribe to updates via
+`wait_for_revision()`, and workflow supervision awaits the terminal deadline or
+Checker-confirmed stop condition via `wait_for_stop()`.
 """
 
 import asyncio
@@ -18,12 +19,15 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt
 
+from fore_rsi.config import WorkflowConfig
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.workflow_runtimes.agent_scheduler import AgentAllocation
 from fore_rsi.workflow_runtimes.types import RequiredText
 
-TASK_STOP_FILENAME = "task_stop.json"
-TASK_ELAPSED_FILENAME = "task_elapsed.json"
+TASK_DIR_NAME = "task"
+TASK_STOP_FILENAME = "stop.json"
+TASK_ELAPSED_FILENAME = "elapsed.json"
+DEFAULT_WATCHDOG_INTERVAL_SECONDS = 3600
 
 
 class ExperimentResources(BaseModel):
@@ -65,10 +69,13 @@ class AgentTeam(BaseModel):
     """Role model/quota allocations, Watchdog cadence, and collaboration guidance for the agent team."""
 
     roles: dict[RequiredText, list[AgentAllocation]]
-    watchdog_interval_seconds: PositiveInt | None = Field(description=(
-        "Seconds between Watchdog progress reviews. Use a positive interval when the Watchdog is enabled; "
-        "null is allowed when the role is absent or paused."
-    ))
+    watchdog_interval_seconds: PositiveInt | None = Field(
+        default=DEFAULT_WATCHDOG_INTERVAL_SECONDS,
+        description=(
+            "Seconds between Watchdog progress reviews (defaults to 3600 when Watchdog is enabled; "
+            "use null only when Watchdog is disabled or paused with quota 0)."
+        ),
+    )
     team_comments: list[str]
 
 
@@ -98,7 +105,7 @@ class TaskRevision:
 
 @dataclass(frozen=True)
 class TaskStop:
-    """Latched task-wide stop decision (`deadline`, `condition`, or `operator`) persisted to `task_stop.json`."""
+    """Latched task-wide stop decision (`deadline`, `condition`, or `operator`) persisted to `runtime/task/stop.json`."""
 
     cause: Literal["deadline", "condition", "operator"]
     reason: str
@@ -113,13 +120,16 @@ class Task:
         publish_task() [revision 1 starts monotonic clock]
             --> wait_for_revision() wakes workflow & revision-relay listeners
             --> publish_task() [revision N updates goal/quotas/time_budget without resetting clock]
-            --> confirm_stop_condition() OR deadline elapsed --> record_stop() (`task_stop.json`)
+            --> confirm_stop_condition() OR deadline elapsed --> record_stop() (`runtime/task/stop.json`)
             --> close_submissions() --> all `wait_for_revision()` / `wait_for_stop()` callers settle
     """
 
     def __init__(self, session_directory: Path, *, auto_start_clock: bool = True) -> None:
         """Load any saved task revisions, stop latch, and active elapsed runtime from `session_directory`."""
         self.session_directory = session_directory
+        self.directory = (
+            session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
+        )
         self.task_revisions: list[TaskRevision] = []
         self.changed = asyncio.Event()
         self.submissions_closed = False
@@ -148,8 +158,8 @@ class Task:
             [time_budget already exhausted] --> raise ValueError with accumulated active seconds
             [task stopped & !allow_clear]   --> raise ValueError
             [identical to current & live]   --> return `current_task` (idempotent replay)
-            [first, modified, or unstopped] --> clear `task_stop.json` if needed
-                                            --> write `task_revision_<N>.json`
+            [first, modified, or unstopped] --> clear `runtime/task/stop.json` if needed
+                                            --> write `runtime/task/revision_<N>.json`
                                             --> start active clock (when `auto_start_clock`)
                                             --> append revision & wake observers
         """
@@ -250,26 +260,26 @@ class Task:
             self.active_since = monotonic()
 
     def pause_clock(self) -> None:
-        """Freeze `base_elapsed_seconds`, stop ticking, and persist `task_elapsed.json`."""
+        """Freeze `base_elapsed_seconds`, stop ticking, and persist `runtime/task/elapsed.json`."""
         if self.active_since is not None:
             self.base_elapsed_seconds = self.elapsed_seconds
             self.active_since = None
         self.flush_elapsed()
 
     def flush_elapsed(self) -> None:
-        """Persist total accumulated active seconds to `<session>/task_elapsed.json`."""
+        """Persist total accumulated active seconds to `<session>/runtime/task/elapsed.json`."""
         if not self.task_revisions:
             return
-        self.session_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_text(
-            self.session_directory / TASK_ELAPSED_FILENAME,
+            self.directory / TASK_ELAPSED_FILENAME,
             json.dumps({"elapsed_seconds": round(self.elapsed_seconds, 3)}, indent=2) + "\n",
         )
 
     def clear_stop(self) -> None:
-        """Clear a latched `TaskStop` and remove `task_stop.json` when resuming with an updated task."""
+        """Clear a latched `TaskStop` and remove `runtime/task/stop.json` when resuming with an updated task."""
         self.recorded_stop = None
-        (self.session_directory / TASK_STOP_FILENAME).unlink(missing_ok=True)
+        (self.directory / TASK_STOP_FILENAME).unlink(missing_ok=True)
 
     # ------------------------------------------------------------------
     # Current revision and deadline/stop inspection properties
@@ -289,7 +299,7 @@ class Task:
 
     @property
     def current_revision_file(self) -> Path:
-        """Return the resolved path of the latest `task_revision_<N>.json` for agent prompts."""
+        """Return the resolved path of the latest `runtime/task/revision_<N>.json` for agent prompts."""
         revision = self.current_task
         assert revision is not None  # Team prompts are rendered only after revision 1 is published.
         return revision.revision_file_path.resolve()
@@ -337,12 +347,12 @@ class Task:
     def load_persisted_state(self) -> None:
         """Populate `task_revisions`, `recorded_stop`, and `base_elapsed_seconds` from disk if present."""
         revision_number = 1
-        while (path := self.session_directory / f"task_revision_{revision_number}.json").is_file():
+        while (path := self.directory / f"revision_{revision_number}.json").is_file():
             submission = TaskSubmission.model_validate_json(path.read_text(encoding="utf-8"))
             self.task_revisions.append(TaskRevision(revision_number, path, submission))
             revision_number += 1
         self.recorded_stop = read_task_stop(self.session_directory)
-        elapsed_path = self.session_directory / TASK_ELAPSED_FILENAME
+        elapsed_path = self.directory / TASK_ELAPSED_FILENAME
         if elapsed_path.is_file():
             data = json.loads(elapsed_path.read_text(encoding="utf-8"))
             elapsed = data.get("elapsed_seconds", 0.0)
@@ -352,11 +362,13 @@ class Task:
             self.active_since = monotonic()
 
     def record_stop(self, stop: TaskStop) -> None:
-        """Latch `stop`, pause the active clock, wake observers, and persist `task_stop.json`."""
+        """Latch `stop`, pause the active clock, wake observers, and persist `runtime/task/stop.json`."""
         self.recorded_stop = stop
         self.pause_clock()
         self.notify_observers()
-        write_private_text(self.session_directory / TASK_STOP_FILENAME, json.dumps(asdict(stop), indent=2) + "\n")
+        write_private_text(
+            self.directory / TASK_STOP_FILENAME, json.dumps(asdict(stop), indent=2) + "\n"
+        )
 
     def notify_observers(self) -> None:
         """Signal all coroutines awaiting `self.changed` and replace the event for future transitions."""
@@ -366,8 +378,8 @@ class Task:
     def write_task_revision(
         self, revision_number: int, task_submission: TaskSubmission
     ) -> TaskRevision:
-        """Write `<session>/task_revision_<revision_number>.json` and return its `TaskRevision` descriptor."""
-        destination = self.session_directory / f"task_revision_{revision_number}.json"
+        """Write `<session>/runtime/task/revision_<revision_number>.json` and return its descriptor."""
+        destination = self.directory / f"revision_{revision_number}.json"
         write_private_text(destination, task_submission.model_dump_json(indent=2) + "\n")
         return TaskRevision(
             revision_number=revision_number,
@@ -377,9 +389,12 @@ class Task:
 
 
 def read_task_stop(session_directory: Path) -> TaskStop | None:
-    """Load `<session>/task_stop.json` for read-only viewers (`WorkProgressApp`), or `None` if absent."""
+    """Load `<session>/runtime/task/stop.json` for read-only viewers (`WorkProgressApp`), or `None` if absent."""
+    stop_file = (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME / TASK_STOP_FILENAME
+    )
     try:
-        contents = (session_directory / TASK_STOP_FILENAME).read_text(encoding="utf-8")
+        contents = stop_file.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
     return TaskStop(**json.loads(contents))

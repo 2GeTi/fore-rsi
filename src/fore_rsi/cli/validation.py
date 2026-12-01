@@ -16,6 +16,7 @@ NEW_SESSION_ONLY_OPTIONS = frozenset({
 })
 
 RESUME_OVERRIDE_OPTIONS = frozenset({
+    "--cache-dir",
     "--model",
     "--effort",
     "--max-attempts",

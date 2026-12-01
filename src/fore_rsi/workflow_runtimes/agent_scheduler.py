@@ -15,7 +15,15 @@ from pydantic import BaseModel, Field, NonNegativeInt
 from fore_rsi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
 from fore_rsi.agent_runtimes.base_runtime import RuntimeForkSource
 from fore_rsi.config import AgentConfig, AgentHarness, CanonicalHarness, ReasoningEffort
-from fore_rsi.workflow_runtimes.base_agent import AgentState, BaseAgent, ForkSnapshot
+from fore_rsi.workflow_runtimes.base_agent import (
+    TURN_RUNTIME_EXCEPTIONS,
+    AgentQuotaExhaustedError,
+    AgentState,
+    AgentTurnError,
+    BaseAgent,
+    ForkSnapshot,
+    classify_turn_error,
+)
 from fore_rsi.workflow_runtimes.types import RequiredText
 
 if TYPE_CHECKING:
@@ -85,6 +93,7 @@ class AgentScheduler:
         self.quotas: dict[type[BaseAgent], dict[ModelSettings, Quota]] = {
             role: {(self.default_harness, None, None): 1} for role in self.role_classes.values()
         }
+        self.exhausted_models: set[tuple[CanonicalHarness, str | None]] = set()
         self.quota_changed = asyncio.Event()
         self.on_capacity_change: Callable[[], None] | None = None
         self.waiting_requests: deque[AgentCreationRequest] = deque()
@@ -253,12 +262,24 @@ class AgentScheduler:
             )
             if effective_fork is not None:
                 agent.agent_runtime.mark_seed_study_completed()
-        except BaseException:
+        except BaseException as error:
             workgroup.agents.pop(agent_name, None)
             try:
                 await agent.set_state(AgentState.FAILED)
             finally:
                 await self.release(agent)
+            if isinstance(error, AgentQuotaExhaustedError) and error.agent is None:
+                error.agent = agent
+            elif isinstance(error, TURN_RUNTIME_EXCEPTIONS) and not isinstance(error, AgentTurnError):
+                label = (
+                    f"{agent.get_full_name()} ({agent.agent_runtime.agent_config.model})"
+                    if agent.agent_runtime.agent_config.model
+                    else agent.get_full_name()
+                )
+                typed_error, _ = classify_turn_error(label, error)
+                if isinstance(typed_error, AgentQuotaExhaustedError):
+                    typed_error.agent = agent
+                    raise typed_error from error
             raise
 
         return agent
@@ -294,6 +315,7 @@ class AgentScheduler:
                 )
 
         updated: dict[type[BaseAgent], dict[ModelSettings, Quota]] = {}
+        refreshed_models: set[tuple[CanonicalHarness, str | None]] = set()
         for name, role in self.role_classes.items():
             if name not in role_allocations and role in self.entry_roles:
                 updated[role] = dict(self.quotas[role])
@@ -305,6 +327,7 @@ class AgentScheduler:
                     if allocation.harness is not None
                     else self.default_harness
                 )
+                refreshed_models.add((norm_harness, allocation.model))
                 key: ModelSettings = (norm_harness, allocation.model, allocation.effort)
                 prior = merged_role.get(key, 0)
                 if prior == "unlimited" or allocation.quota == "unlimited":
@@ -315,7 +338,9 @@ class AgentScheduler:
 
         async with self.scheduler_condition:
             yield
-            if self.quotas != updated:
+            prior_exhausted = set(self.exhausted_models)
+            self.exhausted_models -= refreshed_models
+            if self.quotas != updated or self.exhausted_models != prior_exhausted:
                 self.quota_changed.set()
                 self.quota_changed = asyncio.Event()
                 self.scheduler_condition.notify_all()
@@ -323,16 +348,85 @@ class AgentScheduler:
             if self.on_capacity_change is not None:
                 self.on_capacity_change()
 
+    async def report_quota_exhausted(self, agent: BaseAgent) -> bool:
+        """Mark `agent`'s `(harness, model)` depleted and shift its role quotas to healthy models.
+
+        Transfers nonzero quotas from the exhausted `(harness, model)` onto the first remaining
+        non-exhausted `ModelSettings` configured on each non-entry role (preferring active
+        `quota > 0` slots ahead of `quota == 0` standby fallback allocations) so total working
+        agent concurrency stays intact. Returns `True` if `agent`'s role retains at least one
+        non-exhausted model with nonzero capacity, or `False` when no healthy fallback exists.
+        """
+        async with self.scheduler_condition:
+            slot = self.active_agents.get(agent)
+            if slot is not None:
+                exhausted_pair = (slot[1][0], slot[1][1])
+            else:
+                cfg = agent.agent_runtime.agent_config
+                exhausted_pair = (canonical_harness_name(cfg.harness), cfg.model)
+
+            self.exhausted_models.add(exhausted_pair)
+            quotas_mutated = False
+            for role, role_quotas in self.quotas.items():
+                if role in self.entry_roles:
+                    continue
+                healthy_settings = [
+                    settings
+                    for settings in role_quotas
+                    if (settings[0], settings[1]) not in self.exhausted_models
+                ]
+                if not healthy_settings:
+                    continue
+                fallback = next(
+                    (
+                        settings
+                        for settings in healthy_settings
+                        if role_quotas[settings] != 0
+                    ),
+                    healthy_settings[0],
+                )
+                for settings, limit in list(role_quotas.items()):
+                    if (settings[0], settings[1]) == exhausted_pair and limit != 0:
+                        role_quotas[settings] = 0
+                        prior = role_quotas[fallback]
+                        if prior == "unlimited" or limit == "unlimited":
+                            role_quotas[fallback] = "unlimited"
+                        else:
+                            role_quotas[fallback] = prior + limit
+                        quotas_mutated = True
+
+            if quotas_mutated:
+                self.quota_changed.set()
+                self.quota_changed = asyncio.Event()
+            self.scheduler_condition.notify_all()
+            if self.on_capacity_change is not None:
+                self.on_capacity_change()
+            return self.has_healthy_role_quota(type(agent))
+
     # ------------------------------------------------------------------
     # Capacity planning and idle workgroup retirement selection
     # ------------------------------------------------------------------
 
+    def has_healthy_role_quota(self, role: type[BaseAgent]) -> bool:
+        """Return whether `role` has at least one non-exhausted model slot with nonzero quota."""
+        return any(
+            (settings[0], settings[1]) not in self.exhausted_models
+            and (limit == "unlimited" or limit > 0)
+            for settings, limit in self.quotas.get(role, {}).items()
+        )
+
+    def has_healthy_quota(self, roles: Sequence[type[BaseAgent]]) -> bool:
+        """Return whether every role in `roles` retains non-exhausted nonzero quota."""
+        return all(self.has_healthy_role_quota(role) for role in Counter(roles))
+
     def max_concurrent_workgroups(self, roles: Sequence[type[BaseAgent]]) -> Quota:
-        """Return how many workgroups with member composition `roles` fit within current quotas."""
+        """Return how many workgroups with member composition `roles` fit within healthy quotas."""
         limits: list[int] = []
         for member_role, count in Counter(roles).items():
             total = 0
-            for limit in self.quotas[member_role].values():
+            for settings, limit in self.quotas[member_role].items():
+                if (settings[0], settings[1]) in self.exhausted_models:
+                    continue
                 if limit == "unlimited":
                     break
                 total += limit
@@ -359,7 +453,11 @@ class AgentScheduler:
         over_quota: set[Slot] = set()
         for slot, count in occupied.items():
             role, settings = slot
-            limit = self.quotas[role].get(settings, 0)
+            limit: Quota = (
+                0
+                if (settings[0], settings[1]) in self.exhausted_models
+                else self.quotas[role].get(settings, 0)
+            )
             if limit != "unlimited" and count > limit:
                 over_quota.add(slot)
 
@@ -388,6 +486,8 @@ class AgentScheduler:
         for request in self.waiting_requests:
             for preferred in request.preferred_harnesses:
                 for settings, limit in self.quotas[request.role].items():
+                    if (settings[0], settings[1]) in self.exhausted_models:
+                        continue
                     if request.settings is not None and request.settings != settings:
                         continue
                     if settings[0] == preferred and (
@@ -395,6 +495,8 @@ class AgentScheduler:
                     ):
                         return request, settings
             for settings, limit in self.quotas[request.role].items():
+                if (settings[0], settings[1]) in self.exhausted_models:
+                    continue
                 if request.settings is not None and request.settings != settings:
                     continue
                 if limit == "unlimited" or occupied[request.role, settings] < limit:

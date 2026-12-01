@@ -7,8 +7,19 @@ Should this workgroup pursue the direction proposed in this pending exploration 
 
 {{ exploration_item }}
 
-Read its proposal at `{{ exploration_record_path }}`. The checkout is a proposed location; implementation starts after approval.
+Read its proposal at `{{ exploration_record_path }}` and consult the session overview at `{{ overview_report_path }}` (when present; per-node `record.md`, `experiment_report.json`, and `artifacts/` live under `{{ pool_directory }}`). The workspace directory is a proposed location; work starts after approval.
+{% set session_kb = knowledge_base.active_session_index_path("knowledge") %}
+{% set session_meta = knowledge_base.active_session_index_path("meta-knowledge") %}
+{% set builtin_kb = knowledge_base.active_builtin_index_paths("knowledge") %}
+{% set builtin_meta = knowledge_base.active_builtin_index_paths("meta-knowledge") %}
+{% if session_kb or session_meta or builtin_kb or builtin_meta %}
+Knowledge base indexes: {% if session_kb %}session knowledge `{{ session_kb }}`{% endif %}{% if session_kb and session_meta %}, {% endif %}{% if session_meta %}session meta-knowledge `{{ session_meta }}`{% endif %}{% for idx in builtin_kb %}{% if session_kb or session_meta or not loop.first %}, {% endif %}built-in knowledge `{{ idx }}`{% endfor %}{% for idx in builtin_meta %}{% if session_kb or session_meta or builtin_kb or not loop.first %}, {% endif %}built-in meta-knowledge `{{ idx }}`{% endfor %}
+{% endif %}
 
-Check whether the proposal adds a feasible next step beyond active, completed and stopped work. Repeating a stopped direction needs new evidence or a changed premise. Check the chosen parents and how the Explorer would judge the result. A direct continuation may use its unpublished parent; a combination should explain how its parents fit together. Measurements are not required at this stage.
+{% block direction_review_criteria %}Evaluate whether the proposal advances the task beyond active, completed, and stopped work:
+- Valid explorations include empirical investigations and small experiments (bottleneck profiling, sensitivity probes, testing library capabilities, or isolating failure modes), cohesive optimizations targeting a dominant bottleneck or coupled critical path, and multi-parent syntheses combining compatible `mature` branches. Do not reject an investigative or diagnostic proposal merely because it leaves repository source files unchanged.
+- Distinguish mechanism duplication from targeting the same bottleneck: approve parallel branches attacking the same high-share bottleneck via genuinely distinct mechanisms, regimes, or end-to-end stage designs, and reject anti-collision turf-carving where an Explorer retreats to a low-ceiling (`<2-3%`) peripheral submodule just to touch disjoint files.
+- Check parent selection and synthesis: unless isolating a conflicting hypothesis, prefer building on strong `mature` branches rather than repeatedly restarting from `"0"`, and when multiple `mature` branches hold compatible improvements that have not yet been combined, favor merging them onto one unified branch rather than multiplying isolated leaves.
+- Verify that the planned evaluation starts with the smallest, fastest run capable of answering the question rather than jumping to slow full-suite benchmarks or bundled parameter sweeps, and reject proposals whose sole purpose is re-measuring a baseline, base operator, or profiling breakdown already recorded under `{{ pool_directory }}` or `knowledge_base`. Measurements are not required at this stage.{% endblock %}
 
 Submit your decision with `{{ tool }}`.

@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Supervise one workflow session's host process, MCP server, and `workflow.json` state."""
+"""Supervise one workflow session's host process, MCP server, and `runtime/workflow.json` state."""
 
 import asyncio
+import inspect
 import json
 import math
 import os
@@ -18,7 +19,8 @@ import psutil
 from loguru import logger
 
 from fore_rsi.config import AgentConfig, Config, ReasoningEffort, WorkflowConfig
-from fore_rsi.utils.paths import write_private_text
+from fore_rsi.utils.paths import resolve_project_path, write_private_text
+from fore_rsi.workflow_runtimes.base_workflow import SharedCache
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
 
 if TYPE_CHECKING:
@@ -37,23 +39,28 @@ class WorkflowRunner:
         workflow_class: type["BaseWorkflow"],
         workflow_config: WorkflowConfig,
         session_name: str | None,
-        cache_dir: Path,
+        output_dir: Path,
         *,
+        cache_dir: Path | None = None,
         resume: bool = False,
         standby: bool = False,
         workflow_spec: str | None = None,
     ) -> None:
-        """Bind `<cache_dir>/workflows/<session_name>/workflow.json` and instantiate `workflow_class`."""
+        """Bind `<output_dir>/<session_name>/runtime/workflow.json` and instantiate `workflow_class`."""
         self.session_name = (
             session_name if session_name is not None else Config.DEFAULT_SESSION_NAME
         )
-        self.record_path = self.session_record_path(
-            cache_dir / WorkflowConfig.SESSIONS_DIR_NAME, self.session_name,
-        )
+        self.session_dir = self.session_directory(output_dir, self.session_name).resolve()
+        self.record_path = self.session_record_path(output_dir, self.session_name).resolve()
         self.resume = resume
         self.prior_state: WorkflowState | None = None
         self.workflow_spec = workflow_spec or workflow_config.workflow_name
         self.working_directory = Path.cwd().resolve()
+        resolved_cache = (
+            cache_dir.resolve()
+            if cache_dir is not None
+            else resolve_project_path(Path("./cache"))
+        )
         saved_reason: object = None
         if not resume:
             if self.record_path.exists():
@@ -68,6 +75,12 @@ class WorkflowRunner:
                 candidate_wd = Path(saved_wd)
                 if candidate_wd.is_dir():
                     self.working_directory = candidate_wd.resolve()
+            if (
+                cache_dir is None
+                and isinstance(saved_cache := record.get("cache_dir"), str)
+                and saved_cache
+            ):
+                resolved_cache = Path(saved_cache).expanduser().resolve()
             observed = self.observe_workflow_state(
                 WorkflowState(record.get("state", WorkflowState.UNKNOWN)),
                 record.get("pid"),
@@ -80,7 +93,12 @@ class WorkflowRunner:
             self.prior_state = observed
             saved_reason = record.get("stop_reason")
 
-        self.workflow = workflow_class(workflow_config, session_directory=self.record_path.parent)
+        self.workflow = instantiate_workflow(
+            workflow_class,
+            workflow_config,
+            session_directory=self.session_dir,
+            cache_directory=resolved_cache,
+        )
         self.workflow.resume = resume
         self.workflow.standby = standby
         self.workflow.prior_state = self.prior_state
@@ -90,7 +108,7 @@ class WorkflowRunner:
         self.host_process: psutil.Process | None = None
 
     def activate_running_state(self) -> None:
-        """Transition a standby host to active `RUNNING` in `workflow.json` once resumed."""
+        """Transition a standby host to active `RUNNING` in `runtime/workflow.json` once resumed."""
         self.workflow.standby = False
         self.workflow.stop_reason = None
         if self.host_process is not None:
@@ -105,7 +123,7 @@ class WorkflowRunner:
         """Serve MCP endpoints, run the workflow, and persist the terminal `WorkflowState`.
 
         Runner lifecycle:
-            clear stale .resume-request --> write workflow.json (RUNNING or standby prior_state)
+            clear stale .resume-request --> write runtime/workflow.json (RUNNING or standby prior_state)
                 --> start tool_mcp_host loopback server
                 --> workflow.run(workspace_id)
                     +-- returns outcome    --> write COMPLETED or STOPPED
@@ -121,7 +139,7 @@ class WorkflowRunner:
 
         # Stage: drop resume requests addressed to an earlier host before publishing this host's
         # identity, so a request written after publication is never discarded.
-        self.record_path.with_name(WorkflowConfig.RESUME_REQUEST_NAME).unlink(missing_ok=True)
+        self.resume_request_path(self.session_dir).unlink(missing_ok=True)
         if self.workflow.standby and self.prior_state is not None:
             self.write_session_record(self.prior_state, process, standby=True)
         else:
@@ -151,6 +169,9 @@ class WorkflowRunner:
             self.write_session_record(outcome, process)
             return outcome
         finally:
+            if not self.workflow.standby:
+                with suppress(OSError, ValueError):
+                    self.workflow.flush_usage()
             self.host_process = None
             if os.name == "nt":
                 stop_request.unlink(missing_ok=True)
@@ -160,10 +181,10 @@ class WorkflowRunner:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def list_workflow_sessions(cache_dir: Path) -> list[dict[str, str]]:
-        """Return observed session summaries under `<cache_dir>/workflows/` without mutating files."""
+    def list_workflow_sessions(output_dir: Path) -> list[dict[str, object]]:
+        """Return observed session summaries under `output_dir` without mutating files."""
         try:
-            session_directories = sorted((cache_dir / WorkflowConfig.SESSIONS_DIR_NAME).iterdir())
+            session_directories = sorted(output_dir.iterdir())
         except FileNotFoundError:
             return []
 
@@ -177,11 +198,10 @@ class WorkflowRunner:
 
     @staticmethod
     def read_workflow_session(session_directory: Path) -> dict[str, object] | None:
-        """Read `workflow.json` in `session_directory` and reconcile `running` against the live host PID."""
+        """Read `runtime/workflow.json` in `session_directory` and reconcile `running` against the host PID."""
+        record_file = WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
         try:
-            content = (session_directory / WorkflowConfig.SESSION_RECORD_NAME).read_text(
-                encoding="utf-8"
-            )
+            content = record_file.read_text(encoding="utf-8")
         except FileNotFoundError:
             return None
         record = json.loads(content)
@@ -199,6 +219,8 @@ class WorkflowRunner:
             session["stop_reason"] = stop_reason
         if isinstance(working_dir := record.get("working_directory"), str) and working_dir:
             session["working_directory"] = working_dir
+        if isinstance(saved_cache := record.get("cache_dir"), str) and saved_cache:
+            session["cache_dir"] = saved_cache
         standby_pid = record.get("standby_pid")
         standby_created_at = record.get("standby_created_at")
         standby_live = False
@@ -220,10 +242,12 @@ class WorkflowRunner:
         record_path: Path,
         overrides: WorkflowConfig,
         supplied_options: Collection[str] = (),
-    ) -> tuple[WorkflowState, str, WorkflowConfig]:
-        """Merge persisted `workflow.json` settings with explicit CLI `overrides` for `resume` / `standby`.
+        *,
+        default_cache_dir: Path | None = None,
+    ) -> tuple[WorkflowState, str, WorkflowConfig, Path]:
+        """Merge persisted `runtime/workflow.json` settings with explicit CLI `overrides`.
 
-        Returns `(observed_state, workflow_spec, merged_workflow_config)`.
+        Returns `(observed_state, workflow_spec, merged_workflow_config, resolved_cache_dir)`.
         """
         record = json.loads(record_path.read_text(encoding="utf-8"))
         state = WorkflowRunner.observe_workflow_state(
@@ -233,6 +257,21 @@ class WorkflowRunner:
         )
         workflow_spec = str(record.get("workflow_spec") or record["workflow_name"])
         saved_task = record.get("task")
+        fallback_cache = (
+            default_cache_dir.resolve()
+            if default_cache_dir is not None
+            else resolve_project_path(Path("./cache"))
+        )
+        saved_cache = record.get("cache_dir")
+        resolved_cache = (
+            fallback_cache
+            if "--cache-dir" in supplied_options
+            else (
+                Path(saved_cache).expanduser().resolve()
+                if isinstance(saved_cache, str) and saved_cache
+                else fallback_cache
+            )
+        )
         merged = WorkflowConfig(
             workflow_name=workflow_spec,
             task=Path(saved_task) if isinstance(saved_task, str) and saved_task else None,
@@ -263,26 +302,24 @@ class WorkflowRunner:
                 )
             ),
         )
-        return state, workflow_spec, merged
+        return state, workflow_spec, merged, resolved_cache
 
     @staticmethod
-    async def stop_workflow_session(session_name: str, cache_dir: Path) -> WorkflowState | None:
+    async def stop_workflow_session(session_name: str, output_dir: Path) -> WorkflowState | None:
         """Signal a running or standby workflow host to stop and wait until its cleanup finishes.
 
         Called by `sessions.manager` (`stop` / `delete`).
 
         Stop flow:
-            read workflow.json (missing -> return None)
+            read runtime/workflow.json (missing -> return None)
                 --> already terminal & no standby_pid --> return recorded state
                 --> match live host process by (pid, created_at)
                     +-- live process found --> terminate (or write `.stop-<pid>` on Windows)
                                            --> poll until process exits
                                            +-- STOP_TIMEOUT elapsed --> kill descendants, then the host
-                --> re-read workflow.json --> verify clean terminal state --> return final_state
+                --> re-read runtime/workflow.json --> verify clean terminal state --> return final_state
         """
-        record_path = WorkflowRunner.session_record_path(
-            cache_dir / WorkflowConfig.SESSIONS_DIR_NAME, session_name,
-        )
+        record_path = WorkflowRunner.session_record_path(output_dir, session_name)
         try:
             record = json.loads(record_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -385,26 +422,27 @@ class WorkflowRunner:
         return final_state
 
     @staticmethod
-    async def delete_workflow_session(session_name: str, cache_dir: Path) -> None:
-        """Stop `session_name`, release harness-owned threads/links, and remove its workflow directory.
+    async def delete_workflow_session(session_name: str, output_dir: Path) -> None:
+        """Stop `session_name`, release external harness threads, and remove `<output_dir>/<session_name>`.
 
         Deletion flow:
             stop_workflow_session() (missing -> return)
-                --> remove_workflow_storage() on recorded harness adapter
-                --> shutil.rmtree(<cache_dir>/workflows/<session_name>)
+                --> remove_workflow_storage() on every recorded harness adapter
+                --> shutil.rmtree(<output_dir>/<session_name>)
+                --> prune stale git worktree entries in `<cache_dir>/repos/` (preserving shared caches)
         """
-        if await WorkflowRunner.stop_workflow_session(session_name, cache_dir) is None:
+        if await WorkflowRunner.stop_workflow_session(session_name, output_dir) is None:
             return
-        record_path = WorkflowRunner.session_record_path(
-            cache_dir / WorkflowConfig.SESSIONS_DIR_NAME, session_name,
-        )
+        session_dir = WorkflowRunner.session_directory(output_dir, session_name)
+        record_path = WorkflowRunner.session_record_path(output_dir, session_name)
         record = json.loads(record_path.read_text(encoding="utf-8"))
         recorded_harness = record.get("harness", AgentConfig.harness)
         if not isinstance(recorded_harness, str):
             raise TypeError(f"Workflow session {session_name!r} has an invalid harness.")
+        saved_cache_dir = record.get("cache_dir")
         from fore_rsi.agent_runtimes import AGENT_ENTRY_POINTS, get_agent_runtime_class
 
-        harnesses_root = record_path.parent / "harnesses"
+        harnesses_root = WorkflowRunner.harnesses_directory(session_dir)
         runtime_classes = {get_agent_runtime_class(recorded_harness)}
         if harnesses_root.is_dir():
             for harness_key in AGENT_ENTRY_POINTS:
@@ -412,15 +450,60 @@ class WorkflowRunner:
                 if (harnesses_root / runtime_class.harness_name).is_dir():
                     runtime_classes.add(runtime_class)
         for runtime_class in runtime_classes:
-            await runtime_class.remove_workflow_storage(record_path.parent)
+            await runtime_class.remove_workflow_storage(session_dir)
         try:
-            shutil.rmtree(record_path.parent)
+            shutil.rmtree(session_dir)
         except FileNotFoundError:
             pass
+        if isinstance(saved_cache_dir, str) and saved_cache_dir:
+            SharedCache(Path(saved_cache_dir).expanduser().resolve()).prune_worktrees()
 
     # ------------------------------------------------------------------
-    # Process identity and record-file helpers
+    # Canonical session directory and process identity helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def session_directory(output_dir: Path, session_name: str) -> Path:
+        """Validate `session_name` as a single path component and return `<output_dir>/<session_name>`."""
+        if session_name in {"", ".", ".."} or Path(session_name).name != session_name:
+            raise ValueError("Workflow session name must be a single directory name.")
+        return output_dir / session_name
+
+    @staticmethod
+    def runtime_directory(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime` holding host, harness, task, and workflow internals."""
+        return session_directory / WorkflowConfig.RUNTIME_DIR_NAME
+
+    @staticmethod
+    def harnesses_directory(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime/harnesses` holding per-CLI adapter bindings."""
+        return (
+            WorkflowRunner.runtime_directory(session_directory)
+            / WorkflowConfig.HARNESSES_DIR_NAME
+        )
+
+    @staticmethod
+    def session_record_path(output_dir: Path, session_name: str) -> Path:
+        """Validate `session_name` and return `<output_dir>/<session_name>/runtime/workflow.json`."""
+        return (
+            WorkflowRunner.runtime_directory(
+                WorkflowRunner.session_directory(output_dir, session_name)
+            )
+            / WorkflowConfig.SESSION_RECORD_NAME
+        )
+
+    @staticmethod
+    def host_log_path(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime/workflow.log` for detached host diagnostics."""
+        return WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.HOST_LOG_NAME
+
+    @staticmethod
+    def resume_request_path(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime/.resume-request` for standby wakeups."""
+        return (
+            WorkflowRunner.runtime_directory(session_directory)
+            / WorkflowConfig.RESUME_REQUEST_NAME
+        )
 
     async def run_until_windows_stop(self, workspace_id: str, stop_request: Path) -> WorkflowState:
         """Run `self.workflow.run` on Windows while watching `stop_request` for cooperative shutdown."""
@@ -484,13 +567,6 @@ class WorkflowRunner:
             pass
         return None
 
-    @staticmethod
-    def session_record_path(sessions_directory: Path, session_name: str) -> Path:
-        """Validate `session_name` as a single path component and return `<sessions>/<name>/workflow.json`."""
-        if session_name in {"", ".", ".."} or Path(session_name).name != session_name:
-            raise ValueError("Workflow session name must be a single directory name.")
-        return sessions_directory / session_name / WorkflowConfig.SESSION_RECORD_NAME
-
     def write_session_record(
         self,
         state: WorkflowState,
@@ -498,7 +574,7 @@ class WorkflowRunner:
         *,
         standby: bool = False,
     ) -> None:
-        """Atomically write `workflow.json` with session identity, config, state, and host PID."""
+        """Atomically write `runtime/workflow.json` with session identity, paths, config, and host PID."""
         cfg = self.workflow.config
         record: dict[str, object] = {
             "session_name": self.session_name,
@@ -510,6 +586,7 @@ class WorkflowRunner:
             "max_attempts": cfg.max_attempts,
             "max_rounds_without_progress": cfg.max_rounds_without_progress,
             "task": str(cfg.task) if cfg.task is not None else None,
+            "cache_dir": str(self.workflow.cache_directory),
             "working_directory": str(self.working_directory),
             "state": state,
         }
@@ -524,3 +601,26 @@ class WorkflowRunner:
         if os.name == "nt":
             record["windows_stop_request"] = True
         write_private_text(self.record_path, json.dumps(record, indent=2) + "\n")
+
+
+def instantiate_workflow(
+    workflow_class: type["BaseWorkflow"],
+    workflow_config: WorkflowConfig,
+    *,
+    session_directory: Path,
+    cache_directory: Path,
+) -> "BaseWorkflow":
+    """Instantiate `workflow_class`, supporting both `(config, session_directory)` and `cache_directory`."""
+    parameters = inspect.signature(workflow_class.__init__).parameters
+    accepts_cache = "cache_directory" in parameters or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()
+    )
+    if accepts_cache:
+        return workflow_class(
+            workflow_config,
+            session_directory=session_directory,
+            cache_directory=cache_directory,
+        )
+    workflow = workflow_class(workflow_config, session_directory=session_directory)
+    workflow.bind_cache_directory(cache_directory)
+    return workflow

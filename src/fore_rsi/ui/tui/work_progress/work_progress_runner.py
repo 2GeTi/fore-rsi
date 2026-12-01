@@ -5,7 +5,11 @@
 
 import os
 import sys
+import time
+import zipfile
 from pathlib import Path
+
+from loguru import logger
 
 from fore_rsi.config import Config
 from fore_rsi.sessions.manager import get_workflow_session_directory
@@ -50,7 +54,23 @@ def run_embedded_page() -> None:
 
     (session_name,) = sys.argv[1:]
     os.environ.pop("TEXTUAL_ALLOW_SIGNALS", None)
-    WorkProgressApp(get_workflow_session_directory(session_name)).run()
+    session_dir = get_workflow_session_directory(session_name)
+    entry_path = Path(sys.argv[0]) if sys.argv and sys.argv[0].endswith(".pyz") else None
+    while True:
+        try:
+            result = WorkProgressApp(session_dir).run()
+        except Exception:  # noqa: BLE001
+            logger.exception("Work progress viewer crashed; restarting in place.")
+            time.sleep(1.0)
+            if entry_path is not None and entry_path.is_file() and zipfile.is_zipfile(entry_path):
+                os.execv(sys.executable, [sys.executable, "-P", *sys.argv])
+            continue
+        if result == "reload":
+            if entry_path is None or (entry_path.is_file() and zipfile.is_zipfile(entry_path)):
+                os.execv(sys.executable, [sys.executable, "-P", *sys.argv])
+            time.sleep(0.3)
+            continue
+        break
 
 
 if __name__ == "__main__":

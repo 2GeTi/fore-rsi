@@ -1,0 +1,9 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/explorer/select_direction.j2" %}
+{% block direction_strategy %}Review `{{ target_profile_path }}` and `{{ runbook_path }}` (live chip SKU, `nvidia-smi topo -m`, NUMA, and timing baselines, if present), grounding every proposal in `(Model x Chip x Cluster State)` co-design and Amdahl/Roofline headroom (`S = 1 / ((1 - f) + f/s + a)` across `C=1` and `C=N`):
+- Steady-state bottleneck attribution: when phase shares (`f` across prefill vs decode, attention/recurrent vs MoE/MLP vs norm/RoPE/LM-head vs CPU launch gaps vs collectives) are unmeasured, run a fast, low-distortion steady-state profile without breaking CUDA graphs.
+- Cohesive pipeline specialization (never submodule turf-carving): specialize complete producer-consumer pipelines—such as cross-operator `norm + projection + RoPE/conv1d + KV/recurrent state` fusion, full decode-step loop + exact-bucket CUDA Graphs, dual-regime MoE routing-to-reduction + greedy `temperature==0` argmax, or concurrency-adaptive KV/prefill/speculation/collective execution—rather than slicing one model into isolated single-op micro-patches or retreating to `<2%` peripheral paths like frontend tokenization just to avoid teammates' files (parallel groups may attack the same dominant GPU bottleneck via distinct architectural mechanisms or `C=1` vs `C=N` regimes).
+- Multi-branch synthesis into one customized codebase: when `{{ overview_report_path }}` shows multiple `mature` branches with compatible gains across kernels, graphs, KV/prefill scheduling, or collectives that have not yet been combined, merge them into one multi-parent branch (`parent_exploration_ids` listing the merged parents) so separate wins converge into a single customized inference implementation.{% endblock %}

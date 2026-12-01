@@ -1,0 +1,7 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/checker/check_exploration.j2" %}
+{% block domain_exploration_checks %}  3. Inference correctness, CUDA-Graph safety, and anti-gaming: inspect diffs against `{{ target_profile_path }}` to confirm zero host-device syncs or graph breaks (`.item()`, `.cpu()`, `torch.cuda.synchronize()`, `CUDA_LAUNCH_BLOCKING`) in captured regions, no leftover profiling slowdowns, clean `/flush_cache` state reset across boundary shapes, and zero benchmark gaming (no truncated `max_tokens`, premature EOS, dropped requests, lowered `context_length`, or unrequested lossy quantization); require 1-GPU standalone parity/latency screening (`required_units: 1`) before full server runs on unscreened custom kernels.
+{% endblock %}

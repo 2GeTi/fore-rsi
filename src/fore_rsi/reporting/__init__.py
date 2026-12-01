@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -38,18 +39,10 @@ class MeasuredBaseline:
     source: Observation
 
 
-def group_measurements(
-    items: list[ExplorationItem],
-) -> tuple[int | None, dict[ComparisonKey, list[Observation]]]:
-    """Partition `items`'s measurements by `(condition, metric, unit, direction)` in pool order.
-
-    Called by `reporting.task_report.write_task_report` and `WorkProgressApp.refresh_items`.
-    Returns `(baseline_index, grouped_observations)`, where `baseline_index` is `#0`'s position in
-    `items` (or `None` if `#0` is absent).
-    """
-    baseline_index = None
+def compute_ancestors_map(items: Sequence[ExplorationItem]) -> dict[str, frozenset[str]]:
+    """Return `{exploration_id: transitive_ancestor_ids}` across `items`."""
     parents_by_id = {
-        item.exploration_id: list(dict.fromkeys(item.parent_exploration_ids))
+        item.exploration_id: tuple(dict.fromkeys(item.parent_exploration_ids))
         for item in items
         if item.exploration_id is not None
     }
@@ -70,13 +63,30 @@ def group_measurements(
         ancestors_by_id[node_id] = resolved
         return resolved
 
+    for node_id in parents_by_id:
+        resolve_ancestors(node_id)
+    return ancestors_by_id
+
+
+def group_measurements(
+    items: list[ExplorationItem],
+) -> tuple[int | None, dict[ComparisonKey, list[Observation]]]:
+    """Partition `items`'s measurements by `(condition, metric, unit, direction)` in pool order.
+
+    Called by `reporting.task_report.write_task_report` and `WorkProgressApp.refresh_items`.
+    Returns `(baseline_index, grouped_observations)`, where `baseline_index` is `#0`'s position in
+    `items` (or `None` if `#0` is absent).
+    """
+    baseline_index = None
+    ancestors_by_id = compute_ancestors_map(items)
+
     groups: defaultdict[ComparisonKey, list[Observation]] = defaultdict(list)
     for index, item in enumerate(items):
         exploration_id = item.exploration_id
         assert exploration_id is not None  # Pool snapshots only contain registered items.
         if exploration_id == BASELINE_ID:
             baseline_index = index
-        ancestors = resolve_ancestors(exploration_id)
+        ancestors = ancestors_by_id[exploration_id]
         for result in item.measurements:
             groups[comparison_key(result)].append(
                 Observation(
@@ -98,8 +108,9 @@ def comparison_baseline(
     """Resolve the `#0` baseline value for one comparable `observations` series.
 
     Called by `task_report.render_comparisons` and `WorkProgressApp.refresh_items`. Prefers `#0`'s
-    own `"valid"` measurement when present; otherwise falls back to the earliest descendant of
-    `#0` in pool order that measured `#0` as an explicit control.
+    own `"valid"` measurement when present, then the earliest `"valid"` descendant that measured `#0`
+    as an explicit control, and finally `#0`'s numeric `"reference"` measurement when the unedited
+    starting point partially violated task constraints under load.
     """
     if baseline_index is None:
         return None
@@ -114,6 +125,13 @@ def comparison_baseline(
             for control in row.measurement.parents:
                 if control.exploration_id == BASELINE_ID:
                     return MeasuredBaseline(control.value, row)
+    for row in observations:
+        if (
+            row.index == baseline_index
+            and row.measurement.status == "reference"
+            and row.measurement.value is not None
+        ):
+            return MeasuredBaseline(row.measurement.value, row)
     return None
 
 
@@ -141,16 +159,16 @@ def comparable_groups(
     items: list[ExplorationItem],
     groups: dict[ComparisonKey, list[Observation]],
 ) -> dict[ComparisonKey, list[Observation]]:
-    """Filter `groups` to cross-exploration comparison series, excluding screening-only metrics.
+    """Filter `groups` to cross-exploration comparison series, excluding exploratory-only metrics.
 
-    Retains `(condition, metric, unit, direction)` keys declared in `target_metrics`, measured on
-    baseline `#0`, or containing at least one `"valid"` observation so one-off `"micro"` / `"probe"`
-    `reference` checks stay in per-item records without bloating global charts or prompt catalogs.
+    Retains `(condition, metric, unit, direction)` keys declared in canonical `target_metrics`,
+    measured on baseline `#0`, or containing at least one `"valid"` observation so one-off
+    exploratory `reference` diagnostics stay in per-item records without bloating global charts.
     """
     target_keys = {
         target.comparison_key()
         for item in items
-        if item.status != "rejected" and item.experiment_tier == "full"
+        if item.status != "rejected"
         for target in item.target_metrics
     }
     return {

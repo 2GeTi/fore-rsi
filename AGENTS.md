@@ -6,9 +6,12 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 # ForeRSI Agent Guide
 
 `AGENTS.md` is the shared repository guide for coding agents working on ForeRSI; `CLAUDE.md` imports it directly.
-Before planning or editing, read [CONTRIBUTING.md](CONTRIBUTING.md), [docs/code-style.md](docs/code-style.md),
-[docs/ci-cd.md](docs/ci-cd.md), [README.md](README.md), and [docs/workflows.md](docs/workflows.md). Active development
-targets the `develop` branch.
+When developing or modifying ForeRSI itself (its source code, workflows, terminal, scripts, or documentation), read
+[CONTRIBUTING.md](CONTRIBUTING.md), [docs/code-style.md](docs/code-style.md), [docs/ci-cd.md](docs/ci-cd.md),
+[README.md](README.md), and [docs/workflows.md](docs/workflows.md) before planning or editing. When running inside a
+ForeRSI session as a workflow role (`Coordinator`, `Explorer`, `Checker`, `Experimenter`, `Watchdog`, or custom role)
+executing an external task, follow your role prompt and task file directly without reading ForeRSI's own repository
+docs or source code unless the task itself modifies ForeRSI. Active development targets the `develop` branch.
 
 ## Architecture and Ownership Boundaries
 
@@ -18,15 +21,18 @@ Trace the complete execution and cleanup path across owning modules before editi
   parsing separate from runtime execution.
 - `src/fore_rsi/sessions/`: Detached workflow host startup and resume/standby orchestration (`host.py`), per-session
   file locks, and SQLite-backed session storage bindings (`manager.py`: `list`, `stop`, `delete`).
-- `src/fore_rsi/workflow_runtimes/`: Workflow-neutral scheduling, workgroups, step tool tracking, and session stores
-  (`BaseWorkflow`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`, `Task`, `ExplorationPool`,
-  `ExperimentReport`, `WatchdogReports`). Do not place workflow-specific prompts or role policies here.
+- `src/fore_rsi/workflow_runtimes/`: Workflow-neutral scheduling, workgroups, step tool tracking, shared reusable cache,
+  and session stores (`BaseWorkflow`, `SharedCache`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`,
+  `Task`, `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`). Do not place workflow-specific
+  prompts or role policies here.
 - `src/fore_rsi/rsi_workflows/`: Workflow discovery (`fore_rsi.workflows` entry points and `module:ClassName` targets)
-  and concrete workflows such as `DefaultWorkflow` (`rsi_workflows/default/`).
+  and built-in workflows (`DefaultWorkflow` and its universal `knowledge_base/` in `rsi_workflows/default/`,
+  `InferenceWorkflow` and its inference playbooks/prompts in `rsi_workflows/inference/`).
 - `src/fore_rsi/agent_runtimes/`: Thin adapters over native agent CLIs (`pi`, `codex`, `claude_code`, `antigravity`),
-  authentication and installation checks, and the loopback MCP tool host (`tool_mcp.py`, `tool_stdio.py`). Keep
-  harness-specific flags, transcripts, and turn hooks inside each adapter.
-- `src/fore_rsi/reporting/`: Live `report.md` rendering, baseline comparisons, CSV exports, and progress charts.
+  authentication and installation checks, cross-harness token usage and model pricing (`usage.py`, `pricing.py`), and
+  the loopback MCP tool host (`tool_mcp.py`, `tool_stdio.py`). Keep harness-specific flags, transcripts, and turn hooks
+  inside each adapter.
+- `src/fore_rsi/reporting/`: Live `report.md` rendering, baseline comparisons, and progress charts.
 - `src/fore_rsi/ui/tui/`: Terminal workspace orchestration (`TuiRunner`) and the Textual `Work progress` viewer.
   Viewers read session stores without mutating workflow state.
 - `terminal/`: Built-in Rust terminal multiplexer and workspace server. `terminal/vendor/` holds vendored upstream
@@ -65,13 +71,14 @@ Trace the complete execution and cleanup path across owning modules before editi
 - Editable installation from the repository root uses `uv tool install --python 3.13 -e .`. Python edits under
   `src/fore_rsi/` apply immediately; re-run `uv tool install --python 3.13 --reinstall -e .` after changing
   `pyproject.toml`, `setup.py`, or Rust files under `terminal/`.
-- Each workflow run binds its `--session` name to `<cache-dir>/workflows/<session>/` in the user session index.
-  Stopped or completed sessions can be inspected via `fore-rsi --session <name>` or resumed via
-  `fore-rsi resume --session <name>`; pick a fresh session name for isolated test runs and clean up temporary
-  sessions with `fore-rsi delete --session <name>`.
+- Each workflow run binds its `--session` name to `<output-dir>/<session>/` (default `./outputs/<session>/`) in the
+  user session index while sharing reusable assets across sessions under `--cache-dir` (default `./cache/`). Stopped or
+  completed sessions can be inspected via `fore-rsi --session <name>` or resumed via `fore-rsi resume --session <name>`;
+  pick a fresh session name for isolated test runs and clean up temporary sessions with `fore-rsi delete --session <name>`.
 - Base branches and pull requests on `develop` unless maintainers specify otherwise. Keep each PR focused on one
   responsibility, use English commit messages and tagged PR titles (`[Feature]`, `[Bugfix]`, `[Refactor]`, `[Docs]`),
-  and never commit credentials, personal absolute paths, or local runtime caches (`cache/`, `build/`, `dist/`).
+  and never commit credentials, personal absolute paths, or local runtime outputs and caches (`outputs/`, `cache/`,
+  `build/`, `dist/`).
 
 ## Documentation Principles
 

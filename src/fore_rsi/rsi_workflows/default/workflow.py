@@ -10,6 +10,7 @@ and keeps `<session>/report.md` synchronized with live and terminal pool updates
 
 import asyncio
 import sqlite3
+from collections.abc import Mapping
 from pathlib import Path
 from time import monotonic
 from typing import ClassVar, Literal
@@ -19,6 +20,7 @@ from loguru import logger
 from fore_rsi.config import WorkflowConfig
 from fore_rsi.reporting import BASELINE_ID
 from fore_rsi.reporting.task_report import write_task_report
+from fore_rsi.utils.prompt_renderer import render_prompt_from_dirs
 from fore_rsi.utils.terminal import run_terminal
 from fore_rsi.workflow_runtimes.base_agent import (
     TURN_RUNTIME_EXCEPTIONS,
@@ -30,14 +32,18 @@ from fore_rsi.workflow_runtimes.base_agent import (
 )
 from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
 from fore_rsi.workflow_runtimes.exploration_pool import ExplorationPool
+from fore_rsi.workflow_runtimes.knowledge_base import KnowledgeBase
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
 from fore_rsi.workflow_runtimes.task import Task, TaskRevision, TaskStop
+from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
 
+from . import KNOWLEDGE_BASE_DIR, PROMPTS_DIR
 from .agents.checker import CheckerAgent
 from .agents.coordinator import CoordinatorAgent
 from .agents.coordinator.tools import check_team_backends_ready
 from .agents.experimenter import ExperimenterAgent
 from .agents.explorer import ExplorerAgent
+from .agents.explorer.tools import reclaim_retired_workspaces
 from .agents.watchdog.agent import WatchdogAgent
 from .checkpoint import (
     DefaultWorkflowCheckpoint,
@@ -56,13 +62,16 @@ class DefaultWorkflow(BaseWorkflow):
     Role responsibilities:
         Coordinator  --> parse user prompts / `--task` file into versioned `TaskSubmission`s
         Explorer     --> study codebase, propose directions, implement changes, conclude items
-        Checker      --> gate proposals, implementations, progress claims, and whole-task stops
+        Checker      --> study task/codebase/knowledge base, gate proposals/work/progress/task stops
         Experimenter --> lease shared test resources, run approved commands, verify cleanup & metrics
         Watchdog     --> audit records and transcripts on a timer, remind peers, publish reviews
     """
 
     workflow_name = "default"
     supports_standby = True
+    WORKSPACES_DIR_NAME: ClassVar[str] = "workspaces"
+    prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
+    knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
 
     exploration_roles = (ExplorerAgent, CheckerAgent)
     agent_roles: ClassVar[dict[str, type[BaseAgent]]] = {
@@ -70,11 +79,24 @@ class DefaultWorkflow(BaseWorkflow):
         for role in (CoordinatorAgent, *exploration_roles, ExperimenterAgent, WatchdogAgent)
     }
 
-    def __init__(self, config: WorkflowConfig, session_directory: Path) -> None:
+    def __init__(
+        self,
+        config: WorkflowConfig,
+        session_directory: Path,
+        *,
+        cache_directory: Path | None = None,
+    ) -> None:
         """Create session `Task` state, writable `ExplorationPool`, and live report trigger."""
-        super().__init__(config, session_directory)
-        self.task = Task(session_directory, auto_start_clock=False)
-        self.exploration_pool = ExplorationPool(session_directory)
+        super().__init__(config, session_directory, cache_directory=cache_directory)
+        self.workspaces_directory = (self.session_directory / self.WORKSPACES_DIR_NAME).resolve()
+        self.overview_report_path = (self.session_directory / "report.md").resolve()
+        self.runbook_path = (self.workflow_runtime_directory / "experiment_runbook.md").resolve()
+        self.task = Task(self.session_directory, auto_start_clock=False)
+        self.exploration_pool = ExplorationPool(self.session_directory)
+        self.knowledge_base = KnowledgeBase(
+            self.session_directory,
+            builtin_roots=self.knowledge_base_dirs,
+        )
         self.checkpoint = DefaultWorkflowCheckpoint()
         self.subflows_restored = True
         self.active_gate = asyncio.Event()
@@ -85,8 +107,10 @@ class DefaultWorkflow(BaseWorkflow):
         self.force_search_slots = False
         self.coordinator: CoordinatorAgent | None = None
         self.report_requested = asyncio.Event()
+        self.report_lock = asyncio.Lock()
         self.report_outcome: str | None = None
         self.exploration_pool.on_update = self.report_requested.set
+        self.knowledge_base.on_update = self.report_requested.set
         self.exploration: ExplorationSubflow
         self.experiments: ExperimentSubflow
 
@@ -337,13 +361,13 @@ class DefaultWorkflow(BaseWorkflow):
         return mode
 
     async def watch_resume_requests(self) -> None:
-        """Watch `<session>/.resume-request` from `WorkProgressApp` or `fore-rsi resume` while in standby.
+        """Watch `<session>/runtime/.resume-request` from `WorkProgressApp` or `fore-rsi resume` while in standby.
 
         When the session can continue automatically, activates team execution immediately; when
         a completed or stopped task awaits user instructions, unpauses and focuses the Coordinator
         while keeping standby `prior_state` intact until `activate_from_coordinator` runs.
         """
-        request_file = self.session_directory / WorkflowConfig.RESUME_REQUEST_NAME
+        request_file = WorkflowRunner.resume_request_path(self.session_directory)
         while not self.active_gate.is_set() and not self.shutting_down:
             if request_file.is_file():
                 try:
@@ -433,10 +457,10 @@ class DefaultWorkflow(BaseWorkflow):
         )
 
     def save_checkpoint(self) -> None:
-        """Persist `checkpoint.json` and the task clock, capturing identities, fork snapshots, and group stages.
+        """Persist `runtime/workflow/checkpoint.json` and the task clock.
 
-        Flushing `task_elapsed.json` at the same cadence bounds how much active runtime a host
-        crash or forced kill can lose before `time_budget` is re-evaluated on resume.
+        Flushing `runtime/task/elapsed.json` at the same cadence bounds how much active runtime a
+        host crash or forced kill can lose before `time_budget` is re-evaluated on resume.
         """
         self.task.flush_elapsed()
         if not hasattr(self, "exploration") or not hasattr(self, "experiments"):
@@ -446,6 +470,13 @@ class DefaultWorkflow(BaseWorkflow):
             **{
                 harness_name: snap.runtime_source.identifier
                 for harness_name, snap in self.exploration.explorer_fork_sources.items()
+            },
+        }
+        checker_snapshots = {
+            **self.checkpoint.checker_fork_snapshots,
+            **{
+                harness_name: snap.runtime_source.identifier
+                for harness_name, snap in self.exploration.checker_fork_sources.items()
             },
         }
         experimenter_snapshots = {
@@ -508,6 +539,7 @@ class DefaultWorkflow(BaseWorkflow):
                 CoordinatorAgent.role_name, self.checkpoint.coordinator_name
             ),
             explorer_fork_snapshots=dict(sorted(explorer_snapshots.items())),
+            checker_fork_snapshots=dict(sorted(checker_snapshots.items())),
             experimenter_fork_snapshots=dict(sorted(experimenter_snapshots.items())),
             baseline_workgroup=(
                 self.exploration.baseline_group.workgroup_name
@@ -535,6 +567,29 @@ class DefaultWorkflow(BaseWorkflow):
     async def close_workflow(self) -> None:
         """Close `Task` submission intake when `BaseWorkflow` initiates shutdown."""
         self.task.close_submissions()
+
+    def render_role_prompt(
+        self,
+        template: str,
+        context: Mapping[str, object] | None = None,
+    ) -> str:
+        """Render role template `template` across `self.prompts_dirs` with workflow-scoped context.
+
+        Called by `Coordinator`, `Explorer`, `Checker`, `Experimenter`, and `Watchdog` so domain
+        subclasses such as `InferenceWorkflow` override only the templates and context variables
+        that differ while inheriting shared role orchestration and fallback templates.
+        """
+        merged_context = {**self.extra_prompt_context(), **(context or {})}
+        return render_prompt_from_dirs(template, self.prompts_dirs, merged_context)
+
+    def extra_prompt_context(self) -> dict[str, object]:
+        """Return workflow-scoped Jinja2 variables merged into every `render_role_prompt` call."""
+        return {
+            "overview_report_path": self.overview_report_path,
+            "pool_directory": self.exploration_pool.directory.resolve(),
+            "runbook_path": self.runbook_path,
+            "knowledge_base": self.knowledge_base,
+        }
 
     # ------------------------------------------------------------------
     # Live task-revision relay, shutdown finalization, and report sync
@@ -581,8 +636,8 @@ class DefaultWorkflow(BaseWorkflow):
         for agent in tuple(self.agent_scheduler.active_agents):
             if self.task.should_stop:
                 return
-            if agent not in self.agent_scheduler.active_agents:
-                continue  # Agent retired while an earlier `send_message` yielded.
+            if agent is self.coordinator or agent not in self.agent_scheduler.active_agents:
+                continue  # Skip Coordinator (who authored the revision) and agents retired mid-loop.
             agent_message = message
             if steer and isinstance(agent, ExperimenterAgent):
                 agent_message += (
@@ -616,6 +671,11 @@ class DefaultWorkflow(BaseWorkflow):
         if completed:
             self.exploration.group_states.clear()
             self.experiments.interrupted_runs.clear()
+            reclaim_retired_workspaces(
+                self.exploration_pool,
+                self.workspaces_directory,
+                shared_cache=self.shared_cache,
+            )
             self.save_checkpoint()
             self.report_outcome = "Exploration finished. No further work was scheduled."
             return
@@ -639,10 +699,26 @@ class DefaultWorkflow(BaseWorkflow):
                     item.exploration_id, status=status, branch_stop_reason=reason,
                 )
         self.exploration.group_states.clear()
+        reclaim_retired_workspaces(
+            self.exploration_pool,
+            self.workspaces_directory,
+            shared_cache=self.shared_cache,
+        )
         self.save_checkpoint()
         self.report_outcome = (
             f"{reason}\n\n{task_stop.evidence}" if task_stop.evidence else reason
         )
+
+    async def ensure_fresh_report(self) -> Path:
+        """Flush `<session>/report.md` if pending updates exist so agents read an up-to-date overview."""
+        if (
+            self.task.current_task is not None
+            and not self.exploration_pool.is_empty()
+            and (self.report_requested.is_set() or not self.overview_report_path.is_file())
+        ):
+            self.report_requested.clear()
+            await self.publish_task_report()
+        return self.overview_report_path
 
     async def publish_task_reports(self) -> None:
         """Coalesce `ExplorationPool` update signals and refresh `report.md` serially in the background."""
@@ -652,27 +728,35 @@ class DefaultWorkflow(BaseWorkflow):
             await self.report_requested.wait()
 
     async def publish_task_report(self, *, outcome: str | None = None) -> None:
-        """Render `<session>/report.md` and progress charts on a worker thread, shielded from mid-write cancel.
+        """Render `<session>/report.md`, `runtime/usage.json`, and progress charts on a worker thread.
 
-        Called by `publish_task_reports` on pool updates and by `run` for the final outcome.
-        `report.md` is a projection of `ExplorationPool`, so a rendering failure is logged and
-        retried on the next update instead of cancelling the team's subflows.
+        Called by `publish_task_reports` on pool updates, `ensure_fresh_report` before agent turns,
+        and `run` for the final outcome. `report.md` is a projection of `ExplorationPool` and
+        session usage, so a rendering failure is logged and retried instead of cancelling subflows.
         """
         revision = self.task.current_task
         assert revision is not None
-        publication = asyncio.create_task(
-            asyncio.to_thread(
-                write_task_report,
+
+        def render_snapshot() -> None:
+            items = self.exploration_pool.list()
+            usage = self.flush_usage(
+                active_seconds=self.task.elapsed_seconds,
+                items=items,
+            )
+            write_task_report(
                 self.exploration_pool,
                 revision.task_submission.goal,
                 outcome=outcome,
+                usage=usage,
             )
-        )
-        # Invariant: Wait for any in-flight staged file replacement to finish before propagating cancellation.
-        try:
-            await asyncio.shield(publication)
-        except asyncio.CancelledError:
-            await asyncio.gather(publication, return_exceptions=True)
-            raise
-        except (OSError, sqlite3.Error, RuntimeError, ValueError, ArithmeticError):
-            logger.exception("Could not refresh {}", self.session_directory / "report.md")
+
+        async with self.report_lock:
+            publication = asyncio.create_task(asyncio.to_thread(render_snapshot))
+            # Invariant: Wait for any in-flight staged file replacement to finish before propagating cancellation.
+            try:
+                await asyncio.shield(publication)
+            except asyncio.CancelledError:
+                await asyncio.gather(publication, return_exceptions=True)
+                raise
+            except (OSError, sqlite3.Error, RuntimeError, ValueError, ArithmeticError):
+                logger.exception("Could not refresh {}", self.overview_report_path)

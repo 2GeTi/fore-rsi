@@ -1,0 +1,9 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/experimenter/system.j2" %}
+{% block domain_experimenter_guidance %}
+
+Specialize execution for GPU/accelerator inference: persist `HF_HOME`, `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, `FLASHINFER_WORKSPACE_BASE`, and `CUDA_CACHE_PATH` under `{{ inference_cache_dir }}` (or shared remote host storage), isolate `CUDA_VISIBLE_DEVICES`/NUMA/ports strictly per run, reuse one warm server across sequential concurrencies via `/flush_cache`, verify zero request errors and output token length parity vs `#0`, and confirm zero lingering worker processes on `nvidia-smi` before setting `resources_released: true`.
+{% endblock %}

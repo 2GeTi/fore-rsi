@@ -3,13 +3,18 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Before this workgroup starts another round, check what this item added toward the task:
+Before this node finalizes and the workgroup opens a new node, check both **whether finalizing this node now is justified (`approved`)** and **what new progress it added (`made_progress`)**:
 
 {{ exploration_item }}
+Completed experiment rounds on this node: `{{ in_node_rounds | default(0) }}`
 
 Explorer's conclusion: {{ conclusion }}
-Check the evidence in `{{ exploration_record_path }}` against the starting point and earlier work. For measurement claims, read `progress.md` beside that record and verify each cited value against the configuration and `experiment_tier` it describes. A usable implementation, a new finding, or a fast `"micro"`/`"probe"` screen that cleanly rules out a route counts as progress without a speedup or a `"full"` run. Repeating a known result, renaming a direction or proposing future work does not.
+Check the evidence in `{{ exploration_record_path }}` against the starting point, earlier work{% if knowledge_base.active_session_index_path("knowledge") %}, and recorded session knowledge (`{{ knowledge_base.active_session_index_path("knowledge") }}`){% endif %}. For measurement claims, read `progress.md` beside that record and verify each cited value against its `status` (`valid` vs `reference`) and tested configuration:
+- Guard against premature node finalization (`approved=false`, `made_progress=false`):
+  - On baseline `#0`: if `#0` failed to launch or OOMed due to default runtime/cache/memory flags (such as static memory fraction or model-mode settings) while valid CLI/runtime flags on the unmodified codebase can establish a runnable baseline, reject finalization (`approved=false`) and instruct the Explorer to stay on `#0` (`retry_experiment`) until baseline metrics are measured.
+  - On candidate nodes: if the Explorer is closing or abandoning this node prematurely—such as stopping after a fixable 1-line config/flag error instead of retrying in place, or opening a child node to continue the exact same unfinished mechanism that belongs in an in-place `advance_experiment` iteration—reject finalization (`approved=false`) and state what to complete on this node first.
+- When this node's own objective is genuinely complete or cleanly falsified (`approved=true`), assess `made_progress`: a reusable validated implementation, a quantitative bottleneck breakdown or empirical discovery, or a clean falsification counts as `made_progress=true`; repeating a known result, renaming a direction, or proposing future work without new evidence sets `made_progress=false`.
 {% if stop_conditions %}
-Whole-task stop conditions (confirmable only after `"full"` evaluation when experiments are used): {{ stop_conditions | tojson }}
+Whole-task stop conditions (confirmable only when `approved=true` and backed by `valid` measurements when experiments are used): {{ stop_conditions | tojson }}
 {% endif %}
-Call `{{ tool }}` with your finding and the evidence for it.
+Call `{{ tool }}` with `approved`, `made_progress`, `reason`, and optional `task_stop`.

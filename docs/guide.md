@@ -13,8 +13,8 @@ You can describe a task interactively in the Coordinator pane or pass a Markdown
 | Objective and metrics | Target system or model, measurable metrics, optimization direction (`higher` or `lower`), and target workload conditions |
 | Fixed constraints | Invariants every candidate must preserve, such as model weights, numerical precision, API behavior, or deployment resource caps |
 | Experiment resources | Total hardware or cluster capacity, independently assignable device slots or concurrency permits, and cleanup verification rules |
-| Evaluation commands | Exact commands, datasets, random seeds, warmup settings, and quality checks for baseline `#0` and `full` candidate acceptance, plus optional lightweight `micro` or `probe` checks for fast screening |
-| Team and schedule | Role quotas (`Explorer`, `Checker`, `Experimenter`, optional `Watchdog`), optional per-role backends (`harness`), models, and reasoning effort, review cadence, time budget, or task-wide stop conditions |
+| Evaluation setup | Reference commands, datasets, random seeds, warmup settings, and quality checks for baseline `#0` and full candidate acceptance, plus any fast exploratory checks (such as standalone scripts or single-condition slices; Experimenters prepare shared native host environments, read-only assets, and persistent caches once up front and reuse them across branches) |
+| Team and schedule | Role quotas (`Explorer`, `Checker`, `Experimenter`, and `Watchdog`—enabled by default every 1 hour unless customized or disabled), optional per-role backends (`harness`), models, and reasoning effort, review cadence, time budget, or task-wide stop conditions |
 
 ### Minimal task template
 
@@ -73,7 +73,7 @@ Individual roles—or separate quota slices within the same role—can also run 
 - Pi (`--harness pi`): When no usable model credentials are configured (or `--model` requires an unconfigured provider), ForeRSI opens Pi's provider picker and runs `pi auth login` before starting the session.
 - Codex (`--harness codex`): Members inherit your existing Codex configuration and hook approvals. Review any new or modified project hooks in the native Codex prompt. If a custom `model_provider` declares a required environment variable (`env_key`) that is unset, ForeRSI reports the missing variable before startup.
 - Claude Code (`--harness claude`): ForeRSI launches `claude` by default. To run a wrapper executable that forwards arguments to Claude Code, set `FORE_RSI_CLAUDE_EXECUTABLE` to its command name on `PATH` or its absolute path. Workflow messages stream directly into each member's conversation while leaving its input prompt free for you to type. If you press `Esc` in a Claude Code pane to interrupt a turn, Claude Code pauses plugin-dispatched prompts in that pane until you send a message there manually.
-- Antigravity (`--harness antigravity`): By default, ForeRSI uses your signed-in Google or Gemini Enterprise account and runs `agy acp --login` when sign-in is needed. You can also export `GEMINI_API_KEY`, or use [Google Cloud Application Default Credentials](https://antigravity.google/docs/install/#application-default-credentials-adc) by setting `AGY_ADC_AUTH=true` (which guides `gcloud auth application-default login` when unconfigured). If the working directory has not been trusted in Antigravity yet, ForeRSI opens `agy` once before session startup so you can approve workspace trust and exit (`/exit` or `Ctrl+D` twice). Inside the workspace, each member pane streams conversation history inline into native terminal scrollback above a prompt composer: `Enter` sends your message, `Ctrl+J` (or `Alt+Enter`) inserts a newline, and `Esc` interrupts the active turn without clearing your draft.
+- Antigravity (`--harness antigravity`): By default, ForeRSI uses your signed-in Google or Gemini Enterprise account and runs `agy acp --login` when sign-in is needed. You can also export `GEMINI_API_KEY`, or use [Google Cloud Application Default Credentials](https://antigravity.google/docs/install/#application-default-credentials-adc) by setting `AGY_ADC_AUTH=true` (which guides `gcloud auth application-default login` when unconfigured). If the working directory has not been trusted in Antigravity yet, ForeRSI opens `agy` once before session startup so you can approve workspace trust and exit (`/exit` or `Ctrl+D` twice). Inside the workspace, each member pane runs the native `agy` interactive CLI directly while preserving your configured status line.
 
 ### Context window and compaction
 
@@ -82,11 +82,11 @@ ForeRSI automatically configures each model up to its maximum supported context 
 - Pi resolves each model's physical capacity (including extended OpenAI API and ChatGPT Codex limits), caps it at the 1M default target, and compacts at 80% per workflow session (including forked agents) without modifying your personal profile; explicit model definitions or context-window overrides in `models.json` take precedence.
 - Codex resolves each model's maximum supported window from `model_catalog_json`, `models_cache.json`, or known model limits (capped at 1M) and sets an 80% post-turn compaction threshold unless your Codex configuration already specifies context or compaction limits.
 - Claude Code selects `[1m]` variants when required and entitled, caps `--autocompact` at the smaller of 1M and each model's limit, sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to the model's ceiling for non-Claude gateway models, and sets `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=80` unless already configured.
-- Antigravity uses each model's native context limit (capped at the 1M target via ACP usage tracking) and sets `AGY_CLI_AUTO_COMPACT_OVERRIDE=80%` unless already set in your environment.
+- Antigravity uses each model's native context limit and sets `AGY_CLI_AUTO_COMPACT_OVERRIDE` to 80% of ForeRSI's target context budget unless already set in your environment.
 
 ## Steer a running task
 
-Select the Coordinator pane in the ForeRSI terminal sidebar to adjust a task while it is running. Each accepted update writes a new `task_revision_<N>.json` in the session directory while keeping earlier revisions intact.
+Select the Coordinator pane in the ForeRSI terminal sidebar to adjust a task while it is running. Each accepted update writes a new `runtime/task/revision_<N>.json` in the session directory while keeping earlier revisions intact.
 
 ### Update requirements and constraints
 
@@ -128,16 +128,16 @@ You can bound the entire task by wall-clock duration, evidence-based criteria, o
 You can stop a running session at any time—either from the Coordinator conversation, from the terminal, or automatically when external faults occur:
 
 - Pause or finish via the Coordinator: Tell the Coordinator "Pause the workflow for now" to stop active work while keeping all in-flight branches and checkpoints resumable, or tell it "Stop and finish the task now" to retire unfinished branches and write the final `report.md`.
-- Network and quota resilience: Transient network drops, stream disconnects, and burst rate limits (`429`) trigger automatic exponential backoff and native conversation reconnection without losing in-flight progress. If model or subscription credits are exhausted (`402` / quota or auth limit) or connectivity remains down across retries, ForeRSI pauses the clock, checkpoints all active branches, records the cause in `Work progress` and `report.md`, and transitions cleanly to `stopped` so you can continue later with `fore-rsi resume` (including `--model` or Coordinator role updates to switch models).
+- Network and quota resilience: Transient network drops, stream disconnects, and burst rate limits (`429`) trigger automatic exponential backoff and native conversation reconnection without losing in-flight progress. When a role is configured with multiple `(harness, model)` allocations (or a `quota: 0` standby fallback allocation) and one model hits a subscription or billing cap (`402` / quota limit), ForeRSI automatically shifts that role's slots onto its remaining healthy models so working Agent concurrency stays intact while resuming in-flight branches and background experiments in place. If all configured models for a required role are exhausted or connectivity remains down across retries, ForeRSI pauses the clock, checkpoints all active branches, records the cause in `Work progress` and `report.md`, and transitions cleanly to `stopped` so you can continue later with `fore-rsi resume` (including `--model` or Coordinator role updates to switch models).
 
 ### Run experiments yourself (external operator mode)
 
 If benchmarks must run on an external system or under manual operator control, tell the Coordinator to omit the `Experimenter` role (if Experimenters are currently active, let queued team runs finish first).
 
-When an exploration item is approved for measurement, its status changes to `queued_for_experiment` and its `exploration_record.md` lists the candidate's `Working directory`, shell commands, and `External report file` path (`<cache-dir>/workflows/<session>/exploration_pool/<id>-<name>/experiment_report.json`).
+When an exploration item is approved for measurement, its status changes to `queued_for_experiment` and its `record.md` lists the candidate's `Working directory`, experiment request, and `External report file` path (`<output-dir>/<session>/explorations/<id>-<name>/experiment_report.json`).
 
-1. Run the listed commands, stop any test services, and verify hardware cleanup.
-2. Write `experiment_report.json` at the path shown in `exploration_record.md` with `resources_released` set to `true`:
+1. Run the requested evaluation, stop any test services, and verify hardware cleanup.
+2. Write `experiment_report.json` at the path shown in `record.md` with `resources_released` set to `true`:
 
 ```json
 {
@@ -153,12 +153,12 @@ When an exploration item is approved for measurement, its status changes to `que
       "direction": "higher",
       "status": "valid",
       "value": 1485.4,
-      "evidence": "results/iter-1/summary.json#output_throughput",
+      "evidence": "artifacts/iter-1/summary.json#output_throughput",
       "parents": [
         {
           "exploration_id": "0",
           "value": 1300.6,
-          "evidence": "results/baseline/summary.json#output_throughput"
+          "evidence": "../0-baseline/artifacts/summary.json#output_throughput"
         }
       ]
     }
@@ -166,19 +166,19 @@ When an exploration item is approved for measurement, its status changes to `que
 }
 ```
 
-3. Message the Coordinator (for example, "Experiment report for exploration #1 is ready; please relay it") so it validates and publishes the result to the waiting Explorer. On `micro` and `probe` screening stages, use `"status": "reference"` for numeric metrics (or `"measurements": []` for qualitative checks and `"status": "failed"` with `"value": null` on failures); reserve `"status": "valid"` for `full` evaluations (and baseline `#0`).
+3. Message the Coordinator (for example, "Experiment report for exploration #1 is ready; please relay it") so it validates and publishes the result to the waiting Explorer. Use `"status": "valid"` for full task-compliant evaluations comparable to baseline `#0`, `"status": "reference"` for partial or exploratory checks (or `"measurements": []` for qualitative checks), and `"status": "failed"` with `"value": null` on failed runs.
 
 ## Inspect progress and results
 
 ### Navigate the ForeRSI terminal and Work progress
 
-Select `Work progress` at the top of the ForeRSI sidebar, reopen any saved session from your shell with `fore-rsi --session NAME`, or resume execution directly with `fore-rsi resume --session NAME`. ForeRSI manages all session panes as a unified workspace: use the sidebar or native navigation shortcuts to switch between `Work progress` and agent panes (including preserved `workgroup-*` transcript panes when viewing a stopped session), click `EN/中文` in the bottom-left sidebar footer to switch the workspace and `Work progress` between English and Chinese, click `detach` in the middle of the footer (or press `Ctrl+B` then `q`) to detach while leaving the team running, or press `Ctrl+C` twice in a live or standby workspace (once in an offline archived view) to stop the session. When viewing a stopped session via `fore-rsi --session NAME`, press `R` (or click `Resume (R)`) in `Work progress` or send a message to the standby Coordinator to trigger full resumption.
+Select `Work progress` at the top of the ForeRSI sidebar, reopen any saved session from your shell with `fore-rsi --session NAME`, or resume execution directly with `fore-rsi resume --session NAME`. ForeRSI manages all session panes as a unified workspace: use the sidebar or native navigation shortcuts to switch between `Work progress` and agent panes (including preserved `workgroup-*` transcript panes when viewing a stopped session), click `EN/中文` in the bottom-left sidebar footer to switch the workspace and `Work progress` between English and Chinese, click `detach` in the middle of the footer (or press `Ctrl+B` then `q`) to detach while leaving the team running, or press `Ctrl+C` twice in a live or standby workspace (once in an offline archived view) to stop the session. When viewing a stopped session via `fore-rsi --session NAME`, click `▶ Resume` in `Work progress` or send a message to the standby Coordinator to trigger full resumption.
 
 Inside `Work progress`:
 
-- Top status and filter bar: Combines active exploration groups and quota (such as `3/4`, or `Paused` when `0`), any experiment-team blocker or stop outcome, and clickable status dots (`● Exploring`, `● Experimenting`, `○ Retired`) on one row. Click any status badge to hide or show nodes with that status, or hover over a stop/blocker notice to view full details.
-- Exploration and Watchdog graph (upper pane): Arranges root baseline `#0` and child explorations left-to-right by generation with uniform orthogonal arrows and colored status borders, and renders published Watchdog reviews along an independent horizontal node chain (`Watchdog #1` -> `Watchdog #2`) underneath. Click any card or navigate with the arrow keys, press `d` (or click the divider arrow) to collapse or expand the lower pane, and drag the horizontal divider to resize panes.
-- Overview and detail tabs (lower pane): The leftmost `Overview` tab displays the live session-wide `report.md` summary; selecting an exploration node opens its `Proposal` and `Experiments` tabs (with collapsible command and parent-control sections), and selecting a Watchdog node opens its `Watchdog report`. Dragging to select text anywhere in `Work progress` or an agent pane copies it directly to your clipboard.
+- Top status, filter, and cost bar: The left side combines active exploration groups and quota (such as `3/4`, or `Paused` when `0`), any experiment-team blocker or stop outcome, and clickable status dots (`● Exploring`, `● Experimenting`, `○ Not adopted`), while a dedicated right-aligned badge (`$1.52 · 567K tok (55% cache)`) keeps live deduplicated cost, token volume, and cache hit rate visible without truncation. Click any status badge to hide or show nodes with that status, or click the right-hand cost badge to open `Cost & usage`.
+- Exploration and Watchdog graph (upper pane): Arranges root baseline `#0` and child explorations left-to-right by generation with uniform orthogonal arrows and colored status borders, and renders published Watchdog reviews along an independent horizontal node chain (`Watchdog #1` -> `Watchdog #2`) underneath. Click any card or navigate with the arrow keys, click the divider arrow to collapse or expand the lower pane, and drag the horizontal divider to resize panes.
+- Overview, cost, knowledge, and detail tabs (lower pane): Session-wide tabs stay fixed on the left for `Overview` (task goal, condition-grouped benchmark comparison tables, and a full-width exploration progress list with unwrapped branch findings and clickable `#ID` links), `Cost & usage` (session KPI totals, `By role` and `By model` proportional share bars with per-1M USD unit rates, and a collapsible per-member table), and `Knowledge` (entries distilled during the current session under `<session>/knowledge_base/`, expandable inline); selecting an exploration node opens its `Proposal` and `Experiments` tabs (with full node title and parent lineage at the top of the content area, concrete estimated and measured durations, and collapsible executed-commands, experiment-request, technical-record, and parent-control sections), and selecting a Watchdog node opens its `Watchdog report`. Dragging to select text anywhere in the upper or lower pane of `Work progress` or inside any agent pane copies it directly to your clipboard.
 
 ### Resolve blocked items and unconfirmed cleanup
 
@@ -187,11 +187,24 @@ A `Blocked` badge in `Work progress` highlights an item that requires operator o
 - Unconfirmed experiment cleanup: If an experiment was interrupted before confirming cleanup (`resources_released: false`), ForeRSI holds the assignment so another run does not collide with lingering processes or GPU leases. Check the host or cluster to ensure jobs exited and resources are free. If the workflow is still running, tell the Coordinator what you verified so it confirms cleanup and releases the existing report to the Explorer without rerunning the benchmark.
 - Insufficient shared resource capacity: If queued runs cannot start because unconfirmed cleanup holds lock needed units or the task declares fewer `experiment_resources.units` than a multi-unit workload requires, confirm cleanup or ask the Coordinator to update `experiment_resources` in a new task revision.
 
-### Read report.md and exported data
+### Read report.md and progress charts
 
-In the `default` workflow, ForeRSI maintains a live Markdown report at `<cache-dir>/workflows/<session>/report.md` alongside charts and CSV exports under `<cache-dir>/workflows/<session>/figures/progress/`:
+In the `default` workflow, ForeRSI maintains a live Markdown report at `<output-dir>/<session>/report.md` alongside progress charts under `<output-dir>/<session>/report_assets/`:
 
-- Task summary and node index: Records the task goal, final outcome (when stopped or completed), reasons for any early-stopped branches, links to items with unconfirmed cleanup, and an `Explorations` table linking directly to each node's `progress.md` and `exploration_record.md`, reported outcome, conclusion, and adopted conditions.
-- Baseline `#0` and gain percentages: The `Measurements` table places each exploration on one row and pairs every canonical or `valid` `(condition, metric, unit)` column with `Gain vs #0` (keeping one-off `micro` and `probe` `reference` checks inside each node's own `progress.md`, `exploration_record.md`, and archived `experiment_report.stage-<k>-<tier>.json` files). Gains compare `valid` measurements against root baseline `#0` under identical conditions; positive percentages always indicate improvement (`↑` higher is better, `↓` lower is better), while missing or zero baselines show `—`.
+- Task summary, efficiency, cost, and distilled knowledge: Records the task goal, final outcome (when stopped or completed), active runtime, measured experiment wall-clock and device unit-time, deduplicated LLM token usage (uncached input, cache read, cache write, output, and prompt-cache hit rate) with estimated USD cost broken down by role and model, reasons for early-stopped branches, links to items with unconfirmed cleanup, an `Explorations` table linking directly to each node's `progress.md` and `record.md`, and a `Knowledge base` index linking any verified `knowledge` and Watchdog `meta-knowledge` entries distilled under `<session>/knowledge_base/`.
+- Baseline `#0` and gain percentages: `Measurements` groups comparison tables by `condition` (up to six metrics per table) and combines each measured value with its signed percentage change against `#0` in a single cell (`1250 (+25%)`), listing `#0` alongside branches measured under that condition while keeping exploratory `reference` checks inside each node's own `progress.md`, `record.md`, and archived `experiment_report.stage-<k>-<seconds>s.json` files. Gains compare `valid` measurements against root baseline `#0` under identical conditions; positive percentages always indicate improvement (`↑` higher is better, `↓` lower is better), while missing or zero baselines omit percentage deltas.
 - Adopted milestones vs search history charts: Each measured condition and metric section embeds two PNG charts—an `Adopted milestones` chart tracking configurations adopted along the lineage, and a `Search history` chart plotting every reported attempt across the session.
-- CSV export: Every comparison section links to a companion `.csv` file in `figures/progress/` containing exploration IDs, raw values, measurement statuses (`valid`, `reference`, `failed`), evidence references, adoption flags, JSON-encoded parent control measurements, baseline `#0` values, and percentage gains.
+
+### Model pricing and custom overrides
+
+ForeRSI tracks token usage across `pi`, `codex`, `claude`, and `antigravity` without double-counting shared fork-seed history, and estimates API-equivalent USD cost using built-in public model rates (including long-context pricing tiers) plus any model pricing entries in Pi's local catalog. When a session uses an internal or custom gateway model without a built-in USD rate, ForeRSI still reports exact token counts and marks that model as unpriced.
+
+To supply or override per-1M-token USD rates for custom or enterprise models, create `~/.config/fore-rsi/pricing.toml` (`$XDG_CONFIG_HOME/fore-rsi/pricing.toml` when set, or `%APPDATA%\fore-rsi\pricing.toml` on Windows):
+
+```toml
+[models."internal-coder-70b"]
+input = 2.0
+output = 10.0
+cache_read = 0.2
+cache_write = 0.0
+```

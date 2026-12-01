@@ -4,11 +4,11 @@
 """Application settings and command-line configuration for ForeRSI."""
 
 import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, ClassVar, Literal
 
-from platformdirs import user_state_path
 from tyro.conf import Positional, arg
 
 from fore_rsi.utils.paths import write_private_text
@@ -17,6 +17,37 @@ type AgentHarness = Literal["pi", "codex", "claude", "antigravity", "agy"]
 type CanonicalHarness = Literal["pi", "codex", "claude", "antigravity"]
 type ReasoningEffort = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 type UiLanguage = Literal["en", "zh"]
+
+
+def user_config_dir() -> Path:
+    """Return the user-level configuration directory shared with `fore-rsi-terminal`."""
+    # Match terminal/src/config/io.rs::config_dir().
+    if xdg := os.environ.get("XDG_CONFIG_HOME"):
+        return Path(xdg) / "fore-rsi"
+    if os.name == "nt":
+        if appdata := os.environ.get("APPDATA"):
+            return Path(appdata) / "fore-rsi"
+        if profile := os.environ.get("USERPROFILE"):
+            return Path(profile) / "AppData" / "Roaming" / "fore-rsi"
+    if home := os.environ.get("HOME"):
+        return Path(home) / ".config" / "fore-rsi"
+    return Path.home() / ".config" / "fore-rsi"
+
+
+def user_state_dir() -> Path:
+    """Return the user-level runtime state directory shared with `fore-rsi-terminal`."""
+    # Match terminal/src/config/io.rs::state_dir() so Python session bindings/locks and
+    # native terminal sessions/sockets/logs live under one unified state directory.
+    if xdg := os.environ.get("XDG_STATE_HOME"):
+        return Path(xdg) / "fore-rsi"
+    if os.name == "nt":
+        if local_appdata := os.environ.get("LOCALAPPDATA"):
+            return Path(local_appdata) / "fore-rsi"
+        if profile := os.environ.get("USERPROFILE"):
+            return Path(profile) / "AppData" / "Local" / "fore-rsi"
+    if home := os.environ.get("HOME"):
+        return Path(home) / ".local" / "state" / "fore-rsi"
+    return Path(tempfile.gettempdir()) / "fore-rsi-state"
 
 
 @dataclass
@@ -36,13 +67,17 @@ class WorkflowConfig:
     """Workflow and agent execution options."""
 
     GLOBAL_WORKGROUP_NAME: ClassVar[str] = "global"
-    SESSIONS_DIR_NAME: ClassVar[str] = "workflows"
+    RUNTIME_DIR_NAME: ClassVar[str] = "runtime"
+    HARNESSES_DIR_NAME: ClassVar[str] = "harnesses"
+    WORKFLOW_RUNTIME_DIR_NAME: ClassVar[str] = "workflow"
     SESSION_RECORD_NAME: ClassVar[str] = "workflow.json"
+    USAGE_RECORD_NAME: ClassVar[str] = "usage.json"
+    HOST_LOG_NAME: ClassVar[str] = "workflow.log"
     RESUME_REQUEST_NAME: ClassVar[str] = ".resume-request"
     STOP_POLL_INTERVAL_SECONDS: ClassVar[float] = 0.1
     STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
 
-    # Registered workflow name or module:ClassName target.
+    # Built-in workflow (default, inference), plugin entry point, or module:ClassName target.
     workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = "default"
     # Markdown task file to start with. Omit to describe the task in the conversation.
     task: Annotated[Path | None, arg(prefix_name=False, help_behavior_hint="")] = None
@@ -95,9 +130,6 @@ class Config:
     DEFAULT_SESSION_NAME: ClassVar[str] = "default"
     WORK_PROGRESS_PANE_KEY: ClassVar[str] = "fore-rsi.work-progress"
     WORK_PROGRESS_LABEL: ClassVar[str] = "Work progress"
-    SESSION_INDEX_PATH: ClassVar[Path] = (
-        user_state_path("fore-rsi", appauthor=False) / "sessions.sqlite3"
-    )
 
     # Start or resume a workflow, open Work progress for an existing session, or manage sessions.
     session_action: Positional[
@@ -108,7 +140,9 @@ class Config:
     ] = None
     # Session name shared by the workflow and terminal workspace.
     session: Annotated[str | None, arg(prefix_name=False, help_behavior_hint="(default: default)")] = None
-    # Storage directory for a new session, relative to the Git root or current directory.
+    # Output directory storing per-session deliverables and runtime records (<output-dir>/<session>/).
+    output_dir: Annotated[Path, arg(name="output-dir", prefix_name=False)] = Path("./outputs")
+    # Shared reusable cache directory across branches and sessions (repos, builds, environments).
     cache_dir: Annotated[Path, arg(name="cache-dir", prefix_name=False)] = Path("./cache")
 
     workflow: WorkflowConfig = field(default_factory=WorkflowConfig)
@@ -116,23 +150,23 @@ class Config:
 
 
 # ------------------------------------------------------------------
-# Shared UI language preference helpers
+# Shared user-level state and UI language preference helpers
 # ------------------------------------------------------------------
+
+
+def session_index_path() -> Path:
+    """Return the user-level SQLite session binding and Codex thread ownership database path."""
+    return user_state_dir() / "sessions.sqlite3"
 
 
 def ui_language_path() -> Path:
     """Return the user-level UI language preference file shared with the terminal sidebar."""
-    # Match terminal/src/config/io.rs. HERDR_CONFIG_PATH only overrides config.toml.
-    base = os.environ.get("XDG_CONFIG_HOME")
-    if base is not None:
-        config_dir = Path(base)
-    elif os.name == "nt" and (appdata := os.environ.get("APPDATA")) is not None:
-        config_dir = Path(appdata)
-    elif os.name == "nt" and (profile := os.environ.get("USERPROFILE")) is not None:
-        config_dir = Path(profile) / "AppData" / "Roaming"
-    else:
-        config_dir = Path.home() / ".config"
-    return config_dir / "fore-rsi" / "ui-language"
+    return user_config_dir() / "ui-language"
+
+
+def user_pricing_path() -> Path:
+    """Return the optional user-level model pricing override file (`pricing.toml`)."""
+    return user_config_dir() / "pricing.toml"
 
 
 def read_ui_language(path: Path) -> UiLanguage:

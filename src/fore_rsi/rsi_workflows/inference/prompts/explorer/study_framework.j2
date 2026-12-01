@@ -1,0 +1,8 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/explorer/study_framework.j2" %}
+{% block study_steps %}- Locate the starting engine checkout (reusing `{{ shared_cache.repos_dir.resolve() }}` when present) and inspect the target model's `config.json` and layer runner: lock exact layer types and counts (GQA/MLA full attention, linear-attention / Gated-DeltaNet / Mamba recurrent blocks, dense vs MoE FFN with expert counts, `top_k`, and shared experts), `hidden_size`, `head_dim`, `rotary_dim`, `vocab_size`, context window, precision, and sampling regime (`temperature == 0` greedy vs stochastic).
+- Trace the hot path from HTTP/tokenizer ingress -> scheduler & radix/KV pools -> model runner & CUDA Graph capture/replay -> attention/recurrent/MoE/norm/RoPE/LM-head kernels -> TP/EP collectives -> detokenizer/SSE streaming, checking existing fast paths and external literature/PRs while pinpointing generic Python dispatch, metadata rebuilds, copies, host-device syncs, and portable kernel defaults to strip or specialize.
+- Write `{{ target_profile_path }}` (shared across all forked Explorers and Checkers) recording exact model layer shapes, hot-path source files, generality overhead, and ranked specialization hypotheses for `C=1` (HBM/launch/latency-bound) and `C=N` (prefill-decode/compute/collective-bound), noting which phase shares (`f`) need steady-state profiling once `#0` is registered.{% endblock %}

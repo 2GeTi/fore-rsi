@@ -3,26 +3,49 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Look for a viable direction for the task in `{{ task_file }}`. Review the latest pool and relevant materials. Identify a concrete question and deliverable that do not duplicate active or completed work, and explain what evidence will answer the question.
+Look for the highest-leverage next direction for the task in `{{ task_file }}`. Review the latest pool records, codebase internals, and external/web documentation or literature when relevant. Identify a concrete question, hypothesis, or deliverable whose mechanism does not duplicate active or completed work, and state what evidence will decide it. Never carve the system into low-ceiling (`<2-3%`) peripheral submodules merely to avoid overlapping active teammates' files: parallel workgroups may target the same dominant bottleneck through genuinely distinct mechanisms, regimes, or end-to-end stage designs, and if all high-ceiling directions and syntheses are already covered in flight, call `report_no_viable_direction` rather than inventing peripheral busywork.
+
+{% block direction_strategy %}An exploration item does not have to be a blind source patch—choose the form that creates the most leverage right now:
+- Empirical investigation or small experiment: request a fast, focused experiment (with or without modifying repository source) to attribute bottlenecks, profile component costs, test an existing library capability/knob, probe input or parameter sensitivity, or isolate a failure mode before investing in complex code rewrites.
+- Cohesive stage or end-to-end optimization: target a dominant bottleneck or coupled cross-module critical path as one coherent design whose theoretical ceiling justifies the work, rather than fragmenting one pipeline into isolated micro-patches.
+- Multi-branch synthesis when needed: when multiple `mature` branches hold compatible improvements that have not yet been combined onto one branch, merge them into a unified multi-parent child (`parent_exploration_ids` listing all merged parents) so separate wins compound on one trunk.{% endblock %}
+
 {% if exploration_item is defined %}
-Continue from item {{ exploration_item.exploration_id }} ({{ exploration_item.name }}, `{{ exploration_item.status }}`). Include `{{ exploration_item.exploration_id }}` as a direct parent. Its recorded checkout is `{{ exploration_item.code_workspace_path }}`. Its conclusion: {{ exploration_item.analysis_summary or 'See the working record.' }} Consult `{{ exploration_record_path }}` for supporting evidence. Any additional parents must be baseline `"0"` or `mature` items in this pool.
+Continue from item {{ exploration_item.exploration_id }} ({{ exploration_item.name }}, `{{ exploration_item.status }}`). Include `{{ exploration_item.exploration_id }}` as a direct parent. Its recorded workspace is `{{ exploration_item.code_workspace_path }}`. Its conclusion: {{ exploration_item.analysis_summary or 'See the working record.' }} Consult `{{ exploration_record_path }}` for supporting evidence. Any additional parents must be baseline `"0"` or `mature` items in this pool.
 {% else %}
-Choose all direct parents from baseline `"0"` (which may be branched from immediately while its baseline measurement is queued or running) or `mature` items in this pool. Consider compatible improvements from other groups, or use baseline `"0"` when starting an independent direction.
+Choose all direct parents from baseline `"0"` (which may be branched from immediately while its baseline measurement is queued or running) or `mature` items in this pool. Prefer building on the strongest compatible `mature` branch rather than repeatedly returning to `"0"`, using `"0"` only when no compatible `mature` parent exists or when isolating a conflicting mechanism; if compatible `mature` branches remain unmerged, combine them when appropriate.
 {% endif %}
+Session overview of all nodes, parent lineages, active branches, and measurements: `{{ overview_report_path }}` (if present; detailed per-node `record.md`, `experiment_report.json`, and `artifacts/` live under `{{ pool_directory }}`—read existing files directly instead of re-measuring unchanged baselines, base operators, or already-profiled components).
 {% if comparison_catalog %}
 Canonical comparison targets and resolved `#0` baselines: {{ comparison_catalog | tojson }}
 {% endif %}
+{% set session_kb = knowledge_base.active_session_index_path("knowledge") %}
+{% set session_meta = knowledge_base.active_session_index_path("meta-knowledge") %}
+{% set builtin_meta = knowledge_base.active_builtin_index_paths("meta-knowledge") %}
+{% set builtin_kb = knowledge_base.active_builtin_index_paths("knowledge") %}
+{% if session_kb or session_meta or builtin_meta or builtin_kb %}
+Consult relevant entries from the knowledge base before proposing:
+{% if session_kb %}- Session domain knowledge: `{{ session_kb }}`
+{% endif %}{% if session_meta %}- Session meta-knowledge (Watchdog & team process lessons): `{{ session_meta }}`
+{% endif %}{% for idx in builtin_kb %}- Built-in domain knowledge: `{{ idx }}`
+{% endfor %}{% for idx in builtin_meta %}- Built-in research & synthesis meta-knowledge: `{{ idx }}`
+{% endfor %}{% endif %}
 If the task already meets its stop conditions or you find no distinct direction feasible within the remaining budget, call `report_no_viable_direction` with the reason and stop. Do not create a placeholder item.
 
-Read the records of the parents you plan to combine and explain how their changes fit together.
+Read the records of the parents you plan to build on or combine and explain how their changes or findings fit together.
 {% if feedback %}
 The Checker rejected the previous proposal: {{ feedback }}
 Address the objection in the new proposal.
 {% endif %}
-Choose the child's writable checkout before submitting the proposal:
-- For an independent working copy, choose an unused directory under `{{ code_directory }}` and use the recorded parent version. Never edit the baseline or a `mature` checkout in place.
+Choose the child's workspace strategy before submitting the proposal:
+- For a new isolated workspace, set `code_workspace_path` to `null` so ForeRSI automatically allocates `{{ workspaces_directory }}/<id>-<name>` (or supply an unused path under `{{ workspaces_directory }}`). Never edit baseline `"0"` or any `mature` checkout in place.
 {% if exploration_item is defined and exploration_item.status == 'retired' %}
-- To continue in place, reuse the specified parent's path only if it still owns that checkout. If a child has already inherited it, reconstruct the parent's recorded version in a new directory rather than copying the later child's files.
+- To continue in place, reuse the specified parent's `code_workspace_path` only if it still owns that workspace. If another child has already inherited it, set `code_workspace_path` to `null`.
 {% endif %}
 
-Write a JSON object in `{{ submission_path }}` with `name`, `description`, `parent_exploration_ids`, the absolute `code_workspace_path`, and `record` (Markdown with the proposal, staged evaluation plan—starting at `micro` or `probe` before `full` end-to-end benchmarks whenever a fast screen can test the hypothesis—and exact parent versions). Then call `{{ tool }}` without arguments. If the tool rejects the proposal file, correct it and resubmit. Wait for Checker approval before copying or editing checkout files.
+Write a JSON object in `{{ submission_path }}` with:
+- `name`: a short, human-friendly title for the graph card (ideally <= 20 Chinese characters or <= 45 English characters; state the core idea plainly without stuffing model SKUs, tensor shapes, or three joined clauses into one title).
+- `description`: a concise, human-readable Markdown summary shown directly in `Work progress -> Proposal`—write 3 short bullet points in plain language explaining (1) what bottleneck or problem is slowing/limiting the system, (2) what approach you will take and why it works intuitively, and (3) how you will test it; do NOT dump source file paths, symbol names, CLI flags, or shape tuples into `description` (put all low-level engineering details in `record`).
+- `parent_exploration_ids`, `code_workspace_path` (`null` for auto-allocation or an absolute path), and `record` (detailed technical Markdown stating the bottleneck share, exact code/system mechanism, hypothesis or integration plan, smallest decisive evaluation goal—starting with a fast exploratory check whenever a small experiment can answer the question—and exact parent references).
+
+Then call `{{ tool }}` without arguments. If the tool rejects the proposal file, correct it and resubmit. Wait for Checker approval before populating or editing workspace files.

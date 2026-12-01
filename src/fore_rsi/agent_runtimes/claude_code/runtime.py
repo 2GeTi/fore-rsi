@@ -100,6 +100,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.steers: deque[str] = deque()
         self.awaiting_start = False
         self.awaiting_start_deadline: float | None = None
+        self.complete_step_requested = False
         self.active_turn: str | None = None
         self.workflow_turn: str | None = None
         self.failure: str | None = None
@@ -206,7 +207,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     @classmethod
     def has_fork_snapshot(cls, workflow_directory: Path, identifier: str) -> bool:
         """Return whether `identifier` points to a saved Claude snapshot `.session` and `.jsonl`."""
-        snapshots_dir = (workflow_directory / "harnesses" / cls.harness_name / "snapshots").resolve()
+        snapshots_dir = (cls.harness_dir(workflow_directory) / "snapshots").resolve()
         stem = Path(identifier).resolve()
         session_file = stem.with_suffix(".session")
         if not session_file.is_relative_to(snapshots_dir) or not session_file.is_file():
@@ -363,6 +364,23 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 else:
                     await self.changed.wait()
 
+    def reset_step_completion(self) -> None:
+        """Clear post-submission turn-completion flags before dispatching a new workflow turn."""
+        super().reset_step_completion()
+        self.complete_step_requested = False
+
+    async def interrupt_completed_turn(self) -> None:
+        """Signal `turn_events` to abort the idle post-submission workflow turn in place."""
+        async with self.changed:
+            if (
+                self.connected
+                and self.workflow_turn is not None
+                and not self.awaiting_start
+                and not self.steers
+            ):
+                self.complete_step_requested = True
+                self.changed.notify_all()
+
     async def stop_agent_runtime(self, *, fast: bool = False) -> None:
         """Close the `/inputs` stream, stop the Claude TUI pane, and reset latched turn errors."""
         await self.disconnect()
@@ -393,7 +411,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
         Called by `WorkflowRunner.delete_workflow_session` during `fore-rsi delete`.
         """
-        claude_directory = workflow_directory / "harnesses" / "claude"
+        claude_directory = cls.harness_dir(workflow_directory)
         for record in claude_directory.glob("member-*.session"):
             binding = json.loads(record.read_bytes())
             conversation = str(binding["id"])
@@ -438,21 +456,31 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                                 self.active_input_stream is not stream_token
                                 or (
                                     not self.awaiting_start
-                                    and (self.steers or (self.active_turn is None and self.queue))
+                                    and (
+                                        self.complete_step_requested
+                                        or self.steers
+                                        or (self.active_turn is None and self.queue)
+                                    )
                                 )
                             )
                         )
                         if self.active_input_stream is not stream_token:
                             return
-                        mode, messages = (
-                            ("steer", self.steers) if self.steers else ("queue", self.queue)
-                        )
-                        self.awaiting_start = True
-                        self.awaiting_start_deadline = (
-                            time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
-                        )
-                        self.changed.notify_all()
-                        line = json.dumps({"mode": mode, "text": messages.popleft()}) + "\n"
+                        if self.complete_step_requested:
+                            self.complete_step_requested = False
+                            if self.workflow_turn is None or self.steers:
+                                continue
+                            line = json.dumps({"mode": "complete_step", "text": ""}) + "\n"
+                        else:
+                            mode, messages = (
+                                ("steer", self.steers) if self.steers else ("queue", self.queue)
+                            )
+                            self.awaiting_start = True
+                            self.awaiting_start_deadline = (
+                                time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
+                            )
+                            self.changed.notify_all()
+                            line = json.dumps({"mode": mode, "text": messages.popleft()}) + "\n"
                     yield line.encode()
             finally:
                 await self.disconnect(stream_token)
@@ -486,7 +514,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.active_turn = None
                 if self.workflow_turn == turn:
                     self.workflow_turn = None
-                    if event["reason"] not in {"answer", "steered"}:
+                    self.complete_step_requested = False
+                    if event["reason"] not in {"answer", "steered", "completed_step"}:
                         self.failure = f"Claude Code turn ended: {event['reason']}"
             elif kind == "failed":
                 self.failure = event["error"]
@@ -507,6 +536,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             self.active_input_stream = None
             self.queue.clear()
             self.steers.clear()
+            self.complete_step_requested = False
             self.awaiting_start = False
             self.awaiting_start_deadline = None
             self.active_turn = self.workflow_turn = None

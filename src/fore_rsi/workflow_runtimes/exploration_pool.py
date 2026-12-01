@@ -3,11 +3,11 @@
 
 """Durable SQLite exploration lineage store and per-item Markdown progress files.
 
-`ExplorationPool` owns `<session>/exploration_pool/exploration_status.sqlite3` and each
-item's `<id>-<label>/` directory (`exploration_record.md` and `progress.md`). Active
-workflows open the pool in read-write mode to register items, record reviews and
-measurements, and publish team slot occupancy; viewers such as `WorkProgressApp` and
-`write_task_report` read consistent snapshots without mutating saved sessions.
+`ExplorationPool` owns `<session>/explorations/lineage.sqlite3` and each item's
+`<id>-<label>/` directory (`record.md` and `progress.md`). Active workflows open the
+pool in read-write mode to register items, record reviews and measurements, and publish
+team slot occupancy; viewers such as `WorkProgressApp` and `write_task_report` read
+consistent snapshots without mutating saved sessions.
 """
 
 from __future__ import annotations
@@ -38,14 +38,28 @@ from fore_rsi.utils.paths import write_private_text
 from fore_rsi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     ExperimentMetricResult,
-    ExperimentTier,
     MetricTarget,
 )
 from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
 
-EXPLORATION_RECORD_FILENAME = "exploration_record.md"
+EXPLORATIONS_DIR_NAME = "explorations"
+EXPLORATION_DB_FILENAME = "lineage.sqlite3"
+EXPLORATION_RECORD_FILENAME = "record.md"
 PROGRESS_FILENAME = "progress.md"
 SQLITE_BUSY_TIMEOUT_SECONDS = 30.0
+UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
+    name=:name, description=:description, status=:status,
+    branch_stop_reason=:branch_stop_reason, cleanup_pending=:cleanup_pending,
+    task_revision_number=:task_revision_number, parent_exploration_ids=:parent_exploration_ids,
+    code_workspace_path=:code_workspace_path, experiment_spec=:experiment_spec,
+    experiment_commands=:experiment_commands, estimated_seconds=:estimated_seconds,
+    prior_stage_durations=:prior_stage_durations,
+    experiment_duration_seconds=:experiment_duration_seconds,
+    required_units=:required_units, target_metrics=:target_metrics,
+    experiment_result=:experiment_result, experiment_summary=:experiment_summary,
+    measurements=:measurements, analysis_summary=:analysis_summary,
+    adopted_conditions=:adopted_conditions
+    WHERE exploration_id=:exploration_id"""
 
 ExplorationItemStatus = Literal[
     "pending_confirmation",
@@ -60,15 +74,24 @@ ExplorationItemStatus = Literal[
 
 
 class ExplorationSubmission(BaseModel):
-    """Proposed direction, parent references, and experiment commands submitted by an Explorer."""
+    """Proposed direction, parent references, and experiment specification submitted by an Explorer."""
 
     model_config = ConfigDict(extra="forbid", strict=True, validate_assignment=True)
     name: SingleLineText = Field(
         max_length=160,
-        description="A short name identifying the starting point or proposed direction.",
+        description=(
+            "Short, plain-language node card title (keep concise—ideally <= 20 Chinese characters "
+            "or <= 45 English characters—stating the core idea without acronym/shape/flag piles)."
+        ),
     )
     description: RequiredText = Field(
-        description="The baseline revision and configuration, or the proposed change and its purpose."
+        description=(
+            "Human-friendly Markdown summary displayed directly in `Work progress -> Proposal`. "
+            "Write 2-3 short, plain-language bullets or sentences explaining: (1) what concrete "
+            "bottleneck or problem this addresses, (2) what change is made and why it helps in "
+            "intuitive terms, and (3) how it will be verified—keeping low-level file paths, "
+            "symbol names, CLI flags, and tensor shapes in `record.md`."
+        )
     )
     parent_exploration_ids: list[RequiredText] = Field(
         default_factory=list,
@@ -78,20 +101,17 @@ class ExplorationSubmission(BaseModel):
         default=None,
         description="Absolute path of the source checkout, if one has been prepared.",
     )
-    experiment_commands: list[RequiredText] = Field(
-        default_factory=list,
-        description="Commands for the Experimenter, in execution order.",
-    )
-    experiment_tier: ExperimentTier = Field(
-        default="full",
+    experiment_spec: RequiredText | None = Field(
+        default=None,
         description=(
-            "Experiment scope: 'micro' (isolated component/kernel check), "
-            "'probe' (single decisive end-to-end slice), or 'full' (complete target acceptance)."
+            "Experiment requirements and evaluation goal for the Experimenter (what to evaluate in "
+            "code_workspace_path, target workload/conditions, configuration/entry points, and "
+            "diagnostic or acceptance criteria); null when no experiment run is needed."
         ),
     )
     required_units: PositiveInt = Field(
         default=1,
-        description="Number of units from experiment_resources.units required concurrently by experiment_commands.",
+        description="Number of units from experiment_resources.units required concurrently by the experiment.",
     )
     target_metrics: list[MetricTarget] = Field(
         default_factory=list,
@@ -109,7 +129,7 @@ class ExplorationItem(ExplorationSubmission):
     task_revision_number: int | None = Field(
         default=None, ge=1, description="Task revision current at registration."
     )
-    exploration_record_path: Literal["exploration_record.md"] = Field(
+    exploration_record_path: Literal["record.md"] = Field(
         default=EXPLORATION_RECORD_FILENAME,
         description="Path within the item's directory to its Markdown plan, design notes, experiments and conclusions.",
     )
@@ -119,12 +139,25 @@ class ExplorationItem(ExplorationSubmission):
         description="Why the workflow stopped this branch early, independent of the item's status.",
     )
     cleanup_pending: bool = False
-    prior_experiment_tiers: list[ExperimentTier] = Field(
+    experiment_commands: list[RequiredText] = Field(
         default_factory=list,
-        description="Completed screening experiment tiers archived on this item before its current stage.",
+        description="Concrete shell commands constructed and executed by the Experimenter.",
+    )
+    estimated_seconds: PositiveInt | None = Field(
+        default=None,
+        description="Pre-run wall-clock runtime estimate in seconds determined by the Experimenter.",
+    )
+    prior_stage_durations: list[int] = Field(
+        default_factory=list,
+        description="Completed exploratory stage durations (in seconds) archived before the current stage.",
+    )
+    experiment_duration_seconds: int | None = Field(
+        default=None,
+        ge=0,
+        description="Measured wall-clock duration in seconds of the latest completed experiment run.",
     )
     experiment_result: RequiredText | None = Field(
-        default=None, description="The Experimenter's report for this command sequence."
+        default=None, description="The Experimenter's report for this evaluation."
     )
     experiment_summary: SingleLineText | None = Field(
         default=None, description="Short outcome label submitted with the experiment report."
@@ -167,18 +200,18 @@ class ExplorationPool:
             --> update(status="mature" | "retired")
 
     Every graph write executes inside `BEGIN IMMEDIATE` and pairs filesystem mutations
-    (`exploration_record.md`, `progress.md`, directory renames) with an `ExitStack`
+    (`record.md`, `progress.md`, directory renames) with an `ExitStack`
     rollback log so SQLite rows and item files stay consistent on failure.
     """
 
     def __init__(self, workspace: Path, *, read_only: bool = False) -> None:
-        """Bind `<workspace>/exploration_pool`, initializing SQLite tables unless `read_only` is True.
+        """Bind `<workspace>/explorations`, initializing SQLite tables unless `read_only` is True.
 
         Called in read-write mode by `DefaultWorkflow.__init__` and in read-only mode
         by `WorkProgressApp` so inspecting a session never creates or alters files on disk.
         """
-        self.directory = workspace.resolve() / "exploration_pool"
-        self.database_path = self.directory / "exploration_status.sqlite3"
+        self.directory = workspace.resolve() / EXPLORATIONS_DIR_NAME
+        self.database_path = self.directory / EXPLORATION_DB_FILENAME
         self.read_only = read_only
         self.on_update: Callable[[], None] | None = None
         if not read_only:
@@ -195,15 +228,19 @@ class ExplorationPool:
         *,
         task_revision_number: int,
         record_entry: str = "",
+        workspace_root: Path | None = None,
     ) -> str:
         """Register a new exploration node, write its Markdown files, and return its assigned ID.
 
         Called by `submit_exploration_item` when registering baseline `#0` or a candidate proposal.
+        When `exploration.code_workspace_path` is `None` and `workspace_root` is supplied, allocates
+        a matching `<workspace_root>/<id>-<name>/` directory atomically inside the same transaction.
 
         Write flow (atomic across SQLite and item files):
             BEGIN IMMEDIATE --> allocate next numeric ID (or check explicit ID uniqueness)
-                --> validate acyclic parent links --> INSERT row into `explorations`
-                --> create `<id>-<name>/` with `exploration_record.md` and `progress.md`
+                --> validate acyclic parent links --> [optional] allocate `<workspace_root>/<id>-<name>`
+                --> INSERT row into `explorations`
+                --> create `<id>-<name>/` with `record.md` and `progress.md`
                 --> COMMIT (or unwind created files via `ExitStack`) --> fire `on_update`
         """
         with self.write_transaction() as (database, undo):
@@ -220,29 +257,33 @@ class ExplorationPool:
             ).fetchone():
                 raise FileExistsError(f"Exploration {exploration_id!r} already exists.")
 
-            # Stage 2: Enforce DAG acyclicity and insert the validated row.
+            # Stage 2: Enforce DAG acyclicity, optionally allocate matching workspace, and insert row.
             validate_parent_links(
                 database, exploration_id, exploration.parent_exploration_ids
             )
-            item = exploration.model_copy(update={"exploration_id": exploration_id})
+            directory = self.item_directory(exploration_id, exploration.name)
+            updates: dict[str, object] = {"exploration_id": exploration_id}
+            if exploration.code_workspace_path is None and workspace_root is not None:
+                allocated_ws = allocate_item_workspace(workspace_root, directory.name, undo)
+                updates["code_workspace_path"] = str(allocated_ws)
+            item = exploration.model_copy(update=updates)
             item.task_revision_number = task_revision_number
             database.execute(
                 """INSERT INTO explorations
                    (exploration_id, task_revision_number, name, description, status, branch_stop_reason,
-                    cleanup_pending, parent_exploration_ids, code_workspace_path, experiment_commands,
-                    experiment_tier, prior_experiment_tiers, required_units, target_metrics,
-                    experiment_result, experiment_summary, measurements, analysis_summary,
-                    adopted_conditions)
+                    cleanup_pending, parent_exploration_ids, code_workspace_path, experiment_spec,
+                    experiment_commands, estimated_seconds, prior_stage_durations,
+                    experiment_duration_seconds, required_units, target_metrics, experiment_result,
+                    experiment_summary, measurements, analysis_summary, adopted_conditions)
                    VALUES (:exploration_id, :task_revision_number, :name, :description, :status, :branch_stop_reason,
-                           :cleanup_pending, :parent_exploration_ids, :code_workspace_path, :experiment_commands,
-                           :experiment_tier, :prior_experiment_tiers, :required_units, :target_metrics,
-                           :experiment_result, :experiment_summary, :measurements, :analysis_summary,
-                           :adopted_conditions)""",
+                           :cleanup_pending, :parent_exploration_ids, :code_workspace_path, :experiment_spec,
+                           :experiment_commands, :estimated_seconds, :prior_stage_durations,
+                           :experiment_duration_seconds, :required_units, :target_metrics, :experiment_result,
+                           :experiment_summary, :measurements, :analysis_summary, :adopted_conditions)""",
                 row_values(item),
             )
 
             # Stage 3: Materialize the item directory and initial Markdown records with LIFO rollback callbacks.
-            directory = self.item_directory(exploration_id, item.name)
             directory.mkdir(mode=0o700)
             undo.callback(directory.rmdir)
             record = directory / EXPLORATION_RECORD_FILENAME
@@ -254,6 +295,8 @@ class ExplorationPool:
 
         exploration.exploration_id = exploration_id
         exploration.task_revision_number = task_revision_number
+        if item.code_workspace_path is not None:
+            exploration.code_workspace_path = item.code_workspace_path
         return exploration_id
 
     def update(
@@ -305,21 +348,9 @@ class ExplorationPool:
                     parents[parent_id] = self.fetch_item(database, parent_id), entry
 
             # Stage 2: Persist the updated node fields in SQLite.
-            database.execute(
-                """UPDATE explorations SET name=:name, description=:description, status=:status,
-                   branch_stop_reason=:branch_stop_reason, cleanup_pending=:cleanup_pending,
-                   task_revision_number=:task_revision_number, parent_exploration_ids=:parent_exploration_ids,
-                   code_workspace_path=:code_workspace_path, experiment_commands=:experiment_commands,
-                   experiment_tier=:experiment_tier, prior_experiment_tiers=:prior_experiment_tiers,
-                   required_units=:required_units, target_metrics=:target_metrics,
-                   experiment_result=:experiment_result, experiment_summary=:experiment_summary,
-                   measurements=:measurements, analysis_summary=:analysis_summary,
-                   adopted_conditions=:adopted_conditions
-                   WHERE exploration_id=:exploration_id""",
-                row_values(updated),
-            )
+            database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
 
-            # Stage 3: Synchronize the item directory, `progress.md`, and appended `exploration_record.md` entries.
+            # Stage 3: Synchronize the item directory, `progress.md`, and appended `record.md` entries.
             previous = self.item_directory(exploration_id, item.name)
             directory = self.item_directory(exploration_id, updated.name)
             if directory != previous:
@@ -343,7 +374,7 @@ class ExplorationPool:
         return updated
 
     def append_record(self, exploration_id: str, record_entry: str) -> None:
-        """Append Markdown working notes to `exploration_record.md` under SQLite's write lock.
+        """Append Markdown working notes to `record.md` under SQLite's write lock.
 
         Called by `ExplorationSubflow`, `ExperimentSubflow`, and `CheckerAgent` to log
         review verdicts, resource grants, and stop-condition evaluations in place without
@@ -386,19 +417,19 @@ class ExplorationPool:
         self,
         exploration_id: str,
         *,
-        experiment_commands: list[str],
+        experiment_spec: str,
         record_entry: str,
         required_units: int | None = None,
         target_metrics: list[MetricTarget] | None = None,
     ) -> ExplorationItem:
-        """Archive a failed root item's `experiment_report.json` and reset its state for a command retry.
+        """Archive an item's failed `experiment_report.json` and reset its state for a measurement retry.
 
-        Called by `submit_exploration_update` when baseline `#0` revises broken experiment
-        commands before `#0` is finalized.
+        Called by `submit_exploration_update` when `#0` or an unfinalized candidate item revises
+        its `experiment_spec` or workspace setup (`action='retry_experiment'`).
 
         Write flow (atomic across SQLite and item files):
-            BEGIN IMMEDIATE --> verify root item & `not cleanup_pending` & unfinalized
-                --> clear prior `experiment_result`/`measurements`/`analysis_summary` & set `status="exploring"`
+            BEGIN IMMEDIATE --> verify `not cleanup_pending` & unfinalized
+                --> clear prior commands/estimate/report/measurements & set `status="exploring"`
                 --> rename existing `experiment_report.json` to `experiment_report.attempt-<k>.json`
                 --> rewrite `progress.md` & append `record_entry` --> COMMIT --> fire `on_update`
         """
@@ -410,14 +441,12 @@ class ExplorationPool:
                 raise ValueError(
                     f"Cannot retry finalized exploration {exploration_id!r} (status={item.status!r})."
                 )
-            if item.parent_exploration_ids:
-                raise ValueError(
-                    "Only a root baseline item without parents may retry in place; submit a child item instead."
-                )
             changes: dict[str, object] = {
                 "status": "exploring",
-                "experiment_commands": experiment_commands,
-                "experiment_tier": "full",
+                "experiment_spec": experiment_spec,
+                "experiment_commands": [],
+                "estimated_seconds": None,
+                "experiment_duration_seconds": None,
                 "experiment_result": None,
                 "experiment_summary": None,
                 "measurements": [],
@@ -431,19 +460,7 @@ class ExplorationPool:
             updated = ExplorationItem.model_validate(
                 {**item.model_dump(), **changes, "exploration_id": exploration_id}
             )
-            database.execute(
-                """UPDATE explorations SET name=:name, description=:description, status=:status,
-                   branch_stop_reason=:branch_stop_reason, cleanup_pending=:cleanup_pending,
-                   task_revision_number=:task_revision_number, parent_exploration_ids=:parent_exploration_ids,
-                   code_workspace_path=:code_workspace_path, experiment_commands=:experiment_commands,
-                   experiment_tier=:experiment_tier, prior_experiment_tiers=:prior_experiment_tiers,
-                   required_units=:required_units, target_metrics=:target_metrics,
-                   experiment_result=:experiment_result, experiment_summary=:experiment_summary,
-                   measurements=:measurements, analysis_summary=:analysis_summary,
-                   adopted_conditions=:adopted_conditions
-                   WHERE exploration_id=:exploration_id""",
-                row_values(updated),
-            )
+            database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
 
             directory = self.item_directory(exploration_id, updated.name)
             report_file = directory / EXPERIMENT_REPORT_FILENAME
@@ -468,50 +485,47 @@ class ExplorationPool:
         return updated
 
     def advance_experiment_stage(self, exploration_id: str) -> ExplorationItem:
-        """Archive a completed screening stage (`micro` or `probe`) and reopen `exploration_id` for escalation.
+        """Archive a completed stage report and reopen `exploration_id` for another in-node iteration.
 
-        Called by `ExplorationSubflow.conclude_item` when `action == "advance_experiment"` so a
-        promising candidate promotes in place (`micro -> probe -> full`) on the same lineage node
-        without paying extra direction-proposal rounds or creating duplicate DAG nodes.
+        Called by `ExplorationSubflow` when `action == "advance_experiment"` so an item can iterate
+        through multiple `explore -> experiment` cycles in place (from fast checks to parameter/code
+        refinements and full task evaluation) on the same lineage node without spawning extra nodes.
 
         Write flow (atomic across SQLite and item files):
-            BEGIN IMMEDIATE --> verify candidate item, `not cleanup_pending`, unfinalized, & non-`full` report
-                --> append `experiment_tier` to `prior_experiment_tiers` & reset active report fields
-                --> rename `experiment_report.json` to `experiment_report.stage-<k>-<tier>.json`
-                --> rewrite `progress.md` & append stage archive note to `exploration_record.md`
+            BEGIN IMMEDIATE --> verify `not cleanup_pending`, unfinalized, & completed stage report
+                --> append completed stage duration to `prior_stage_durations` & reset active report fields
+                --> rename `experiment_report.json` to `experiment_report.stage-<k>-<seconds>s.json`
+                --> rewrite `progress.md` & append stage archive note to `record.md`
                 --> COMMIT --> fire `on_update`
         """
         with self.write_transaction() as (database, undo):
             item = self.fetch_item(database, exploration_id)
             if item.cleanup_pending:
                 raise ValueError(
-                    "Confirm resource cleanup before escalating this exploration to a higher tier."
+                    "Confirm resource cleanup before advancing this exploration to a follow-up stage."
                 )
             if item.status in ("mature", "retired"):
                 raise ValueError(
-                    f"Cannot escalate finalized exploration {exploration_id!r} (status={item.status!r})."
-                )
-            if not item.parent_exploration_ids:
-                raise ValueError(
-                    "Root baseline item cannot escalate experiment tiers; use prepare_experiment_retry instead."
+                    f"Cannot advance finalized exploration {exploration_id!r} (status={item.status!r})."
                 )
             if item.experiment_result is None:
                 raise ValueError(
-                    f"Exploration {exploration_id!r} has no completed stage report to archive before escalating."
-                )
-            if item.experiment_tier == "full":
-                raise ValueError(
-                    f"Exploration {exploration_id!r} already ran at 'full' tier; conclude it instead of escalating."
+                    f"Exploration {exploration_id!r} has no completed stage report to archive before advancing."
                 )
 
-            prior_tier = item.experiment_tier
-            stage_number = len(item.prior_experiment_tiers) + 1
-            next_tier: ExperimentTier = "probe" if prior_tier == "micro" else "full"
+            stage_seconds = (
+                item.experiment_duration_seconds
+                if item.experiment_duration_seconds is not None
+                else (item.estimated_seconds or 0)
+            )
+            stage_number = len(item.prior_stage_durations) + 1
             changes: dict[str, object] = {
                 "status": "exploring",
+                "experiment_spec": None,
                 "experiment_commands": [],
-                "experiment_tier": next_tier,
-                "prior_experiment_tiers": [*item.prior_experiment_tiers, prior_tier],
+                "estimated_seconds": None,
+                "experiment_duration_seconds": None,
+                "prior_stage_durations": [*item.prior_stage_durations, stage_seconds],
                 "experiment_result": None,
                 "experiment_summary": None,
                 "measurements": [],
@@ -521,25 +535,14 @@ class ExplorationPool:
             updated = ExplorationItem.model_validate(
                 {**item.model_dump(), **changes, "exploration_id": exploration_id}
             )
-            database.execute(
-                """UPDATE explorations SET name=:name, description=:description, status=:status,
-                   branch_stop_reason=:branch_stop_reason, cleanup_pending=:cleanup_pending,
-                   task_revision_number=:task_revision_number, parent_exploration_ids=:parent_exploration_ids,
-                   code_workspace_path=:code_workspace_path, experiment_commands=:experiment_commands,
-                   experiment_tier=:experiment_tier, prior_experiment_tiers=:prior_experiment_tiers,
-                   required_units=:required_units, target_metrics=:target_metrics,
-                   experiment_result=:experiment_result, experiment_summary=:experiment_summary,
-                   measurements=:measurements, analysis_summary=:analysis_summary,
-                   adopted_conditions=:adopted_conditions
-                   WHERE exploration_id=:exploration_id""",
-                row_values(updated),
-            )
+            database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
 
             directory = self.item_directory(exploration_id, updated.name)
             report_file = directory / EXPERIMENT_REPORT_FILENAME
             archived_name: str | None = None
             if report_file.exists():
-                stem = f"experiment_report.stage-{stage_number}-{prior_tier}"
+                tag = f"{stage_seconds}s" if stage_seconds > 0 else "exploratory"
+                stem = f"experiment_report.stage-{stage_number}-{tag}"
                 archived = directory / f"{stem}.json"
                 suffix = 2
                 while archived.exists():
@@ -549,9 +552,10 @@ class ExplorationPool:
                 undo.callback(archived.rename, report_file)
                 archived_name = archived.name
 
-            archive_summary = item.experiment_summary or "Completed screening stage"
+            archive_summary = item.experiment_summary or "Completed exploratory stage"
+            duration_note = f" ({format_seconds(stage_seconds)})" if stage_seconds > 0 else ""
             archive_lines = [
-                f"\n**Archived stage {stage_number} (`{prior_tier}`) summary:** {archive_summary}"
+                f"\n**Archived stage {stage_number}{duration_note} summary:** {archive_summary}"
             ]
             if archived_name is not None:
                 archive_lines.append(f"- Archived report: `{archived_name}`")
@@ -586,7 +590,7 @@ class ExplorationPool:
         ordered_keys: list[ComparisonKey] = []
         seen: set[ComparisonKey] = set()
         for item in items:
-            if item.status == "rejected" or item.experiment_tier != "full":
+            if item.status == "rejected":
                 continue
             for target in item.target_metrics:
                 key = target.comparison_key()
@@ -611,7 +615,14 @@ class ExplorationPool:
                     "direction": direction,
                     "baseline_value": resolved.value if resolved is not None else None,
                     "baseline_source": (
-                        f"#{resolved.source.exploration_id}" if resolved is not None else None
+                        f"#{resolved.source.exploration_id}"
+                        + (
+                            " (reference)"
+                            if resolved.source.measurement.status == "reference"
+                            else ""
+                        )
+                        if resolved is not None
+                        else None
                     ),
                 }
             )
@@ -711,8 +722,8 @@ class ExplorationPool:
     def item_file(self, exploration_id: str, filename: str, *, name: str | None = None) -> Path:
         """Return the absolute path of `filename` inside `exploration_id`'s directory without following symlinks.
 
-        Used by subflows and agents to locate `exploration_update.json`,
-        `exploration_conclusion.json`, `experiment_report.json`, and `exploration_record.md`.
+        Used by subflows and agents to locate `experiment_report.json`, `record.md`,
+        and `progress.md`.
         """
         if name is None:
             name = self.get(exploration_id).name
@@ -721,7 +732,7 @@ class ExplorationPool:
     def exploration_record_path(
         self, exploration_id: str, *, name: str | None = None
     ) -> Path:
-        """Return the absolute path to `exploration_id`'s `exploration_record.md` file."""
+        """Return the absolute path to `exploration_id`'s `record.md` file."""
         return self.item_file(exploration_id, EXPLORATION_RECORD_FILENAME, name=name)
 
     @contextmanager
@@ -804,8 +815,10 @@ class ExplorationPool:
             progress_columns = {
                 "branch_stop_reason": "TEXT",
                 "cleanup_pending": "INTEGER NOT NULL DEFAULT 0",
-                "experiment_tier": "TEXT NOT NULL DEFAULT 'full'",
-                "prior_experiment_tiers": "TEXT NOT NULL DEFAULT '[]'",
+                "experiment_commands": "TEXT NOT NULL DEFAULT '[]'",
+                "estimated_seconds": "INTEGER",
+                "prior_stage_durations": "TEXT NOT NULL DEFAULT '[]'",
+                "experiment_duration_seconds": "INTEGER",
                 "required_units": "INTEGER NOT NULL DEFAULT 1",
                 "target_metrics": "TEXT NOT NULL DEFAULT '[]'",
                 "experiment_summary": "TEXT",
@@ -822,7 +835,7 @@ class ExplorationPool:
                 status TEXT NOT NULL,
                 parent_exploration_ids TEXT NOT NULL,
                 code_workspace_path TEXT,
-                experiment_commands TEXT NOT NULL,
+                experiment_spec TEXT,
                 experiment_result TEXT,
                 {progress_schema}
             )""")
@@ -906,24 +919,40 @@ def validate_parent_links(
         raise ValueError(f"Exploration {exploration_id!r} cannot be its own ancestor.")
 
 
+def format_seconds(seconds: int) -> str:
+    """Format integer seconds into a concise duration label (`45s`, `3m`, `2m 14s`, `1h 10m`)."""
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes}m" if minutes else f"{hours}h"
+    if minutes:
+        return f"{minutes}m {secs}s" if secs else f"{minutes}m"
+    return f"{secs}s"
+
+
 def progress_markdown(item: ExplorationItem) -> str:
-    """Render `item`'s human-readable `progress.md` summary placed alongside `exploration_record.md`."""
+    """Render `item`'s human-readable `progress.md` summary placed alongside `record.md`."""
     parents = ", ".join(f"#{parent}" for parent in item.parent_exploration_ids) or "None"
     checkout = f"`{item.code_workspace_path}`" if item.code_workspace_path else "Not assigned"
-    tier_line = ""
-    if item.experiment_commands or item.experiment_result or item.prior_experiment_tiers:
-        prior = (
-            f" (prior: {' -> '.join(item.prior_experiment_tiers)})"
-            if item.prior_experiment_tiers
-            else ""
-        )
-        tier_line = f"- Experiment tier: `{item.experiment_tier}`{prior}\n"
+    timing_details: list[str] = []
+    if item.estimated_seconds is not None:
+        timing_details.append(f"estimated: {format_seconds(item.estimated_seconds)}")
+    if item.experiment_duration_seconds is not None:
+        timing_details.append(f"actual: {format_seconds(item.experiment_duration_seconds)}")
+    if item.prior_stage_durations:
+        prior_labels = [format_seconds(s) for s in item.prior_stage_durations if s > 0]
+        prior_text = " -> ".join(prior_labels) if prior_labels else f"{len(item.prior_stage_durations)} stage(s)"
+        timing_details.append(f"prior stages: {prior_text}")
+    timing_line = (
+        f"- Experiment duration: {', '.join(timing_details)}\n" if timing_details else ""
+    )
     summary = f"- Experiment: {item.experiment_summary}\n" if item.experiment_summary else ""
     status = "blocked" if item.cleanup_pending else item.status
     header = (
         f"# Exploration {item.exploration_id}: {item.name}\n\n{item.description}\n\n"
         f"- Status: `{status}`\n"
-        f"- Parents: {parents}\n- Recorded checkout: {checkout}\n{tier_line}{summary}\n"
+        f"- Parents: {parents}\n- Recorded checkout: {checkout}\n{timing_line}{summary}\n"
         f"[Detailed exploration record]({EXPLORATION_RECORD_FILENAME})\n"
     )
     sections = [header]
@@ -931,6 +960,11 @@ def progress_markdown(item: ExplorationItem) -> str:
         sections.append(f"\n## Branch stop reason\n\n{item.branch_stop_reason}\n")
     if item.cleanup_pending:
         sections.append("\n## Resource cleanup\n\nThe experiment's resource cleanup has not been confirmed.\n")
+    if item.experiment_spec:
+        sections.append(f"\n## Experiment request\n\n{item.experiment_spec}\n")
+    if item.experiment_commands:
+        commands_text = "\n".join(item.experiment_commands)
+        sections.append(f"\n## Executed commands\n\n```sh\n{commands_text}\n```\n")
     if item.target_metrics and not item.measurements:
         sections.append("\n## Target metrics\n\n")
         for target in item.target_metrics:
@@ -972,9 +1006,11 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
             item.parent_exploration_ids, ensure_ascii=False
         ),
         "code_workspace_path": item.code_workspace_path,
+        "experiment_spec": item.experiment_spec,
         "experiment_commands": json.dumps(item.experiment_commands, ensure_ascii=False),
-        "experiment_tier": item.experiment_tier,
-        "prior_experiment_tiers": json.dumps(item.prior_experiment_tiers, ensure_ascii=False),
+        "estimated_seconds": item.estimated_seconds,
+        "prior_stage_durations": json.dumps(item.prior_stage_durations, ensure_ascii=False),
+        "experiment_duration_seconds": item.experiment_duration_seconds,
         "required_units": item.required_units,
         "target_metrics": json.dumps(
             [target.model_dump(mode="json") for target in item.target_metrics],
@@ -989,22 +1025,18 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
 
 
 def item_from_row(row: sqlite3.Row) -> ExplorationItem:
-    """Deserialize a SQLite `explorations` row into an `ExplorationItem`, migrating legacy single-parent entries."""
+    """Deserialize a SQLite `explorations` row into an `ExplorationItem`."""
     fields = dict(row)
     for key in (
         "parent_exploration_ids",
         "experiment_commands",
-        "prior_experiment_tiers",
+        "prior_stage_durations",
         "target_metrics",
         "measurements",
         "adopted_conditions",
     ):
         if fields.get(key) is not None:
             fields[key] = json.loads(fields[key])
-    for measurement in fields.get("measurements", []):
-        if "parent" in measurement:
-            parent = measurement.pop("parent")
-            measurement.setdefault("parents", [] if parent is None else [parent])
     if "cleanup_pending" in fields:
         fields["cleanup_pending"] = bool(fields["cleanup_pending"])
     if fields.get("required_units") is None:
@@ -1017,6 +1049,22 @@ def require_record_file(path: Path) -> None:
     path = path.absolute()
     if path.resolve(strict=True) != path or not S_ISREG(path.stat().st_mode):
         raise OSError(f"Expected a regular file at the assigned path, not a link or directory: {path}")
+
+
+def allocate_item_workspace(workspace_root: Path, directory_name: str, undo: ExitStack) -> Path:
+    """Create `<workspace_root>/<directory_name>` matching an item's `explorations/` directory."""
+    root = workspace_root.resolve()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    candidate = root / directory_name
+    suffix = 2
+    while candidate.exists() and (not candidate.is_dir() or any(candidate.iterdir())):
+        candidate = root / f"{directory_name}--{suffix}"
+        suffix += 1
+    created = not candidate.exists()
+    candidate.mkdir(mode=0o755, parents=True, exist_ok=True)
+    if created:
+        undo.callback(candidate.rmdir)
+    return candidate.resolve()
 
 
 def truncate_record(path: Path, size: int) -> None:

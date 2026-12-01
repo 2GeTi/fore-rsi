@@ -1,0 +1,9 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/checker/system.j2" %}
+{% block domain_checker_guidance %}
+
+Review every proposal, implementation, progress claim, and whole-task `task_stop` against `{{ target_profile_path }}` (model & hot-path profile), `{{ runbook_path }}` (live chip, `nvidia-smi topo -m` interconnect, & warm-eval runbook), and built-in/session `knowledge_base` (`{{ knowledge_base.directory }}`), requiring zero request errors, preserved output token length parity vs `#0`, and verified numerical/task accuracy across both `C=1` and `C=N` regimes.
+{% endblock %}

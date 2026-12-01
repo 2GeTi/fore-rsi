@@ -7,9 +7,10 @@ import asyncio
 import json
 import subprocess
 import sys
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar, Literal, Self
@@ -22,7 +23,7 @@ from fore_rsi.agent_runtimes.tool_mcp import (
     ToolMcpHost,
     create_tool_mcp,
 )
-from fore_rsi.config import AgentConfig
+from fore_rsi.config import AgentConfig, WorkflowConfig
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.terminal import (
     PaneLocation,
@@ -64,6 +65,8 @@ class AgentRuntime(ABC):
     """
 
     harness_name: ClassVar[str]
+    STARTUP_RETRY_LIMIT: ClassVar[int] = 3
+    TERMINAL_READY_TIMEOUT_MS: ClassVar[int] = 90_000
 
     def __init__(
         self,
@@ -93,7 +96,7 @@ class AgentRuntime(ABC):
         self.tool_mcp_host = tool_mcp_host
         self.tools = tuple(tools)
         self.tool_mcp = create_tool_mcp(self.tools)
-        self.harness_directory = workflow_directory / "harnesses" / self.harness_name
+        self.harness_directory = self.harness_dir(workflow_directory)
         self.pane_id: str | None = None
         self.workspace_id: str | None = None
         self.is_entry_pane = False
@@ -104,6 +107,11 @@ class AgentRuntime(ABC):
         self.failed_pane_id: str | None = None
         self.last_prompt_accepted = True
         self.closed = False
+        self.step_completed = False
+        self.step_completed_at: float | None = None
+        self.last_stream_activity_at = 0.0
+        self.last_assistant_activity_at = 0.0
+        self.step_completed_event = asyncio.Event()
 
     # -------------------------------------------------------------------------
     # Core workflow lifecycle (startup, turn dispatch, settlement, teardown)
@@ -122,20 +130,51 @@ class AgentRuntime(ABC):
         """Open this member's native conversation, launch its pane, and wait until dispatch-ready.
 
         Called by `AgentScheduler.create_agent` once a role/model slot is granted. Serialized by
-        `self.lifecycle`; refuses to run after `close()`. See `open_runtime` for the stages and
-        the rollback contract.
+        `self.lifecycle`; refuses to run after `close()`. Automated panes retry transient CLI
+        startup or readiness timeouts up to `STARTUP_RETRY_LIMIT` attempts after rolling back the
+        incomplete pane.
         """
         async with self.lifecycle:
             if self.closed:
                 raise RuntimeError("This runtime was closed and cannot start again.")
-            await self.open_runtime(
-                workspace_id,
-                initial_state=initial_state,
-                is_entry=is_entry,
-                focus_pane=focus_pane,
-                system_prompt=system_prompt,
-                fork_source=fork_source,
-            )
+            max_attempts = 1 if is_entry else self.STARTUP_RETRY_LIMIT
+            for attempt in range(1, max_attempts + 1):
+                active_fork = (
+                    None
+                    if (attempt > 1 and self.has_saved_conversation())
+                    else fork_source
+                )
+                try:
+                    await self.open_runtime(
+                        workspace_id,
+                        initial_state=initial_state,
+                        is_entry=is_entry,
+                        focus_pane=focus_pane,
+                        system_prompt=system_prompt,
+                        fork_source=active_fork,
+                    )
+                    return
+                except (
+                    subprocess.CalledProcessError,
+                    TimeoutError,
+                    OSError,
+                    RuntimeError,
+                ) as error:
+                    if (
+                        self.closed
+                        or attempt >= max_attempts
+                        or isinstance(error, (FileExistsError, TypeError, ValueError))
+                    ):
+                        raise
+                    logger.warning(
+                        "{} startup attempt {}/{} failed ({}); retrying in {:.0f}s",
+                        self.session_display_name,
+                        attempt,
+                        max_attempts,
+                        error,
+                        2.0 * attempt,
+                    )
+                    await asyncio.sleep(2.0 * attempt)
 
     async def open_runtime(
         self,
@@ -259,6 +298,90 @@ class AgentRuntime(ABC):
         backend subclass) if the turn aborts, disconnects, or stalls on an unattended prompt.
         """
         ...
+
+    def reset_step_completion(self) -> None:
+        """Clear post-submission turn-completion tracking at the start of a new workflow prompt."""
+        self.step_completed = False
+        self.step_completed_at = None
+        self.last_stream_activity_at = 0.0
+        self.last_assistant_activity_at = 0.0
+        self.step_completed_event.clear()
+
+    def record_stream_activity(self, *, assistant_output: bool = False) -> None:
+        """Record arrival of a live output or tool-progress event from the native CLI runtime."""
+        now = time.monotonic()
+        self.last_stream_activity_at = now
+        if assistant_output:
+            self.last_assistant_activity_at = now
+
+    def notify_step_completed(self) -> None:
+        """Mark that all required workflow MCP submissions for the active step have been committed."""
+        if not self.step_completed:
+            self.step_completed = True
+            self.step_completed_at = time.monotonic()
+            self.step_completed_event.set()
+
+    def has_active_foreground_work(self) -> bool:
+        """Return whether a foreground tool call is still executing inside the native CLI."""
+        return False
+
+    def latest_stream_activity(
+        self, *, started_wall: float, started_mono: float
+    ) -> tuple[float, float]:
+        """Return `(latest_any_activity, latest_transcript_or_assistant_activity)` monotonic timestamps."""
+        latest_any = self.last_stream_activity_at
+        latest_output = self.last_assistant_activity_at
+        if latest_any > 0.0:
+            return latest_any, latest_output
+        with suppress(OSError, RuntimeError, ValueError):
+            for path in self.conversation_files():
+                mtime = path.stat().st_mtime
+                if mtime >= started_wall - 1.0:
+                    mapped = started_mono + max(0.0, mtime - started_wall)
+                    latest_any = max(latest_any, mapped)
+                    if tail_has_closing_assistant_reply(path):
+                        latest_output = max(latest_output, mapped)
+        return latest_any, latest_output
+
+    async def interrupt_completed_turn(self) -> None:
+        """Settle a lingering native turn in place once its workflow step is complete and idle."""
+
+    async def settle_lingering_completed_turn(self) -> None:
+        """Interrupt an orphaned native turn in place once post-submission output goes quiescent.
+
+        Normal turns finish naturally on their own (`wait_for_settle` wins first and cancels this
+        task). When a backgrounded non-daemon child task keeps a native CLI turn open after the
+        required MCP deliverable succeeded, all foreground tool calls finished, and the model's
+        closing reply stopped streaming, calls `interrupt_completed_turn()` so the session settles
+        cleanly in place without restarting the CLI process.
+        """
+        started_wall = time.time()
+        started_mono = time.monotonic()
+        await self.step_completed_event.wait()
+        while not self.closed:
+            await asyncio.sleep(0.5)
+            completed_at = self.step_completed_at
+            if not self.step_completed or completed_at is None:
+                await self.step_completed_event.wait()
+                continue
+            if self.has_active_foreground_work():
+                continue
+            now = time.monotonic()
+            latest_any, latest_output = self.latest_stream_activity(
+                started_wall=started_wall, started_mono=started_mono
+            )
+            post_reply_quiescent = (
+                latest_output > completed_at + 0.25 and (now - latest_any) >= 4.0
+            )
+            no_reply_wedged = (now - max(completed_at, latest_any)) >= 30.0
+            if post_reply_quiescent or no_reply_wedged:
+                logger.info(
+                    "{} settling lingering native turn in place after completed step",
+                    self.session_display_name,
+                )
+                with suppress(Exception):
+                    await self.interrupt_completed_turn()
+                await asyncio.sleep(5.0)
 
     async def snapshot_fork_source(self) -> RuntimeForkSource:
         """Capture an immutable fork checkpoint while keeping this live conversation active.
@@ -546,13 +669,23 @@ class AgentRuntime(ABC):
         }
 
     @classmethod
+    def harness_dir(cls, workflow_directory: Path) -> Path:
+        """Return `<workflow>/runtime/harnesses/<harness>` owning this backend's local files."""
+        return (
+            workflow_directory
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.HARNESSES_DIR_NAME
+            / cls.harness_name
+        )
+
+    @classmethod
     def member_file_path(
         cls, workflow_directory: Path, workgroup_name: str, agent_name: str, suffix: str = "",
     ) -> Path:
-        """Return `<workflow>/harnesses/<harness>/member-<group_hex>-<agent_hex><suffix>`."""
+        """Return `<workflow>/runtime/harnesses/<harness>/member-<group_hex>-<agent_hex><suffix>`."""
         group = workgroup_name.encode().hex()
         member = agent_name.encode().hex()
-        return workflow_directory / "harnesses" / cls.harness_name / f"member-{group}-{member}{suffix}"
+        return cls.harness_dir(workflow_directory) / f"member-{group}-{member}{suffix}"
 
     def get_agent_file_path(self, suffix: str) -> Path:
         """Return a collision-free path under `self.harness_directory` for `(workgroup, agent)`.
@@ -667,10 +800,10 @@ class AgentRuntime(ABC):
         """Wait for the terminal server to confirm the native CLI in `pane` is interactive-ready.
 
         Entry panes wait without a timeout so operators can review first-run workspace-trust or
-        hook prompts at their own pace; automated panes enforce a 30-second startup deadline.
+        hook prompts at their own pace; automated panes enforce `TERMINAL_READY_TIMEOUT_MS`.
         """
         target = pane["terminal_id"]
-        timeout = [] if is_entry else ["--timeout", "30000"]
+        timeout = [] if is_entry else ["--timeout", str(self.TERMINAL_READY_TIMEOUT_MS)]
         result = await run_terminal(
             ["agent", "wait", target, "--until-ready", *timeout],
             self.terminal_session_name,
@@ -713,14 +846,23 @@ class AgentRuntime(ABC):
             self.failed_pane_id = None
 
     async def release_runtime(self, *, fast: bool) -> None:
-        """Stop the native CLI and its pane, then always unpublish this member's MCP route.
+        """Stop the native CLI, remove its closed pane, and unpublish this member's MCP route.
 
         Called by `close()` and `reconnect()` while they hold `self.lifecycle` and
-        `self.message_lock`. Clears `pane_id` / `terminal_id` only after the CLI stopped.
+        `self.message_lock`. Always removes the stopped CLI pane so exited members never linger
+        in the workspace sidebar.
         """
+        target = self.terminal_id
         try:
             await self.remove_failed_pane()
             await self.stop_agent_runtime(fast=fast)
+            if target is not None:
+                with suppress(OSError, subprocess.CalledProcessError):
+                    await run_terminal(
+                        ["pane", "remove", "--key", self.pane_key, "--terminal-id", target],
+                        self.terminal_session_name,
+                        capture_output=True,
+                    )
             self.pane_id = self.terminal_id = None
         finally:
             await self.tool_mcp_host.unpublish(self.tool_mcp)
@@ -747,3 +889,48 @@ class AgentRuntime(ABC):
             )
         finally:
             self.pane_id = self.terminal_id = None
+
+
+def tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> bool:
+    """Return True when the latest message in JSONL transcript `path` is a tool-free assistant reply."""
+    with path.open("rb") as handle:
+        size = handle.seek(0, 2)
+        offset = max(0, size - max_bytes)
+        handle.seek(offset)
+        chunk = handle.read().decode("utf-8", errors="ignore")
+    lines = chunk.splitlines()
+    if offset > 0 and lines:
+        lines = lines[1:]
+    for raw in reversed(lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
+        role = msg.get("role") or entry.get("type")
+        if role in ("user", "toolResult"):
+            return False
+        if role not in ("assistant", "agent"):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            return bool(content.strip())
+        if isinstance(content, list):
+            if any(
+                isinstance(block, dict)
+                and block.get("type") in ("tool_use", "toolCall", "server_tool_use")
+                for block in content
+            ):
+                return False
+            return any(
+                (isinstance(block, str) and block.strip())
+                or (isinstance(block, dict) and str(block.get("text") or "").strip())
+                for block in content
+            )
+        return False
+    return False

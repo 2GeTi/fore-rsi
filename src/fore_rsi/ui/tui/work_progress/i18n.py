@@ -11,6 +11,13 @@ from fore_rsi.workflow_runtimes.run_state import WorkflowState
 
 type DisplayStatus = ExplorationItemStatus | Literal["blocked"]
 
+COLOR_BLUE = "#2f6fed"
+COLOR_SKY = "#0891b2"
+COLOR_GREEN = "#16a34a"
+COLOR_AMBER = "#c27803"
+COLOR_ROSE = "#e11d48"
+COLOR_LAVENDER = "#7c3aed"
+
 ACTIVE_STATUSES: frozenset[DisplayStatus] = frozenset(
     {
         "pending_confirmation",
@@ -22,14 +29,14 @@ ACTIVE_STATUSES: frozenset[DisplayStatus] = frozenset(
 
 STATUS_STYLES: dict[DisplayStatus, tuple[str, str]] = {
     "pending_confirmation": ("Pending confirmation", "default"),
-    "approved": ("Approved", "green"),
-    "rejected": ("Rejected", "red"),
-    "exploring": ("Exploring", "blue"),
-    "queued_for_experiment": ("Queued for experiment", "yellow"),
-    "experimenting": ("Experimenting", "blue"),
-    "blocked": ("Blocked", "magenta"),
-    "retired": ("Retired", "default"),
-    "mature": ("Mature", "green"),
+    "approved": ("Approved", COLOR_GREEN),
+    "rejected": ("Rejected", COLOR_ROSE),
+    "exploring": ("Exploring", COLOR_BLUE),
+    "queued_for_experiment": ("Queued for experiment", COLOR_AMBER),
+    "experimenting": ("Experimenting", COLOR_SKY),
+    "blocked": ("Blocked", COLOR_LAVENDER),
+    "retired": ("Not adopted", "default"),
+    "mature": ("Mature", COLOR_GREEN),
 }
 
 WORKFLOW_STATUS_LABELS: dict[WorkflowState, str] = {
@@ -38,12 +45,6 @@ WORKFLOW_STATUS_LABELS: dict[WorkflowState, str] = {
     WorkflowState.FAILED: "Workflow failed",
     WorkflowState.INTERRUPTED: "Workflow interrupted",
     WorkflowState.UNKNOWN: "Workflow state unknown",
-}
-
-TIER_LABELS: dict[str, str] = {
-    "micro": "Micro",
-    "probe": "Probe",
-    "full": "Full",
 }
 
 
@@ -61,8 +62,77 @@ def translate(text: str, language: UiLanguage) -> str:
 
 ZH_TRANSLATIONS: dict[str, str] = {
     "No explorations to display": "暂无可显示的探索节点",
+    "Coordinator is parsing the task and starting the team…": "协调者正在解析任务并启动团队…",
+    "Seed team is studying the codebase and environment to register baseline #0…": (
+        "种子团队正在调研代码与实验环境并准备根基线 #0…"
+    ),
     "Overview": "概览",
+    "Goal": "优化目标",
+    "Show full goal": "展开完整目标",
+    "Collapse goal": "收起完整目标",
+    "Explorations": "探索进展",
+    "Benchmark comparison": "实测对比",
+    "{count} nodes": "共 {count} 个节点",
+    "Node": "节点",
+    "Branch": "方案",
+    "Status": "状态",
+    "Summary": "进展摘要",
+    "Adopted {conditions}": "采纳 {conditions}",
+    "control #{source}": "对照 #{source}",
+    "ref": "参考",
+    "Experiment cleanup unconfirmed": "待确认资源清理",
+    "Verify jobs stopped before reusing resources: {nodes}": (
+        "复用设备前请核实作业已停止并释放资源：{nodes}"
+    ),
+    "Workflow paused before exploration finished. Run `fore-rsi resume` to continue.": (
+        "工作流已暂停，运行 fore-rsi resume（或按 R）可继续执行。"
+    ),
+    "Cost & usage": "成本与用量",
+    "Knowledge": "知识库",
+    "Domain knowledge ({count})": "知识（{count} 篇）",
+    "Meta-knowledge ({count})": "元知识（{count} 篇）",
+    "Session": "本会话沉淀",
+    "Built-in": "内置基线",
+    "No knowledge entries yet": "暂无知识沉淀",
     "No overview report yet": "暂无概览报告",
+    "No token or experiment usage recorded yet": "暂无模型 Token 或实验算力记录",
+    "Estimated cost": "估算成本",
+    "Unpriced": "未定价",
+    "Total tokens": "总 Token",
+    "Cache hit": "缓存命中率",
+    "cache": "缓存",
+    "Active runtime": "活跃运行时长",
+    "Experiment compute": "实验算力耗时",
+    "{wall} ({units} unit-time)": "{wall}（设备单元时长 {units}）",
+    "{turns} calls · {uncached} uncached · {cached} cached · {output} out": (
+        "{turns} 次调用 · 未缓存 {uncached} · 缓存 {cached} · 输出 {output}"
+    ),
+    "{turns} calls · {uncached} uncached · {cached} cached · {write} write · {output} out": (
+        "{turns} 次调用 · 未缓存 {uncached} · 缓存读 {cached} · 缓存写 {write} · 输出 {output}"
+    ),
+    "Unpriced models": "未定价模型",
+    "{models} (set rates in ~/.config/fore-rsi/pricing.toml)": (
+        "{models}（可在 ~/.config/fore-rsi/pricing.toml 配置单价）"
+    ),
+    "By role": "按角色拆分",
+    "By model": "按模型拆分",
+    "($/1M: in/cache/out, ↑ tiered)": "（单价 $/1M：输入/缓存/输出，↑ 含长上下文阶梯）",
+    "Role": "角色",
+    "Model": "模型",
+    "Rate ($/1M)": "单价 ($/1M)",
+    "Share": "占比",
+    "Calls": "调用",
+    "Uncached in": "未缓存输入",
+    "Cache read": "缓存读取",
+    "Cache write": "缓存写入",
+    "Output": "输出",
+    "Total": "合计",
+    "Est. cost": "估算成本",
+    "Members": "成员明细",
+    "Member": "成员",
+    "Harness": "后端",
+    "{tokens} tok": "{tokens} Token",
+    "Click for cost & usage details": "点击查看成本与用量明细",
     "Proposal": "节点方案",
     "Experiments": "实验数据",
     "Watchdog report": "巡查报告",
@@ -74,18 +144,41 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Outcome": "实验结论",
     "Experiment details": "实验记录",
     "Experiment running…": "评测运行中…",
-    "Evaluation scope": "评测粒度",
-    "Screened": "已筛查",
-    "Micro": "微基准",
-    "Probe": "快速探针",
-    "Full": "完整评测",
+    "Duration": "实验耗时",
+    "estimated {duration}": "预计 {duration}",
+    "actual {duration}": "实测 {duration}",
+    "prior stages: {stages}": "前序阶段：{stages}",
+    "prior stages: {count}": "已完成 {count} 轮阶段实验",
     "Adopted conditions": "采纳工况",
     "Conclusion": "方案结论",
-    "Commands ({count})": "执行命令（{count} 条）",
-    "Parent controls ({count})": "父节点实测对照（{count} 项）",
-    "click to expand": "点击展开",
-    "click to collapse": "点击收起",
+    "Experiment request": "实验需求",
+    "Commands": "执行命令",
+    "Parent controls": "父节点实测对照",
+    "Technical record": "工程记录",
     "Measurements": "测量指标",
+    "Root baseline": "根基线待测",
+    "Baseline · {count} metrics": "根基线 · {count} 项指标",
+    "Default config OOM (see child control)": "默认参数显存不足（由子分支补测基线）",
+    "Baseline failed ({count})": "默认配置评测失败（{count}项）",
+    "Evaluation failed ({count})": "评测失败（{count}项）",
+    "Revising for retry": "修复重试实现中",
+    "{value} · {count} metrics": "{value} · 共{count}项",
+    "{value} (ref)": "{value}（筛查参考）",
+    "{arrow}{gain:+.1f}% · {value}": "{arrow}{gain:+.1f}% · {value}",
+    "{arrow}Best {gain:+.1f}% vs #0 ({count})": "{arrow}最佳 {gain:+.1f}% vs #0（{count}项）",
+    "{arrow}{gain:+.1f}% vs #0 · {metric}": "{arrow}{gain:+.1f}% vs #0 · {metric}",
+    "Measured · {count} metrics": "已实测 · {count} 项指标",
+    "Screening · {count} metrics": "快速筛查 · {count} 项指标",
+    "Evaluation failed": "评测失败",
+    "Running · est. {duration}": "评测中 · 预计 {duration}",
+    "Stage {stage} · implementing": "已完成 {stage} 轮筛查 · 实现中",
+    "Awaiting direction review": "等待方向审核",
+    "Implementing & exploring": "方案探索与实现中",
+    "Waiting in experiment queue": "排队等待评测资源",
+    "Running evaluation…": "评测运行中…",
+    "Verified & adopted": "已验证定稿",
+    "Unadopted branch": "未采纳",
+    "Published": "已发布",
     "Metric": "指标",
     "Measured value": "实测值",
     "Baseline": "基线",
@@ -118,14 +211,12 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Check that jobs stopped and resources were released.": "请核实作业是否结束、资源是否释放。",
     "No experiment result yet": "暂无实验数据",
     "External reference": "外部引用",
-    "Collapse details (D)": "收起详情（D）",
-    "Expand details (D)": "展开详情（D）",
-    "Toggle details": "收起/展开详情",
+    "Collapse details": "收起详情",
+    "Expand details": "展开详情",
     "Resume": "恢复运行",
-    "Resume (R)": "恢复运行 (R)",
     "Resume workflow execution": "恢复工作流运行",
     "Resuming workflow…": "正在恢复工作流…",
-    "Press R or message Coordinator to resume": "按 R 或给协调者发消息以恢复运行",
+    "Click Resume or message Coordinator to resume": "点击恢复运行或给协调者发消息以恢复运行",
     "Pending confirmation": "待确认",
     "Approved": "已批准",
     "Rejected": "已拒绝",
@@ -133,6 +224,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Queued for experiment": "实验排队中",
     "Experimenting": "实验中",
     "Blocked": "受阻",
-    "Retired": "已归档",
+    "Not adopted": "未采纳",
     "Mature": "已成熟",
 }

@@ -1,21 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Antigravity CLI (`agy`) runtime adapter coordinating ACP sessions and inline member panels."""
+"""Native Antigravity CLI (`agy`) runtime adapter driving visible `agy` TUI panes."""
 
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Sequence
+import time
+from collections import deque
+from collections.abc import Sequence
 from pathlib import Path
 from typing import ClassVar, Self
 from uuid import UUID, uuid4
 
-from starlette.requests import Request
-from starlette.responses import Response, StreamingResponse
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import JSONResponse, Response
 
 from fore_rsi.agent_runtimes.authentication import (
     CANCELLED_SIGN_IN,
@@ -35,37 +38,46 @@ from fore_rsi.config import AgentConfig
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.terminal import run_terminal
 
-from .acp import AgyConnection, extract_user_request, format_tool_label
+from .acp import check_auth_method, extract_user_request, format_tool_label
 from .native_fork import fork_conversation
+from .native_status import status_line_environment, status_line_settings
 
-MAX_TRANSCRIPT_HISTORY_CHARS = 512 * 1024
+PLACEHOLDER_PREFIXES = (
+    "Auto mode:",
+    "Describe your next",
+    "Ask anything",
+    "Type a message",
+)
+ANSI_DIM_COMPOSER_RE = re.compile(r">\s*(?:\x1b\[[0-9;]*[2m]|\x1b\[90m|\x1b\[38;5;24\dm)")
 
 
 class AntigravityAgentRuntime(AgentRuntime):
-    """Own one native Antigravity ACP conversation (`AgyConnection`) and its attached inline panel.
+    """Drive one visible native Antigravity CLI (`agy`) TUI session in a terminal pane.
 
-    Antigravity runs its agent loop over stdio ACP (`agy acp --stdio --process-per-session`) owned
-    directly by the workflow host, while an inline terminal client (`panel.py`) runs in the visible
-    terminal pane on the primary screen buffer and attaches to `/panel` on `self.tool_mcp` to
-    stream full history + live output and submit manual operator messages or cancellations.
+    Each member prepares an isolated `<member>.workspace/.agents/` customization tree (exposing its
+    private MCP tool server, `always_on` role rule, and `PreInvocation`/`PreToolUse`/`Stop` hooks)
+    plus a session-scoped `<member>.settings.json` status-line reporter, then launches the real
+    native `agy` TUI inside its terminal pane via `agy_launch.py`.
 
-    Conversation, fork, and turn lifecycle:
+    Startup, fork, and turn lifecycle:
         AgentRuntime.open_runtime():
-            +-- fresh / resume --> open_conversation() --> bind `mcp-name` & `AgyConnection.open()`
-                                   --> [resumed & empty buffer] `load_native_transcript()`
-            +-- fork_source    --> fork_from(seed):
-                                   close `seed.connection` (releases single-writer lock)
-                                   --> `fork_conversation()` in private PTY (`/fork`)
+            +-- fresh / resume --> open_conversation() --> stage `.workspace/.agents` & `.settings.json`
+            +-- fork_source    --> fork_from(seed) --> `fork_conversation()` in private PTY
                                    --> persist child `.id` --> open_conversation()
-            --> launch `panel.py` in pane --> `GET /panel` replays `transcript_history` + live queue
-            --> wait_for_dispatch_ready (`panel_connected`)
-        send_message(mode) --> spawn `run_prompt()` in `workflow_turns`
-            +-- "queue"        --> serialize on `ordinary_turn` lock
-            +-- "steer"        --> bypass `ordinary_turn` when locked to steer active ACP turn
-        panel_input (POST /panel) --> cancel active turn OR run `operator_turn` when idle
+            --> launch native `agy` via `agy_launch.py` (`--conversation <id>` when `.id` exists)
+            --> wait_for_terminal_ready --> wait_for_dispatch_ready (`status_ready`)
+        capture_fork_snapshot():
+            submit `/fork` in live `agy` pane --> wait for new idle `child_id`
+            --> record unlocked `parent_id` in `snapshot-*.id` & keep pane running on `child_id`
+        send_message(mode) --> enqueue on `steers` (mid-turn) or `queue` (idle-only)
+            --> `dispatch_prompts()` checks composer has no human draft --> `agent prompt`
+        POST /turn (`PreInvocation`, `PreToolUse`, `Stop`) + POST /status (`native_status.py`)
+            --> track workflow vs manual operator turns, deny unattended `ask_question`, settle turn
     """
 
-    harness_name = "agy"  # Canonical agent kind reported to the ForeRSI terminal server.
+    harness_name = "agy"
+    START_ACK_TIMEOUT_SECONDS = 60.0
+    DISPATCH_READY_TIMEOUT_SECONDS = 60.0
     fork_locks: ClassVar[dict[str, asyncio.Lock]] = {}
 
     def __init__(
@@ -78,7 +90,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
     ) -> None:
-        """Mount `/panel` routes on `self.tool_mcp` and initialize ACP and panel coordination state."""
+        """Mount `/status` and `/turn` routes on `self.tool_mcp` and initialize turn state."""
         super().__init__(
             agent_config,
             workflow_directory,
@@ -87,19 +99,32 @@ class AntigravityAgentRuntime(AgentRuntime):
             tool_mcp_host=tool_mcp_host,
             tools=tools,
         )
-        self.tool_mcp.custom_route("/panel", methods=["GET"])(self.open_panel)
-        self.tool_mcp.custom_route("/panel", methods=["POST"])(self.panel_input)
+        self.tool_mcp.custom_route("/status", methods=["POST"])(self.on_status_event)
+        self.tool_mcp.custom_route("/turn", methods=["POST"])(self.on_turn_event)
         self.server_name = ""
         self.conversation_id: str | None = None
-        self.connection: AgyConnection | None = None
-        self.transcript_history: list[str] = []
-        self.transcript_history_chars = 0
-        self.panel_output: asyncio.Queue[str | None] | None = None
-        self.panel_connected = asyncio.Event()
-        self.ordinary_turn = asyncio.Lock()
-        self.compacting = False
-        self.workflow_turns: list[asyncio.Task[None]] = []
-        self.operator_turn: asyncio.Task[None] | None = None
+        self.expected_launch_id: str | None = None
+        self.member_workspace = self.get_agent_file_path(".workspace")
+        self.settings_file = self.get_agent_file_path(".settings.json")
+        self.status_file = self.get_agent_file_path(".status.json")
+        self.id_file = self.get_agent_file_path(".id")
+        self.user_statusline_command: str | None = None
+
+        self.changed = asyncio.Condition()
+        self.queue: deque[str] = deque()
+        self.steers: deque[str] = deque()
+        self.dispatcher_task: asyncio.Task[None] | None = None
+        self.status_ready = False
+        self.agent_state = "initializing"
+        self.pending_input_count = 0
+        self.tool_confirmation_pending = False
+        self.active_turn = False
+        self.workflow_turn_active = False
+        self.awaiting_turn_start = False
+        self.awaiting_start_deadline: float | None = None
+        self.completed_step_cancelled = False
+        self.failure: str | None = None
+        self.fork_cost_baseline = 0.0
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation, authentication, and workspace trust
@@ -107,10 +132,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     @classmethod
     async def ensure_installed(cls) -> Path:
-        """Locate the `agy` launcher on `PATH` or in its user install directory, installing if absent.
-
-        Called by `sessions.host`, `AgentRuntime.start()`, `open_conversation()`, and `fork_from()`.
-        """
+        """Locate the `agy` launcher on `PATH` or in its user install directory, installing if absent."""
         windows = os.name == "nt"
         return await get_or_install_cli(
             "agy",
@@ -127,13 +149,9 @@ class AntigravityAgentRuntime(AgentRuntime):
             return False
         try:
             if os.environ.get("AGY_ADC_AUTH", "").lower() == "true":
-                return await AgyConnection.check_auth_method(
-                    executable, os.environ, method_id="agent-platform"
-                )
+                return await check_auth_method(executable, os.environ, method_id="agent-platform")
             if os.environ.get("GEMINI_API_KEY"):
-                return await AgyConnection.check_auth_method(
-                    executable, os.environ, method_id="gemini-api-key"
-                )
+                return await check_auth_method(executable, os.environ, method_id="gemini-api-key")
             return await cls.has_account_login(executable)
         except (OSError, TimeoutError, RuntimeError, SystemExit):
             return False
@@ -165,9 +183,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 +-- untrusted --> launch foreground `agy` for trust approval --> re-verify or exit
         """
         if os.environ.get("AGY_ADC_AUTH", "").lower() == "true":
-            if not await AgyConnection.check_auth_method(
-                executable, os.environ, method_id="agent-platform"
-            ):
+            if not await check_auth_method(executable, os.environ, method_id="agent-platform"):
                 gcloud = shutil.which("gcloud")
                 if gcloud is None:
                     raise SystemExit(
@@ -180,23 +196,17 @@ class AntigravityAgentRuntime(AgentRuntime):
                 )
                 if await run_interactive_login([gcloud, "auth", "application-default", "login"]) != 0:
                     raise SystemExit(CANCELLED_SIGN_IN)
-                if not await AgyConnection.check_auth_method(
-                    executable, os.environ, method_id="agent-platform"
-                ):
+                if not await check_auth_method(executable, os.environ, method_id="agent-platform"):
                     raise SystemExit(CANCELLED_SIGN_IN)
         elif os.environ.get("GEMINI_API_KEY"):
-            if not await AgyConnection.check_auth_method(
-                executable, os.environ, method_id="gemini-api-key"
-            ):
+            if not await check_auth_method(executable, os.environ, method_id="gemini-api-key"):
                 raise SystemExit("fore-rsi: Antigravity rejected GEMINI_API_KEY authentication.")
         elif not await cls.has_account_login(executable):
             if cls.configured_model_provider() == "gemini":
                 os.environ["GEMINI_API_KEY"] = await prompt_secret(
                     "Antigravity settings.json selects modelProvider='gemini'. Enter GEMINI_API_KEY: "
                 )
-                if not await AgyConnection.check_auth_method(
-                    executable, os.environ, method_id="gemini-api-key"
-                ):
+                if not await check_auth_method(executable, os.environ, method_id="gemini-api-key"):
                     raise SystemExit(CANCELLED_SIGN_IN)
             else:
                 choice = await prompt_login_choice(
@@ -213,13 +223,11 @@ class AntigravityAgentRuntime(AgentRuntime):
                         raise SystemExit(CANCELLED_SIGN_IN)
                 else:
                     os.environ["GEMINI_API_KEY"] = await prompt_secret("GEMINI_API_KEY: ")
-                    if not await AgyConnection.check_auth_method(
+                    if not await check_auth_method(
                         executable, os.environ, method_id="gemini-api-key"
                     ):
                         raise SystemExit(CANCELLED_SIGN_IN)
 
-        # Headless ACP sessions cannot display the interactive workspace-trust dialog; ensure
-        # the project directory is already trusted in `settings.json` before spawning agents.
         if not cls.is_workspace_trusted(Path.cwd()):
             print(
                 "Review workspace trust for this directory in Antigravity, "
@@ -239,75 +247,95 @@ class AntigravityAgentRuntime(AgentRuntime):
                 )
 
     # -------------------------------------------------------------------------
-    # Core member lifecycle (ACP open/fork, prompt dispatch, teardown)
+    # Core member lifecycle (workspace preparation, fork, dispatch, teardown)
     # -------------------------------------------------------------------------
 
     @staticmethod
     def agy_environment() -> dict[str, str]:
-        """Return `os.environ` with ForeRSI's default 80% auto-compaction override unless user-set."""
-        environment = dict(os.environ)
-        environment.setdefault(
-            "AGY_CLI_AUTO_COMPACT_OVERRIDE",
-            f"{AgentConfig.AUTO_COMPACT_PERCENT}%",
-        )
+        """Return clean `os.environ` with ForeRSI's token-budget auto-compaction default."""
+        environment = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("ANTIGRAVITY_")
+        }
+        compact_tokens = AgentConfig.CONTEXT_WINDOW_TOKENS * AgentConfig.AUTO_COMPACT_PERCENT // 100
+        environment.setdefault("AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens))
         return environment
 
     async def open_conversation(self) -> None:
-        """Spawn an `AgyConnection`, create or load `self.conversation_id`, and save `<member>.id`.
-
-        Called by `AgentRuntime.open_runtime()`, `fork_from()`, and `capture_fork_snapshot()`.
-        Suppresses ACP replay when `self.transcript_history` is already populated, and falls back
-        to `load_native_transcript()` when resuming or forking an existing conversation whose ACP
-        `load_session` handshake did not emit prior turns.
-        """
+        """Prepare member-scoped `.agents` customizations, reset turn state, and start dispatcher."""
         if not self.server_name:
             self.server_name = self.ensure_mcp_server_name()
-        record = self.get_agent_file_path(".id")
-        had_existing_conversation = self.conversation_id is not None or record.is_file()
-        if record.is_file():
-            self.conversation_id = str(UUID(record.read_text(encoding="utf-8").strip()))
-        suppress_load_replay = bool(self.transcript_history)
-        connection = self.connection = AgyConnection(self.display)
-        server = {"name": self.server_name, **self.tool_stdio_server()}
-        executable = await self.ensure_installed()
-        try:
-            async with asyncio.timeout(90):
-                session_id = await connection.open(
-                    executable,
-                    cwd=Path.cwd(),
-                    environment=self.agy_environment(),
-                    session_id=self.conversation_id,
-                    mcp_server=server,
-                    system_prompt=self.system_prompt_text,
-                    model=self.agent_config.model,
-                    effort=self.agent_config.effort,
-                    additional_directories=[self.workflow_directory.resolve()],
-                    suppress_load_replay=suppress_load_replay,
-                )
-        except TimeoutError as error:
-            raise RuntimeError("Timed out opening the Antigravity ACP conversation.") from error
-        self.conversation_id = str(UUID(session_id))
-        write_private_text(record, self.conversation_id + "\n")
-        if had_existing_conversation and not self.transcript_history:
-            self.load_native_transcript()
+        if self.id_file.is_file():
+            self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
+        self.expected_launch_id = self.conversation_id
+        self.status_file.unlink(missing_ok=True)
+        self.prepare_member_customizations(system_prompt=self.system_prompt_text)
+
+        async with self.changed:
+            self.status_ready = False
+            self.agent_state = "initializing"
+            self.pending_input_count = 0
+            self.tool_confirmation_pending = False
+            self.active_turn = False
+            self.workflow_turn_active = False
+            self.awaiting_turn_start = False
+            self.awaiting_start_deadline = None
+            self.completed_step_cancelled = False
+            self.failure = None
+            self.changed.notify_all()
+
+        if self.dispatcher_task is None or self.dispatcher_task.done():
+            self.dispatcher_task = asyncio.create_task(self.dispatch_prompts())
 
     async def capture_fork_snapshot(self) -> RuntimeForkSource:
-        """Fork this settled Antigravity conversation into an immutable snapshot UUID and reconnect ACP."""
-        if not self.conversation_id or self.workflow_turns or self.operator_turn is not None:
-            raise RuntimeError("Snapshotting requires an identified, settled Antigravity conversation.")
+        """Run `/fork` inside this settled native `agy` pane and return the unlocked parent UUID."""
+        async with self.changed:
+            if (
+                not self.conversation_id
+                or self.terminal_id is None
+                or self.queue
+                or self.steers
+                or self.awaiting_turn_start
+                or self.workflow_turn_active
+                or self.active_turn
+                or self.agent_state != "idle"
+            ):
+                raise RuntimeError(
+                    "Snapshotting requires an identified, settled Antigravity conversation."
+                )
+            parent_id = self.conversation_id
+
         record = self.harness_directory / f"snapshot-{uuid4().hex}.id"
-        await self.close_connection()
-        try:
-            snapshot_id = await fork_conversation(
-                await self.ensure_installed(),
-                self.conversation_id,
-                working_directory=Path.cwd(),
-                environment=self.agy_environment(),
-            )
-            write_private_text(record, snapshot_id + "\n")
-        finally:
-            await self.open_conversation()
-        return RuntimeForkSource(self.harness_name, self.workflow_directory, snapshot_id)
+        await run_terminal(
+            ["agent", "prompt", self.terminal_id, "/fork", "--require-idle"],
+            self.terminal_session_name,
+            capture_output=True,
+        )
+        deadline = time.monotonic() + 45.0
+        while True:
+            self.sync_status_from_disk()
+            async with self.changed:
+                if (
+                    self.agent_state == "idle"
+                    and self.conversation_id
+                    and self.conversation_id != parent_id
+                    and not self.active_turn
+                ):
+                    child_id = self.conversation_id
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("Timed out waiting for native Antigravity `/fork` snapshot.")
+                try:
+                    await asyncio.wait_for(self.changed.wait(), timeout=min(0.25, remaining))
+                except TimeoutError:
+                    pass
+
+        write_private_text(record, parent_id + "\n")
+        write_private_text(self.id_file, child_id + "\n")
+        self.expected_launch_id = child_id
+        return RuntimeForkSource(self.harness_name, self.workflow_directory, parent_id)
 
     @classmethod
     def has_fork_snapshot(cls, workflow_directory: Path, identifier: str) -> bool:
@@ -316,7 +344,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             expected = str(UUID(identifier))
         except ValueError:
             return False
-        agy_directory = workflow_directory / "harnesses" / cls.harness_name
+        agy_directory = cls.harness_dir(workflow_directory)
         for record in agy_directory.glob("snapshot-*.id"):
             try:
                 if str(UUID(record.read_text(encoding="utf-8").strip())) == expected:
@@ -326,14 +354,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         return False
 
     async def fork_from(self, seed: Self | RuntimeForkSource) -> None:
-        """Fork `seed`'s native Antigravity conversation in a private PTY, then open ACP.
-
-        Called by `AgentRuntime.start()` when branching from a snapshot or closed session.
-        Persisting `<member>.id` immediately before `open_conversation()` guarantees retries load
-        the allocated child rather than forking a duplicate branch.
-        """
-        record = self.get_agent_file_path(".id")
-        if record.exists():
+        """Fork `seed`'s native Antigravity conversation in a private PTY, then stage child pane."""
+        if self.id_file.exists():
             raise FileExistsError(
                 f"Antigravity member already has a conversation: {self.session_display_name}"
             )
@@ -350,21 +372,20 @@ class AntigravityAgentRuntime(AgentRuntime):
         else:
             if self.harness_directory != seed.harness_directory:
                 raise ValueError("An Antigravity fork must belong to the same workflow.")
-            if seed.conversation_id is None:
-                seed_record = seed.get_agent_file_path(".id")
-                if seed_record.is_file():
-                    seed.conversation_id = str(UUID(seed_record.read_text(encoding="utf-8").strip()))
-            if not seed.conversation_id or seed.workflow_turns or seed.operator_turn is not None:
-                raise RuntimeError("Forking requires an identified, settled Antigravity conversation.")
-            async with seed.message_lock:
-                await seed.close_connection()
+            if seed.conversation_id is None and seed.id_file.is_file():
+                seed.conversation_id = str(UUID(seed.id_file.read_text(encoding="utf-8").strip()))
+            if not seed.conversation_id or seed.terminal_id is not None:
+                raise RuntimeError("Close or snapshot the Antigravity seed before forking it.")
+            parent_id = seed.conversation_id
+            lock = self.fork_locks.setdefault(parent_id, asyncio.Lock())
+            async with lock:
                 self.conversation_id = await fork_conversation(
                     await self.ensure_installed(),
-                    seed.conversation_id,
+                    parent_id,
                     working_directory=Path.cwd(),
                     environment=self.agy_environment(),
                 )
-        write_private_text(record, self.conversation_id + "\n")
+        write_private_text(self.id_file, self.conversation_id + "\n")
         await self.open_conversation()
 
     def build_launch_command(
@@ -373,14 +394,23 @@ class AntigravityAgentRuntime(AgentRuntime):
         *,
         system_prompt: str | None = None,
     ) -> list[str]:
-        """Return the Python command launching `antigravity.panel` against `.mcp-url`."""
+        """Build the replayable command launching native `agy` inside this member's terminal pane."""
+        self.prepare_member_customizations(system_prompt=system_prompt)
+        launcher = Path(__file__).resolve().with_name("agy_launch.py")
         command = [
             sys.executable,
             "-I",
-            "-m",
-            "fore_rsi.agent_runtimes.antigravity.panel",
-            str(self.get_agent_file_path(".mcp-url")),
-            self.session_display_name,
+            "-S",
+            str(launcher),
+            str(self.id_file.resolve()),
+            str(executable),
+            "--dangerously-skip-permissions",
+            "--add-dir",
+            str(self.workflow_directory.resolve()),
+            "--add-dir",
+            str(self.member_workspace.resolve()),
+            "--settings",
+            str(self.settings_file.resolve()),
         ]
         if self.agent_config.model:
             command.extend(["--model", self.agent_config.model])
@@ -388,77 +418,176 @@ class AntigravityAgentRuntime(AgentRuntime):
             command.extend(["--effort", self.agent_config.effort])
         return command
 
+    def launch_environment(self) -> dict[str, str]:
+        """Return pane environment variables configuring compaction, status reporting, and hooks."""
+        compact_tokens = AgentConfig.CONTEXT_WINDOW_TOKENS * AgentConfig.AUTO_COMPACT_PERCENT // 100
+        environment = {
+            "AGY_CLI_AUTO_COMPACT_OVERRIDE": os.environ.get(
+                "AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens)
+            ),
+            "FORE_RSI_AGY_TURN_HOOK": str(Path(__file__).resolve().with_name("turn_events.py")),
+            **status_line_environment(
+                self.status_file,
+                id_file=self.id_file,
+                mcp_address_file=self.get_agent_file_path(".mcp-url"),
+                user_statusline=self.user_statusline_command,
+            ),
+        }
+        return environment
+
     async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:
-        """Wait up to 30 seconds for `panel.py` to connect to `GET /panel` before first dispatch."""
-        async with asyncio.timeout(30):
-            await self.panel_connected.wait()
+        """Wait up to `DISPATCH_READY_TIMEOUT_SECONDS` for `agy` to confirm `idle` readiness."""
+        deadline = time.monotonic() + self.DISPATCH_READY_TIMEOUT_SECONDS
+        while True:
+            self.sync_status_from_disk()
+            async with self.changed:
+                if self.failure is not None:
+                    raise RuntimeError(self.failure)
+                if self.status_ready:
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(
+                        "Antigravity TUI did not report idle readiness within 30 seconds."
+                    )
+                try:
+                    await asyncio.wait_for(self.changed.wait(), timeout=min(0.25, remaining))
+                except TimeoutError:
+                    pass
 
     async def wait_for_operator_turn(self) -> None:
-        """Wait for any running human-submitted panel turn to finish before arming workflow tools."""
-        while self.operator_turn is not None:
-            await asyncio.wait([self.operator_turn])
+        """Wait for any running manual operator turn to settle before arming workflow step tools."""
+        async with self.changed:
+            while not self.closed and not self.workflow_turn_active and (
+                self.active_turn
+                or self.agent_state in {"working", "tool_use", "reviewing"}
+                or self.pending_input_count > 0
+            ):
+                await self.changed.wait()
 
     async def send_message(
         self,
         message: str,
         mode: MessageDeliveryMode = "queue",
     ) -> None:
-        """Schedule `run_prompt` on `self.workflow_turns` for `"queue"` or `"steer"` delivery.
-
-        Called by `BaseAgent.send_message`. Requires both an open ACP connection and an attached
-        member panel so live streaming output is visible in the workspace.
-        """
-        if (
-            self.connection is None
-            or not self.connection.is_running()
-            or not self.panel_connected.is_set()
-        ):
-            raise RuntimeError("Antigravity workflow dispatch requires a connected ACP member.")
+        """Enqueue `message` for `"queue"` (idle-only) or `"steer"` (mid-turn) native delivery."""
         if mode not in ("queue", "steer") or not message.strip():
             raise ValueError("Expected a nonempty queue or steer message.")
-        self.workflow_turns.append(
-            asyncio.create_task(self.run_prompt(message, steer=mode == "steer"))
-        )
+        if mode == "queue":
+            self.last_prompt_accepted = False
+        async with self.changed:
+            if self.closed or self.terminal_id is None or not self.status_ready:
+                raise RuntimeError("Antigravity workflow dispatch requires a live TUI member.")
+            (self.steers if mode == "steer" else self.queue).append(message)
+            self.changed.notify_all()
 
     async def wait_for_settle(self) -> None:
-        """Await every task in `self.workflow_turns`, including steers added while waiting."""
-        if not self.workflow_turns:
-            raise RuntimeError("Submit an Antigravity prompt before waiting for its result.")
-        while self.workflow_turns:
-            task = self.workflow_turns[0]
-            try:
-                await asyncio.shield(task)
-            finally:
-                if task.done() and task in self.workflow_turns:
-                    self.workflow_turns.remove(task)
+        """Wait until all queued/steered workflow prompts have started and settled cleanly."""
+        while True:
+            self.sync_status_from_disk()
+            async with self.changed:
+                if self.failure is not None:
+                    failure, self.failure = self.failure, None
+                    raise RuntimeError(failure)
+                if self.closed or self.terminal_id is None:
+                    raise RuntimeError("Antigravity member closed before settling its turn.")
+                if (
+                    not self.steers
+                    and not self.queue
+                    and not self.awaiting_turn_start
+                    and not self.workflow_turn_active
+                    and not self.active_turn
+                    and self.agent_state == "idle"
+                    and self.pending_input_count == 0
+                ):
+                    return
+                if self.awaiting_turn_start and self.awaiting_start_deadline is not None:
+                    remaining = self.awaiting_start_deadline - time.monotonic()
+                    if remaining <= 0:
+                        self.awaiting_turn_start = False
+                        self.awaiting_start_deadline = None
+                        self.workflow_turn_active = False
+                        self.changed.notify_all()
+                        raise RuntimeError(
+                            "Antigravity did not start the workflow turn within "
+                            f"{self.START_ACK_TIMEOUT_SECONDS:.0f}s."
+                        )
+                    timeout = min(0.5, remaining)
+                else:
+                    timeout = 1.0
+                try:
+                    await asyncio.wait_for(self.changed.wait(), timeout=timeout)
+                except TimeoutError:
+                    pass
+
+    def has_active_foreground_work(self) -> bool:
+        """Return whether native `agy` is currently executing a foreground tool call."""
+        return self.agent_state == "tool_use"
+
+    async def interrupt_completed_turn(self) -> None:
+        """Send `esc` to settle an idle lingering post-submission `agy` turn in place."""
+        async with self.changed:
+            if (
+                self.terminal_id is None
+                or not self.workflow_turn_active
+                or self.awaiting_turn_start
+                or self.steers
+                or self.agent_state == "tool_use"
+            ):
+                return
+            self.completed_step_cancelled = True
+            target = self.terminal_id
+        await run_terminal(
+            ["agent", "send-keys", target, "esc"],
+            self.terminal_session_name,
+            capture_output=True,
+        )
 
     async def stop_agent_runtime(self, *, fast: bool = False) -> None:
-        """Send EOF to the member panel, close `self.connection`, and wait for pane exit."""
+        """Cancel pending dispatch, exit native `agy` via `esc` + `ctrl+d ctrl+d`, and wait."""
+        dispatcher, self.dispatcher_task = self.dispatcher_task, None
+        if dispatcher is not None:
+            dispatcher.cancel()
+            await asyncio.gather(dispatcher, return_exceptions=True)
+
+        async with self.changed:
+            self.status_ready = False
+            self.queue.clear()
+            self.steers.clear()
+            self.awaiting_turn_start = False
+            self.awaiting_start_deadline = None
+            self.active_turn = False
+            self.workflow_turn_active = False
+            self.failure = None
+            self.changed.notify_all()
+
+        agent = await self.get_agent()
+        if agent is None:
+            return
+        target = str(agent["terminal_id"])
+        await run_terminal(
+            ["agent", "send-keys", target, "esc", "ctrl+d", "ctrl+d"],
+            self.terminal_session_name,
+            capture_output=True,
+        )
+        timeout_ms = "1500" if fast else "30000"
         try:
-            queue, self.panel_output = self.panel_output, None
-            self.panel_connected.clear()
-            if queue is not None:
-                queue.put_nowait(None)
-        finally:
-            await self.close_connection()
-        if self.terminal_id is not None:
-            timeout_ms = "1500" if fast else "30000"
+            await run_terminal(
+                ["agent", "wait", target, "--until-stopped", "--timeout", timeout_ms],
+                self.terminal_session_name,
+                capture_output=True,
+            )
+        except subprocess.CalledProcessError:
+            if not fast:
+                raise
             try:
                 await run_terminal(
-                    [
-                        "agent",
-                        "wait",
-                        self.terminal_id,
-                        "--until-stopped",
-                        "--timeout",
-                        timeout_ms,
-                    ],
+                    ["pane", "remove", "--key", self.pane_key, "--terminal-id", target],
                     self.terminal_session_name,
                     capture_output=True,
                 )
             except subprocess.CalledProcessError:
-                if not fast:
-                    raise
+                pass
 
     @classmethod
     def has_saved_member(
@@ -468,16 +597,16 @@ class AntigravityAgentRuntime(AgentRuntime):
         return cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".id").is_file()
 
     async def is_healthy(self) -> bool:
-        """Return whether the ACP subprocess, panel stream, and terminal pane are live."""
-        return (
-            self.connection is not None
-            and self.connection.is_running()
-            and self.panel_connected.is_set()
-            and await super().is_healthy()
-        )
+        """Return whether the native `agy` terminal pane is live and reported ready."""
+        return self.status_ready and await super().is_healthy()
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return native `transcript.jsonl` files for this member's bound `conversation_id`."""
+        if self.conversation_id is None and self.id_file.is_file():
+            try:
+                self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
+            except (OSError, ValueError):
+                pass
         if self.conversation_id is None:
             return ()
         native_root = Path.home() / ".gemini"
@@ -498,170 +627,401 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     @classmethod
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
-        """Delete `.pb` conversation blobs and `brain/<uuid>` directories owned by this workflow.
-
-        Called by `WorkflowRunner.delete_workflow_session` on `fore-rsi delete`.
-        """
-        agy_directory = workflow_directory / "harnesses" / cls.harness_name
+        """Delete `.pb` conversation blobs and `brain/<uuid>` directories owned by this workflow."""
+        agy_directory = cls.harness_dir(workflow_directory)
         native_root = Path.home() / ".gemini"
         for record in (*agy_directory.glob("member-*.id"), *agy_directory.glob("snapshot-*.id")):
-            session_id = str(UUID(record.read_text(encoding="utf-8").strip()))
+            try:
+                session_id = str(UUID(record.read_text(encoding="utf-8").strip()))
+            except (OSError, ValueError):
+                continue
             for store in ("antigravity-cli", "antigravity"):
                 store_root = native_root / store
                 (store_root / "conversations" / f"{session_id}.pb").unlink(missing_ok=True)
                 shutil.rmtree(store_root / "brain" / session_id, ignore_errors=True)
 
     # -------------------------------------------------------------------------
-    # Panel HTTP routes (`/panel`), prompt serialization, and auth helpers
+    # Private prompt dispatcher, `/status` & `/turn` routes, and config helpers
     # -------------------------------------------------------------------------
 
-    async def open_panel(self, request: Request) -> Response:
-        """Stream buffered history + live NDJSON transcript chunks to `panel.py` (`GET /panel`).
-
-        Snapshots `self.transcript_history` synchronously before binding `self.panel_output` so no
-        concurrent `display()` chunk can be dropped or duplicated between initial history and live
-        streaming. Terminates cleanly when `None` is enqueued and clears panel state in `finally`
-        only if this `queue` is still the active stream.
-        """
-        if (
-            self.connection is None
-            or not self.connection.is_running()
-            or self.panel_output is not None
-        ):
-            return Response(status_code=409)
-        queue: asyncio.Queue[str | None] = asyncio.Queue()
-        initial = "".join(self.transcript_history)
-        self.panel_output = queue
-        self.panel_connected.set()
-
-        headers: dict[str, str] = {}
-        if self.agent_config.model and self.agent_config.model.isascii():
-            headers["x-fore-rsi-model"] = self.agent_config.model
-        if self.agent_config.effort and self.agent_config.effort.isascii():
-            headers["x-fore-rsi-effort"] = self.agent_config.effort
-
-        async def events() -> AsyncIterator[str]:
-            try:
-                yield json.dumps(initial) + "\n"
-                while True:
-                    text = await queue.get()
-                    yield json.dumps(text) + "\n"
-                    if text is None:
-                        return
-            finally:
-                if self.panel_output is queue:
-                    self.panel_output = None
-                    self.panel_connected.clear()
-
-        return StreamingResponse(events(), media_type="application/x-ndjson", headers=headers)
-
-    async def panel_input(self, request: Request) -> Response:
-        """Handle operator message submissions or turn cancellations from `panel.py` (`POST /panel`)."""
-        if self.connection is None or not self.panel_connected.is_set():
-            return Response("This conversation is not accepting input.", status_code=409)
-        data = await request.json()
-        if data.get("cancel") is True:
-            await self.connection.cancel()
-            return Response(status_code=204)
-        message = data.get("message")
-        if not isinstance(message, str) or not message.strip():
-            return Response("Expected a nonempty message.", status_code=400)
-        if self.workflow_turns or self.operator_turn is not None:
-            return Response(
-                "A turn is running. Send after it finishes, or interrupt it first.",
-                status_code=409,
-            )
-        self.operator_turn = asyncio.create_task(self.run_prompt(message, steer=False))
-        self.operator_turn.add_done_callback(self.operator_finished)
-        return Response(status_code=202)
-
-    def operator_finished(self, task: asyncio.Task[None]) -> None:
-        """Clear `self.operator_turn` and render any manual-turn error in the member's panel."""
-        self.operator_turn = None
-        if not task.cancelled() and (error := task.exception()) is not None:
-            self.display(f"\n{error}\n")
-
-    async def run_prompt(self, message: str, *, steer: bool) -> None:
-        """Echo `message` to the panel and dispatch it over `self.connection`.
-
-        Ordinary prompts serialize on `self.ordinary_turn`; when `steer=True` and a model turn is
-        already holding `ordinary_turn` (outside post-turn compaction), dispatches concurrently so
-        ACP injects the steer into the active turn.
-        """
-        connection = self.connection
-        if connection is None:
-            raise RuntimeError("No Antigravity ACP session is running.")
-        if steer and self.ordinary_turn.locked() and not self.compacting:
-            self.display(f"\n> {message}\n")
-            await connection.prompt(message)
-        else:
-            async with self.ordinary_turn:
-                self.display(f"\n> {message}\n")
-                await connection.prompt(message)
-                if "AGY_CLI_AUTO_COMPACT_OVERRIDE" not in os.environ:
-                    self.compacting = True
-                    try:
-                        await connection.compact_if_needed(
-                            context_window_tokens=AgentConfig.CONTEXT_WINDOW_TOKENS,
-                            auto_compact_percent=AgentConfig.AUTO_COMPACT_PERCENT,
+    async def dispatch_prompts(self) -> None:
+        """Deliver queued and mid-turn steering prompts to native `agy` via `fore-rsi-terminal`."""
+        while not self.closed:
+            async with self.changed:
+                await self.changed.wait_for(
+                    lambda: (
+                        self.closed
+                        or (
+                            self.status_ready
+                            and self.terminal_id is not None
+                            and not self.awaiting_turn_start
+                            and (
+                                bool(self.steers)
+                                or (
+                                    bool(self.queue)
+                                    and not self.workflow_turn_active
+                                    and not self.active_turn
+                                    and self.agent_state == "idle"
+                                    and self.pending_input_count == 0
+                                )
+                            )
                         )
-                    finally:
-                        self.compacting = False
+                    )
+                )
+                if self.closed or self.terminal_id is None:
+                    return
+                target = self.terminal_id
+                in_turn_steer = bool(self.steers) and (
+                    self.workflow_turn_active or self.active_turn or self.agent_state != "idle"
+                )
 
-    def display(self, text: str) -> None:
-        """Append `text` to bounded `transcript_history` and stream it to `panel_output` if live."""
-        if not text:
-            return
-        if len(text) >= MAX_TRANSCRIPT_HISTORY_CHARS:
-            text = text[-MAX_TRANSCRIPT_HISTORY_CHARS:]
-            self.transcript_history.clear()
-            self.transcript_history_chars = 0
-        self.transcript_history.append(text)
-        self.transcript_history_chars += len(text)
-        while (
-            len(self.transcript_history) > 1
-            and self.transcript_history_chars > MAX_TRANSCRIPT_HISTORY_CHARS
-        ):
-            removed = self.transcript_history.pop(0)
-            self.transcript_history_chars -= len(removed)
-        if self.panel_output is not None:
-            self.panel_output.put_nowait(text)
+            if in_turn_steer:
+                async with self.changed:
+                    if not self.steers:
+                        continue
+                    prompt_text = sanitize_composer_prompt(self.steers.popleft())
+                    if not self.workflow_turn_active:
+                        self.workflow_turn_active = True
+                        self.awaiting_turn_start = True
+                        self.awaiting_start_deadline = (
+                            time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
+                        )
+                    self.changed.notify_all()
+                try:
+                    await run_terminal(
+                        ["agent", "prompt", target, prompt_text],
+                        self.terminal_session_name,
+                        capture_output=True,
+                    )
+                except (OSError, subprocess.CalledProcessError) as error:
+                    async with self.changed:
+                        self.failure = f"Failed to steer Antigravity turn: {error}"
+                        self.awaiting_turn_start = False
+                        self.workflow_turn_active = False
+                        self.changed.notify_all()
+                continue
 
-    def load_native_transcript(self) -> None:
-        """Seed `self.transcript_history` from Antigravity's on-disk `transcript.jsonl` log.
+            if await self.has_operator_composer_draft(target):
+                await asyncio.sleep(0.4)
+                continue
 
-        Called by `open_conversation()` when resuming or forking an existing conversation if ACP
-        `load_session` did not replay prior messages.
-        """
-        if self.conversation_id is None:
-            return
-        if text := format_native_transcript(self.conversation_id, server_name=self.server_name):
-            self.display(text)
+            async with self.changed:
+                if (
+                    self.closed
+                    or self.awaiting_turn_start
+                    or self.workflow_turn_active
+                    or self.active_turn
+                    or self.agent_state != "idle"
+                    or self.pending_input_count > 0
+                ):
+                    continue
+                source_queue = self.steers if self.steers else self.queue
+                if not source_queue:
+                    continue
+                raw_message = source_queue.popleft()
+                prompt_text = sanitize_composer_prompt(raw_message)
+                self.completed_step_cancelled = False
+                self.workflow_turn_active = True
+                self.awaiting_turn_start = True
+                self.awaiting_start_deadline = time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
+                self.changed.notify_all()
 
-    async def close_connection(self) -> None:
-        """Close `self.connection` and cancel/reap all in-flight `workflow_turns` and `operator_turn`."""
-        connection, self.connection = self.connection, None
-        if connection is None:
+            try:
+                await run_terminal(
+                    ["agent", "prompt", target, prompt_text, "--require-idle"],
+                    self.terminal_session_name,
+                    capture_output=True,
+                )
+            except subprocess.CalledProcessError as error:
+                combined = f"{error.stdout or ''}\n{error.stderr or ''}"
+                async with self.changed:
+                    self.awaiting_turn_start = False
+                    self.awaiting_start_deadline = None
+                    self.workflow_turn_active = False
+                    if "agent_busy" in combined:
+                        # An operator turn started right before submission; yield and retry cleanly.
+                        self.queue.appendleft(raw_message)
+                        self.changed.notify_all()
+                    else:
+                        self.failure = (
+                            f"Failed to submit prompt to Antigravity: {combined.strip() or error}"
+                        )
+                        self.changed.notify_all()
+                if "agent_busy" in combined:
+                    await asyncio.sleep(0.25)
+            except OSError as error:
+                async with self.changed:
+                    self.awaiting_turn_start = False
+                    self.awaiting_start_deadline = None
+                    self.workflow_turn_active = False
+                    self.failure = f"Failed to submit prompt to Antigravity: {error}"
+                    self.changed.notify_all()
+
+    async def has_operator_composer_draft(self, target: str) -> bool:
+        """Return `True` if a human operator has unsubmitted text in `agy`'s `>` composer."""
+        if not self.is_entry_pane:
+            return False
+        try:
+            result = await run_terminal(
+                ["agent", "read", target, "--source", "visible", "--lines", "14", "--ansi"],
+                self.terminal_session_name,
+                capture_output=True,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            return False
+        raw_lines = (result.stdout or "").splitlines()
+        ansi_strip = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+        plain_lines = [ansi_strip.sub("", line).strip() for line in raw_lines]
+        for idx in range(len(plain_lines) - 1, 1, -1):
+            if plain_lines[idx] and set(plain_lines[idx]) == {"─"}:
+                if set(plain_lines[idx - 2]) != {"─"} or not plain_lines[idx - 1].startswith(">"):
+                    return False
+                draft = plain_lines[idx - 1][1:].strip()
+                if not draft or draft.startswith(PLACEHOLDER_PREFIXES):
+                    return False
+                return not bool(ANSI_DIM_COMPOSER_RE.search(raw_lines[idx - 1]))
+        return False
+
+    async def on_status_event(self, request: Request) -> Response:
+        """Ingest a live status-line snapshot posted by `native_status.py` (`POST /status`)."""
+        try:
+            snapshot = await request.json()
+        except (ClientDisconnect, ValueError):
+            return Response(status_code=204)
+        if isinstance(snapshot, dict):
+            async with self.changed:
+                self.apply_status_snapshot(snapshot)
+                self.changed.notify_all()
+        return Response(status_code=204)
+
+    def sync_status_from_disk(self) -> None:
+        """Read `<member>.status.json` so readiness/settle checks never miss an early startup frame."""
+        if not self.status_file.is_file():
             return
         try:
-            await connection.close()
-        finally:
-            tasks = [
-                *self.workflow_turns,
-                *([self.operator_turn] if self.operator_turn is not None else []),
-            ]
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            self.workflow_turns.clear()
+            snapshot = json.loads(self.status_file.read_bytes())
+        except (OSError, json.JSONDecodeError):
+            return
+        if isinstance(snapshot, dict):
+            self.apply_status_snapshot(snapshot)
+
+    def apply_status_snapshot(self, snapshot: dict[str, object]) -> None:
+        """Reconcile `snapshot` from `native_status.py` into member readiness, turn, and cost state."""
+        reported_id = str(snapshot.get("conversation_id") or "").strip()
+        if reported_id:
+            try:
+                normalized_id = str(UUID(reported_id))
+            except ValueError:
+                normalized_id = ""
+            if normalized_id and normalized_id != self.conversation_id:
+                self.conversation_id = normalized_id
+                write_private_text(self.id_file, normalized_id + "\n")
+
+        new_state = str(snapshot.get("agent_state") or "").strip()
+        if not new_state:
+            return
+        prior_state = self.agent_state
+        self.agent_state = new_state
+        self.pending_input_count = int(snapshot.get("pending_input_count", 0) or 0)
+        self.tool_confirmation_pending = bool(snapshot.get("tool_confirmation_pending", False))
+
+        cost_val = snapshot.get("cost_usd")
+        if isinstance(cost_val, int | float) and cost_val > 0:
+            self.record_status_cost(float(cost_val))
+
+        if new_state == "idle" and (
+            self.expected_launch_id is None or self.conversation_id == self.expected_launch_id
+        ):
+            self.status_ready = True
+
+        if new_state in {"working", "tool_use", "reviewing"}:
+            self.record_stream_activity(assistant_output=(new_state == "working"))
+            if self.awaiting_turn_start:
+                self.awaiting_turn_start = False
+                self.awaiting_start_deadline = None
+                self.last_prompt_accepted = True
+        elif new_state == "idle" and prior_state in {"working", "tool_use", "reviewing"}:
+            # Handle slash commands or fast turns that settle back to `idle` without a `Stop` hook.
+            if not self.awaiting_turn_start and self.pending_input_count == 0:
+                self.active_turn = False
+                if self.workflow_turn_active and not self.steers:
+                    self.workflow_turn_active = False
+                    self.completed_step_cancelled = False
+        elif new_state == "error" and self.workflow_turn_active:
+            self.failure = "Antigravity reported an execution error during the workflow turn."
+            self.awaiting_turn_start = False
+            self.awaiting_start_deadline = None
+            self.active_turn = False
+            self.workflow_turn_active = False
+
+        if self.tool_confirmation_pending and self.workflow_turn_active and not self.is_entry_pane:
+            self.failure = (
+                "Antigravity paused on an interactive tool confirmation during an unattended step."
+            )
+            self.awaiting_turn_start = False
+            self.awaiting_start_deadline = None
+            self.active_turn = False
+            self.workflow_turn_active = False
+
+    async def on_turn_event(self, request: Request) -> Response:
+        """Process `PreInvocation`, `PreToolUse`, and `Stop` hook payloads (`POST /turn`)."""
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            return JSONResponse({})
+        event_name = str(payload.get("hookEventName") or "")
+        reported_id = str(payload.get("conversationId") or "").strip()
+
+        async with self.changed:
+            if reported_id:
+                try:
+                    normalized = str(UUID(reported_id))
+                except ValueError:
+                    normalized = ""
+                if normalized and normalized != self.conversation_id:
+                    self.conversation_id = normalized
+                    write_private_text(self.id_file, normalized + "\n")
+
+            if event_name == "PreInvocation":
+                self.active_turn = True
+                self.record_stream_activity(assistant_output=False)
+                if self.awaiting_turn_start:
+                    self.awaiting_turn_start = False
+                    self.awaiting_start_deadline = None
+                    self.last_prompt_accepted = True
+                self.changed.notify_all()
+                return JSONResponse({})
+
+            if event_name == "PreToolUse":
+                tool_call = payload.get("toolCall")
+                tool_name = (
+                    str(tool_call.get("name") or "") if isinstance(tool_call, dict) else ""
+                )
+                self.record_stream_activity(assistant_output=False)
+                if self.server_name and tool_name.startswith(
+                    (
+                        f"mcp_{self.server_name}_",
+                        f"mcp__{self.server_name}__",
+                        f"{self.server_name}:",
+                        f"{self.server_name}/",
+                    )
+                ):
+                    return JSONResponse({"decision": "allow"})
+                if self.workflow_turn_active and tool_name in {
+                    "ask_question",
+                    "ask_user",
+                    "ask_user_question",
+                }:
+                    return JSONResponse(
+                        {
+                            "decision": "deny",
+                            "reason": (
+                                "Interactive question forms are unavailable during automated "
+                                "workflow turns; proceed autonomously or use team tools."
+                            ),
+                        }
+                    )
+                return JSONResponse({"decision": "allow"})
+
+            if event_name == "Stop":
+                reason = str(payload.get("terminationReason") or "")
+                error_detail = str(payload.get("error") or "").strip()
+                self.active_turn = False
+                self.record_stream_activity(assistant_output=True)
+                if self.workflow_turn_active and not self.steers and self.pending_input_count == 0:
+                    accepted = reason in {"", "NO_TOOL_CALL", "INJECTED_RESPONSE"} or (
+                        self.completed_step_cancelled and reason == "USER_CANCELED"
+                    )
+                    if not accepted:
+                        self.failure = error_detail or f"Antigravity turn ended: {reason}."
+                    self.workflow_turn_active = False
+                    self.completed_step_cancelled = False
+                self.changed.notify_all()
+                return JSONResponse({})
+
+        return JSONResponse({})
+
+    def prepare_member_customizations(self, *, system_prompt: str | None) -> None:
+        """Materialize member-private `.agents/` files (`mcp_config.json`, rules, `hooks.json`) and settings."""
+        if not self.server_name:
+            self.server_name = self.ensure_mcp_server_name()
+        agents_root = self.member_workspace / ".agents"
+        agents_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        mcp_path = agents_root / "mcp_config.json"
+        if self.tools:
+            write_private_text(
+                mcp_path,
+                json.dumps(
+                    {"mcpServers": {self.server_name: self.tool_stdio_server()}},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+            )
+        else:
+            mcp_path.unlink(missing_ok=True)
+
+        effective_prompt = system_prompt if system_prompt is not None else self.system_prompt_text
+        rule_path = agents_root / "rules" / "fore-rsi-role.md"
+        if effective_prompt:
+            write_private_text(
+                rule_path,
+                f"---\ntrigger: always_on\n---\n\n{effective_prompt.strip()}\n",
+            )
+        else:
+            rule_path.unlink(missing_ok=True)
+
+        hook_command = (
+            '@"%FORE_RSI_AGY_PYTHON%" -I -S "%FORE_RSI_AGY_TURN_HOOK%"'
+            if os.name == "nt"
+            else 'exec "$FORE_RSI_AGY_PYTHON" -I -S "$FORE_RSI_AGY_TURN_HOOK"'
+        )
+        matcher = (
+            f"ask_question|ask_user|ask_user_question|mcp_{self.server_name}_.*|mcp__{self.server_name}__.*"
+        )
+        hooks_config = {
+            "fore-rsi": {
+                "PreInvocation": [{"type": "command", "command": hook_command, "timeout": 15}],
+                "PreToolUse": [
+                    {
+                        "matcher": matcher,
+                        "hooks": [{"type": "command", "command": hook_command, "timeout": 15}],
+                    }
+                ],
+                "Stop": [{"type": "command", "command": hook_command, "timeout": 15}],
+            }
+        }
+        write_private_text(agents_root / "hooks.json", json.dumps(hooks_config, indent=2) + "\n")
+
+        user_sl_cmd, user_stack_default = self.read_user_statusline_config()
+        self.user_statusline_command = user_sl_cmd
+        stack_default = user_stack_default if user_sl_cmd else True
+        settings: dict[str, object] = status_line_settings(stack_with_default=stack_default) | {
+            "editorMode": "default",
+            "artifactReviewPolicy": "always-proceed",
+            "queuedMessages": "send-immediately",
+            "allowNonWorkspaceAccess": True,
+        }
+        if (
+            os.environ.get("GEMINI_API_KEY")
+            and os.environ.get("AGY_ADC_AUTH", "").lower() != "true"
+        ):
+            settings["modelProvider"] = "gemini"
+        write_private_text(self.settings_file, json.dumps(settings, ensure_ascii=False) + "\n")
+
+    def record_status_cost(self, total_usd: float) -> None:
+        """Persist cumulative USD cost reported by `agy`'s status line to `<member>.cost.json`."""
+        incremental = max(0.0, total_usd - self.fork_cost_baseline)
+        if incremental <= 0:
+            return
+        cost_path = self.get_agent_file_path(".cost.json")
+        write_private_text(
+            cost_path,
+            json.dumps({"amount": round(incremental, 6), "currency": "USD"}) + "\n",
+        )
 
     def ensure_mcp_server_name(self) -> str:
-        """Allocate or read one compact workflow-wide MCP server identifier (`frsi_<6hex>`).
-
-        Gemini / Antigravity caps declared function names (`mcp_<server>_<tool>`) at 64 characters;
-        keeping `<server>` to 11 characters leaves 48 characters for workflow tool names while
-        still scoping auto-approval in `AgyConnection.request_permission` to this workflow.
-        """
+        """Allocate or read one compact workflow-wide MCP server identifier (`frsi_<6hex>`)."""
         name_file = self.harness_directory / "mcp-name"
         if name_file.is_file():
             existing = name_file.read_text(encoding="utf-8").strip()
@@ -674,6 +1034,23 @@ class AntigravityAgentRuntime(AgentRuntime):
         name = f"frsi_{uuid4().hex[:6]}"
         write_private_text(name_file, name + "\n")
         return name
+
+    @staticmethod
+    def read_user_statusline_config() -> tuple[str | None, bool]:
+        """Return `(command, stack_with_default)` if user configured an active `statusLine` in `settings.json`."""
+        settings_path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+        if not settings_path.is_file():
+            return None, False
+        try:
+            raw = json.loads(settings_path.read_bytes()).get("statusLine")
+        except (OSError, json.JSONDecodeError):
+            return None, False
+        if not isinstance(raw, dict) or raw.get("enabled", True) is False:
+            return None, False
+        command = raw.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return None, False
+        return command.strip(), bool(raw.get("stack_with_default", False))
 
     @classmethod
     async def has_account_login(cls, executable: Path) -> bool:
@@ -700,12 +1077,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     @staticmethod
     def is_workspace_trusted(working_directory: Path) -> bool:
-        """Return whether `working_directory` itself is listed in `trustedWorkspaces` in `settings.json`.
-
-        Antigravity's TUI (`agy --conversation` used during `/fork`) gates startup on exact folder
-        membership in `trustedWorkspaces`; `allowNonWorkspaceAccess` and parent-folder entries do
-        not bypass its startup folder-trust prompt.
-        """
+        """Return whether `working_directory` itself is listed in `trustedWorkspaces` in `settings.json`."""
         settings_path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
         if not settings_path.is_file():
             return False
@@ -725,6 +1097,14 @@ class AntigravityAgentRuntime(AgentRuntime):
             if resolved_cwd == Path(entry).expanduser().resolve():
                 return True
         return False
+
+
+def sanitize_composer_prompt(message: str) -> str:
+    """Prevent workflow prompts starting with `/` or `@` from triggering TUI slash/mention menus."""
+    stripped = message.lstrip(" ")
+    if stripped.startswith(("/", "@")):
+        return " " + stripped
+    return message
 
 
 def format_native_transcript(conversation_id: str, *, server_name: str = "") -> str:

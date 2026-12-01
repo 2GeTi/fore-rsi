@@ -10,60 +10,72 @@ from pathlib import Path
 
 from fore_rsi.utils.paths import write_private_text
 
+WATCHDOG_DIR_NAME = "watchdog"
+
 
 class WatchdogReports:
-    """Own per-review working directories and `<session>/watchdog_reports/published.json`.
+    """Own flat review Markdown files and `<session>/watchdog/published.json`.
 
     Publication lifecycle:
-        start_review(member_name, number) --> create `<member>-review-<number>/`
-            --> Watchdog writes Markdown report inside its assigned directory
-            --> publish(report_path, review_directory) --> validate & append to `published.json`
+        start_review(member_name, number) --> allocate `<session>/watchdog/<member>-review-<number>.md`
+            --> Watchdog writes Markdown report at its assigned path
+            --> publish(report_path, review_target) --> validate & append to `published.json`
             --> list() --> return existing `.md` reports in publication order for viewers & future reviews
     """
 
     def __init__(self, session_directory: Path) -> None:
-        """Bind `<session_directory>/watchdog_reports` without touching disk on construction.
+        """Bind `<session_directory>/watchdog` without touching disk on construction.
 
         Instantiated by `WatchdogAgent` for writing and by `WorkProgressApp` for read-only
         inspection so opening a session viewer never creates directories in saved sessions.
         """
-        self.directory = session_directory.resolve() / "watchdog_reports"
+        self.directory = session_directory.resolve() / WATCHDOG_DIR_NAME
         self.index = self.directory / "published.json"
 
     def start_review(self, member_name: str, number: int) -> Path:
-        """Create and return an isolated `<member_name>-review-<number>` directory for one review turn.
+        """Allocate and return `<session>/watchdog/<member_name>-review-<number>.md` for one review turn.
 
         Called by `WatchdogAgent.review_progress` before prompting the Watchdog; rejects
-        names that traverse outside `self.directory` and reuses an unpublished directory if
-        an earlier run interrupted mid-review.
+        names that traverse outside `self.directory` and reuses an unpublished path if an
+        earlier run interrupted mid-review.
         """
-        directory = self.directory / f"{member_name}-review-{number}"
-        if directory.resolve() != directory or directory.parent != self.directory:
-            raise ValueError(f"Invalid Watchdog review directory: {directory}")
-        prefix = f"{directory.name}/"
-        if any(name.startswith(prefix) for name in self.published_names()):
+        report_path = self.directory / f"{member_name}-review-{number}.md"
+        if report_path.resolve() != report_path or report_path.parent != self.directory:
+            raise ValueError(f"Invalid Watchdog review path: {report_path}")
+        published = set(self.published_names())
+        if report_path.name in published or any(
+            entry.startswith(f"{member_name}-review-{number}/") for entry in published
+        ):
             raise FileExistsError(
-                f"Watchdog review directory already has a published report: {directory}"
+                f"Watchdog review #{number} for {member_name} has already been published: {report_path}"
             )
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        return directory
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return report_path
 
-    def publish(self, report_path: Path, review_directory: Path) -> Path:
-        """Validate a non-empty Markdown report inside `review_directory` and record it in `published.json`.
+    def publish(self, report_path: Path, review_target: Path | None = None) -> Path:
+        """Validate a non-empty Markdown report inside `self.directory` and record it in `published.json`.
 
         Called by the `submit_watchdog_report` MCP tool and returns the resolved report path.
         """
-        # Stage 1: Verify the path is an absolute, non-empty `.md` file inside `review_directory`.
+        # Stage 1: Verify `report_path` is an absolute, non-empty `.md` file matching `review_target`.
         if not report_path.is_absolute():
             raise ValueError("Submit the absolute path of the report you wrote.")
         path = report_path.resolve()
+        target_matches = True
+        if review_target is not None:
+            resolved_target = review_target.resolve()
+            if resolved_target.suffix.lower() == ".md":
+                target_matches = path == resolved_target
+            else:
+                target_matches = path.is_relative_to(resolved_target)
         if not (
-            path.is_relative_to(review_directory)
+            target_matches
             and path.is_relative_to(self.directory)
             and path.suffix.lower() == ".md"
             and path.is_file()
         ):
-            raise ValueError(f"Write a Markdown report under {review_directory} before submitting its path.")
+            expected = review_target if review_target is not None else self.directory
+            raise ValueError(f"Write the Markdown report at {expected} before submitting its path.")
         if not path.read_text(encoding="utf-8").strip():
             raise ValueError("Write the review findings before submitting an empty report.")
 
@@ -94,7 +106,7 @@ class WatchdogReports:
     def published_names(self) -> list[str]:
         """Read relative report paths from `published.json`, returning `[]` before the first report."""
         if self.index.resolve().parent != self.directory:
-            raise ValueError("The report index must belong to this session's watchdog_reports directory.")
+            raise ValueError("The report index must belong to this session's watchdog directory.")
         try:
             return json.loads(self.index.read_text(encoding="utf-8"))
         except FileNotFoundError:

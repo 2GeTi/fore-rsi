@@ -12,7 +12,14 @@ from pkgutil import resolve_name
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from fore_rsi.agent_runtimes.pricing import ModelPricing, PricingTier
     from fore_rsi.agent_runtimes.tool_mcp import AgentTool, register_agent_tool
+    from fore_rsi.agent_runtimes.usage import (
+        MemberUsage,
+        SessionUsageSummary,
+        TokenUsage,
+        collect_session_usage,
+    )
     from fore_rsi.config import (
         AgentConfig,
         AgentHarness,
@@ -20,6 +27,7 @@ if TYPE_CHECKING:
         WorkflowConfig,
     )
     from fore_rsi.rsi_workflows.default.workflow import DefaultWorkflow
+    from fore_rsi.rsi_workflows.inference.workflow import InferenceWorkflow
     from fore_rsi.workflow_runtimes.agent_scheduler import (
         AgentAllocation,
         AgentScheduler,
@@ -32,7 +40,17 @@ if TYPE_CHECKING:
         ForkSnapshot,
         InboxMessage,
     )
-    from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
+    from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow, SharedCache
+    from fore_rsi.workflow_runtimes.knowledge_base import (
+        KnowledgeBase,
+        KnowledgeEntry,
+        KnowledgeKind,
+        knowledge_entry_template,
+        knowledge_template_path,
+        record_knowledge_entry,
+        validate_knowledge_markdown,
+        validate_knowledge_tree,
+    )
     from fore_rsi.workflow_runtimes.run_state import WorkflowState
     from fore_rsi.workflow_runtimes.workgroup import Workgroup, Workgroups
 
@@ -49,13 +67,29 @@ _EXPORTS = {
     "ExpectedToolCalls": "fore_rsi.workflow_runtimes.base_agent:ExpectedToolCalls",
     "ForkSnapshot": "fore_rsi.workflow_runtimes.base_agent:ForkSnapshot",
     "InboxMessage": "fore_rsi.workflow_runtimes.base_agent:InboxMessage",
+    "InferenceWorkflow": "fore_rsi.rsi_workflows.inference.workflow:InferenceWorkflow",
+    "KnowledgeBase": "fore_rsi.workflow_runtimes.knowledge_base:KnowledgeBase",
+    "KnowledgeEntry": "fore_rsi.workflow_runtimes.knowledge_base:KnowledgeEntry",
+    "KnowledgeKind": "fore_rsi.workflow_runtimes.knowledge_base:KnowledgeKind",
+    "MemberUsage": "fore_rsi.agent_runtimes.usage:MemberUsage",
+    "ModelPricing": "fore_rsi.agent_runtimes.pricing:ModelPricing",
+    "PricingTier": "fore_rsi.agent_runtimes.pricing:PricingTier",
     "Quota": "fore_rsi.workflow_runtimes.agent_scheduler:Quota",
     "ReasoningEffort": "fore_rsi.config:ReasoningEffort",
+    "SessionUsageSummary": "fore_rsi.agent_runtimes.usage:SessionUsageSummary",
+    "SharedCache": "fore_rsi.workflow_runtimes.base_workflow:SharedCache",
+    "TokenUsage": "fore_rsi.agent_runtimes.usage:TokenUsage",
     "Workgroup": "fore_rsi.workflow_runtimes.workgroup:Workgroup",
     "Workgroups": "fore_rsi.workflow_runtimes.workgroup:Workgroups",
     "WorkflowConfig": "fore_rsi.config:WorkflowConfig",
     "WorkflowState": "fore_rsi.workflow_runtimes.run_state:WorkflowState",
+    "collect_session_usage": "fore_rsi.agent_runtimes.usage:collect_session_usage",
+    "knowledge_entry_template": "fore_rsi.workflow_runtimes.knowledge_base:knowledge_entry_template",
+    "knowledge_template_path": "fore_rsi.workflow_runtimes.knowledge_base:knowledge_template_path",
+    "record_knowledge_entry": "fore_rsi.workflow_runtimes.knowledge_base:record_knowledge_entry",
     "register_agent_tool": "fore_rsi.agent_runtimes.tool_mcp:register_agent_tool",
+    "validate_knowledge_markdown": "fore_rsi.workflow_runtimes.knowledge_base:validate_knowledge_markdown",
+    "validate_knowledge_tree": "fore_rsi.workflow_runtimes.knowledge_base:validate_knowledge_tree",
 }
 
 __all__ = [
@@ -71,13 +105,29 @@ __all__ = [
     "ExpectedToolCalls",
     "ForkSnapshot",
     "InboxMessage",
+    "InferenceWorkflow",
+    "KnowledgeBase",
+    "KnowledgeEntry",
+    "KnowledgeKind",
+    "MemberUsage",
+    "ModelPricing",
+    "PricingTier",
     "Quota",
     "ReasoningEffort",
+    "SessionUsageSummary",
+    "SharedCache",
+    "TokenUsage",
     "WorkflowConfig",
     "WorkflowState",
     "Workgroup",
     "Workgroups",
+    "collect_session_usage",
+    "knowledge_entry_template",
+    "knowledge_template_path",
+    "record_knowledge_entry",
     "register_agent_tool",
+    "validate_knowledge_markdown",
+    "validate_knowledge_tree",
 ]
 
 

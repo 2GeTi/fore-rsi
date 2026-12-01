@@ -7,11 +7,30 @@ import asyncio
 import os
 import signal
 import subprocess
+import tomllib
+from collections.abc import Mapping
 from pathlib import Path
 
+from fore_rsi.config import user_config_dir, user_state_dir
 from fore_rsi.ui.tui.work_progress.work_progress_runner import ensure_work_progress_pane
 from fore_rsi.ui.tui.work_progress.work_progress_runtime import prepare_progress_runtime
 from fore_rsi.utils.terminal import run_terminal, terminal_command
+
+OUTER_MULTIPLEXER_ENV_VARS = (
+    "HERDR_ENV",
+    "HERDR_SESSION",
+    "HERDR_SOCKET_PATH",
+    "HERDR_BIN_PATH",
+    "HERDR_WORKSPACE_ID",
+    "HERDR_TAB_ID",
+    "HERDR_PANE_ID",
+)
+OUTER_AGENT_HOST_ENV_VARS = (
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_PROJECT_ID",
+)
 
 
 class TuiRunner:
@@ -50,7 +69,9 @@ class TuiRunner:
             ["server", "start"],
             self.session_name,
             capture_output=True,
-            env={**os.environ, "FORE_RSI_SAVED_SESSION": self.session_name} if saved else None,
+            env=sanitized_terminal_env(
+                extra={"FORE_RSI_SAVED_SESSION": self.session_name} if saved else None
+            ),
         )
 
     async def prepare(self) -> str:
@@ -75,7 +96,11 @@ class TuiRunner:
             arguments.append("--archived")
         command = terminal_command(arguments, self.session_name)
         creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-        client = await asyncio.create_subprocess_exec(*command, creationflags=creationflags)
+        client = await asyncio.create_subprocess_exec(
+            *command,
+            env=sanitized_terminal_env(),
+            creationflags=creationflags,
+        )
         try:
             returncode = await client.wait()
             if returncode not in (0, 130):
@@ -88,3 +113,63 @@ class TuiRunner:
                 else:
                     client.terminate()
             await client.wait()
+
+
+def inside_fore_rsi_pane() -> bool:
+    """Return `True` when the current process runs inside a `fore-rsi-terminal` pane.
+
+    Called by `nested_fore_rsi_blocked` and `sanitized_terminal_env` so standalone `herdr`
+    multiplexer shells are distinguished from nested `fore-rsi` workspace panes.
+    """
+    if os.environ.get("HERDR_ENV") != "1":
+        return False
+    socket_path = os.environ.get("HERDR_SOCKET_PATH")
+    if not socket_path:
+        return False
+    try:
+        return Path(socket_path).resolve().is_relative_to(user_state_dir().resolve())
+    except OSError:
+        return False
+
+
+def nested_fore_rsi_blocked() -> bool:
+    """Return `True` when opening an interactive workspace inside an existing ForeRSI pane is disallowed.
+
+    Called by `fore_rsi.main.main` before starting terminal servers or detached workflow hosts so
+    accidental nested launches fail cleanly without leaving orphan background processes.
+    """
+    if not inside_fore_rsi_pane():
+        return False
+    config_file = user_config_dir() / "config.toml"
+    if config_file.is_file():
+        try:
+            parsed = tomllib.loads(config_file.read_text(encoding="utf-8"))
+            experimental = parsed.get("experimental")
+            if isinstance(experimental, dict) and experimental.get("allow_nested") is True:
+                return False
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+    return True
+
+
+def sanitized_terminal_env(*, extra: Mapping[str, str] | None = None) -> dict[str, str] | None:
+    """Strip outer standalone `herdr` and host-agent markers while preserving `SSH_AUTH_SOCK` and ForeRSI state.
+
+    Called by `TuiRunner.start_server` and `TuiRunner.run` so launching `fore-rsi` from an outer
+    `herdr` terminal or Antigravity shell neither triggers false nested-session errors nor leaks
+    outer session IDs into child panes.
+    """
+    inside = inside_fore_rsi_pane()
+    strip_outer_herdr = not inside and any(key in os.environ for key in OUTER_MULTIPLEXER_ENV_VARS)
+    strip_outer_agent = any(key in os.environ for key in OUTER_AGENT_HOST_ENV_VARS)
+    if not strip_outer_herdr and not strip_outer_agent and not extra:
+        return None
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if (inside or key not in OUTER_MULTIPLEXER_ENV_VARS)
+        and key not in OUTER_AGENT_HOST_ENV_VARS
+    }
+    if extra:
+        env.update(extra)
+    return env

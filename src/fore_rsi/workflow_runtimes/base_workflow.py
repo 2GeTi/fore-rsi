@@ -1,32 +1,108 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Base workflow runtime shared by built-in and custom ForeRSI workflows."""
+"""Base workflow runtime and reusable cache layout shared by built-in and custom workflows."""
 
 import asyncio
+import subprocess
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
-from dataclasses import replace
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 from loguru import logger
 
 from fore_rsi.agent_runtimes.tool_mcp import ToolMcpHost
+from fore_rsi.agent_runtimes.usage import (
+    SessionUsageSummary,
+    collect_session_usage,
+    save_session_usage,
+)
 from fore_rsi.config import AgentConfig, WorkflowConfig
+from fore_rsi.utils.paths import resolve_project_path
 from fore_rsi.workflow_runtimes.agent_scheduler import AgentScheduler
 from fore_rsi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
 from fore_rsi.workflow_runtimes.workgroup import Workgroup, Workgroups
 
+if TYPE_CHECKING:
+    from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem
+
+
+@dataclass(frozen=True)
+class SharedCache:
+    """Cross-branch and cross-session reusable cache layout (`--cache-dir`).
+
+    Owned by `BaseWorkflow.shared_cache` and preserved across `fore-rsi delete` so source
+    repositories, compiler/JIT artifacts, prepared virtual environments, and workflow-scoped
+    caches are reused across branches and future sessions instead of duplicated per run.
+
+    Directory namespaces (created lazily by their consumers):
+        `<root>/repos/`              — shared base Git clones/mirrors backing candidate worktrees
+        `<root>/build/`              — compiler, kernel, JIT, and package caches
+        `<root>/envs/`               — reusable native virtual environments and toolchains
+        `<root>/workflows/<name>/`   — isolated cross-session cache owned by workflow `<name>`
+    """
+
+    root: Path
+
+    @property
+    def repos_dir(self) -> Path:
+        """Return `<cache-dir>/repos` for shared Git repositories and worktree bases."""
+        return self.root / "repos"
+
+    @property
+    def build_dir(self) -> Path:
+        """Return `<cache-dir>/build` for persistent compiler, JIT, and package caches."""
+        return self.root / "build"
+
+    @property
+    def envs_dir(self) -> Path:
+        """Return `<cache-dir>/envs` for reusable host virtual environments and tools."""
+        return self.root / "envs"
+
+    def workflow_dir(self, workflow_name: str) -> Path:
+        """Return `<cache-dir>/workflows/<workflow_name>` for workflow-specific reusable assets."""
+        slug = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in workflow_name).strip("-")
+        if not slug:
+            raise ValueError(f"Invalid workflow cache namespace: {workflow_name!r}")
+        return self.root / "workflows" / slug
+
+    def prune_worktrees(self) -> None:
+        """Prune stale Git worktree entries across cached repositories after session deletion."""
+        if not self.repos_dir.is_dir():
+            return
+        for entry in self.repos_dir.iterdir():
+            if not entry.is_dir():
+                continue
+            if not ((entry / ".git").exists() or (entry / "HEAD").is_file()):
+                continue
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    ["git", "-C", str(entry), "worktree", "prune"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+
 
 class BaseWorkflow(ABC):
-    """Lifecycle and scheduling base class for ForeRSI workflows.
+    """Lifecycle, storage, and scheduling base class for ForeRSI workflows.
 
     Subclasses declare `workflow_name` and `agent_roles`, then implement
     `run_workflow(workspace_id)` to create agents in workgroups and coordinate
     their turns. `WorkflowRunner` wraps `run()` with the local MCP HTTP server
-    and persistent `workflow.json` state tracking.
+    and persistent `runtime/workflow.json` state tracking.
+
+    Storage layout exposed to every workflow:
+        `self.session_directory`          — `<output-dir>/<session>/` (user-facing deliverables root)
+        `self.runtime_directory`          — `<session>/runtime/` (host, harness, and task state)
+        `self.workflow_runtime_directory` — `<session>/runtime/workflow/` (workflow checkpoints & drafts)
+        `self.cache_directory`            — `<cache-dir>/` (cross-session reusable cache root)
+        `self.shared_cache`               — typed `SharedCache` view over `self.cache_directory`
 
     Execution lifecycle:
         WorkflowRunner.run()
@@ -44,11 +120,27 @@ class BaseWorkflow(ABC):
     # team idle until `self.standby` clears; other workflows open the read-only viewer instead.
     supports_standby: ClassVar[bool] = False
 
-    def __init__(self, config: WorkflowConfig, session_directory: Path) -> None:
-        """Initialize workflow settings, MCP tool hosting, role scheduling, and workgroups."""
+    def __init__(
+        self,
+        config: WorkflowConfig,
+        session_directory: Path,
+        *,
+        cache_directory: Path | None = None,
+    ) -> None:
+        """Initialize workflow settings, storage paths, MCP hosting, role scheduling, and workgroups."""
         self.config = config
         self.default_agent_config = AgentConfig(harness=config.harness_or_default)
-        self.session_directory = session_directory
+        self.session_directory = session_directory.resolve()
+        self.runtime_directory = self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME
+        self.workflow_runtime_directory = (
+            self.runtime_directory / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        )
+        resolved_cache = (
+            cache_directory.resolve()
+            if cache_directory is not None
+            else resolve_project_path(Path("./cache"))
+        )
+        self.bind_cache_directory(resolved_cache)
         self.subflow_tasks = asyncio.TaskGroup()
         self.tool_mcp_host = ToolMcpHost()
         self.agent_scheduler = AgentScheduler(
@@ -62,6 +154,37 @@ class BaseWorkflow(ABC):
         self.on_resumed: Callable[[], None] | None = None
         self.shutting_down = False
         self.stop_reason: str | None = None
+
+    def bind_cache_directory(self, cache_directory: Path) -> None:
+        """Bind `self.cache_directory` and `self.shared_cache` to `cache_directory`."""
+        self.cache_directory = cache_directory.resolve()
+        self.shared_cache = SharedCache(self.cache_directory)
+
+    def collect_usage(
+        self,
+        *,
+        active_seconds: float | None = None,
+        items: Sequence["ExplorationItem"] | None = None,
+    ) -> SessionUsageSummary:
+        """Collect deduplicated LLM token usage, USD cost, and runtime metrics for this session."""
+        return collect_session_usage(
+            self.session_directory,
+            role_names=self.agent_roles.keys(),
+            active_seconds=active_seconds,
+            items=items,
+        )
+
+    def flush_usage(
+        self,
+        *,
+        active_seconds: float | None = None,
+        items: Sequence["ExplorationItem"] | None = None,
+    ) -> SessionUsageSummary:
+        """Collect session usage and persist `<session>/runtime/usage.json` when non-empty."""
+        summary = self.collect_usage(active_seconds=active_seconds, items=items)
+        if not summary.is_empty:
+            save_session_usage(self.session_directory, summary)
+        return summary
 
     async def run(self, workspace_id: str) -> WorkflowState:
         """Execute `run_workflow`, drain `subflow_tasks`, and close all agent sessions concurrently.

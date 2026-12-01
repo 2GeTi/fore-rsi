@@ -1,21 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Two-pane Textual viewer for exploration lineage, Watchdog review nodes, and session `Overview`."""
+"""Two-pane Textual viewer for exploration lineage, Watchdog reviews, cost/usage, and knowledge."""
 
 import asyncio
+import json
 import os
+import sys
 from pathlib import Path
-from typing import ClassVar
 
 from rich.style import Style
 from rich.text import Text
+from rich.theme import Theme
 from textual import events, on
 from textual.app import App, ComposeResult
-from textual.binding import BindingType
-from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Button, Footer, Static, Tab
+from textual.containers import Horizontal, Vertical
+from textual.widgets import Button, Static, Tab
 
+from fore_rsi.agent_runtimes.usage import (
+    SessionUsageSummary,
+    collect_session_usage,
+    format_token_count,
+    format_usd,
+    usage_record_path,
+)
 from fore_rsi.config import (
     UiLanguage,
     WorkflowConfig,
@@ -25,6 +33,8 @@ from fore_rsi.config import (
 from fore_rsi.reporting import (
     ComparisonKey,
     MeasuredBaseline,
+    Observation,
+    comparable_groups,
     comparison_baseline,
     group_measurements,
 )
@@ -33,59 +43,129 @@ from fore_rsi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
     SessionProgress,
+    format_seconds,
+)
+from fore_rsi.workflow_runtimes.knowledge_base import (
+    KNOWLEDGE_KIND,
+    META_KNOWLEDGE_KIND,
+    KnowledgeBase,
+    KnowledgeEntry,
 )
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
-from fore_rsi.workflow_runtimes.task import TaskStop, read_task_stop
+from fore_rsi.workflow_runtimes.task import TASK_DIR_NAME, TaskStop, read_task_stop
 from fore_rsi.workflow_runtimes.watchdog_reports import WatchdogReports
 from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
 
-from .details import ProgressDetails
+from .details import SESSION_TABS, ProgressDetails
 from .exploration_graph import ExplorationGraph, GraphNode, nodes_equal
 from .i18n import (
+    COLOR_AMBER,
+    COLOR_BLUE,
+    COLOR_GREEN,
+    COLOR_LAVENDER,
+    COLOR_SKY,
     STATUS_STYLES,
     WORKFLOW_STATUS_LABELS,
     DisplayStatus,
     translate,
 )
 
+MARKDOWN_CONSOLE_THEME = Theme(
+    {
+        "markdown.code": f"bold {COLOR_SKY}",
+        "markdown.code_block": "none",
+        "markdown.h1": f"bold {COLOR_BLUE}",
+        "markdown.h2": f"bold {COLOR_BLUE}",
+        "markdown.h3": "bold",
+        "markdown.h4": "bold dim",
+        "markdown.block_quote": "dim",
+        "markdown.link": COLOR_BLUE,
+        "markdown.link_url": f"underline {COLOR_BLUE}",
+        "markdown.item.bullet": "dim",
+        "markdown.item.number": COLOR_BLUE,
+        "markdown.hr": "dim",
+        "markdown.table.border": "dim",
+        "markdown.table.header": "bold",
+    }
+)
+
 
 class WorkProgressApp(App[None], inherit_bindings=False):
-    """Render the upper exploration/Watchdog graph and lower `Overview` / `Proposal` / `Experiments` pane.
+    """Render the upper exploration/Watchdog graph and lower session/node detail tabs.
 
     Launched inside the `Work progress` terminal pane by `work_progress_runner.run_embedded_page()`.
     Opens `ExplorationPool` in read-only SQLite mode, polls incremental updates every 3 seconds via
-    `refresh_items()`, syncs the shared UI language preference (`~/.config/fore-rsi/ui-language`)
-    toggled from the terminal sidebar, and forwards mouse text selections to the system clipboard.
+    `refresh_items()`, displays a right-aligned live cost/usage badge in `#masthead`, syncs the
+    shared UI language preference (`~/.config/fore-rsi/ui-language`) toggled from the terminal
+    sidebar, and forwards mouse text selections to the system clipboard.
     """
 
     ENABLE_COMMAND_PALETTE = False
-    BINDINGS: ClassVar[list[BindingType]] = [
-        ("r", "resume_session", "Resume"),
-        ("d", "toggle_details", "Toggle details"),
-    ]
 
     CSS = """
     Screen { background: $background; color: $text; }
-    Screen * { scrollbar-size: 1 1; }
+    Screen > .screen--selection { background: #dbeafe; color: #1e3a8a; }
+    Screen * {
+        scrollbar-size: 1 1;
+        scrollbar-background: $background;
+        scrollbar-background-hover: $background;
+        scrollbar-background-active: $background;
+        scrollbar-color: $text-muted;
+        scrollbar-color-hover: #2f6fed;
+        scrollbar-color-active: #2f6fed;
+        link-style: none;
+        link-background: transparent;
+        link-background-hover: transparent;
+        link-color-hover: #2f6fed;
+        link-style-hover: underline;
+    }
+    Tooltip, Tooltip:ansi {
+        background: $background;
+        color: $text;
+        border: round $text-muted;
+        padding: 0 1;
+    }
     #masthead { height: 1; padding: 0 1; }
+    #footer-bar { height: 1; padding: 0 1; background: $background; }
     #session-status { width: 1fr; height: 1; padding-right: 1; text-wrap: nowrap; text-overflow: ellipsis; }
-    #resume-session, #toggle-details { height: 1; border: none; background: $background; color: $primary; }
-    #resume-session { width: auto; min-width: 10; padding: 0 1; color: $success; text-style: bold; }
-    #toggle-details { width: 3; min-width: 3; padding: 0; }
+    #session-cost { width: auto; height: 1; padding: 0 1; text-wrap: nowrap; }
+    #resume-session, #toggle-details,
+    #resume-session:hover, #toggle-details:hover,
+    #resume-session.-active, #toggle-details.-active,
+    #resume-session:focus, #toggle-details:focus {
+        height: 1;
+        border: none !important;
+        background: $background !important;
+        tint: transparent;
+        text-style: none;
+    }
+    #resume-session { width: auto; min-width: 10; padding: 0 1; color: #16a34a; text-style: bold; }
+    #resume-session:hover { color: #15803d; text-style: bold underline; }
+    #toggle-details { width: 3; min-width: 3; padding: 0; color: $text-muted; }
+    #toggle-details:hover { color: #2f6fed; }
     #progress-panels { height: 1fr; }
-    #graphs, #details { height: 1fr; padding: 0 1; }
+    #graphs { height: 1fr; padding: 0 1; }
+    #details { height: 1fr; }
     #empty { height: 1fr; content-align: center middle; color: $text-muted; }
     #panel-divider { height: 1; }
     #resize-handle { height: 1; width: 1fr; color: $text-muted; }
-    #resize-handle:hover { color: $primary; }
+    #resize-handle:hover { color: #2f6fed; }
     #divider-end { height: 1; width: 1; color: $text-muted; }
-    #detail-bar { height: 2; }
+    #detail-bar { height: 2; padding: 0 1; }
     #detail-tabs { height: 2; width: 1fr; }
-    #detail-name { width: auto; max-width: 40%; height: 1; padding-right: 2; text-style: bold; text-overflow: ellipsis; text-wrap: nowrap; }
-    #detail-parents { width: auto; max-width: 35%; height: 1; padding-left: 2; text-align: right; color: $text-muted; text-overflow: ellipsis; text-wrap: nowrap; }
-    Tab { height: 1; padding: 0 1; }
-    Tab.-active { color: $primary; text-style: bold; }
-    #detail-tabs .underline--bar { color: $primary; background: $background; }
+    #detail-switcher { height: 1fr; }
+    .detail-pane { height: 1fr; padding: 0 1; }
+    Tab { height: 1; padding: 0 1; background: $background; }
+    Tab:hover { color: #2f6fed; background: $background; }
+    Tab.-active, #detail-tabs:focus .-active {
+        color: #2f6fed;
+        background: $background;
+        text-style: bold;
+    }
+    #detail-tabs .underline--bar, #detail-tabs:focus .underline--bar {
+        color: #2f6fed;
+        background: $background;
+    }
     """
 
     def __init__(self, session_directory: Path) -> None:
@@ -93,20 +173,36 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         super().__init__(ansi_color=True if not os.environ.get("TEXTUAL_THEME") else None)
         if not os.environ.get("TEXTUAL_THEME"):
             self.theme = "ansi-dark"
+        self.animation_level = "none"
+        self.console.push_theme(MARKDOWN_CONSOLE_THEME)
         self.session_directory = session_directory.resolve()
         self.task_report_path = self.session_directory / "report.md"
+        self.task_dir = self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
+        self.usage_path = usage_record_path(self.session_directory)
+        self.entry_archive_path = (
+            Path(sys.argv[0]).resolve()
+            if sys.argv and sys.argv[0].endswith(".pyz")
+            else None
+        )
+        self.entry_archive_sig = file_stat_signature(self.entry_archive_path)
         self.pool = ExplorationPool(self.session_directory, read_only=True)
         self.pool_changes = self.pool.changes()
         self.refresh_lock = asyncio.Lock()
         self.refresh_pending = False
         self.session_progress = SessionProgress()
+        self.task_goal: str = ""
+        self.task_goal_sig: tuple[Path, int, int] | None = None
         self.task_stop: TaskStop | None = None
         self.workflow_state: WorkflowState | None = None
         self.stop_reason: str | None = None
         self.standby_live = False
         self.has_task_report = False
+        self.usage_summary = SessionUsageSummary()
         self.watchdog_reports = WatchdogReports(self.session_directory)
         self.report_paths: list[Path] = []
+        self.knowledge_base = KnowledgeBase(self.session_directory)
+        self.knowledge_entries: list[KnowledgeEntry] = []
+        self.meta_knowledge_entries: list[KnowledgeEntry] = []
         self.language_path = ui_language_path()
         self.language_mtime_ns: int | None = None
         self.language = self.poll_language_file()
@@ -114,43 +210,46 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.hidden_status: str | None = None
         self.items: list[ExplorationItem] = []
         self.baselines: dict[ComparisonKey, MeasuredBaseline] = {}
+        self.comparable_groups: dict[ComparisonKey, list[Observation]] = {}
         self.selected: GraphNode | None = None
         self.details_visible = True
         self.split_ratio = 0.46
         self.applied_split_key: tuple[int, bool, int] | None = None
-        self.last_can_resume: bool | None = None
 
     # -------------------------------------------------------------------------
     # App composition, lifecycle, polling (`refresh_items`), and node selection
     # -------------------------------------------------------------------------
 
     def compose(self) -> ComposeResult:
-        """Assemble the single-row masthead, upper graph pane, draggable divider, and lower tab pane."""
+        """Assemble the single-row masthead, upper graph pane, draggable divider, lower tabs, and bottom-left resume bar."""
         with Horizontal(id="masthead"):
             status = Static(id="session-status", markup=False)
             status.auto_links = False
             yield status
-            resume_btn = Button(
-                self.tr("Resume (R)"),
-                id="resume-session",
-                tooltip=self.tr("Resume workflow execution"),
-            )
-            resume_btn.display = False
-            yield resume_btn
+            cost_badge = Static(id="session-cost", markup=False)
+            cost_badge.auto_links = False
+            cost_badge.display = False
+            yield cost_badge
         with ProgressPanels(id="progress-panels"):
             with Vertical(id="graphs"):
                 yield Static(self.tr("No explorations to display"), id="empty")
                 yield ExplorationGraph()
             with Horizontal(id="panel-divider"):
                 yield ProgressDivider()
-                yield Button(
-                    "─▼─",
-                    id="toggle-details",
-                    tooltip=self.tr("Collapse details (D)"),
-                )
+                toggle_btn = Button("─▼─", id="toggle-details")
+                toggle_btn.can_focus = False
+                yield toggle_btn
                 yield Static("┤", id="divider-end")
             yield ProgressDetails()
-        yield ProgressFooter()
+        footer_bar = Horizontal(id="footer-bar")
+        footer_bar.display = False
+        with footer_bar:
+            resume_btn = Button(
+                f"▶ {self.tr('Resume')}",
+                id="resume-session",
+            )
+            resume_btn.can_focus = False
+            yield resume_btn
 
     async def on_mount(self) -> None:
         """Load the initial session snapshot, focus the graph, and start state/language timers."""
@@ -205,24 +304,44 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                     break
 
     async def poll_session_state(self) -> None:
-        """Poll language, SQLite pool revisions, Watchdog reports, `report.md`, and workflow state."""
+        """Poll language, SQLite pool revisions, task goal, Watchdog reports, and workflow state."""
+        if self.entry_archive_path is not None:
+            archive_sig = file_stat_signature(self.entry_archive_path)
+            if archive_sig is not None and archive_sig != self.entry_archive_sig:
+                self.exit("reload")
+                return
+
         self.sync_language()
 
         changed = await asyncio.to_thread(next, self.pool_changes, False)
         if changed:
             self.items, self.session_progress = await asyncio.to_thread(self.pool.read_progress)
             baseline_index, groups = group_measurements(self.items)
+            self.comparable_groups = comparable_groups(self.items, groups)
             self.baselines = {
                 key: baseline
                 for key, observations in groups.items()
                 if (baseline := comparison_baseline(observations, baseline_index)) is not None
             }
 
-        paths, task_stop, workflow, has_report = await asyncio.gather(
+        (
+            paths,
+            task_goal,
+            task_stop,
+            workflow,
+            has_report,
+            usage,
+            knowledge_entries,
+            meta_knowledge_entries,
+        ) = await asyncio.gather(
             asyncio.to_thread(self.watchdog_reports.list),
+            asyncio.to_thread(self.read_task_goal),
             asyncio.to_thread(read_task_stop, self.session_directory),
             asyncio.to_thread(WorkflowRunner.read_workflow_session, self.session_directory),
             asyncio.to_thread(self.task_report_path.is_file),
+            asyncio.to_thread(collect_session_usage, self.session_directory, items=self.items),
+            asyncio.to_thread(self.knowledge_base.list_session, KNOWLEDGE_KIND),
+            asyncio.to_thread(self.knowledge_base.list_session, META_KNOWLEDGE_KIND),
         )
         state = (
             None
@@ -235,35 +354,99 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             if workflow is not None and workflow.get("stop_reason")
             else None
         )
-        if (task_stop, state, standby_live, stop_reason, paths, has_report) != (
+        if (
+            task_goal,
+            task_stop,
+            state,
+            standby_live,
+            stop_reason,
+            paths,
+            has_report,
+            usage.total,
+            usage.experiment_seconds,
+            usage.experiment_unit_seconds,
+            round(usage.active_seconds or 0.0),
+            knowledge_entries,
+            meta_knowledge_entries,
+        ) != (
+            self.task_goal,
             self.task_stop,
             self.workflow_state,
             self.standby_live,
             self.stop_reason,
             self.report_paths,
             self.has_task_report,
+            self.usage_summary.total,
+            self.usage_summary.experiment_seconds,
+            self.usage_summary.experiment_unit_seconds,
+            round(self.usage_summary.active_seconds or 0.0),
+            self.knowledge_entries,
+            self.meta_knowledge_entries,
         ):
             (
+                self.task_goal,
                 self.task_stop,
                 self.workflow_state,
                 self.standby_live,
                 self.stop_reason,
                 self.report_paths,
                 self.has_task_report,
+                self.usage_summary,
+                self.knowledge_entries,
+                self.meta_knowledge_entries,
             ) = (
+                task_goal,
                 task_stop,
                 state,
                 standby_live,
                 stop_reason,
                 paths,
                 has_report,
+                usage,
+                knowledge_entries,
+                meta_knowledge_entries,
             )
             changed = True
+        else:
+            self.usage_summary = usage
 
         if changed or (self.selected is None and (self.items or self.report_paths)):
             self.redraw()
         if self.details_visible:
             await self.details.refresh_file()
+
+    def read_task_goal(self) -> str:
+        """Read the latest accepted task goal from `runtime/task/revision_<N>.json` or `report.md`."""
+        revision_number = 1
+        latest_revision: Path | None = None
+        while (candidate := self.task_dir / f"revision_{revision_number}.json").is_file():
+            latest_revision = candidate
+            revision_number += 1
+        if latest_revision is not None:
+            sig = file_stat_signature(latest_revision)
+            if sig is not None and (latest_revision, *sig) == self.task_goal_sig:
+                return self.task_goal
+            try:
+                payload = json.loads(latest_revision.read_text(encoding="utf-8"))
+                goal = str(payload.get("goal") or "").strip()
+                if sig is not None:
+                    self.task_goal_sig = (latest_revision, *sig)
+                return goal
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                return self.task_goal
+
+        sig = file_stat_signature(self.task_report_path)
+        if sig is None:
+            self.task_goal_sig = None
+            return ""
+        if (self.task_report_path, *sig) == self.task_goal_sig:
+            return self.task_goal
+        try:
+            report_text = self.task_report_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return self.task_goal
+        self.task_goal_sig = (self.task_report_path, *sig)
+        return extract_goal_from_report_markdown(report_text)
 
     def redraw(self, selection: GraphNode | None = None, *, node_clicked: bool = False) -> None:
         """Re-render the single-row top bar, exploration/Watchdog graph, and lower detail tabs."""
@@ -282,13 +465,14 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             if selection is None:
                 selection = visible[0] if visible else next(iter(self.report_paths), None)
         if not nodes_equal(selection, self.selected):
-            self.details.commands_expanded = False
-            self.details.controls_expanded = False
-            self.details.read_error = ""
+            self.details.reset_node_state()
         self.selected = selection
         has_graph_nodes = bool(visible or self.report_paths)
         self.graph.display = has_graph_nodes
-        self.query_one("#empty").display = not has_graph_nodes
+        empty = self.query_one("#empty", Static)
+        empty.display = not has_graph_nodes
+        if not has_graph_nodes:
+            empty.update(self.empty_message())
         self.graph.show_items(self.items, selection, hidden, self.report_paths)
         self.details.sync_tabs_for_selection(node_clicked=node_clicked)
         self.apply_split()
@@ -297,18 +481,16 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     async def select_node(self, selection: GraphNode) -> None:
         """Select a graph node in O(1) without recomputing DAG layout or recomposing footer keys."""
         node_changed = not nodes_equal(selection, self.selected)
-        leaving_overview = self.details.tab == "overview-tab"
+        leaving_session_tab = self.details.tab in SESSION_TABS
         if node_changed:
-            self.details.commands_expanded = False
-            self.details.controls_expanded = False
-            self.details.read_error = ""
+            self.details.reset_node_state()
         self.selected = selection
         self.graph.update_selection(selection)
         self.details.sync_tabs_for_selection(node_clicked=True)
         self.apply_split()
         self.details.show_selection()
-        if node_changed or leaving_overview:
-            self.query_one("#detail-scroll", VerticalScroll).scroll_home(animate=False)
+        if node_changed or leaving_session_tab:
+            self.details.scroll_active_home()
         if not self.details_visible:
             await self.action_toggle_details()
         else:
@@ -318,8 +500,13 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         """Handle mouse click or arrow-key selection emitted by `ExplorationGraph`."""
         await self.select_node(event.item)
 
+    def action_toggle_spec(self) -> None:
+        """Expand or collapse the experiment-request section inside `ProgressDetails`."""
+        self.details.spec_expanded = not self.details.spec_expanded
+        self.details.show_selection()
+
     def action_toggle_commands(self) -> None:
-        """Expand or collapse the execution-command block inside `ProgressDetails`."""
+        """Expand or collapse the Experimenter's executed commands inside `ProgressDetails`."""
         self.details.commands_expanded = not self.details.commands_expanded
         self.details.show_selection()
 
@@ -327,6 +514,60 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         """Expand or collapse measured parent control baselines inside `ProgressDetails`."""
         self.details.controls_expanded = not self.details.controls_expanded
         self.details.show_selection()
+
+    async def action_toggle_record(self) -> None:
+        """Expand or collapse the node's detailed `record.md` engineering notes inside `ProgressDetails`."""
+        self.details.record_expanded = not self.details.record_expanded
+        self.details.show_selection()
+        if self.details.record_expanded:
+            await self.details.refresh_file()
+
+    async def action_toggle_knowledge_entry(self, entry_key: str) -> None:
+        """Expand or collapse one session knowledge or meta-knowledge article inside `ProgressDetails`."""
+        if entry_key in self.details.expanded_knowledge_keys:
+            self.details.expanded_knowledge_keys.remove(entry_key)
+            self.details.show_selection()
+            return
+        self.details.expanded_knowledge_keys.add(entry_key)
+        self.details.show_selection()
+        await self.details.refresh_file()
+
+    def action_toggle_members(self) -> None:
+        """Expand or collapse per-member token/cost breakdown rows inside `Cost & usage`."""
+        self.details.members_expanded = not self.details.members_expanded
+        self.details.show_selection()
+
+    def action_toggle_goal(self) -> None:
+        """Expand or collapse long task goal descriptions inside `Overview`."""
+        self.details.goal_expanded = not self.details.goal_expanded
+        self.details.show_selection()
+
+    async def action_jump_to_node(
+        self,
+        exploration_id: str,
+        target_tab: str = "proposal-tab",
+    ) -> None:
+        """Select `exploration_id` in the DAG and open `target_tab` when clicked from `Overview`."""
+        target = next(
+            (item for item in self.items if item.exploration_id == exploration_id),
+            None,
+        )
+        if target is None:
+            return
+        if self.display_status(target) == self.hidden_status:
+            self.hidden_status = None
+            self.redraw(target, node_clicked=True)
+        self.details.node_tab = target_tab
+        await self.select_node(target)
+
+    async def action_show_cost(self) -> None:
+        """Open the session-wide `Cost & usage` tab (`C` shortcut or `#session-cost` click)."""
+        self.details.tab = "cost-tab"
+        self.details.pinned_session_tab = True
+        self.apply_split()
+        self.details.show_selection()
+        if not self.details_visible:
+            await self.action_toggle_details()
 
     # -------------------------------------------------------------------------
     # Single-row status + filter masthead, blocker diagnostics, and filtering
@@ -339,42 +580,57 @@ class WorkProgressApp(App[None], inherit_bindings=False):
 
     @property
     def can_resume_session(self) -> bool:
-        """Return `True` when a live standby host is ready to resume this session."""
-        return self.standby_live and self.workflow_state in {
+        """Return `True` whenever the session is stopped, completed, failed, or interrupted."""
+        return self.workflow_state in {
             WorkflowState.STOPPED,
             WorkflowState.COMPLETED,
             WorkflowState.FAILED,
             WorkflowState.INTERRUPTED,
         }
 
-    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        """Hide the `R Resume` footer binding while the workflow is already running."""
-        if action == "resume_session":
-            return self.can_resume_session
-        return True
-
     @on(Button.Pressed, "#resume-session")
-    def action_resume_session(self) -> None:
-        """Trigger live workflow resumption (`R` shortcut or `#resume-session` button)."""
+    async def action_resume_session(self) -> None:
+        """Trigger workflow resumption from the `#resume-session` button."""
         if not self.can_resume_session:
             return
+        self.notify(self.tr("Resuming workflow…"))
+        if self.standby_live:
+            try:
+                write_private_text(
+                    WorkflowRunner.resume_request_path(self.session_directory), "resume\n"
+                )
+            except OSError as exc:
+                self.notify(str(exc), severity="error")
+                return
+            self.set_timer(0.3, self.refresh_items)
+            return
+
+        from fore_rsi.cli.parser import parse_args
+        from fore_rsi.sessions.host import start_interactive_host
+
+        session_name = self.session_directory.name
+        workspace_id = os.environ.get("HERDR_WORKSPACE_ID") or "w1"
+        config = parse_args(["resume", "--session", session_name])
+        config.output_dir = self.session_directory.parent
+        record = WorkflowRunner.session_record_path(config.output_dir, session_name)
         try:
-            write_private_text(
-                self.session_directory / WorkflowConfig.RESUME_REQUEST_NAME, "resume\n"
+            await start_interactive_host(
+                config,
+                record,
+                workspace_id,
+                ["--session", session_name],
+                mode="resume",
             )
-        except OSError as exc:
+        except Exception as exc:  # noqa: BLE001
             self.notify(str(exc), severity="error")
             return
-        self.notify(self.tr("Resuming workflow…"))
         self.set_timer(0.3, self.refresh_items)
 
     def show_session_status(self) -> None:
         """Render workflow status, active Explorer slots, blockers, and status filters on one row."""
         can_resume = self.can_resume_session
+        self.query_one("#footer-bar", Horizontal).display = can_resume
         self.query_one("#resume-session", Button).display = can_resume
-        if can_resume != self.last_can_resume:
-            self.last_can_resume = can_resume
-            self.refresh_bindings()
         status = self.query_one("#session-status", Static)
         segments: list[Text] = []
         details: list[str] = []
@@ -389,7 +645,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             segment = Text.assemble((title + ": ", "bold"), self.tr(cause_key))
             if can_resume:
                 segment.append(
-                    f" · {self.tr('Press R or message Coordinator to resume')}",
+                    f" · {self.tr('Click Resume or message Coordinator to resume')}",
                     style="dim",
                 )
             segments.append(segment)
@@ -407,7 +663,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 details.append(self.stop_reason)
             if can_resume:
                 segment.append(
-                    f" · {self.tr('Press R or message Coordinator to resume')}",
+                    f" · {self.tr('Click Resume or message Coordinator to resume')}",
                     style="dim",
                 )
             segments.append(segment)
@@ -424,7 +680,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             title = self.tr("Experiment team blocked")
             reason = " ".join(self.session_progress.experiment_blocker.split())
             short_reason = reason if len(reason) <= 44 else f"{reason[:41]}..."
-            segments.append(Text.assemble((title + ": ", "bold magenta"), short_reason))
+            segments.append(Text.assemble((title + ": ", f"bold {COLOR_LAVENDER}"), short_reason))
             details.append(f"{title}: {self.session_progress.experiment_blocker}")
 
         if filters := self.status_filters():
@@ -437,6 +693,53 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             line.append_text(part)
         status.update(line)
         status.tooltip = Text("\n\n".join(details)) if details else None
+        self.update_cost_badge()
+
+    def update_cost_badge(self) -> None:
+        """Render the right-aligned clickable `#session-cost` summary in `#masthead`."""
+        badge_widget = self.query_one("#session-cost", Static)
+        tot = self.usage_summary.total
+        if tot.total_tokens <= 0 and self.usage_summary.experiment_seconds <= 0:
+            badge_widget.display = False
+            return
+        badge_widget.display = True
+        click = {"@click": "app.show_cost"}
+        badge = Text(no_wrap=True)
+        if tot.total_tokens > 0:
+            if tot.has_cost:
+                cost_str = format_usd(tot.cost_usd, partial=bool(self.usage_summary.unpriced_models))
+                badge.append(cost_str, Style(color=COLOR_GREEN, bold=True, meta=click))
+                badge.append(" · ", Style(dim=True, meta=click))
+            tok_label = self.tr("{tokens} tok").format(tokens=format_token_count(tot.total_tokens))
+            badge.append(
+                tok_label,
+                Style(color=None if tot.has_cost else COLOR_SKY, bold=not tot.has_cost, meta=click),
+            )
+            if tot.cache_hit_rate is not None and tot.cache_read_tokens > 0:
+                badge.append(
+                    f" ({tot.cache_hit_rate * 100:.0f}% {self.tr('cache')})",
+                    Style(dim=True, meta=click),
+                )
+        else:
+            badge.append(
+                f"{self.tr('Experiment compute')} {format_seconds(self.usage_summary.experiment_seconds)}",
+                Style(color=COLOR_AMBER, meta=click),
+            )
+        badge_widget.update(badge)
+
+        tooltip_lines = [self.tr("Click for cost & usage details")]
+        if self.usage_summary.by_role:
+            role_parts = ", ".join(
+                f"{role} {format_token_count(u.total_tokens)}"
+                + (
+                    f" ({format_usd(u.cost_usd, partial=u.unpriced_tokens > 0)})"
+                    if u.has_cost
+                    else ""
+                )
+                for role, u in self.usage_summary.by_role.items()
+            )
+            tooltip_lines.append(role_parts)
+        badge_widget.tooltip = Text("\n".join(tooltip_lines))
 
     def status_filters(self) -> Text:
         """Build inline clickable status-filter badges (`● Exploring  ○ Retired`) for `#masthead`."""
@@ -490,7 +793,14 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     def apply_split(self) -> None:
         """Partition vertical height between `#graphs` and `#details`, skipping redundant updates."""
         panels = self.query_one("#progress-panels")
-        has_lower = self.selected is not None or self.has_task_report
+        has_lower = (
+            self.selected is not None
+            or bool(self.task_goal)
+            or self.has_task_report
+            or not self.usage_summary.is_empty
+            or bool(self.knowledge_entries or self.meta_knowledge_entries)
+            or self.details.tab in ("cost-tab", "knowledge-tab")
+        )
         show_details = has_lower and self.details_visible
         available = max(0, panels.content_size.height - int(has_lower))
         if not available:
@@ -525,13 +835,10 @@ class WorkProgressApp(App[None], inherit_bindings=False):
 
     @on(Button.Pressed, "#toggle-details")
     async def action_toggle_details(self) -> None:
-        """Collapse or expand the lower `#details` pane (`D` shortcut or divider button)."""
+        """Collapse or expand the lower `#details` pane via the divider button."""
         self.details_visible = not self.details_visible
         button = self.query_one("#toggle-details", Button)
         button.label = "─▼─" if self.details_visible else "─▲─"
-        button.tooltip = self.tr(
-            "Collapse details (D)" if self.details_visible else "Expand details (D)"
-        )
         self.query_one("#divider-end", Static).update("┤" if self.details_visible else "┘")
         self.query_one(ProgressDivider).disabled = not self.details_visible
         self.apply_split()
@@ -541,25 +848,31 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             self.graph.focus()
 
     def apply_language(self, language: UiLanguage) -> None:
-        """Update all static headings, tab titles, tooltips, and footer keys to `language`."""
+        """Update all static headings and tab titles to `language`."""
         self.language = language
         resume_btn = self.query_one("#resume-session", Button)
-        resume_btn.label = self.tr("Resume (R)")
-        resume_btn.tooltip = self.tr("Resume workflow execution")
-        self.query_one("#empty", Static).update(self.tr("No explorations to display"))
+        resume_btn.label = f"▶ {self.tr('Resume')}"
+        self.query_one("#empty", Static).update(self.empty_message())
         for tab_id, label in (
             ("overview-tab", "Overview"),
+            ("cost-tab", "Cost & usage"),
+            ("knowledge-tab", "Knowledge"),
             ("proposal-tab", "Proposal"),
             ("experiment", "Experiments"),
             ("watchdog-tab", "Watchdog report"),
         ):
             self.query_one(f"#{tab_id}", Tab).label = self.tr(label)
-        toggle_tooltip = (
-            "Collapse details (D)" if self.details_visible else "Expand details (D)"
-        )
-        self.query_one("#toggle-details", Button).tooltip = self.tr(toggle_tooltip)
         self.redraw()
-        self.query_one(ProgressFooter).refresh(recompose=True)
+
+    def empty_message(self) -> str:
+        """Return the localized placeholder shown in `#empty` when no graph nodes are visible."""
+        if self.show_live_progress and not self.items and not self.hidden_status:
+            if not self.has_task_report and self.session_progress.explorer_slots is None:
+                return self.tr("Coordinator is parsing the task and starting the team…")
+            return self.tr(
+                "Seed team is studying the codebase and environment to register baseline #0…"
+            )
+        return self.tr("No explorations to display")
 
     def tr(self, text: str) -> str:
         """Translate UI label `text` into `self.language`."""
@@ -610,13 +923,28 @@ class ProgressDivider(Static):
             event.stop()
 
 
-class ProgressFooter(Footer):
-    """Footer widget translating keybinding descriptions and tooltips via `WorkProgressApp.tr`."""
+def file_stat_signature(path: Path | None) -> tuple[int, int] | None:
+    """Return `(st_mtime_ns, st_size)` for `path`, or `None` when absent."""
+    if path is None:
+        return None
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
 
-    def compose(self) -> ComposeResult:
-        """Yield localized `FooterKey` widgets for the active `WorkProgressApp` language."""
-        for key in super().compose():
-            key.description = self.app.tr(key.description)
-            if key.tooltip:
-                key.tooltip = self.app.tr(str(key.tooltip))
-            yield key
+
+def extract_goal_from_report_markdown(markdown_text: str) -> str:
+    """Extract the `## Goal` / `## 优化目标` section body from a standalone `report.md`."""
+    in_goal = False
+    collected: list[str] = []
+    for line in markdown_text.splitlines():
+        stripped = line.strip()
+        if stripped in ("## Goal", "## 优化目标"):
+            in_goal = True
+            continue
+        if in_goal:
+            if stripped.startswith("## "):
+                break
+            collected.append(line)
+    return "\n".join(collected).strip()

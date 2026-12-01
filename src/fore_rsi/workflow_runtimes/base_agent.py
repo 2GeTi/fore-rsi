@@ -162,6 +162,10 @@ class AgentTransientTurnError(AgentTurnError):
 class AgentQuotaExhaustedError(AgentTurnError):
     """Raised immediately (without blind retries) when model quota, credits, or auth are exhausted."""
 
+    def __init__(self, message: str, *, agent: "BaseAgent | None" = None) -> None:
+        super().__init__(message)
+        self.agent = agent
+
 
 def classify_turn_error(agent_label: str, error: BaseException) -> tuple[AgentTurnError, float]:
     """Classify a native runtime failure into `(typed_error, base_backoff_seconds)`.
@@ -200,12 +204,28 @@ def first_recoverable_fault(error: BaseException) -> AgentTurnError | None:
     return None
 
 
+def extract_quota_errors(error: BaseException) -> list[AgentQuotaExhaustedError]:
+    """Return leaf `AgentQuotaExhaustedError`s when `error` consists solely of quota faults."""
+    if isinstance(error, AgentQuotaExhaustedError):
+        return [error]
+    if isinstance(error, BaseExceptionGroup):
+        collected: list[AgentQuotaExhaustedError] = []
+        for child in error.exceptions:
+            nested = extract_quota_errors(child)
+            if not nested:
+                return []
+            collected.extend(nested)
+        return collected
+    return []
+
+
 @dataclass
 class StepToolCalls:
     """Track accepted tool calls and `ToolError` rejections during one attempt of a workflow step."""
 
     expected: ExpectedToolCalls
     attempt_number: int
+    completion_check: Callable[[], bool] | None = None
     successful_tools: set[str] = field(default_factory=set)
     outcome: StepCallOutcome | None = None
     tool_errors: list[tuple[str, str]] = field(default_factory=list)
@@ -215,6 +235,12 @@ class StepToolCalls:
         if self.expected.require_all:
             return self.expected.tools <= self.successful_tools
         return not self.expected.tools.isdisjoint(self.successful_tools)
+
+    def is_step_complete(self) -> bool:
+        """Return whether `expected` and any extra `completion_check` predicate are both satisfied."""
+        return self.has_expected_tool_calls() and (
+            self.completion_check is None or self.completion_check()
+        )
 
 
 class BaseAgent:
@@ -314,7 +340,11 @@ class BaseAgent:
             attempt_started = time.monotonic()
             sent_this_attempt = False
             try:
-                await self.send_message(active_prompt, expected_tool_calls=expected)
+                await self.send_message(
+                    active_prompt,
+                    expected_tool_calls=expected,
+                    completion_check=is_step_complete,
+                )
                 sent_this_attempt = True
                 await self.wait_for_settle()
                 prompt_accepted = True
@@ -442,6 +472,8 @@ class BaseAgent:
                 raise error
             typed_error, base_delay = classify_turn_error(label, error)
             if isinstance(typed_error, AgentQuotaExhaustedError) or attempt > limit:
+                if isinstance(typed_error, AgentQuotaExhaustedError):
+                    typed_error.agent = self
                 await self.set_state(AgentState.FAILED)
                 raise typed_error from error
 
@@ -486,6 +518,7 @@ class BaseAgent:
         mode: MessageDeliveryMode = "queue",
         *,
         expected_tool_calls: ExpectedToolCalls | None = None,
+        completion_check: Callable[[], bool] | None = None,
     ) -> None:
         """Prepend unread inbox messages, arm `expected_tool_calls`, and dispatch `message`.
 
@@ -503,6 +536,8 @@ class BaseAgent:
             raise RuntimeError(f"{self.agent_name} is {self.state.value} and cannot receive workflow prompts.")
 
         previous_step_tool_calls = self.step_tool_calls
+        if mode == "queue":
+            self.agent_runtime.reset_step_completion()
         if expected_tool_calls is not None:
             attempt_number = 1
             if (
@@ -513,7 +548,11 @@ class BaseAgent:
                     attempt_number = previous_step_tool_calls.attempt_number + 1
                 elif previous_step_tool_calls.outcome == "interrupted":
                     attempt_number = previous_step_tool_calls.attempt_number
-            self.step_tool_calls = StepToolCalls(expected_tool_calls, attempt_number)
+            self.step_tool_calls = StepToolCalls(
+                expected_tool_calls,
+                attempt_number,
+                completion_check=completion_check,
+            )
         elif (
             mode == "queue"
             and previous_step_tool_calls is not None
@@ -557,7 +596,7 @@ class BaseAgent:
                 self.on_reply_requested()
 
     async def wait_for_settle(self) -> None:
-        """Wait for the active native turn to complete, emitting heartbeat logs on long turns."""
+        """Wait for the active native turn to complete, settling orphaned post-submission waiters in place."""
         started = time.monotonic()
 
         async def log_pending_turn() -> None:
@@ -580,12 +619,16 @@ class BaseAgent:
                 )
 
         watcher = asyncio.create_task(log_pending_turn())
+        linger_settler = asyncio.create_task(
+            self.agent_runtime.settle_lingering_completed_turn()
+        )
         try:
             await self.agent_runtime.wait_for_settle()
         finally:
-            watcher.cancel()
-            with suppress(asyncio.CancelledError):
-                await watcher
+            for helper in (watcher, linger_settler):
+                helper.cancel()
+                with suppress(asyncio.CancelledError):
+                    await helper
         if self.state == AgentState.RUNNING:
             await self.set_state(AgentState.SLEEPING)
 
@@ -628,15 +671,14 @@ class BaseAgent:
         """Retire or pause the agent, close its native runtime, and release its scheduler slot."""
         self.step_tool_calls = None
         fast = self.base_workflow.shutting_down
-        final_state = (
-            AgentState.PAUSED
-            if fast and bool(self.base_workflow.stop_reason)
-            else AgentState.RETIRED
-        )
+        pausing = fast and bool(self.base_workflow.stop_reason)
         async with AsyncExitStack() as cleanup:
             cleanup.push_async_callback(self.agent_scheduler.release, self)
             cleanup.push_async_callback(self.agent_runtime.close, fast=fast)
-            await self.set_state(final_state)
+            if pausing:
+                await self.set_state(AgentState.PAUSED)
+            else:
+                self.state = AgentState.RETIRED
 
     def get_full_name(self) -> str:
         """Return the agent's workgroup-qualified address (`workgroup_name/agent_name`)."""
@@ -740,6 +782,7 @@ class BaseAgent:
                 "request_reply": request_reply,
             }
         )
+        self.on_inbox_message(sender=sender, request_reply=request_reply)
         if request_reply:
             self.on_reply_requested()
 
@@ -747,6 +790,9 @@ class BaseAgent:
     def has_reply_request(self) -> bool:
         """Return whether any unread inbox message has `request_reply=True`."""
         return any(entry["request_reply"] for entry in self.inbox)
+
+    def on_inbox_message(self, *, sender: "BaseAgent | None", request_reply: bool) -> None:
+        """Hook invoked whenever a message or workflow notice is queued in `self.inbox`."""
 
     def on_reply_requested(self) -> None:
         """Hook invoked when a peer message with `request_reply=True` arrives."""
@@ -807,6 +853,8 @@ class BaseAgent:
                 and tool.__name__ in step_tool_calls.expected.tools
             ):
                 step_tool_calls.successful_tools.add(tool.__name__)
+                if step_tool_calls.is_step_complete():
+                    self.agent_runtime.notify_step_completed()
                 logger.info(
                     "{agent} submitted tool {tool} (step={step}, attempt={attempt})",
                     agent=self.get_full_name(),

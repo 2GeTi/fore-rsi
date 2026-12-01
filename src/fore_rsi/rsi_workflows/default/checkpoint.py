@@ -12,10 +12,23 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from fore_rsi.agent_runtimes import get_agent_runtime_class
+from fore_rsi.agent_runtimes import find_saved_member_harnesses, get_agent_runtime_class
+from fore_rsi.config import WorkflowConfig
 from fore_rsi.utils.paths import write_private_text
+from fore_rsi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
+from fore_rsi.workflow_runtimes.watchdog_reports import WATCHDOG_DIR_NAME
 
 CHECKPOINT_FILENAME = "checkpoint.json"
+
+
+def checkpoint_file_path(session_directory: Path) -> Path:
+    """Return `<session>/runtime/workflow/checkpoint.json`."""
+    return (
+        session_directory
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / CHECKPOINT_FILENAME
+    )
 
 type WorkgroupStage = Literal[
     "select_direction",
@@ -84,6 +97,7 @@ class DefaultWorkflowCheckpoint(BaseModel):
     agent_name_counters: dict[str, int] = Field(default_factory=dict)
     coordinator_name: str | None = None
     explorer_fork_snapshots: dict[str, str] = Field(default_factory=dict)
+    checker_fork_snapshots: dict[str, str] = Field(default_factory=dict)
     experimenter_fork_snapshots: dict[str, str] = Field(default_factory=dict)
     explorer_fork_snapshot: str | None = None
     experimenter_fork_snapshot: str | None = None
@@ -105,20 +119,21 @@ class DefaultWorkflowCheckpoint(BaseModel):
 def load_checkpoint(
     session_directory: Path, default_harness: str | None = None,
 ) -> DefaultWorkflowCheckpoint:
-    """Load `<session>/checkpoint.json` (if present) and reconcile sequence floors across all harnesses.
+    """Load `<session>/runtime/workflow/checkpoint.json` and reconcile sequence floors across harnesses.
 
     Called by `DefaultWorkflow` when resuming or opening an existing session in standby mode.
-    Scanning every `<session>/harnesses/<backend>/member-*` entry ensures `workgroup_sequence`,
+    Scanning every `<session>/runtime/harnesses/<backend>/member-*` entry ensures `workgroup_sequence`,
     `agent_name_counters`, and `coordinator_name` / `watchdog` bindings stay accurate across
     heterogeneous per-agent backends even after an abrupt crash.
     """
-    path = session_directory / CHECKPOINT_FILENAME
+    path = checkpoint_file_path(session_directory)
     is_legacy_checkpoint = False
+    missing_checker_snapshots = False
     if path.is_file():
         raw_parsed = json.loads(path.read_text(encoding="utf-8"))
-        is_legacy_checkpoint = (
-            isinstance(raw_parsed, dict) and "explorer_fork_snapshots" not in raw_parsed
-        )
+        if isinstance(raw_parsed, dict):
+            is_legacy_checkpoint = "explorer_fork_snapshots" not in raw_parsed
+            missing_checker_snapshots = "checker_fork_snapshots" not in raw_parsed
         checkpoint = DefaultWorkflowCheckpoint.model_validate(raw_parsed)
     else:
         checkpoint = DefaultWorkflowCheckpoint()
@@ -133,7 +148,7 @@ def load_checkpoint(
                 checkpoint.experimenter_fork_snapshot
             )
         if is_legacy_checkpoint:
-            pool_dir = session_directory / "exploration_pool"
+            pool_dir = session_directory / EXPLORATIONS_DIR_NAME
             pool_has_items = pool_dir.is_dir() and any(pool_dir.glob("*-*"))
             if checkpoint.explorer_fork_snapshots or pool_has_items:
                 for exp_group in checkpoint.exploration_groups:
@@ -163,10 +178,32 @@ def load_checkpoint(
                             ),
                             "1\n",
                         )
+    if missing_checker_snapshots:
+        pool_dir = session_directory / EXPLORATIONS_DIR_NAME
+        pool_has_items = pool_dir.is_dir() and any(pool_dir.glob("*-*"))
+        if checkpoint.explorer_fork_snapshots or pool_has_items:
+            for exp_group in checkpoint.exploration_groups:
+                if not exp_group.checker_name:
+                    continue
+                for saved_harness in find_saved_member_harnesses(
+                    session_directory, exp_group.workgroup_name, exp_group.checker_name
+                ):
+                    runtime_cls = get_agent_runtime_class(saved_harness)
+                    write_private_text(
+                        runtime_cls.member_file_path(
+                            session_directory,
+                            exp_group.workgroup_name,
+                            exp_group.checker_name,
+                            ".studied",
+                        ),
+                        "1\n",
+                    )
     checkpoint.explorer_fork_snapshot = None
     checkpoint.experimenter_fork_snapshot = None
 
-    harnesses_root = session_directory / "harnesses"
+    harnesses_root = (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.HARNESSES_DIR_NAME
+    )
     discovered_members: set[tuple[str, str]] = set()
     if harnesses_root.is_dir():
         for subdir in harnesses_root.iterdir():
@@ -213,10 +250,9 @@ def load_checkpoint(
 
 
 def save_checkpoint(session_directory: Path, checkpoint: DefaultWorkflowCheckpoint) -> None:
-    """Atomically write `<session>/checkpoint.json`."""
-    session_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    """Atomically write `<session>/runtime/workflow/checkpoint.json`."""
     write_private_text(
-        session_directory / CHECKPOINT_FILENAME,
+        checkpoint_file_path(session_directory),
         checkpoint.model_dump_json(indent=2, exclude_none=True) + "\n",
     )
 
@@ -241,8 +277,8 @@ def scan_harness_members(harness_directory: Path) -> set[tuple[str, str]]:
 
 
 def max_watchdog_review_number(session_directory: Path, agent_name: str) -> int:
-    """Return the highest existing `<agent_name>-review-<N>` directory number under `watchdog_reports`."""
-    reports_dir = session_directory / "watchdog_reports"
+    """Return the highest existing `<agent_name>-review-<N>` number under `watchdog`."""
+    reports_dir = session_directory / WATCHDOG_DIR_NAME
     if not reports_dir.is_dir():
         return 0
     prefix = f"{agent_name}-review-"

@@ -10,8 +10,8 @@ The Explorer asks to finish this workgroup for the following reason:
 Current item:
 {{ exploration_item }}
 
-Verify the conclusion against the evidence linked from `{{ exploration_record_path }}`. For performance claims, read `progress.md` beside the record and check that the cited measurements and comparisons describe the stated configurations and `experiment_tier` (screening `"micro"`/`"probe"` results cannot claim final task-level gains without `"full"` validation). Source evidence or a conclusive screening test can rule out a direction without a `"full"` experiment. If more work is warranted, identify what the Explorer still needs to resolve.
+Verify the conclusion against the evidence linked from `{{ exploration_record_path }}`{% if knowledge_base.active_session_index_path("knowledge") %} and session knowledge (`{{ knowledge_base.active_session_index_path("knowledge") }}`){% endif %}. For performance claims, read `progress.md` beside the record and check that the cited measurements and comparisons match the stated configurations and `status` (`reference` exploratory results cannot claim final task-level gains without `valid` evaluation). Source evidence or a conclusive exploratory check can rule out a direction without a full evaluation. If more work is warranted, identify what the Explorer still needs to resolve.
 {% if stop_conditions %}
-Whole-task stop conditions (confirmable only after `"full"` evaluation when experiments are used): {{ stop_conditions | tojson }}
+Whole-task stop conditions (confirmable only from `valid` measurements when experiments are used): {{ stop_conditions | tojson }}
 {% endif %}
 Submit your decision with `{{ tool }}`. If you approve finishing, also say whether the item made progress (`made_progress`). Cite what was delivered, learned or ruled out; a reason to stop is not by itself a new result.

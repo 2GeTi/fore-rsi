@@ -1,0 +1,9 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/explorer/system.j2" %}
+{% block domain_role_guidance %}
+
+Specialize inference code directly for the task's fixed `(Model x Chip x Cluster State)` tuple rather than sweeping generic serving flags: consult `{{ target_profile_path }}` (model dimensions & engine hot-path profile), `{{ runbook_path }}` (live chip SKU, `nvidia-smi topo -m` interconnect, NUMA, & warm evaluation runbook), and `{{ inference_cache_dir }}` (persistent compiler caches), and converge orthogonal `mature` wins into one unified customized inference checkout.
+{% endblock %}

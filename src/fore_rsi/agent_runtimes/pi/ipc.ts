@@ -47,9 +47,11 @@ export default function serveIpc(pi: ExtensionAPI): void {
   let settledSequence = 0;
   let settling = false;
   let aborted = false;
+  let completedStepAbort = false;
   let lastRunError: string | undefined;
   let settledError: string | undefined;
   let inputRequired: string | undefined;
+  const inFlightTools = new Set<string>();
   const settledWaiters = new Map<ServerResponse, number>();
 
   // The interactive entry uses Pi's own prompt. Members without an operator skip
@@ -94,8 +96,12 @@ export default function serveIpc(pi: ExtensionAPI): void {
 
   pi.on("agent_start", () => {
     lastRunError = undefined;
+    completedStepAbort = false;
+    inFlightTools.clear();
     for (const response of settledWaiters.keys()) acknowledgeStart(response);
   });
+  pi.on("tool_execution_start", ({ toolCallId }) => { inFlightTools.add(toolCallId); });
+  pi.on("tool_execution_end", ({ toolCallId }) => { inFlightTools.delete(toolCallId); });
   pi.on("message_end", ({ message }) => {
     if (message.role === "assistant") {
       lastRunError = message.stopReason === "error"
@@ -108,17 +114,20 @@ export default function serveIpc(pi: ExtensionAPI): void {
     lastCompactionAttempt = context.sessionManager.getLeafId();
   });
   pi.on("agent_settled", async (event, context) => {
+    const wasCompletedStep = completedStepAbort;
+    completedStepAbort = false;
+    inFlightTools.clear();
     settling = true;
     try {
       const percent = pi.getFlag(compactPercentFlag);
       // Wait before publishing settlement so workflow prompts do not race Pi's compaction.
-      if (!event.aborted && !lastRunError && typeof percent === "string" && lastCompactionAttempt !== context.sessionManager.getLeafId()) {
+      if ((!event.aborted || wasCompletedStep) && !lastRunError && typeof percent === "string" && lastCompactionAttempt !== context.sessionManager.getLeafId()) {
         await compactAtTarget(pi, context, Number(percent));
       }
     } finally {
       settledSequence++;
       settling = false;
-      aborted = event.aborted;
+      aborted = event.aborted && !wasCompletedStep;
       settledError = lastRunError;
       notifyWaiters();
     }
@@ -183,6 +192,16 @@ export default function serveIpc(pi: ExtensionAPI): void {
           }
         } catch (error) {
           sendJson(response, 400, { error: String(error) });
+        }
+        return;
+      }
+      if (request.method === "POST" && request.url === "/complete-step") {
+        if (!context.isIdle() && !settling && inFlightTools.size === 0) {
+          completedStepAbort = true;
+          context.abort();
+          sendJson(response, 200, { aborted_in_place: true });
+        } else {
+          sendJson(response, 200, { aborted_in_place: false, active_tools: inFlightTools.size });
         }
         return;
       }

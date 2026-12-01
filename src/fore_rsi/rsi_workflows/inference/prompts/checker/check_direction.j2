@@ -1,0 +1,9 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/checker/check_direction.j2" %}
+{% block direction_review_criteria %}Evaluate whether this proposal is high-leverage for the target `(Model x Chip x Cluster State)` (consulting `{{ target_profile_path }}` and `{{ runbook_path }}` when present):
+- Valid directions include low-distortion steady-state bottleneck profiling when phase shares `f` are unmeasured, cohesive pipeline specializations (cross-op norm/projection/RoPE/recurrent/KV fusions, full decode-loop + CUDA Graph specialization, dual-regime MoE + greedy argmax, workload-locked KV/chunked-prefill/speculation/collectives), and multi-parent syntheses combining compatible `mature` branches into one unified customized inference codebase.
+- Block anti-collision submodule fragmentation: approve parallel branches attacking the same dominant GPU bottleneck (`f >= 20%`) via distinct mechanisms or `C=1` vs `C=N` regimes, and reject proposals that slice the model into isolated micro-ops or retreat to `<2-3%` peripheral paths (such as frontend tokenization or minor Python glue when GPU forward dominates) merely to avoid file overlap.
+- Check parent selection, synthesis, and fast screening: prefer building on strong `mature` branches, encourage merging compatible uncombined `mature` branches visible in `{{ overview_report_path }}` onto one trunk rather than multiplying isolated leaves, and verify kernel/fusion proposals screen 1-GPU standalone numerical parity + latency before full server runs.{% endblock %}

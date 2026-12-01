@@ -1,0 +1,11 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/coordinator/system.j2" %}
+{% block domain_task_guidance %}
+- Lock the three inference specialization axes explicitly in `submit_task`:
+  1. Model lock (`constraints.common_constraints`): exact model checkpoint, fixed dtype/precision, required context window, and numerical/accuracy invariants.
+  2. Chip & deployment lock (`constraints.resources`): separate single-instance deliverable `deployment_resources` (GPU SKU/count, `TP`/`EP`/`PP` rules, CPU, RAM) from team-wide `experiment_resources.units` (declaring fixed GPU IDs when pinned, or floating concurrency permits such as `slot-1..slot-N` on shared clusters where Experimenters pick any currently idle physical GPUs dynamically), preferring shared host virtualenvs and persistent `HF_HOME` / `TRITON_CACHE_DIR` / `TORCHINDUCTOR_CACHE_DIR` / `FLASHINFER_WORKSPACE_BASE` caches over containers.
+  3. Cluster & workload lock: capture target concurrencies (such as `C=1` interactivity and `C=16` throughput), trace datasets, and throughput/TTFT/ITL/TPOT/accuracy metrics, queuing overdue steady-state profiling or multi-branch code synthesis via `request_exploration_direction` when needed.
+{% endblock %}

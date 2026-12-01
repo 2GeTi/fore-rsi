@@ -50,7 +50,13 @@ def main(argv: list[str] | None = None) -> int:
 
     root = Path.cwd()
     try:
-        asyncio.run(verify_end_to_end(root / "cache", expect_version=args.expect_version))
+        asyncio.run(
+            verify_end_to_end(
+                root / "outputs",
+                root / "cache",
+                expect_version=args.expect_version,
+            )
+        )
     except BaseException:
         dump_failure_logs(root)
         raise
@@ -58,27 +64,63 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-async def verify_end_to_end(cache_dir: Path, *, expect_version: str | None) -> None:
+async def verify_end_to_end(
+    output_dir: Path, cache_dir: Path, *, expect_version: str | None
+) -> None:
     """Exercise packaged CLI, terminal workspace, MCP bridge, SQLite pool, report, TUI, and cleanup."""
-    from fore_rsi import WorkflowConfig, WorkflowState
+    from fore_rsi import BaseWorkflow, SharedCache, WorkflowConfig, WorkflowState
+    from fore_rsi.config import user_config_dir, user_state_dir
     from fore_rsi.sessions.manager import bind_session_storage, read_session_bindings
     from fore_rsi.ui.tui.tui_runner import TuiRunner
     from fore_rsi.utils.paths import write_private_text
     from fore_rsi.utils.terminal import run_terminal
     from fore_rsi.workflow_runtimes import WorkflowRunner
+    from fore_rsi.workflow_runtimes.workflow_runner import instantiate_workflow
 
     verify_cli_and_fault_contracts(expect_version=expect_version)
 
+    # Verify custom 2-arg `BaseWorkflow.__init__(self, config, session_directory)` compatibility.
+    class LegacyTwoArgWorkflow(BaseWorkflow):
+        workflow_name = "legacy-two-arg"
+
+        def __init__(self, config: WorkflowConfig, session_directory: Path) -> None:
+            super().__init__(config, session_directory)
+
+        async def run_workflow(self, workspace_id: str) -> WorkflowState | None:
+            return WorkflowState.COMPLETED
+
+    legacy_instance = instantiate_workflow(
+        LegacyTwoArgWorkflow,
+        WorkflowConfig(workflow_name="legacy-two-arg"),
+        session_directory=output_dir / "legacy-check",
+        cache_directory=cache_dir,
+    )
+    if (
+        legacy_instance.cache_directory != cache_dir.resolve()
+        or legacy_instance.shared_cache != SharedCache(cache_dir)
+        or legacy_instance.runtime_directory != (output_dir / "legacy-check" / "runtime").resolve()
+    ):
+        raise AssertionError("2-argument BaseWorkflow subclass did not receive bound cache/runtime paths.")
+
     session_name = "e2e-session"
+    output_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    session_dir = cache_dir / WorkflowConfig.SESSIONS_DIR_NAME / session_name
+    session_dir = WorkflowRunner.session_directory(output_dir, session_name)
     terminal = TuiRunner(session_name)
     workflow_class = build_e2e_workflow_class()
 
     try:
         await terminal.start_server()
-        bind_session_storage(session_name, cache_dir)
+        bind_session_storage(session_name, output_dir)
         workspace_id = await terminal.prepare()
+
+        # Verify Python and Rust `fore-rsi-terminal` unify runtime state under `user_state_dir()`.
+        if not (user_state_dir() / "sessions" / session_name).is_dir():
+            raise AssertionError(
+                f"Expected fore-rsi-terminal session dir under {user_state_dir() / 'sessions'}."
+            )
+        if (user_config_dir() / "sessions").exists():
+            raise AssertionError(f"Unexpected session state leaked into {user_config_dir()}.")
 
         panes_res = await run_terminal(
             ["pane", "list", "--workspace", workspace_id], session_name, capture_output=True
@@ -91,44 +133,62 @@ async def verify_end_to_end(cache_dir: Path, *, expect_version: str | None) -> N
             workflow_class,
             WorkflowConfig(workflow_name="e2e-contract"),
             session_name,
-            cache_dir,
+            output_dir,
+            cache_dir=cache_dir,
         )
         if await runner.run(workspace_id) != WorkflowState.STOPPED:
             raise AssertionError("WorkflowRunner did not reach STOPPED state after `stop_workflow`.")
 
         await verify_outputs_and_tui(session_dir)
 
-        list_proc = await asyncio.to_thread(run_cli, ["list", "--cache-dir", str(cache_dir)])
+        list_proc = await asyncio.to_thread(run_cli, ["list", "--output-dir", str(output_dir)])
         if list_proc.returncode != 0 or session_name not in list_proc.stdout:
             raise AssertionError(f"`fore-rsi list` missing {session_name}: {list_proc.stdout}")
 
-        record_file = session_dir / WorkflowConfig.SESSION_RECORD_NAME
+        record_file = WorkflowRunner.session_record_path(output_dir, session_name)
         saved_record = json.loads(record_file.read_text(encoding="utf-8"))
         expected_reason = "Stopped by user request: Target speedup reached; user requested stop."
-        if saved_record.get("stop_reason") != expected_reason:
-            raise AssertionError(f"Unexpected persisted stop_reason: {saved_record.get('stop_reason')!r}")
+        if (
+            saved_record.get("stop_reason") != expected_reason
+            or saved_record.get("cache_dir") != str(cache_dir.resolve())
+        ):
+            raise AssertionError(f"Unexpected persisted session record: {saved_record!r}")
 
-        # Simulate a dead host PID in `workflow.json` and verify `fore-rsi stop` reconciles it to `stopped`.
+        # Simulate a dead host PID in `runtime/workflow.json` and verify `fore-rsi stop` reconciles it.
         write_private_text(
             record_file,
             json.dumps({**saved_record, "state": "running", "pid": 99999999, "process_created_at": 1.0}) + "\n",
         )
         stop_proc = await asyncio.to_thread(
-            run_cli, ["stop", "--session", session_name, "--cache-dir", str(cache_dir)]
+            run_cli, ["stop", "--session", session_name, "--output-dir", str(output_dir)]
         )
         reconciled = json.loads(record_file.read_text(encoding="utf-8"))
         if stop_proc.returncode != 0 or reconciled.get("state") != WorkflowState.STOPPED:
             raise AssertionError(f"`fore-rsi stop` failed to reconcile interrupted host: {stop_proc.stderr}")
 
+        cached_repo = cache_dir.resolve() / "repos" / "demo-engine"
         delete_proc = await asyncio.to_thread(
-            run_cli, ["delete", "--session", session_name, "--cache-dir", str(cache_dir)]
+            run_cli, ["delete", "--session", session_name, "--output-dir", str(output_dir)]
         )
         if delete_proc.returncode != 0 or session_dir.exists() or session_name in read_session_bindings():
             raise AssertionError(f"`fore-rsi delete` left residual session state: {delete_proc.stderr}")
+        if not cached_repo.is_dir():
+            raise AssertionError("`fore-rsi delete` must preserve reusable assets in `--cache-dir`.")
+        wt_list = (
+            await asyncio.to_thread(
+                subprocess.run,
+                ["git", "-C", str(cached_repo), "worktree", "list", "--porcelain"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        ).stdout
+        if str(session_dir) in wt_list:
+            raise AssertionError(f"`fore-rsi delete` did not prune cached repo worktrees:\n{wt_list}")
     finally:
         if session_dir.exists() or session_name in read_session_bindings():
             await asyncio.to_thread(
-                run_cli, ["delete", "--session", session_name, "--cache-dir", str(cache_dir)]
+                run_cli, ["delete", "--session", session_name, "--output-dir", str(output_dir)]
             )
 
 
@@ -153,9 +213,14 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         raise AssertionError(f"Expected version {expect_version!r}, got {reported_version!r}")
     if run_cli(["list", "--task", "nonexistent.md"]).returncode != 2:
         raise AssertionError("Expected exit status 2 on conflicting CLI arguments.")
+    if run_cli(["list", "--cache-dir", "unused-cache"]).returncode != 2:
+        raise AssertionError("Expected exit status 2 when passing `--cache-dir` to `list`.")
 
     if load_workflow_class("default") is not fore_rsi.DefaultWorkflow:
         raise AssertionError("Failed to resolve built-in `DefaultWorkflow`.")
+    if load_workflow_class("inference") is not fore_rsi.InferenceWorkflow:
+        raise AssertionError("Failed to resolve built-in `InferenceWorkflow`.")
+    verify_builtin_workflows_and_prompts()
     for harness_name in AGENT_ENTRY_POINTS:
         get_agent_runtime_class(harness_name)
 
@@ -183,6 +248,289 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         or first_recoverable_fault(nested) is not quota_err
     ):
         raise AssertionError("Turn error classification failed quota vs burst/port invariants.")
+
+
+def verify_builtin_workflows_and_prompts() -> None:
+    """Verify packaged `default` and `inference` workflows, knowledge base, and `StrictUndefined` prompts."""
+    import fore_rsi
+    from fore_rsi import WorkflowConfig
+    from fore_rsi.rsi_workflows import available_workflow_names
+    from fore_rsi.workflow_runtimes import ExplorationItem
+    from fore_rsi.workflow_runtimes.knowledge_base import (
+        knowledge_entry_template,
+        knowledge_template_path,
+        validate_knowledge_markdown,
+        validate_knowledge_tree,
+    )
+
+    discovered = available_workflow_names()
+    if "default" not in discovered or "inference" not in discovered:
+        raise AssertionError(f"Expected built-in `default` and `inference` workflows, got: {discovered}")
+    if not issubclass(fore_rsi.InferenceWorkflow, fore_rsi.DefaultWorkflow):
+        raise TypeError("`InferenceWorkflow` must subclass `DefaultWorkflow`.")
+    for kind in ("knowledge", "meta-knowledge"):
+        for lang in ("en", "zh"):
+            tpl_path = knowledge_template_path(kind, language=lang)  # type: ignore[arg-type]
+            if not tpl_path.is_file() or not knowledge_entry_template(kind, language=lang).startswith("# "):  # type: ignore[arg-type]
+                raise AssertionError(f"Missing or malformed packaged knowledge template: {tpl_path}")
+
+    with tempfile.TemporaryDirectory(prefix="frsi-prompts-") as tmp:
+        scratch = Path(tmp)
+        default_wf = fore_rsi.DefaultWorkflow(
+            WorkflowConfig(workflow_name="default"),
+            scratch / "default-session",
+            cache_directory=scratch / "cache",
+        )
+        inference_wf = fore_rsi.InferenceWorkflow(
+            WorkflowConfig(workflow_name="inference"),
+            scratch / "inference-session",
+            cache_directory=scratch / "cache",
+        )
+        if (scratch / "default-session" / "knowledge_base").exists():
+            raise AssertionError("`KnowledgeBase` must not create directories on workflow init.")
+        builtin_meta = default_wf.knowledge_base.list_builtin("meta-knowledge")
+        inference_kb = inference_wf.knowledge_base.list_builtin("knowledge")
+        inference_meta = inference_wf.knowledge_base.list_builtin("meta-knowledge")
+        if (
+            len(builtin_meta) < 4
+            or len(inference_kb) < 3
+            or len(inference_meta) < len(builtin_meta) + 2
+            or not (
+                {entry.relative_path for entry in builtin_meta}
+                <= {entry.relative_path for entry in inference_meta}
+            )
+        ):
+            raise AssertionError(
+                f"Expected packaged built-in knowledge_base entries across default and inference, got: "
+                f"default_meta={builtin_meta}, inference_kb={inference_kb}, inference_meta={inference_meta}"
+            )
+        for root in (*default_wf.knowledge_base.builtin_roots, *inference_wf.knowledge_base.builtin_roots):
+            validate_knowledge_tree(root, source="builtin")
+        for entry in inference_kb:
+            validate_knowledge_markdown(entry.path.read_text(encoding="utf-8"), "knowledge")
+        for entry in inference_meta:
+            validate_knowledge_markdown(entry.path.read_text(encoding="utf-8"), "meta-knowledge")
+        if "target_profile.md" not in str(inference_wf.target_profile_path):
+            raise AssertionError("`InferenceWorkflow` did not bind `target_profile_path`.")
+        if "target_profile.md" not in inference_wf.render_role_prompt(
+            "explorer/system.j2",
+            {
+                "exploration_database": inference_wf.exploration_pool.database_path,
+                "shared_cache": inference_wf.shared_cache,
+            },
+        ):
+            raise AssertionError("`InferenceWorkflow` did not resolve `inference/prompts/explorer/system.j2`.")
+
+        sample_item = ExplorationItem(
+            exploration_id="1",
+            name="Fused DeltaNet",
+            description="Specialize recurrent step kernel",
+            parent_exploration_ids=["0"],
+            code_workspace_path=str(scratch / "ws"),
+            experiment_spec="Run 1-GPU numerical & latency harness.",
+            experiment_result="1.4x speedup verified.",
+            estimated_seconds=20,
+            experiment_duration_seconds=15,
+            prior_stage_durations=[12],
+            status="exploring",
+        )
+        for wf in (default_wf, inference_wf):
+            base_explorer_ctx: dict[str, object] = {
+                "task_file": scratch / "task.md",
+                "workspaces_directory": wf.workspaces_directory,
+                "shared_cache": wf.shared_cache,
+                "submission_path": scratch / "draft.json",
+                "tool": "submit_exploration_item",
+                "comparison_catalog": [],
+                "feedback": None,
+            }
+            item_explorer_ctx = {
+                **base_explorer_ctx,
+                "exploration_item": sample_item,
+                "exploration_record_path": scratch / "record.md",
+                "ancestor_ids": ["0"],
+            }
+            checker_ctx: dict[str, object] = {
+                "exploration_item": sample_item.model_dump_json(exclude_none=True),
+                "exploration_record_path": scratch / "record.md",
+                "stop_conditions": ["Throughput >= 1500 tok/s"],
+                "tool": "submit_exploration_check",
+                "conclusion": "Verified +20% gain.",
+                "reason": "Branch goals completed.",
+            }
+            renders = {
+                "common/system": wf.render_role_prompt("common/system.j2"),
+                "common/user": wf.render_role_prompt("common/user.j2"),
+                "coordinator/system": wf.render_role_prompt(
+                    "coordinator/system.j2", {"role_name": "Coordinator"}
+                ),
+                "coordinator/parse_task": wf.render_role_prompt(
+                    "coordinator/parse_task.j2", {"startup_task_file": "task.md"}
+                ),
+                "explorer/system": wf.render_role_prompt(
+                    "explorer/system.j2",
+                    {
+                        "exploration_database": wf.exploration_pool.database_path,
+                        "shared_cache": wf.shared_cache,
+                    },
+                ),
+                "explorer/study_framework": wf.render_role_prompt(
+                    "explorer/study_framework.j2",
+                    {"task_file": scratch / "task.md", "shared_cache": wf.shared_cache},
+                ),
+                "explorer/prepare_baseline": wf.render_role_prompt(
+                    "explorer/prepare_baseline.j2", base_explorer_ctx
+                ),
+                "explorer/select_direction": wf.render_role_prompt(
+                    "explorer/select_direction.j2", base_explorer_ctx
+                ),
+                "explorer/select_direction_cont": wf.render_role_prompt(
+                    "explorer/select_direction.j2", item_explorer_ctx
+                ),
+                "explorer/exploration": wf.render_role_prompt(
+                    "explorer/exploration.j2", item_explorer_ctx
+                ),
+                "explorer/conclude_exploration": wf.render_role_prompt(
+                    "explorer/conclude_exploration.j2", item_explorer_ctx
+                ),
+                "checker/system": wf.render_role_prompt(
+                    "checker/system.j2",
+                    {
+                        "workgroup_name": "workgroup-1",
+                        "exploration_database": wf.exploration_pool.database_path,
+                    },
+                ),
+                "checker/study_framework": wf.render_role_prompt(
+                    "checker/study_framework.j2",
+                    {"task_file": scratch / "task.md", "shared_cache": wf.shared_cache},
+                ),
+                "checker/check_direction": wf.render_role_prompt(
+                    "checker/check_direction.j2", checker_ctx
+                ),
+                "checker/check_exploration": wf.render_role_prompt(
+                    "checker/check_exploration.j2", checker_ctx
+                ),
+                "checker/check_progress": wf.render_role_prompt(
+                    "checker/check_progress.j2", checker_ctx
+                ),
+                "checker/check_finish": wf.render_role_prompt(
+                    "checker/check_finish.j2", checker_ctx
+                ),
+                "experimenter/system": wf.render_role_prompt("experimenter/system.j2"),
+                "experimenter/study_framework": wf.render_role_prompt(
+                    "experimenter/study_framework.j2",
+                    {
+                        "task_file": scratch / "task.md",
+                        "runbook_path": wf.runbook_path,
+                        "shared_cache": wf.shared_cache,
+                    },
+                ),
+                "experimenter/run_experiment": wf.render_role_prompt(
+                    "experimenter/run_experiment.j2",
+                    {
+                        "task_file": scratch / "task.md",
+                        "runbook_path": wf.runbook_path,
+                        "shared_cache": wf.shared_cache,
+                        "artifacts_directory": scratch / "artifacts",
+                        "exploration_item": sample_item,
+                        "ancestor_ids": ["0"],
+                        "exploration_record_path": scratch / "record.md",
+                        "report_path": scratch / "experiment_report.json",
+                        "resource_grant": "gpu0",
+                        "inventory": {"gpu0": "A100-80GB"},
+                        "leased_units": ["gpu0"],
+                        "free_units": [],
+                        "allocations": {"1": ["gpu0"]},
+                        "active_experiments": [],
+                        "queued_experiments": [],
+                        "comparison_catalog": [],
+                        "resumed_interrupted": True,
+                        "interrupted_note": "running c=16",
+                        "tool": "submit_experiment_report",
+                        "track_tool": "track_experiment",
+                    },
+                ),
+                "experimenter/check_experiments": wf.render_role_prompt(
+                    "experimenter/check_experiments.j2",
+                    {
+                        "task_file": scratch / "task.md",
+                        "due_runs": [
+                            {
+                                "exploration_id": "1",
+                                "name": "Fused DeltaNet",
+                                "estimated_seconds": 60,
+                                "units": ["gpu0"],
+                                "elapsed_seconds": 30,
+                                "pid": 12345,
+                                "pid_running": False,
+                                "note": "c=16 finished",
+                                "code_workspace_path": scratch / "ws",
+                                "artifacts_directory": scratch / "artifacts",
+                                "exploration_record_path": scratch / "record.md",
+                                "report_path": scratch / "experiment_report.json",
+                            }
+                        ],
+                        "other_active_runs": [],
+                        "your_resources": ["gpu0"],
+                        "free_units": [],
+                        "allocations": {"1": ["gpu0"]},
+                        "queued_experiments": [],
+                        "comparison_catalog": [],
+                        "tool": "submit_experiment_report",
+                        "track_tool": "track_experiment",
+                    },
+                ),
+                "watchdog/system": wf.render_role_prompt("watchdog/system.j2"),
+                "watchdog/review": wf.render_role_prompt(
+                    "watchdog/review.j2",
+                    {
+                        "revision": 1,
+                        "task_file": scratch / "task.md",
+                        "pool": wf.exploration_pool,
+                        "experiment_runtime": {"running": [], "queued": []},
+                        "usage_summary": {"total": {}, "by_role": {}, "by_model": {}},
+                        "members": {"workgroup-1/explorer-1": ("ready", ())},
+                        "reports": [scratch / "watchdog-1.md"],
+                        "review_path": scratch / "watchdog-2.md",
+                        "tool": "submit_watchdog_report",
+                    },
+                ),
+            }
+            if any(not text.strip() for text in renders.values()):
+                raise AssertionError(f"Empty rendered role prompt in {wf.workflow_name}.")
+            for read_key in (
+                "coordinator/system",
+                "explorer/study_framework",
+                "explorer/select_direction",
+                "checker/system",
+                "checker/study_framework",
+                "checker/check_direction",
+                "experimenter/system",
+                "experimenter/study_framework",
+                "watchdog/review",
+            ):
+                if "index.md" not in renders[read_key]:
+                    raise AssertionError(
+                        f"{wf.workflow_name} `{read_key}` did not point agent to knowledge_base `index.md`."
+                    )
+            if wf is inference_wf and "target_profile.md" not in renders["checker/study_framework"]:
+                raise AssertionError(
+                    "`InferenceWorkflow` did not specialize `checker/study_framework.j2`."
+                )
+            for write_key in (
+                "explorer/system",
+                "explorer/study_framework",
+                "explorer/conclude_exploration",
+                "experimenter/system",
+                "experimenter/run_experiment",
+                "experimenter/check_experiments",
+                "watchdog/system",
+                "watchdog/review",
+            ):
+                if "record_knowledge_entry" not in renders[write_key]:
+                    raise AssertionError(
+                        f"{wf.workflow_name} `{write_key}` did not instruct agent to call `record_knowledge_entry`."
+                    )
 
 
 def build_e2e_workflow_class() -> type:
@@ -216,8 +564,11 @@ def build_e2e_workflow_class() -> type:
         ExperimentReport,
         ExplorationItem,
         ExplorationPool,
+        KnowledgeBase,
         Task,
         WatchdogReports,
+        record_knowledge_entry,
+        validate_knowledge_tree,
     )
     from fore_rsi.workflow_runtimes.experiment_report import ParentMetricValue
     from fore_rsi.workflow_runtimes.task import (
@@ -253,20 +604,38 @@ def build_e2e_workflow_class() -> type:
             text=f"Measured {value} tok/s.",
             summary=f"{value} tok/s",
             resources_released=True,
-            measurements=[metric],
+            measurements=[
+                metric,
+                ExperimentMetricResult(
+                    condition="stress-c32",
+                    metric="p99 latency",
+                    unit="ms",
+                    direction="lower",
+                    status="valid",
+                    value=120.0,
+                    evidence=evidence_relpath,
+                ),
+            ],
+            experiment_commands=[
+                "curl -fsS -X POST http://127.0.0.1:30000/flush_cache",
+                "agentx profile --concurrency 16 --benchmark-duration 90",
+            ],
+            estimated_seconds=480,
         )
         try:
             report.validate_measurements(
                 {"0"},
                 local_roots=(pool.directory.parent,),
                 relative_base=item_dir,
-                experiment_tier=item.experiment_tier,
             )
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
         pool.update(
             exploration_id,
             status="mature",
+            experiment_commands=report.experiment_commands,
+            estimated_seconds=report.estimated_seconds,
+            experiment_duration_seconds=340,
             experiment_summary=report.summary,
             measurements=report.measurements,
             analysis_summary="Adopted kernel fusion (+25% output throughput).",
@@ -309,7 +678,9 @@ def build_e2e_workflow_class() -> type:
                             common_constraints={"accuracy": "preserve baseline"},
                             resources=Resource(
                                 deployment_resources={"gpu": "1xA100"},
-                                experiment_resources=ExperimentResources(units={"gpu0": "A100-80GB"}),
+                                experiment_resources=ExperimentResources(
+                                    units={"gpu0": "A100-80GB"},
+                                ),
                             ),
                             stop_conditions=["Throughput >= 1200 tok/s"],
                             time_budget=300.0,
@@ -321,6 +692,57 @@ def build_e2e_workflow_class() -> type:
                 )
             if self.agent_scheduler.max_concurrent_workgroups((SampleExplorer, SampleChecker)) != 2:
                 raise AssertionError("Heterogeneous per-agent harness quotas did not sum to 2 workgroups.")
+
+            # Verify automatic model quota failover across active pools, `quota=0` standby fallbacks,
+            # and single-model exhaustion when no healthy fallback remains.
+            from fore_rsi.config import AgentConfig
+            from fore_rsi.workflow_runtimes import Workgroup as SchedulerWorkgroup
+
+            probe_wg = SchedulerWorkgroup("workgroup-quota-probe")
+            exhausted_claude_exp = SampleExplorer(
+                "explorer-probe",
+                probe_wg,
+                AgentConfig(harness="claude", model="opus", effort="high"),
+                workflow=self,
+            )
+            if (
+                not await self.agent_scheduler.report_quota_exhausted(exhausted_claude_exp)
+                or self.agent_scheduler.max_concurrent_workgroups((SampleExplorer, SampleChecker)) != 2
+                or self.agent_scheduler.quotas[SampleExplorer].get(("codex", "gpt-5.4", "xhigh")) != 2
+            ):
+                raise AssertionError("Active multi-model quota failover did not preserve 2 workgroups.")
+
+            standby_roles = {
+                "Explorer": [
+                    AgentAllocation(harness="claude", model="opus", effort="high", quota=2),
+                    AgentAllocation(harness="agy", model="gemini-4-neon", effort="high", quota=0),
+                ],
+                "Checker": [
+                    AgentAllocation(harness="agy", model="gemini-4-neon", effort="high", quota=2),
+                ],
+            }
+            async with self.agent_scheduler.role_quota_update(standby_roles):
+                pass
+            if (
+                not await self.agent_scheduler.report_quota_exhausted(exhausted_claude_exp)
+                or self.agent_scheduler.max_concurrent_workgroups((SampleExplorer, SampleChecker)) != 2
+                or self.agent_scheduler.quotas[SampleExplorer].get(("antigravity", "gemini-4-neon", "high")) != 2
+            ):
+                raise AssertionError("Standby `quota=0` model allocation was not promoted on failover.")
+
+            exhausted_agy_chk = SampleChecker(
+                "checker-probe",
+                probe_wg,
+                AgentConfig(harness="antigravity", model="gemini-4-neon", effort="high"),
+                workflow=self,
+            )
+            if (
+                await self.agent_scheduler.report_quota_exhausted(exhausted_agy_chk)
+                or self.agent_scheduler.max_concurrent_workgroups((SampleExplorer, SampleChecker)) != 0
+            ):
+                raise AssertionError("Expected False and 0 capacity when all configured models are exhausted.")
+            async with self.agent_scheduler.role_quota_update(roles):
+                pass
 
             # Verify cross-harness saved-member recency ordering, legacy `.studied` migration, and checkpoint scan.
             claude_rt = get_agent_runtime_class("claude")
@@ -350,26 +772,66 @@ def build_e2e_workflow_class() -> type:
             ):
                 raise AssertionError("Reopening earlier backend did not advance recency ordering.")
             write_private_text(
+                agy_rt.member_file_path(self.session_directory, "workgroup-2", "checker-2", ".id"),
+                "00000000-0000-0000-0000-000000000023\n",
+            )
+            write_private_text(
                 agy_rt.member_file_path(self.session_directory, "watchdog", "watchdog-3", ".id"),
                 "00000000-0000-0000-0000-000000000003\n",
             )
             write_private_text(
-                self.session_directory / "checkpoint.json",
+                self.workflow_runtime_directory / "checkpoint.json",
                 '{"explorer_fork_snapshot": "snap-legacy", '
-                '"exploration_groups": [{"workgroup_name": "workgroup-2", "explorer_name": "explorer-2"}]}\n',
+                '"exploration_groups": [{"workgroup_name": "workgroup-2", "explorer_name": "explorer-2", "checker_name": "checker-2"}]}\n',
             )
             scanned = load_checkpoint(self.session_directory, "claude")
             studied_marker = claude_rt.member_file_path(
                 self.session_directory, "workgroup-2", "explorer-2", ".studied"
             )
+            checker_studied_marker = agy_rt.member_file_path(
+                self.session_directory, "workgroup-2", "checker-2", ".studied"
+            )
             if (
                 scanned.workgroup_sequence < 2
                 or scanned.agent_name_counters.get("explorer") != 2
+                or scanned.agent_name_counters.get("checker") != 2
                 or scanned.watchdog != ("watchdog", "watchdog-3", 0)
                 or scanned.explorer_fork_snapshots != {"claude": "snap-legacy"}
                 or not studied_marker.is_file()
+                or not checker_studied_marker.is_file()
             ):
                 raise AssertionError(f"Multi-harness checkpoint scan/migration failed: {scanned}")
+
+            from fore_rsi.agent_runtimes.base_runtime import RuntimeForkSource
+            from fore_rsi.rsi_workflows.default.checkpoint import save_checkpoint
+            from fore_rsi.workflow_runtimes import ForkSnapshot, Workgroup
+
+            exp_snap = ForkSnapshot(
+                role=SampleExplorer,
+                runtime_source=RuntimeForkSource("claude", self.session_directory, "snap-exp"),
+            )
+            chk_snap = ForkSnapshot(
+                role=SampleChecker,
+                runtime_source=RuntimeForkSource("claude", self.session_directory, "snap-chk"),
+            )
+            role_wg = Workgroup(
+                "workgroup-role-fork",
+                fork_source={
+                    SampleExplorer: {"claude": exp_snap},
+                    SampleChecker: {"claude": chk_snap},
+                },
+            )
+            if (
+                role_wg.resolve_role_fork_source(SampleExplorer) != {"claude": exp_snap}
+                or role_wg.resolve_role_fork_source(SampleChecker) != {"claude": chk_snap}
+            ):
+                raise AssertionError("Per-role `Workgroup.fork_source` did not isolate same-harness roles.")
+            scanned.checker_fork_snapshots = {"antigravity": "snap-chk-agy"}
+            save_checkpoint(self.session_directory, scanned)
+            if load_checkpoint(self.session_directory, "claude").checker_fork_snapshots != {
+                "antigravity": "snap-chk-agy"
+            }:
+                raise AssertionError("`checker_fork_snapshots` did not round-trip in checkpoint.json.")
 
             self.task = task
             self.stop_requested = asyncio.Event()
@@ -380,6 +842,8 @@ def build_e2e_workflow_class() -> type:
                 ExplorationItem(
                     name="Baseline",
                     description="Initial reference throughput",
+                    estimated_seconds=420,
+                    experiment_duration_seconds=310,
                     status="mature",
                     measurements=[
                         ExperimentMetricResult(
@@ -390,14 +854,24 @@ def build_e2e_workflow_class() -> type:
                             status="valid",
                             value=1000.0,
                             evidence="artifacts/baseline.json",
-                        )
+                        ),
+                        ExperimentMetricResult(
+                            condition="stress-c32",
+                            metric="p99 latency",
+                            unit="ms",
+                            direction="lower",
+                            status="reference",
+                            value=200.0,
+                            evidence="artifacts/baseline.json",
+                        ),
                     ],
                 ),
                 task_revision_number=1,
             )
             baseline_file = pool.item_directory(baseline_id, "Baseline") / "artifacts" / "baseline.json"
-            write_private_text(baseline_file, '{"output_throughput": 1000.0}\n')
+            write_private_text(baseline_file, '{"output_throughput": 1000.0, "p99_latency_ms": 200.0}\n')
 
+            workspaces_root = self.session_directory / "workspaces"
             candidate_id = pool.add(
                 ExplorationItem(
                     name="Fused QKV Rope",
@@ -406,19 +880,54 @@ def build_e2e_workflow_class() -> type:
                     status="pending_confirmation",
                 ),
                 task_revision_number=1,
+                workspace_root=workspaces_root,
             )
-            pool.update(candidate_id, status="exploring", experiment_tier="micro")
+            allocated_candidate_ws = pool.get(candidate_id).code_workspace_path
+            if allocated_candidate_ws != str((workspaces_root / "1-Fused QKV Rope").resolve()):
+                raise AssertionError(
+                    f"Expected auto-allocated workspace under workspaces/, got {allocated_candidate_ws!r}"
+                )
+            pool.update(
+                candidate_id,
+                status="exploring",
+                experiment_spec="Evaluate standalone QKV+RoPE kernel latency and numerical parity.",
+            )
             candidate_dir = pool.item_directory(candidate_id, "Fused QKV Rope")
+            write_private_text(candidate_dir / "experiment_report.json", '{"exploration_id": "1"}\n')
+            pool.update(
+                candidate_id,
+                status="exploring",
+                experiment_commands=["python bench_qkv_rope.py"],
+                estimated_seconds=60,
+                experiment_result="Missing warmup shape in initial spec.",
+                experiment_summary="Spec omission",
+            )
+            retried = pool.prepare_experiment_retry(
+                candidate_id,
+                experiment_spec="Evaluate standalone QKV+RoPE kernel across 4k and 32k shapes.",
+                record_entry="\n## Retry\nAdded 4k and 32k shapes to spec.\n",
+            )
+            if (
+                retried.experiment_commands
+                or retried.estimated_seconds is not None
+                or retried.experiment_result is not None
+                or not (candidate_dir / "experiment_report.attempt-1.json").is_file()
+            ):
+                raise AssertionError("Candidate `prepare_experiment_retry` failed to archive attempt.")
+
             write_private_text(candidate_dir / "artifacts" / "micro.json", '{"latency_us": 28.4}\n')
             write_private_text(candidate_dir / "experiment_report.json", '{"exploration_id": "1"}\n')
             pool.update(
                 candidate_id,
                 status="exploring",
-                experiment_result="Standalone kernel microbench 1.32x faster.",
-                experiment_summary="28.4 us (micro)",
+                experiment_commands=["python bench_qkv_rope.py --shapes 4096,32768"],
+                estimated_seconds=60,
+                experiment_duration_seconds=42,
+                experiment_result="Standalone kernel benchmark 1.32x faster.",
+                experiment_summary="28.4 us (42s check)",
                 measurements=[
                     ExperimentMetricResult(
-                        condition="qkv-rope-micro",
+                        condition="qkv-rope-kernel",
                         metric="kernel latency",
                         unit="us",
                         direction="lower",
@@ -428,24 +937,79 @@ def build_e2e_workflow_class() -> type:
                     )
                 ],
             )
+            promoted_stage1 = pool.advance_experiment_stage(candidate_id)
+            if (
+                promoted_stage1.prior_stage_durations != [42]
+                or promoted_stage1.experiment_commands
+                or promoted_stage1.estimated_seconds is not None
+                or not (candidate_dir / "experiment_report.stage-1-42s.json").is_file()
+            ):
+                raise AssertionError("`advance_experiment_stage` did not archive 42s exploratory stage.")
+
+            # Stage 2 exploratory slice (`180s` estimate) -> archive a second stage before full run.
+            write_private_text(candidate_dir / "experiment_report.json", '{"exploration_id": "1"}\n')
+            pool.update(
+                candidate_id,
+                status="exploring",
+                experiment_spec="Evaluate single-concurrency c=16 slice.",
+                experiment_commands=["agentx profile --concurrency 16 --benchmark-duration 60"],
+                estimated_seconds=180,
+                experiment_result="Single-concurrency c=16 slice +22% throughput.",
+                experiment_summary="+22% on c=16 slice",
+            )
             promoted = pool.advance_experiment_stage(candidate_id)
             if (
-                promoted.prior_experiment_tiers != ["micro"]
-                or not (candidate_dir / "experiment_report.stage-1-micro.json").is_file()
+                promoted.prior_stage_durations != [42, 180]
+                or not (candidate_dir / "experiment_report.stage-2-180s.json").is_file()
             ):
-                raise AssertionError("`advance_experiment_stage` did not archive micro stage.")
-            pool.update(candidate_id, status="experimenting")
+                raise AssertionError("`advance_experiment_stage` did not support multi-stage progression.")
+            pool.update(
+                candidate_id,
+                status="experimenting",
+                experiment_spec="Evaluate full c=1 and c=16 AgentX workload against baseline #0.",
+                estimated_seconds=480,
+            )
 
+            # Verify exploratory-published orthogonal `mature` branch alongside `#1`.
+            sibling_id = pool.add(
+                ExplorationItem(
+                    name="Batch Coalescer",
+                    description="Coalesce small requests before dispatch",
+                    parent_exploration_ids=[baseline_id],
+                    estimated_seconds=120,
+                    experiment_duration_seconds=95,
+                    status="mature",
+                    measurements=[
+                        ExperimentMetricResult(
+                            condition="stress-c32",
+                            metric="p99 latency",
+                            unit="ms",
+                            direction="lower",
+                            status="reference",
+                            value=150.0,
+                            evidence="artifacts/probe.json",
+                        )
+                    ],
+                ),
+                task_revision_number=1,
+            )
+            write_private_text(
+                pool.item_directory(sibling_id, "Batch Coalescer") / "artifacts" / "probe.json",
+                '{"p99_latency_ms": 150.0}\n',
+            )
+
+            knowledge_base = KnowledgeBase(self.session_directory)
             mcp_server = create_tool_mcp(
                 (
                     register_agent_tool(
                         record_candidate_report, pool=pool, baseline_evidence=str(baseline_file)
                     ),
+                    register_agent_tool(record_knowledge_entry, knowledge_base=knowledge_base),
                     register_agent_tool(stop_workflow, workflow=self),
                     register_agent_tool(resume_workflow, workflow=self),
                 )
             )
-            address_file = self.session_directory / "e2e-agent.mcp-url"
+            address_file = self.runtime_directory / "e2e-agent.mcp-url"
             await self.tool_mcp_host.publish(mcp_server, address_file=address_file)
             try:
                 stdio_script = terminal_executable().parent / "tool_stdio.py"
@@ -463,22 +1027,6 @@ def build_e2e_workflow_class() -> type:
                         candidate_dir / "artifacts" / "metrics.json",
                         '{"output_throughput": 1250.0}\n',
                     )
-                    # Candidate is still at `probe` tier after promoting from `micro`; `valid` must be rejected
-                    # until promoted to `full`.
-                    premature_valid = await client.call_tool(
-                        "record_candidate_report",
-                        {
-                            "exploration_id": candidate_id,
-                            "value": 1250.0,
-                            "evidence_relpath": "artifacts/metrics.json",
-                        },
-                    )
-                    if not premature_valid.is_error or "Screening tier 'probe'" not in str(
-                        premature_valid.content
-                    ):
-                        raise AssertionError("Expected `status='valid'` to be rejected on `probe` tier.")
-
-                    pool.update(candidate_id, experiment_tier="full")
                     rejected = await client.call_tool(
                         "record_candidate_report",
                         {
@@ -500,6 +1048,153 @@ def build_e2e_workflow_class() -> type:
                     if accepted.is_error:
                         raise AssertionError(f"Valid MCP submission failed: {accepted.content}")
 
+                    # Verify `record_knowledge_entry` rejects log-style names & brief motivations cleanly,
+                    # then indexes both English `knowledge` (with fenced `#` comments) and Chinese Watchdog
+                    # `meta-knowledge` entries without sidecar files.
+                    bad_slug_file = (
+                        knowledge_base.kind_directory("knowledge") / "kernel-design" / "item-1.md"
+                    )
+                    write_private_text(bad_slug_file, "# Stub\n")
+                    bad_slug = await client.call_tool(
+                        "record_knowledge_entry",
+                        {
+                            "kind": "knowledge",
+                            "entry_path": "kernel-design/item-1.md",
+                            "summary": "Chronological log slug must be rejected.",
+                        },
+                    )
+                    bad_slug_file.unlink(missing_ok=True)
+                    kb_entry_file = (
+                        knowledge_base.kind_directory("knowledge")
+                        / "kernel-design"
+                        / "fused-qkv-rope-register-bound.md"
+                    )
+                    write_private_text(
+                        kb_entry_file,
+                        "# Fusing QKV Projection and RoPE Cuts HBM Round-Trips Below 64 Registers\n\n"
+                        "Fusing QKV projection with rotary position embedding eliminates an intermediate HBM "
+                        "write-read pass at 256K context, verified by full AgentX c=16 evaluation (+25% throughput).\n\n"
+                        "## Motivation\n\nToo short.\n\n"
+                        "## Principles and Analysis\n\nBody.\n\n"
+                        "## Method\n\nBody.\n\n"
+                        "## Results and Boundaries\n\nBody.\n\n"
+                        "## References\n\nSee explorations/1-Fused QKV Rope/record.md.\n",
+                    )
+                    shallow_motivation = await client.call_tool(
+                        "record_knowledge_entry",
+                        {
+                            "kind": "knowledge",
+                            "entry_path": "kernel-design/fused-qkv-rope-register-bound.md",
+                            "summary": "Fusing QKV and RoPE removes intermediate HBM traffic.",
+                        },
+                    )
+                    if (
+                        not bad_slug.is_error
+                        or not shallow_motivation.is_error
+                        or knowledge_base.list_session("knowledge")
+                    ):
+                        raise AssertionError(
+                            "Expected `record_knowledge_entry` to reject log slugs and brief Motivation without indexing."
+                        )
+
+                    write_private_text(
+                        kb_entry_file,
+                        "# Fusing QKV Projection and RoPE Cuts HBM Round-Trips Below 64 Registers\n\n"
+                        "Fusing QKV projection with rotary position embedding eliminates an intermediate HBM "
+                        "write-read pass during 256K-context decoding, delivering a verified +25% output "
+                        "throughput gain at concurrency 16 while keeping per-thread register usage under 64.\n\n"
+                        "## Motivation\n\n"
+                        "In 256K-context decoding at concurrency 16, separate QKV projection and RoPE kernels "
+                        "materialize the full query-key tensor to HBM only to reload it microseconds later, "
+                        "accounting for 29% of per-token latency in profiler traces. Naive fusion attempts that "
+                        "preload full rotary tables per thread spill past 96 registers and halve SM occupancy, "
+                        "erasing the memory-bandwidth savings.\n\n"
+                        "## Principles and Analysis\n\n"
+                        "Keeping head pairs in registers across the linear epilogue saves `2 * B * H * D * 2` "
+                        "bytes of HBM traffic per layer as long as register pressure stays below the 64-register "
+                        "occupancy cliff.\n\n"
+                        "## Method\n\n"
+                        "Apply rotary cos/sin in the GEMM epilogue before writing paged KV slots:\n\n"
+                        "```python\n"
+                        "# Epilogue comment with # and ## markers inside fenced code\n"
+                        "## Verify fenced comments never split Markdown headings\n"
+                        "q_rot = apply_rope_in_registers(acc_q, cos, sin)\n"
+                        "```\n\n"
+                        "## Results and Boundaries\n\n"
+                        "Full `valid` evaluation on `agentx-256k-c16` improved output throughput from 1000.0 "
+                        "to 1250.0 tok/s (+25%). Above head dimension 256 in FP32 accumulation, register spills "
+                        "reappear and require split-epilogue staging.\n\n"
+                        "## References\n\n"
+                        "Verified in `../../explorations/1-Fused QKV Rope/record.md`.\n",
+                    )
+                    recorded_kb = await client.call_tool(
+                        "record_knowledge_entry",
+                        {
+                            "kind": "knowledge",
+                            "entry_path": "kernel-design/fused-qkv-rope-register-bound.md",
+                            "summary": "Epilogue QKV+RoPE fusion removes intermediate HBM traffic (+25% c=16 throughput) when registers stay <= 64.",
+                            "category_title": "Kernel Design",
+                        },
+                    )
+                    if recorded_kb.is_error:
+                        raise AssertionError(f"Valid `knowledge` entry rejected: {recorded_kb.content}")
+
+                    meta_entry_file = (
+                        knowledge_base.kind_directory("meta-knowledge")
+                        / "evaluation"
+                        / "warm-server-cache-flush.md"
+                    )
+                    write_private_text(
+                        meta_entry_file,
+                        "# 跨并发顺序评测时复用常驻热服务并显式清空请求缓存\n\n"
+                        "对同一候选版本连续评测多个并发档位时，保持已加载的模型服务进程常驻并在档位切换间调用缓存重置接口，"
+                        "既能省去每次数分钟的模型与图重捕获冷启动，又能避免前缀缓存残留污染吞吐与延迟结论。\n\n"
+                        "## 动机\n\n"
+                        "在大模型长上下文评测中，单次拉起服务加载权重与捕获各档 CUDA Graph 往往需要 3 到 5 分钟，而实际稳态测量窗口只有 60 到 90 秒。"
+                        "如果 Experimenter 每测一个并发档位都重启进程，70% 以上的 GPU 租约时间都消耗在重复冷启动上，导致探索分支长时间排队等待；"
+                        "反过来，如果直接在同一进程上连跑多轮却不清理基数树前缀缓存，后一轮请求会命中前一轮留下的 KV 缓存，测出虚高的假吞吐。\n\n"
+                        "## 原理与判断\n\n"
+                        "权重驻留与编译图属于跨工况不变状态，而请求队列与 KV 前缀缓存属于单轮可变状态。只要候选二进制与启动参数未变，"
+                        "重置可变缓存即可在几十毫秒内恢复与冷启动等价的干净稳态基线。\n\n"
+                        "## 具体做法\n\n"
+                        "1. 同一候选需要测量多个并发或输入分布时，只启动一次服务并等待预热就绪。\n"
+                        "2. 每个工况开始前调用 `/flush_cache`（或框架等价状态重置接口）并确认活跃请求归零后再计时。\n\n"
+                        "## 边界与例外\n\n"
+                        "当待比较的两个工况本身需要修改服务启动期静态参数（如张量并行度、显存池比例或量化格式），或者前一轮触发了设备端异常时，"
+                        "必须完整重启进程，不可强行复用旧实例。\n\n"
+                        "## 实例与参考\n\n"
+                        "见本会话巡查报告 `../../watchdog/watchdog-1-review-1.md` 与探索项 `#1` 的实验执行记录。\n",
+                    )
+                    recorded_meta = await client.call_tool(
+                        "record_knowledge_entry",
+                        {
+                            "kind": "meta-knowledge",
+                            "entry_path": "evaluation/warm-server-cache-flush.md",
+                            "summary": "同一候选跨工况评测复用热服务并在轮次间调用 /flush_cache，兼顾周转速度与基线公平。",
+                            "category_title": "实验评测与保真",
+                        },
+                    )
+                    if recorded_meta.is_error:
+                        raise AssertionError(f"Valid Chinese `meta-knowledge` entry rejected: {recorded_meta.content}")
+
+                    validated_tree = validate_knowledge_tree(
+                        knowledge_base.directory, source="session"
+                    )
+                    if len(validated_tree["knowledge"]) != 1 or len(validated_tree["meta-knowledge"]) != 1:
+                        raise AssertionError(f"Unexpected validated session knowledge tree: {validated_tree}")
+                    orphan_file = (
+                        knowledge_base.kind_directory("knowledge") / "kernel-design" / "unindexed-topic.md"
+                    )
+                    write_private_text(orphan_file, kb_entry_file.read_text(encoding="utf-8"))
+                    try:
+                        validate_knowledge_tree(knowledge_base.directory, source="session")
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError("Expected `validate_knowledge_tree` to reject unindexed orphan file.")
+                    finally:
+                        orphan_file.unlink(missing_ok=True)
+
                     stopped = await client.call_tool(
                         "stop_workflow",
                         {"reason": "Target speedup reached; user requested stop.", "finish_task": True},
@@ -507,25 +1202,258 @@ def build_e2e_workflow_class() -> type:
                     if stopped.is_error:
                         raise AssertionError(f"Coordinator `stop_workflow` failed: {stopped.content}")
 
-                    # `resume_workflow` while `submissions_closed` must fail without clearing `task_stop.json`.
+                    # `resume_workflow` while `submissions_closed` must fail without clearing `runtime/task/stop.json`.
                     resume_while_stopping = await client.call_tool("resume_workflow", {})
                     if not resume_while_stopping.is_error or self.task.recorded_stop is None:
                         raise AssertionError("Expected `resume_workflow` during shutdown to preserve `TaskStop`.")
             finally:
                 await self.tool_mcp_host.unpublish(mcp_server)
 
+            catalog_sources = {
+                row["condition"]: row["baseline_source"] for row in pool.comparison_catalog()
+            }
+            if catalog_sources.get("stress-c32") != "#0 (reference)":
+                raise AssertionError(f"Expected `#0 (reference)` fallback in catalog, got: {catalog_sources}")
+            from fore_rsi.rsi_workflows.default.agents.explorer.tools import (
+                reclaim_retired_workspaces,
+            )
+
+            # Seed a reusable git repository under `shared_cache.repos_dir` and link worktrees into `workspaces/`.
+            cached_repo = self.shared_cache.repos_dir / "demo-engine"
+            cached_repo.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(
+                subprocess.run, ["git", "-C", str(cached_repo), "init", "-q"], check=True
+            )
+            write_private_text(cached_repo / "impl.py", "x = 1\n")
+            await asyncio.to_thread(
+                subprocess.run, ["git", "-C", str(cached_repo), "add", "impl.py"], check=True
+            )
+            await asyncio.to_thread(
+                subprocess.run,
+                [
+                    "git",
+                    "-c",
+                    "user.name=ForeRSI",
+                    "-c",
+                    "user.email=e2e@fore-rsi.local",
+                    "-C",
+                    str(cached_repo),
+                    "commit",
+                    "-q",
+                    "-m",
+                    "init",
+                ],
+                check=True,
+            )
+
+            mature_checkout = workspaces_root / "2-Batch Coalescer"
+            retired_checkout = workspaces_root / "3-Combined QKV + Batch Coalescer"
+            await asyncio.to_thread(
+                subprocess.run,
+                ["git", "-C", str(cached_repo), "worktree", "add", "-q", "--detach", str(mature_checkout)],
+                check=True,
+            )
+            await asyncio.to_thread(
+                subprocess.run,
+                ["git", "-C", str(cached_repo), "worktree", "add", "-q", "--detach", str(retired_checkout)],
+                check=True,
+            )
+            write_private_text(retired_checkout / "impl.py", "x = 2\n")
+            pool.update(sibling_id, code_workspace_path=str(mature_checkout))
+            merged_id = pool.add(
+                ExplorationItem(
+                    name="Combined QKV + Batch Coalescer",
+                    description="Synthesize #1 and #2",
+                    parent_exploration_ids=[candidate_id, sibling_id],
+                    code_workspace_path=str(retired_checkout),
+                    analysis_summary="Profiled GDN base kernel share (58%) before retiring prototype.",
+                    status="retired",
+                ),
+                task_revision_number=1,
+            )
+            write_private_text(
+                pool.item_directory(merged_id, "Combined QKV + Batch Coalescer")
+                / "artifacts"
+                / "gdn_profile.json",
+                '{"gdn_share_pct": 58.0}\n',
+            )
+            reclaimed = reclaim_retired_workspaces(
+                pool, workspaces_root, shared_cache=self.shared_cache
+            )
+            archived_patch = (
+                pool.item_directory(merged_id, "Combined QKV + Batch Coalescer") / "workspace.patch"
+            )
+            if (
+                reclaimed != [merged_id]
+                or retired_checkout.exists()
+                or not mature_checkout.is_dir()
+                or not archived_patch.is_file()
+            ):
+                raise AssertionError(
+                    f"Expected retired workspace reclamation to archive workspace.patch and delete {retired_checkout}."
+                )
+
             watchdog = WatchdogReports(self.session_directory)
-            review_dir = watchdog.start_review("watchdog-1", 1)
-            review_path = review_dir / "review.md"
+            review_path = watchdog.start_review("watchdog-1", 1)
             write_private_text(review_path, "# Watchdog Review #1\n\nAll branches healthy.\n")
-            watchdog.publish(review_path, review_dir)
+            watchdog.publish(review_path, review_path)
 
             if self.task.recorded_stop is None or self.task.recorded_stop.cause != "operator":
                 raise AssertionError(f"Expected operator TaskStop, got {self.task.recorded_stop}")
+
+            # Verify cross-harness token usage deduplication (streaming + fork seeds), built-in Gemini 4 / Qwen
+            # official pricing, and `pricing.toml` custom overrides.
+            from fore_rsi.agent_runtimes.usage import resolve_model_pricing
+            from fore_rsi.config import user_pricing_path
+
+            write_private_text(
+                user_pricing_path(),
+                '[models."internal-coder-70b"]\ninput = 2.0\noutput = 10.0\ncache_read = 0.2\n',
+            )
+            for built_in_slug, expected_in in (
+                ("gemini-4-neon-high", 3.0),
+                ("gemini-4-carbon-high", 4.0),
+                ("gemini-4-hydrogen-tiered-xhigh", 1.5),
+                ("qwen3.8-27b", 0.4),
+                ("internal-coder-70b", 2.0),
+            ):
+                resolved = resolve_model_pricing(built_in_slug)
+                if resolved is None or abs(resolved.input - expected_in) > 1e-6:
+                    raise AssertionError(
+                        f"Expected `{built_in_slug}` input rate {expected_in}, got {resolved}"
+                    )
+            claude_seed_jsonl = (
+                claude_rt.harness_dir(self.session_directory)
+                / "snapshots"
+                / "seed-1"
+                / "00000000-0000-0000-0000-000000000001.jsonl"
+            )
+            write_private_text(
+                claude_seed_jsonl,
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "id": "msg_seed_1",
+                            "role": "assistant",
+                            "model": "claude-opus-5-5",
+                            "usage": {
+                                "input_tokens": 100_000,
+                                "cache_read_input_tokens": 0,
+                                "cache_creation_input_tokens": 0,
+                                "output_tokens": 5_000,
+                            },
+                        },
+                    }
+                )
+                + "\n",
+            )
+            claude_seed_member = claude_rt.member_file_path(
+                self.session_directory, "workgroup-1", "explorer-1", ".session"
+            )
+            write_private_text(
+                claude_seed_member,
+                json.dumps(
+                    {"id": "00000000-0000-0000-0000-000000000001", "native_profile": True}
+                )
+                + "\n",
+            )
+            write_private_text(
+                claude_seed_member.parent
+                / "projects"
+                / "agents"
+                / claude_seed_member.stem
+                / "00000000-0000-0000-0000-000000000001.jsonl",
+                claude_seed_jsonl.read_text(encoding="utf-8"),
+            )
+            write_private_text(
+                claude_session,
+                json.dumps(
+                    {
+                        "id": "00000000-0000-0000-0000-000000000002",
+                        "native_profile": True,
+                        "fork_transcript": str(claude_seed_jsonl),
+                    }
+                )
+                + "\n",
+            )
+            # Include the copied `msg_seed_1` plus two streaming rows sharing `msg_child_1` on `gpt-5.4` (>272K tier).
+            child_turn_row = json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg_child_1",
+                        "role": "assistant",
+                        "model": "gpt-5.4",
+                        "usage": {
+                            "input_tokens": 100_000,
+                            "cache_read_input_tokens": 200_000,
+                            "cache_creation_input_tokens": 0,
+                            "output_tokens": 10_000,
+                        },
+                    },
+                }
+            )
+            write_private_text(
+                claude_session.parent
+                / "projects"
+                / "agents"
+                / claude_session.stem
+                / "00000000-0000-0000-0000-000000000002.jsonl",
+                claude_seed_jsonl.read_text(encoding="utf-8")
+                + child_turn_row
+                + "\n"
+                + child_turn_row
+                + "\n",
+            )
+
+            pi_rt = get_agent_runtime_class("pi")
+            pi_checker_dir = pi_rt.member_file_path(
+                self.session_directory, "workgroup-1", "checker-1"
+            )
+            write_private_text(
+                pi_checker_dir / "session.jsonl",
+                json.dumps(
+                    {
+                        "id": "pi_chk_1",
+                        "message": {
+                            "role": "assistant",
+                            "model": "gemini-4-neon-high",
+                            "usage": {
+                                "input": 50_000,
+                                "cacheRead": 100_000,
+                                "cacheWrite": 0,
+                                "output": 2_000,
+                                "totalTokens": 152_000,
+                            },
+                        },
+                    }
+                )
+                + "\n",
+            )
+
+            usage_summary = self.flush_usage(active_seconds=125.0, items=pool.list())
+            # Expected totals:
+            # - explorer-1 (claude-opus-5-5): 100K in ($0.40) + 5K out ($0.10) = 105K tok, $0.50
+            # - explorer-2 (gpt-5.4 >272K tier, deduped to 1 call & seed excluded):
+            #     100K in * $5/M ($0.50) + 200K cr * $0.5/M ($0.10) + 10K out * $22.5/M ($0.225) = 310K tok, $0.825
+            # - checker-1 (built-in gemini-4-neon $3 / $0.15 / $15):
+            #     50K in * $3/M ($0.15) + 100K cr * $0.15/M ($0.015) + 2K out * $15/M ($0.03) = 152K tok, $0.195
+            # Sum: 3 calls, 567,000 tokens, $1.52 USD; experiment_seconds = 310 + (42+180+340) + 95 = 967s.
+            if (
+                usage_summary.total.turns != 3
+                or usage_summary.total.total_tokens != 567_000
+                or abs(usage_summary.total.cost_usd - 1.52) > 1e-6
+                or usage_summary.unpriced_models
+                or usage_summary.experiment_seconds != 967
+            ):
+                raise AssertionError(f"Unexpected aggregated session usage/cost: {usage_summary}")
+
             write_task_report(
                 pool,
                 "Maximize single-node output throughput under 256K context.",
                 outcome=self.stop_reason,
+                usage=usage_summary,
             )
             return WorkflowState.STOPPED
 
@@ -546,48 +1474,175 @@ def build_e2e_workflow_class() -> type:
 
 
 async def verify_outputs_and_tui(session_dir: Path) -> None:
-    """Verify `report.md`, PNG/CSV charts, and headless `WorkProgressApp` operator-stop rendering."""
+    """Verify `report.md`, PNG progress charts, and headless `WorkProgressApp` operator-stop rendering."""
     from textual.widgets import Static, Tabs
 
     from fore_rsi.ui.tui.work_progress.app import WorkProgressApp
     from fore_rsi.ui.tui.work_progress.exploration_graph import ExplorationGraph
 
+    top_level_names = {entry.name for entry in session_dir.iterdir()}
+    expected_top_level = {
+        "report.md",
+        "report_assets",
+        "explorations",
+        "workspaces",
+        "watchdog",
+        "knowledge_base",
+        "runtime",
+    }
+    if top_level_names != expected_top_level:
+        raise AssertionError(
+            f"Session root contains unexpected entries: {sorted(top_level_names)} vs {sorted(expected_top_level)}"
+        )
+
     report_md = (session_dir / "report.md").read_text(encoding="utf-8")
-    figures_dir = session_dir / "figures" / "progress"
+    assets_dir = session_dir / "report_assets"
+    usage_json = session_dir / "runtime" / "usage.json"
     if (
         "+25%" not in report_md
+        or "+40%" not in report_md
+        or "| Node | Parents | Exploration |" not in report_md
+        or "| #1, #2 |" not in report_md
         or "Stopped by user request" not in report_md
-        or not list(figures_dir.glob("*.png"))
-        or not list(figures_dir.glob("*.csv"))
+        or "## Efficiency and cost" not in report_md
+        or "## Knowledge base" not in report_md
+        or "knowledge_base/knowledge/kernel-design/fused-qkv-rope-register-bound.md" not in report_md
+        or "knowledge_base/meta-knowledge/evaluation/warm-server-cache-flush.md" not in report_md
+        or "$1.52" not in report_md
+        or not usage_json.is_file()
+        or list(assets_dir.glob("*.csv"))
+        or not list(assets_dir.glob("*.png"))
     ):
-        raise AssertionError("Expected gain summary, user stop reason, CSVs, and PNGs in session output.")
+        raise AssertionError(
+            "Expected gain summary, efficiency/cost table, knowledge base links, usage.json, and PNGs (no CSVs) in session output."
+        )
 
     app = WorkProgressApp(session_dir)
-    async with app.run_test(size=(110, 30)) as pilot:
+    async with app.run_test(size=(150, 30)) as pilot:
         await pilot.pause()
         status_banner = str(app.query_one("#session-status", Static).render())
+        cost_banner = str(app.query_one("#session-cost", Static).render())
         canvas_text = str(app.query_one(ExplorationGraph).canvas_surface.render())
         if "Stopped by user" not in status_banner:
-            raise AssertionError(f"Expected operator stop banner in TUI, got: {status_banner!r}")
+            raise AssertionError(f"Expected operator stop in TUI status banner, got: {status_banner!r}")
+        if "$1.52" not in cost_banner or "567K tok" not in cost_banner or "55% cache" not in cost_banner:
+            raise AssertionError(f"Expected dedicated `#session-cost` badge in TUI, got: {cost_banner!r}")
         if (
             "#0 Baseline" not in canvas_text
+            or "1000 tok/s" not in canvas_text
             or "#1 Fused QKV Rope" not in canvas_text
+            or "+40.0% · 120 ms" not in canvas_text
+            or "150 ms (ref)" not in canvas_text
             or "Watchdog #1" not in canvas_text
             or "►" not in canvas_text
         ):
-            raise AssertionError(f"WorkProgressApp DAG missing expected nodes/arrows:\n{canvas_text}")
+            raise AssertionError(f"WorkProgressApp DAG missing expected nodes/metrics:\n{canvas_text}")
         if len(app.report_paths) != 1:
             raise AssertionError(f"Expected 1 Watchdog report in TUI, got {app.report_paths}")
-        if str(app.query_one("#detail-parents", Static).render()) != "report.md":
-            raise AssertionError("Expected leftmost `overview-tab` to open `report.md` initially.")
+        if app.details.tab != "overview-tab" or app.query("#detail-name") or app.query("#detail-parents"):
+            raise AssertionError("Expected static left-aligned `#detail-tabs` bar opened on `overview-tab`.")
+        import io
+
+        from rich.console import Console
+
+        overview_console = Console(file=io.StringIO(), width=120, record=True)
+        overview_console.print(app.details.render_overview_view())
+        overview_text = overview_console.export_text()
+        if (
+            "Maximize single-node output throughput under 256K context." not in overview_text
+            or "◆ agentx-256k-c16" not in overview_text
+            or "◆ stress-c32" not in overview_text
+            or "1250 (+25%)" not in overview_text
+            or "120 (+40%)" not in overview_text
+            or "Explorations" not in overview_text
+            or "Knowledge base" in overview_text
+            or "Efficiency and cost" in overview_text
+        ):
+            raise AssertionError(
+                f"Expected concise condition-grouped `Overview` without duplicate KB/cost tables, got:\n{overview_text}"
+            )
+
+        overview_body = app.query_one("#overview-body", Static)
+        sel_y = overview_body.region.y + 2
+        await pilot.mouse_down(offset=(2, sel_y))
+        await pilot.hover(offset=(32, sel_y))
+        await pilot.mouse_up(offset=(32, sel_y))
+        await pilot.pause()
+        if not (app.screen.get_selected_text() or "").strip():
+            raise AssertionError("Expected lower-pane text selection in `Work progress` to extract text.")
+
+        await app.action_show_cost()
+        await pilot.pause()
+        app.action_toggle_members()
+        await pilot.pause()
+        cost_console = Console(file=io.StringIO(), width=120, record=True)
+        cost_console.print(app.details.render_cost_view(app.usage_summary))
+        cost_text = cost_console.export_text()
+        if (
+            app.details.tab != "cost-tab"
+            or not app.details.members_expanded
+            or "$1.52" not in cost_text
+            or "$3/$0.15/$15" not in cost_text
+            or "$2.5/$0.25/$15↑" not in cost_text
+            or "Explorer" not in cost_text
+            or "Checker" not in cost_text
+            or "gpt-5.4" not in cost_text
+            or "gemini-4-neon" not in cost_text
+            or "workgroup-2/explorer-2" not in cost_text
+        ):
+            raise AssertionError(f"Expected `Cost & usage` KPI, share bars, and members in TUI, got:\n{cost_text}")
+
+        app.apply_language("zh")
+        zh_cost_console = Console(file=io.StringIO(), width=120, record=True)
+        zh_cost_console.print(app.details.render_cost_view(app.usage_summary))
+        zh_cost_text = zh_cost_console.export_text()
+        if "估算成本" not in zh_cost_text or "按角色拆分" not in zh_cost_text or "成员明细" not in zh_cost_text:
+            raise AssertionError(f"Expected Chinese localization in `Cost & usage`, got:\n{zh_cost_text}")
+        app.apply_language("en")
+
+        app.query_one("#detail-tabs", Tabs).active = "knowledge-tab"
+        await pilot.pause()
+        await app.action_toggle_knowledge_entry(
+            "knowledge/kernel-design/fused-qkv-rope-register-bound.md"
+        )
+        await pilot.pause()
+        kb_console = Console(file=io.StringIO(), width=120, record=True)
+        kb_console.print(app.details.render_knowledge_view())
+        kb_text = kb_console.export_text()
+        if (
+            app.details.tab != "knowledge-tab"
+            or "Domain knowledge (1)" not in kb_text
+            or "Meta-knowledge (1)" not in kb_text
+            or "apply_rope_in_registers" not in kb_text
+            or "跨并发顺序评测时复用常驻热服务" not in kb_text
+        ):
+            raise AssertionError(f"Expected expandable `Knowledge` tab content in TUI, got:\n{kb_text}")
+
+        app.graph.focus()
         await pilot.press("right")
         await pilot.pause()
         app.query_one("#detail-tabs", Tabs).active = "experiment"
         await pilot.pause()
+        app.action_toggle_spec()
         app.action_toggle_commands()
         await pilot.pause()
-        if not app.details.commands_expanded:
-            raise AssertionError("Expected `action_toggle_commands` to expand commands.")
+        console = Console(file=io.StringIO(), width=110, record=True)
+        console.print(app.details.render_experiments_view(app.selected))
+        body_text = console.export_text()
+        if (
+            not app.details.spec_expanded
+            or not app.details.commands_expanded
+            or "#1  Fused QKV Rope" not in body_text
+            or "Parents #0" not in body_text
+            or "estimated 8m" not in body_text
+            or "actual 5m 40s" not in body_text
+            or "42s → 3m" not in body_text
+            or "AgentX workload" not in body_text
+            or "/flush_cache" not in body_text
+        ):
+            raise AssertionError(
+                f"Expected concrete duration labels and expanded spec/commands in TUI, got:\n{body_text}"
+            )
 
 
 def run_in_isolated_sandbox(raw_args: list[str]) -> int:

@@ -5,13 +5,15 @@
   </picture>
 </h1>
 
-<p align="center">An open-source Recursive Self-Improvement (RSI) framework for Agent Teams.</p>
+<p align="center">A Recursive Self-Improvement (RSI) framework for Agent Teams.</p>
 
 <p align="center">English | <a href="README_zh.md">简体中文</a></p>
 
-ForeRSI organizes multiple agents into an autonomous Agent Team that improves across nested feedback loops. In the inner task loop—where a single run often spans hours of sustained work—the team explores ideas in parallel, implements changes, and tests them on real experiments, using measured feedback to drive each next round while an independent Watchdog oversees progress and flags stalls or repeated mistakes.
+ForeRSI organizes multiple agents into role-specialized Agent Teams for complex tasks that require multi-round exploration and real-world experiments, driving continuous improvement across three layers:
 
-Because each inner run is long-running, compute-intensive, and subject to natural exploration variance, the outer loop avoids reacting to one-off outcomes and instead cautiously targets recurring bottlenecks across runs to evolve the workflow itself (the task loop and Watchdog rules): candidate workflow code must prove clear net gains on real tasks, undergo clean re-engineering, and receive human confirmation before being committed to the repository as reusable workflows; at the underlying framework layer, humans and agents also evolve ForeRSI itself. Agents in the same team can run across `Pi`, `Codex`, `Claude Code`, and `Antigravity` harnesses and different models for long-horizon work in inference optimization, software engineering, and scientific research.
+- Task layer: Following a Workflow, the team collaborates on a concrete objective—exploring ideas in parallel, implementing changes, and running real experiments so measured results guide each next step, while independent review, Watchdog oversight, and optional human input keep work on track and accumulate proven solutions and domain knowledge.
+- Workflow layer: Because a Workflow is itself code and accumulated know-how, humans and agents refine workflow designs whenever the same shortcomings recur across runs—testing changes on real tasks to confirm better results, faster convergence, or lower cost, then cleaning up the implementation and committing it for reuse with human confirmation.
+- Infrastructure layer: As evolving workflows call for new capabilities underneath, humans and agents collaborate to improve ForeRSI's underlying infrastructure, expanding the foundations available to every workflow.
 
 ## Quick start
 
@@ -109,14 +111,15 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### Start a task
 
-Open an interactive terminal in your target project directory and launch a named session with a Markdown task file. For example, run the [SGLang throughput task](tasks/inference-optimization/sglang-throughput.md) from the ForeRSI root:
+Open an interactive terminal in your target project directory and launch a named session with a Markdown task file. For example, run the [SGLang throughput task](tasks/inference-optimization/sglang-throughput.md) with the built-in `inference` workflow from the ForeRSI root:
 
 ```bash
 fore-rsi --session sglang-throughput \
+  --workflow inference \
   --task tasks/inference-optimization/sglang-throughput.md
 ```
 
-Before opening a new session, ForeRSI installs the selected harness (`pi` by default, or `codex`, `claude`, or `antigravity` via `--harness`) if missing, checks authentication, guides you through native sign-in right in the terminal when needed, and starts the Agent Team automatically.
+Before opening a new session, ForeRSI installs the selected harness (`pi` by default, or `codex`, `claude`, or `antigravity` via `--harness`) if missing, checks authentication, guides you through native sign-in right in the terminal when needed, and starts the Agent Team automatically. Omit `--workflow` to use the domain-general `default` workflow.
 
 To describe your task interactively instead of passing a file, omit `--task`:
 
@@ -137,11 +140,11 @@ fore-rsi list
 fore-rsi --session sglang-throughput
 ```
 
-When `sglang-throughput` already exists, `fore-rsi --session sglang-throughput` opens `Work progress` in the terminal while continuously updating the summary report at `cache/workflows/sglang-throughput/report.md`.
+When `sglang-throughput` already exists, `fore-rsi --session sglang-throughput` opens `Work progress` in the terminal while continuously updating `outputs/sglang-throughput/report.md`.
 
 ### Stop, resume, or delete a session
 
-Pause a running session while retaining its checkpoints, reports, and logs, resume it later from where it stopped, or delete it completely when you no longer need its records:
+Pause a running session while retaining its checkpoints, reports, and logs, resume it later from saved checkpoints, or delete it completely when you no longer need its records:
 
 ```bash
 # Stop the workflow and terminal server, keeping checkpoints and session data
@@ -150,51 +153,55 @@ fore-rsi stop --session sglang-throughput
 # Resume a stopped, interrupted, failed, or completed session
 fore-rsi resume --session sglang-throughput
 
-# Stop the session and remove its workflow directory and agent conversations
+# Stop the session and remove its session outputs and agent conversations (preserving shared cache)
 fore-rsi delete --session sglang-throughput
 ```
 
 ## How ForeRSI works
 
 <p align="center">
-  <img src="docs/assets/improvement-loop.png" alt="In the inner loop, an Agent Team explores approaches, executes work, and runs experiments under Watchdog oversight; in the outer loop, validated and engineered workflows are committed to the repository; at the framework layer, humans and agents evolve ForeRSI itself." width="720">
+  <img src="docs/assets/improvement-loop.png" alt="At the task layer, an Agent Team explores approaches, executes work, and runs experiments under Watchdog oversight; at the workflow layer, validated and clean workflows are committed for reuse; at the infrastructure layer, humans and agents evolve ForeRSI infrastructure." width="720">
 </p>
 
-ForeRSI evolves across the inner task loop, the outer workflow loop, and the framework layer:
+Across both task execution and workflow iteration, ForeRSI evaluates progress by three practical standards:
 
-### Inner loop: task iteration and live oversight
+- Effectiveness: Judge candidates by reproducible comparisons against baselines, keeping and combining changes that genuinely move the target metric while turning verified approaches and dead-end lessons into reusable knowledge.
+- Efficiency: Shorten per-round turnaround and overall convergence time by exploring in parallel, reusing prepared environments and intermediate work, and running quick checks before full evaluations.
+- Cost: Keep model calls and experimental compute in proportion to actual gains by matching model capability and benchmark scale to each role's job.
 
-For a target problem, the Agent Team iterates through three stages:
+### Task layer: execute concrete tasks
 
-1. Explore: Study the problem, baseline, and prior measurements to propose a concrete candidate direction within the task constraints.
-2. Execute: Implement code, configuration, or design changes in an isolated candidate workspace and prepare reproducible evaluation commands.
-3. Experiment: Run approved benchmarks or checks, confirm resource cleanup, and compare measured results against the baseline and prior versions to retain real improvements and guide the next iteration.
+For a given objective, the team works through a three-step loop:
 
-In the built-in `default` workflow, five roles divide the work:
+1. Explore: Use problem context, initial baselines, and accumulated experience to propose concrete, testable ideas within the task constraints.
+2. Execute: Implement the approach in an isolated workspace and specify what needs to be measured.
+3. Experiment: Run the evaluation, confirm the environment is clean afterward, compare measured results against the baseline, record what worked, and decide the next step.
+
+In the built-in general workflow, five roles divide the work:
 
 | Role | Responsibility |
 | --- | --- |
-| Coordinator | Parses task requirements and updates objectives, budgets, or team settings as needed during a run |
-| Explorer | Analyzes the problem and prior evidence, proposes directions, implements candidates, and summarizes conclusions from data |
-| Checker | Independently checks proposed directions, changes, experiment plans, and stop conditions against constraints and evidence |
-| Experimenter | Manages test resources, runs approved experiments, verifies cleanup, and records structured metric reports |
-| Watchdog | Periodically oversees exploration records and transcripts, reminds teammates when work stalls or repeats mistakes, and publishes review reports |
+| Coordinator | Understands task goals and constraints, coordinates budgets and team size during a run, and responds to user input |
+| Explorer | Studies the problem and prior data, proposes and implements candidates, summarizes findings, and records domain knowledge |
+| Checker | Independently checks proposed ideas, code changes, test plans, and stop conditions against task constraints and evidence |
+| Experimenter | Manages test resources, runs evaluations, confirms cleanup, and reports structured measurements |
+| Watchdog | Periodically checks overall progress and collaboration across effectiveness, efficiency, and cost, nudging teammates when work stalls or drifts and summarizing lessons across branches |
 
-### Outer loop: evolve workflows
+### Workflow layer: evolve workflows
 
-Inner-loop tasks typically run for hours on real hardware or clusters, leaving few repeated samples and significant run-to-run exploration variance. Reacting to every single run by adding rules or gates turns chance events into rigid overhead that slows collaboration and restricts model exploration. Incidental mistakes within a run are therefore handled on the spot by the inner-loop Checker and Watchdog, while the outer loop intervenes conservatively only when a structural bottleneck recurs across multiple long-horizon runs:
+A single run on a complex task takes time, spends real compute, and follows a path with natural randomness. Changing the process or adding rules after just one run easily turns a fluke into red tape that gets in the team's way. One-off mistakes inside a run are therefore handled on the spot by the Checker and Watchdog, while only recurring issues seen across multiple runs move to the workflow layer to improve the Workflow:
 
-1. Targeted iteration and separation: Test one attributable mechanism change at a time. Domain-agnostic improvements go to the default workflow, while stack-specific strategies are separated into dedicated domain workflows so the core loop stays lean.
-2. Real-task validation against prior runs: Reuse archived long-horizon runs as baselines and evaluate candidate workflows under matching task constraints across convergence speed, final results, and resource cost—stopping early when regressions appear up front and discarding changes that add complexity without clear net gains.
-3. Re-engineer and commit: Strip temporary experimental scaffolding, refactor validated workflow code into a clean, maintainable implementation alongside updated documentation, and commit it to the repository after human confirmation.
+1. Draft candidate workflow: Address one clear recurring issue at a time; put broadly useful improvements into the default workflow and keep stack-specific practices and knowledge in dedicated domain workflows so the default process stays simple.
+2. Validate on real tasks: Compare before and after under the same task and constraints across final results, convergence speed, and resource spend; stop early when regressions are obvious and drop changes that add complexity without real benefit.
+3. Re-engineer and confirm with humans: Clean up temporary experimental code, organize proven workflow logic and knowledge into a clear, maintainable implementation, and commit it for reuse after human confirmation.
 
-### Framework layer: evolve ForeRSI itself
+### Infrastructure layer: evolve underlying infrastructure
 
-When evolving workflows call for stronger foundational capabilities, humans and agents collaborate to improve the ForeRSI framework itself—such as multi-agent scheduling primitives, harness adapters, the terminal workspace, and session storage—expanding what upper-layer workflows can express.
+When workflow improvements require new building blocks underneath, humans and agents work together to upgrade ForeRSI's underlying infrastructure—such as multi-agent scheduling, cross-tool coordination, workspace management, and knowledge storage—landing verified changes so upper-layer workflows can express richer ways of working.
 
-## Custom workflows
+## Built-in and custom workflows
 
-Beyond the built-in workflow, you can adapt or write workflows in Python to define custom roles, tools, and prompt templates for your domain, and run them via `--workflow module:ClassName` or Python entry points. See [Custom Workflows](docs/workflows.md) for details.
+ForeRSI includes a general-purpose workflow (`default`) and a target-specialized inference optimization workflow (`inference`), and supports defining custom roles, collaboration logic, and tools in Python for domain-specific workflows. See [Custom Workflows](docs/workflows.md) for architecture and extension guides.
 
 ## Documentation
 

@@ -1,23 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Stdlib-only `agy` status-line hook reporting active conversation ID and idle readiness."""
+"""Stdlib-only `agy` status-line hook reporting live state and preserving user status bars."""
 
 import json
 import os
+import socket
+import subprocess
 import sys
+import time
+from contextlib import suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
 
 FORK_FOOTER_ENV = "FORE_RSI_AGY_FORK_FOOTER"
+ID_FILE_ENV = "FORE_RSI_AGY_ID_FILE"
+STATUS_FILE_ENV = "FORE_RSI_AGY_STATUS_FILE"
+MCP_ADDRESS_FILE_ENV = "FORE_RSI_MCP_ADDRESS_FILE"
+USER_STATUSLINE_ENV = "FORE_RSI_AGY_USER_STATUSLINE"
 
 
-def status_line_settings() -> dict[str, object]:
+def status_line_settings(*, stack_with_default: bool = False) -> dict[str, object]:
     """Return `--settings` JSON configuring `agy` to run this module as its status-line command.
 
-    Called by `native_fork.fork_conversation()`. Expands interpreter and script paths from
-    environment variables (`$FORE_RSI_AGY_PYTHON` / `%FORE_RSI_AGY_PYTHON%`) rather than interpolating
-    raw paths into the shell string so directories with spaces or shell metacharacters stay safe.
+    Called by `AntigravityAgentRuntime` and `native_fork.fork_conversation()`. Expands interpreter
+    and script paths from environment variables rather than interpolating raw paths into the shell
+    string so directories with spaces or shell metacharacters stay safe.
     """
     command = (
         '@"%FORE_RSI_AGY_PYTHON%" -I -S "%FORE_RSI_AGY_STATUSLINE%"'
@@ -29,51 +39,186 @@ def status_line_settings() -> dict[str, object]:
             "type": "command",
             "command": command,
             "enabled": True,
-            "stack_with_default": False,
+            "stack_with_default": stack_with_default,
         }
     }
 
 
-def status_line_environment(path: Path) -> dict[str, str]:
-    """Return environment variables binding `status_line_settings()` to output file `path`.
-
-    Called by `native_fork.fork_conversation()` to scope status snapshots to one private PTY
-    without touching the user's global `~/.gemini/antigravity-cli/settings.json`.
-    """
-    return {
+def status_line_environment(
+    path: Path,
+    *,
+    id_file: Path | None = None,
+    mcp_address_file: Path | None = None,
+    user_statusline: str | None = None,
+) -> dict[str, str]:
+    """Return environment variables binding `status_line_settings()` to member files and routes."""
+    environment = {
         "FORE_RSI_AGY_PYTHON": sys.executable,
         "FORE_RSI_AGY_STATUSLINE": str(Path(__file__).resolve()),
-        "FORE_RSI_AGY_STATUS_FILE": str(path.resolve()),
+        STATUS_FILE_ENV: str(path.resolve()),
     }
+    if id_file is not None:
+        environment[ID_FILE_ENV] = str(id_file.resolve())
+    if mcp_address_file is not None:
+        environment[MCP_ADDRESS_FILE_ENV] = str(mcp_address_file.resolve())
+    if user_statusline:
+        environment[USER_STATUSLINE_ENV] = user_statusline
+    return environment
 
 
 def report_status() -> None:
-    """Read `agy`'s status JSON from `stdin`, atomically update `status.json`, and print footer.
+    """Read `agy` status JSON on `stdin`, report member telemetry, and render any user status bar.
 
-    Executed via `python -I -S native_status.py` whenever `agy` refreshes its status bar. Drops
-    account/credential fields, writes only conversation identity and readiness flags atomically,
-    and prints `<nonce>:<conversation_id>` when `FORE_RSI_AGY_FORK_FOOTER` is set so `ForkTerminal`
-    can verify which conversation owns the rendered screen.
+    Executed via `python -I -S native_status.py` whenever `agy` refreshes its status bar:
+      - In `/fork` PTY mode (`FORE_RSI_AGY_FORK_FOOTER` set), waits for a bound `conversation_id`,
+        writes `status.json`, and prints `<nonce>:<conversation_id>`.
+      - In live member pane mode, records `status.json` (including pre-turn `idle` frames where
+        `conversation_id` is still empty), persists `<member>.id` once allocated, reports session
+        identity to `fore-rsi-terminal`, posts live state to `/status`, and pipes `raw` `stdin`
+        through `FORE_RSI_AGY_USER_STATUSLINE` when the user configured a custom status-line script.
     """
-    state = json.load(sys.stdin.buffer)
-    if not state.get("conversation_id"):
-        return  # Early TUI startup frames have no bound conversation yet.
-    path = Path(os.environ["FORE_RSI_AGY_STATUS_FILE"])
-    snapshot = {
-        "conversation_id": state["conversation_id"],
-        "transcript_path": state.get("transcript_path", ""),
-        "agent_state": state["agent_state"],
-        "tool_confirmation_pending": state.get("tool_confirmation_pending", False),
-        "pending_input_count": state.get("pending_input_count", 0),
+    raw = sys.stdin.buffer.read()
+    if not raw.strip():
+        return
+    state = json.loads(raw)
+    if not isinstance(state, dict):
+        return
+
+    conversation_id = str(state.get("conversation_id") or "")
+    footer = os.environ.get(FORK_FOOTER_ENV)
+    if footer and not conversation_id:
+        return
+
+    cost_obj = state.get("cost")
+    total_usd = (
+        float(cost_obj["total_usd"])
+        if isinstance(cost_obj, dict) and isinstance(cost_obj.get("total_usd"), int | float)
+        else None
+    )
+    snapshot: dict[str, object] = {
+        "conversation_id": conversation_id,
+        "transcript_path": str(state.get("transcript_path") or ""),
+        "agent_state": str(state.get("agent_state") or ""),
+        "tool_confirmation_pending": bool(state.get("tool_confirmation_pending", False)),
+        "pending_input_count": int(state.get("pending_input_count", 0) or 0),
     }
+    if total_usd is not None:
+        snapshot["cost_usd"] = total_usd
+
+    if status_file := os.environ.get(STATUS_FILE_ENV):
+        atomic_write_json(Path(status_file), snapshot)
+
+    if conversation_id:
+        if id_file := os.environ.get(ID_FILE_ENV):
+            persist_id_file(Path(id_file), conversation_id)
+        report_herdr_session(conversation_id, str(snapshot["transcript_path"]))
+
+    if address_file := os.environ.get(MCP_ADDRESS_FILE_ENV):
+        post_status_snapshot(Path(address_file), snapshot)
+
+    if footer:
+        print(f"{footer}:{conversation_id}")
+        return
+
+    if user_command := os.environ.get(USER_STATUSLINE_ENV, "").strip():
+        expanded = os.path.expanduser(user_command)
+        try:
+            completed = subprocess.run(
+                expanded,
+                shell=True,
+                input=raw,
+                capture_output=True,
+                timeout=4.0,
+                check=False,
+            )
+            if completed.returncode == 0 and completed.stdout:
+                sys.stdout.buffer.write(completed.stdout)
+                sys.stdout.buffer.flush()
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def atomic_write_json(path: Path, payload: dict[str, object]) -> None:
+    """Atomically write `payload` to `path` via a sibling temporary file."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with NamedTemporaryFile(
         dir=path.parent, mode="w", encoding="utf-8", delete_on_close=False
     ) as output:
-        json.dump(snapshot, output)
+        json.dump(payload, output)
         output.close()
+        os.chmod(output.name, 0o600)
         os.replace(output.name, path)
-    if footer := os.environ.get(FORK_FOOTER_ENV):
-        print(f"{footer}:{state['conversation_id']}")
+
+
+def persist_id_file(path: Path, conversation_id: str) -> None:
+    """Write `conversation_id` to `path` only when absent or changed."""
+    desired = conversation_id + "\n"
+    try:
+        if path.is_file() and path.read_text(encoding="utf-8") == desired:
+            return
+    except OSError:
+        pass
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with NamedTemporaryFile(
+        dir=path.parent, mode="w", encoding="utf-8", delete_on_close=False
+    ) as output:
+        output.write(desired)
+        output.close()
+        os.chmod(output.name, 0o600)
+        os.replace(output.name, path)
+
+
+def report_herdr_session(conversation_id: str, transcript_path: str) -> None:
+    """Report the active Antigravity conversation ID to `fore-rsi-terminal` on POSIX sockets."""
+    if os.environ.get("HERDR_ENV") != "1" or not hasattr(socket, "AF_UNIX"):
+        return
+    socket_path = os.environ.get("HERDR_SOCKET_PATH", "").strip()
+    pane_id = os.environ.get("HERDR_PANE_ID", "").strip()
+    if not socket_path or not pane_id:
+        return
+    seq = time.time_ns()
+    params: dict[str, object] = {
+        "pane_id": pane_id,
+        "source": "herdr:antigravity_cli",
+        "agent": "agy",
+        "seq": seq,
+        "agent_session_id": conversation_id,
+    }
+    if transcript_path:
+        params["agent_session_path"] = transcript_path
+    request = json.dumps(
+        {
+            "id": f"herdr:antigravity_cli:{seq}",
+            "method": "pane.report_agent_session",
+            "params": params,
+        }
+    )
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(0.3)
+            client.connect(socket_path)
+            client.sendall((request + "\n").encode("utf-8"))
+            client.recv(4096)
+    except OSError:
+        pass
+
+
+def post_status_snapshot(address_file: Path, snapshot: dict[str, object]) -> None:
+    """Best-effort POST of `snapshot` to the workflow member's loopback `/status` endpoint."""
+    with suppress(OSError, ValueError):
+        address = urlsplit(address_file.read_text(encoding="utf-8").strip())
+        if address.scheme != "http" or address.hostname != "127.0.0.1" or address.port is None:
+            return
+        capability_root = address.path.rsplit("/", 1)[0]
+        url = f"http://127.0.0.1:{address.port}{capability_root}/status"
+        request = Request(
+            url,
+            data=json.dumps(snapshot).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with build_opener(ProxyHandler({})).open(request, timeout=0.4) as reply:
+            reply.read()
 
 
 if __name__ == "__main__":

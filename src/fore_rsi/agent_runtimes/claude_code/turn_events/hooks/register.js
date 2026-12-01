@@ -7,6 +7,7 @@ let endpoint;
 let activeTurn;
 let roleInstructions;
 let steeredTurn;
+let completedTurn;
 let workflowPrompt = false;
 
 /** Connect workflow input and native turn events to this visible conversation. */
@@ -59,7 +60,10 @@ export function register(on) {
   on('turn.complete', async ($, e, next) => {
     if (!e.agentId) {
       if (activeTurn?.id === e.turnId) activeTurn = undefined;
-      const reason = steeredTurn === e.turnId && e.isAborted ? 'steered' : e.reason;
+      const reason = completedTurn === e.turnId && e.isAborted
+        ? 'completed_step'
+        : (steeredTurn === e.turnId && e.isAborted ? 'steered' : e.reason);
+      if (completedTurn === e.turnId) completedTurn = undefined;
       if (steeredTurn === e.turnId) steeredTurn = undefined;
       await report($, { event: 'complete', turnId: e.turnId, reason });
     }
@@ -83,6 +87,14 @@ async function readInputs($, addressFile) {
       const { mode, text } = JSON.parse(line);
       try {
         const turn = activeTurn?.id;
+        if (mode === 'complete_step') {
+          if (turn && activeTurn?.workflow) {
+            completedTurn = turn;
+            try { await $.turn.abort({ turnId: turn }); }
+            catch { completedTurn = undefined; }
+          }
+          continue;
+        }
         if (mode === 'steer' && turn) {
           steeredTurn = turn;
           try { await $.turn.abort({ turnId: turn }); }
