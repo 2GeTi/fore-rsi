@@ -8,16 +8,20 @@ import json
 import os
 import subprocess
 import sys
+from math import ceil
 from pathlib import Path
 from typing import Literal
 
 from loguru import logger
+from rich.color import Color
+from rich.segment import Segment, Segments
 from rich.style import Style
 from rich.text import Text
 from rich.theme import Theme
 from textual import events, on
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
+from textual.scrollbar import ScrollBar, ScrollBarRender
 from textual.widgets import Button, Static, Tab, Tabs
 
 from fore_rsi.agent_runtimes.usage import (
@@ -98,6 +102,61 @@ MARKDOWN_CONSOLE_THEME = Theme(
         "markdown.table.header": "bold",
     }
 )
+
+
+DEFAULT_SCROLLBAR_BACK = Color.parse("#555555")
+DEFAULT_SCROLLBAR_BAR = Color.parse("bright_magenta")
+
+
+class ThinScrollBarRender(ScrollBarRender):
+    """Render 1/8-cell hairline scrollbars (`▕` vertical, `▁` horizontal) instead of full-cell blocks."""
+
+    @classmethod
+    def render_bar(
+        cls,
+        size: int = 25,
+        virtual_size: float = 50,
+        window_size: float = 20,
+        position: float = 0,
+        thickness: int = 1,
+        vertical: bool = True,
+        back_color: Color = DEFAULT_SCROLLBAR_BACK,
+        bar_color: Color = DEFAULT_SCROLLBAR_BAR,
+    ) -> Segments:
+        """Draw a subtle 1/8-cell thumb while preserving Textual's grab and page-scroll hit targets."""
+        width_thickness = thickness if vertical else 1
+        blank = " " * width_thickness
+        thumb_glyph = ("▕" if vertical else "▁") * width_thickness
+        int_size = int(size)
+        if (
+            int_size > 0
+            and window_size > 0
+            and virtual_size > window_size
+        ):
+            bar_ratio = virtual_size / int_size
+            thumb_size = max(1.0, window_size / bar_ratio)
+            position_ratio = position / (virtual_size - window_size)
+            thumb_pos = (int_size - thumb_size) * position_ratio
+            start_index = max(0, min(int_size - 1, int(thumb_pos)))
+            end_index = max(start_index + 1, min(int_size, ceil(thumb_pos + thumb_size)))
+
+            upper_seg = Segment(blank, Style(bgcolor=back_color, meta={"@mouse.down": "scroll_up"}))
+            lower_seg = Segment(blank, Style(bgcolor=back_color, meta={"@mouse.down": "scroll_down"}))
+            thumb_seg = Segment(
+                thumb_glyph,
+                Style(color=bar_color, bgcolor=back_color, meta={"@mouse.down": "grab"}),
+            )
+            segments = [upper_seg] * int_size
+            segments[start_index:end_index] = [thumb_seg] * (end_index - start_index)
+            segments[end_index:] = [lower_seg] * (int_size - end_index)
+        else:
+            segments = [Segment(blank, Style(bgcolor=back_color))] * max(0, int_size)
+        if vertical:
+            return Segments(segments, new_lines=True)
+        return Segments((segments + [Segment.line()]) * thickness, new_lines=False)
+
+
+ScrollBar.renderer = ThinScrollBarRender
 
 
 class WorkProgressApp(App[None], inherit_bindings=False):
