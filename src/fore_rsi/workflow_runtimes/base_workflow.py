@@ -175,27 +175,52 @@ class BaseWorkflow(ABC):
             items=items,
         )
 
-    def publish_agent_states(self) -> None:
+    def publish_agent_states(self, *, paused_all: bool = False) -> None:
         """Persist `<session>/runtime/agent_states.json` for real-time `Agent team` visualization."""
+        if self.standby or (self.shutting_down and not paused_all):
+            return
+        states_file = self.runtime_directory / "agent_states.json"
         members: list[dict[str, object]] = []
         for wg in self.workgroups.values():
             for agent in wg.agents.values():
                 cfg = agent.agent_runtime.agent_config
+                state_val = (
+                    "paused"
+                    if (paused_all and agent.state.value != "failed")
+                    else agent.state.value
+                )
                 members.append(
                     {
                         "workgroup": wg.workgroup_name,
                         "agent": agent.agent_name,
                         "role": agent.role_name,
-                        "state": agent.state.value,
-                        "step": agent.active_step_name,
+                        "state": state_val,
+                        "step": None if paused_all else agent.active_step_name,
                         "model": cfg.model,
                         "effort": cfg.effort,
                     }
                 )
+        if paused_all and not members:
+            if not states_file.is_file():
+                return
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                existing = json.loads(states_file.read_text(encoding="utf-8"))
+                raw_members = existing.get("members") if isinstance(existing, dict) else None
+                if isinstance(raw_members, list) and raw_members:
+                    for entry in raw_members:
+                        if isinstance(entry, dict):
+                            if entry.get("state") != "failed":
+                                entry["state"] = "paused"
+                            entry["step"] = None
+                    write_private_text(
+                        states_file,
+                        json.dumps({"members": raw_members}, ensure_ascii=False) + "\n",
+                    )
+            return
         with suppress(OSError):
             self.runtime_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             write_private_text(
-                self.runtime_directory / "agent_states.json",
+                states_file,
                 json.dumps({"members": members}, ensure_ascii=False) + "\n",
             )
 
@@ -216,17 +241,34 @@ class BaseWorkflow(ABC):
 
         Called by `WorkflowRunner.run` while `self.tool_mcp_host` is serving role tools.
         """
+        outcome: WorkflowState | None = None
+        failed = False
         try:
             async with self.subflow_tasks:
                 try:
                     outcome = await self.run_workflow(workspace_id)
-                except BaseException:
+                except BaseException as error:
+                    failed = True
                     self.shutting_down = True
+                    if not self.stop_reason and not isinstance(error, asyncio.CancelledError):
+                        self.stop_reason = self.describe_unhandled_failure(error)
                     raise
                 finally:
+                    if failed or outcome == WorkflowState.STOPPED or bool(self.stop_reason):
+                        self.shutting_down = True
+                        self.publish_agent_states(paused_all=True)
                     await self.close_workflow()
+        except BaseException as error:
+            failed = True
+            self.shutting_down = True
+            if not self.stop_reason and not isinstance(error, asyncio.CancelledError):
+                self.stop_reason = self.describe_unhandled_failure(error)
+            raise
         finally:
             self.shutting_down = True
+            final_paused = failed or outcome == WorkflowState.STOPPED or bool(self.stop_reason)
+            if final_paused:
+                self.publish_agent_states(paused_all=True)
             if self.workgroups:
                 results = await asyncio.gather(
                     *(workgroup.close_members() for workgroup in self.workgroups.values()),
@@ -237,7 +279,62 @@ class BaseWorkflow(ABC):
                         raise result
                     if isinstance(result, BaseException):
                         logger.warning("Workgroup member cleanup failed during shutdown: {}", result)
+            if not self.standby:
+                await self.mount_post_run_transcript_panes(workspace_id, paused=final_paused)
         return outcome or WorkflowState.COMPLETED
+
+    def describe_unhandled_failure(self, error: BaseException) -> str:
+        """Unwrap `BaseExceptionGroup` leaves and append any unexpected MCP tool crash detail."""
+        leaf: BaseException = error
+        while isinstance(leaf, BaseExceptionGroup) and leaf.exceptions:
+            leaf = leaf.exceptions[0]
+        headline = str(leaf).strip() or type(leaf).__name__
+        tool_errors = [
+            agent.last_unexpected_tool_error
+            for group in self.workgroups.values()
+            for agent in group.agents.values()
+            if agent.last_unexpected_tool_error
+        ]
+        if tool_errors and tool_errors[-1] not in headline:
+            return f"{headline} ({tool_errors[-1]})"
+        return headline
+
+    async def mount_post_run_transcript_panes(self, workspace_id: str, *, paused: bool) -> None:
+        """Keep agent entries visible in the left sidebar as read-only transcripts after live panes close."""
+        session_name = self.session_directory.name
+        try:
+            from fore_rsi.agent_runtimes.saved_transcript import (
+                discover_saved_members,
+                mount_saved_member_panes,
+            )
+            from fore_rsi.ui.tui.work_progress.work_progress_runtime import (
+                prepare_progress_runtime,
+            )
+            from fore_rsi.utils.terminal import run_terminal
+
+            info_res = await run_terminal(
+                ["session", "info", "--json"], session_name, capture_output=True
+            )
+            info = json.loads(info_res.stdout)
+            if not info.get("running"):
+                return
+            ws_res = await run_terminal(
+                ["workspace", "list"], session_name, capture_output=True
+            )
+            workspaces = json.loads(ws_res.stdout).get("result", {}).get("workspaces", ())
+            if not any(ws.get("workspace_id") == workspace_id for ws in workspaces):
+                return
+            archive = await prepare_progress_runtime(session_name)
+            paused_set = discover_saved_members(self.session_directory) if paused else set()
+            await mount_saved_member_panes(
+                session_name,
+                self.session_directory,
+                workspace_id,
+                archive=archive,
+                paused_members=paused_set,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Skipping post-run transcript pane mount for {}: {}", session_name, exc)
 
     async def start_entry_agent[AgentT: BaseAgent](
         self,

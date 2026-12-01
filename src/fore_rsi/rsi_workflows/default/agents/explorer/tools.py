@@ -160,7 +160,11 @@ async def submit_exploration_item(*, explorer: "ExplorerAgent") -> dict[str, str
 
     # Stage 2: Reserve or auto-allocate `<session>/workspaces/<id>-<name>` and register the node in SQLite.
     checker_member = next(
-        (agent.agent_name for agent in explorer.workgroup.agents if agent.role_name == "Checker"),
+        (
+            agent.agent_name
+            for agent in explorer.workgroup.agents.values()
+            if agent.role_name == "Checker"
+        ),
         None,
     )
     exploration_item = ExplorationItem(

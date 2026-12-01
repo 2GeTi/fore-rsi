@@ -4,8 +4,8 @@
 """Terminal lineage DAG and Watchdog chain canvas with parent-aligned orthogonal routing."""
 
 from collections import defaultdict
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from graphlib import TopologicalSorter
 from pathlib import Path
 from typing import ClassVar
@@ -13,11 +13,11 @@ from typing import ClassVar
 from rich.text import Text
 from textual import events
 from textual.binding import BindingType
-from textual.containers import ScrollableContainer
-from textual.geometry import Region
+from textual.geometry import Offset, Region, Size
 from textual.message import Message
+from textual.scroll_view import ScrollView
+from textual.strip import Strip
 from textual.timer import Timer
-from textual.widgets import Static
 
 from fore_rsi.reporting import BASELINE_ID, comparison_key, improvement_percent
 from fore_rsi.workflow_runtimes.experiment_report import ExperimentMetricResult
@@ -35,7 +35,23 @@ from .i18n import (
     DisplayStatus,
 )
 
-__all__ = ["ExplorationGraph", "GraphNode", "nodes_equal"]
+__all__ = [
+    "ANIMATION_INTERVAL_SECONDS",
+    "ARROWHEAD",
+    "BOX_LINE_GLYPHS",
+    "BRIDGE_CROSS_GLYPH",
+    "LINE_DOWN",
+    "LINE_LEFT",
+    "LINE_RIGHT",
+    "LINE_UP",
+    "BakedCometBox",
+    "CanvasSurfaceProxy",
+    "ExplorationGraph",
+    "GraphNode",
+    "bake_comet_box",
+    "node_midpoint",
+    "nodes_equal",
+]
 
 type GraphNode = ExplorationItem | Path
 
@@ -54,7 +70,7 @@ BRIDGE_CROSS_GLYPH = "╪"
 SKIP_RAIL_GLYPH = "┄"
 EDGE_STYLE = "dim"
 SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
-ANIMATION_INTERVAL_SECONDS = 0.20
+ANIMATION_INTERVAL_SECONDS = 0.09
 
 STATUS_GLYPHS: dict[DisplayStatus, str] = {
     "pending_confirmation": "◌",
@@ -91,9 +107,52 @@ BOX_LINE_GLYPHS: dict[int, str] = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class BakedCometBox:
+    """Pre-baked border comet and spinner frames for O(1) per-tick card rendering."""
+
+    width: int
+    height: int
+    static_rows: tuple[Text, ...] = ()
+    half_perimeter: int = 1
+    top_frames: tuple[Text, ...] = ()
+    bottom_frames: tuple[Text, ...] = ()
+    left_sides: tuple[tuple[tuple[str, str], ...], ...] = ()
+    right_sides: tuple[tuple[tuple[str, str], ...], ...] = ()
+    interior_frames: tuple[tuple[Text, ...], ...] = ()
+
+    def frame(self, anim_tick: int | None) -> tuple[Text, ...]:
+        """Return the `height` box lines for `anim_tick` in O(1) without string width calculation."""
+        if anim_tick is None or not self.top_frames:
+            return self.static_rows
+        b_idx = anim_tick % self.half_perimeter
+        s_idx = anim_tick % len(self.interior_frames)
+        rows: list[Text] = [self.top_frames[b_idx]]
+        for left_cell, right_cell, inner in zip(
+            self.left_sides[b_idx],
+            self.right_sides[b_idx],
+            self.interior_frames[s_idx],
+            strict=False,
+        ):
+            rows.append(Text.assemble(left_cell, inner, right_cell))
+        rows.append(self.bottom_frames[b_idx])
+        return tuple(rows)
+
+
+class CanvasSurfaceProxy:
+    """Compatibility helper returning the joined `Text` canvas for headless assertions."""
+
+    def __init__(self, owner: "ExplorationGraph | object") -> None:
+        self.owner = owner
+
+    def render(self) -> Text:
+        rows: list[Text] = getattr(self.owner, "canvas_rows", [])
+        return Text("\n", no_wrap=True).join(rows) if rows else Text(no_wrap=True)
+
+
 @dataclass(slots=True)
 class RenderedCard:
-    """Cached geometry, semantic styles, structured lines, and animation state for one card."""
+    """Cached geometry, semantic styles, pre-baked frames, and animation state for one card."""
 
     node: GraphNode | None
     x: int
@@ -111,16 +170,16 @@ class RenderedCard:
     footer_text: str
     footer_style: str
     working: bool
+    baked: BakedCometBox | None = field(default=None, repr=False)
+    painted_tick: int | None = None
 
 
-class ExplorationGraph(ScrollableContainer):
-    """Interactive scrollable canvas rendering the exploration DAG and Watchdog report chain.
+class ExplorationGraph(ScrollView):
+    """Virtualized scrollable canvas rendering the exploration DAG and Watchdog report chain.
 
-    Mounted inside `WorkProgressApp`. Orders each generation by parent barycenter to avoid wire
-    crossings, aligns children and parents along shared horizontal centerlines (`y + height // 2`),
-    renders structured 5-row exploration cards with headline `% vs #0` gains, places Watchdog
-    reviews along an independent horizontal track underneath, and updates selection or active-node
-    animations in place (`layout=False`) by rebuilding only the affected canvas rows.
+    Mounted inside `WorkProgressApp`. Uses Textual's line-virtualized `ScrollView` (`render_line`)
+    with cached `Strip`s per row, pre-baked card comet/spinner frames, and viewport culling so
+    animation ticks run in O(visible_viewport_rows) regardless of total node count.
     """
 
     class Selected(Message):
@@ -132,8 +191,7 @@ class ExplorationGraph(ScrollableContainer):
             self.item = item
 
     DEFAULT_CSS = """
-    ExplorationGraph { height: 1fr; align: left middle; }
-    ExplorationGraph > Static { width: auto; height: auto; }
+    ExplorationGraph { height: 1fr; }
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [
@@ -141,9 +199,9 @@ class ExplorationGraph(ScrollableContainer):
     ]
 
     def __init__(self) -> None:
-        """Initialize empty canvas buffers, row render cache, and paused animation state."""
+        """Initialize empty canvas buffers, Strip row cache, and paused animation state."""
         super().__init__()
-        self.canvas_surface = Static()
+        self.canvas_surface = CanvasSurfaceProxy(self)
         self.selected: GraphNode | None = None
         self.node_regions: dict[Region, GraphNode] = {}
         self.canvas_width = 0
@@ -162,15 +220,13 @@ class ExplorationGraph(ScrollableContainer):
         self.cards: list[RenderedCard] = []
         self.active_nodes: list[RenderedCard] = []
         self.canvas_rows: list[Text] = []
+        self.row_strips: list[Strip | None] = []
         self.anim_tick = 0
         self.anim_timer: Timer | None = None
 
-    def compose(self):
-        """Mount the single `Static` surface that displays the rendered `rich.text.Text` canvas."""
-        yield self.canvas_surface
-
     def on_mount(self) -> None:
         """Create the paused animation timer resumed only while active nodes are visible."""
+        super().on_mount()
         self.anim_timer = self.set_interval(
             ANIMATION_INTERVAL_SECONDS, self.advance_animation, pause=True
         )
@@ -436,6 +492,7 @@ class ExplorationGraph(ScrollableContainer):
             should_select = card.node is not None and nodes_equal(card.node, selected)
             if card.selected != should_select:
                 card.selected = should_select
+                card.baked = None
                 self.paint_card(card)
                 dirty_rows.update(range(card.y, card.y + card.height))
         if not dirty_rows:
@@ -443,12 +500,17 @@ class ExplorationGraph(ScrollableContainer):
         for row_y in dirty_rows:
             if 0 <= row_y < len(self.canvas_rows):
                 self.canvas_rows[row_y] = self.build_canvas_row(row_y)
-        self.flush_canvas(layout_changed=False)
+                if row_y < len(self.row_strips):
+                    self.row_strips[row_y] = None
+        self.refresh()
 
     def paint_card(self, card: RenderedCard) -> None:
-        """Rasterize `card`'s box rows into `self.node_boxes`."""
-        lines = build_node_box(card, self.anim_tick if card.working else None)
-        for offset, line in enumerate(lines):
+        """Rasterize `card`'s pre-baked box rows into `self.node_boxes` in O(1)."""
+        if card.baked is None:
+            card.baked = bake_node_card(card)
+        tick = self.anim_tick if card.working else None
+        card.painted_tick = tick
+        for offset, line in enumerate(card.baked.frame(tick)):
             self.node_boxes[card.x, card.y + offset] = line
 
     def sync_animation_timer(self) -> None:
@@ -460,31 +522,83 @@ class ExplorationGraph(ScrollableContainer):
         else:
             self.anim_timer.pause()
 
+    def vertical_pad_offset(self) -> int:
+        """Center small canvases vertically inside the viewport when no vertical scroll is needed."""
+        view_h = self.scrollable_content_region.height
+        if view_h > self.canvas_height > 0:
+            return (view_h - self.canvas_height) // 2
+        return 0
+
+    def visible_doc_range(self) -> tuple[int, int]:
+        """Return `[doc_top, doc_bottom)` currently visible inside the scroll viewport."""
+        view_h = max(1, self.scrollable_content_region.height or self.size.height)
+        v_pad = self.vertical_pad_offset()
+        doc_top = max(0, int(self.scroll_offset.y) - v_pad)
+        doc_bottom = min(self.canvas_height, doc_top + view_h + 1)
+        return doc_top, doc_bottom
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        """Sync any newly scrolled-into-view active cards to `self.anim_tick` before drawing."""
+        if self.active_nodes and round(old_value) != round(new_value):
+            doc_top, doc_bottom = self.visible_doc_range()
+            for card in self.active_nodes:
+                if (
+                    card.working
+                    and card.painted_tick != self.anim_tick
+                    and card.y + card.height > doc_top
+                    and card.y < doc_bottom
+                ):
+                    self.paint_card(card)
+                    for row_y in range(max(0, card.y), min(len(self.canvas_rows), card.y + card.height)):
+                        self.canvas_rows[row_y] = self.build_canvas_row(row_y)
+                        if row_y < len(self.row_strips):
+                            self.row_strips[row_y] = None
+        super().watch_scroll_y(old_value, new_value)
+
     def advance_animation(self) -> None:
-        """Advance the border comet and spinner on active nodes, updating only dirty rows in place."""
+        """Advance pre-baked comets and spinners ONLY on cards inside the visible viewport."""
         if not self.active_nodes or not self.display:
             if self.anim_timer is not None:
                 self.anim_timer.pause()
             return
         if not self.is_mounted or not self.is_on_screen:
             return
-        dirty_rows: set[int] = set()
         if not self.app.show_live_progress:
             for card in self.active_nodes:
                 card.working = False
+                card.baked = None
                 self.paint_card(card)
-                dirty_rows.update(range(card.y, card.y + card.height))
+                for row_y in range(max(0, card.y), min(len(self.canvas_rows), card.y + card.height)):
+                    self.canvas_rows[row_y] = self.build_canvas_row(row_y)
+                    if row_y < len(self.row_strips):
+                        self.row_strips[row_y] = None
             self.active_nodes.clear()
             self.sync_animation_timer()
-        else:
-            self.anim_tick += 1
-            for card in self.active_nodes:
-                self.paint_card(card)
-                dirty_rows.update(range(card.y, card.y + card.height))
-        for row_y in dirty_rows:
-            if 0 <= row_y < len(self.canvas_rows):
-                self.canvas_rows[row_y] = self.build_canvas_row(row_y)
-        self.flush_canvas(layout_changed=False)
+            self.refresh()
+            return
+
+        self.anim_tick += 1
+        doc_top, doc_bottom = self.visible_doc_range()
+        dirty_min: int | None = None
+        dirty_max = -1
+        for card in self.active_nodes:
+            if card.y + card.height <= doc_top or card.y >= doc_bottom:
+                continue
+            self.paint_card(card)
+            r0 = max(doc_top, card.y)
+            r1 = min(doc_bottom, card.y + card.height)
+            for row_y in range(r0, r1):
+                if 0 <= row_y < len(self.canvas_rows):
+                    self.canvas_rows[row_y] = self.build_canvas_row(row_y)
+                    if row_y < len(self.row_strips):
+                        self.row_strips[row_y] = None
+            if dirty_min is None or r0 < dirty_min:
+                dirty_min = r0
+            dirty_max = max(dirty_max, r1)
+        if dirty_min is not None and dirty_max > dirty_min:
+            v_pad = self.vertical_pad_offset()
+            screen_y = dirty_min + v_pad - int(self.scroll_offset.y)
+            self.refresh(Region(0, max(0, screen_y), self.size.width, dirty_max - dirty_min))
 
     def record_cell_lineages(
         self,
@@ -671,14 +785,31 @@ class ExplorationGraph(ScrollableContainer):
             row.append("".join(run_chars), style=run_style)
         return row
 
+    def render_line(self, y: int) -> Strip:
+        """Render visible viewport row `y` from cached `Strip`s in O(1)."""
+        view_w = self.scrollable_content_region.width
+        if view_w <= 0 or not self.canvas_rows:
+            return Strip.blank(max(0, view_w), self.rich_style)
+        scroll_x, scroll_y = self.scroll_offset
+        doc_y = scroll_y + y - self.vertical_pad_offset()
+        if doc_y < 0 or doc_y >= self.canvas_height:
+            return Strip.blank(view_w, self.rich_style)
+        strip = self.row_strips[doc_y]
+        if strip is None:
+            segments = list(self.canvas_rows[doc_y].render(self.app.console))
+            strip = Strip(segments, self.canvas_width)
+            self.row_strips[doc_y] = strip
+        cropped = strip.crop(scroll_x, scroll_x + view_w)
+        if cropped.cell_length < view_w:
+            cropped = cropped.extend_cell_length(view_w, self.rich_style)
+        return cropped.apply_style(self.rich_style)
+
     def flush_canvas(self, *, layout_changed: bool) -> None:
-        """Write joined `self.canvas_rows` into `self.canvas_surface`, skipping layout on ticks."""
-        drawing = (
-            Text("\n", no_wrap=True).join(self.canvas_rows)
-            if self.canvas_rows
-            else Text(no_wrap=True)
-        )
-        self.canvas_surface.update(drawing, layout=layout_changed)
+        """Reset cached `Strip`s and update `virtual_size` when canvas dimensions change."""
+        self.row_strips = [None] * len(self.canvas_rows)
+        if layout_changed or self.virtual_size != Size(self.canvas_width, self.canvas_height):
+            self.virtual_size = Size(self.canvas_width, self.canvas_height)
+        self.refresh()
 
     def lineage_badge(self, key: str) -> tuple[str, str]:
         """Return `(badge_text, style)` showing `Baseline` on `#0` without repeating parent arrows."""
@@ -825,7 +956,10 @@ class ExplorationGraph(ScrollableContainer):
 
     def on_click(self, event: events.Click) -> None:
         """Select the exploration or Watchdog card containing the clicked canvas cell."""
-        point = event.screen_offset - self.canvas_surface.region.offset
+        point = Offset(
+            event.x + int(self.scroll_offset.x),
+            event.y + int(self.scroll_offset.y) - self.vertical_pad_offset(),
+        )
         for region, node in self.node_regions.items():
             if region.contains_point(point):
                 self.post_message(self.Selected(node))
@@ -938,11 +1072,7 @@ def format_footer_row(card: RenderedCard) -> Text:
 
 def active_comet_styles(color: str) -> tuple[str, str]:
     """Return `(head_style, tail_style)` for the animated border comet given base `color`."""
-    if color == COLOR_GREEN:
-        return f"bold {COLOR_GREEN}", COLOR_GREEN
-    if color == COLOR_SKY:
-        return f"bold {COLOR_SKY}", COLOR_SKY
-    if color in (COLOR_BLUE, "default"):
+    if color in ("default", "dim"):
         return f"bold {COLOR_BLUE}", COLOR_BLUE
     return f"bold {color}", color
 
@@ -961,15 +1091,15 @@ def comet_border_cell(
     distance = (head - perimeter_index) % half_perimeter
     if distance <= 1:
         return heavy_glyph, head_style
-    if distance <= 4:
+    if distance <= 5:
         return heavy_glyph, tail_style
-    if distance <= 6:
+    if distance <= 8:
         return base_glyph, tail_style
     return base_glyph, base_style
 
 
-def append_coalesced_border(cells: Sequence[tuple[str, str]]) -> Text:
-    """Build a border `Text` row merging adjacent cells with identical styles into single Spans."""
+def coalesce_styled_cells(cells: Sequence[tuple[str, str]]) -> Text:
+    """Merge adjacent `(char, style)` cells with identical styles into minimal Spans."""
     line = Text(no_wrap=True)
     run: list[str] = []
     current_style: str | None = None
@@ -984,91 +1114,185 @@ def append_coalesced_border(cells: Sequence[tuple[str, str]]) -> Text:
     return line
 
 
-def build_node_box(card: RenderedCard, anim_tick: int | None = None) -> list[Text]:
-    """Build all `card.height` rows of one node card, animating its border when `anim_tick` is set."""
-    top_left, top_right, bottom_left, bottom_right, horizontal, vertical = (
-        "╔╗╚╝═║" if card.selected else "╭╮╰╯─│"
-    )
-    if card.selected:
-        border_style = f"bold {card.color}" if card.color != "default" else "bold"
-    elif card.muted:
+def bake_comet_box(
+    *,
+    width: int,
+    height: int,
+    color: str,
+    selected: bool,
+    muted: bool,
+    working: bool,
+    interior_builder: Callable[[str | None], Sequence[Text]],
+    header_left: str = "",
+    header_right: str = "",
+    header_right_style: str = "",
+) -> BakedCometBox:
+    """Pre-bake all static or animated comet/spinner frames for a framed card of `width` x `height`."""
+    tl, tr, bl, br, horiz, vert = "╔╗╚╝═║" if selected else "╭╮╰╯─│"
+    if selected:
+        border_style = f"bold {color}" if color != "default" else "bold"
+    elif muted:
         border_style = "dim"
     else:
-        border_style = card.color
+        border_style = color
 
-    spinner = SPINNER_FRAMES[anim_tick % len(SPINNER_FRAMES)] if anim_tick is not None else None
-    interior_rows = [format_title_row(card), format_status_row(card, spinner)]
-    if card.height >= 5:
-        interior_rows.append(format_footer_row(card))
-    while len(interior_rows) < card.height - 2:
-        interior_rows.append(padded_card_line(Text()))
+    top_template: list[tuple[str, str | None]] = [(tl, None)]
+    inner_top_w = width - 2
+    left_label = f"{horiz} {header_left} " if header_left else ""
+    right_label = f" {header_right} {horiz}" if header_right else ""
+    left_text = Text(left_label, no_wrap=True)
+    right_text = Text(right_label, no_wrap=True)
+    if left_text.cell_len + right_text.cell_len > inner_top_w:
+        left_text.truncate(max(0, inner_top_w - right_text.cell_len), overflow="ellipsis")
+    fill_len = max(0, inner_top_w - left_text.cell_len - right_text.cell_len)
 
-    if anim_tick is None:
-        lines = [Text(top_left + horizontal * (BOX_WIDTH - 2) + top_right, style=border_style)]
-        for row in interior_rows:
-            lines.append(Text.assemble((vertical, border_style), row, (vertical, border_style)))
-        lines.append(
-            Text(bottom_left + horizontal * (BOX_WIDTH - 2) + bottom_right, style=border_style)
-        )
-        return lines
+    # Build static top row and record which columns are pure border rails vs embedded labels.
+    def render_top_row(rail_cells: Sequence[tuple[str, str]] | None) -> Text:
+        row = Text(no_wrap=True)
+        col = 0
+        c0 = rail_cells[col] if rail_cells is not None else (tl, border_style)
+        row.append(c0[0], style=c0[1])
+        col += 1
+        if left_text.plain:
+            row.append(horiz, style=(rail_cells[col][1] if rail_cells else border_style))
+            col += 1
+            lbl = f" {header_left} "
+            lbl_t = Text(lbl, no_wrap=True)
+            lbl_t.truncate(max(0, left_text.cell_len - 1), overflow="ellipsis")
+            lbl_style = "dim" if muted and not selected else ("bold" if color == "default" else f"bold {color}")
+            row.append(lbl_t.plain, style=lbl_style)
+            col += lbl_t.cell_len
+        if rail_cells is None:
+            if fill_len > 0:
+                row.append(horiz * fill_len, style=border_style)
+                col += fill_len
+        else:
+            fill_slice = [rail_cells[min(len(rail_cells) - 1, col + idx)] for idx in range(fill_len)]
+            if fill_slice:
+                row.append_text(coalesce_styled_cells(fill_slice))
+            col += fill_len
+        if right_text.plain:
+            r_lbl = f" {header_right} "
+            r_style = header_right_style or (f"bold {color}" if color != "default" else "bold")
+            row.append(r_lbl, style="dim" if muted and not selected else r_style)
+            col += Text(r_lbl).cell_len
+            row.append(horiz, style=(rail_cells[min(len(rail_cells) - 1, col)][1] if rail_cells else border_style))
+            col += 1
+        c_last = rail_cells[-1] if rail_cells is not None else (tr, border_style)
+        row.append(c_last[0], style=c_last[1])
+        return row
 
-    height = card.height
-    half = BOX_WIDTH + height - 2
-    head = anim_tick % half
-    head_style, tail_style = active_comet_styles(card.color)
-    heavy_h = horizontal if card.selected else "━"
-    heavy_v = vertical if card.selected else "┃"
+    _ = top_template
+    static_inner = list(interior_builder(None))
+    while len(static_inner) < height - 2:
+        static_inner.append(Text(" " * (width - 2), no_wrap=True))
+    static_lines: list[Text] = [render_top_row(None)]
+    for inner_row in static_inner[: height - 2]:
+        static_lines.append(Text.assemble((vert, border_style), inner_row, (vert, border_style)))
+    static_lines.append(Text(bl + horiz * (width - 2) + br, style=border_style))
 
-    top_cells = []
-    for col in range(BOX_WIDTH):
-        base_glyph = top_left if col == 0 else top_right if col == BOX_WIDTH - 1 else horizontal
-        heavy_glyph = base_glyph if col in (0, BOX_WIDTH - 1) else heavy_h
-        top_cells.append(
-            comet_border_cell(
-                col, half, head, base_glyph, heavy_glyph, head_style, tail_style, border_style
-            )
-        )
-    lines = [append_coalesced_border(top_cells)]
+    if not working:
+        return BakedCometBox(width=width, height=height, static_rows=tuple(static_lines))
 
+    half = width + height - 2
     perimeter = 2 * half
-    for row_index, row in enumerate(interior_rows):
-        offset = row_index + 1
-        left_glyph, left_style = comet_border_cell(
-            perimeter - offset, half, head, vertical, heavy_v, head_style, tail_style, border_style
-        )
-        right_glyph, right_style = comet_border_cell(
-            BOX_WIDTH - 1 + offset,
-            half,
-            head,
-            vertical,
-            heavy_v,
-            head_style,
-            tail_style,
-            border_style,
-        )
-        lines.append(Text.assemble((left_glyph, left_style), row, (right_glyph, right_style)))
+    head_style, tail_style = active_comet_styles(color)
+    heavy_h = horiz if selected else "━"
+    heavy_v = vert if selected else "┃"
+    inner_count = height - 2
 
-    bottom_cells = []
-    for col in range(BOX_WIDTH):
-        perimeter_index = 2 * BOX_WIDTH + height - 3 - col
-        base_glyph = (
-            bottom_left if col == 0 else bottom_right if col == BOX_WIDTH - 1 else horizontal
-        )
-        heavy_glyph = base_glyph if col in (0, BOX_WIDTH - 1) else heavy_h
-        bottom_cells.append(
+    top_frames: list[Text] = []
+    bottom_frames: list[Text] = []
+    left_sides: list[tuple[tuple[str, str], ...]] = []
+    right_sides: list[tuple[tuple[str, str], ...]] = []
+    for head in range(half):
+        t_cells = [
             comet_border_cell(
-                perimeter_index,
+                col,
                 half,
                 head,
-                base_glyph,
-                heavy_glyph,
+                tl if col == 0 else (tr if col == width - 1 else horiz),
+                (tl if col == 0 else tr) if col in (0, width - 1) else heavy_h,
                 head_style,
                 tail_style,
                 border_style,
             )
-        )
-    lines.append(append_coalesced_border(bottom_cells))
-    return lines
+            for col in range(width)
+        ]
+        top_frames.append(render_top_row(t_cells) if (header_left or header_right) else coalesce_styled_cells(t_cells))
+
+        b_cells = [
+            comet_border_cell(
+                2 * width + height - 3 - col,
+                half,
+                head,
+                bl if col == 0 else (br if col == width - 1 else horiz),
+                (bl if col == 0 else br) if col in (0, width - 1) else heavy_h,
+                head_style,
+                tail_style,
+                border_style,
+            )
+            for col in range(width)
+        ]
+        bottom_frames.append(coalesce_styled_cells(b_cells))
+
+        l_rows: list[tuple[str, str]] = []
+        r_rows: list[tuple[str, str]] = []
+        for row_idx in range(inner_count):
+            offset = row_idx + 1
+            l_rows.append(
+                comet_border_cell(
+                    perimeter - offset, half, head, vert, heavy_v, head_style, tail_style, border_style
+                )
+            )
+            r_rows.append(
+                comet_border_cell(
+                    width - 1 + offset, half, head, vert, heavy_v, head_style, tail_style, border_style
+                )
+            )
+        left_sides.append(tuple(l_rows))
+        right_sides.append(tuple(r_rows))
+
+    interior_frames: list[tuple[Text, ...]] = []
+    for sp in SPINNER_FRAMES:
+        rows_sp = list(interior_builder(sp))
+        while len(rows_sp) < inner_count:
+            rows_sp.append(Text(" " * (width - 2), no_wrap=True))
+        interior_frames.append(tuple(rows_sp[:inner_count]))
+
+    return BakedCometBox(
+        width=width,
+        height=height,
+        static_rows=tuple(static_lines),
+        half_perimeter=half,
+        top_frames=tuple(top_frames),
+        bottom_frames=tuple(bottom_frames),
+        left_sides=tuple(left_sides),
+        right_sides=tuple(right_sides),
+        interior_frames=tuple(interior_frames),
+    )
+
+
+def bake_node_card(card: RenderedCard) -> BakedCometBox:
+    """Pre-bake static and animated frames for a standard 32-col `ExplorationGraph` card."""
+    title_row = format_title_row(card)
+    footer_row = format_footer_row(card) if card.height >= 5 else None
+
+    def build_interior(spinner: str | None) -> list[Text]:
+        rows = [title_row, format_status_row(card, spinner)]
+        if footer_row is not None:
+            rows.append(footer_row)
+        return rows
+
+    return bake_comet_box(
+        width=BOX_WIDTH,
+        height=card.height,
+        color=card.color,
+        selected=card.selected,
+        muted=card.muted,
+        working=card.working,
+        interior_builder=build_interior,
+    )
 
 
 def node_sort_key(node: object) -> tuple[int, int, str]:

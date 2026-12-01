@@ -330,6 +330,7 @@ class BaseAgent:
         self.model_verified = False
         self.state = AgentState.READY
         self.active_step_name: str | None = None
+        self.last_unexpected_tool_error: str | None = None
         self.inbox: list[InboxMessage] = []
         self.last_dispatched_inbox: list[InboxMessage] = []
         self.step_tool_calls: StepToolCalls | None = None
@@ -942,6 +943,12 @@ class BaseAgent:
                 )
                 if step_tool_calls is not None and step_tool_calls.outcome is None:
                     step_tool_calls.tool_errors.append((tool.__name__, str(error)))
+                raise
+            except Exception as error:
+                detail = f"{tool.__name__}: {type(error).__name__}: {error}"
+                self.last_unexpected_tool_error = detail
+                if step_tool_calls is not None and step_tool_calls.outcome is None:
+                    step_tool_calls.tool_errors.append((tool.__name__, detail))
                 raise
             if (
                 step_tool_calls is not None

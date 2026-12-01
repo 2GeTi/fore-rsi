@@ -253,8 +253,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.agent_states_path = (
             self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
         )
-        self.team_state_sig: tuple[tuple[int, int] | None, tuple[int, int] | None, int] | None = None
+        self.team_state_sig: object = None
         self.team_snapshot = AgentTeamSnapshot()
+        self.usage_poll_tick = 0
         self.active_graph_mode: Literal["lineage", "team"] = "lineage"
         self.user_selected_graph_tab = False
         self.graph_tabs_ready = False
@@ -405,18 +406,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
 
         self.sync_language()
 
-        changed = await asyncio.to_thread(next, self.pool_changes, False)
-        if changed:
-            self.items, self.session_progress = await asyncio.to_thread(self.pool.read_progress)
-            baseline_index, groups = group_measurements(self.items)
-            self.comparable_groups = comparable_groups(self.items, groups)
-            self.baselines = {
-                key: baseline
-                for key, observations in groups.items()
-                if (baseline := comparison_baseline(observations, baseline_index)) is not None
-            }
-
         (
+            changed,
             paths,
             task_goal,
             task_stop,
@@ -425,16 +416,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             usage,
             knowledge_entries,
             meta_knowledge_entries,
-        ) = await asyncio.gather(
-            asyncio.to_thread(self.watchdog_reports.list),
-            asyncio.to_thread(self.read_task_goal),
-            asyncio.to_thread(read_task_stop, self.session_directory),
-            asyncio.to_thread(WorkflowRunner.read_workflow_session, self.session_directory),
-            asyncio.to_thread(self.task_report_path.is_file),
-            asyncio.to_thread(collect_session_usage, self.session_directory, items=self.items),
-            asyncio.to_thread(self.knowledge_base.list_session, KNOWLEDGE_KIND),
-            asyncio.to_thread(self.knowledge_base.list_session, META_KNOWLEDGE_KIND),
-        )
+            team_snapshot,
+        ) = await asyncio.to_thread(self.poll_disk_snapshot)
         state = (
             None
             if workflow is None
@@ -446,7 +429,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             if workflow is not None and workflow.get("stop_reason")
             else None
         )
-        team_snapshot = await asyncio.to_thread(self.read_team_snapshot, len(paths))
         if (
             task_goal,
             task_stop,
@@ -513,11 +495,75 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         if self.details_visible:
             await self.details.refresh_file()
 
+    def poll_disk_snapshot(
+        self,
+    ) -> tuple[
+        bool,
+        list[Path],
+        str,
+        TaskStop | None,
+        dict[str, object] | None,
+        bool,
+        SessionUsageSummary,
+        list[KnowledgeEntry],
+        list[KnowledgeEntry],
+        AgentTeamSnapshot,
+    ]:
+        """Execute all synchronous session disk reads inside a single background thread."""
+        changed = bool(next(self.pool_changes, False))
+        if changed:
+            self.items, self.session_progress = self.pool.read_progress()
+            baseline_index, groups = group_measurements(self.items)
+            self.comparable_groups = comparable_groups(self.items, groups)
+            self.baselines = {
+                key: baseline
+                for key, observations in groups.items()
+                if (baseline := comparison_baseline(observations, baseline_index)) is not None
+            }
+
+        paths = self.watchdog_reports.list()
+        task_goal = self.read_task_goal()
+        task_stop = read_task_stop(self.session_directory)
+        workflow = WorkflowRunner.read_workflow_session(self.session_directory)
+        has_report = self.task_report_path.is_file()
+        knowledge_entries = self.knowledge_base.list_session(KNOWLEDGE_KIND)
+        meta_knowledge_entries = self.knowledge_base.list_session(META_KNOWLEDGE_KIND)
+        team_snapshot = self.read_team_snapshot(len(paths))
+
+        raw_state = None if workflow is None else str(workflow.get("state", WorkflowState.UNKNOWN))
+        state_changed = raw_state != (
+            None if self.workflow_state is None else self.workflow_state.value
+        )
+        scan_usage = changed or state_changed or (self.usage_poll_tick % 3 == 0)
+        self.usage_poll_tick += 1
+        usage = (
+            collect_session_usage(self.session_directory, items=self.items)
+            if scan_usage
+            else self.usage_summary
+        )
+        return (
+            changed,
+            paths,
+            task_goal,
+            task_stop,
+            workflow,
+            has_report,
+            usage,
+            knowledge_entries,
+            meta_knowledge_entries,
+            team_snapshot,
+        )
+
     def read_team_snapshot(self, watchdog_count: int) -> AgentTeamSnapshot:
-        """Read `runtime/agent_states.json` + `checkpoint.json` into `AgentTeamSnapshot`."""
+        """Read `runtime/agent_states.json` + `checkpoint.json` + pool into `AgentTeamSnapshot`."""
         states_sig = file_stat_signature(self.agent_states_path)
         ckpt_sig = file_stat_signature(self.checkpoint_path)
-        combined_sig = (states_sig, ckpt_sig, watchdog_count)
+        items_sig = tuple(
+            (it.exploration_id, it.status, it.workgroup_name, it.experimenter_name)
+            for it in self.items
+        )
+        slots_sig = self.session_progress.explorer_slots
+        combined_sig = (states_sig, ckpt_sig, watchdog_count, items_sig, slots_sig)
         if combined_sig == self.team_state_sig:
             return self.team_snapshot
         raw_states = None
@@ -534,7 +580,11 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 raw_ckpt = None
         self.team_state_sig = combined_sig
         return build_agent_team_snapshot(
-            raw_states, raw_ckpt, watchdog_review_count=watchdog_count
+            raw_states,
+            raw_ckpt,
+            items=self.items,
+            explorer_slots=slots_sig,
+            watchdog_review_count=watchdog_count,
         )
 
     def read_task_goal(self) -> str:
@@ -606,7 +656,11 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 graph_tabs.active = target_graph_tab
 
         self.graph.show_items(self.items, selection, hidden, self.report_paths)
-        self.team_graph.show_team(self.team_snapshot, live=self.show_live_progress)
+        self.team_graph.show_team(
+            self.team_snapshot,
+            live=self.show_live_progress,
+            completed=self.workflow_state == WorkflowState.COMPLETED,
+        )
         self.sync_upper_graph_visibility(has_graph_nodes=has_graph_nodes, has_team_nodes=has_team_nodes)
         self.details.sync_tabs_for_selection(node_clicked=node_clicked)
         self.apply_split()
@@ -1094,7 +1148,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             ("team-graph-tab", "Agent team"),
             ("overview-tab", "Overview"),
             ("cost-tab", "Cost & usage"),
-            ("knowledge-tab", "Knowledge"),
+            ("knowledge-tab", "Task knowledge"),
             ("proposal-tab", "Proposal"),
             ("experiment", "Experiments"),
             ("watchdog-tab", "Watchdog report"),

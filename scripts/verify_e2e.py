@@ -78,6 +78,7 @@ async def verify_end_to_end(
     from fore_rsi.workflow_runtimes.workflow_runner import instantiate_workflow
 
     verify_cli_and_fault_contracts(expect_version=expect_version)
+    await verify_submit_and_failure_reporting()
 
     # Verify custom 2-arg `BaseWorkflow.__init__(self, config, session_directory)` compatibility.
     class LegacyTwoArgWorkflow(BaseWorkflow):
@@ -138,6 +139,19 @@ async def verify_end_to_end(
         )
         if await runner.run(workspace_id) != WorkflowState.STOPPED:
             raise AssertionError("WorkflowRunner did not reach STOPPED state after `stop_workflow`.")
+
+        post_panes_res = await run_terminal(
+            ["pane", "list", "--workspace", workspace_id], session_name, capture_output=True
+        )
+        post_panes = json.loads(post_panes_res.stdout)["result"]["panes"]
+        if not any(
+            str(p.get("managed_key") or "").startswith("preview-")
+            and dict(p.get("tokens", ())).get("fore_rsi_state") == "paused"
+            for p in post_panes
+        ):
+            raise AssertionError(
+                f"Expected stopped session to keep paused transcript panes in sidebar: {post_panes}"
+            )
 
         await verify_outputs_and_tui(session_dir)
 
@@ -265,6 +279,104 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     nudge = build_step_retry_prompt(expected_step, sample_calls)
     if "missing goals" not in nudge or "Do not repeat" not in nudge:
         raise AssertionError(f"Unexpected default step retry prompt: {nudge!r}")
+
+
+async def verify_submit_and_failure_reporting() -> None:
+    """Verify `submit_exploration_item` paired-Checker lookup and unwrapped `stop_reason` reporting."""
+    import fore_rsi
+    from fore_rsi import WorkflowConfig
+    from fore_rsi.config import AgentConfig
+    from fore_rsi.rsi_workflows.default.agents.checker.agent import CheckerAgent
+    from fore_rsi.rsi_workflows.default.agents.explorer.agent import ExplorerAgent
+    from fore_rsi.rsi_workflows.default.agents.explorer.tools import (
+        submit_exploration_item,
+    )
+    from fore_rsi.utils.paths import write_private_text
+    from fore_rsi.workflow_runtimes.base_agent import ExpectedToolCalls, StepToolCalls
+    from fore_rsi.workflow_runtimes.task import (
+        AgentTeam,
+        ExperimentResources,
+        Resource,
+        TaskConstraints,
+        TaskSubmission,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="frsi-submit-") as tmp:
+        scratch = Path(tmp).resolve()
+        wf = fore_rsi.DefaultWorkflow(
+            WorkflowConfig(workflow_name="default"),
+            scratch / "session",
+            cache_directory=scratch / "cache",
+        )
+        wf.task.publish_task(
+            TaskSubmission(
+                goal="Test baseline registration",
+                constraints=TaskConstraints(
+                    common_constraints={},
+                    resources=Resource(
+                        deployment_resources={"gpu": "1xA100"},
+                        experiment_resources=ExperimentResources(units={"gpu0": "A100-80GB"}),
+                    ),
+                    stop_conditions=[],
+                    time_budget=None,
+                ),
+                agent_team=AgentTeam(roles={}, watchdog_interval_seconds=None, team_comments=[]),
+                environment_variables={},
+                task_comments=[],
+            )
+        )
+        wg = await wf.workgroups.create(workspace_id="w1", workgroup_name="workgroup-1")
+        ex_agent = ExplorerAgent(
+            "explorer-1", wg, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf
+        )
+        ck_agent = CheckerAgent(
+            "checker-1", wg, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf
+        )
+        wg.agents[ex_agent.agent_name] = ex_agent
+        wg.agents[ck_agent.agent_name] = ck_agent
+        baseline_checkout = wf.workspaces_directory / "0-baseline"
+        write_private_text(baseline_checkout / "main.py", "print(1)\n")
+        draft_path = scratch / "baseline_submission.json"
+        write_private_text(
+            draft_path,
+            json.dumps(
+                {
+                    "name": "Baseline",
+                    "description": "Unmodified reference",
+                    "parent_exploration_ids": [],
+                    "code_workspace_path": str(baseline_checkout),
+                    "experiment_spec": "Run baseline benchmark.",
+                    "record": "## Baseline\n\nClean checkout.",
+                }
+            ),
+        )
+        ex_agent.submission_path = draft_path
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="prepare_baseline", tools=frozenset({"submit_exploration_item"})),
+            attempt_number=1,
+        )
+        submitted = await submit_exploration_item(explorer=ex_agent)
+        saved = wf.exploration_pool.get(submitted["exploration_id"])
+        if (
+            saved is None
+            or saved.workgroup_name != "workgroup-1"
+            or saved.explorer_name != "explorer-1"
+            or saved.checker_name != "checker-1"
+        ):
+            raise AssertionError(
+                f"Expected `submit_exploration_item` to record workgroup/explorer/checker, got {saved}"
+            )
+        ex_agent.last_unexpected_tool_error = "submit_exploration_item: AttributeError: boom"
+        failure_desc = wf.describe_unhandled_failure(
+            ExceptionGroup("subflows", [RuntimeError("explorer-1 did not register the baseline")])
+        )
+        if (
+            "explorer-1 did not register the baseline" not in failure_desc
+            or "AttributeError: boom" not in failure_desc
+        ):
+            raise AssertionError(
+                f"Expected unwrapped leaf + tool error in failure_desc, got {failure_desc!r}"
+            )
 
 
 def verify_builtin_workflows_and_prompts() -> None:
@@ -1677,9 +1789,16 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         zh_cost_console = Console(file=io.StringIO(), width=120, record=True)
         zh_cost_console.print(app.details.render_cost_view(app.usage_summary))
         zh_cost_text = zh_cost_console.export_text()
-        if "估算成本" not in zh_cost_text or "按角色拆分" not in zh_cost_text or "成员明细" not in zh_cost_text:
-            raise AssertionError(f"Expected Chinese localization in `Cost & usage`, got:\n{zh_cost_text}")
+        if (
+            "估算成本" not in zh_cost_text
+            or "按角色拆分" not in zh_cost_text
+            or "成员明细" not in zh_cost_text
+            or str(app.query_one("#knowledge-tab").label) != "任务知识库"
+        ):
+            raise AssertionError(f"Expected Chinese localization (`任务知识库` & `Cost & usage`), got:\n{zh_cost_text}")
         app.apply_language("en")
+        if str(app.query_one("#knowledge-tab").label) != "Task knowledge":
+            raise AssertionError("Expected `#knowledge-tab` label `Task knowledge` in English.")
 
         app.query_one("#detail-tabs", Tabs).active = "knowledge-tab"
         await pilot.pause()
@@ -1708,12 +1827,17 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             not app.team_graph.display
             or app.graph.display
             or graphs_h_team != graphs_h_before
+            or app.team_graph.canvas_width > 122
+            or "Control & oversight" not in team_canvas_text
+            or "Exploration groups" not in team_canvas_text
+            or "Experiment pool" not in team_canvas_text
             or "coordinator" not in team_canvas_text
             or "explorer-1" not in team_canvas_text
             or "checker-1" not in team_canvas_text
             or "experimenter-1" not in team_canvas_text
+            or "Finished" in team_canvas_text
         ):
-            raise AssertionError(f"Expected `Agent team` tab to render live team topology without divider jump, got:\n{team_canvas_text}")
+            raise AssertionError(f"Expected 3-zone `Agent team` tab without `Finished` or divider jump, got:\n{team_canvas_text}")
         await pilot.click("#lineage-graph-tab")
         await pilot.pause()
         if app.query_one("#graphs").region.height != graphs_h_before:

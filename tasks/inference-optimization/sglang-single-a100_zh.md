@@ -18,7 +18,7 @@
 
 ## Agent 团队
 
-所有角色使用 `agy` 后端、主力模型 `gemini-4-neon` 与 `xhigh` 推理强度：4 个 Explorer（各配 1 个 Checker，共 4 个 Checker）、最多 2 个 Experimenter。
+所有角色使用 `agy` 后端、主力模型 `gemini-4-neon` 与 `high` 推理强度：4 个 Explorer（各配 1 个 Checker，共 4 个 Checker）、最多 2 个 Experimenter。
 
 ## 启动候选服务
 

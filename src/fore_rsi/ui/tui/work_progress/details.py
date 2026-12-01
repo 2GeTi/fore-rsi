@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Lower detail pane for `Overview`, `Cost & usage`, `Knowledge`, node details, and `Watchdog`."""
+"""Lower detail pane for `Overview`, `Cost & usage`, `Task knowledge`, node details, and `Watchdog`."""
 
 from __future__ import annotations
 
@@ -140,7 +140,7 @@ class ProgressDetails(Vertical):
             tabs = Tabs(
                 Tab(self.app.tr("Overview"), id="overview-tab"),
                 Tab(self.app.tr("Cost & usage"), id="cost-tab"),
-                Tab(self.app.tr("Knowledge"), id="knowledge-tab"),
+                Tab(self.app.tr("Task knowledge"), id="knowledge-tab"),
                 Tab(self.app.tr("Proposal"), id="proposal-tab"),
                 Tab(self.app.tr("Experiments"), id="experiment"),
                 Tab(self.app.tr("Watchdog report"), id="watchdog-tab"),

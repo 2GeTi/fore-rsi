@@ -25,4 +25,4 @@ fore-rsi --session sglang-throughput \
 | 任务 | 目标与硬件范围 | 团队规模与预算 |
 | --- | --- | --- |
 | [SGLang 吞吐优化（TP2）](inference-optimization/sglang-throughput_zh.md) | 在 SGLang 上优化 BF16 `Qwen/Qwen3.5-35B-A3B` 在并发 1 与 16 下的输出吞吐与 TPOT；单个服务最多使用 2 张 NVIDIA A100（全队并行实验池最多 4 张 A100），使用 `foretoken perf` 与 `foretoken eval` 评测 | 4 Explorer、4 Checker、最多 2 Experimenter · 24 小时 |
-| [SGLang 单卡 A100 推理优化（AgentX）](inference-optimization/sglang-single-a100_zh.md) | 基于 SGLang `v0.5.23` 交付单张 NVIDIA A100 80GB（`TP=1`）下的 BF16 `Qwen/Qwen3.5-35B-A3B`（原生 256K 上下文）AgentX `_256k` 多轮会话流式推理实现（共享集群最多同时动态选用 4 张空闲 A100，评测并发 1 与 16） | 4 Explorer、4 Checker、最多 2 Experimenter（`agy` `gemini-4-neon` `xhigh`）· 8 小时 |
+| [SGLang 单卡 A100 推理优化（AgentX）](inference-optimization/sglang-single-a100_zh.md) | 基于 SGLang `v0.5.23` 交付单张 NVIDIA A100 80GB（`TP=1`）下的 BF16 `Qwen/Qwen3.5-35B-A3B`（原生 256K 上下文）AgentX `_256k` 多轮会话流式推理实现（共享集群最多同时动态选用 4 张空闲 A100，评测并发 1 与 16） | 4 Explorer、4 Checker、最多 2 Experimenter（`agy` `gemini-4-neon` `high`）· 8 小时 |
