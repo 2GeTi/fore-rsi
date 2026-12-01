@@ -45,7 +45,7 @@ When baseline `#0` already has a `baseline_value` in the comparison catalog (or 
 
 Write a JSON object in `{{ submission_path }}`:
 
-- `exploration_id`: `{{ exploration_item.exploration_id }}`.
+- `exploration_id`: `{{ exploration_item.exploration_id | tojson }}`.
 - `record`: Markdown explaining what you investigated or implemented, local pre-flight verification performed, supporting evidence, and what remains unknown. If requesting an experiment, state the evaluation goal, comparison conditions, and promotion or stop criteria.
 - `experiment_spec`: clear Markdown describing the experiment requirements and evaluation goal for the Experimenter (entry point, flags/configs or helper script in `code_workspace_path`, whether you want a fast exploratory check or full task evaluation, target conditions, metrics to collect, and correctness invariants), or `null` when no run is needed. Do not write rigid shell scripts, port numbers, device IDs, container commands, or guessed durations.
 - `required_units` (optional): integer count of units from `experiment_resources.units` required concurrently for the run (defaults to `{{ exploration_item.required_units }}`).

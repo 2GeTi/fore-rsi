@@ -38,7 +38,7 @@ Target comparison keys and resolved `#0` baselines: {{ comparison_catalog | tojs
 {% endif %}
 Write a JSON object in `{{ submission_path }}` with:
 
-- `exploration_id`: `{{ exploration_item.exploration_id }}`.
+- `exploration_id`: `{{ exploration_item.exploration_id | tojson }}`.
 - `analysis_summary`: one or two plain-language sentences written for a human reader stating what happened, the key measured gain/regression or root cause, and the next decision—without stuffing source line numbers or internal flag dumps into the summary (put detailed diagnostics in `record`).
 - `adopted_conditions`: measured conditions backed by `valid` measurements that you formally adopt when finalizing this node, or `[]` when iterating in place (`retry_experiment` / `advance_experiment`) or adopting none.
 - `publish`: `true` to freeze a complete, standalone repository checkout as an immutable `mature` parent when finalizing (`true` is required when finalizing `#0`, must be `false` on candidate `advance_experiment` / `retry_experiment`, and must be `false` for empty or helper-script-only diagnostic workspaces and unadopted attempts).

@@ -65,7 +65,7 @@ Choose how to settle this turn based on estimated duration and your active capac
 
 When finishing an item, write its JSON report in `{{ report_path }}`:
 
-- `exploration_id`: `{{ exploration_item.exploration_id }}`.
+- `exploration_id`: `{{ exploration_item.exploration_id | tojson }}`.
 - `experiment_commands`: array of concrete shell commands executed for this experiment, in execution order (`[]` only if no commands ran, such as a pre-run capacity blocker).
 - `estimated_seconds`: integer pre-run wall-clock estimate in seconds (`null` if no commands ran).
 - `report`: Markdown recording the measured revision, raw evidence, and a concise Turnaround & Efficiency Note breaking down wall-clock time (setup/build/startup vs warmup vs active measurement) vs `estimated_seconds`, noting any reusable speedup applied or recommended. Update `{{ runbook_path }}` and notify peer Explorer/Experimenter teammates via `send_team_message` (not the Coordinator) whenever you discover a reusable evaluation speedup; if you establish a portable, host-independent measurement or evaluation-fidelity finding worth preserving beyond host scratch state, also record or update it under `{{ knowledge_base.directory }}` via `record_knowledge_entry` before submitting.
