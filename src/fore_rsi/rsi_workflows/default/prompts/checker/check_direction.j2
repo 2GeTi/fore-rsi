@@ -22,4 +22,4 @@ Knowledge base indexes: {% if session_kb %}session knowledge `{{ session_kb }}`{
 - Check parent selection and synthesis: unless isolating a conflicting hypothesis, prefer building on strong `mature` branches rather than repeatedly restarting from `"0"`, and when multiple `mature` branches hold compatible improvements that have not yet been combined, favor merging them onto one unified branch rather than multiplying isolated leaves.
 - Verify that the planned evaluation starts with the smallest, fastest run capable of answering the question rather than jumping to slow full-suite benchmarks or bundled parameter sweeps, and reject proposals whose sole purpose is re-measuring a baseline, base operator, or profiling breakdown already recorded under `{{ pool_directory }}` or `knowledge_base`. Measurements are not required at this stage.{% endblock %}
 
-Submit your decision with `{{ tool }}`.
+Submit your decision with `{{ tool }}(approved=..., reason=...)` (`approved` and `reason` are both required).
