@@ -51,3 +51,44 @@ def write_private_text(path: Path, text: str) -> None:
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
+
+
+def stage_runtime_asset(source: Path, namespace: str) -> Path:
+    """Mirror helper script or plugin `source` under `user_state_dir()/runtime-assets/<namespace>/`.
+
+    Called by `agent_runtimes` when building pane/hook commands so detached subprocesses on macOS
+    never traverse TCC-protected editable checkouts (`~/Desktop`, `~/Documents`, `~/Downloads`)
+    while still picking up live local edits automatically. Falls back to an already-staged copy or
+    `libexec/fore-rsi/<name>` when called from an unprivileged subprocess.
+    """
+    target: Path | None = None
+    try:
+        from fore_rsi.config import user_state_dir
+
+        target = user_state_dir() / "runtime-assets" / namespace / source.name
+        if source.is_dir():
+            for child in source.rglob("*"):
+                if "__pycache__" in child.parts or not child.is_file():
+                    continue
+                dest = target / child.relative_to(source)
+                content = child.read_text(encoding="utf-8")
+                if not dest.is_file() or dest.read_text(encoding="utf-8") != content:
+                    write_private_text(dest, content)
+            return target.resolve()
+
+        content = source.read_text(encoding="utf-8")
+        if not target.is_file() or target.read_text(encoding="utf-8") != content:
+            write_private_text(target, content)
+        return target.resolve()
+    except (ImportError, OSError):
+        if target is not None and target.exists():
+            return target.resolve()
+        try:
+            from fore_rsi.utils.terminal import terminal_executable
+
+            installed = terminal_executable().with_name(source.name)
+            if installed.exists():
+                return installed.resolve()
+        except (ImportError, OSError):
+            pass
+        return source

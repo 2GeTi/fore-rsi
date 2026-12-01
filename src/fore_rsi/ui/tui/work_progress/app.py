@@ -196,6 +196,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.workflow_state: WorkflowState | None = None
         self.stop_reason: str | None = None
         self.standby_live = False
+        self.resuming_session = False
         self.has_task_report = False
         self.usage_summary = SessionUsageSummary()
         self.watchdog_reports = WatchdogReports(self.session_directory)
@@ -591,40 +592,49 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     @on(Button.Pressed, "#resume-session")
     async def action_resume_session(self) -> None:
         """Trigger workflow resumption from the `#resume-session` button."""
-        if not self.can_resume_session:
+        if not self.can_resume_session or self.resuming_session:
             return
+        self.resuming_session = True
+        resume_btn = self.query_one("#resume-session", Button)
+        resume_btn.disabled = True
         self.notify(self.tr("Resuming workflow…"))
-        if self.standby_live:
-            try:
+        try:
+            if self.standby_live:
                 write_private_text(
                     WorkflowRunner.resume_request_path(self.session_directory), "resume\n"
                 )
-            except OSError as exc:
-                self.notify(str(exc), severity="error")
+                self.set_timer(0.3, self.refresh_items)
                 return
+
+            from fore_rsi.cli.parser import parse_args
+            from fore_rsi.sessions.host import start_interactive_host
+            from fore_rsi.sessions.manager import session_startup
+
+            session_name = self.session_directory.name
+            workspace_id = os.environ.get("HERDR_WORKSPACE_ID") or "w1"
+            output_dir = self.session_directory.parent
+            host_args = ["--session", session_name, "--output-dir", str(output_dir)]
+            config = parse_args(["resume", *host_args])
+            config.output_dir = output_dir
+            record = WorkflowRunner.session_record_path(output_dir, session_name)
+            with session_startup(session_name):
+                current = WorkflowRunner.read_workflow_session(self.session_directory)
+                if current is not None and current.get("state") == WorkflowState.RUNNING.value:
+                    self.set_timer(0.1, self.refresh_items)
+                    return
+                await start_interactive_host(
+                    config,
+                    record,
+                    workspace_id,
+                    host_args,
+                    mode="resume",
+                )
             self.set_timer(0.3, self.refresh_items)
-            return
-
-        from fore_rsi.cli.parser import parse_args
-        from fore_rsi.sessions.host import start_interactive_host
-
-        session_name = self.session_directory.name
-        workspace_id = os.environ.get("HERDR_WORKSPACE_ID") or "w1"
-        config = parse_args(["resume", "--session", session_name])
-        config.output_dir = self.session_directory.parent
-        record = WorkflowRunner.session_record_path(config.output_dir, session_name)
-        try:
-            await start_interactive_host(
-                config,
-                record,
-                workspace_id,
-                ["--session", session_name],
-                mode="resume",
-            )
         except Exception as exc:  # noqa: BLE001
             self.notify(str(exc), severity="error")
-            return
-        self.set_timer(0.3, self.refresh_items)
+        finally:
+            self.resuming_session = False
+            resume_btn.disabled = False
 
     def show_session_status(self) -> None:
         """Render workflow status, active Explorer slots, blockers, and status filters on one row."""
@@ -866,8 +876,16 @@ class WorkProgressApp(App[None], inherit_bindings=False):
 
     def empty_message(self) -> str:
         """Return the localized placeholder shown in `#empty` when no graph nodes are visible."""
+        if self.items and self.hidden_status:
+            return self.tr(
+                "All explorations are hidden by the active status filter (click the filter dot above to show)"
+            )
         if self.show_live_progress and not self.items and not self.hidden_status:
-            if not self.has_task_report and self.session_progress.explorer_slots is None:
+            if (
+                not self.task_goal
+                and not self.has_task_report
+                and self.session_progress.explorer_slots is None
+            ):
                 return self.tr("Coordinator is parsing the task and starting the team…")
             return self.tr(
                 "Seed team is studying the codebase and environment to register baseline #0…"

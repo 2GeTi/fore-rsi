@@ -40,7 +40,11 @@ from fore_rsi.utils.terminal import run_terminal
 
 from .acp import check_auth_method, extract_user_request, format_tool_label
 from .native_fork import fork_conversation
-from .native_status import status_line_environment, status_line_settings
+from .native_status import (
+    stage_agy_script,
+    status_line_environment,
+    status_line_settings,
+)
 
 PLACEHOLDER_PREFIXES = (
     "Auto mode:",
@@ -108,6 +112,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.settings_file = self.get_agent_file_path(".settings.json")
         self.status_file = self.get_agent_file_path(".status.json")
         self.id_file = self.get_agent_file_path(".id")
+        self.fork_baseline_file = self.get_agent_file_path(".fork-cost.json")
         self.user_statusline_command: str | None = None
 
         self.changed = asyncio.Condition()
@@ -115,16 +120,19 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.steers: deque[str] = deque()
         self.dispatcher_task: asyncio.Task[None] | None = None
         self.status_ready = False
+        self.mcp_ready = not bool(self.tools)
         self.agent_state = "initializing"
         self.pending_input_count = 0
         self.tool_confirmation_pending = False
         self.active_turn = False
+        self.pre_invocation_seen = False
+        self.idle_since: float | None = None
         self.workflow_turn_active = False
         self.awaiting_turn_start = False
         self.awaiting_start_deadline: float | None = None
         self.completed_step_cancelled = False
         self.failure: str | None = None
-        self.fork_cost_baseline = 0.0
+        self.fork_cost_baseline: float | None = None
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation, authentication, and workspace trust
@@ -168,19 +176,11 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     @classmethod
     async def ensure_authenticated(cls, executable: Path, *, model: str | None = None) -> None:
-        """Verify Antigravity credentials and workspace trust, guiding interactive setup if needed.
+        """Verify Antigravity credentials on the foreground terminal before starting a session.
 
-        Called by `sessions.host` on the foreground terminal before starting a session.
-
-        Authentication & trust flow:
-            check auth mode:
-                +-- AGY_ADC_AUTH=true  --> verify ACP `agent-platform` or run `gcloud auth application-default login`
-                +-- GEMINI_API_KEY set --> verify ACP `gemini-api-key` (exit if rejected)
-                +-- account / settings --> probe `agy models`; if unauthenticated, run `agy acp --login`
-                                           or prompt for `GEMINI_API_KEY`
-            --> check `is_workspace_trusted(Path.cwd())`
-                +-- trusted   --> return
-                +-- untrusted --> launch foreground `agy` for trust approval --> re-verify or exit
+        Called by `sessions.host` before launching `fore-rsi-terminal`. Folder trust prompts are
+        handled natively inside the focused `Coordinator` entry pane inside the ForeRSI workspace
+        rather than spawning a standalone pre-session `agy` TUI.
         """
         if os.environ.get("AGY_ADC_AUTH", "").lower() == "true":
             if not await check_auth_method(executable, os.environ, method_id="agent-platform"):
@@ -228,24 +228,6 @@ class AntigravityAgentRuntime(AgentRuntime):
                     ):
                         raise SystemExit(CANCELLED_SIGN_IN)
 
-        if not cls.is_workspace_trusted(Path.cwd()):
-            print(
-                "Review workspace trust for this directory in Antigravity, "
-                "then exit (/exit or Ctrl+D twice) to continue.",
-                file=sys.stderr,
-            )
-            trust_command = [str(executable)]
-            if (
-                os.environ.get("GEMINI_API_KEY")
-                and os.environ.get("AGY_ADC_AUTH", "").lower() != "true"
-            ):
-                trust_command.extend(["--settings", json.dumps({"modelProvider": "gemini"})])
-            await run_interactive_login(trust_command)
-            if not cls.is_workspace_trusted(Path.cwd()):
-                raise SystemExit(
-                    "fore-rsi: Workspace trust was not approved in Antigravity; session was not started."
-                )
-
     # -------------------------------------------------------------------------
     # Core member lifecycle (workspace preparation, fork, dispatch, teardown)
     # -------------------------------------------------------------------------
@@ -268,16 +250,28 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.server_name = self.ensure_mcp_server_name()
         if self.id_file.is_file():
             self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
+        else:
+            self.fork_cost_baseline = 0.0
+        if self.fork_cost_baseline is None and self.fork_baseline_file.is_file():
+            try:
+                raw_base = json.loads(self.fork_baseline_file.read_text(encoding="utf-8"))
+                if isinstance(raw_base, dict) and isinstance(raw_base.get("baseline_usd"), int | float):
+                    self.fork_cost_baseline = max(0.0, float(raw_base["baseline_usd"]))
+            except (OSError, json.JSONDecodeError):
+                pass
         self.expected_launch_id = self.conversation_id
         self.status_file.unlink(missing_ok=True)
         self.prepare_member_customizations(system_prompt=self.system_prompt_text)
 
         async with self.changed:
             self.status_ready = False
+            self.mcp_ready = not bool(self.tools)
             self.agent_state = "initializing"
             self.pending_input_count = 0
             self.tool_confirmation_pending = False
             self.active_turn = False
+            self.pre_invocation_seen = False
+            self.idle_since = None
             self.workflow_turn_active = False
             self.awaiting_turn_start = False
             self.awaiting_start_deadline = None
@@ -386,6 +380,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                     environment=self.agy_environment(),
                 )
         write_private_text(self.id_file, self.conversation_id + "\n")
+        write_private_text(self.fork_baseline_file, '{"pending": true}\n')
+        self.fork_cost_baseline = None
         await self.open_conversation()
 
     def build_launch_command(
@@ -396,7 +392,7 @@ class AntigravityAgentRuntime(AgentRuntime):
     ) -> list[str]:
         """Build the replayable command launching native `agy` inside this member's terminal pane."""
         self.prepare_member_customizations(system_prompt=system_prompt)
-        launcher = Path(__file__).resolve().with_name("agy_launch.py")
+        launcher = stage_agy_script("agy_launch.py")
         command = [
             sys.executable,
             "-I",
@@ -412,10 +408,9 @@ class AntigravityAgentRuntime(AgentRuntime):
             "--settings",
             str(self.settings_file.resolve()),
         ]
-        if self.agent_config.model:
-            command.extend(["--model", self.agent_config.model])
-        if self.agent_config.effort:
-            command.extend(["--effort", self.agent_config.effort])
+        command.extend(
+            resolve_agy_model_args(self.agent_config.model, self.agent_config.effort)
+        )
         return command
 
     def launch_environment(self) -> dict[str, str]:
@@ -425,7 +420,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             "AGY_CLI_AUTO_COMPACT_OVERRIDE": os.environ.get(
                 "AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens)
             ),
-            "FORE_RSI_AGY_TURN_HOOK": str(Path(__file__).resolve().with_name("turn_events.py")),
+            "FORE_RSI_AGY_TURN_HOOK": str(stage_agy_script("turn_events.py")),
             **status_line_environment(
                 self.status_file,
                 id_file=self.id_file,
@@ -436,24 +431,88 @@ class AntigravityAgentRuntime(AgentRuntime):
         return environment
 
     async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:
-        """Wait up to `DISPATCH_READY_TIMEOUT_SECONDS` for `agy` to confirm `idle` readiness."""
-        deadline = time.monotonic() + self.DISPATCH_READY_TIMEOUT_SECONDS
+        """Wait for `agy` `idle` readiness and warm up its workspace MCP server via `/mcp`."""
+        status_deadline = (
+            None
+            if self.is_entry_pane
+            else time.monotonic() + self.DISPATCH_READY_TIMEOUT_SECONDS
+        )
         while True:
             self.sync_status_from_disk()
             async with self.changed:
                 if self.failure is not None:
                     raise RuntimeError(self.failure)
                 if self.status_ready:
-                    return
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise RuntimeError(
-                        "Antigravity TUI did not report idle readiness within 30 seconds."
-                    )
+                    break
+                if status_deadline is not None:
+                    remaining = status_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RuntimeError(
+                            "Antigravity TUI did not report idle readiness within "
+                            f"{self.DISPATCH_READY_TIMEOUT_SECONDS:.0f} seconds."
+                        )
+                    wait_slice = min(0.25, remaining)
+                else:
+                    wait_slice = 0.25
                 try:
-                    await asyncio.wait_for(self.changed.wait(), timeout=min(0.25, remaining))
+                    await asyncio.wait_for(self.changed.wait(), timeout=wait_slice)
                 except TimeoutError:
                     pass
+            if self.is_entry_pane and await self.get_agent() is None:
+                raise RuntimeError("Antigravity entry pane exited before becoming ready.")
+
+        if self.mcp_ready:
+            return
+        # Stage: `agy` lazily connects `.agents/mcp_config.json` servers only when `/mcp` or a
+        # turn opens `mcp_manager`. Trigger `/mcp` -> `tools/list` -> `esc` at zero token cost so
+        # Turn 1 always sees every ForeRSI role tool.
+        target = str(agent["terminal_id"])
+        mcp_deadline = time.monotonic() + self.DISPATCH_READY_TIMEOUT_SECONDS
+        opened_overlay = False
+        if not self.tool_mcp_host.has_listed_tools(self.tool_mcp):
+            try:
+                await self.tool_mcp_host.wait_for_tools_listed(self.tool_mcp, timeout=1.0)
+            except TimeoutError:
+                await run_terminal(
+                    ["agent", "prompt", target, "/mcp", "--require-idle"],
+                    self.terminal_session_name,
+                    capture_output=True,
+                )
+                opened_overlay = True
+        try:
+            while not self.tool_mcp_host.has_listed_tools(self.tool_mcp):
+                self.sync_status_from_disk()
+                async with self.changed:
+                    if self.failure is not None:
+                        raise RuntimeError(self.failure)
+                    if self.closed:
+                        raise RuntimeError("Antigravity member closed before loading MCP tools.")
+                remaining = mcp_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(
+                        "Antigravity did not load ForeRSI MCP tools within "
+                        f"{self.DISPATCH_READY_TIMEOUT_SECONDS:.0f} seconds."
+                    )
+                if await self.get_agent() is None:
+                    raise RuntimeError("Antigravity exited before loading ForeRSI MCP tools.")
+                try:
+                    await self.tool_mcp_host.wait_for_tools_listed(
+                        self.tool_mcp, timeout=min(0.25, remaining)
+                    )
+                except TimeoutError:
+                    pass
+            await asyncio.sleep(0.2)
+        finally:
+            if opened_overlay:
+                await run_terminal(
+                    ["agent", "send-keys", target, "esc"],
+                    self.terminal_session_name,
+                    capture_output=True,
+                )
+                await asyncio.sleep(0.25)
+        async with self.changed:
+            self.mcp_ready = True
+            self.changed.notify_all()
 
     async def wait_for_operator_turn(self) -> None:
         """Wait for any running manual operator turn to settle before arming workflow step tools."""
@@ -476,7 +535,12 @@ class AntigravityAgentRuntime(AgentRuntime):
         if mode == "queue":
             self.last_prompt_accepted = False
         async with self.changed:
-            if self.closed or self.terminal_id is None or not self.status_ready:
+            if (
+                self.closed
+                or self.terminal_id is None
+                or not self.status_ready
+                or not self.mcp_ready
+            ):
                 raise RuntimeError("Antigravity workflow dispatch requires a live TUI member.")
             (self.steers if mode == "steer" else self.queue).append(message)
             self.changed.notify_all()
@@ -507,6 +571,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                         self.awaiting_turn_start = False
                         self.awaiting_start_deadline = None
                         self.workflow_turn_active = False
+                        self.status_ready = False
+                        self.mcp_ready = False
                         self.changed.notify_all()
                         raise RuntimeError(
                             "Antigravity did not start the workflow turn within "
@@ -552,6 +618,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
         async with self.changed:
             self.status_ready = False
+            self.mcp_ready = False
             self.queue.clear()
             self.steers.clear()
             self.awaiting_turn_start = False
@@ -598,7 +665,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     async def is_healthy(self) -> bool:
         """Return whether the native `agy` terminal pane is live and reported ready."""
-        return self.status_ready and await super().is_healthy()
+        return self.status_ready and self.mcp_ready and await super().is_healthy()
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return native `transcript.jsonl` files for this member's bound `conversation_id`."""
@@ -627,7 +694,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     @classmethod
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
-        """Delete `.pb` conversation blobs and `brain/<uuid>` directories owned by this workflow."""
+        """Delete `.pb` conversation blobs, `brain/<uuid>` trees, and `frsi_*` MCP caches."""
         agy_directory = cls.harness_dir(workflow_directory)
         native_root = Path.home() / ".gemini"
         for record in (*agy_directory.glob("member-*.id"), *agy_directory.glob("snapshot-*.id")):
@@ -639,6 +706,15 @@ class AntigravityAgentRuntime(AgentRuntime):
                 store_root = native_root / store
                 (store_root / "conversations" / f"{session_id}.pb").unlink(missing_ok=True)
                 shutil.rmtree(store_root / "brain" / session_id, ignore_errors=True)
+        name_file = agy_directory / "mcp-name"
+        if name_file.is_file():
+            try:
+                mcp_name = name_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                mcp_name = ""
+            if mcp_name.startswith("frsi_") and "/" not in mcp_name and "\\" not in mcp_name:
+                for store in ("antigravity-cli", "antigravity"):
+                    shutil.rmtree(native_root / store / "mcp" / mcp_name, ignore_errors=True)
 
     # -------------------------------------------------------------------------
     # Private prompt dispatcher, `/status` & `/turn` routes, and config helpers
@@ -653,6 +729,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                         self.closed
                         or (
                             self.status_ready
+                            and self.mcp_ready
                             and self.terminal_id is not None
                             and not self.awaiting_turn_start
                             and (
@@ -826,8 +903,21 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.tool_confirmation_pending = bool(snapshot.get("tool_confirmation_pending", False))
 
         cost_val = snapshot.get("cost_usd")
-        if isinstance(cost_val, int | float) and cost_val > 0:
-            self.record_status_cost(float(cost_val))
+        if isinstance(cost_val, int | float) and cost_val >= 0:
+            if (
+                self.fork_cost_baseline is None
+                and self.fork_baseline_file.is_file()
+                and not self.active_turn
+                and not self.workflow_turn_active
+                and new_state == "idle"
+            ):
+                self.fork_cost_baseline = float(cost_val)
+                write_private_text(
+                    self.fork_baseline_file,
+                    json.dumps({"baseline_usd": round(self.fork_cost_baseline, 6)}) + "\n",
+                )
+            elif cost_val > 0:
+                self.record_status_cost(float(cost_val))
 
         if new_state == "idle" and (
             self.expected_launch_id is None or self.conversation_id == self.expected_launch_id
@@ -835,15 +925,30 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.status_ready = True
 
         if new_state in {"working", "tool_use", "reviewing"}:
+            self.idle_since = None
             self.record_stream_activity(assistant_output=(new_state == "working"))
             if self.awaiting_turn_start:
                 self.awaiting_turn_start = False
                 self.awaiting_start_deadline = None
                 self.last_prompt_accepted = True
-        elif new_state == "idle" and prior_state in {"working", "tool_use", "reviewing"}:
-            # Handle slash commands or fast turns that settle back to `idle` without a `Stop` hook.
-            if not self.awaiting_turn_start and self.pending_input_count == 0:
+        elif new_state == "idle":
+            now = time.monotonic()
+            if prior_state in {"working", "tool_use", "reviewing"} and self.idle_since is None:
+                self.idle_since = now
+            # Prefer `Stop` hook when `PreInvocation` fired so `terminationReason` errors are never
+            # swallowed; fall back to `idle` settling only for slash commands or after a 2s grace.
+            grace_elapsed = (
+                not self.pre_invocation_seen
+                or (self.idle_since is not None and (now - self.idle_since) >= 2.0)
+            )
+            if (
+                not self.awaiting_turn_start
+                and self.pending_input_count == 0
+                and (prior_state in {"working", "tool_use", "reviewing"} or self.active_turn)
+                and grace_elapsed
+            ):
                 self.active_turn = False
+                self.pre_invocation_seen = False
                 if self.workflow_turn_active and not self.steers:
                     self.workflow_turn_active = False
                     self.completed_step_cancelled = False
@@ -852,6 +957,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.awaiting_turn_start = False
             self.awaiting_start_deadline = None
             self.active_turn = False
+            self.pre_invocation_seen = False
             self.workflow_turn_active = False
 
         if self.tool_confirmation_pending and self.workflow_turn_active and not self.is_entry_pane:
@@ -883,6 +989,8 @@ class AntigravityAgentRuntime(AgentRuntime):
 
             if event_name == "PreInvocation":
                 self.active_turn = True
+                self.pre_invocation_seen = True
+                self.idle_since = None
                 self.record_stream_activity(assistant_output=False)
                 if self.awaiting_turn_start:
                     self.awaiting_turn_start = False
@@ -926,6 +1034,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                 reason = str(payload.get("terminationReason") or "")
                 error_detail = str(payload.get("error") or "").strip()
                 self.active_turn = False
+                self.pre_invocation_seen = False
+                self.idle_since = None
                 self.record_stream_activity(assistant_output=True)
                 if self.workflow_turn_active and not self.steers and self.pending_input_count == 0:
                     accepted = reason in {"", "NO_TOOL_CALL", "INJECTED_RESPONSE"} or (
@@ -1011,7 +1121,8 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def record_status_cost(self, total_usd: float) -> None:
         """Persist cumulative USD cost reported by `agy`'s status line to `<member>.cost.json`."""
-        incremental = max(0.0, total_usd - self.fork_cost_baseline)
+        baseline = self.fork_cost_baseline if self.fork_cost_baseline is not None else 0.0
+        incremental = max(0.0, total_usd - baseline)
         if incremental <= 0:
             return
         cost_path = self.get_agent_file_path(".cost.json")
@@ -1075,28 +1186,39 @@ class AntigravityAgentRuntime(AgentRuntime):
             return None
         return provider if isinstance(provider, str) else None
 
-    @staticmethod
-    def is_workspace_trusted(working_directory: Path) -> bool:
-        """Return whether `working_directory` itself is listed in `trustedWorkspaces` in `settings.json`."""
-        settings_path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
-        if not settings_path.is_file():
-            return False
-        try:
-            settings = json.loads(settings_path.read_bytes())
-        except (OSError, json.JSONDecodeError):
-            return False
-        raw_trusted = settings.get("trustedWorkspaces")
-        if isinstance(raw_trusted, dict):
-            entries = [path for path, allowed in raw_trusted.items() if allowed]
-        elif isinstance(raw_trusted, list):
-            entries = [path for path in raw_trusted if isinstance(path, str)]
-        else:
-            return False
-        resolved_cwd = working_directory.resolve()
-        for entry in entries:
-            if resolved_cwd == Path(entry).expanduser().resolve():
-                return True
-        return False
+
+AGY_SUFFIXED_EFFORT_FAMILIES: dict[str, frozenset[str]] = {
+    "gemini-4-neon": frozenset({"low", "medium", "high", "xhigh"}),
+    "gemini-4-hydrogen": frozenset({"low", "medium", "high", "xhigh"}),
+    "gemini-4-carbon": frozenset({"low", "medium", "high"}),
+    "claude-opus-5-5": frozenset({"low", "medium", "high"}),
+    "claude-sonnet-5-5": frozenset({"low", "medium", "high"}),
+}
+AGY_EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
+
+
+def resolve_agy_model_args(model: str | None, effort: str | None) -> list[str]:
+    """Build `agy` `--model` / `--effort` flags, mapping suffixed tier families cleanly."""
+    clean_model = (model or "").strip()
+    clean_effort = (effort or "").strip().lower()
+    if clean_model in AGY_SUFFIXED_EFFORT_FAMILIES:
+        supported = AGY_SUFFIXED_EFFORT_FAMILIES[clean_model]
+        tier = clean_effort
+        if tier in {"max", "xhigh"} and "xhigh" not in supported:
+            tier = "high"
+        elif tier == "max":
+            tier = "xhigh"
+        if tier not in supported:
+            tier = "high" if "high" in supported else "medium"
+        return ["--model", f"{clean_model}-{tier}"]
+    if clean_model.endswith(AGY_EFFORT_SUFFIXES):
+        return ["--model", clean_model]
+    args: list[str] = []
+    if clean_model:
+        args.extend(["--model", clean_model])
+    if clean_effort:
+        args.extend(["--effort", clean_effort])
+    return args
 
 
 def sanitize_composer_prompt(message: str) -> str:

@@ -4,7 +4,6 @@
 """Stage a self-contained `.pyz` entry archive for detached macOS `Work progress` panes."""
 
 import json
-import shutil
 import sys
 from importlib.metadata import distribution
 from pathlib import Path
@@ -13,8 +12,6 @@ from zipfile import ZipFile
 
 import fore_rsi
 from fore_rsi.utils.terminal import run_terminal
-
-STAGED_KNOWLEDGE_DIR_NAME = "builtin_knowledge"
 
 
 async def prepare_progress_runtime(session_name: str) -> Path | None:
@@ -68,7 +65,6 @@ async def prepare_progress_runtime(session_name: str) -> Path | None:
                 )
                 for source in package.rglob("*.py"):
                     archive.write(source, source.relative_to(package.parent))
-                stage_builtin_knowledge(package, target.parent / STAGED_KNOWLEDGE_DIR_NAME)
             archive.writestr(
                 "__main__.py",
                 bootstrap
@@ -80,14 +76,3 @@ async def prepare_progress_runtime(session_name: str) -> Path | None:
         staged.close()
         Path(staged.name).replace(target)
     return target
-
-
-def stage_builtin_knowledge(package_dir: Path, destination_root: Path) -> None:
-    """Mirror built-in workflow `knowledge_base/` Markdown trees beside `work-progress-pane.pyz`."""
-    workflows_dir = package_dir / "rsi_workflows"
-    if not workflows_dir.is_dir():
-        return
-    for kb_dir in workflows_dir.glob("*/knowledge_base"):
-        if kb_dir.is_dir():
-            dest = destination_root / kb_dir.parent.name / kb_dir.name
-            shutil.copytree(kb_dir, dest, dirs_exist_ok=True)

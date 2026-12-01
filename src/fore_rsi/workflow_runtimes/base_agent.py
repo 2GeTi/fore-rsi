@@ -144,6 +144,17 @@ RATE_LIMIT_BACKOFF_RE = re.compile(
     re.IGNORECASE,
 )
 
+NON_RETRYABLE_TURN_RE = re.compile(
+    r"turn ended: USER_CANCELED"
+    r"|paused on an interactive tool confirmation"
+    r"|\binput_required\b"
+    r"|context[_ ]length[_ ]exceeded"
+    r"|maximum context length"
+    r"|prompt is too long"
+    r"|turn ended: (?:MAX_TOKENS|SAFETY|RECITATION)\b",
+    re.IGNORECASE,
+)
+
 TRANSIENT_CONTINUATION_PROMPT = (
     "Your previous turn was interrupted by a transient connection error. "
     "Inspect any processes, files, or tool state already created in this turn so nothing is duplicated, "
@@ -159,6 +170,10 @@ class AgentTransientTurnError(AgentTurnError):
     """Raised when transient network, stream, or rate-limit errors exhaust turn recovery attempts."""
 
 
+class AgentNonRetryableTurnError(AgentTurnError):
+    """Raised immediately when a turn aborts due to operator cancellation, confirmation, or context limits."""
+
+
 class AgentQuotaExhaustedError(AgentTurnError):
     """Raised immediately (without blind retries) when model quota, credits, or auth are exhausted."""
 
@@ -171,9 +186,13 @@ def classify_turn_error(agent_label: str, error: BaseException) -> tuple[AgentTu
     """Classify a native runtime failure into `(typed_error, base_backoff_seconds)`.
 
     Distinguishes non-retryable account/quota/auth exhaustion (`AgentQuotaExhaustedError`,
-    backoff `0.0`) from retryable rate-limit bursts (`5.0s` base) and network/transport drops
-    (`2.0s` base) so workflows fail fast on exhausted credits while riding out network blips.
+    backoff `0.0`) and deterministic aborts (`AgentNonRetryableTurnError`, backoff `0.0`) from
+    retryable rate-limit bursts (`5.0s` base) and network/transport drops (`2.0s` base).
     """
+    if isinstance(error, AgentQuotaExhaustedError):
+        return error, 0.0
+    if isinstance(error, AgentNonRetryableTurnError):
+        return error, 0.0
     detail = str(error).strip() or type(error).__name__
     is_quota_phrase = bool(QUOTA_EXHAUSTED_RE.search(detail)) or (
         bool(GENERIC_QUOTA_EXCEEDED_RE.search(detail))
@@ -189,13 +208,15 @@ def classify_turn_error(agent_label: str, error: BaseException) -> tuple[AgentTu
             AgentQuotaExhaustedError(f"Authentication expired or rejected on {agent_label}: {detail}"),
             0.0,
         )
+    if NON_RETRYABLE_TURN_RE.search(detail):
+        return AgentNonRetryableTurnError(f"{agent_label} turn aborted: {detail}"), 0.0
     base_delay = 5.0 if RATE_LIMIT_BACKOFF_RE.search(detail) else 2.0
     return AgentTransientTurnError(f"{agent_label} turn interrupted: {detail}"), base_delay
 
 
 def first_recoverable_fault(error: BaseException) -> AgentTurnError | None:
-    """Return the first `AgentQuotaExhaustedError` or `AgentTransientTurnError` inside `error`."""
-    if isinstance(error, (AgentQuotaExhaustedError, AgentTransientTurnError)):
+    """Return the first `AgentTurnError` leaf inside `error` or `BaseExceptionGroup`."""
+    if isinstance(error, AgentTurnError):
         return error
     if isinstance(error, BaseExceptionGroup):
         for child in error.exceptions:
@@ -401,10 +422,16 @@ class BaseAgent:
                 attempt_elapsed=time.monotonic() - attempt_started,
                 total_elapsed=time.monotonic() - started,
             )
-            if retry_prompt is not None and settled_prompt_after_turn != retry_prompt:
-                settled_prompt_after_turn = retry_prompt
+            if status == "not_submitted":
+                # Never re-send the full initial `prompt` into a conversation that already settled it.
+                next_prompt = (
+                    retry_prompt
+                    if retry_prompt is not None
+                    else build_step_retry_prompt(expected, self.step_tool_calls)
+                )
+                settled_prompt_after_turn = next_prompt
                 prompt_accepted = False
-            active_prompt = settled_prompt_after_turn
+                active_prompt = next_prompt
         return status == "submitted"
 
     async def run_unstructured_turn(self, prompt: str, *, step: str = "study") -> None:
@@ -471,7 +498,10 @@ class BaseAgent:
             if self.base_workflow.shutting_down or self.state in (AgentState.RETIRED, AgentState.FAILED):
                 raise error
             typed_error, base_delay = classify_turn_error(label, error)
-            if isinstance(typed_error, AgentQuotaExhaustedError) or attempt > limit:
+            if (
+                isinstance(typed_error, (AgentQuotaExhaustedError, AgentNonRetryableTurnError))
+                or attempt > limit
+            ):
                 if isinstance(typed_error, AgentQuotaExhaustedError):
                     typed_error.agent = self
                 await self.set_state(AgentState.FAILED)
@@ -813,7 +843,12 @@ class BaseAgent:
         return calls if calls is not None and calls.outcome is None else None
 
     def tool_submission_status(self, *, max_attempts: int) -> ToolSubmissionStatus:
-        """Evaluate and latch the tool-submission outcome after a native turn settles."""
+        """Evaluate and latch the tool-submission outcome after a native turn settles.
+
+        Note: `completion_check` gates early turn interruption (`notify_step_completed`) and
+        interrupted-turn salvage, whereas multi-item callers (e.g. `ExperimenterAgent`) inspect
+        per-turn progress between settled turns to refresh remaining item lists cleanly.
+        """
         calls = self.step_tool_calls
         if calls is None:
             raise RuntimeError("The settled step did not declare its expected tool calls.")
@@ -905,3 +940,25 @@ class BaseAgent:
             total_elapsed=total_elapsed,
             errors=errors,
         )
+
+
+def build_step_retry_prompt(
+    expected: ExpectedToolCalls,
+    calls: StepToolCalls | None,
+) -> str:
+    """Build a concise, side-effect-safe continuation nudge when a step turn omits its tool call."""
+    if expected.require_all and calls is not None:
+        pending = sorted(expected.tools - calls.successful_tools) or sorted(expected.tools)
+        joiner = " and "
+    else:
+        pending = sorted(expected.tools)
+        joiner = " or "
+    tool_clause = joiner.join(f"`{name}`" for name in pending)
+    error_prefix = ""
+    if calls is not None and calls.tool_errors:
+        last_tool, last_error = calls.tool_errors[-1]
+        error_prefix = f"Your previous `{last_tool}` call failed validation ({last_error}). "
+    return (
+        f"{error_prefix}Do not repeat file reads, shell commands, or side effects already completed "
+        f"in your previous turn; complete step `{expected.step}` now by calling {tool_clause}."
+    )

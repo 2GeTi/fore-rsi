@@ -31,7 +31,7 @@ from fore_rsi.agent_runtimes.base_runtime import (
 from fore_rsi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
 from fore_rsi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from fore_rsi.config import AgentConfig
-from fore_rsi.utils.paths import write_private_text
+from fore_rsi.utils.paths import stage_runtime_asset, write_private_text
 from fore_rsi.utils.terminal import terminal_executable
 
 
@@ -142,7 +142,7 @@ class PiAgentRuntime(AgentRuntime):
                 "--no-context-files",
                 "--no-extensions",
                 "--extension",
-                str(Path(__file__).resolve().with_name("login.ts")),
+                str(stage_runtime_asset(Path(__file__).resolve().with_name("login.ts"), "pi")),
                 "--fore-rsi-login-output",
                 str(choice_file),
             ]
@@ -250,13 +250,15 @@ class PiAgentRuntime(AgentRuntime):
         integrations = Path(__file__).resolve().parent
         if not hook.is_file():
             hook = terminal_executable().with_name(hook.name)
+        stage_runtime_asset(integrations / "context_window.ts", "pi")
+        ipc_extension = stage_runtime_asset(integrations / "ipc.ts", "pi")
         launch_arguments = [
             "--name",
             self.session_display_name,
             "--exclude-tools",
             "ask_question,ask_user,ask_user_question,question,questionnaire,request_user_input,enter_plan_mode,exit_plan_mode",
             "--extension",
-            str(integrations / "ipc.ts"),
+            str(ipc_extension),
             "--fore-rsi-context-window",
             str(AgentConfig.CONTEXT_WINDOW_TOKENS),
             "--fore-rsi-auto-compact-percent",
@@ -282,7 +284,7 @@ class PiAgentRuntime(AgentRuntime):
                 sys.executable,
                 "-I",
                 "-S",
-                str(integrations / "pi_fork.py"),
+                str(stage_runtime_asset(integrations / "pi_fork.py", "pi")),
                 str(self.binding_file),
             ]
 
@@ -305,14 +307,32 @@ class PiAgentRuntime(AgentRuntime):
         return environment
 
     async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:
-        """Wait for Pi's `ipc.ts` extension to open its socket and verify the active transcript.
+        """Wait for Pi's `ipc.ts` socket and `herdr-agent-state.ts` session report to agree.
 
-        Called at the end of `AgentRuntime.open_runtime()`. Because the terminal server can mark
-        the pane ready slightly before `session_start` extensions bind the IPC listener, connection
-        retries are enabled for this read-only `/state` handshake only.
+        Called at the end of `AgentRuntime.open_runtime()`. Terminal prompt readiness can fire
+        slightly before `session_start` extensions bind `ipc.sock` and report `agent_session` to
+        the terminal server, so this handshake refreshes `agent` until both channels agree on the
+        active `.jsonl` transcript.
         """
-        async with asyncio.timeout(self.readiness_timeout_seconds):
-            await self.bind_live_session(agent, connect_retries=7)
+        last_error: RuntimeError | None = None
+        try:
+            async with asyncio.timeout(self.readiness_timeout_seconds):
+                current = agent
+                while True:
+                    try:
+                        await self.bind_live_session(current, connect_retries=7)
+                        return
+                    except RuntimeError as error:
+                        last_error = error
+                        await asyncio.sleep(0.05)
+                        refreshed = await self.get_agent()
+                        if refreshed is None:
+                            raise
+                        current = refreshed
+        except TimeoutError as error:
+            if last_error is not None:
+                raise last_error from error
+            raise
 
     async def send_message(
         self,
@@ -519,7 +539,7 @@ class PiAgentRuntime(AgentRuntime):
 
     def tool_mcp_args(self) -> list[str]:
         """Return CLI arguments loading `tool_mcp.ts` pointed at the member's `.mcp-url` file."""
-        extension = Path(__file__).resolve().with_name("tool_mcp.ts")
+        extension = stage_runtime_asset(Path(__file__).resolve().with_name("tool_mcp.ts"), "pi")
         return [
             "--extension",
             str(extension),

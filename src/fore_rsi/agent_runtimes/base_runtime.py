@@ -65,7 +65,6 @@ class AgentRuntime(ABC):
     """
 
     harness_name: ClassVar[str]
-    STARTUP_RETRY_LIMIT: ClassVar[int] = 3
     TERMINAL_READY_TIMEOUT_MS: ClassVar[int] = 90_000
 
     def __init__(
@@ -130,51 +129,20 @@ class AgentRuntime(ABC):
         """Open this member's native conversation, launch its pane, and wait until dispatch-ready.
 
         Called by `AgentScheduler.create_agent` once a role/model slot is granted. Serialized by
-        `self.lifecycle`; refuses to run after `close()`. Automated panes retry transient CLI
-        startup or readiness timeouts up to `STARTUP_RETRY_LIMIT` attempts after rolling back the
-        incomplete pane.
+        `self.lifecycle`; refuses to run after `close()`. Runs `open_runtime()` as a single atomic
+        transition so persistent fork/session files created before pane launch are never re-forked.
         """
         async with self.lifecycle:
             if self.closed:
                 raise RuntimeError("This runtime was closed and cannot start again.")
-            max_attempts = 1 if is_entry else self.STARTUP_RETRY_LIMIT
-            for attempt in range(1, max_attempts + 1):
-                active_fork = (
-                    None
-                    if (attempt > 1 and self.has_saved_conversation())
-                    else fork_source
-                )
-                try:
-                    await self.open_runtime(
-                        workspace_id,
-                        initial_state=initial_state,
-                        is_entry=is_entry,
-                        focus_pane=focus_pane,
-                        system_prompt=system_prompt,
-                        fork_source=active_fork,
-                    )
-                    return
-                except (
-                    subprocess.CalledProcessError,
-                    TimeoutError,
-                    OSError,
-                    RuntimeError,
-                ) as error:
-                    if (
-                        self.closed
-                        or attempt >= max_attempts
-                        or isinstance(error, (FileExistsError, TypeError, ValueError))
-                    ):
-                        raise
-                    logger.warning(
-                        "{} startup attempt {}/{} failed ({}); retrying in {:.0f}s",
-                        self.session_display_name,
-                        attempt,
-                        max_attempts,
-                        error,
-                        2.0 * attempt,
-                    )
-                    await asyncio.sleep(2.0 * attempt)
+            await self.open_runtime(
+                workspace_id,
+                initial_state=initial_state,
+                is_entry=is_entry,
+                focus_pane=focus_pane,
+                system_prompt=system_prompt,
+                fork_source=fork_source,
+            )
 
     async def open_runtime(
         self,

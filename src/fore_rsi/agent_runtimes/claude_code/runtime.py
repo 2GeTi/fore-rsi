@@ -45,7 +45,7 @@ from fore_rsi.agent_runtimes.tool_mcp import (
     ToolMcpHost,
 )
 from fore_rsi.config import AgentConfig
-from fore_rsi.utils.paths import write_private_text
+from fore_rsi.utils.paths import stage_runtime_asset, write_private_text
 
 
 class ClaudeCodeAgentRuntime(AgentRuntime):
@@ -269,7 +269,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "--name",
             self.session_display_name,
             "--plugin-dir",
-            str(Path(__file__).with_name("turn_events")),
+            str(stage_runtime_asset(Path(__file__).resolve().with_name("turn_events"), "claude_code")),
         ]
         if selected_model is not None:
             options.extend(["--model", selected_model])

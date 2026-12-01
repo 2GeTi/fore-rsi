@@ -196,10 +196,15 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     """Verify CLI version/validation, runtime entry points, and quota vs burst/network classification."""
     import fore_rsi
     from fore_rsi.agent_runtimes import AGENT_ENTRY_POINTS, get_agent_runtime_class
+    from fore_rsi.agent_runtimes.antigravity.runtime import resolve_agy_model_args
     from fore_rsi.rsi_workflows import load_workflow_class
     from fore_rsi.workflow_runtimes.base_agent import (
+        AgentNonRetryableTurnError,
         AgentQuotaExhaustedError,
         AgentTransientTurnError,
+        ExpectedToolCalls,
+        StepToolCalls,
+        build_step_retry_prompt,
         classify_turn_error,
         first_recoverable_fault,
     )
@@ -236,6 +241,9 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     port_err, port_delay = classify_turn_error(
         "workgroup-1/explorer-1", ConnectionResetError("Connection reset on 127.0.0.1:42910")
     )
+    cancel_err, cancel_delay = classify_turn_error(
+        "global/coordinator", RuntimeError("Antigravity turn ended: USER_CANCELED.")
+    )
     nested = ExceptionGroup("subflows", [quota_err])
     if (
         not isinstance(quota_err, AgentQuotaExhaustedError)
@@ -245,9 +253,18 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         or burst_delay != 5.0
         or not isinstance(port_err, AgentTransientTurnError)
         or port_delay != 2.0
+        or not isinstance(cancel_err, AgentNonRetryableTurnError)
+        or cancel_delay != 0.0
         or first_recoverable_fault(nested) is not quota_err
     ):
         raise AssertionError("Turn error classification failed quota vs burst/port invariants.")
+    if resolve_agy_model_args("gemini-4-neon", "high") != ["--model", "gemini-4-neon-high"]:
+        raise AssertionError("Expected `gemini-4-neon` + `high` to resolve to `gemini-4-neon-high`.")
+    expected_step = ExpectedToolCalls(step="parse_task", tools=frozenset({"submit_task"}))
+    sample_calls = StepToolCalls(expected_step, attempt_number=1, tool_errors=[("submit_task", "missing goals")])
+    nudge = build_step_retry_prompt(expected_step, sample_calls)
+    if "missing goals" not in nudge or "Do not repeat" not in nudge:
+        raise AssertionError(f"Unexpected default step retry prompt: {nudge!r}")
 
 
 def verify_builtin_workflows_and_prompts() -> None:
@@ -1022,6 +1039,12 @@ def build_e2e_workflow_class() -> type:
                     ClientSession(read_stream, write_stream) as client,
                 ):
                     await client.initialize()
+                    if self.tool_mcp_host.has_listed_tools(mcp_server):
+                        raise AssertionError("`has_listed_tools` fired before `tools/list`.")
+                    listed = await client.list_tools()
+                    await self.tool_mcp_host.wait_for_tools_listed(mcp_server, timeout=1.0)
+                    if "record_candidate_report" not in {tool.name for tool in listed.tools}:
+                        raise AssertionError("`tools/list` did not expose expected workflow tools.")
                     candidate_dir = pool.item_directory(candidate_id, "Fused QKV Rope")
                     write_private_text(
                         candidate_dir / "artifacts" / "metrics.json",

@@ -231,9 +231,12 @@ def load_pi_catalog_pricing() -> dict[str, ModelPricing]:
                     if not isinstance(model_id, str) or not isinstance(cost_obj, Mapping):
                         continue
                     pricing = parse_pricing_entry(cost_obj)
-                    if pricing is not None and (pricing.input > 0 or pricing.output > 0):
-                        if slug := normalize_model_slug(model_id):
-                            parsed_file[slug] = pricing
+                    if (
+                        pricing is not None
+                        and (pricing.input > 0 or pricing.output > 0)
+                        and (slug := normalize_model_slug(model_id))
+                    ):
+                        parsed_file[slug] = pricing
         PI_CATALOG_CACHE[path] = (mtime_ns, parsed_file)
         merged.update(parsed_file)
     return merged

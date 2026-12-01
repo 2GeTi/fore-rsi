@@ -187,7 +187,8 @@ class ProgressDetails(Vertical):
         ):
             pass
         elif (not is_watchdog and not has_item) or (
-            self.pinned_session_tab and (self.app.has_task_report or not has_item)
+            self.pinned_session_tab
+            and (bool(self.app.task_goal) or self.app.has_task_report or not has_item)
         ):
             if self.tab not in ("overview-tab", "cost-tab") and not (
                 self.tab == "knowledge-tab" and has_knowledge
@@ -1591,6 +1592,12 @@ class SelectableBody(Static):
     def on_resize(self, event: events.Resize) -> None:
         """Re-wrap `self.raw_renderable` whenever the container width changes."""
         if event.size.width > 0 and event.size.width != self.cached_width:
+            self.cached_visual = None
+            self.refresh(layout=True)
+
+    def on_show(self) -> None:
+        """Re-wrap `self.raw_renderable` if the terminal resized while this tab was hidden."""
+        if self.content_size.width > 0 and self.content_size.width != self.cached_width:
             self.cached_visual = None
             self.refresh(layout=True)
 

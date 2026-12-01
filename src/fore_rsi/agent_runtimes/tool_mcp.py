@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
@@ -20,6 +21,7 @@ import uvicorn
 from anyio.abc import TaskGroup, TaskStatus
 from mcp.server import MCPServer
 from starlette.routing import Mount, Router
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from fore_rsi.utils.paths import write_private_text
 
@@ -114,6 +116,18 @@ class ToolMcpHost:
                     endpoint.stop_event.set()
                     await endpoint.closed_event.wait()
 
+    def has_listed_tools(self, server: MCPServer) -> bool:
+        """Return whether a native MCP client has completed `tools/list` on `server`."""
+        endpoint = self.tool_endpoints.get(server)
+        return endpoint is not None and endpoint.tools_listed.is_set()
+
+    async def wait_for_tools_listed(self, server: MCPServer, *, timeout: float) -> None:
+        """Wait up to `timeout` seconds for a native MCP client to complete `tools/list` on `server`."""
+        endpoint = self.tool_endpoints.get(server)
+        if endpoint is None:
+            raise RuntimeError("The member's MCP server is not published.")
+        await asyncio.wait_for(endpoint.tools_listed.wait(), timeout=timeout)
+
     async def serve_tools(
         self,
         server: MCPServer,
@@ -129,11 +143,14 @@ class ToolMcpHost:
         still points to this endpoint's URL.
         """
         path = f"/{token_urlsafe(24)}"
+        endpoint = ToolServerEndpoint(f"{server_origin}{path}/mcp")
         route = Mount(
             path,
-            app=server.streamable_http_app(stateless_http=True, json_response=True),
+            app=observe_mcp_tools_list(
+                server.streamable_http_app(stateless_http=True, json_response=True),
+                endpoint,
+            ),
         )
-        endpoint = ToolServerEndpoint(f"{server_origin}{path}/mcp")
         try:
             async with server.session_manager.run():
                 self.mcp_router.routes.append(route)
@@ -194,11 +211,88 @@ def create_tool_mcp(tools: Sequence[AgentTool]) -> MCPServer:
 
 @dataclass
 class ToolServerEndpoint:
-    """Capability URL and shutdown handshake events for one mounted `MCPServer` route."""
+    """Capability URL, `tools/list` readiness flag, and shutdown events for one mounted `MCPServer`."""
 
     url: str
+    tools_listed: asyncio.Event = field(default_factory=asyncio.Event)
     stop_event: anyio.Event = field(default_factory=anyio.Event)
     closed_event: anyio.Event = field(default_factory=anyio.Event)
+
+
+def observe_mcp_tools_list(app: ASGIApp, endpoint: ToolServerEndpoint) -> ASGIApp:
+    """Latch `endpoint.tools_listed` once a client completes a `2xx` JSON-RPC `tools/list` call."""
+
+    async def observed(scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            endpoint.tools_listed.is_set()
+            or scope.get("type") != "http"
+            or scope.get("method") != "POST"
+            or not str(scope.get("path", "")).endswith("/mcp")
+        ):
+            await app(scope, receive, send)
+            return
+
+        buffered: list[Message] = []
+        body_chunks: list[bytes] = []
+        while True:
+            message = await receive()
+            buffered.append(message)
+            if message.get("type") == "http.request":
+                chunk = message.get("body", b"")
+                if isinstance(chunk, bytes):
+                    body_chunks.append(chunk)
+                if not message.get("more_body", False):
+                    break
+            else:
+                break
+
+        replay_index = 0
+
+        async def replay_receive() -> Message:
+            nonlocal replay_index
+            if replay_index < len(buffered):
+                item = buffered[replay_index]
+                replay_index += 1
+                return item
+            return await receive()
+
+        if not is_tools_list_payload(b"".join(body_chunks)):
+            await app(scope, replay_receive, send)
+            return
+
+        status_ok = False
+
+        async def tracked_send(message: Message) -> None:
+            nonlocal status_ok
+            if message.get("type") == "http.response.start":
+                status = message.get("status")
+                status_ok = isinstance(status, int) and 200 <= status < 300
+            await send(message)
+            if (
+                status_ok
+                and message.get("type") == "http.response.body"
+                and not message.get("more_body", False)
+            ):
+                endpoint.tools_listed.set()
+
+        await app(scope, replay_receive, tracked_send)
+
+    return observed
+
+
+def is_tools_list_payload(raw_body: bytes) -> bool:
+    """Return whether `raw_body` is a JSON-RPC request or batch containing `method == 'tools/list'`."""
+    if b"tools/list" not in raw_body:
+        return False
+    try:
+        parsed = json.loads(raw_body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if isinstance(parsed, dict):
+        return parsed.get("method") == "tools/list"
+    if isinstance(parsed, list):
+        return any(isinstance(entry, dict) and entry.get("method") == "tools/list" for entry in parsed)
+    return False
 
 
 class LocalMcpServer(uvicorn.Server):

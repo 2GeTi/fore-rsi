@@ -44,6 +44,17 @@ def status_line_settings(*, stack_with_default: bool = False) -> dict[str, objec
     }
 
 
+def stage_agy_script(filename: str) -> Path:
+    """Copy stdlib helper `filename` into `user_state_dir()/runtime-assets/antigravity/`."""
+    source = Path(__file__).resolve().with_name(filename)
+    try:
+        from fore_rsi.utils.paths import stage_runtime_asset
+
+        return stage_runtime_asset(source, "antigravity")
+    except ImportError:
+        return source
+
+
 def status_line_environment(
     path: Path,
     *,
@@ -54,7 +65,7 @@ def status_line_environment(
     """Return environment variables binding `status_line_settings()` to member files and routes."""
     environment = {
         "FORE_RSI_AGY_PYTHON": sys.executable,
-        "FORE_RSI_AGY_STATUSLINE": str(Path(__file__).resolve()),
+        "FORE_RSI_AGY_STATUSLINE": str(stage_agy_script("native_status.py")),
         STATUS_FILE_ENV: str(path.resolve()),
     }
     if id_file is not None:

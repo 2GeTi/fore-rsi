@@ -63,7 +63,11 @@ setup(
         "src/fore_rsi/agent_runtimes/pi/ipc.ts",
         "src/fore_rsi/agent_runtimes/pi/context_window.ts",
         "src/fore_rsi/agent_runtimes/pi/login.ts",
+        "src/fore_rsi/agent_runtimes/pi/pi_fork.py",
         "src/fore_rsi/agent_runtimes/tool_stdio.py",
+        "src/fore_rsi/agent_runtimes/antigravity/agy_launch.py",
+        "src/fore_rsi/agent_runtimes/antigravity/native_status.py",
+        "src/fore_rsi/agent_runtimes/antigravity/turn_events.py",
     ])],
     rust_extensions=[
         RustExtension(

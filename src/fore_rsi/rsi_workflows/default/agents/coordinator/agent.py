@@ -110,14 +110,23 @@ class CoordinatorAgent(BaseAgent):
                     ]
                 )
                 try:
-                    submitted = await self.request_submission(prompt, self.parse_task_tools)
+                    submitted = await self.request_submission(
+                        prompt,
+                        self.parse_task_tools,
+                        max_attempts=2,
+                        retry_prompt=(
+                            f"Using the task declaration you already read at `{task_file}`, call "
+                            "`submit_task` now to register the task without repeating prior reads."
+                        ),
+                    )
                 except BaseException as error:
                     if first_recoverable_fault(error) is not None:
                         self.workflow.shutting_down = True
                     raise
                 if not submitted:
+                    attempts = min(self.workflow_config.max_attempts, 2)
                     raise RuntimeError(
-                        f"{self.agent_name} did not submit {task_file} after {self.workflow_config.max_attempts} attempts."
+                        f"{self.agent_name} did not submit {task_file} after {attempts} attempts."
                     )
 
         await self.workflow.wait_until_active()

@@ -809,7 +809,11 @@ def collect_agy_members(
                     pricing_overrides=pricing_overrides,
                 )
         built = acc.build()
-        if acp_cost_usd is not None and acp_cost_usd > built.usage.cost_usd:
+        if (
+            acp_cost_usd is not None
+            and not built.usage.fully_priced
+            and acp_cost_usd > built.usage.cost_usd
+        ):
             built = replace(
                 built,
                 usage=replace(
