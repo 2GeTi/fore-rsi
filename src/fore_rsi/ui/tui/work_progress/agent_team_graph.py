@@ -55,9 +55,9 @@ CTRL_WIDTH = 32
 WG_X = CTRL_X + CTRL_WIDTH + 3
 WG_WIDTH = 40
 BUS_X0 = WG_X + WG_WIDTH
-BUS_WIDTH = 6
+BUS_WIDTH = 7
 EXP_X = BUS_X0 + BUS_WIDTH
-EXP_WIDTH = 35
+EXP_WIDTH = 34
 
 TEAM_CARD_HEIGHT = 4
 PENDING_BOX_HEIGHT = 3
@@ -76,6 +76,7 @@ class AgentMemberSnapshot:
     model: str | None = None
     effort: str | None = None
     item_id: str | None = None
+    item_ids: tuple[str, ...] = ()
     group_stage: str | None = None
     leased_units: tuple[str, ...] = ()
     monitoring_gpu: bool = False
@@ -264,9 +265,13 @@ class AgentTeamGraph(ScrollView):
                 busy_exp_count += 1
             self.place_card(exp_card)
             exp_mid = node_midpoint(exp_y, exp_card.height)
-            if live and exp_member.item_id is not None:
-                for src_mid in wg_mid_by_item.get(exp_member.item_id, ()):
-                    live_links.append((src_mid, exp_mid))
+            active_exp_ids = exp_member.item_ids or (
+                (exp_member.item_id,) if exp_member.item_id is not None else ()
+            )
+            if live and active_exp_ids:
+                for eid in active_exp_ids:
+                    for src_mid in wg_mid_by_item.get(eid, ()):
+                        live_links.append((src_mid, exp_mid))
             exp_y += exp_card.height + TEAM_ROW_GAP
 
         # Route clean per-experiment wires across the 6-col bus (`BUS_X0 .. EXP_X - 1`).
@@ -345,7 +350,7 @@ class AgentTeamGraph(ScrollView):
             wg_cell.truncate(WG_WIDTH, overflow="ellipsis", pad=True)
             row.append_text(wg_cell)
             if has_exp_col:
-                row.append(" ──►  ", style="dim")
+                row.append(" ──►".ljust(BUS_WIDTH), style="dim")
 
         if has_exp_col:
             exp_title = f"{self.app.tr('Experiment pool')} {exp_busy}/{exp_total}"
@@ -554,8 +559,9 @@ class AgentTeamGraph(ScrollView):
     ) -> TeamPlacedCard:
         """Build a 4-row `experimenter-m` card in Zone 2 showing GPU lease and active `#ID` run."""
         eff_state = effective_member_state(member.state, live=live, completed=completed)
+        active_ids = member.item_ids or ((member.item_id,) if member.item_id is not None else ())
         turn_active = live and eff_state in ("running", "queued")
-        gpu_active = live and member.monitoring_gpu and member.item_id is not None
+        gpu_active = live and member.monitoring_gpu and bool(active_ids)
         working = turn_active or gpu_active
 
         if eff_state == "failed":
@@ -568,7 +574,7 @@ class AgentTeamGraph(ScrollView):
             color, muted = "default", True
 
         group_badge = self.localize_group_badge(member.workgroup)
-        item_badge = f"#{member.item_id}" if member.item_id is not None else ""
+        item_badge = " ".join(f"#{eid}" for eid in active_ids)
         units_str = ", ".join(member.leased_units)
         if not units_str:
             m_model = format_member_model(member)
@@ -665,7 +671,8 @@ class AgentTeamGraph(ScrollView):
     ) -> str:
         """Translate `(role, eff_state, step, group_stage, item_id)` into a concise status label."""
         step = member.step or ""
-        item_tag = f"#{member.item_id}" if member.item_id is not None else ""
+        active_ids = member.item_ids or ((member.item_id,) if member.item_id is not None else ())
+        item_tag = ", ".join(f"#{eid}" for eid in active_ids) if active_ids else ""
         if eff_state == "running":
             step_map = {
                 "parse_task": self.app.tr("Parsing task…"),
@@ -911,7 +918,8 @@ def build_agent_team_snapshot(
 ) -> AgentTeamSnapshot:
     """Merge live `agent_states.json`, `checkpoint.json`, and active pool experiment items."""
     group_meta: dict[str, tuple[str | None, str | None]] = {}
-    experimenter_leases: dict[str, tuple[str | None, tuple[str, ...], bool]] = {}
+    experimenter_items: dict[str, list[str]] = {}
+    experimenter_units: dict[str, list[str]] = {}
     pending_slots = 0
     saved_members: dict[tuple[str, str], tuple[str, str]] = {}
 
@@ -951,14 +959,18 @@ def build_agent_team_snapshot(
                     continue
                 owner = str(run_val.get("owner") or "")
                 agent_name = owner.rpartition("/")[2] or owner
+                if not agent_name:
+                    continue
+                eid_str = str(item_id_key)
+                id_bucket = experimenter_items.setdefault(agent_name, [])
+                if eid_str not in id_bucket:
+                    id_bucket.append(eid_str)
                 raw_units = run_val.get("units")
-                units = (
-                    tuple(str(u) for u in raw_units if u)
-                    if isinstance(raw_units, list)
-                    else ()
-                )
-                if agent_name:
-                    experimenter_leases[agent_name] = (str(item_id_key), units, True)
+                if isinstance(raw_units, list):
+                    unit_bucket = experimenter_units.setdefault(agent_name, [])
+                    for u in raw_units:
+                        if u and str(u) not in unit_bucket:
+                            unit_bucket.append(str(u))
 
     queued_ids: list[str] = []
     for item in items:
@@ -969,11 +981,21 @@ def build_agent_team_snapshot(
             queued_ids.append(eid)
         elif item.status == "experimenting":
             if item.experimenter_name:
-                prior = experimenter_leases.get(item.experimenter_name)
-                units = prior[1] if prior is not None else ()
-                experimenter_leases[item.experimenter_name] = (eid, units, True)
+                id_bucket = experimenter_items.setdefault(item.experimenter_name, [])
+                if eid not in id_bucket:
+                    id_bucket.append(eid)
             if item.workgroup_name and group_meta.get(item.workgroup_name, (None, None))[1] is None:
                 group_meta[item.workgroup_name] = ("await_experiment", eid)
+
+    def resolve_exp_leases(agent_name: str) -> tuple[str | None, tuple[str, ...], tuple[str, ...], bool]:
+        ids = tuple(
+            sorted(
+                experimenter_items.get(agent_name, ()),
+                key=lambda k: (0, int(k)) if k.isdecimal() else (1, k),
+            )
+        )
+        units = tuple(experimenter_units.get(agent_name, ()))
+        return (ids[0] if ids else None, ids, units, bool(ids))
 
     members: list[AgentMemberSnapshot] = []
     seen: set[tuple[str, str]] = set()
@@ -993,7 +1015,7 @@ def build_agent_team_snapshot(
             continue
         seen.add((wg, ag))
         stage, wg_item_id = group_meta.get(wg, (None, None))
-        exp_item_id, units, monitoring_gpu = experimenter_leases.get(ag, (None, (), False))
+        exp_item_id, exp_item_ids, units, monitoring_gpu = resolve_exp_leases(ag)
         item_id = exp_item_id if role == "Experimenter" else wg_item_id
         members.append(
             AgentMemberSnapshot(
@@ -1005,8 +1027,9 @@ def build_agent_team_snapshot(
                 model=str(raw["model"]) if raw.get("model") else None,
                 effort=str(raw["effort"]) if raw.get("effort") else None,
                 item_id=item_id,
+                item_ids=exp_item_ids if role == "Experimenter" else (),
                 group_stage=stage,
-                leased_units=units,
+                leased_units=units if role == "Experimenter" else (),
                 monitoring_gpu=monitoring_gpu if role == "Experimenter" else False,
             )
         )
@@ -1017,7 +1040,7 @@ def build_agent_team_snapshot(
             if (wg, ag) in seen:
                 continue
             stage, wg_item_id = group_meta.get(wg, (None, None))
-            exp_item_id, units, monitoring_gpu = experimenter_leases.get(ag, (None, (), False))
+            exp_item_id, exp_item_ids, units, monitoring_gpu = resolve_exp_leases(ag)
             members.append(
                 AgentMemberSnapshot(
                     workgroup=wg,
@@ -1025,8 +1048,9 @@ def build_agent_team_snapshot(
                     role=role,
                     state=live_default or fallback_state,
                     item_id=exp_item_id if role == "Experimenter" else wg_item_id,
+                    item_ids=exp_item_ids if role == "Experimenter" else (),
                     group_stage=stage,
-                    leased_units=units,
+                    leased_units=units if role == "Experimenter" else (),
                     monitoring_gpu=monitoring_gpu if role == "Experimenter" else False,
                 )
             )
