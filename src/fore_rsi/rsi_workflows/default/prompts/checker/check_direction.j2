@@ -7,7 +7,7 @@ Should this workgroup pursue the direction proposed in this pending exploration 
 
 {{ exploration_item }}
 
-Read its proposal at `{{ exploration_record_path }}` and consult the session overview at `{{ overview_report_path }}` (when present; per-node `record.md`, `experiment_report.json`, and `artifacts/` live under `{{ pool_directory }}`). The workspace directory is a proposed location; work starts after approval.
+Read its proposal at `{{ exploration_record_path }}` and consult the session overview at `{{ overview_report_path }}` (when present; per-node `record.md`, `experiment_report.json`, and `artifacts/` live under `{{ pool_directory }}`). Keep direction review fast so waiting sibling workgroups can proceed: rely on the proposal, `{{ overview_report_path }}`, and your `study_framework` context (running at most a quick targeted check if a feasibility or duplication claim is questionable), leaving code-level verification for implementation review after work starts.
 {% set session_kb = knowledge_base.active_session_index_path("knowledge") %}
 {% set session_meta = knowledge_base.active_session_index_path("meta-knowledge") %}
 {% set builtin_kb = knowledge_base.active_builtin_index_paths("knowledge") %}

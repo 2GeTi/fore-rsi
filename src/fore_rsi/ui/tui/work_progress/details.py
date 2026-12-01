@@ -256,7 +256,7 @@ class ProgressDetails(Vertical):
                 self.app.stop_reason,
                 self.app.show_live_progress,
                 self.app.session_progress.blocked_experiments,
-                self.app.selecting_direction_groups,
+                self.app.team_snapshot.members,
                 tuple(self.app.items),
                 baseline_sig,
             )
@@ -469,10 +469,11 @@ class ProgressDetails(Vertical):
                 parts.extend(measurement_blocks)
 
         # Section 4: Focused exploration progress (active & mature first, retired folded).
-        if items or self.app.selecting_direction_groups:
+        prenode_rows = self.active_prenode_activities()
+        if items or prenode_rows:
             if parts:
                 parts.append(Text(""))
-            parts.extend(self.render_overview_explorations(items))
+            parts.extend(self.render_overview_explorations(items, prenode_rows))
         elif not goal:
             if parts:
                 parts.append(Text(""))
@@ -734,9 +735,30 @@ class ProgressDetails(Vertical):
             )
         return Text.assemble((val_str, ""), (" (0%)", "dim"), no_wrap=True)
 
+    def active_prenode_activities(self) -> list[tuple[str, str]]:
+        """Return `(actor_label, activity_text)` for live members working before registering a `#ID` node."""
+        if not self.app.show_live_progress:
+            return []
+        rows: list[tuple[str, str]] = []
+        for member in self.app.team_snapshot.members:
+            if member.state != "running" or not member.step:
+                continue
+            if member.step in (
+                "study_framework",
+                "prepare_baseline",
+                "find_next_exploration",
+                "check_direction",
+            ):
+                wg_label = self.app.team_graph.localize_group_badge(member.workgroup)
+                actor = f"{wg_label} ({member.agent})"
+                activity = self.app.team_graph.describe_member_activity(member)
+                rows.append((actor, activity))
+        return rows
+
     def render_overview_explorations(
         self,
         items: list[ExplorationItem],
+        prenode_rows: list[tuple[str, str]] = (),
     ) -> list[RenderableType]:
         """Render left-aligned branch rows with concise 1–2 line takeaways and folded retired items."""
         status_counts: dict[str, int] = defaultdict(int)
@@ -776,16 +798,11 @@ class ProgressDetails(Vertical):
 
         if shown_items:
             self.append_overview_branch_rows(blocks, shown_items)
-        for wg_name, ex_name in self.app.selecting_direction_groups:
-            wg_label = self.localize_workgroup(wg_name)
-            actor = f"{wg_label} ({ex_name})" if ex_name else wg_label
+        for actor, activity in prenode_rows:
             row = Text("  ")
             row.append("◌ ", style=COLOR_BLUE)
             row.append(actor, style=f"bold {COLOR_BLUE}")
-            row.append(
-                f"  ·  {self.app.tr('Analyzing codebase and proposing next direction…')}",
-                style="dim",
-            )
+            row.append(f"  ·  {activity}", style="dim")
             blocks.append(MaxWidthBlock(row, max_width=PROSE_MAX_WIDTH))
 
         if folded_items:

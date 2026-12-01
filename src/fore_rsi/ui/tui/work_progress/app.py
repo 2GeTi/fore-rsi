@@ -253,9 +253,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.agent_states_path = (
             self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
         )
-        self.checkpoint_sig: tuple[int, int] | None = None
         self.team_state_sig: tuple[tuple[int, int] | None, tuple[int, int] | None, int] | None = None
-        self.selecting_direction_groups: tuple[tuple[str, str], ...] = ()
         self.team_snapshot = AgentTeamSnapshot()
         self.active_graph_mode: Literal["lineage", "team"] = "lineage"
         self.user_selected_graph_tab = False
@@ -427,7 +425,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             usage,
             knowledge_entries,
             meta_knowledge_entries,
-            selecting_groups,
         ) = await asyncio.gather(
             asyncio.to_thread(self.watchdog_reports.list),
             asyncio.to_thread(self.read_task_goal),
@@ -437,15 +434,12 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             asyncio.to_thread(collect_session_usage, self.session_directory, items=self.items),
             asyncio.to_thread(self.knowledge_base.list_session, KNOWLEDGE_KIND),
             asyncio.to_thread(self.knowledge_base.list_session, META_KNOWLEDGE_KIND),
-            asyncio.to_thread(self.read_selecting_direction_groups),
         )
         state = (
             None
             if workflow is None
             else WorkflowState(str(workflow.get("state", WorkflowState.UNKNOWN)))
         )
-        if state not in (None, WorkflowState.RUNNING) or task_stop is not None:
-            selecting_groups = ()
         standby_live = bool(workflow.get("standby_live")) if workflow is not None else False
         stop_reason = (
             str(workflow["stop_reason"])
@@ -467,7 +461,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             round(usage.active_seconds or 0.0),
             knowledge_entries,
             meta_knowledge_entries,
-            selecting_groups,
             team_snapshot,
         ) != (
             self.task_goal,
@@ -483,7 +476,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             round(self.usage_summary.active_seconds or 0.0),
             self.knowledge_entries,
             self.meta_knowledge_entries,
-            self.selecting_direction_groups,
             self.team_snapshot,
         ):
             (
@@ -497,7 +489,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 self.usage_summary,
                 self.knowledge_entries,
                 self.meta_knowledge_entries,
-                self.selecting_direction_groups,
                 self.team_snapshot,
             ) = (
                 task_goal,
@@ -510,7 +501,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 usage,
                 knowledge_entries,
                 meta_knowledge_entries,
-                selecting_groups,
                 team_snapshot,
             )
             changed = True
@@ -522,31 +512,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         await self.sync_sidebar_resume_metadata()
         if self.details_visible:
             await self.details.refresh_file()
-
-    def read_selecting_direction_groups(self) -> tuple[tuple[str, str], ...]:
-        """Read workgroups actively in `select_direction` before registering their `#ID` node."""
-        sig = file_stat_signature(self.checkpoint_path)
-        if sig is None:
-            self.checkpoint_sig = None
-            return ()
-        if sig == self.checkpoint_sig:
-            return self.selecting_direction_groups
-        try:
-            payload = json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            return self.selecting_direction_groups
-        self.checkpoint_sig = sig
-        raw_groups = payload.get("exploration_groups")
-        if not isinstance(raw_groups, list):
-            return ()
-        active: list[tuple[str, str]] = []
-        for entry in raw_groups:
-            if isinstance(entry, dict) and entry.get("stage") == "select_direction":
-                wg = str(entry.get("workgroup_name") or "").strip()
-                ex = str(entry.get("explorer_name") or "").strip()
-                if wg:
-                    active.append((wg, ex))
-        return tuple(active)
 
     def read_team_snapshot(self, watchdog_count: int) -> AgentTeamSnapshot:
         """Read `runtime/agent_states.json` + `checkpoint.json` into `AgentTeamSnapshot`."""

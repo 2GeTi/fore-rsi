@@ -194,7 +194,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Active on #{item}": "当前负责 #{item}",
     "Team": "负责组",
     "Experimenter": "实验执行",
-    "Analyzing codebase and proposing next direction…": "正在分析代码与报告，拟定新探索方向…",
     "Conclusion": "方案结论",
     "Experiment request": "实验需求",
     "Commands": "执行命令",
