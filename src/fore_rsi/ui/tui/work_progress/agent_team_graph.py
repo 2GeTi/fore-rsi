@@ -676,6 +676,7 @@ class AgentTeamGraph(ScrollView):
         if eff_state == "running":
             step_map = {
                 "parse_task": self.app.tr("Parsing task…"),
+                "handle_team_inbox": self.app.tr("Handling team messages…"),
                 "study_framework": (
                     self.app.tr("Preparing cluster & runbook…")
                     if member.role == "Experimenter"

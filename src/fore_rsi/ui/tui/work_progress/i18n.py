@@ -167,6 +167,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Pending groups (×{count})": "待扩容工作组（×{count}）",
     "Forks once current direction settles": "等前序选题落定后自动 fork",
     "Parsing task…": "解析任务需求…",
+    "Handling team messages…": "处理团队消息…",
     "Preparing cluster & runbook…": "准备集群环境与实验手册…",
     "Auditing codebase & eval rules…": "摸底代码架构与评测基准…",
     "Studying framework…": "熟悉代码库与评估规范…",
