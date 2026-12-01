@@ -14,4 +14,4 @@ Verify the conclusion against the evidence linked from `{{ exploration_record_pa
 {% if stop_conditions %}
 Whole-task stop conditions (confirmable only from `valid` measurements when experiments are used): {{ stop_conditions | tojson }}
 {% endif %}
-Submit your decision with `{{ tool }}`. If you approve finishing, also say whether the item made progress (`made_progress`). Cite what was delivered, learned or ruled out; a reason to stop is not by itself a new result.
+Submit your decision with `{{ tool }}(approved=..., reason=..., made_progress=...)` (`approved` and `reason` are both required). Cite what was delivered, learned or ruled out; a reason to stop is not by itself a new result.
