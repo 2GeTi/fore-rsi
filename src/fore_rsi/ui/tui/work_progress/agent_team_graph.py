@@ -342,7 +342,11 @@ class AgentTeamGraph(ScrollableContainer):
                 "study_framework": (
                     self.app.tr("Preparing cluster & runbook…")
                     if member.role == "Experimenter"
-                    else self.app.tr("Studying framework…")
+                    else (
+                        self.app.tr("Auditing codebase & eval rules…")
+                        if member.role == "Watchdog"
+                        else self.app.tr("Studying framework…")
+                    )
                 ),
                 "prepare_baseline": self.app.tr("Preparing #0 baseline…"),
                 "find_next_exploration": self.app.tr("Selecting new direction…"),
@@ -588,7 +592,8 @@ def build_agent_team_snapshot(
             )
         )
 
-    if not members and saved_members:
+    if saved_members:
+        live_default = "sleeping" if members else None
         for (wg, ag), (role, fallback_state) in saved_members.items():
             if (wg, ag) in seen:
                 continue
@@ -599,7 +604,7 @@ def build_agent_team_snapshot(
                     workgroup=wg,
                     agent=ag,
                     role=role,
-                    state=fallback_state,
+                    state=live_default or fallback_state,
                     item_id=exp_item_id if role == "Experimenter" else wg_item_id,
                     group_stage=stage,
                     leased_units=units,

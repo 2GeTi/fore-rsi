@@ -166,6 +166,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Forks once current direction settles": "等前序选题落定后自动 fork",
     "Parsing task…": "解析任务需求…",
     "Preparing cluster & runbook…": "准备集群环境与实验手册…",
+    "Auditing codebase & eval rules…": "摸底代码架构与评测基准…",
     "Studying framework…": "熟悉代码库与评估规范…",
     "Preparing #0 baseline…": "准备 #0 基线…",
     "Selecting new direction…": "拟定新探索方向…",

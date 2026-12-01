@@ -1014,35 +1014,17 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     def apply_split(self) -> None:
         """Partition vertical height between `#graphs` and `#details`, skipping redundant updates."""
         panels = self.query_one("#progress-panels")
-        has_lower = (
-            self.selected is not None
-            or bool(self.task_goal)
-            or self.has_task_report
-            or not self.usage_summary.is_empty
-            or bool(self.knowledge_entries or self.meta_knowledge_entries)
-            or self.details.tab in ("cost-tab", "knowledge-tab")
-        )
-        show_details = has_lower and self.details_visible
-        available = max(0, panels.content_size.height - int(has_lower))
+        show_details = self.details_visible
+        available = max(0, panels.content_size.height - 1)
         if not available:
             return
         if show_details:
             minimum = min(4, available // 2)
             upper = max(minimum, min(available - minimum, round(available * self.split_ratio)))
-            if not self.user_resized_split:
-                active_canvas_h = (
-                    self.team_graph.canvas_height
-                    if self.active_graph_mode == "team" and self.team_graph.display
-                    else (self.graph.canvas_height if self.graph.display else 0)
-                )
-                if active_canvas_h <= 0:
-                    upper = min(upper, max(5, minimum))
-                else:
-                    upper = min(upper, max(9, active_canvas_h + 4))
         else:
             upper = available
         split_key = (available, show_details, upper)
-        self.query_one("#panel-divider").display = has_lower
+        self.query_one("#panel-divider").display = True
         details = self.query_one("#details")
         details.display = show_details
         if split_key == self.applied_split_key:

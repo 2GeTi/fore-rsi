@@ -498,6 +498,10 @@ def verify_builtin_workflows_and_prompts() -> None:
                     },
                 ),
                 "watchdog/system": wf.render_role_prompt("watchdog/system.j2"),
+                "watchdog/study_framework": wf.render_role_prompt(
+                    "watchdog/study_framework.j2",
+                    {"task_file": scratch / "task.md", "shared_cache": wf.shared_cache},
+                ),
                 "watchdog/review": wf.render_role_prompt(
                     "watchdog/review.j2",
                     {
@@ -1695,20 +1699,25 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         ):
             raise AssertionError(f"Expected expandable `Knowledge` tab content in TUI, got:\n{kb_text}")
 
+        graphs_h_before = app.query_one("#graphs").region.height
         await pilot.click("#team-graph-tab")
         await pilot.pause()
+        graphs_h_team = app.query_one("#graphs").region.height
         team_canvas_text = str(app.query_one(AgentTeamGraph).canvas_surface.render())
         if (
             not app.team_graph.display
             or app.graph.display
+            or graphs_h_team != graphs_h_before
             or "coordinator" not in team_canvas_text
             or "explorer-1" not in team_canvas_text
             or "checker-1" not in team_canvas_text
             or "experimenter-1" not in team_canvas_text
         ):
-            raise AssertionError(f"Expected `Agent team` tab to render live team topology, got:\n{team_canvas_text}")
+            raise AssertionError(f"Expected `Agent team` tab to render live team topology without divider jump, got:\n{team_canvas_text}")
         await pilot.click("#lineage-graph-tab")
         await pilot.pause()
+        if app.query_one("#graphs").region.height != graphs_h_before:
+            raise AssertionError("Expected `#panel-divider` height to stay constant across `#graph-tabs` switches.")
 
         app.graph.focus()
         await pilot.press("right")

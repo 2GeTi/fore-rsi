@@ -72,7 +72,7 @@ flowchart TD
     NextStep -->|"Checker 驳回过早结项"| Conclude
     NextStep -->|"准予结项，进入下一节点"| Propose
     NextStep -->|"分支结束"| Done["释放工作组槽位或补充新分支"]
-    Start --> Watchdog["Watchdog 定期巡查对话记录与探索池"]
+    Start --> Watchdog["Watchdog 预学习代码与评测基线，随后定期巡查对话记录与探索池"]
 ```
 
 内置工作流按四个协同阶段运行：
@@ -94,7 +94,7 @@ fore-rsi --session sglang-throughput \
 
 `InferenceWorkflow` 完整复用 `DefaultWorkflow` 的五角色调度、动态 GPU 租约、`ExplorationPool` 谱系与 `Work progress` 报告能力，并在此之上叠加推理专用提示词、会话级画像文件与按需检索的推理知识库：
 
-- 三维目标锁定（模型 × 芯片 × 集群与负载状态）：在初始 `study_framework` 阶段，种子 `Explorer` 解析模型 `config.json` 与引擎热路径，输出 `runtime/workflow/target_profile.md`（各层精确张量形状、混合注意力/循环状态/MoE 结构、通用框架冗余开销及收益上限排序）；种子 `Checker` 独立审查模型真实形状、服务热路径与评测脚本口径以建立评审红线；种子 `Experimenter` 采集实机芯片型号、`nvidia-smi topo -m` NVLink/PCIe 互连拓扑、NUMA 亲和性及热启动耗时基准，写入 `runtime/workflow/experiment_runbook.md`。
+- 三维目标锁定（模型 × 芯片 × 集群与负载状态）：在初始 `study_framework` 阶段，种子 `Explorer` 解析模型 `config.json` 与引擎热路径，输出 `runtime/workflow/target_profile.md`（各层精确张量形状、混合注意力/循环状态/MoE 结构、通用框架冗余开销及收益上限排序）；种子 `Checker` 独立审查模型真实形状、服务热路径与评测脚本口径以建立评审红线；种子 `Experimenter` 采集实机芯片型号、`nvidia-smi topo -m` NVLink/PCIe 互连拓扑、NUMA 亲和性及热启动耗时基准，写入 `runtime/workflow/experiment_runbook.md`；`Watchdog` 同步从跨分支监督视角摸底算子与模块合入边界、评测保真风险与热服务周转基准，为周期巡查建立参照。
 - 内置推理知识库（`fore_rsi/rsi_workflows/inference/knowledge_base/`）：`InferenceWorkflow` 在 `KnowledgeBase` 中将涵盖 18 个技术门类的推理 `knowledge/`（注意力与循环状态、MoE 执行、投机解码、量化、多模态生成、多模型与 LoRA、算子设计与融合、编译与图运行时、并行与集合通信、异构硬件、引擎调度、KV 缓存、路由与准入、分离式推理、弹性扩缩容与放置、模型加载与存储、宿主机流式输出、测量剖析与仿真）以及推理专用 `meta-knowledge/`（三维协同定制、跨层架构所有权、推理生态与剖析器检索地图、稳态归因/热服务复用/防作弊规范）叠加在 `default/knowledge_base/` 之上，支持成员按需通过 `index.md` 检索并在运行期通过 `record_knowledge_entry` 持续向 `<session>/knowledge_base/` 沉淀新发现。
 - 热态快速评测与防作弊核验：`Experimenter` 在 `<cache-dir>/workflows/inference/`（或远端 GPU 宿主机共享目录）持久化复用 `HF_HOME`、`TRITON_CACHE_DIR`、`TORCHINDUCTOR_CACHE_DIR` 与 `FLASHINFER_WORKSPACE_BASE`，对算子与数值改动先用 5–20 秒单卡独立脚本验证加速比与精度一致性（记为 `status: "reference"`）再拉起完整模型服务，跨并发等级复用同一热服务并通过 `/flush_cache` 重置缓存，严格核对零错误请求、输出 Token 长度一致性与任务精度，并持续将正交 `mature` 分支合并收敛为一套统一的定制化推理代码库。
 
