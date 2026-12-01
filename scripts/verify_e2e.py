@@ -1556,8 +1556,11 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "#1 Fused QKV Rope" not in canvas_text
             or "+40.0% · 120 ms" not in canvas_text
             or "150 ms (ref)" not in canvas_text
+            or "⊕ #1+#2" not in canvas_text
+            or "├►" not in canvas_text
             or "Watchdog #1" not in canvas_text
             or "►" not in canvas_text
+            or app.query("#resume-session")
         ):
             raise AssertionError(f"WorkProgressApp DAG missing expected nodes/metrics:\n{canvas_text}")
         if len(app.report_paths) != 1:

@@ -13,7 +13,7 @@ from tyro.conf import Positional, arg
 
 from fore_rsi.utils.paths import write_private_text
 
-type AgentHarness = Literal["pi", "codex", "claude", "antigravity", "agy"]
+type AgentHarness = Literal["pi", "codex", "claude", "agy", "antigravity"]
 type CanonicalHarness = Literal["pi", "codex", "claude", "antigravity"]
 type ReasoningEffort = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 type UiLanguage = Literal["en", "zh"]
@@ -81,7 +81,7 @@ class WorkflowConfig:
     workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = "default"
     # Markdown task file to start with. Omit to describe the task in the conversation.
     task: Annotated[Path | None, arg(prefix_name=False, help_behavior_hint="")] = None
-    # Agent CLI backend: pi, codex, claude, or antigravity.
+    # Agent CLI backend: pi, codex, claude, or agy.
     harness: Annotated[str | None, arg(prefix_name=False, help_behavior_hint="(default: pi)")] = None
     # Model name for the entry agent (such as the Coordinator).
     entry_model: Annotated[str | None, arg(name="model", prefix_name=False, help_behavior_hint="")] = None

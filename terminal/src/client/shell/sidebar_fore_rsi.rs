@@ -26,23 +26,33 @@ const GROUP_ORDER_TOKEN: &str = "fore_rsi_group_order";
 const MEMBER_TOKEN: &str = "fore_rsi_member";
 const ENTRY_TOKEN: &str = "fore_rsi_entry";
 const VIEW_TOKEN: &str = "fore_rsi_view";
+const CAN_RESUME_TOKEN: &str = "fore_rsi_can_resume";
+const SESSION_DIR_TOKEN: &str = "fore_rsi_session_dir";
 const AGENT_STATE_METADATA_KEY: &str = "fore_rsi_state";
 const WORK_PROGRESS_LABEL: &str = "Work progress";
 const WORK_PROGRESS_LABEL_ZH: &str = "工作进展";
 const TERMINAL_LABEL: &str = "Terminal";
 const TERMINAL_LABEL_ZH: &str = "终端";
 const NEW_WORKSPACE_LABEL: &str = "new";
+const RESUME_LABEL: &str = "▶ Resume";
+const RESUME_LABEL_ZH: &str = "▶ 恢复运行";
+const RESUMING_LABEL: &str = "↻ Resuming…";
+const RESUMING_LABEL_ZH: &str = "↻ 恢复中…";
 const DETACH_LABEL: &str = "detach";
-const DETACH_LABEL_ZH: &str = "分离";
+const DETACH_LABEL_ZH: &str = "后台运行";
+const DETACH_COMPACT_LABEL_ZH: &str = "后台";
 const MENU_LABEL: &str = "menu";
 const MENU_LABEL_ZH: &str = "菜单";
 const UI_LANGUAGE_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
+const RESUME_OPTIMISTIC_TTL: std::time::Duration = std::time::Duration::from_secs(6);
 
 static NEXT_UI_LANGUAGE_TEMP: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     static UI_LANGUAGE_CACHE: std::cell::Cell<Option<(std::time::Instant, bool)>> =
         const { std::cell::Cell::new(None) };
+    static RESUMING_SESSION: std::cell::RefCell<Option<(String, std::time::Instant)>> =
+        const { std::cell::RefCell::new(None) };
     #[cfg(test)]
     static TEST_UI_LANGUAGE_PATH: std::cell::RefCell<Option<std::path::PathBuf>> =
         const { std::cell::RefCell::new(None) };
@@ -208,6 +218,101 @@ pub(in crate::client::shell) fn has_active_workflow_agents(snapshot: &ClientShel
         let state = token(&pane.tokens, AGENT_STATE_METADATA_KEY)
             .or_else(|| token(&agent.tokens, AGENT_STATE_METADATA_KEY));
         is_workflow_member && matches!(state, Some("queued" | "running" | "sleeping" | "pausing"))
+    })
+}
+
+/// Return `<session_dir>` when `Work progress` advertises a resumable stopped/failed session.
+pub(in crate::client::shell) fn resumable_session_dir(
+    snapshot: &ClientShellSnapshot,
+) -> Option<&str> {
+    let pane = progress_pane(snapshot)?;
+    let can_resume = token(&pane.tokens, CAN_RESUME_TOKEN).or_else(|| {
+        snapshot
+            .agents
+            .iter()
+            .find(|agent| agent.pane_id == pane.pane_id)
+            .and_then(|agent| token(&agent.tokens, CAN_RESUME_TOKEN))
+    });
+    if can_resume != Some("1") {
+        RESUMING_SESSION.with(|slot| {
+            let mut active = slot.borrow_mut();
+            if active.is_some() {
+                *active = None;
+            }
+        });
+        return None;
+    }
+    token(&pane.tokens, SESSION_DIR_TOKEN).or_else(|| {
+        snapshot
+            .agents
+            .iter()
+            .find(|agent| agent.pane_id == pane.pane_id)
+            .and_then(|agent| token(&agent.tokens, SESSION_DIR_TOKEN))
+    })
+}
+
+/// Atomically write `<session_dir>/runtime/workflow/resume.request` when `▶ Resume` is clicked.
+pub(in crate::client::shell) fn request_workflow_resume(session_dir: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let workflow_dir = std::path::Path::new(session_dir)
+        .join("runtime")
+        .join("workflow");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(&workflow_dir)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(&workflow_dir)?;
+    }
+    let sequence = NEXT_UI_LANGUAGE_TEMP.fetch_add(1, Ordering::Relaxed);
+    let temp_path = workflow_dir.join(format!(
+        ".resume.request.tmp-{}-{sequence}",
+        std::process::id()
+    ));
+    let target_path = workflow_dir.join("resume.request");
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp_path)?;
+        file.write_all(b"resume\n")?;
+        file.flush()?;
+        drop(file);
+        std::fs::rename(&temp_path, &target_path)
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+        return write_result;
+    }
+    RESUMING_SESSION.with(|slot| {
+        *slot.borrow_mut() = Some((
+            session_dir.to_owned(),
+            std::time::Instant::now() + RESUME_OPTIMISTIC_TTL,
+        ));
+    });
+    Ok(())
+}
+
+fn is_session_resuming(session_dir: &str) -> bool {
+    RESUMING_SESSION.with(|slot| {
+        let mut active = slot.borrow_mut();
+        match active.as_ref() {
+            Some((dir, until)) if dir == session_dir && std::time::Instant::now() < *until => true,
+            Some(_) => {
+                *active = None;
+                false
+            }
+            None => false,
+        }
     })
 }
 
@@ -442,8 +547,12 @@ fn navigation_rows<'a>(
                 rows.push(NavigationRow::Group { label, depth });
             }
             group.members.sort_by_key(|m| {
+                let member_key = workflow_member_sort_key(m.token(MEMBER_TOKEN));
                 (
                     !entries.contains(m.pane.terminal_id.as_str()),
+                    member_key.0,
+                    member_key.1,
+                    member_key.2,
                     ranks.get(&m.pane.pane_id).copied().unwrap_or(usize::MAX),
                 )
             });
@@ -724,9 +833,21 @@ pub(crate) fn render_sidebar(
         return;
     }
     let palette = &config.palette;
+    let resume_dir = if config.fore_rsi && config.mouse_capture && area.height >= 3 {
+        resumable_session_dir(snapshot)
+    } else {
+        None
+    };
+    let bottom_chrome_rows = 1 + u16::from(resume_dir.is_some());
     hits.sidebar_divider = Rect::new(area.right() - 1, area.y, 1, area.height);
     hits.sidebar_section_divider = Rect::default();
-    let body = Rect::new(area.x, area.y, area.width - 1, area.height - 1);
+    hits.sidebar_resume = Rect::default();
+    let body = Rect::new(
+        area.x,
+        area.y,
+        area.width - 1,
+        area.height.saturating_sub(bottom_chrome_rows),
+    );
     hits.workspace_body = body;
     hits.agent_body = Rect::default();
     hits.workspace_scrollbar = Rect::default();
@@ -852,6 +973,15 @@ pub(crate) fn render_sidebar(
         );
     }
     let footer_y = area.bottom() - 1;
+    if let Some(session_dir) = resume_dir {
+        render_fore_rsi_resume_bar(
+            buffer,
+            Rect::new(area.x, footer_y.saturating_sub(1), body.width, 1),
+            session_dir,
+            config,
+            hits,
+        );
+    }
     render_footer(
         buffer,
         Rect::new(area.x, footer_y, body.width.saturating_sub(1), 1),
@@ -896,9 +1026,26 @@ pub(crate) fn render_endpoint_sidebar(
         state.remote_collapsed_groups,
         config,
     );
+    let active_snapshot = state
+        .endpoints
+        .iter()
+        .find(|endpoint| &endpoint.endpoint_id == state.active_endpoint_id)
+        .and_then(|endpoint| endpoint.snapshot.as_deref());
+    let resume_dir = if config.fore_rsi && config.mouse_capture && area.height >= 3 {
+        active_snapshot.and_then(resumable_session_dir)
+    } else {
+        None
+    };
+    let bottom_chrome_rows = 1 + u16::from(resume_dir.is_some());
     hits.sidebar_divider = Rect::new(area.right() - 1, area.y, 1, area.height);
     hits.sidebar_section_divider = Rect::default();
-    hits.workspace_body = Rect::new(area.x, area.y, area.width - 1, area.height - 1);
+    hits.sidebar_resume = Rect::default();
+    hits.workspace_body = Rect::new(
+        area.x,
+        area.y,
+        area.width - 1,
+        area.height.saturating_sub(bottom_chrome_rows),
+    );
     hits.agent_body = Rect::default();
     hits.workspace_scrollbar = Rect::default();
     hits.agent_scrollbar = Rect::default();
@@ -1080,16 +1227,20 @@ pub(crate) fn render_endpoint_sidebar(
         super::scroll::render_list_scrollbar(buffer, hits.workspace_scrollbar, metrics, palette);
     }
     let footer_y = area.bottom() - 1;
+    if let Some(session_dir) = resume_dir {
+        render_fore_rsi_resume_bar(
+            buffer,
+            Rect::new(area.x, footer_y.saturating_sub(1), body.width, 1),
+            session_dir,
+            config,
+            hits,
+        );
+    }
     render_footer(
         buffer,
         Rect::new(area.x, footer_y, body.width.saturating_sub(1), 1),
         config,
-        state
-            .endpoints
-            .iter()
-            .find(|endpoint| &endpoint.endpoint_id == state.active_endpoint_id)
-            .and_then(|endpoint| endpoint.snapshot.as_deref())
-            .is_some_and(super::super::global_menu::global_menu_attention),
+        active_snapshot.is_some_and(super::super::global_menu::global_menu_attention),
         hits,
     );
     hits.sidebar_toggle = Rect::new(
@@ -1178,7 +1329,7 @@ fn render_footer(
     }
 }
 
-/// Lay out `EN/中文`, `detach` (`分离`), and `menu` (`菜单`) on the bottom sidebar row.
+/// Lay out `EN/中文`, `detach` (`后台运行`), and `menu` (`菜单`) on the bottom sidebar row.
 fn render_fore_rsi_footer(
     buffer: &mut Buffer,
     area: Rect,
@@ -1187,7 +1338,15 @@ fn render_fore_rsi_footer(
     hits: &mut ShellHitMap,
 ) {
     let is_zh = ui_language_is_chinese();
-    let detach_label = if is_zh { DETACH_LABEL_ZH } else { DETACH_LABEL };
+    let detach_label = if is_zh {
+        if area.width >= 24 {
+            DETACH_LABEL_ZH
+        } else {
+            DETACH_COMPACT_LABEL_ZH
+        }
+    } else {
+        DETACH_LABEL
+    };
     let menu_label = if is_zh { MENU_LABEL_ZH } else { MENU_LABEL };
     let detach_w = display_width(detach_label);
     let menu_w = display_width(menu_label).saturating_add(if attention { 2 } else { 0 });
@@ -1305,6 +1464,66 @@ fn render_fore_rsi_footer(
     }
 }
 
+/// Render the pinned `▶ Resume` (`▶ 恢复运行`) row directly above the left-sidebar footer.
+fn render_fore_rsi_resume_bar(
+    buffer: &mut Buffer,
+    area: Rect,
+    session_dir: &str,
+    config: &ClientShellConfig,
+    hits: &mut ShellHitMap,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let is_zh = ui_language_is_chinese();
+    let resuming = is_session_resuming(session_dir);
+    let label = match (resuming, is_zh) {
+        (true, true) => RESUMING_LABEL_ZH,
+        (true, false) => RESUMING_LABEL,
+        (false, true) => RESUME_LABEL_ZH,
+        (false, false) => RESUME_LABEL,
+    };
+    let style = if resuming {
+        Style::default().fg(config.palette.subtext0)
+    } else {
+        Style::default()
+            .fg(config.palette.green)
+            .add_modifier(Modifier::BOLD)
+    };
+    let pad = u16::from(area.width > display_width(label).saturating_add(1));
+    hits.sidebar_resume = area;
+    put_text(
+        buffer,
+        area.x.saturating_add(pad),
+        area.y,
+        area.width.saturating_sub(pad),
+        label,
+        style,
+    );
+}
+
+fn workflow_member_sort_key(member_name: Option<&str>) -> (u8, u64, &str) {
+    let Some(name) = member_name else {
+        return (6, u64::MAX, "");
+    };
+    let (prefix, number) = match name.rsplit_once('-') {
+        Some((head, tail)) => match tail.parse::<u64>() {
+            Ok(parsed) => (head, parsed),
+            Err(_) => (name, 0),
+        },
+        None => (name, 0),
+    };
+    let role_rank = match prefix {
+        "coordinator" => 0,
+        "watchdog" => 1,
+        "explorer" => 2,
+        "checker" => 3,
+        "experimenter" => 4,
+        _ => 5,
+    };
+    (role_rank, number, name)
+}
+
 fn localized_group_label(label: &str, is_zh: bool) -> Cow<'_, str> {
     if !is_zh {
         return Cow::Borrowed(label);
@@ -1312,6 +1531,7 @@ fn localized_group_label(label: &str, is_zh: bool) -> Cow<'_, str> {
     match label {
         "global" => Cow::Borrowed("全局"),
         "watchdog" => Cow::Borrowed("巡查"),
+        "experiments" => Cow::Borrowed("实验组"),
         _ => match label.strip_prefix("workgroup-") {
             Some(suffix) if !suffix.is_empty() => Cow::Owned(format!("工作组-{suffix}")),
             _ => Cow::Borrowed(label),

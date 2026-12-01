@@ -7,10 +7,13 @@ import asyncio
 import json
 import os
 import selectors
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pyte
+
+AUTH_SETTLE_TIMEOUT_SECONDS = 15.0
 
 from .native_status import (
     FORK_FOOTER_ENV,
@@ -133,6 +136,7 @@ class ForkTerminal:
         self.screen = pyte.Screen(columns, rows)
         self.screen.write_process_input = process.write
         self.stream = pyte.Stream(self.screen)
+        self.auth_started_at: float | None = None
 
     async def wait_for_parent(self, parent_id: str) -> None:
         """Wait until `parent_id` is open, idle, and showing an active `>` composer box."""
@@ -192,11 +196,22 @@ class ForkTerminal:
             state = json.loads(self.report.read_bytes())
         except (FileNotFoundError, json.JSONDecodeError):
             return {}
-        if (
-            state["tool_confirmation_pending"]
-            or state["pending_input_count"]
-            or state["agent_state"] in {"authenticating", "error"}
-        ):
+        if state["tool_confirmation_pending"] or state["pending_input_count"]:
+            raise RuntimeError(
+                "Antigravity cannot fork this conversation unattended; "
+                "check its authentication and pending input."
+            )
+        if state["agent_state"] == "authenticating":
+            if self.auth_started_at is None:
+                self.auth_started_at = time.monotonic()
+            if time.monotonic() - self.auth_started_at < AUTH_SETTLE_TIMEOUT_SECONDS:
+                return {}
+            raise RuntimeError(
+                "Antigravity cannot fork this conversation unattended; "
+                "check its authentication and pending input."
+            )
+        self.auth_started_at = None
+        if state["agent_state"] == "error":
             raise RuntimeError(
                 "Antigravity cannot fork this conversation unattended; "
                 "check its authentication and pending input."

@@ -117,6 +117,7 @@ pub(super) struct ShellHitMap {
     pub(super) mobile_close: Rect,
     pub(super) mobile_targets: Vec<(Rect, ClientMobileTarget)>,
     pub(super) mobile_max_scroll: usize,
+    pub(super) sidebar_resume: Rect,
     pub(super) sidebar_detach: Rect,
     pub(super) language_toggle: Rect,
     pub(super) global_launcher: Rect,

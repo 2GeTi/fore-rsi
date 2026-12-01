@@ -59,21 +59,21 @@ python benchmarks/run_load.py --concurrency 16 --requests 200 --seed 0
 fore-rsi --session my-task --harness claude --model sonnet --effort high
 ```
 
-同一个会话内的不同角色——甚至同一角色下的不同并发配额——也可以在任务文件或 Coordinator 对话中各自指定不同的后端（`pi`、`codex`、`claude` 或 `antigravity`）协同运行。创建新会话前，ForeRSI 会检查启动后端 CLI 是否已安装，缺失时自动运行官方用户级安装脚本，并在当前终端引导完成原生登录；当任务声明为团队角色分配了其他后端时，ForeRSI 也会在采纳修订前自动准备对应 CLI 并校验凭据。进入会话后，ForeRSI 会在全部后端禁用交互式问卷提问与计划审批弹窗，确保工作流自动推进不被阻塞。
+同一个会话内的不同角色——甚至同一角色下的不同并发配额——也可以在任务文件或 Coordinator 对话中各自指定不同的后端（`pi`、`codex`、`claude` 或 `agy`）协同运行。创建新会话前，ForeRSI 会检查启动后端 CLI 是否已安装，缺失时自动运行官方用户级安装脚本，并在当前终端引导完成原生登录；当任务声明为团队角色分配了其他后端时，ForeRSI 也会在采纳修订前自动准备对应 CLI 并校验凭据。进入会话后，ForeRSI 会在全部后端禁用交互式问卷提问与计划审批弹窗，确保工作流自动推进不被阻塞。
 
 | `--harness` | 原生 CLI | 支持的认证方式 | 说明 |
 | --- | --- | --- | --- |
 | `pi`（默认） | Pi (`pi`) | 通过 `pi auth login` 登录提供商订阅或配置 API Key | 读取 `PI_CODING_AGENT_DIR` 或 `~/.pi/agent`，不改动个人默认配置 |
 | `codex` | OpenAI Codex (`codex`) | ChatGPT 浏览器登录、设备码登录、OpenAI API Key 或自定义 `model_provider` | 复用已有 Codex 配置，项目 hook 变更时弹出原生审核提示 |
 | `claude` | Claude Code (`claude`) | Claude 订阅（`--claudeai`）、Anthropic Console（`--console`）或云厂商配置 | 支持通过 `FORE_RSI_CLAUDE_EXECUTABLE` 指定封装启动脚本 |
-| `antigravity` (`agy`) | Google Antigravity (`agy`) | Google / Gemini Enterprise 账号登录、`GEMINI_API_KEY` 或 ADC（`AGY_ADC_AUTH=true`） | 在未授权目录首次启动前会引导确认工作区信任 |
+| `agy` | Google Antigravity (`agy`) | Google / Gemini Enterprise 账号登录、`GEMINI_API_KEY` 或 ADC（`AGY_ADC_AUTH=true`） | 兼容 `antigravity` 别名；在未授权目录首次启动前会引导确认工作区信任 |
 
 ### 各后端使用说明
 
 - Pi（`--harness pi`）：未检测到可用模型凭据，或 `--model` 指定的提供商尚未配置认证时，ForeRSI 会在启动前打开 Pi 提供商选择界面并调用 `pi auth login` 完成配置。
 - Codex（`--harness codex`）：各成员沿用你现有的 Codex 配置与 hook 授权记录；遇到新增或变更的项目 hook 时，在原生界面确认即可。若自定义 `model_provider` 声明了必需的环境变量（`env_key`）但当前环境未设置，ForeRSI 会在启动前直接提示缺失的变量名。
 - Claude Code（`--harness claude`）：默认启动 `claude`；若使用会将参数转发给 Claude Code 的封装命令，可将 `FORE_RSI_CLAUDE_EXECUTABLE` 设为该命令在 `PATH` 中的名称或绝对路径。工作流消息会直接注入成员会话，不占用底部输入框。如果在某个 Claude Code 窗格中按 `Esc` 手动中断了回合，Claude Code 会暂停接收插件派工；在该窗格手动发送一条消息后即可恢复自动派工。
-- Antigravity（`--harness antigravity`）：默认复用已登录的 Google 或 Gemini Enterprise 账号，未登录时运行 `agy acp --login` 引导登录；也可直接设置 `GEMINI_API_KEY`，或开启 `AGY_ADC_AUTH=true` 使用 [Google Cloud 应用默认凭据](https://antigravity.google/docs/install/#application-default-credentials-adc)（未配置时会引导执行 `gcloud auth application-default login`）。若当前工作目录尚未在 Antigravity 中完成信任确认，启动前会先打开一次 `agy`，确认信任后退出（输入 `/exit` 或连按两次 `Ctrl+D`）即可继续。进入会话后，每个成员窗格直接运行原生的 `agy` 交互式 CLI 界面，并保留你配置的状态栏。
+- Antigravity（`--harness agy`）：默认复用已登录的 Google 或 Gemini Enterprise 账号，未登录时运行 `agy acp --login` 引导登录；也可直接设置 `GEMINI_API_KEY`，或开启 `AGY_ADC_AUTH=true` 使用 [Google Cloud 应用默认凭据](https://antigravity.google/docs/install/#application-default-credentials-adc)（未配置时会引导执行 `gcloud auth application-default login`）。若当前工作目录尚未在 Antigravity 中完成信任确认，启动前会先打开一次 `agy`，确认信任后退出（输入 `/exit` 或连按两次 `Ctrl+D`）即可继续。进入会话后，每个成员窗格直接运行原生的 `agy` 交互式 CLI 界面，并保留你配置的状态栏。
 
 ### 上下文窗口与自动压缩
 
@@ -94,7 +94,7 @@ ForeRSI 会根据所选模型的容量上限尽可能按最大窗口自动配置
 
 ### 调整团队规模、混搭后端与模型，或配置 Watchdog 巡查频率
 
-你可以随时让 Coordinator 增减各角色并发数、为不同角色（或同一角色的不同槽位）指定后端（`pi`、`codex`、`claude`、`antigravity`）、模型与推理强度，或启用及调整 Watchdog 巡查周期。例如：
+你可以随时让 Coordinator 增减各角色并发数、为不同角色（或同一角色的不同槽位）指定后端（`pi`、`codex`、`claude`、`agy`）、模型与推理强度，或启用及调整 Watchdog 巡查周期。例如：
 
 > 配置 2 个 Explorer 使用 claude 的 opus、2 个 Explorer 使用 codex 的 gpt-5.4（均为 high 推理强度），4 个 Checker 使用 codex 的 gpt-5.4，2 个 Experimenter 使用 pi 共用 4 张 GPU，并让 Watchdog 每 20 分钟巡查一次进展。
 
@@ -172,12 +172,12 @@ Coordinator 会将该方向加入待探索队列，交给下一组空闲的 Expl
 
 ### 浏览终端与工作进展页
 
-在 ForeRSI 侧栏顶部点击 `工作进展`（`Work progress`），在 Shell 中执行 `fore-rsi --session NAME` 重新打开已有会话，或执行 `fore-rsi resume --session NAME` 直接从断点恢复运行。ForeRSI 将会话内的所有窗格统一管理：可通过侧栏或导航快捷键在工作进展与各成员窗格之间切换（查看已停止会话时，侧栏同样保留 `coordinator`、巡查及各 `workgroup-*` 的历史对话窗格）；点击左下角侧栏底部的 `EN/中文` 可随时切换整个终端与进展页的中英文界面，点击底栏中间的 `分离`（或按 `Ctrl+B` 松开再按 `q`）可脱离终端保持后台运行，在活跃或待命工作区连按两次 `Ctrl+C`（离线归档视图按一次 `Ctrl+C`）则停止整个会话。通过 `fore-rsi --session NAME` 查看已停止会话时，可在进展页顶栏点击 `▶ 恢复运行`，也可切换到侧栏待命的 `coordinator` 发送消息触发恢复。
+在 ForeRSI 侧栏顶部点击 `工作进展`（`Work progress`），在 Shell 中执行 `fore-rsi --session NAME` 重新打开已有会话，或执行 `fore-rsi resume --session NAME` 直接从断点恢复运行。ForeRSI 将会话内的所有窗格统一管理：可通过侧栏或导航快捷键在工作进展与各成员窗格之间切换（按 `全局`、`巡查`、`实验组` 与各 `工作组-*` 分组，查看已停止会话时同样保留历史对话窗格）；点击左下角侧栏底部的 `EN/中文` 可随时切换整个终端与进展页的中英文界面，点击底栏中间的 `后台运行`（或按 `Ctrl+B` 松开再按 `q`）可退回终端并保持会话在后台运行，在活跃或待命工作区连按两次 `Ctrl+C`（离线归档视图按一次 `Ctrl+C`）则停止整个会话。当会话处于已停止、已完成、失败或中断状态时，可直接点击最左侧边栏底部的 `▶ 恢复运行`，也可切换到待命的 `coordinator` 发送消息触发恢复。
 
 `工作进展` 界面由上下两部分组成：
 
 - 顶栏状态、过滤与成本摘要：左侧展示活跃探索组配额（如 `3/4`，配额为 `0` 时显示 `已暂停`）、受阻或停止状态，以及可点击的状态圆点（如 `● 探索中`、`● 实验中`、`○ 未采纳`）；右侧常驻独立的成本与用量徽标（如 `$1.52 · 567K Token (55% 缓存)`），无论窗口宽度如何都不会被截断。点击任一状态标签即可隐藏或恢复对应节点；点击右侧成本徽标可直接打开 `成本与用量` 标签页。
-- 探索与巡查进展图（上方区域）：上半部分按代数从左向右展示根基线 `#0` 与派生候选节点，以统一配色的正交箭头连接各代节点并用边框颜色区分状态；启用 Watchdog 时，图下方并列展示独立的横向巡查节点链（`巡查报告 #1` ──► `巡查报告 #2`）。点击任一节点或用方向键切换选中项，点击分隔栏箭头收起或展开下方区域，拖动分隔线可调整上下高度比例。
+- 探索与巡查进展图（上方区域）：上半部分按代数从左向右展示根基线 `#0` 与派生候选节点，以共享跨层虚线桥（`┄ #ID ┄` 与 `⇐ #ID`）、多父合入汇流器（`├►` 与 `⊕ #A+#B`）及选中节点谱系高亮清晰表达跨代继承与合入关系；启用 Watchdog 时，图下方并列展示独立的横向巡查节点链（`巡查报告 #1` ──► `巡查报告 #2`）。点击任一节点或用方向键切换选中项，点击分隔栏箭头收起或展开下方区域，拖动分隔线可调整上下高度比例。
 - 概览、成本、知识库与详情标签页（下方区域）：左侧固定会话级标签展示简洁直观的 `概览`（任务目标、按工况分组的实测对比表，以及完整折行无截断、支持点击 `#ID` 跳转的探索进展列表）、`成本与用量`（含估算美元成本、缓存命中率、实验设备单元时长、按角色与按模型的横向占比条与命中单价，以及可展开的成员明细表）以及 `知识库`（仅展示当前会话沉淀在 `<session>/knowledge_base/` 下的条目，支持点击原地展开阅读全文）；点选探索节点可查看其 `节点方案` 与 `实验数据`（正文顶部展示完整节点标题与父节点谱系，含预计与实测耗时、指标涨跌着色，以及可点击展开/收起的执行命令、实验需求、工程记录与父节点对照）；点选巡查节点可阅读对应的 `巡查报告`。在进展页上/下半区或任意成员窗格中用鼠标拖拽框选文字即可直接复制到系统剪贴板。
 
 ### 处理受阻项与资源清理确认
@@ -197,7 +197,7 @@ Coordinator 会将该方向加入待探索队列，交给下一组空闲的 Expl
 
 ### 模型价格表与自定义单价配置
 
-ForeRSI 自动统计 `pi`、`codex`、`claude` 与 `antigravity` 四个后端的会话记录，在分叉子工作组间自动剔除共享种子历史以避免重复计费，并结合内置主流模型公开单价（含长上下文分段阶梯价）与本地 Pi 模型目录计算等价 API 美元成本。当任务使用无公开单价的内部模型或自建网关模型时，系统仍会精确统计各类 Token 数量并标注未定价模型名称。
+ForeRSI 自动统计 `pi`、`codex`、`claude` 与 `agy` 四个后端的会话记录，在分叉子工作组间自动剔除共享种子历史以避免重复计费，并结合内置主流模型公开单价（含长上下文分段阶梯价）与本地 Pi 模型目录计算等价 API 美元成本。当任务使用无公开单价的内部模型或自建网关模型时，系统仍会精确统计各类 Token 数量并标注未定价模型名称。
 
 如需为内部模型、网关别名或协议折扣价配置每百万 Token 美元单价，可在 `~/.config/fore-rsi/pricing.toml`（设置了 `$XDG_CONFIG_HOME` 时位于 `$XDG_CONFIG_HOME/fore-rsi/pricing.toml`，Windows 下位于 `%APPDATA%\fore-rsi\pricing.toml`）中添加配置：
 

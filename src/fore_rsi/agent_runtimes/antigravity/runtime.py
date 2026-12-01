@@ -299,13 +299,10 @@ class AntigravityAgentRuntime(AgentRuntime):
                     "Snapshotting requires an identified, settled Antigravity conversation."
                 )
             parent_id = self.conversation_id
+            target_id = self.terminal_id
 
         record = self.harness_directory / f"snapshot-{uuid4().hex}.id"
-        await run_terminal(
-            ["agent", "prompt", self.terminal_id, "/fork", "--require-idle"],
-            self.terminal_session_name,
-            capture_output=True,
-        )
+        await self.submit_idle_prompt(target_id, "/fork", timeout=10.0)
         deadline = time.monotonic() + 45.0
         while True:
             self.sync_status_from_disk()
@@ -327,6 +324,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                     pass
 
         write_private_text(record, parent_id + "\n")
+        if not (seed_record := self.member_file(".seed-id")).is_file():
+            write_private_text(seed_record, parent_id + "\n")
         write_private_text(self.id_file, child_id + "\n")
         self.expected_launch_id = child_id
         return RuntimeForkSource(self.harness_name, self.workflow_directory, parent_id)
@@ -473,11 +472,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             try:
                 await self.tool_mcp_host.wait_for_tools_listed(self.tool_mcp, timeout=1.0)
             except TimeoutError:
-                await run_terminal(
-                    ["agent", "prompt", target, "/mcp", "--require-idle"],
-                    self.terminal_session_name,
-                    capture_output=True,
-                )
+                await self.submit_idle_prompt(target, "/mcp", timeout=10.0)
                 opened_overlay = True
         try:
             while not self.tool_mcp_host.has_listed_tools(self.tool_mcp):
@@ -513,6 +508,58 @@ class AntigravityAgentRuntime(AgentRuntime):
         async with self.changed:
             self.mcp_ready = True
             self.changed.notify_all()
+
+    async def submit_idle_prompt(
+        self,
+        target: str,
+        prompt_text: str,
+        *,
+        timeout: float = 10.0,
+    ) -> None:
+        """Submit `prompt_text` with `--require-idle` once PTY quiescence catches up with `native_status`.
+
+        Called by `capture_fork_snapshot` (`/fork`) and `wait_for_dispatch_ready` (`/mcp`).
+        `native_status.py` posts `agent_state == "idle"` immediately from `agy`'s statusline render,
+        whereas `fore-rsi-terminal` clears `agent_busy` after PTY output quiescence (~0.5-1.5s).
+        Polls only while `native_status` confirms the member remains idle, failing immediately if a
+        turn starts, confirmation is pending, or the terminal reports a non-busy error.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            self.sync_status_from_disk()
+            async with self.changed:
+                if self.failure is not None:
+                    raise RuntimeError(self.failure)
+                if (
+                    self.closed
+                    or self.active_turn
+                    or self.workflow_turn_active
+                    or self.awaiting_turn_start
+                    or self.pending_input_count > 0
+                    or self.tool_confirmation_pending
+                    or self.agent_state != "idle"
+                ):
+                    raise RuntimeError(
+                        f"Cannot submit {prompt_text!r}: Antigravity member is not idle "
+                        f"(state={self.agent_state!r})."
+                    )
+            try:
+                await run_terminal(
+                    ["agent", "prompt", target, prompt_text, "--require-idle"],
+                    self.terminal_session_name,
+                    capture_output=True,
+                )
+                return
+            except subprocess.CalledProcessError as error:
+                combined = f"{error.stdout or ''}\n{error.stderr or ''}".strip()
+                transient_quiescence = "agent_busy" in combined or "agent_not_ready" in combined
+                if transient_quiescence and time.monotonic() < deadline:
+                    await asyncio.sleep(0.2)
+                    continue
+                raise RuntimeError(
+                    f"Failed to submit {prompt_text!r} to Antigravity pane {target}: "
+                    f"{combined or error}"
+                ) from error
 
     async def wait_for_operator_turn(self) -> None:
         """Wait for any running manual operator turn to settle before arming workflow step tools."""

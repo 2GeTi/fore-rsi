@@ -36,13 +36,15 @@ PREVIEW_KEY_PREFIX = "preview"
 
 
 def workgroup_order(workgroup_name: str) -> str:
-    """Return a zero-free numeric sort token ordering `global`, `watchdog`, and `workgroup-N`."""
+    """Return a zero-free numeric sort token ordering `global`, `watchdog`, `experiments`, and `workgroup-N`."""
     if workgroup_name == WorkflowConfig.GLOBAL_WORKGROUP_NAME:
         return "0"
     if workgroup_name == "watchdog":
         return "1"
+    if workgroup_name == "experiments":
+        return "2"
     if match := re.fullmatch(r"workgroup-(\d+)", workgroup_name):
-        return str(1 + int(match[1]))
+        return str(2 + int(match[1]))
     return "999999"
 
 

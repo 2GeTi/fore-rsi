@@ -6,9 +6,11 @@
 import asyncio
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
+from loguru import logger
 from rich.style import Style
 from rich.text import Text
 from rich.theme import Theme
@@ -38,7 +40,9 @@ from fore_rsi.reporting import (
     comparison_baseline,
     group_measurements,
 )
+from fore_rsi.ui.tui.tui_runner import inside_fore_rsi_pane
 from fore_rsi.utils.paths import write_private_text
+from fore_rsi.utils.terminal import report_terminal_metadata
 from fore_rsi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
@@ -125,36 +129,33 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         border: round $text-muted;
         padding: 0 1;
     }
-    #masthead { height: 1; padding: 0 1; }
-    #footer-bar { height: 1; padding: 0 1; background: $background; }
+    #masthead { height: 1; padding: 0 2; }
     #session-status { width: 1fr; height: 1; padding-right: 1; text-wrap: nowrap; text-overflow: ellipsis; }
-    #session-cost { width: auto; height: 1; padding: 0 1; text-wrap: nowrap; }
-    #resume-session, #toggle-details,
-    #resume-session:hover, #toggle-details:hover,
-    #resume-session.-active, #toggle-details.-active,
-    #resume-session:focus, #toggle-details:focus {
+    #session-cost { width: auto; height: 1; padding: 0 0 0 1; text-wrap: nowrap; }
+    #toggle-details,
+    #toggle-details:hover,
+    #toggle-details.-active,
+    #toggle-details:focus {
         height: 1;
         border: none !important;
         background: $background !important;
         tint: transparent;
         text-style: none;
     }
-    #resume-session { width: auto; min-width: 10; padding: 0 1; color: #16a34a; text-style: bold; }
-    #resume-session:hover { color: #15803d; text-style: bold underline; }
     #toggle-details { width: 3; min-width: 3; padding: 0; color: $text-muted; }
     #toggle-details:hover { color: #2f6fed; }
     #progress-panels { height: 1fr; }
-    #graphs { height: 1fr; padding: 0 1; }
+    #graphs { height: 1fr; padding: 0 2; }
     #details { height: 1fr; }
     #empty { height: 1fr; content-align: center middle; color: $text-muted; }
     #panel-divider { height: 1; }
     #resize-handle { height: 1; width: 1fr; color: $text-muted; }
     #resize-handle:hover { color: #2f6fed; }
     #divider-end { height: 1; width: 1; color: $text-muted; }
-    #detail-bar { height: 2; padding: 0 1; }
+    #detail-bar { height: 2; padding: 0 2; }
     #detail-tabs { height: 2; width: 1fr; }
     #detail-switcher { height: 1fr; }
-    .detail-pane { height: 1fr; padding: 0 1; }
+    .detail-pane { height: 1fr; padding: 1 2; }
     Tab { height: 1; padding: 0 1; background: $background; }
     Tab:hover { color: #2f6fed; background: $background; }
     Tab.-active, #detail-tabs:focus .-active {
@@ -197,6 +198,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.stop_reason: str | None = None
         self.standby_live = False
         self.resuming_session = False
+        self.published_can_resume: bool | None = None
         self.has_task_report = False
         self.usage_summary = SessionUsageSummary()
         self.watchdog_reports = WatchdogReports(self.session_directory)
@@ -214,7 +216,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.comparable_groups: dict[ComparisonKey, list[Observation]] = {}
         self.selected: GraphNode | None = None
         self.details_visible = True
-        self.split_ratio = 0.46
+        self.split_ratio = 0.42
+        self.user_resized_split = False
         self.applied_split_key: tuple[int, bool, int] | None = None
 
     # -------------------------------------------------------------------------
@@ -222,7 +225,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     # -------------------------------------------------------------------------
 
     def compose(self) -> ComposeResult:
-        """Assemble the single-row masthead, upper graph pane, draggable divider, lower tabs, and bottom-left resume bar."""
+        """Assemble the single-row masthead, upper graph pane, draggable divider, and lower tabs."""
         with Horizontal(id="masthead"):
             status = Static(id="session-status", markup=False)
             status.auto_links = False
@@ -242,15 +245,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 yield toggle_btn
                 yield Static("┤", id="divider-end")
             yield ProgressDetails()
-        footer_bar = Horizontal(id="footer-bar")
-        footer_bar.display = False
-        with footer_bar:
-            resume_btn = Button(
-                f"▶ {self.tr('Resume')}",
-                id="resume-session",
-            )
-            resume_btn.can_focus = False
-            yield resume_btn
 
     async def on_mount(self) -> None:
         """Load the initial session snapshot, focus the graph, and start state/language timers."""
@@ -261,6 +255,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             self.graph.focus()
         self.set_interval(3, self.refresh_items)
         self.set_interval(1.0, self.sync_language)
+        self.set_interval(0.5, self.watch_sidebar_resume_request)
         self.call_after_refresh(self.apply_split)
 
     async def on_unmount(self) -> None:
@@ -413,6 +408,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
 
         if changed or (self.selected is None and (self.items or self.report_paths)):
             self.redraw()
+        await self.sync_sidebar_resume_metadata()
         if self.details_visible:
             await self.details.refresh_file()
 
@@ -543,6 +539,21 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.details.goal_expanded = not self.details.goal_expanded
         self.details.show_selection()
 
+    def action_toggle_overview_retired(self) -> None:
+        """Expand or collapse retired/rejected branches inside `Overview`."""
+        self.details.overview_retired_expanded = not self.details.overview_retired_expanded
+        self.details.show_selection()
+
+    def action_toggle_overview_measured(self) -> None:
+        """Expand or collapse regressed/retired rows inside `Overview` benchmark tables."""
+        self.details.overview_measured_expanded = not self.details.overview_measured_expanded
+        self.details.show_selection()
+
+    def action_toggle_experiment_result(self) -> None:
+        """Expand or collapse lengthy Markdown experiment notes inside `Experiments`."""
+        self.details.result_expanded = not self.details.result_expanded
+        self.details.show_selection()
+
     async def action_jump_to_node(
         self,
         exploration_id: str,
@@ -589,14 +600,46 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             WorkflowState.INTERRUPTED,
         }
 
-    @on(Button.Pressed, "#resume-session")
+    async def sync_sidebar_resume_metadata(self) -> None:
+        """Publish `fore_rsi_can_resume` on this `Work progress` pane for the left terminal sidebar."""
+        can_resume = self.can_resume_session and not self.resuming_session
+        if can_resume == self.published_can_resume:
+            return
+        herdr_session = os.environ.get("HERDR_SESSION") or self.session_directory.name
+        herdr_pane = os.environ.get("HERDR_PANE_ID")
+        if not herdr_pane or not inside_fore_rsi_pane():
+            return
+        try:
+            await report_terminal_metadata(
+                herdr_session,
+                "pane",
+                herdr_pane,
+                {
+                    "fore_rsi_view": "progress",
+                    "fore_rsi_session_dir": str(self.session_directory),
+                    "fore_rsi_can_resume": "1" if can_resume else "0",
+                },
+            )
+            self.published_can_resume = can_resume
+        except (OSError, subprocess.CalledProcessError) as error:
+            logger.debug("Skipping sidebar resume metadata sync: {}", error)
+
+    async def watch_sidebar_resume_request(self) -> None:
+        """Fulfill sidebar `resume.request` triggers when no standby workflow host is alive."""
+        if not self.can_resume_session or self.standby_live or self.resuming_session:
+            return
+        request = WorkflowRunner.resume_request_path(self.session_directory)
+        if not request.is_file():
+            return
+        request.unlink(missing_ok=True)
+        await self.action_resume_session()
+
     async def action_resume_session(self) -> None:
-        """Trigger workflow resumption from the `#resume-session` button."""
+        """Trigger workflow resumption requested from the left terminal sidebar."""
         if not self.can_resume_session or self.resuming_session:
             return
         self.resuming_session = True
-        resume_btn = self.query_one("#resume-session", Button)
-        resume_btn.disabled = True
+        await self.sync_sidebar_resume_metadata()
         self.notify(self.tr("Resuming workflow…"))
         try:
             if self.standby_live:
@@ -634,13 +677,11 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             self.notify(str(exc), severity="error")
         finally:
             self.resuming_session = False
-            resume_btn.disabled = False
+            await self.sync_sidebar_resume_metadata()
 
     def show_session_status(self) -> None:
         """Render workflow status, active Explorer slots, blockers, and status filters on one row."""
         can_resume = self.can_resume_session
-        self.query_one("#footer-bar", Horizontal).display = can_resume
-        self.query_one("#resume-session", Button).display = can_resume
         status = self.query_one("#session-status", Static)
         segments: list[Text] = []
         details: list[str] = []
@@ -816,8 +857,13 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         if not available:
             return
         if show_details:
-            minimum = min(6, available // 2)
+            minimum = min(4, available // 2)
             upper = max(minimum, min(available - minimum, round(available * self.split_ratio)))
+            if not self.user_resized_split:
+                if not self.graph.display:
+                    upper = min(upper, max(3, minimum))
+                elif self.graph.canvas_height > 0:
+                    upper = min(upper, max(7, self.graph.canvas_height + 2))
         else:
             upper = available
         split_key = (available, show_details, upper)
@@ -840,6 +886,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         available = max(1, panels.content_size.height - 1)
         minimum = min(6, available // 2)
         upper = max(minimum, min(available - minimum, screen_y - panels.content_region.y))
+        self.user_resized_split = True
         self.split_ratio = upper / available
         self.apply_split()
 
@@ -860,8 +907,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     def apply_language(self, language: UiLanguage) -> None:
         """Update all static headings and tab titles to `language`."""
         self.language = language
-        resume_btn = self.query_one("#resume-session", Button)
-        resume_btn.label = f"▶ {self.tr('Resume')}"
         self.query_one("#empty", Static).update(self.empty_message())
         for tab_id, label in (
             ("overview-tab", "Overview"),

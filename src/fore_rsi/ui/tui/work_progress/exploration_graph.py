@@ -43,13 +43,15 @@ BOX_WIDTH = 32
 INNER_WIDTH = BOX_WIDTH - 4
 CARD_HEIGHT = 5
 WATCHDOG_CARD_HEIGHT = 4
-GUTTER_WIDTH = 8
+GUTTER_WIDTH = 10
 COLUMN_STEP = BOX_WIDTH + GUTTER_WIDTH
 ROW_GAP = 1
 CANVAS_PAD_X = 2
 CANVAS_PAD_Y = 1
 
 ARROWHEAD = "►"
+BRIDGE_CROSS_GLYPH = "╪"
+SKIP_RAIL_GLYPH = "┄"
 EDGE_STYLE = "dim"
 SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 ANIMATION_INTERVAL_SECONDS = 0.20
@@ -105,6 +107,7 @@ class RenderedCard:
     status_label: str
     status_glyph: str
     lineage_tag: str
+    lineage_style: str
     footer_text: str
     footer_style: str
     working: bool
@@ -145,7 +148,15 @@ class ExplorationGraph(ScrollableContainer):
         self.node_regions: dict[Region, GraphNode] = {}
         self.canvas_width = 0
         self.canvas_height = 0
-        self.edge_cells: dict[tuple[int, int], int] = {}
+        self.edge_h_cells: dict[tuple[int, int], int] = {}
+        self.edge_v_cells: dict[tuple[int, int], int] = {}
+        self.junction_cells: set[tuple[int, int]] = set()
+        self.bridge_cells: dict[tuple[int, int], str] = {}
+        self.merge_cells: set[tuple[int, int]] = set()
+        self.cell_lineages: dict[tuple[int, int], set[tuple[str, str]]] = defaultdict(set)
+        self.cell_h_lineages: dict[tuple[int, int], set[tuple[str, str]]] = defaultdict(set)
+        self.cell_v_lineages: dict[tuple[int, int], set[tuple[str, str]]] = defaultdict(set)
+        self.node_wire_rows: dict[str, set[int]] = defaultdict(set)
         self.edge_arrows: set[tuple[int, int]] = set()
         self.node_boxes: dict[tuple[int, int], Text] = {}
         self.cards: list[RenderedCard] = []
@@ -178,9 +189,9 @@ class ExplorationGraph(ScrollableContainer):
         so `update_selection()` and `advance_animation()` touch only the rows whose boxes changed.
 
         Rendering & animation pipeline:
-            `layout(items, hidden)` (barycenter ordering + bidirectional parent/child centering)
-                --> assign centered departure & symmetric arrival `ports`
-                --> rasterize pass-through rails & orthogonal connectors (`─│╭╮╰╯├┤┼`) + `►`
+            `layout(items, hidden)` (shared `(parent, depth)` skip trunks + barycenter ordering)
+                --> assign departure channels & multi-parent `merge_x` collectors (`╮ / ├► / ╯`)
+                --> rasterize `┄ #parent ┄` skip bridges, orthogonal connectors, and `╪` crossings
                 --> build structured exploration cards & Watchdog chain cards
                 --> `sync_animation_timer()` --> rebuild `canvas_rows` --> `flush_canvas`
         """
@@ -193,19 +204,14 @@ class ExplorationGraph(ScrollableContainer):
         self.selected = selected
         selected_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
         selected_report = selected if isinstance(selected, Path) else None
-        positions, edges, heights, visible_parents = layout(items, hidden)
+        positions, edges, heights, visible_parents, depths, edge_lineages = layout(items, hidden)
 
         incoming: dict[str, list[object]] = defaultdict(list)
         for source, target in edges:
             if isinstance(target, str):
                 incoming[target].append(source)
-        ports: dict[tuple[object, str], int] = {}
-        for target, sources in incoming.items():
+        for sources in incoming.values():
             sources.sort(key=lambda source: node_midpoint(positions[source][1], heights[source]))
-            target_y = positions[target][1]
-            target_h = heights[target]
-            for port_y, source in zip(arrival_rows(target_y, target_h, len(sources)), sources):
-                ports[source, target] = port_y
 
         column_sources: dict[int, list[object]] = defaultdict(list)
         for source, _ in edges:
@@ -213,50 +219,104 @@ class ExplorationGraph(ScrollableContainer):
             if source not in column_sources[source_x]:
                 column_sources[source_x].append(source)
         source_channels: dict[tuple[int, object], int] = {}
-        usable_channels = max(1, GUTTER_WIDTH - 3)
+        usable_channels = max(1, GUTTER_WIDTH - 5)
         for source_x, group in column_sources.items():
             ordered = sorted(group, key=lambda key: node_midpoint(positions[key][1], heights[key]))
             start_lane = max(0, (usable_channels - min(len(ordered), usable_channels)) // 2)
             for index, source in enumerate(ordered):
                 source_channels[source_x, source] = (start_lane + index) % usable_channels
 
-        self.edge_cells = {}
+        self.edge_h_cells = {}
+        self.edge_v_cells = {}
+        self.junction_cells = set()
+        self.bridge_cells = {}
+        self.merge_cells = set()
+        self.cell_lineages = defaultdict(set)
+        self.cell_h_lineages = defaultdict(set)
+        self.cell_v_lineages = defaultdict(set)
+        self.node_wire_rows = defaultdict(set)
         self.edge_arrows = set()
         self.node_boxes = {}
         self.cards = []
         self.active_nodes = []
         self.node_regions = {}
 
-        # Stage 1: Rasterize 1-row pass-through horizontal rails across skipped intermediate columns.
+        waypoint_lineages: dict[tuple[str, int], set[tuple[str, str]]] = defaultdict(set)
+        for (source, target), pairs in edge_lineages.items():
+            if isinstance(source, tuple):
+                waypoint_lineages[source].update(pairs)
+            if isinstance(target, tuple):
+                waypoint_lineages[target].update(pairs)
+
+        # Stage 1: Rasterize labeled `┄ #parent ┄` bridges across skipped intermediate columns.
         for key, (wx, wy) in positions.items():
             if isinstance(key, tuple):
-                draw_horizontal_rail(self.edge_cells, wx, wx + BOX_WIDTH - 1, wy)
+                parent_id = str(key[0])
+                pairs = waypoint_lineages.get(key, set())
+                self.draw_skip_level_bridge(wx, wy, parent_id, pairs)
 
-        # Stage 2: Rasterize centered orthogonal connectors and `►` arrowheads across gutters.
+        # Stage 2: Rasterize single-parent arrows and multi-parent `╮ / ├► / ╯` merge collectors.
         for source, target in edges:
+            if isinstance(target, str):
+                continue
             source_x, source_y = positions[source]
             target_x, target_y = positions[target]
             start_x = source_x + BOX_WIDTH
             start_y = node_midpoint(source_y, heights[source])
-            channel = source_channels[source_x, source]
-            mid_x = start_x + 2 + channel
-            if isinstance(target, str):
-                arrival_y = ports[source, target]
-                arrow_x = target_x - 2
-                self.edge_arrows.add((arrow_x, arrival_y))
-                draw_orthogonal_edge(
-                    self.edge_cells,
-                    (start_x, start_y),
-                    (arrow_x - 1, arrival_y),
-                    mid_x,
-                )
-            else:
-                draw_orthogonal_edge(
-                    self.edge_cells,
-                    (start_x, start_y),
-                    (target_x - 1, target_y),
-                    mid_x,
-                )
+            mid_x = start_x + 1 + source_channels[source_x, source]
+            self.draw_routed_edge(
+                (start_x, start_y),
+                (target_x - 1, target_y),
+                mid_x,
+                edge_lineages.get((source, target), set()),
+            )
+
+        for target, sources in incoming.items():
+            target_x, target_y = positions[target]
+            target_h = heights[target]
+            center_y = node_midpoint(target_y, target_h)
+            arrow_x = target_x - 2
+            if len(sources) == 1:
+                source = sources[0]
+                source_x, source_y = positions[source]
+                start_x = source_x + BOX_WIDTH
+                start_y = node_midpoint(source_y, heights[source])
+                mid_x = start_x + 1 + source_channels[source_x, source]
+                pairs = edge_lineages.get((source, target), set())
+                self.edge_arrows.add((arrow_x, center_y))
+                self.record_cell_lineages(arrow_x, center_y, pairs)
+                self.draw_routed_edge((start_x, start_y), (arrow_x - 1, center_y), mid_x, pairs)
+                continue
+
+            merge_x = target_x - 3
+            branch_rows = merge_branch_rows(target_y, target_h, len(sources))
+            merged_pairs: set[tuple[str, str]] = set()
+            for attach_y, source in zip(branch_rows, sources):
+                source_x, source_y = positions[source]
+                start_x = source_x + BOX_WIDTH
+                start_y = node_midpoint(source_y, heights[source])
+                mid_x = start_x + 1 + source_channels[source_x, source]
+                pairs = edge_lineages.get((source, target), set())
+                merged_pairs.update(pairs)
+                self.draw_routed_edge((start_x, start_y), (merge_x - 1, attach_y), mid_x, pairs)
+                self.add_h_mask(merge_x, attach_y, LINE_LEFT, pairs)
+                self.junction_cells.add((merge_x, attach_y))
+                self.merge_cells.add((merge_x, attach_y))
+                if attach_y != center_y:
+                    step = 1 if center_y > attach_y else -1
+                    out_bit = LINE_DOWN if step > 0 else LINE_UP
+                    in_bit = LINE_UP if step > 0 else LINE_DOWN
+                    for y in range(attach_y, center_y, step):
+                        self.add_v_mask(merge_x, y, out_bit, pairs)
+                        self.add_v_mask(merge_x, y + step, in_bit, pairs)
+                        self.merge_cells.add((merge_x, y))
+                        self.merge_cells.add((merge_x, y + step))
+            self.add_h_mask(merge_x, center_y, LINE_RIGHT, merged_pairs)
+            self.junction_cells.add((merge_x, center_y))
+            self.merge_cells.add((merge_x, center_y))
+            self.edge_arrows.add((arrow_x, center_y))
+            self.merge_cells.add((arrow_x, center_y))
+            self.record_cell_lineages(arrow_x, center_y, merged_pairs)
 
         # Stage 3: Build exploration node cards and register active animation targets.
         live = self.app.show_live_progress
@@ -278,7 +338,9 @@ class ExplorationGraph(ScrollableContainer):
             )
             muted = status == "retired"
             glyph = STATUS_GLYPHS.get(status, "◦") if status is not None else "◦"
-            lineage_tag = self.lineage_badge(key, visible_parents.get(key, ()))
+            lineage_tag, lineage_style = self.lineage_badge(
+                key, visible_parents.get(key, ()), depths
+            )
             footer_text, footer_style = self.card_footer(item, status)
             card = RenderedCard(
                 node=item,
@@ -293,6 +355,7 @@ class ExplorationGraph(ScrollableContainer):
                 status_label=self.app.tr(subtitle),
                 status_glyph=glyph,
                 lineage_tag=lineage_tag,
+                lineage_style=lineage_style,
                 footer_text=footer_text,
                 footer_style=footer_style,
                 working=working,
@@ -330,6 +393,7 @@ class ExplorationGraph(ScrollableContainer):
                     status_label=self.app.tr("Review #{number}").format(number=number),
                     status_glyph="✓",
                     lineage_tag=self.app.tr("Published"),
+                    lineage_style="dim",
                     footer_text="",
                     footer_style="",
                     working=False,
@@ -342,11 +406,11 @@ class ExplorationGraph(ScrollableContainer):
                     arrow_x = x - 2
                     wire_y = node_midpoint(chain_y, WATCHDOG_CARD_HEIGHT)
                     self.edge_arrows.add((arrow_x, wire_y))
-                    draw_orthogonal_edge(
-                        self.edge_cells,
+                    self.draw_routed_edge(
                         (prev_end, wire_y),
                         (arrow_x - 1, wire_y),
                         prev_end + 3,
+                        set(),
                     )
             watchdog_width = (
                 CANVAS_PAD_X + (len(watchdog_reports) - 1) * COLUMN_STEP + BOX_WIDTH + CANVAS_PAD_X
@@ -360,9 +424,16 @@ class ExplorationGraph(ScrollableContainer):
         self.flush_canvas(layout_changed=(self.canvas_width, self.canvas_height) != old_size)
 
     def update_selection(self, selected: GraphNode | None) -> None:
-        """Update only the deselected and newly selected card borders in place without re-layout."""
+        """Update deselected/selected card borders and connected lineage wires without re-layout."""
+        old_id = self.selected.exploration_id if isinstance(self.selected, ExplorationItem) else None
+        new_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
         self.selected = selected
         dirty_rows: set[int] = set()
+        if old_id != new_id:
+            if old_id is not None:
+                dirty_rows.update(self.node_wire_rows.get(old_id, ()))
+            if new_id is not None:
+                dirty_rows.update(self.node_wire_rows.get(new_id, ()))
         for card in self.cards:
             should_select = card.node is not None and nodes_equal(card.node, selected)
             if card.selected != should_select:
@@ -417,8 +488,166 @@ class ExplorationGraph(ScrollableContainer):
                 self.canvas_rows[row_y] = self.build_canvas_row(row_y)
         self.flush_canvas(layout_changed=False)
 
+    def record_cell_lineages(
+        self,
+        x: int,
+        y: int,
+        pairs: set[tuple[str, str]],
+    ) -> None:
+        """Bind `(parent_id, child_id)` lineages on `(x, y)` for interactive selection highlights."""
+        if not pairs:
+            return
+        self.cell_lineages[x, y].update(pairs)
+        for parent_id, child_id in pairs:
+            self.node_wire_rows[parent_id].add(y)
+            self.node_wire_rows[child_id].add(y)
+
+    def add_h_mask(
+        self,
+        x: int,
+        y: int,
+        mask: int,
+        pairs: set[tuple[str, str]],
+    ) -> None:
+        """Add horizontal box-drawing bits (`LINE_LEFT`/`LINE_RIGHT`) and lineage metadata at `(x, y)`."""
+        self.edge_h_cells[x, y] = self.edge_h_cells.get((x, y), 0) | mask
+        if pairs:
+            self.cell_h_lineages[x, y].update(pairs)
+            self.record_cell_lineages(x, y, pairs)
+
+    def add_v_mask(
+        self,
+        x: int,
+        y: int,
+        mask: int,
+        pairs: set[tuple[str, str]],
+    ) -> None:
+        """Add vertical box-drawing bits (`LINE_UP`/`LINE_DOWN`) and lineage metadata at `(x, y)`."""
+        self.edge_v_cells[x, y] = self.edge_v_cells.get((x, y), 0) | mask
+        if pairs:
+            self.cell_v_lineages[x, y].update(pairs)
+            self.record_cell_lineages(x, y, pairs)
+
+    def draw_skip_level_bridge(
+        self,
+        x0: int,
+        y: int,
+        parent_id: str,
+        pairs: set[tuple[str, str]],
+    ) -> None:
+        """Draw a `┄┄┄ #parent ┄┄┄` pass-through bridge across a skipped intermediate column."""
+        max_tag = BOX_WIDTH - 6
+        raw_tag = f"#{parent_id}"
+        if len(raw_tag) > max_tag:
+            raw_tag = raw_tag[: max_tag - 1] + "…"
+        tag = f" {raw_tag} "
+        left_pad = (BOX_WIDTH - len(tag)) // 2
+        right_pad = BOX_WIDTH - len(tag) - left_pad
+        bridge = (SKIP_RAIL_GLYPH * left_pad) + tag + (SKIP_RAIL_GLYPH * right_pad)
+        for offset, ch in enumerate(bridge):
+            cx = x0 + offset
+            self.bridge_cells[cx, y] = ch
+            self.record_cell_lineages(cx, y, pairs)
+
+    def draw_routed_edge(
+        self,
+        start: tuple[int, int],
+        end: tuple[int, int],
+        mid_x: int,
+        pairs: set[tuple[str, str]],
+    ) -> None:
+        """Route `(x0, y0) -> (mid_x, y0) -> (mid_x, y1) -> (x1, y1)` tracking junctions vs crossings."""
+        x0, y0 = start
+        x1, y1 = end
+        if x1 < x0:
+            return
+        if y0 == y1:
+            for x in range(x0, x1 + 1):
+                self.add_h_mask(x, y0, LINE_LEFT | LINE_RIGHT, pairs)
+            return
+        pivot_x = max(x0, min(x1, mid_x))
+        self.add_h_mask(x0, y0, LINE_LEFT, pairs)
+        for x in range(x0, pivot_x):
+            self.add_h_mask(x, y0, LINE_RIGHT, pairs)
+            self.add_h_mask(x + 1, y0, LINE_LEFT, pairs)
+        self.junction_cells.add((pivot_x, y0))
+        step = 1 if y1 > y0 else -1
+        out_bit = LINE_DOWN if step > 0 else LINE_UP
+        in_bit = LINE_UP if step > 0 else LINE_DOWN
+        for y in range(y0, y1, step):
+            self.add_v_mask(pivot_x, y, out_bit, pairs)
+            self.add_v_mask(pivot_x, y + step, in_bit, pairs)
+        self.junction_cells.add((pivot_x, y1))
+        for x in range(pivot_x, x1):
+            self.add_h_mask(x, y1, LINE_RIGHT, pairs)
+            self.add_h_mask(x + 1, y1, LINE_LEFT, pairs)
+        self.add_h_mask(x1, y1, LINE_RIGHT, pairs)
+
+    def lineage_style_for(
+        self,
+        pairs: set[tuple[str, str]] | None,
+        selected_id: str | None,
+        *,
+        is_merge: bool = False,
+        is_bridge: bool = False,
+    ) -> str:
+        """Return semantic wire style: bold blue for incoming parents, sky for outgoing children."""
+        if selected_id and pairs:
+            if any(child == selected_id for _, child in pairs):
+                return f"bold {COLOR_BLUE}"
+            if any(parent == selected_id for parent, _ in pairs):
+                return COLOR_SKY
+        if is_merge:
+            return COLOR_LAVENDER
+        if is_bridge:
+            return EDGE_STYLE
+        return EDGE_STYLE
+
+    def resolve_edge_cell(
+        self,
+        x: int,
+        y: int,
+        selected_id: str | None,
+    ) -> tuple[str, str | None]:
+        """Resolve `(glyph, style)` for canvas cell `(x, y)` outside node cards."""
+        is_merge = (x, y) in self.merge_cells
+        if (x, y) in self.edge_arrows:
+            return (
+                ARROWHEAD,
+                self.lineage_style_for(
+                    self.cell_lineages.get((x, y)), selected_id, is_merge=is_merge
+                ),
+            )
+        if (bridge_ch := self.bridge_cells.get((x, y))) is not None:
+            return (
+                bridge_ch,
+                self.lineage_style_for(
+                    self.cell_lineages.get((x, y)), selected_id, is_bridge=True
+                ),
+            )
+        h_mask = self.edge_h_cells.get((x, y), 0)
+        v_mask = self.edge_v_cells.get((x, y), 0)
+        mask = h_mask | v_mask
+        if not mask:
+            return (" ", None)
+        if h_mask and v_mask and (x, y) not in self.junction_cells:
+            h_style = self.lineage_style_for(self.cell_h_lineages.get((x, y)), selected_id)
+            v_style = self.lineage_style_for(self.cell_v_lineages.get((x, y)), selected_id)
+            if h_style != EDGE_STYLE and v_style == EDGE_STYLE:
+                return (BOX_LINE_GLYPHS.get(h_mask, "─"), h_style)
+            if v_style != EDGE_STYLE and h_style == EDGE_STYLE:
+                return (BOX_LINE_GLYPHS.get(v_mask, "│"), v_style)
+            return (BRIDGE_CROSS_GLYPH, h_style if h_style != EDGE_STYLE else EDGE_STYLE)
+        return (
+            BOX_LINE_GLYPHS.get(mask, " "),
+            self.lineage_style_for(self.cell_lineages.get((x, y)), selected_id, is_merge=is_merge),
+        )
+
     def build_canvas_row(self, y: int) -> Text:
         """Compose horizontal canvas row `y`, coalescing adjacent edge/space runs to minimize Spans."""
+        selected_id = (
+            self.selected.exploration_id if isinstance(self.selected, ExplorationItem) else None
+        )
         row = Text(no_wrap=True)
         run_chars: list[str] = []
         run_style: str | None = None
@@ -433,12 +662,7 @@ class ExplorationGraph(ScrollableContainer):
                 row.append_text(box_line)
                 x += BOX_WIDTH
                 continue
-            if (x, y) in self.edge_arrows:
-                char, style = ARROWHEAD, EDGE_STYLE
-            elif mask := self.edge_cells.get((x, y), 0):
-                char, style = BOX_LINE_GLYPHS.get(mask, " "), EDGE_STYLE
-            else:
-                char, style = " ", None
+            char, style = self.resolve_edge_cell(x, y, selected_id)
             if style != run_style and run_chars:
                 row.append("".join(run_chars), style=run_style)
                 run_chars.clear()
@@ -458,15 +682,29 @@ class ExplorationGraph(ScrollableContainer):
         )
         self.canvas_surface.update(drawing, layout=layout_changed)
 
-    def lineage_badge(self, key: str, parents: Sequence[str]) -> str:
-        """Return a compact right-side badge for row 2 (`Baseline` or parent IDs like `← #0`)."""
+    def lineage_badge(
+        self,
+        key: str,
+        parents: Sequence[str],
+        depths: dict[object, int],
+    ) -> tuple[str, str]:
+        """Return `(badge_text, style)` distinguishing adjacent (`←`), skip-level (`⇐`), and merge (`⊕`)."""
         if key == BASELINE_ID:
-            return self.app.tr("Baseline")
+            return (self.app.tr("Baseline"), "dim")
         if not parents:
-            return ""
-        if len(parents) <= 2:
-            return "← " + "+".join(f"#{parent}" for parent in parents)
-        return f"← #{parents[0]}+{len(parents) - 1}"
+            return ("", "dim")
+        child_depth = depths.get(key, 0)
+        if len(parents) >= 2:
+            joined = (
+                "+".join(f"#{parent}" for parent in parents)
+                if len(parents) == 2
+                else f"#{parents[0]}+#{parents[1]}+{len(parents) - 2}"
+            )
+            return (f"⊕ {joined}", COLOR_LAVENDER)
+        parent = parents[0]
+        if child_depth > depths.get(parent, 0) + 1:
+            return (f"⇐ #{parent}", COLOR_SKY)
+        return (f"← #{parent}", "dim")
 
     def card_footer(
         self,
@@ -690,7 +928,16 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
         status_style = card.color
 
     left = Text(f"{glyph} {card.status_label}", style=status_style, no_wrap=True)
-    right = Text(card.lineage_tag, style="dim", no_wrap=True) if card.lineage_tag else Text()
+    tag_style = (
+        "dim"
+        if (card.muted and not card.selected)
+        else (
+            f"bold {card.lineage_style}"
+            if card.selected and card.lineage_style != "dim"
+            else card.lineage_style
+        )
+    )
+    right = Text(card.lineage_tag, style=tag_style, no_wrap=True) if card.lineage_tag else Text()
     if not right.plain:
         return padded_card_line(left)
 
@@ -856,14 +1103,16 @@ def node_midpoint(y: int, height: int) -> int:
     return y + height // 2
 
 
-def arrival_rows(target_y: int, target_height: int, count: int) -> list[int]:
-    """Return `count` incoming port rows centered symmetrically around `target_y`'s midpoint."""
+def merge_branch_rows(target_y: int, target_height: int, count: int) -> list[int]:
+    """Return `count` symmetric attachment rows on the merge bus centered around `target_y`'s midpoint."""
+    center = node_midpoint(target_y, target_height)
     if count <= 1:
-        return [node_midpoint(target_y, target_height)]
-    interior = max(1, target_height - 2)
-    if count == 2 and interior >= 3:
-        center = node_midpoint(target_y, target_height)
+        return [center]
+    if count == 2:
         return [center - 1, center + 1]
+    if count == 3:
+        return [center - 1, center, center + 1]
+    interior = max(1, target_height - 2)
     start_offset = 1 + max(0, (interior - count) // 2)
     return [target_y + min(interior, start_offset + idx) for idx in range(count)]
 
@@ -923,11 +1172,11 @@ def place_column_toward_targets(
 
 
 def layout(items: Sequence[ExplorationItem], hidden=frozenset()):
-    """Compute `(positions, edges, heights, parents)` with barycenter order and parent-child alignment.
+    """Compute `(positions, edges, heights, parents, depths, edge_lineages)` with shared skip trunks.
 
     Layout pipeline:
         prune `hidden` nodes while preserving transitive edges
-            --> assign topological `depths` & 1-row pass-through `waypoints`
+            --> assign topological `depths` & shared `(parent, depth)` skip-level trunk rails
             --> order each column by parent barycenter (minimizing edge crossings)
             --> forward Y pass (align children with parent midpoints)
             --> backward Y pass (center multi-child parents over their children)
@@ -950,7 +1199,7 @@ def layout(items: Sequence[ExplorationItem], hidden=frozenset()):
         parents = {key: sources for key, sources in parents.items() if key not in hidden}
 
     if not parents:
-        return {}, [], {}, parents
+        return {}, [], {}, parents, {}, {}
 
     columns: dict[int, list[object]] = defaultdict(list)
     depths: dict[object, int] = {}
@@ -960,6 +1209,8 @@ def layout(items: Sequence[ExplorationItem], hidden=frozenset()):
         columns[depth].append(key)
 
     edges: list[tuple[object, object]] = []
+    edge_set: set[tuple[object, object]] = set()
+    edge_lineages: dict[tuple[object, object], set[tuple[str, str]]] = defaultdict(set)
     incoming_adj: dict[object, list[object]] = defaultdict(list)
     outgoing_adj: dict[object, list[object]] = defaultdict(list)
     for child, sources in parents.items():
@@ -969,23 +1220,36 @@ def layout(items: Sequence[ExplorationItem], hidden=frozenset()):
                 columns[0].append(parent)
             previous: object = parent
             for depth in range(depths[parent] + 1, depths[child]):
-                waypoint = (parent, child, depth)
-                depths[waypoint] = depth
-                columns[depth].append(waypoint)
-                edges.append((previous, waypoint))
-                outgoing_adj[previous].append(waypoint)
-                incoming_adj[waypoint].append(previous)
+                waypoint = (parent, depth)
+                if waypoint not in depths:
+                    depths[waypoint] = depth
+                    columns[depth].append(waypoint)
+                segment = (previous, waypoint)
+                if segment not in edge_set:
+                    edge_set.add(segment)
+                    edges.append(segment)
+                    outgoing_adj[previous].append(waypoint)
+                    incoming_adj[waypoint].append(previous)
+                edge_lineages[segment].add((parent, child))
                 previous = waypoint
-            edges.append((previous, child))
-            outgoing_adj[previous].append(child)
-            incoming_adj[child].append(previous)
+            final_segment = (previous, child)
+            if final_segment not in edge_set:
+                edge_set.add(final_segment)
+                edges.append(final_segment)
+                outgoing_adj[previous].append(child)
+                incoming_adj[child].append(previous)
+            edge_lineages[final_segment].add((parent, child))
 
     heights: dict[object, int] = {}
     for key in depths:
         if isinstance(key, tuple):
             heights[key] = 1
         else:
-            heights[key] = max(CARD_HEIGHT, len(incoming_adj.get(key, ())) + 2)
+            in_deg = len(incoming_adj.get(key, ()))
+            if in_deg <= 3:
+                heights[key] = CARD_HEIGHT
+            else:
+                heights[key] = in_deg + 2 + (1 - in_deg % 2)
 
     max_depth = max(columns)
     columns[0].sort(key=node_sort_key)
@@ -1033,13 +1297,16 @@ def layout(items: Sequence[ExplorationItem], hidden=frozenset()):
                 desired_parents[key] = float(node_midpoint(y_coords[key], heights[key]))
         y_coords.update(place_column_toward_targets(columns[depth], heights, desired_parents))
 
-    # Pass 3 (left-to-right): snap single-parent / leaf columns cleanly onto settled parent rows.
+    # Pass 3 (left-to-right): keep skip-level bridges straight and snap leaf columns to parents.
     for depth in range(1, max_depth + 1):
         desired_final: dict[object, float] = {}
         for key in columns[depth]:
             sources = incoming_adj.get(key, ())
             children = outgoing_adj.get(key, ())
-            if sources and not children:
+            if isinstance(key, tuple) and sources:
+                src = sources[0]
+                desired_final[key] = float(node_midpoint(y_coords[src], heights[src]))
+            elif sources and not children:
                 desired_final[key] = sum(
                     node_midpoint(y_coords[src], heights[src]) for src in sources
                 ) / len(sources)
@@ -1053,47 +1320,4 @@ def layout(items: Sequence[ExplorationItem], hidden=frozenset()):
         key: (CANVAS_PAD_X + depths[key] * COLUMN_STEP, y + shift_y)
         for key, y in y_coords.items()
     }
-    return positions, edges, heights, parents
-
-
-def draw_horizontal_rail(
-    cells: dict[tuple[int, int], int],
-    x0: int,
-    x1: int,
-    y: int,
-) -> None:
-    """Draw a continuous `─` pass-through rail across `[x0, x1]` at row `y`."""
-    mask = LINE_LEFT | LINE_RIGHT
-    for x in range(x0, x1 + 1):
-        cells[x, y] = cells.get((x, y), 0) | mask
-
-
-def draw_orthogonal_edge(
-    cells: dict[tuple[int, int], int],
-    start: tuple[int, int],
-    end: tuple[int, int],
-    mid_x: int,
-) -> None:
-    """Route an orthogonal connector `(x0, y0) -> (mid_x, y0) -> (mid_x, y1) -> (x1, y1)` in `cells`."""
-    x0, y0 = start
-    x1, y1 = end
-    if x1 < x0:
-        return
-    if y0 == y1:
-        draw_horizontal_rail(cells, x0, x1, y0)
-        return
-    pivot_x = max(x0, min(x1, mid_x))
-    cells[x0, y0] = cells.get((x0, y0), 0) | LINE_LEFT
-    for x in range(x0, pivot_x):
-        cells[x, y0] = cells.get((x, y0), 0) | LINE_RIGHT
-        cells[x + 1, y0] = cells.get((x + 1, y0), 0) | LINE_LEFT
-    step = 1 if y1 > y0 else -1
-    out_bit = LINE_DOWN if step > 0 else LINE_UP
-    in_bit = LINE_UP if step > 0 else LINE_DOWN
-    for y in range(y0, y1, step):
-        cells[pivot_x, y] = cells.get((pivot_x, y), 0) | out_bit
-        cells[pivot_x, y + step] = cells.get((pivot_x, y + step), 0) | in_bit
-    for x in range(pivot_x, x1):
-        cells[x, y1] = cells.get((x, y1), 0) | LINE_RIGHT
-        cells[x + 1, y1] = cells.get((x + 1, y1), 0) | LINE_LEFT
-    cells[x1, y1] = cells.get((x1, y1), 0) | LINE_RIGHT
+    return positions, edges, heights, parents, depths, edge_lineages

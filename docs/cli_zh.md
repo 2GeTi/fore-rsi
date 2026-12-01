@@ -28,17 +28,19 @@ fore-rsi --version
 # 新建会话；若 sglang-throughput 已存在工作流记录，则直接打开 Work progress
 fore-rsi --session sglang-throughput
 
-# 显式指定推理工作流与任务文件创建新会话（要求会话名称尚未被占用）
+# 显式指定推理工作流、后端、模型与任务文件创建新会话（要求会话名称尚未被占用）
 fore-rsi run --session sglang-throughput \
   --workflow inference \
+  --harness pi \
+  --model gpt-5.4 \
   --task tasks/inference-optimization/sglang-throughput_zh.md
 ```
 
 - 要求在交互式终端中运行（`stdin` 与 `stdout` 均连接到 TTY）。
-- 省略位置子命令时：若目标会话（省略 `--session` 时为 `default`）尚无 `runtime/workflow.json` 记录，则创建并启动新工作流；若已有 `runtime/workflow.json` 且未传入任何工作流启动选项，则打开该会话的 `Work progress` 页面。对于已停止的会话，在后端凭据就绪时会同步挂载待命的 Coordinator，可在浏览进展时随时按 `R` 或向 Coordinator 发消息触发全面恢复运行。
+- 省略位置子命令时：若目标会话（省略 `--session` 时为 `default`）尚无 `runtime/workflow.json` 记录，则创建并启动新工作流；若已有 `runtime/workflow.json` 且未传入任何工作流启动选项，则打开该会话的 `Work progress` 页面。对于已停止的会话，在后端凭据就绪时会同步挂载待命的 Coordinator，可在浏览进展时随时点击左下角的 `▶ 恢复运行` 或向 Coordinator 发消息触发全面恢复运行。
 - 未指定 `resume` 时传入 `run` 或任一工作流选项（`--workflow`、`--task`、`--harness`、`--model`、`--effort`、`--max-attempts`、`--max-rounds-without-progress`、`--cache-dir`）表示创建新会话；若同名会话已存在工作流记录会以退出码 `2` 报错退出（若仅存在同名终端快照则以退出码 `1` 退出）。
 - 启动新会话前，若所选后端 CLI 尚未安装，ForeRSI 会自动安装并执行凭据检查（`ensure_authenticated`），按需在当前终端引导完成原生登录或工作区信任确认。
-- 在已连接的 ForeRSI 终端内，所有窗口作为统一整体管理：按 `Ctrl+B` 松开再按 `q` 可脱离终端并保持会话后台运行；在活跃或待命工作区连按两次 `Ctrl+C`（离线归档视图按一次 `Ctrl+C`）则快速停止工作流宿主与终端服务，并保留检查点与会话文件。
+- 在已连接的 ForeRSI 终端内，所有窗口作为统一整体管理：点击侧边栏左下角的 `后台运行`（或按 `Ctrl+B` 松开再按 `q`）可退回终端并保持会话在后台运行；在活跃或待命工作区连按两次 `Ctrl+C`（离线归档视图按一次 `Ctrl+C`）则快速停止工作流宿主与终端服务，并保留检查点与会话文件。
 
 ### `resume`
 
@@ -109,7 +111,7 @@ fore-rsi delete --session sglang-throughput
 ```
 
 - 支持在交互式与非交互式 Shell 中执行。
-- 必须传入 `--session NAME`，且不允许删除受保护的默认会话 `default`。
+- 必须传入 `--session NAME`（删除默认会话可传 `--session default`）。
 - 先停止工作流并等待清理完成，再停止并删除终端会话，随后清理该工作流名下的原生 Agent 对话文件、删除 `<output-dir>/<session>/` 目录并移除 `sessions.sqlite3` 中的存储绑定，同时清理 `<cache-dir>/repos/` 中指向该会话的失效 Git worktree 登记，最后向 `stdout` 输出 `deleted session NAME`。
 - 仅存在工作流侧记录或仅存在终端侧记录的会话同样可被清理；若工作流停止失败，命令会报告错误并保留会话目录与绑定记录。
 - 保留 `--cache-dir` 中的跨会话可复用资产以及 `<output-dir>/<session>/` 之外的项目文件，也不会影响原生 Agent CLI 在 ForeRSI 之外保存的个人配置与历史会话。
@@ -134,7 +136,7 @@ fore-rsi delete --session sglang-throughput
 | --- | --- | --- |
 | `--workflow NAME \| MODULE:CLASS` | `default` | 内置工作流名称（`default` 或 `inference`）、通过 `fore_rsi.workflows` entry point 安装的插件名，或从当前目录/项目根目录解析的 Python `module:ClassName` 类路径 |
 | `--task PATH` | 无 | 按当前工作目录解析的 Markdown 任务文件路径，启动后自动交由入口 Agent 读取并启动团队 |
-| `--harness {pi,codex,claude,antigravity}` | `pi` | 入口 Agent 及未单独指定 `harness` 的角色默认使用的原生 CLI 后端（`agy` 可作为 `antigravity` 的别名） |
+| `--harness {pi,codex,claude,agy}` | `pi` | 入口 Agent 及未单独指定 `harness` 的角色默认使用的原生 CLI 后端（兼容 `antigravity` 别名） |
 | `--model STR` | 后端默认 | 指定入口 Agent（如 `default` 工作流中的 Coordinator）使用的模型名称 |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | 后端默认 | 指定入口 Agent 的推理强度档位 |
 | `--max-attempts INT` | `3` | 每次必需工具提交、每轮方向提议、每个探索项实现审核以及每个工作组累计结束审核的最大尝试次数（最小为 `1`，含首次尝试） |

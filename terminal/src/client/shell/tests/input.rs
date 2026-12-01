@@ -1333,9 +1333,25 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             false,
         ));
         snap.panes.push(make_member(
+            "pane_experimenter_2",
+            "experiments",
+            "2",
+            "experimenter-2",
+            "ready",
+            false,
+        ));
+        snap.panes.push(make_member(
+            "pane_experimenter_1",
+            "experiments",
+            "2",
+            "experimenter-1",
+            "sleeping",
+            false,
+        ));
+        snap.panes.push(make_member(
             "pane_exp",
             "workgroup-1",
-            "2",
+            "3",
             "explorer-1",
             "ready",
             false,
@@ -1438,14 +1454,33 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         assert!(zh_text.contains("coordinator  运行中"), "{zh_text}");
         assert!(zh_text.contains("巡查"), "{zh_text}");
         assert!(zh_text.contains("watchdog  休眠"), "{zh_text}");
+        assert!(zh_text.contains("实验组"), "{zh_text}");
+        let exp1_pos = zh_text
+            .find("experimenter-1  休眠")
+            .expect("experimenter-1 row");
+        let exp2_pos = zh_text
+            .find("experimenter-2  就绪")
+            .expect("experimenter-2 row");
+        assert!(exp1_pos < exp2_pos, "{zh_text}");
         assert!(zh_text.contains("工作组-1"), "{zh_text}");
         assert!(zh_text.contains("explorer-1  就绪"), "{zh_text}");
         assert!(zh_text.contains("EN/中文"), "{zh_text}");
-        assert!(zh_text.contains("分离"), "{zh_text}");
+        assert!(zh_text.contains("后台运行"), "{zh_text}");
         assert!(zh_text.contains("菜单"), "{zh_text}");
         assert!(zh_text.contains("设置"), "{zh_text}");
         assert!(zh_text.contains("快捷键"), "{zh_text}");
         assert!(zh_text.contains("重载配置"), "{zh_text}");
+        assert!(state.hits.sidebar_resume.is_empty());
+
+        // Advertising a resumable session pins `▶ 恢复运行` in the left sidebar above the footer.
+        let resume_session_dir = temp_dir.join("resumable-session");
+        snap.panes[0].tokens.push((
+            "fore_rsi_session_dir".into(),
+            resume_session_dir.to_string_lossy().into_owned(),
+        ));
+        snap.panes[0]
+            .tokens
+            .push(("fore_rsi_can_resume".into(), "1".into()));
 
         // Focusing Work progress switches the leading shortcut badge from ◈ to ◉.
         snap.revision = 3;
@@ -1463,6 +1498,33 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .frame;
         let focused_zh_text = rendered_lines(&focused_zh_frame).join("\n");
         assert!(focused_zh_text.contains("◉ 工作进展"), "{focused_zh_text}");
+        assert!(focused_zh_text.contains("▶ 恢复运行"), "{focused_zh_text}");
+        assert!(!state.hits.sidebar_resume.is_empty());
+        assert!(state.hits.sidebar_resume.y < state.hits.language_toggle.y);
+
+        let resume_hit = state.hits.sidebar_resume;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: resume_hit.x + 1,
+            row: resume_hit.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert_eq!(
+            std::fs::read_to_string(
+                resume_session_dir
+                    .join("runtime")
+                    .join("workflow")
+                    .join("resume.request")
+            )
+            .expect("written resume request"),
+            "resume\n"
+        );
+        let resuming_frame = state
+            .compose(106, 24)
+            .expect("compose optimistic resuming")
+            .frame;
+        let resuming_text = rendered_lines(&resuming_frame).join("\n");
+        assert!(resuming_text.contains("↻ 恢复中…"), "{resuming_text}");
 
         // Right-click context menu and Prefix mode bar also localize in Chinese.
         let pane_rect = state.hits.panes[0].rect;

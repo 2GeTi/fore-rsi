@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import unicodedata
 from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
@@ -64,6 +65,7 @@ __all__ = [
     "SESSION_TABS",
     "CleanMarkdown",
     "DisclosureBody",
+    "MaxWidthBlock",
     "ProgressDetails",
     "SelectableBody",
     "read_document",
@@ -79,9 +81,28 @@ TAB_PANES: dict[str, tuple[str, str]] = {
     "watchdog-tab": ("watchdog-pane", "watchdog-body"),
 }
 
+PROSE_MAX_WIDTH = 96
+TABLE_MAX_WIDTH = 116
+MAX_OVERVIEW_METRIC_COLUMNS = 4
+GOAL_COLLAPSE_CELLS = 168
+GOAL_PREVIEW_CELLS = 176
+OVERVIEW_NOTE_CELLS = 168
+LONG_EXPERIMENT_RESULT_CHARS = 480
 
-MAX_OVERVIEW_METRIC_COLUMNS = 6
-GOAL_COLLAPSE_CHARS = 520
+OVERVIEW_STATUS_ORDER: tuple[str, ...] = (
+    "mature",
+    "experimenting",
+    "queued_for_experiment",
+    "blocked",
+    "approved",
+    "exploring",
+    "pending_confirmation",
+    "retired",
+    "rejected",
+)
+OVERVIEW_STATUS_PRIORITY: dict[str, int] = {
+    status: idx + 1 for idx, status in enumerate(OVERVIEW_STATUS_ORDER)
+}
 
 
 class ProgressDetails(Vertical):
@@ -93,16 +114,19 @@ class ProgressDetails(Vertical):
     """
 
     def __init__(self) -> None:
-        """Initialize tab state, collapsible section toggles, and per-pane render caches."""
+        """Initialize tab state, progressive-disclosure toggles, and per-pane render caches."""
         super().__init__(id="details")
         self.tab = "overview-tab"
         self.node_tab = "proposal-tab"
         self.pinned_session_tab = True
         self.goal_expanded = False
+        self.overview_retired_expanded = False
+        self.overview_measured_expanded = False
         self.spec_expanded = False
         self.commands_expanded = False
         self.controls_expanded = False
         self.record_expanded = False
+        self.result_expanded = False
         self.members_expanded = False
         self.expanded_knowledge_keys: set[str] = set()
         self.file_cache: dict[Path, tuple[int, int, str, Markdown | None]] = {}
@@ -141,6 +165,7 @@ class ProgressDetails(Vertical):
         self.commands_expanded = False
         self.controls_expanded = False
         self.record_expanded = False
+        self.result_expanded = False
         self.read_error = ""
 
     def scroll_active_home(self) -> None:
@@ -214,7 +239,7 @@ class ProgressDetails(Vertical):
         if switcher.current != pane_id:
             switcher.current = pane_id
 
-        # Mode 1a: Leftmost session-wide `Overview` (concise goal, condition tables, and branches).
+        # Mode 1a: Leftmost session-wide `Overview` (concise goal, highlights, metrics, branches).
         if self.tab == "overview-tab":
             baseline_sig = tuple(
                 (key, base.value, base.source.exploration_id)
@@ -224,6 +249,8 @@ class ProgressDetails(Vertical):
                 lang,
                 self.app.task_goal,
                 self.goal_expanded,
+                self.overview_retired_expanded,
+                self.overview_measured_expanded,
                 self.app.task_stop,
                 self.app.workflow_state,
                 self.app.stop_reason,
@@ -287,18 +314,18 @@ class ProgressDetails(Vertical):
             sig = (lang, selected, number, cached[:2] if cached else None, self.read_error)
             if self.pane_signatures.get(pane_id) == sig:
                 return
-            header = Text.assemble(
-                (f"{self.app.tr('Watchdog report')} #{number}", f"bold {COLOR_SKY}"),
-                (f"    {rel_path}", "dim"),
+            header = section_heading(
+                f"{self.app.tr('Watchdog report')} #{number}",
+                str(rel_path),
             )
             if self.read_error:
                 review_body: RenderableType = Text(
                     f"{self.app.tr('Cannot read file')}: {self.read_error}"
                 )
             elif cached is not None and cached[3] is not None:
-                review_body = cached[3]
+                review_body = MaxWidthBlock(cached[3], max_width=PROSE_MAX_WIDTH, indent="  ")
             else:
-                review_body = Text(self.app.tr("Loading report…"), style="dim")
+                review_body = Text(f"  {self.app.tr('Loading report…')}", style="dim")
             self.update_pane_if_changed(
                 pane_id, body_id, sig, Group(header, Text(""), review_body)
             )
@@ -323,6 +350,7 @@ class ProgressDetails(Vertical):
                 self.spec_expanded,
                 self.commands_expanded,
                 self.controls_expanded,
+                self.result_expanded,
             )
             if self.pane_signatures.get(pane_id) != sig:
                 self.update_pane_if_changed(
@@ -361,7 +389,7 @@ class ProgressDetails(Vertical):
     # ------------------------------------------------------------------
 
     def render_overview_view(self) -> RenderableType:
-        """Render a concise executive overview: alerts, task goal, per-condition metrics, and branches."""
+        """Render a calm, progressive-disclosure executive overview."""
         items: list[ExplorationItem] = self.app.items
         goal = clean_goal_display(self.app.task_goal)
         if (
@@ -380,7 +408,10 @@ class ProgressDetails(Vertical):
         ]
         if pending_cleanup:
             warn = Text()
-            warn.append(f"! {self.app.tr('Experiment cleanup unconfirmed')}  ", style=f"bold {COLOR_ROSE}")
+            warn.append(
+                f"! {self.app.tr('Experiment cleanup unconfirmed')}  ",
+                style=f"bold {COLOR_ROSE}",
+            )
             node_list = ", ".join(f"#{eid}" for eid in pending_cleanup)
             warn.append(
                 self.app.tr("Verify jobs stopped before reusing resources: {nodes}").format(
@@ -388,51 +419,62 @@ class ProgressDetails(Vertical):
                 ),
                 style=COLOR_ROSE,
             )
-            parts.append(warn)
+            parts.append(MaxWidthBlock(warn, max_width=PROSE_MAX_WIDTH))
 
         status_note = self.format_overview_status_note()
         if status_note is not None:
-            parts.append(status_note)
+            parts.append(MaxWidthBlock(status_note, max_width=PROSE_MAX_WIDTH))
 
-        # Section 2: Task goal (concise inline text, collapsible when lengthy).
+        # Section 2: Concise 1–2 line collapsible task goal.
         if goal:
             if parts:
                 parts.append(Text(""))
-            parts.append(Text(self.app.tr("Goal"), style="bold"))
+            parts.append(section_heading(self.app.tr("Goal")))
             compact_goal = " ".join(goal.split())
-            is_long_goal = len(compact_goal) > GOAL_COLLAPSE_CHARS or goal.count("\n") >= 6
+            is_long_goal = (
+                display_cell_len(compact_goal) > GOAL_COLLAPSE_CELLS or goal.count("\n") >= 3
+            )
             if not is_long_goal:
-                parts.append(Text(goal))
+                parts.append(
+                    MaxWidthBlock(Text(compact_goal), max_width=PROSE_MAX_WIDTH, indent="  ")
+                )
             elif not self.goal_expanded:
-                preview = Text(truncate_inline(compact_goal, 320))
+                snippet = summarize_goal_preview(compact_goal, GOAL_PREVIEW_CELLS)
+                preview = Text(snippet)
                 preview.append(
                     f"  ▸ {self.app.tr('Show full goal')}",
                     style=Style(color=COLOR_BLUE, meta={"@click": "app.toggle_goal"}),
                 )
-                parts.append(preview)
+                parts.append(MaxWidthBlock(preview, max_width=PROSE_MAX_WIDTH, indent="  "))
             else:
-                parts.append(self.cached_markdown(goal))
+                parts.append(
+                    MaxWidthBlock(self.cached_markdown(goal), max_width=PROSE_MAX_WIDTH, indent="  ")
+                )
                 parts.append(
                     Text(
-                        f"▾ {self.app.tr('Collapse goal')}",
+                        f"  ▾ {self.app.tr('Collapse goal')}",
                         style=Style(color=COLOR_BLUE, meta={"@click": "app.toggle_goal"}),
                     )
                 )
 
-        # Section 3: Condition-grouped benchmark tables (only when numeric measurements exist).
-        measurement_blocks = self.render_overview_measurements(items)
-        if measurement_blocks:
+        # Section 3: Condition-grouped benchmark tables (shown when numeric measurements exist).
+        active_conditions = self.active_benchmark_conditions()
+        if active_conditions:
+            measurement_blocks = self.render_overview_measurements(active_conditions, items)
+            if measurement_blocks:
+                if parts:
+                    parts.append(Text(""))
+                parts.extend(measurement_blocks)
+
+        # Section 4: Focused exploration progress (active & mature first, retired folded).
+        if items:
             if parts:
                 parts.append(Text(""))
-            parts.extend(measurement_blocks)
-
-        # Section 4: Compact exploration progress table across branches.
-        if parts:
-            parts.append(Text(""))
-        if not items:
-            parts.append(Text(self.app.empty_message(), style="dim"))
-        else:
             parts.extend(self.render_overview_explorations(items))
+        elif not goal:
+            if parts:
+                parts.append(Text(""))
+            parts.append(Text(self.app.empty_message(), style="dim"))
 
         return Group(*parts)
 
@@ -457,17 +499,18 @@ class ProgressDetails(Vertical):
             return note
         return None
 
-    def render_overview_measurements(self, items: list[ExplorationItem]) -> list[RenderableType]:
-        """Render per-condition benchmark tables without multi-condition horizontal crushing."""
+    def active_benchmark_conditions(
+        self,
+    ) -> list[tuple[str, list[tuple[ComparisonKey, list[Observation]]]]]:
+        """Group numeric benchmark series by condition, sorted with `higher` metrics first."""
         comparable: dict[ComparisonKey, list[Observation]] = self.app.comparable_groups
         if not comparable:
             return []
-
         by_condition: dict[str, list[tuple[ComparisonKey, list[Observation]]]] = defaultdict(list)
         for key, observations in comparable.items():
             by_condition[key[0]].append((key, observations))
 
-        active_conditions: list[tuple[str, list[tuple[ComparisonKey, list[Observation]]]]] = []
+        active: list[tuple[str, list[tuple[ComparisonKey, list[Observation]]]]] = []
         for condition in sorted(by_condition):
             series = by_condition[condition]
             has_numeric = any(
@@ -479,49 +522,74 @@ class ProgressDetails(Vertical):
                 series.sort(
                     key=lambda pair: (0 if pair[0][3] == "higher" else 1, pair[0][1], pair[0][2])
                 )
-                active_conditions.append((condition, series))
+                active.append((condition, series))
+        return active
 
-        if not active_conditions:
-            return []
-
+    def render_overview_measurements(
+        self,
+        active_conditions: list[tuple[str, list[tuple[ComparisonKey, list[Observation]]]]],
+        items: list[ExplorationItem],
+    ) -> list[RenderableType]:
+        """Render clean, width-bounded per-condition benchmark tables without orphan 1-col chunks."""
         blocks: list[RenderableType] = []
         single_condition = len(active_conditions) == 1
         if single_condition:
-            cond_name = active_conditions[0][0]
             blocks.append(
-                Text.assemble(
-                    (self.app.tr("Benchmark comparison"), "bold"),
-                    (f"  ·  {cond_name}", f"bold {COLOR_BLUE}"),
-                )
+                section_heading(self.app.tr("Benchmark comparison"), active_conditions[0][0])
             )
         else:
-            blocks.append(Text(self.app.tr("Benchmark comparison"), style="bold"))
+            blocks.append(section_heading(self.app.tr("Benchmark comparison")))
 
+        hidden_extra_ids: set[str] = set()
         for cond_idx, (condition, series) in enumerate(active_conditions):
             if not single_condition:
                 if cond_idx > 0:
                     blocks.append(Text(""))
-                blocks.append(Text(f"◆ {condition}", style=f"bold {COLOR_BLUE}"))
+                blocks.append(Text(f"  ◆ {condition}", style=f"bold {COLOR_BLUE}"))
 
             measured_ids = {
                 obs.exploration_id
                 for _, observations in series
                 for obs in observations
             }
-            row_items = [
+            positive_ids = {
+                obs.exploration_id
+                for key, observations in series
+                for obs in observations
+                if obs.exploration_id != BASELINE_ID
+                and obs.measurement.status == "valid"
+                and (gain := improvement_percent(obs.measurement, self.app.baselines.get(key))) is not None
+                and gain > 0.05
+            }
+            all_rows = [
                 item
                 for item in items
                 if item.exploration_id == BASELINE_ID or item.exploration_id in measured_ids
             ]
+            primary_rows = [
+                item
+                for item in all_rows
+                if item.exploration_id == BASELINE_ID
+                or item.adopted_conditions
+                or item.exploration_id in positive_ids
+                or self.app.display_status(item) not in ("retired", "rejected")
+            ]
+            if len(primary_rows) <= 1:
+                row_items = all_rows
+            else:
+                for item in all_rows:
+                    if item not in primary_rows and item.exploration_id:
+                        hidden_extra_ids.add(item.exploration_id)
+                row_items = all_rows if self.overview_measured_expanded else primary_rows
 
-            for chunk_start in range(0, len(series), MAX_OVERVIEW_METRIC_COLUMNS):
-                if chunk_start > 0:
+            chunks = split_balanced_chunks(series, MAX_OVERVIEW_METRIC_COLUMNS)
+            for chunk_idx, chunk in enumerate(chunks):
+                if chunk_idx > 0:
                     blocks.append(Text(""))
-                chunk = series[chunk_start : chunk_start + MAX_OVERVIEW_METRIC_COLUMNS]
                 wide_table = len(chunk) >= 4
                 table = Table(
                     expand=wide_table,
-                    padding=(0, 1) if wide_table else (0, 2),
+                    padding=(0, 1) if len(chunk) >= 5 else (0, 2),
                     border_style="dim",
                     header_style="bold dim",
                     pad_edge=False,
@@ -529,26 +597,28 @@ class ProgressDetails(Vertical):
                 )
                 table.add_column(
                     self.app.tr("Node"),
-                    ratio=1 if wide_table else None,
-                    min_width=14 if wide_table else 22,
-                    max_width=None if wide_table else 42,
+                    min_width=14,
+                    max_width=24 if len(chunk) >= 5 else 28,
                     no_wrap=True,
                     overflow="ellipsis",
                 )
-                obs_by_item: list[tuple[ComparisonKey, dict[str, Observation]]] = []
+                obs_by_item: list[tuple[ComparisonKey, dict[str, Observation], float | None]] = []
                 for key, observations in chunk:
                     _, metric, unit, direction = key
                     arrow = "↑" if direction == "higher" else "↓"
                     short_unit = compact_metric_unit(unit)
-                    col_header = (
-                        f"{metric}\n({short_unit}) {arrow}"
-                        if short_unit
-                        else f"{metric} {arrow}"
-                    )
+                    col_header = format_metric_column_header(metric, short_unit, arrow)
                     table.add_column(col_header, justify="right")
-                    obs_by_item.append(
-                        (key, {obs.exploration_id: obs for obs in observations})
-                    )
+                    item_map = {obs.exploration_id: obs for obs in observations}
+                    best_col_gain: float | None = None
+                    baseline = self.app.baselines.get(key)
+                    for obs in observations:
+                        if obs.exploration_id == BASELINE_ID or obs.measurement.status != "valid":
+                            continue
+                        g = improvement_percent(obs.measurement, baseline)
+                        if g is not None and g >= 0.5 and (best_col_gain is None or g > best_col_gain):
+                            best_col_gain = g
+                    obs_by_item.append((key, item_map, best_col_gain))
 
                 for item in row_items:
                     eid = item.exploration_id or ""
@@ -570,12 +640,33 @@ class ProgressDetails(Vertical):
                         )
 
                     cells: list[RenderableType] = [node_cell]
-                    for key, item_map in obs_by_item:
+                    for key, item_map, best_col_gain in obs_by_item:
                         cells.append(
-                            self.format_overview_metric_cell(eid, key, item_map.get(eid))
+                            self.format_overview_metric_cell(
+                                eid, key, item_map.get(eid), best_col_gain=best_col_gain
+                            )
                         )
                     table.add_row(*cells)
-                blocks.append(table)
+                blocks.append(MaxWidthBlock(table, max_width=TABLE_MAX_WIDTH, indent="  "))
+
+        if hidden_extra_ids:
+            toggle_label = (
+                f"▾ {self.app.tr('Hide extra measured branches')}"
+                if self.overview_measured_expanded
+                else "▸ "
+                + self.app.tr("Show {count} more measured branches").format(
+                    count=len(hidden_extra_ids)
+                )
+            )
+            blocks.append(
+                Text(
+                    f"  {toggle_label}",
+                    style=Style(
+                        color=COLOR_BLUE,
+                        meta={"@click": "app.toggle_overview_measured"},
+                    ),
+                )
+            )
         return blocks
 
     def format_overview_metric_cell(
@@ -583,12 +674,14 @@ class ProgressDetails(Vertical):
         exploration_id: str,
         key: ComparisonKey,
         observation: Observation | None,
+        *,
+        best_col_gain: float | None = None,
     ) -> Text:
-        """Format one combined `value (+gain%)` cell inside `Overview`'s benchmark table."""
+        """Format one combined `value (+gain%)` cell, highlighting column winners cleanly."""
         baseline = self.app.baselines.get(key)
         if exploration_id == BASELINE_ID:
             if baseline is not None:
-                cell = Text(format_overview_number(baseline.value), style="bold", no_wrap=True)
+                cell = Text(format_overview_number(baseline.value), style="dim", no_wrap=True)
                 if baseline.source.exploration_id != BASELINE_ID:
                     tag = self.app.tr("control #{source}").format(
                         source=baseline.source.exploration_id
@@ -623,16 +716,17 @@ class ProgressDetails(Vertical):
         )
         gain = improvement_percent(measurement, baseline)
         if gain is None:
-            return Text(val_str, style=f"bold {COLOR_SKY}", no_wrap=True)
+            return Text(val_str, style=COLOR_SKY, no_wrap=True)
+        is_winner = best_col_gain is not None and abs(gain - best_col_gain) < 1e-6
         if gain > 0.05:
             return Text.assemble(
-                (val_str, "bold"),
-                (f" ({gain:+.3g}%)", f"bold {COLOR_GREEN}"),
+                (val_str, "bold" if is_winner else ""),
+                (f" ({gain:+.3g}%)", f"bold {COLOR_GREEN}" if is_winner else COLOR_GREEN),
                 no_wrap=True,
             )
         if gain < -0.05:
             return Text.assemble(
-                (val_str, ""),
+                (val_str, "dim"),
                 (f" ({gain:+.3g}%)", COLOR_ROSE),
                 no_wrap=True,
             )
@@ -642,41 +736,96 @@ class ProgressDetails(Vertical):
         self,
         items: list[ExplorationItem],
     ) -> list[RenderableType]:
-        """Render a full-width exploration list with complete, unwrapped summaries per branch."""
+        """Render left-aligned branch rows with concise 1–2 line takeaways and folded retired items."""
         status_counts: dict[str, int] = defaultdict(int)
         for item in items:
             status_counts[self.app.display_status(item)] += 1
 
-        heading = Text.assemble(
-            (self.app.tr("Explorations"), "bold"),
-            (f"  {self.app.tr('{count} nodes').format(count=len(items))}", "dim"),
-        )
-        for status_key, (label, color) in STATUS_STYLES.items():
+        subtitle_parts = [self.app.tr("{count} nodes").format(count=len(items))]
+        for status_key in OVERVIEW_STATUS_ORDER:
             count = status_counts.get(status_key, 0)
             if count:
-                heading.append(" · ", style="dim")
-                heading.append(
-                    f"{count} {self.app.tr(label)}",
-                    style=color if color != "default" else "dim",
-                )
+                label, _ = STATUS_STYLES[status_key]
+                subtitle_parts.append(f"{count} {self.app.tr(label)}")
+        blocks: list[RenderableType] = [
+            section_heading(self.app.tr("Explorations"), " · ".join(subtitle_parts))
+        ]
 
-        blocks: list[RenderableType] = [heading]
-        prev_had_body = True
+        primary_items: list[ExplorationItem] = []
+        folded_items: list[ExplorationItem] = []
         for item in items:
+            st = self.app.display_status(item)
+            if item.exploration_id == BASELINE_ID or st not in ("retired", "rejected"):
+                primary_items.append(item)
+            else:
+                folded_items.append(item)
+
+        primary_items.sort(
+            key=lambda it: (
+                0 if it.exploration_id == BASELINE_ID else OVERVIEW_STATUS_PRIORITY.get(self.app.display_status(it), 99),
+            )
+        )
+
+        if not primary_items:
+            shown_items = folded_items
+            folded_items = []
+        else:
+            shown_items = primary_items
+
+        self.append_overview_branch_rows(blocks, shown_items)
+
+        if folded_items:
+            blocks.append(Text(""))
+            toggle_text = (
+                f"▾ {self.app.tr('Hide retired / unadopted branches')}"
+                if self.overview_retired_expanded
+                else "▸ "
+                + self.app.tr("Show {count} retired / unadopted branches").format(
+                    count=len(folded_items)
+                )
+            )
+            blocks.append(
+                Text(
+                    f"  {toggle_text}",
+                    style=Style(
+                        color=COLOR_BLUE,
+                        meta={"@click": "app.toggle_overview_retired"},
+                    ),
+                )
+            )
+            if self.overview_retired_expanded:
+                self.append_overview_branch_rows(blocks, folded_items)
+        return blocks
+
+    def append_overview_branch_rows(
+        self,
+        blocks: list[RenderableType],
+        branch_items: list[ExplorationItem],
+    ) -> None:
+        """Append formatted exploration rows onto `blocks` with smart vertical rhythm."""
+        prev_had_body = False
+        for idx, item in enumerate(branch_items):
             eid = item.exploration_id or ""
             status = self.app.display_status(item)
             status_label_en, color = STATUS_STYLES[status]
             glyph = STATUS_GLYPHS.get(status, "◦")
-            muted = status == "retired"
-            click = {"@click": f"app.jump_to_node({eid!r}, 'proposal-tab')"}
+            muted = status in ("retired", "rejected")
+            target_tab = (
+                "experiment"
+                if (item.measurements or item.experiment_summary or item.experiment_result)
+                else "proposal-tab"
+            )
+            click = {"@click": f"app.jump_to_node({eid!r}, {target_tab!r})"}
 
-            summary_line = self.format_overview_item_summary(item, status)
+            summary_line = self.format_overview_item_summary(item, status, target_tab=target_tab)
             has_body = summary_line is not None
-            if prev_had_body or has_body:
+            if idx > 0 and (prev_had_body or has_body):
                 blocks.append(Text(""))
             prev_had_body = has_body
 
-            row = Text()
+            glyph_style = "dim" if muted else (color if color != "default" else COLOR_BLUE)
+            row = Text("  ")
+            row.append(f"{glyph} ", style=glyph_style)
             row.append(
                 f"#{eid}",
                 style=Style(
@@ -690,11 +839,12 @@ class ProgressDetails(Vertical):
             if clean_title:
                 row.append(
                     f"  {clean_title}",
-                    style=Style(bold=not muted, dim=muted, meta=click),
+                    style=Style(bold=not muted and has_body, dim=muted, meta=click),
                 )
+
+            meta_parts: list[str] = []
             if eid == BASELINE_ID:
-                row.append("  ·  ", style="dim")
-                row.append(self.app.tr("Baseline"), style="dim")
+                meta_parts.append(self.app.tr("Baseline"))
             elif item.parent_exploration_ids:
                 parents = item.parent_exploration_ids
                 lineage = (
@@ -702,33 +852,37 @@ class ProgressDetails(Vertical):
                     if len(parents) <= 2
                     else f"#{parents[0]}+{len(parents) - 1}"
                 )
-                row.append("  ·  ", style="dim")
-                row.append(f"← {lineage}", style="dim")
+                meta_parts.append(f"← {lineage}")
 
-            status_text = f"{glyph} {self.app.tr(status_label_en)}"
+            status_text = self.app.tr(status_label_en)
             if status == "experimenting" and item.estimated_seconds and not has_body:
-                status_text = f"{glyph} " + self.app.tr("Running · est. {duration}").format(
+                status_text = self.app.tr("Running · est. {duration}").format(
                     duration=format_seconds(item.estimated_seconds)
                 )
             elif status in ("approved", "exploring") and item.prior_stage_durations and not has_body:
-                status_text = f"{glyph} " + self.app.tr("Stage {stage} · implementing").format(
+                status_text = self.app.tr("Stage {stage} · implementing").format(
                     stage=len(item.prior_stage_durations)
                 )
-            status_style = "dim" if muted else (color if color != "default" else "")
-            row.append("  ·  ", style="dim")
-            row.append(status_text, style=status_style)
-            blocks.append(row)
+            meta_parts.append(status_text)
+
+            row.append("   " + " · ".join(meta_parts), style="dim")
+            blocks.append(MaxWidthBlock(row, max_width=TABLE_MAX_WIDTH))
 
             if summary_line is not None:
-                blocks.append(IndentedBlock(summary_line, indent="    "))
-        return blocks
+                blocks.append(
+                    OverviewNoteBlock(summary_line, max_width=PROSE_MAX_WIDTH)
+                )
 
     def format_overview_item_summary(
         self,
         item: ExplorationItem,
         status: str,
+        *,
+        target_tab: str,
     ) -> Text | None:
-        """Build a full-width summary paragraph when `item` has findings or metrics, else `None`."""
+        """Build a concise 1–2 line lead takeaway for `item`, linking to `Details →` when long."""
+        eid = item.exploration_id or ""
+        muted = status in ("retired", "rejected")
         summary = Text()
         if item.adopted_conditions:
             adopted_label = self.app.tr("Adopted {conditions}").format(
@@ -736,14 +890,20 @@ class ProgressDetails(Vertical):
             )
             summary.append(adopted_label, style=f"bold {COLOR_GREEN}")
 
-        raw_note = " ".join((item.experiment_summary or item.analysis_summary or "").split())
+        raw_note = strip_markdown_inline(item.experiment_summary or item.analysis_summary or "")
         if raw_note:
+            snippet, truncated = summarize_lead_text(raw_note, OVERVIEW_NOTE_CELLS)
             if summary:
                 summary.append(" · ", style="dim")
-            summary.append(
-                raw_note,
-                style="dim" if status == "retired" else "",
-            )
+            summary.append(snippet, style="dim" if muted else "")
+            if truncated:
+                summary.append(
+                    f"  {self.app.tr('Details →')}",
+                    style=Style(
+                        color=COLOR_BLUE,
+                        meta={"@click": f"app.jump_to_node({eid!r}, {target_tab!r})"},
+                    ),
+                )
             return summary
 
         if item.measurements:
@@ -751,27 +911,27 @@ class ProgressDetails(Vertical):
             if footer_text:
                 if summary:
                     summary.append(" · ", style="dim")
-                summary.append(footer_text, style=footer_style)
+                summary.append(footer_text, style="dim" if muted else footer_style)
                 return summary
         if item.branch_stop_reason:
-            reason = " ".join(item.branch_stop_reason.split())
+            snippet, _ = summarize_lead_text(item.branch_stop_reason, OVERVIEW_NOTE_CELLS)
             if summary:
                 summary.append(" · ", style="dim")
-            summary.append(reason, style="dim")
+            summary.append(snippet, style="dim")
             return summary
         return summary if summary else None
 
     def render_cost_view(self, summary: SessionUsageSummary) -> RenderableType:
-        """Render session KPI strip, role/model share tables, and collapsible member drill-down."""
+        """Render a clean KPI strip, 6-column role/model tables, and collapsible member drill-down."""
         if summary.is_empty:
             return Text(self.app.tr("No token or experiment usage recorded yet"), style="dim")
 
         parts: list[RenderableType] = []
         tot = summary.total
 
-        # Section 1: Two-row KPI strip (LLM cost/tokens/cache hit + runtime & experiment compute).
+        # Section 1: Clean, breathable KPI strip without nested parenthetical token noise.
+        kpi = Text()
         if tot.total_tokens > 0:
-            kpi = Text()
             kpi.append(f"{self.app.tr('Estimated cost')}  ", style="dim")
             if tot.has_cost:
                 kpi.append(
@@ -781,21 +941,12 @@ class ProgressDetails(Vertical):
             else:
                 kpi.append(self.app.tr("Unpriced"), style=f"bold {COLOR_AMBER}")
 
-            kpi.append(f"    {self.app.tr('Total tokens')}  ", style="dim")
+            kpi.append(f"      {self.app.tr('Total tokens')}  ", style="dim")
             kpi.append(format_token_count(tot.total_tokens), style="bold")
-            breakdown_tpl = (
-                "{turns} calls · {uncached} uncached · {cached} cached · {write} write · {output} out"
-                if tot.cache_write_tokens > 0
-                else "{turns} calls · {uncached} uncached · {cached} cached · {output} out"
+            kpi.append(
+                " · " + self.app.tr("{turns} calls").format(turns=tot.turns),
+                style="dim",
             )
-            breakdown = self.app.tr(breakdown_tpl).format(
-                turns=tot.turns,
-                uncached=format_token_count(tot.input_tokens),
-                cached=format_token_count(tot.cache_read_tokens),
-                write=format_token_count(tot.cache_write_tokens),
-                output=format_token_count(tot.output_tokens),
-            )
-            kpi.append(f" ({breakdown})", style="dim")
 
             if tot.cache_hit_rate is not None:
                 pct = tot.cache_hit_rate * 100.0
@@ -804,29 +955,32 @@ class ProgressDetails(Vertical):
                     if pct >= 50.0
                     else (COLOR_AMBER if pct >= 20.0 else "dim")
                 )
-                kpi.append(f"    {self.app.tr('Cache hit')}  ", style="dim")
+                kpi.append(f"      {self.app.tr('Cache hit')}  ", style="dim")
                 kpi.append(f"{pct:.0f}%", style=hit_style)
-            parts.append(kpi)
 
-        compute_line = Text()
         if summary.active_seconds and summary.active_seconds >= 1.0:
-            compute_line.append(f"{self.app.tr('Active runtime')}  ", style="dim")
-            compute_line.append(format_seconds(round(summary.active_seconds)))
+            if kpi:
+                kpi.append("      ")
+            kpi.append(f"{self.app.tr('Active runtime')}  ", style="dim")
+            kpi.append(format_seconds(round(summary.active_seconds)))
+
         if summary.experiment_seconds > 0:
-            if compute_line:
-                compute_line.append("    ")
-            compute_line.append(f"{self.app.tr('Experiment compute')}  ", style="dim")
+            if kpi:
+                kpi.append("      ")
+            kpi.append(f"{self.app.tr('Experiment compute')}  ", style="dim")
             wall_str = format_seconds(summary.experiment_seconds)
             if summary.experiment_unit_seconds > summary.experiment_seconds:
                 unit_str = format_seconds(summary.experiment_unit_seconds)
-                compute_line.append(
-                    self.app.tr("{wall} ({units} unit-time)").format(wall=wall_str, units=unit_str),
+                kpi.append(
+                    self.app.tr("{wall} ({units} unit-time)").format(
+                        wall=wall_str, units=unit_str
+                    ),
                     style=COLOR_AMBER,
                 )
             else:
-                compute_line.append(wall_str, style=COLOR_AMBER)
-        if compute_line:
-            parts.append(compute_line)
+                kpi.append(wall_str, style=COLOR_AMBER)
+        if kpi:
+            parts.append(MaxWidthBlock(kpi, max_width=TABLE_MAX_WIDTH))
 
         if summary.unpriced_models:
             unpriced_line = Text()
@@ -837,40 +991,45 @@ class ProgressDetails(Vertical):
                 ),
                 style="dim",
             )
-            parts.append(unpriced_line)
+            parts.append(MaxWidthBlock(unpriced_line, max_width=PROSE_MAX_WIDTH))
 
-        show_write = tot.cache_write_tokens > 0
-
-        # Section 2: Role breakdown table with proportional cost/token bars.
+        # Section 2: Concise 6-column role breakdown table.
         if summary.by_role:
             if parts:
                 parts.append(Text(""))
-            parts.append(Text(self.app.tr("By role"), style="bold"))
+            parts.append(section_heading(self.app.tr("By role")))
             parts.append(
-                self.build_usage_table(
-                    self.app.tr("Role"),
-                    list(summary.by_role.items()),
-                    total=tot,
-                    show_write=show_write,
+                MaxWidthBlock(
+                    self.build_usage_table(
+                        self.app.tr("Role"),
+                        list(summary.by_role.items()),
+                        total=tot,
+                    ),
+                    max_width=TABLE_MAX_WIDTH,
+                    indent="  ",
                 )
             )
 
-        # Section 3: Model breakdown table with resolved per-1M USD rates.
+        # Section 3: Concise 6-column model breakdown table with resolved per-1M USD rates.
         if summary.by_model:
             if parts:
                 parts.append(Text(""))
-            model_heading = Text.assemble(
-                (self.app.tr("By model"), "bold"),
-                ("  " + self.app.tr("($/1M: in/cache/out, ↑ tiered)"), "dim"),
-            )
-            parts.append(model_heading)
             parts.append(
-                self.build_usage_table(
-                    self.app.tr("Model"),
-                    list(summary.by_model.items()),
-                    total=tot,
-                    show_write=show_write,
-                    show_rates=True,
+                section_heading(
+                    self.app.tr("By model"),
+                    self.app.tr("($/1M: in/cache/out, ↑ tiered)"),
+                )
+            )
+            parts.append(
+                MaxWidthBlock(
+                    self.build_usage_table(
+                        self.app.tr("Model"),
+                        list(summary.by_model.items()),
+                        total=tot,
+                        show_rates=True,
+                    ),
+                    max_width=TABLE_MAX_WIDTH,
+                    indent="  ",
                 )
             )
 
@@ -888,10 +1047,9 @@ class ProgressDetails(Vertical):
         rows: list[tuple[str, TokenUsage]],
         *,
         total: TokenUsage,
-        show_write: bool,
         show_rates: bool = False,
     ) -> Table:
-        """Render a Rich breakdown table with proportional share bars and cache-hit percentages."""
+        """Render a calm 6-column usage breakdown combining input tokens and cache-hit rate."""
         use_cost_share = total.fully_priced and total.cost_usd > 0.0
         sorted_rows = sorted(
             rows,
@@ -902,6 +1060,7 @@ class ProgressDetails(Vertical):
         )
         table = Table(
             expand=True,
+            padding=(0, 2),
             border_style="dim",
             header_style="bold dim",
             pad_edge=False,
@@ -911,13 +1070,10 @@ class ProgressDetails(Vertical):
         if show_rates:
             table.add_column(self.app.tr("Rate ($/1M)"), justify="right")
         table.add_column(self.app.tr("Share"), width=15)
-        table.add_column(self.app.tr("Calls"), justify="right")
-        table.add_column(self.app.tr("Uncached in"), justify="right")
-        table.add_column(self.app.tr("Cache read"), justify="right")
-        if show_write:
-            table.add_column(self.app.tr("Cache write"), justify="right")
+        if not show_rates:
+            table.add_column(self.app.tr("Calls"), justify="right")
+        table.add_column(self.app.tr("Input (cached)"), justify="right")
         table.add_column(self.app.tr("Output"), justify="right")
-        table.add_column(self.app.tr("Total"), justify="right")
         table.add_column(self.app.tr("Est. cost"), justify="right")
 
         denom = total.cost_usd if use_cost_share else float(max(1, total.total_tokens))
@@ -931,14 +1087,10 @@ class ProgressDetails(Vertical):
                 ("░" * (8 - filled), "dim"),
                 (f" {ratio * 100:3.0f}%", "dim"),
             )
-            cache_cell = (
-                Text(
-                    f"{format_token_count(u.cache_read_tokens)} ({u.cache_hit_rate * 100:.0f}%)",
-                    style=COLOR_SKY,
-                )
-                if u.cache_read_tokens > 0 and u.cache_hit_rate is not None
-                else Text("0", style="dim")
-            )
+            prompt_tokens = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens
+            input_cell = Text(format_token_count(prompt_tokens))
+            if u.cache_read_tokens > 0 and u.cache_hit_rate is not None:
+                input_cell.append(f" ({u.cache_hit_rate * 100:.0f}%)", style="dim")
 
             row_cells: list[RenderableType] = [Text(name, style="bold")]
             if show_rates:
@@ -948,25 +1100,13 @@ class ProgressDetails(Vertical):
                     if pricing is not None
                     else Text("—", style="dim")
                 )
+            row_cells.append(share_cell)
+            if not show_rates:
+                row_cells.append(Text(str(u.turns), style="dim"))
             row_cells.extend(
                 (
-                    share_cell,
-                    Text(str(u.turns)),
-                    Text(format_token_count(u.input_tokens)),
-                    cache_cell,
-                )
-            )
-            if show_write:
-                row_cells.append(
-                    Text(
-                        format_token_count(u.cache_write_tokens),
-                        style="" if u.cache_write_tokens else "dim",
-                    )
-                )
-            row_cells.extend(
-                (
+                    input_cell,
                     Text(format_token_count(u.output_tokens)),
-                    Text(format_token_count(u.total_tokens), style="bold"),
                     self.format_cost_cell(u),
                 )
             )
@@ -990,6 +1130,7 @@ class ProgressDetails(Vertical):
         )
         table = Table(
             expand=True,
+            padding=(0, 2),
             border_style="dim",
             header_style="bold dim",
             pad_edge=False,
@@ -1000,23 +1141,20 @@ class ProgressDetails(Vertical):
         table.add_column(self.app.tr("Harness"), ratio=1)
         table.add_column(self.app.tr("Model"), ratio=2)
         table.add_column(self.app.tr("Calls"), justify="right")
-        table.add_column(self.app.tr("Cache hit"), justify="right")
         table.add_column(self.app.tr("Total"), justify="right")
         table.add_column(self.app.tr("Est. cost"), justify="right")
         for member in ordered:
             u = member.usage
-            hit_str = f"{u.cache_hit_rate * 100:.0f}%" if u.cache_hit_rate is not None else "—"
             table.add_row(
                 Text(f"{member.workgroup}/{member.agent}", style=COLOR_BLUE),
                 Text(member.role),
                 Text(member.harness, style="dim"),
-                Text(", ".join(member.models) or "—"),
-                Text(str(u.turns)),
-                Text(hit_str, style="dim" if hit_str == "—" else ""),
-                Text(format_token_count(u.total_tokens), style="bold"),
+                Text(", ".join(member.models) or "—", style="dim"),
+                Text(str(u.turns), style="dim"),
+                Text(format_token_count(u.total_tokens)),
                 self.format_cost_cell(u),
             )
-        return [header, DisclosureBody(table)]
+        return [header, DisclosureBody(MaxWidthBlock(table, max_width=TABLE_MAX_WIDTH))]
 
     def render_knowledge_view(self) -> RenderableType:
         """Render expandable session `knowledge` and `meta-knowledge` entries."""
@@ -1035,13 +1173,10 @@ class ProgressDetails(Vertical):
                 continue
             if parts:
                 parts.append(Text(""))
-            parts.append(
-                Text(
-                    self.app.tr(label_template).format(count=len(entries)),
-                    style="bold",
-                )
-            )
+            parts.append(section_heading(self.app.tr(label_template).format(count=len(entries))))
             for idx, entry in enumerate(entries):
+                if idx > 0:
+                    parts.append(Text(""))
                 entry_key = f"{entry.kind}/{entry.relative_path}"
                 expanded = entry_key in self.expanded_knowledge_keys
                 parts.append(
@@ -1050,6 +1185,7 @@ class ProgressDetails(Vertical):
                         expanded=expanded,
                         action=f"app.toggle_knowledge_entry({entry_key!r})",
                         badge=entry.category_title,
+                        indent="  ",
                     )
                 )
                 if expanded:
@@ -1059,40 +1195,68 @@ class ProgressDetails(Vertical):
                         if cached is not None and cached[3] is not None
                         else Text(entry.summary, style="dim")
                     )
-                    parts.append(DisclosureBody(body))
-                    if idx + 1 < len(entries):
-                        parts.append(Text(""))
-                else:
-                    parts.append(Text(f"  {entry.summary}", style="dim"))
+                    parts.append(
+                        DisclosureBody(MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH))
+                    )
+                elif entry.summary:
+                    snippet, _ = summarize_lead_text(entry.summary, OVERVIEW_NOTE_CELLS)
+                    parts.append(
+                        MaxWidthBlock(
+                            Text(snippet, style="dim"),
+                            max_width=PROSE_MAX_WIDTH,
+                            indent="    ",
+                        )
+                    )
         return Group(*parts)
 
     # ------------------------------------------------------------------
     # Exploration node views: `Proposal` and `Experiments`
     # ------------------------------------------------------------------
 
-    def render_node_header(self, item: ExplorationItem) -> Text:
-        """Build the full-width `#ID  Title    Parents #...` header inside node views."""
+    def render_node_header_block(self, item: ExplorationItem) -> list[RenderableType]:
+        """Build the 2-line node banner: `#ID  Title · Status` + quiet metadata subtitle."""
+        status = self.app.display_status(item)
+        status_label_en, color = STATUS_STYLES[status]
+        glyph = STATUS_GLYPHS.get(status, "◦")
+        status_style = "dim" if status in ("retired", "rejected") else (color if color != "default" else "")
+
         header = Text()
         header.append(f"#{item.exploration_id}", style=f"bold {COLOR_BLUE}")
         if item.name:
             header.append(f"  {item.name}", style="bold")
+        header.append(f"   {glyph} {self.app.tr(status_label_en)}", style=status_style)
+
+        subtitle_parts: list[str] = []
         if item.parent_exploration_ids:
             parent_ids = ", ".join("#" + parent_id for parent_id in item.parent_exploration_ids)
-            header.append(f"    {self.app.tr('Parents')} {parent_ids}", style="dim")
-        return header
+            subtitle_parts.append(f"{self.app.tr('Parents')} {parent_ids}")
+        if timing := self.format_experiment_timing(item):
+            subtitle_parts.append(f"{self.app.tr('Duration')} {timing}")
+        if item.code_workspace_path:
+            subtitle_parts.append(self.compact_workspace_path(item.code_workspace_path))
+
+        out: list[RenderableType] = [MaxWidthBlock(header, max_width=TABLE_MAX_WIDTH)]
+        if subtitle_parts:
+            out.append(
+                MaxWidthBlock(
+                    Text("  ·  ".join(subtitle_parts), style="dim"),
+                    max_width=TABLE_MAX_WIDTH,
+                )
+            )
+        return out
 
     def render_proposal_view(self, item: ExplorationItem) -> RenderableType:
-        """Format node header, conclusions/blockers, human-first proposal summary, and disclosures."""
-        parts: list[RenderableType] = [self.render_node_header(item), Text("")]
+        """Format node banner, calm conclusions/blockers, editorial proposal, and disclosures."""
+        parts: list[RenderableType] = [*self.render_node_header_block(item), Text("")]
 
-        # Section 1: Outcome, adoption, or blocker callouts when present.
+        # Section 1: Outcome, adoption, or blocker callouts inside a quiet vertical rail.
         callout = Text()
         if item.analysis_summary:
             summary_style = f"bold {COLOR_GREEN}" if item.adopted_conditions else f"bold {COLOR_BLUE}"
             self.append_meta_line(
                 callout,
                 self.app.tr("Conclusion"),
-                item.analysis_summary,
+                " ".join(item.analysis_summary.split()),
                 label_style=summary_style,
                 value_style="",
             )
@@ -1108,7 +1272,7 @@ class ProgressDetails(Vertical):
             self.append_meta_line(
                 callout,
                 self.app.tr("Branch stop reason"),
-                item.branch_stop_reason,
+                " ".join(item.branch_stop_reason.split()),
                 label_style=f"bold {COLOR_AMBER}",
                 value_style="",
             )
@@ -1121,27 +1285,13 @@ class ProgressDetails(Vertical):
                 value_style=COLOR_LAVENDER,
             )
         if callout:
-            parts.append(callout)
+            parts.append(DisclosureBody(MaxWidthBlock(callout, max_width=PROSE_MAX_WIDTH)))
             parts.append(Text(""))
 
-        # Section 2: Plain-language proposal summary first.
-        parts.append(self.cached_markdown(item.description))
+        # Section 2: Plain-language proposal summary constrained to comfortable reading width.
+        parts.append(MaxWidthBlock(self.cached_markdown(item.description), max_width=PROSE_MAX_WIDTH))
 
-        # Section 3: Quiet compact workspace & duration metadata strip.
-        meta = Text()
-        if item.code_workspace_path:
-            meta.append(f"{self.app.tr('Code workspace')}  ", style="dim")
-            meta.append(self.compact_workspace_path(item.code_workspace_path), style="dim")
-        if timing := self.format_experiment_timing(item):
-            if meta:
-                meta.append("    ")
-            meta.append(f"{self.app.tr('Duration')}  ", style="dim")
-            meta.append(timing, style="dim")
-        if meta:
-            parts.append(Text(""))
-            parts.append(meta)
-
-        # Section 4: Grouped collapsible engineering details (`Experiment request`, `Commands`, `Technical record`).
+        # Section 3: Grouped collapsible engineering details (`Experiment request`, `Commands`, `Technical record`).
         disclosures: list[list[RenderableType]] = []
         if item.experiment_spec:
             disclosures.append(self.render_collapsible_spec(item.experiment_spec))
@@ -1153,44 +1303,47 @@ class ProgressDetails(Vertical):
         return Group(*parts)
 
     def render_experiments_view(self, item: ExplorationItem) -> RenderableType:
-        """Format node header, outcome headline, metric table, Markdown notes, and commands."""
-        parts: list[RenderableType] = [self.render_node_header(item), Text("")]
+        """Format node banner, calm outcome summary, metric table, and progressive disclosures."""
+        parts: list[RenderableType] = [*self.render_node_header_block(item), Text("")]
 
-        # Section 1: Concise outcome headline & concrete experiment durations.
-        headline = Text()
+        # Section 1: Calm normal-weight outcome summary (never multi-line bold walls).
         if item.experiment_summary:
-            headline.append(f"{self.app.tr('Outcome')}  ", style="dim")
-            headline.append(item.experiment_summary, style="bold")
+            summary_line = Text()
+            summary_line.append(f"{self.app.tr('Outcome')}  ", style=f"bold {COLOR_BLUE}")
+            summary_line.append(" ".join(item.experiment_summary.split()))
+            parts.append(MaxWidthBlock(summary_line, max_width=PROSE_MAX_WIDTH))
         elif item.status == "experimenting":
-            headline.append(self.app.tr("Experiment running…"), style=f"bold {COLOR_SKY}")
+            parts.append(Text(self.app.tr("Experiment running…"), style=f"bold {COLOR_SKY}"))
         elif item.status == "queued_for_experiment":
-            headline.append(self.app.tr("Queued for experiment"), style=f"bold {COLOR_AMBER}")
+            parts.append(Text(self.app.tr("Queued for experiment"), style=f"bold {COLOR_AMBER}"))
         elif not item.measurements and not item.experiment_result:
-            headline.append(self.app.tr("No experiment result yet"), style="dim")
+            parts.append(Text(self.app.tr("No experiment result yet"), style="dim"))
 
-        if timing := self.format_experiment_timing(item):
-            if headline:
-                headline.append("    ")
-            headline.append(f"{self.app.tr('Duration')}  ", style="dim")
-            headline.append(timing)
-        if headline:
-            parts.append(headline)
-
-        # Section 2: Condition-grouped measurements with sage-green/coral-rose delta highlighting.
+        # Section 2: Condition-grouped measurements constrained to comfortable width.
         if item.measurements:
-            if parts:
-                parts.append(Text(""))
+            parts.append(Text(""))
             parts.extend(self.render_measurements(item))
 
-        # Section 3: Formatted Markdown experiment notes.
-        if item.experiment_result:
-            if parts:
-                parts.append(Text(""))
-            parts.append(Text(self.app.tr("Experiment details"), style="bold"))
-            parts.append(self.cached_markdown(item.experiment_result))
-
-        # Section 4: Grouped collapsible executed commands and experiment request.
+        # Section 3 & 4: Experiment notes (inline when short or unmeasured, collapsible when lengthy) + disclosures.
         disclosures: list[list[RenderableType]] = []
+        if item.experiment_result:
+            collapse_notes = bool(item.measurements) and (
+                len(item.experiment_result) > LONG_EXPERIMENT_RESULT_CHARS
+                or item.experiment_result.count("\n") >= 10
+            )
+            if collapse_notes:
+                disclosures.append(self.render_collapsible_result(item.experiment_result))
+            else:
+                parts.append(Text(""))
+                parts.append(section_heading(self.app.tr("Experiment details")))
+                parts.append(
+                    MaxWidthBlock(
+                        self.cached_markdown(item.experiment_result),
+                        max_width=PROSE_MAX_WIDTH,
+                        indent="  ",
+                    )
+                )
+
         if item.experiment_commands:
             disclosures.append(self.render_collapsible_commands(item.experiment_commands))
         if item.experiment_spec:
@@ -1207,6 +1360,7 @@ class ProgressDetails(Vertical):
         """Build a condition-grouped `Measurements` table with semantic gain/regression colors."""
         table = Table(
             expand=True,
+            padding=(0, 2),
             border_style="dim",
             header_style="bold dim",
             pad_edge=False,
@@ -1235,34 +1389,47 @@ class ProgressDetails(Vertical):
                 )
             for result in group_results:
                 arrow = "↑" if result.direction == "higher" else "↓"
+                short_unit = compact_metric_unit(result.unit)
                 metric_cell = Text()
                 if multi_condition:
                     metric_cell.append("  ")
                 else:
                     metric_cell.append(f"{condition} · ", style=COLOR_BLUE)
                 metric_cell.append(result.metric)
-                metric_cell.append(f" ({result.unit}) ", style="dim")
+                if short_unit:
+                    metric_cell.append(f" ({short_unit}) ", style="dim")
+                else:
+                    metric_cell.append(" ")
                 metric_cell.append(arrow, style=COLOR_SKY)
 
                 if result.status == "failed":
                     status_label = self.app.tr("Failed")
                     val_str = (
-                        status_label if result.value is None else f"{result.value} ({status_label})"
+                        status_label
+                        if result.value is None
+                        else f"{format_overview_number(result.value)} ({status_label})"
                     )
-                    value_cell = Text(val_str, style=f"bold {COLOR_ROSE}")
+                    value_cell = Text(val_str, style=COLOR_ROSE)
                 elif result.status == "reference":
                     status_label = self.app.tr("Reference only")
                     val_str = (
-                        status_label if result.value is None else f"{result.value} ({status_label})"
+                        status_label
+                        if result.value is None
+                        else f"{format_overview_number(result.value)} ({status_label})"
                     )
                     value_cell = Text(val_str, style=COLOR_AMBER)
                 else:
-                    value_cell = Text("—" if result.value is None else str(result.value), style="bold")
+                    value_cell = Text(
+                        "—" if result.value is None else format_overview_number(result.value),
+                        style="bold",
+                    )
 
                 baseline = self.app.baselines.get(comparison_key(result))
-                baseline_str = "—" if baseline is None else str(baseline.value)
+                baseline_str = (
+                    "—" if baseline is None else format_overview_number(baseline.value)
+                )
                 if baseline is not None and baseline.source.exploration_id != BASELINE_ID:
-                    source = self.app.tr("reported by #{source}").format(
+                    source = self.app.tr("control #{source}").format(
                         source=baseline.source.exploration_id
                     )
                     baseline_str += f" ({source})"
@@ -1275,24 +1442,45 @@ class ProgressDetails(Vertical):
                 )
                 if gain is None:
                     gain_cell = Text("—", style="dim")
-                elif gain > 0:
+                elif gain > 0.05:
                     gain_cell = Text(f"{gain:+.3g}%", style=f"bold {COLOR_GREEN}")
-                elif gain < 0:
-                    gain_cell = Text(f"{gain:+.3g}%", style=f"bold {COLOR_ROSE}")
+                elif gain < -0.05:
+                    gain_cell = Text(f"{gain:+.3g}%", style=COLOR_ROSE)
                 else:
                     gain_cell = Text("0%", style="dim")
 
                 table.add_row(metric_cell, value_cell, baseline_cell, gain_cell)
                 if result.parents:
                     control_entries.append(
-                        (condition, f"{result.metric} ({result.unit})", result.parents)
+                        (condition, f"{result.metric} ({short_unit or result.unit})", result.parents)
                     )
 
-        blocks: list[RenderableType] = [table]
+        blocks: list[RenderableType] = [
+            section_heading(self.app.tr("Measurements")),
+            MaxWidthBlock(table, max_width=102, indent="  "),
+        ]
         if control_entries:
             blocks.append(Text(""))
             blocks.extend(self.render_collapsible_controls(control_entries))
         return blocks
+
+    def render_collapsible_result(self, result_md: str) -> list[RenderableType]:
+        """Render a clickable toggle for lengthy Markdown `experiment_result` notes."""
+        header = self.collapsible_header(
+            self.app.tr("Experiment details"),
+            expanded=self.result_expanded,
+            action="app.toggle_experiment_result",
+        )
+        return (
+            [
+                header,
+                DisclosureBody(
+                    MaxWidthBlock(self.cached_markdown(result_md), max_width=PROSE_MAX_WIDTH)
+                ),
+            ]
+            if self.result_expanded
+            else [header]
+        )
 
     def render_collapsible_spec(self, spec: str) -> list[RenderableType]:
         """Render a minimal clickable toggle and optional guide-railed Markdown experiment spec."""
@@ -1302,7 +1490,12 @@ class ProgressDetails(Vertical):
             action="app.toggle_spec",
         )
         return (
-            [header, DisclosureBody(self.cached_markdown(spec))]
+            [
+                header,
+                DisclosureBody(
+                    MaxWidthBlock(self.cached_markdown(spec), max_width=PROSE_MAX_WIDTH)
+                ),
+            ]
             if self.spec_expanded
             else [header]
         )
@@ -1331,7 +1524,7 @@ class ProgressDetails(Vertical):
                 cmd_text.append(line)
                 if line_idx + 1 < len(lines):
                     cmd_text.append("\n")
-        return [header, DisclosureBody(cmd_text)]
+        return [header, DisclosureBody(MaxWidthBlock(cmd_text, max_width=TABLE_MAX_WIDTH))]
 
     def render_collapsible_record(self, item: ExplorationItem) -> list[RenderableType]:
         """Render a clickable toggle for the node's detailed `record.md` engineering notes."""
@@ -1344,7 +1537,6 @@ class ProgressDetails(Vertical):
             self.app.tr("Technical record"),
             expanded=self.record_expanded,
             action="app.toggle_record",
-            badge=item.exploration_record_path,
         )
         if not self.record_expanded:
             return [header]
@@ -1354,7 +1546,7 @@ class ProgressDetails(Vertical):
             if cached is not None and cached[3] is not None
             else Text(self.app.tr("Loading report…"), style="dim")
         )
-        return [header, DisclosureBody(body)]
+        return [header, DisclosureBody(MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH))]
 
     def render_collapsible_controls(
         self, control_entries: list[tuple[str, str, list]],
@@ -1379,7 +1571,7 @@ class ProgressDetails(Vertical):
                 details.append(f"  #{parent.exploration_id}: ", style=f"bold {COLOR_BLUE}")
                 details.append(f"{parent.value}")
                 details.append(f" · {parent.evidence}\n", style="dim")
-        return [header, DisclosureBody(details)]
+        return [header, DisclosureBody(MaxWidthBlock(details, max_width=PROSE_MAX_WIDTH))]
 
     # ------------------------------------------------------------------
     # Shared formatting and Markdown file-caching helpers
@@ -1408,13 +1600,14 @@ class ProgressDetails(Vertical):
         expanded: bool,
         action: str,
         badge: str = "",
+        indent: str = "",
     ) -> Text:
         """Build a clean minimal `▸/▾ Title  badge` clickable disclosure header."""
         chevron_style = Style(color=COLOR_BLUE, bold=True, meta={"@click": action})
         title_style = Style(color=COLOR_BLUE, bold=expanded, meta={"@click": action})
         badge_style = Style(dim=True, meta={"@click": action})
         icon = "▾" if expanded else "▸"
-        header = Text()
+        header = Text(indent)
         header.append(f"{icon} ", style=chevron_style)
         header.append(title, style=title_style)
         if badge:
@@ -1537,7 +1730,12 @@ class ProgressDetails(Vertical):
             await self.refresh_expanded_knowledge_files()
             return
         selected = self.app.selected
-        if self.tab == "proposal-tab" and self.record_expanded and selected is not None and not isinstance(selected, Path):
+        if (
+            self.tab == "proposal-tab"
+            and self.record_expanded
+            and selected is not None
+            and not isinstance(selected, Path)
+        ):
             record_path = self.item_record_path(selected)
             if record_path is not None:
                 changed, _ = await self.cache_markdown_file(
@@ -1549,7 +1747,9 @@ class ProgressDetails(Vertical):
         if not isinstance(selected, Path):
             return
 
-        changed, error = await self.cache_markdown_file(selected, self.app.watchdog_reports.directory)
+        changed, error = await self.cache_markdown_file(
+            selected, self.app.watchdog_reports.directory
+        )
         if self.app.selected != selected:
             return
         if changed or error != self.read_error:
@@ -1629,23 +1829,55 @@ class SelectableBody(Static):
         return selection.extract(str(self.ensure_visual(width))), "\n"
 
 
-class IndentedBlock:
-    """Wrap `renderable` to `options.max_width - len(indent)` and prefix each line with `indent`."""
+class MaxWidthBlock:
+    """Cap `renderable` to a comfortable reading measure (`max_width`) with optional `indent`."""
 
-    def __init__(self, renderable: RenderableType, *, indent: str = "    ") -> None:
-        """Bind `renderable` and left `indent` prefix."""
+    def __init__(
+        self,
+        renderable: RenderableType,
+        *,
+        max_width: int = PROSE_MAX_WIDTH,
+        indent: str = "",
+    ) -> None:
+        """Bind `renderable`, maximum total width, and optional left `indent`."""
         self.renderable = renderable
+        self.max_width = max_width
         self.indent = indent
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        """Yield wrapped lines prefixed with `self.indent`."""
-        inner_width = max(12, options.max_width - len(self.indent))
-        prefix = Segment(self.indent)
+        """Yield wrapped lines capped at `self.max_width`."""
+        effective = min(options.max_width, self.max_width)
+        inner_width = max(16, effective - len(self.indent))
+        prefix = Segment(self.indent) if self.indent else None
         newline = Segment.line()
         for line in console.render_lines(
             self.renderable, options.update_width(inner_width), pad=False
         ):
-            yield prefix
+            if prefix is not None:
+                yield prefix
+            yield from line
+            yield newline
+
+
+class OverviewNoteBlock:
+    """Render an exploration's concise takeaway indented behind a subtle `     │ ` rail."""
+
+    def __init__(self, renderable: RenderableType, *, max_width: int = PROSE_MAX_WIDTH) -> None:
+        """Bind `renderable` and maximum total line width."""
+        self.renderable = renderable
+        self.max_width = max_width
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        """Yield lines prefixed with `     │ ` and capped at `self.max_width`."""
+        rail_text = "     │ "
+        effective = min(options.max_width, self.max_width)
+        inner_width = max(16, effective - len(rail_text))
+        rail = Segment(rail_text, Style(dim=True))
+        newline = Segment.line()
+        for line in console.render_lines(
+            self.renderable, options.update_width(inner_width), pad=False
+        ):
+            yield rail
             yield from line
             yield newline
 
@@ -1714,6 +1946,112 @@ class CleanMarkdown(Markdown):
     }
 
 
+def section_heading(title: str, subtitle: str = "") -> Text:
+    """Build a calm `▍ Title  subtitle` visual anchor for major sections."""
+    heading = Text()
+    heading.append("▍ ", style=f"bold {COLOR_BLUE}")
+    heading.append(title, style="bold")
+    if subtitle:
+        heading.append(f"   {subtitle}", style="dim")
+    return heading
+
+
+def display_cell_len(text: str) -> int:
+    """Approximate terminal column width of `text` (2 cells for wide CJK chars, 1 otherwise)."""
+    total = 0
+    for ch in text:
+        total += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return total
+
+
+def summarize_lead_text(text: str, max_cells: int) -> tuple[str, bool]:
+    """Extract a clean lead clause/sentence up to `max_cells` display columns without mid-word cuts."""
+    single = " ".join(text.split())
+    if display_cell_len(single) <= max_cells:
+        return single, False
+
+    chars: list[str] = []
+    cells = 0
+    best_sentence_cut = -1
+    best_clause_cut = -1
+    best_space_cut = -1
+    min_cut_cells = int(max_cells * 0.52)
+
+    for idx, ch in enumerate(single):
+        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if cells + w > max_cells - 1:
+            break
+        chars.append(ch)
+        cells += w
+        if cells >= min_cut_cells:
+            next_ch = single[idx + 1] if idx + 1 < len(single) else ""
+            if ch in "。！？；" or (ch in ".;" and next_ch == " "):
+                best_sentence_cut = len(chars)
+            elif ch in "：，" or (ch in ":," and next_ch == " "):
+                best_clause_cut = len(chars)
+            elif ch == " ":
+                best_space_cut = len(chars)
+
+    if best_sentence_cut > 0:
+        cut = "".join(chars[:best_sentence_cut]).rstrip(" ；;：:，,")
+        return cut, True
+    if best_clause_cut > 0:
+        cut = "".join(chars[:best_clause_cut]).rstrip(" ；;：:，,") + "…"
+        return cut, True
+    if best_space_cut > 0:
+        cut = "".join(chars[:best_space_cut]).rstrip() + "…"
+        return cut, True
+    return "".join(chars).rstrip() + "…", True
+
+
+def strip_markdown_inline(text: str) -> str:
+    """Strip noisy leading Markdown list markers and backticks for compact 1-line previews."""
+    cleaned = re.sub(r"^\s*(?:[-*+]|\d+\.)\s+", "", text.strip())
+    return " ".join(cleaned.replace("`", "").split())
+
+
+def summarize_goal_preview(goal: str, max_cells: int) -> str:
+    """Build a clean 1–2 line goal preview, stripping verbose parenthetical specs when collapsing."""
+    de_parenthesized = re.sub(r"\s*[（(][^（）()]{14,}[)）]", "", goal)
+    de_parenthesized = " ".join(de_parenthesized.split())
+    candidate = de_parenthesized if len(de_parenthesized) >= 24 else goal
+    snippet, _ = summarize_lead_text(candidate, max_cells)
+    # Close or trim any trailing unclosed parenthesis so previews never dangle mid-parenthetical.
+    for open_ch, close_ch in (("（", "）"), ("(", ")")):
+        if snippet.count(open_ch) > snippet.count(close_ch):
+            pos = snippet.rfind(open_ch)
+            if pos >= 12:
+                snippet = snippet[:pos].rstrip(" ，,：:；;") + "…"
+    return snippet
+
+
+def split_balanced_chunks(items: list, max_cols: int) -> list[list]:
+    """Split `items` into balanced chunks of at most `max_cols` without 1-column orphans."""
+    total = len(items)
+    if total <= max_cols:
+        return [items]
+    num_chunks = (total + max_cols - 1) // max_cols
+    base_size, remainder = divmod(total, num_chunks)
+    chunks: list[list] = []
+    offset = 0
+    for idx in range(num_chunks):
+        size = base_size + (1 if idx < remainder else 0)
+        chunks.append(items[offset : offset + size])
+        offset += size
+    return chunks
+
+
+def format_metric_column_header(metric: str, short_unit: str, arrow: str) -> str:
+    """Format a compact <=2-line benchmark column header (`metric\\n(unit) ↑`)."""
+    unit_suffix = f"({short_unit}) {arrow}" if short_unit else arrow
+    if len(metric) <= 24 or "_" not in metric:
+        return f"{metric}\n{unit_suffix}"
+    mid = len(metric) // 2
+    splits = [idx for idx, ch in enumerate(metric) if ch == "_"]
+    best = min(splits, key=lambda idx: abs(idx - mid))
+    return f"{metric[:best]}_\n{metric[best + 1 :]} {unit_suffix}"
+
+
 def renderable_to_selectable_text(
     console: Console,
     renderable: RenderableType,
@@ -1761,14 +2099,6 @@ def format_overview_number(value: float) -> str:
     if abs(value) >= 100 and value == round(value):
         return f"{round(value)}"
     return f"{value:.4g}"
-
-
-def truncate_inline(text: str, max_chars: int) -> str:
-    """Collapse whitespace in `text` to one line and truncate cleanly at `max_chars`."""
-    single = " ".join(text.split())
-    if len(single) <= max_chars:
-        return single
-    return single[: max_chars - 1].rstrip() + "…"
 
 
 def read_document(path: Path, report_directory: Path | None) -> str:

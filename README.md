@@ -12,8 +12,8 @@
 ForeRSI organizes multiple agents into role-specialized Agent Teams for complex tasks that require multi-round exploration and real-world experiments, driving continuous improvement across three layers:
 
 - Task layer: Following a Workflow, the team collaborates on a concrete objective—exploring ideas in parallel, implementing changes, and running real experiments so measured results guide each next step, while independent review, Watchdog oversight, and optional human input keep work on track and accumulate proven solutions and domain knowledge.
-- Workflow layer: Because a Workflow is itself code and accumulated know-how, humans and agents refine workflow designs whenever the same shortcomings recur across runs—testing changes on real tasks to confirm better results, faster convergence, or lower cost, then cleaning up the implementation and committing it for reuse with human confirmation.
-- Infrastructure layer: As evolving workflows call for new capabilities underneath, humans and agents collaborate to improve ForeRSI's underlying infrastructure, expanding the foundations available to every workflow.
+- Workflow layer: Because a Workflow is itself code and accumulated know-how, recurring shortcomings across runs are addressed by drafting a candidate Workflow and validating it on the same real tasks—committing improvements for reuse once they demonstrate better results, faster convergence, or lower cost.
+- Infrastructure layer: When proven workflow mechanisms generalize across domains or require new capabilities underneath, humans and agents extend ForeRSI's core modules, re-engineer experimental logic into clean foundations, and land changes with human confirmation.
 
 ## Quick start
 
@@ -111,15 +111,23 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### Start a task
 
-Open an interactive terminal in your target project directory and launch a named session with a Markdown task file. For example, run the [SGLang throughput task](tasks/inference-optimization/sglang-throughput.md) with the built-in `inference` workflow from the ForeRSI root:
+Open an interactive terminal in your target project directory and launch a named session with your workflow, backend, model, and Markdown task file. For example, run the [SGLang throughput task](tasks/inference-optimization/sglang-throughput.md) with the built-in `inference` workflow from the ForeRSI root:
 
 ```bash
 fore-rsi --session sglang-throughput \
   --workflow inference \
+  --harness pi \
+  --model gpt-5.4 \
   --task tasks/inference-optimization/sglang-throughput.md
 ```
 
-Before opening a new session, ForeRSI installs the selected harness (`pi` by default, or `codex`, `claude`, or `antigravity` via `--harness`) if missing, checks authentication, guides you through native sign-in right in the terminal when needed, and starts the Agent Team automatically. Omit `--workflow` to use the domain-general `default` workflow.
+Each startup option can be customized or omitted to use its default:
+
+- `--workflow`: Workflow to run (`inference` for inference optimization, or omit for the general-purpose `default` workflow).
+- `--harness`: Native agent CLI backend (`pi` by default, or `codex`, `claude`, or `agy`).
+- `--model` (and optional `--effort`): Entry Coordinator model (such as `gpt-5.4`, `claude-opus-4-6`, or `gemini-4-neon`; defaults to the backend's configured model) and reasoning effort (such as `high`).
+
+Before opening a new session, ForeRSI installs the selected backend CLI if missing, checks authentication, guides you through native sign-in right in the terminal when needed, and starts the Agent Team automatically.
 
 To describe your task interactively instead of passing a file, omit `--task`:
 
@@ -131,7 +139,7 @@ This opens a new session focused on the entry chat pane so you can state your ob
 
 ### Detach and inspect progress
 
-To leave the task running in the background and return to your shell, press `Ctrl+B`, release, then press `q`. Pressing `Ctrl+C` twice inside a running session (or once after it finishes) stops the entire session while keeping its saved data.
+To leave the task running in the background and return to your shell, click `detach` in the bottom-left sidebar or press `Ctrl+B`, release, then press `q`. Pressing `Ctrl+C` twice inside a running session (or once after it finishes) stops the entire session while keeping its saved data.
 
 Check session status or reopen the workspace from your shell:
 
@@ -160,7 +168,7 @@ fore-rsi delete --session sglang-throughput
 ## How ForeRSI works
 
 <p align="center">
-  <img src="docs/assets/improvement-loop.png" alt="At the task layer, an Agent Team explores approaches, executes work, and runs experiments under Watchdog oversight; at the workflow layer, validated and clean workflows are committed for reuse; at the infrastructure layer, humans and agents evolve ForeRSI infrastructure." width="720">
+  <img src="docs/assets/improvement-loop.png" alt="At the task layer, an Agent Team explores approaches, executes work, and runs experiments under Watchdog oversight; at the workflow layer, candidate workflows are drafted and validated on real tasks for reuse; at the infrastructure layer, humans and agents extend core modules and complete re-engineering and human confirmation." width="720">
 </p>
 
 Across both task execution and workflow iteration, ForeRSI evaluates progress by three practical standards:
@@ -192,12 +200,14 @@ In the built-in general workflow, five roles divide the work:
 A single run on a complex task takes time, spends real compute, and follows a path with natural randomness. Changing the process or adding rules after just one run easily turns a fluke into red tape that gets in the team's way. One-off mistakes inside a run are therefore handled on the spot by the Checker and Watchdog, while only recurring issues seen across multiple runs move to the workflow layer to improve the Workflow:
 
 1. Draft candidate workflow: Address one clear recurring issue at a time; put broadly useful improvements into the default workflow and keep stack-specific practices and knowledge in dedicated domain workflows so the default process stays simple.
-2. Validate on real tasks: Compare before and after under the same task and constraints across final results, convergence speed, and resource spend; stop early when regressions are obvious and drop changes that add complexity without real benefit.
-3. Re-engineer and confirm with humans: Clean up temporary experimental code, organize proven workflow logic and knowledge into a clear, maintainable implementation, and commit it for reuse after human confirmation.
+2. Validate on real tasks: Compare before and after under the same task and constraints across final results, convergence speed, and resource spend; stop early when regressions are obvious, drop changes that add complexity without real benefit, and commit proven improvements to the repository for reuse.
 
 ### Infrastructure layer: evolve underlying infrastructure
 
-When workflow improvements require new building blocks underneath, humans and agents work together to upgrade ForeRSI's underlying infrastructure—such as multi-agent scheduling, cross-tool coordination, workspace management, and knowledge storage—landing verified changes so upper-layer workflows can express richer ways of working.
+When workflow evolution surfaces broadly reusable mechanisms or calls for new building blocks underneath, work moves down to the infrastructure layer where humans and agents evolve ForeRSI itself:
+
+1. Extend core modules: Build shared capabilities across multi-agent scheduling, cross-tool coordination, workspace management, and knowledge storage so individual workflows do not reinvent infrastructure piecemeal.
+2. Re-engineer and confirm with humans: Strip away temporary experimental scaffolding, consolidate proven mechanisms into clean, maintainable implementations, and merge them into the core after human confirmation to support and simplify upper-layer workflows.
 
 ## Built-in and custom workflows
 
@@ -209,7 +219,7 @@ Browse the [Documentation Index](docs/README.md) or jump directly to a guide:
 
 | Guide | Contents |
 | --- | --- |
-| [User Guide](docs/guide.md) | Task authoring, supported harnesses (`pi`, `codex`, `claude`, `antigravity`), steering a running team, and reading `Work progress` and `report.md` |
+| [User Guide](docs/guide.md) | Task authoring, supported harnesses (`pi`, `codex`, `claude`, `agy`), steering a running team, and reading `Work progress` and `report.md` |
 | [CLI Reference](docs/cli.md) | Command synopsis, `list` state tables, startup and logging options, exit codes, and session directory layout |
 | [Custom Workflows](docs/workflows.md) | Designing and registering custom RSI workflows, roles, subflows, and MCP tools |
 | [Example Tasks](tasks/README.md) | Maintained inference optimization tasks ready to run with `--task` |

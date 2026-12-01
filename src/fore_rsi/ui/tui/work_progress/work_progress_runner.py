@@ -14,6 +14,9 @@ from loguru import logger
 from fore_rsi.config import Config
 from fore_rsi.sessions.manager import get_workflow_session_directory
 from fore_rsi.utils.terminal import ensure_terminal_pane
+from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+RESUMABLE_STATES = frozenset({"stopped", "completed", "failed", "interrupted"})
 
 
 async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> str:
@@ -25,12 +28,19 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
     """
     entry = [str(archive)] if archive is not None else ["-m", __name__]
     cwd = archive.parent if archive is not None else Path.cwd()
+    session_dir = get_workflow_session_directory(session_name)
+    workflow = WorkflowRunner.read_workflow_session(session_dir)
+    can_resume = workflow is not None and str(workflow.get("state")) in RESUMABLE_STATES
     pane = await ensure_terminal_pane(
         session_name,
         key=Config.WORK_PROGRESS_PANE_KEY,
         working_directory=cwd,
         label=Config.WORK_PROGRESS_LABEL,
-        tokens={"fore_rsi_view": "progress"},
+        tokens={
+            "fore_rsi_view": "progress",
+            "fore_rsi_session_dir": str(session_dir),
+            "fore_rsi_can_resume": "1" if can_resume else "0",
+        },
         command=[sys.executable, "-P", *entry, session_name],
     )
     return pane["workspace_id"]

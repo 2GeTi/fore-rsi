@@ -81,20 +81,13 @@ async def delete_session(name: str, output_dir: Path) -> None:
     """Stop `name` and remove its terminal session, session output directory, and storage binding.
 
     Deletion order:
-        reject protected `default` session --> stop workflow host --> stop & delete terminal session
-                                           --> remove session output directory & external harness threads
-                                           --> unbind session from sessions.sqlite3
+        stop workflow host --> stop & delete terminal session
+                           --> remove session output directory & external harness threads
+                           --> unbind session from sessions.sqlite3
     Shared caches under `--cache-dir` are preserved; if stopping or terminal deletion fails, the
     session output directory and binding remain intact.
     """
-    if name == Config.DEFAULT_SESSION_NAME:
-        raise ValueError(f"Cannot delete the reserved {Config.DEFAULT_SESSION_NAME!r} session.")
-
     session = await find_terminal_session(name)
-    if session is not None and session["default"]:
-        await run_terminal(["session", "delete", "--", name], capture_output=True)
-        return
-
     bound_output_dir = read_session_bindings().get(name)
     if bound_output_dir is not None:
         output_dir = bound_output_dir

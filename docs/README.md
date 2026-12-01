@@ -7,7 +7,7 @@ Use the guides below to install ForeRSI, run and steer agent teams, look up comm
 | Guide | Purpose |
 | --- | --- |
 | [Quick Start](../README.md#quick-start) | Install `fore-rsi`, launch your first task, detach from the workspace, and stop or delete a session |
-| [User Guide](guide.md) | Author effective tasks, configure `pi`, `codex`, `claude`, and `antigravity` backends, steer a running team through the Coordinator, and inspect `Work progress` and `report.md` |
+| [User Guide](guide.md) | Author effective tasks, configure `pi`, `codex`, `claude`, and `agy` backends, steer a running team through the Coordinator, and inspect `Work progress` and `report.md` |
 | [CLI Reference](cli.md) | Command synopsis, `list` state tables, session, workflow, and logging options, exit codes, and session directory layout |
 | [Custom Workflows](workflows.md) | Implement and register custom RSI workflows, agent roles, scheduling subflows, and MCP tools |
 | [Example Tasks](../tasks/README.md) | Runnable inference optimization tasks for SGLang on multi-GPU and single-GPU setups |

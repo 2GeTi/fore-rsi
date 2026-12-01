@@ -1019,7 +1019,7 @@ impl ClientShellState {
         }
         let message = if self.config.fore_rsi {
             if super::render::sidebar_fore_rsi::ui_language_is_chinese() {
-                "ForeRSI 不单独关闭某个窗口；按 Ctrl+C 停止整个会话，或按 Ctrl+B 再按 q 分离客户端。"
+                "ForeRSI 不单独关闭某个窗口；按 Ctrl+C 停止整个会话，或按 Ctrl+B 再按 q 转入后台运行。"
             } else {
                 "ForeRSI does not close individual windows. Press Ctrl+C to stop the session, or Ctrl+B then q to detach."
             }

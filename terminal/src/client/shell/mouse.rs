@@ -5,12 +5,35 @@ const SELECTION_AUTOSCROLL_INTERVAL: std::time::Duration = std::time::Duration::
 const SELECTION_REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 
 impl ClientShellState {
-    /// Dispatch clicks on the ForeRSI sidebar footer (`detach` and `EN` / `中文` toggle).
+    /// Dispatch clicks on the ForeRSI sidebar (`▶ Resume`, `detach`, and `EN` / `中文` toggle).
     fn handle_fore_rsi_footer_click(
         &mut self,
         point: (u16, u16),
         outcome: &mut ClientShellInput,
     ) -> bool {
+        if super::contains(self.hits.sidebar_resume, point) {
+            if matches!(self.overlay, Some(ClientShellOverlay::ContextMenu(_))) {
+                self.overlay = None;
+            }
+            if let Some(session_dir) = self
+                .snapshot
+                .as_deref()
+                .and_then(super::render::sidebar_fore_rsi::resumable_session_dir)
+                .map(str::to_owned)
+            {
+                if super::render::sidebar_fore_rsi::request_workflow_resume(&session_dir).is_err() {
+                    self.set_endpoint_error(
+                        if super::render::sidebar_fore_rsi::ui_language_is_chinese() {
+                            "无法触发工作流恢复运行"
+                        } else {
+                            "Cannot trigger workflow resume"
+                        },
+                    );
+                }
+            }
+            outcome.repaint = true;
+            return true;
+        }
         if super::contains(self.hits.sidebar_detach, point) {
             self.overlay = None;
             self.record_binding(

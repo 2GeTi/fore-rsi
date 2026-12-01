@@ -5,6 +5,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Meta-Knowledge Index
 
+## Literature, Upstream Code, and Evidence Search
+
+- [Search Upstream Code, Issues, and Primary Literature Before Reinventing](research/upstream-code-issue-and-literature-search.md): Inspect local commit history, upstream issues, merged and unmerged PR diffs, and primary research literature before designing complex changes from scratch, reconciling external claims against actual target-version code.
+
 ## Bottleneck and Hypothesis Attribution
 
 - [Attribute Bottlenecks and Estimate Ceilings Before Modifying Systems or Models](attribution/bottleneck-and-ceiling-attribution.md): Decompose end-to-end cost, error, or loss before proposing changes so effort targets dominant factors rather than low-ceiling micro-tweaks.

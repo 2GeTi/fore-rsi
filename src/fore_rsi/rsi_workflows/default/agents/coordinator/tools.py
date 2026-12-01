@@ -31,7 +31,7 @@ async def submit_task(
 
     Submit every field on the first submission and on updates. Preserve unchanged requirements. Use empty
     collections where appropriate. In agent_team.roles, provide at least one allocation (model, effort,
-    quota, and optional harness: 'pi', 'codex', 'claude', or 'antigravity', or null to inherit the session
+    quota, and optional harness: 'pi', 'codex', 'claude', or 'agy', or null to inherit the session
     default --harness) for both Explorer and Checker, and include a Watchdog allocation (quota 1, with
     watchdog_interval_seconds defaulting to 3600 when no cadence is stated) unless the user or task
     explicitly disables Watchdog monitoring. Use quota 0 to pause a role. Keep credentials in the host

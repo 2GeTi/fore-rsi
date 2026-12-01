@@ -527,9 +527,13 @@ class DefaultWorkflow(BaseWorkflow):
             )
             for member in self.experiments.members
         ]
-        seen_wg = {entry.workgroup_name for entry in experimenter_groups}
+        seen_members = {
+            (entry.workgroup_name, entry.experimenter_name) for entry in experimenter_groups
+        }
         for pending in self.experiments.saved_experimenter_groups:
-            if pending.workgroup_name not in seen_wg:
+            key = (pending.workgroup_name, pending.experimenter_name)
+            if key not in seen_members:
+                seen_members.add(key)
                 experimenter_groups.append(pending)
 
         self.checkpoint = DefaultWorkflowCheckpoint(

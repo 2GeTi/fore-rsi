@@ -46,7 +46,7 @@ class AgentAllocation(BaseModel):
     harness: AgentHarness | None = Field(
         default=None,
         description=(
-            "Optional native agent CLI backend ('pi', 'codex', 'claude', or 'antigravity'). "
+            "Optional native agent CLI backend ('pi', 'codex', 'claude', or 'agy'). "
             "Omit or use null when no role-specific backend was requested so the role inherits "
             "the session's default --harness."
         ),
@@ -112,12 +112,13 @@ class AgentScheduler:
         is_entry_agent: bool,
         focus_pane: bool | None = None,
         initial_state: AgentState | None = None,
+        saved_agent_name: str | None = None,
     ) -> AgentT:
         """Reserve an eligible role slot, construct the agent, and start its native runtime.
 
-        Called by `BaseWorkflow.start_entry_agent` and `Workgroup.start_members`. Reuses any
-        `saved_agent_names` recorded on `workgroup` and prefers slots matching that member's
-        saved harness whenever that harness still has configured quota.
+        Called by `BaseWorkflow.start_entry_agent`, `Workgroup.start_members`, and shared role
+        pools (`ExperimentSubflow`). Reuses explicit `saved_agent_name` (or single-role
+        `workgroup.saved_agent_names`) and prefers slots matching that member's saved harness.
         """
         requested_settings: ModelSettings | None = (
             (
@@ -128,12 +129,16 @@ class AgentScheduler:
             if agent_config is not None
             else None
         )
-        saved_name = workgroup.saved_agent_names.get(agent_class.role_name)
+        resolved_saved_name = (
+            saved_agent_name
+            if saved_agent_name is not None
+            else workgroup.saved_agent_names.get(agent_class.role_name)
+        )
         preferred_harnesses = (
             find_saved_member_harnesses(
-                workflow.session_directory, workgroup.workgroup_name, saved_name
+                workflow.session_directory, workgroup.workgroup_name, resolved_saved_name
             )
-            if saved_name is not None and requested_settings is None
+            if resolved_saved_name is not None and requested_settings is None
             else ()
         )
         request = AgentCreationRequest(
@@ -202,7 +207,11 @@ class AgentScheduler:
                     effort=effort,
                 )
                 role_prefix = agent_class.role_name.lower()
-                saved_name = workgroup.saved_agent_names.get(agent_class.role_name)
+                saved_name = (
+                    saved_agent_name
+                    if saved_agent_name is not None
+                    else workgroup.saved_agent_names.get(agent_class.role_name)
+                )
                 if saved_name is not None:
                     agent_name = saved_name
                     if saved_name == role_prefix:
@@ -222,7 +231,8 @@ class AgentScheduler:
                 else:
                     self.agent_name_counters[role_prefix] += 1
                     agent_name = f"{role_prefix}-{self.agent_name_counters[role_prefix]}"
-                    workgroup.saved_agent_names[agent_class.role_name] = agent_name
+                    if agent_class.role_name not in workgroup.saved_agent_names:
+                        workgroup.saved_agent_names[agent_class.role_name] = agent_name
                 agent = agent_class(agent_name, workgroup, config, workflow=workflow)
                 if initial_state is not None:
                     agent.state = initial_state
@@ -474,6 +484,36 @@ class AgentScheduler:
             if excess > most_released:
                 retiring, most_released = group, excess
         return retiring
+
+    def select_agent_to_retire[AgentT: BaseAgent](
+        self,
+        idle_agents: Sequence[AgentT],
+        *,
+        capacity: int | None = None,
+    ) -> AgentT | None:
+        """Choose one idle member from a shared-workgroup pool when failed, over quota, or above `capacity`."""
+        occupied = Counter(self.active_agents.values())
+        over_quota: set[Slot] = set()
+        for slot, count in occupied.items():
+            role, settings = slot
+            limit: Quota = (
+                0
+                if (settings[0], settings[1]) in self.exhausted_models
+                else self.quotas[role].get(settings, 0)
+            )
+            if limit != "unlimited" and count > limit:
+                over_quota.add(slot)
+
+        for member in reversed(idle_agents):
+            if member.state == AgentState.FAILED:
+                return member
+        for member in reversed(idle_agents):
+            slot = self.active_agents.get(member)
+            if slot is None or slot in over_quota:
+                return member
+        if capacity is not None and len(idle_agents) > capacity:
+            return idle_agents[-1]
+        return None
 
     def select_next_agent_to_start(self) -> tuple[AgentCreationRequest, ModelSettings] | None:
         """Return the earliest waiting request whose role/harness/model/effort slot has capacity.

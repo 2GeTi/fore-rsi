@@ -11,10 +11,12 @@ From an interactive terminal in the ForeRSI root directory, start a named sessio
 ```bash
 fore-rsi --session sglang-throughput \
   --workflow inference \
+  --harness pi \
+  --model gpt-5.4 \
   --task tasks/inference-optimization/sglang-throughput.md
 ```
 
-ForeRSI verifies your agent CLI installation and credentials, opens the workspace, sends the task file to the Coordinator, and starts the team automatically. To customize GPU counts, model paths, or time budgets for your cluster, either edit a copy of the Markdown file before launching or tell the Coordinator in chat after startup.
+Customize or omit `--harness` (`pi`, `codex`, `claude`, or `agy`; `pi` by default) and `--model` (backend default when omitted). ForeRSI verifies your agent CLI installation and credentials, opens the workspace, sends the task file to the Coordinator, and starts the team automatically. To customize GPU counts, model paths, or time budgets for your cluster, either edit a copy of the Markdown file before launching or tell the Coordinator in chat after startup.
 
 To write a new task for your own codebase, see [Write a task](../docs/guide.md#write-a-task) in the User Guide.
 

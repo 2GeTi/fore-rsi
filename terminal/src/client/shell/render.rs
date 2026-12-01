@@ -100,7 +100,7 @@ pub(super) fn render_mode_bar(
                 (prefix, key),
                 (" 再按 ".to_owned(), base),
                 (detach, key),
-                (" 分离".to_owned(), base),
+                (" 后台运行".to_owned(), base),
             ]);
         } else {
             segments.extend([
@@ -451,6 +451,7 @@ pub(super) fn render_shell(
         hits.agent_scrollbar = Rect::default();
         hits.agent_sort_toggle = Rect::default();
         hits.new_workspace = Rect::default();
+        hits.sidebar_resume = Rect::default();
         hits.sidebar_detach = Rect::default();
         hits.language_toggle = Rect::default();
         hits.global_launcher = Rect::default();

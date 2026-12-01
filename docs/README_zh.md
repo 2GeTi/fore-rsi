@@ -6,8 +6,8 @@
 
 | 文档 | 内容与用途 |
 | --- | --- |
-| [快速开始](../README_zh.md#快速开始) | 安装 `fore-rsi`、启动首个任务、脱离终端后台运行，以及停止或删除会话 |
-| [用户指南](guide_zh.md) | 编写任务说明、配置 `pi`、`codex`、`claude` 与 `antigravity` 后端、通过 Coordinator 调控运行中的团队，以及阅读 `Work progress` 与 `report.md` |
+| [快速开始](../README_zh.md#快速开始) | 安装 `fore-rsi`、启动首个任务、转入后台运行，以及停止或删除会话 |
+| [用户指南](guide_zh.md) | 编写任务说明、配置 `pi`、`codex`、`claude` 与 `agy` 后端、通过 Coordinator 调控运行中的团队，以及阅读 `Work progress` 与 `report.md` |
 | [CLI 参考](cli_zh.md) | 命令语法、`list` 状态表、会话与工作流选项、日志选项、退出状态码与会话目录结构 |
 | [自定义工作流](workflows_zh.md) | 开发与注册自定义 RSI 工作流、Agent 角色、调度子流程与 MCP 工具 |
 | [示例任务](../tasks/README_zh.md) | 可直接运行的 SGLang 单卡与多卡推理优化任务示例 |

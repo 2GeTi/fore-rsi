@@ -11,10 +11,12 @@
 ```bash
 fore-rsi --session sglang-throughput \
   --workflow inference \
+  --harness pi \
+  --model gpt-5.4 \
   --task tasks/inference-optimization/sglang-throughput_zh.md
 ```
 
-ForeRSI 会自动检查并准备所选 Agent CLI 与登录凭据，打开工作区后将任务文件交给 Coordinator 并立即启动团队。如需适配你所在集群的 GPU 数量、模型权重路径或时间预算，可在启动前修改任务文件副本，或在启动后直接在 Coordinator 对话窗格中说明变更。
+`--harness`（可选 `pi`、`codex`、`claude` 或 `agy`，默认为 `pi`）与 `--model`（默认使用所选后端配置的模型）可按需修改或省略。ForeRSI 会自动检查并准备所选 Agent CLI 与登录凭据，打开工作区后将任务文件交给 Coordinator 并立即启动团队。如需适配你所在集群的 GPU 数量、模型权重路径或时间预算，可在启动前修改任务文件副本，或在启动后直接在 Coordinator 对话窗格中说明变更。
 
 为自有项目编写任务文件的方法与模板见用户指南中的[编写任务说明](../docs/guide_zh.md#编写任务说明)。
 

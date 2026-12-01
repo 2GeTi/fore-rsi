@@ -59,6 +59,7 @@ MIN_CHECK_INTERVAL_SECONDS = 5.0
 MAX_CHECK_INTERVAL_SECONDS = 1800.0
 PID_POLL_INTERVAL_SECONDS = 2.0
 MAX_FAST_LANE_BYPASSES = 3
+EXPERIMENTS_WORKGROUP_NAME = "experiments"
 
 type ExperimentTrackingState = Literal["running", "waiting_for_capacity"]
 
@@ -281,19 +282,21 @@ class ExperimentSubflow:
     async def resize_team(self, revision: "TaskRevision", team_size: int) -> None:
         """Retire surplus/ineligible Experimenters and start members up to `team_size`."""
         while self.pending_team_revision is revision:
-            groups = [member.workgroup for member in self.members]
-            retiring = self.workflow.agent_scheduler.select_workgroup_to_retire(
-                groups, capacity=team_size
+            retiring = self.workflow.agent_scheduler.select_agent_to_retire(
+                self.members, capacity=team_size
             )
             if retiring is None:
                 break
-            member = retiring.member(ExperimenterAgent)
-            await retiring.close_members()
-            self.members.remove(member)
-            self.member_capacity_overrides.pop(member, None)
-            self.clear_member_deferrals(member)
+            group = retiring.workgroup
+            await group.discard_member(retiring)
+            if not group.agents and group.workgroup_name != self.workflow.config.GLOBAL_WORKGROUP_NAME:
+                self.retain_retired_group_records(group)
+                self.workflow.workgroups.workgroups_by_name.pop(group.workgroup_name, None)
+            self.members.remove(retiring)
+            self.member_capacity_overrides.pop(retiring, None)
+            self.clear_member_deferrals(retiring)
             self.settle_abandoned_member_affinities(
-                member, "Experimenter retired before resuming interrupted measurement."
+                retiring, "Experimenter retired before resuming interrupted measurement."
             )
             self.workflow.save_checkpoint()
 
@@ -1750,8 +1753,13 @@ class ExperimentSubflow:
         self.clear_member_deferrals(member)
         if member in self.members:
             self.members.remove(member)
-        member.workgroup.saved_agent_names.pop(ExperimenterAgent.role_name, None)
-        await member.workgroup.close_members()
+        group = member.workgroup
+        if group.saved_agent_names.get(ExperimenterAgent.role_name) == member.agent_name:
+            group.saved_agent_names.pop(ExperimenterAgent.role_name, None)
+        await group.discard_member(member)
+        if not group.agents and group.workgroup_name != self.workflow.config.GLOBAL_WORKGROUP_NAME:
+            self.retain_retired_group_records(group)
+            self.workflow.workgroups.workgroups_by_name.pop(group.workgroup_name, None)
         if self.pending_team_revision is None:
             self.pending_team_revision = self.workflow.task.current_task
         self.workflow.save_checkpoint()
@@ -2219,16 +2227,36 @@ class ExperimentSubflow:
         )
         return report
 
+    def ensure_experimenter_workgroup(self, workgroup_name: str) -> Workgroup:
+        """Return or register the shared `Workgroup` hosting `Experimenter` members."""
+        if workgroup_name in self.workflow.workgroups:
+            return self.workflow.workgroups[workgroup_name]
+        group = Workgroup(workgroup_name, fork_source=self.experimenter_fork_sources)
+        self.workflow.workgroups.workgroups_by_name[workgroup_name] = group
+        return group
+
+    def retain_retired_group_records(self, group: Workgroup) -> None:
+        """Merge `group.retired_records` into `global_workgroup` before removing an empty group."""
+        for name, paths in group.retired_records.items():
+            if paths:
+                prior = self.workflow.workgroups.global_workgroup.retired_records.get(name, ())
+                self.workflow.workgroups.global_workgroup.retired_records[name] = tuple(
+                    dict.fromkeys((*prior, *paths))
+                )
+
     async def start_experimenter(self) -> ExperimenterAgent | None:
-        """Launch one `ExperimenterAgent` workgroup, seeding per-harness `ForkSnapshot`s on first start."""
-        workgroup_name: str | None = None
-        saved_names: dict[str, str] | None = None
+        """Launch one `ExperimenterAgent` in `experiments`, seeding per-harness `ForkSnapshot`s."""
+        active_identities = {
+            (member.workgroup.workgroup_name, member.agent_name) for member in self.members
+        }
+        target_group_name = EXPERIMENTS_WORKGROUP_NAME
+        saved_member_name: str | None = None
         claimed_saved: ExperimenterGroupCheckpoint | None = None
         while self.saved_experimenter_groups:
             saved = self.saved_experimenter_groups.popleft()
-            if saved.workgroup_name not in self.workflow.workgroups:
-                workgroup_name = saved.workgroup_name
-                saved_names = {ExperimenterAgent.role_name: saved.experimenter_name}
+            if (saved.workgroup_name, saved.experimenter_name) not in active_identities:
+                target_group_name = saved.workgroup_name
+                saved_member_name = saved.experimenter_name
                 claimed_saved = saved
                 break
         created_group: Workgroup | None = None
@@ -2238,14 +2266,16 @@ class ExperimentSubflow:
 
         async def create_and_seed() -> ExperimenterAgent | None:
             nonlocal created_group, persisted_member_name
-            group = created_group = await self.workflow.workgroups.create(
-                workspace_id=self.workspace_id,
-                workgroup_name=workgroup_name,
-                agents=(ExperimenterAgent,),
+            group = created_group = self.ensure_experimenter_workgroup(target_group_name)
+            member = await self.workflow.agent_scheduler.create_agent(
+                agent_class=ExperimenterAgent,
+                workgroup=group,
                 fork_source=self.experimenter_fork_sources,
-                saved_agent_names=saved_names,
+                workflow=self.workflow,
+                workspace_id=self.workspace_id,
+                is_entry_agent=False,
+                saved_agent_name=saved_member_name,
             )
-            member = group.member(ExperimenterAgent)
             if member.agent_runtime.has_saved_conversation():
                 persisted_member_name = member.agent_name
             harness_name = member.agent_runtime.harness_name
@@ -2253,13 +2283,13 @@ class ExperimentSubflow:
                 try:
                     if member.needs_seed_study:
                         if self.workflow.task.should_stop:
-                            await group.close_members()
+                            await group.discard_member(member)
                             return None
                         await member.study_framework(self.workflow.task.current_revision_file)
                         member.agent_runtime.mark_seed_study_completed()
                         member.needs_seed_study = False
                     if self.workflow.task.should_stop:
-                        await group.close_members()
+                        await group.discard_member(member)
                         return None
                     if harness_name not in self.experimenter_fork_sources:
                         self.experimenter_fork_sources[harness_name] = (
@@ -2270,8 +2300,9 @@ class ExperimentSubflow:
                     if extract_quota_errors(error):
                         nonlocal failed_by_quota
                         failed_by_quota = True
-                        group.saved_agent_names.pop(ExperimenterAgent.role_name, None)
-                    await group.close_members()
+                        if group.saved_agent_names.get(ExperimenterAgent.role_name) == member.agent_name:
+                            group.saved_agent_names.pop(ExperimenterAgent.role_name, None)
+                    await group.discard_member(member)
                     raise
             return member
 
@@ -2295,29 +2326,31 @@ class ExperimentSubflow:
             if self.starting_group is launch:
                 self.starting_group = None
             if not succeeded:
-                if created_group is not None and not created_group.agents:
-                    for name, paths in created_group.retired_records.items():
-                        if paths:
-                            prior = self.workflow.workgroups.global_workgroup.retired_records.get(
-                                name, ()
-                            )
-                            self.workflow.workgroups.global_workgroup.retired_records[name] = tuple(
-                                dict.fromkeys((*prior, *paths))
-                            )
+                if (
+                    created_group is not None
+                    and not created_group.agents
+                    and created_group.workgroup_name != self.workflow.config.GLOBAL_WORKGROUP_NAME
+                ):
+                    self.retain_retired_group_records(created_group)
                     self.workflow.workgroups.workgroups_by_name.pop(
                         created_group.workgroup_name, None
                     )
+                live_names = (
+                    {agent.agent_name for agent in created_group.agents}
+                    if created_group is not None
+                    else set()
+                )
                 if (
                     not failed_by_quota
                     and claimed_saved is not None
-                    and claimed_saved.workgroup_name not in self.workflow.workgroups
+                    and claimed_saved.experimenter_name not in live_names
                 ):
                     self.saved_experimenter_groups.appendleft(claimed_saved)
                 elif (
                     not failed_by_quota
                     and created_group is not None
                     and persisted_member_name is not None
-                    and created_group.workgroup_name not in self.workflow.workgroups
+                    and persisted_member_name not in live_names
                 ):
                     self.saved_experimenter_groups.appendleft(
                         ExperimenterGroupCheckpoint(

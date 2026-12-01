@@ -177,6 +177,11 @@ fn session_root_dir() -> PathBuf {
 
 pub fn data_dir_for(name: Option<&str>) -> PathBuf {
     let base_dir = session_root_dir();
+    if crate::build_info::FORE_RSI_VERSION.is_some() {
+        return base_dir
+            .join("sessions")
+            .join(name.unwrap_or(DEFAULT_SESSION_NAME));
+    }
     match name {
         Some(name) => base_dir.join("sessions").join(name),
         None => base_dir,
@@ -202,7 +207,12 @@ pub fn client_socket_path_for(name: Option<&str>) -> PathBuf {
 }
 
 pub fn list_sessions() -> std::io::Result<Vec<SessionInfo>> {
-    let mut sessions = vec![session_info(None)];
+    let fore_rsi = crate::build_info::FORE_RSI_VERSION.is_some();
+    let mut sessions = if fore_rsi {
+        Vec::new()
+    } else {
+        vec![session_info(None)]
+    };
     let sessions_dir = session_root_dir().join("sessions");
     let entries = match std::fs::read_dir(&sessions_dir) {
         Ok(entries) => entries,
@@ -219,12 +229,18 @@ pub fn list_sessions() -> std::io::Result<Vec<SessionInfo>> {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        if name != DEFAULT_SESSION_NAME && validate_name(&name).is_ok() {
+        if (fore_rsi || name != DEFAULT_SESSION_NAME) && validate_name(&name).is_ok() {
             names.push(name);
         }
     }
     names.sort();
-    sessions.extend(names.iter().map(|name| session_info(Some(name))));
+    sessions.extend(names.iter().map(|name| {
+        if name == DEFAULT_SESSION_NAME {
+            session_info(None)
+        } else {
+            session_info(Some(name))
+        }
+    }));
     Ok(sessions)
 }
 
@@ -321,12 +337,14 @@ fn stop_socket_with_timeout(
 }
 
 pub fn delete_session(name: &str) -> Result<SessionInfo, String> {
-    if name == DEFAULT_SESSION_NAME {
+    let fore_rsi = crate::build_info::FORE_RSI_VERSION.is_some();
+    if !fore_rsi && name == DEFAULT_SESSION_NAME {
         return Err("deleting the default session is not supported".to_string());
     }
     validate_name(name)?;
+    let info_target = (name != DEFAULT_SESSION_NAME).then_some(name);
     let Some(dir) = exact_session_dir_for_delete(name)? else {
-        return Ok(session_info(Some(name)));
+        return Ok(session_info(info_target));
     };
     let socket_path = dir.join("herdr.sock");
     if is_running_at(&socket_path) {
@@ -334,7 +352,7 @@ pub fn delete_session(name: &str) -> Result<SessionInfo, String> {
             "session {name} is running; stop it before deleting"
         ));
     }
-    let info = session_info(Some(name));
+    let info = session_info(info_target);
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => Ok(info),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(info),

@@ -12,8 +12,8 @@
 ForeRSI 将多个 Agent 组织为分工协作的 Agent Team，面向需要多轮探索与实验验证的复杂任务，在三个层次上持续推进改进：
 
 - 任务层：团队按照 Workflow（工作流）协同解决具体问题——并行尝试不同思路、动手实现并运行真实实验，用实测结果决定取舍并推进下一轮迭代；过程中由独立审查角色与 Watchdog 持续把关提醒，人类也可随时介入沟通，逐步积累行之有效的方案与领域经验。
-- 工作流层：团队遵循的 Workflow 本身也是可演进的代码与知识。针对多次任务运行中反复出现的共性短板，人类与 Agent 共同改进工作流设计，在真实任务上验证确实带来了更好的效果、更高的效率或更低的成本后，整理为清晰简洁的实现并经人工确认合入仓库复用。
-- 基础设施层：当工作流的演进对底层提出新要求时，人类与 Agent 进一步协同完善 ForeRSI 的底层基础设施，支撑上层构建更丰富的团队协作方式。
+- 工作流层：团队遵循的 Workflow 本身也是可演进的代码与知识。针对多次任务运行中反复出现的共性短板，在工作流层编写候选 Workflow 并在同一任务上实测验证，确认带来更好的效果、更高的效率或更低的成本后沉淀至仓库复用。
+- 基础设施层：当工作流中验证有效的通用能力需要下沉，或上层演进对底层提出新要求时，人类与 Agent 在基础设施层扩展底层模块、完成再工程化与人类确认，持续夯实 ForeRSI 底座并支撑更丰富的协作方式。
 
 ## 快速开始
 
@@ -111,15 +111,23 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### 启动任务
 
-在交互式终端中进入目标项目目录，指定会话名称并传入 Markdown 任务文件即可启动。例如在 ForeRSI 根目录使用内置 `inference` 推理工作流运行 [SGLang 吞吐优化任务](tasks/inference-optimization/sglang-throughput_zh.md)：
+在交互式终端中进入目标项目目录，指定会话名称并传入工作流、后端、模型与 Markdown 任务文件即可启动。例如在 ForeRSI 根目录使用内置 `inference` 推理工作流运行 [SGLang 吞吐优化任务](tasks/inference-optimization/sglang-throughput_zh.md)：
 
 ```bash
 fore-rsi --session sglang-throughput \
   --workflow inference \
+  --harness pi \
+  --model gpt-5.4 \
   --task tasks/inference-optimization/sglang-throughput_zh.md
 ```
 
-创建新会话前，若所选 harness（默认为 `pi`，也可通过 `--harness` 选择 `codex`、`claude` 或 `antigravity`）尚未安装，ForeRSI 会自动调用官方安装器，检查登录与 API 凭据状态，并在终端内引导完成原生登录，随后自动启动 Agent Team。通用研发与探索任务省略 `--workflow` 即可使用默认的 `default` 工作流。
+常用启动参数均可按需调整或省略以使用默认值：
+
+- `--workflow`：工作流名称，推理优化使用 `inference`，通用研发与探索任务省略即使用默认的 `default`。
+- `--harness`：原生 Agent CLI 后端，默认为 `pi`，也可选择 `codex`、`claude` 或 `agy`。
+- `--model`（及可选 `--effort`）：入口 Coordinator 使用的模型（如 `gpt-5.4`、`claude-opus-4-6`、`gemini-4-neon`；省略时使用所选后端的默认模型）与推理强度（如 `high`）。
+
+创建新会话前，若所选后端尚未安装，ForeRSI 会自动调用官方安装器，检查登录与 API 凭据状态，并在终端内引导完成原生登录，随后自动启动 Agent Team。
 
 如果不传 `--task`，可以直接在对话中描述任务：
 
@@ -129,9 +137,9 @@ fore-rsi --session my-task
 
 该命令会新建会话并打开入口对话窗格，你可以在聊天中直接说明目标、约束条件与评测命令。任务模板、多 harness 与模型混搭以及运行期调整方法见[用户指南](docs/guide_zh.md)。
 
-### 脱离终端与查看进展
+### 后台运行与查看进展
 
-希望让任务留在后台继续运行并返回当前 Shell 时，先按 `Ctrl+B`，松开后再按 `q`。在运行中的会话内连按两次 `Ctrl+C`（已结束的会话按一次 `Ctrl+C`）会停止整个会话，并保留已记录的数据。
+希望让任务留在后台继续运行并返回当前 Shell 时，可点击侧边栏左下角的 `后台运行`，或先按 `Ctrl+B` 松开后再按 `q`。在运行中的会话内连按两次 `Ctrl+C`（已结束的会话按一次 `Ctrl+C`）会停止整个会话，并保留已记录的数据。
 
 在 Shell 中查看会话状态或重新打开工作区：
 
@@ -160,7 +168,7 @@ fore-rsi delete --session sglang-throughput
 ## 工作机制
 
 <p align="center">
-  <img src="docs/assets/improvement-loop_zh.png" alt="任务层中 Agent Team 按 Workflow 并行探索方案、执行工作并运行实验，由 Watchdog 持续监督提醒；工作流层演进 Workflow 并沉淀入库；基础设施层由人类与 Agent 共同演进 ForeRSI 基础设施。" width="720">
+  <img src="docs/assets/improvement-loop_zh.png" alt="任务层中 Agent Team 按 Workflow 并行探索方案、执行工作并运行实验，由 Watchdog 持续监督提醒；工作流层编写候选 Workflow 并同任务实测验证后沉淀入库；基础设施层由人类与 Agent 扩展底层模块并完成再工程化与人类确认。" width="720">
 </p>
 
 无论在任务执行还是工作流迭代中，ForeRSI 都围绕三个实际标准来衡量好坏：
@@ -192,12 +200,14 @@ fore-rsi delete --session sglang-throughput
 复杂任务单次运行时间长、实验开销大，不同轮次的探索路径也会有随机差异。如果只跑了一次就急着改流程、加限制，很容易把偶然情况当成普遍规律，反而让团队束手束脚。因此，单次运行中的偏差交由团队内的 Checker 与 Watchdog 当场提醒纠正；只有多次运行反复出现的共性问题，才会在工作流层改进 Workflow：
 
 1. 编写候选 Workflow：每次只针对一个明确的共性问题做改动；跨领域通用的改进放入默认工作流，只适用于特定技术栈的做法与经验则放入对应的专用工作流，保持通用流程简洁。
-2. 同任务实测验证：在相同任务和约束条件下对比改进前后的最终效果、收敛速度与资源花费；如果前期就出现明显退步则及时停下，没有实际收益或只是把流程变复杂的改动直接舍弃。
-3. 再工程化与人类确认：去掉试验阶段的临时拼凑代码，把验证有效的工作流和经验知识整理得清晰好维护，经人类确认后合入仓库供后续任务复用。
+2. 同任务实测验证：在相同任务和约束条件下对比改进前后的最终效果、收敛速度与资源花费；前期出现明显退步则及时停下，没有实际收益或只是把流程变复杂的改动直接舍弃，验证确有提升后沉淀至仓库供后续任务复用。
 
 ### 基础设施层：演进底层基础设施
 
-当工作流的演进需要底层提供新的能力时，人类与 Agent 会一起改进 ForeRSI 的基础设施——例如完善多 Agent 调度、跨工具协作、工作区管理与知识存储等基础模块，经验证后合入主干，让上层工作流能够表达更丰富的协作方式。
+当工作流演进沉淀出跨工作流通用的机制，或需要底层提供新的能力支撑时，演进进入基础设施层，由人类与 Agent 共同改进 ForeRSI 自身：
+
+1. 扩展底层模块：围绕多 Agent 调度、跨工具协作、工作区管理与知识存储等底层职责补齐通用基础能力，避免在各个工作流里重复造轮子。
+2. 再工程化与人类确认：去掉探索试验阶段的临时拼凑代码，将验证有效的机制收敛为清晰好维护的工程实现，经人类确认后合入主干，向上扩展并简化工作流设计。
 
 ## 内置与自定义工作流
 
@@ -209,7 +219,7 @@ ForeRSI 内置通用工作流（`default`）与面向特定模型、硬件及负
 
 | 文档 | 内容说明 |
 | --- | --- |
-| [用户指南](docs/guide_zh.md) | 任务编写规范、可选 harness（`pi`、`codex`、`claude`、`antigravity`）、运行中调整团队、查看 `Work progress` 与 `report.md` |
+| [用户指南](docs/guide_zh.md) | 任务编写规范、可选 harness（`pi`、`codex`、`claude`、`agy`）、运行中调整团队、查看 `Work progress` 与 `report.md` |
 | [CLI 参考](docs/cli_zh.md) | 命令语法、`list` 状态说明、启动与日志选项、退出状态码及会话目录结构 |
 | [自定义工作流](docs/workflows_zh.md) | 编写与注册自定义 RSI 工作流、角色定义、调度子流程与 MCP 工具 |
 | [示例任务](tasks/README_zh.md) | 可直接通过 `--task` 启动的推理优化任务示例 |

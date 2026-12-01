@@ -184,11 +184,13 @@ class MemberUsage:
         )
         raw_usage = raw.get("usage")
         usage = TokenUsage.from_dict(raw_usage) if isinstance(raw_usage, Mapping) else TokenUsage()
+        raw_harness = str(raw.get("harness") or "").strip()
+        harness = {"antigravity": "agy", "claude_code": "claude"}.get(raw_harness, raw_harness)
         return cls(
             workgroup=str(raw.get("workgroup") or ""),
             agent=str(raw.get("agent") or ""),
             role=str(raw.get("role") or ""),
-            harness=str(raw.get("harness") or ""),
+            harness=harness,
             models=models,
             usage=usage,
             by_model=parse_usage_map(raw.get("by_model")),
@@ -775,28 +777,39 @@ def collect_agy_members(
         if not conv_id:
             continue
 
+        seed_file = entry.with_suffix(".seed-id")
+        seed_conv_id = (
+            seed_file.read_text(encoding="utf-8", errors="replace").strip()
+            if seed_file.is_file()
+            else ""
+        )
         role = infer_role_name(agent, role_lookup)
-        is_seed_origin = wg_rank <= 2 and role not in claimed_seed_roles
+        is_seed_origin = (bool(seed_conv_id) or wg_rank <= 3) and role not in claimed_seed_roles
         if is_seed_origin:
             claimed_seed_roles.add(role)
 
         acp_cost_usd = read_acp_usd_cost(entry.with_suffix(".cost.json"))
-        tp = find_agy_transcript(conv_id)
-        if tp is None and acp_cost_usd is None:
+        transcript_paths = [
+            tp
+            for cid in dict.fromkeys((seed_conv_id, conv_id))
+            if cid and (tp := find_agy_transcript(cid)) is not None
+        ]
+        if not transcript_paths and acp_cost_usd is None:
             continue
 
-        acc = MemberAccumulator(workgroup, agent, role, "antigravity")
-        if tp is not None:
+        acc = MemberAccumulator(workgroup, agent, role, "agy")
+        if transcript_paths:
             steps: dict[tuple[object, object], dict[str, object]] = {}
-            for idx, record in enumerate(iter_jsonl_dicts(tp)):
-                if record.get("type") != "PLANNER_RESPONSE":
-                    continue
-                step_key = (record.get("step_index", idx), record.get("created_at", idx))
-                if step_key in claimed_steps:
-                    continue
-                if not is_seed_origin and step_key in seed_steps:
-                    continue
-                steps[step_key] = record
+            for tp in transcript_paths:
+                for idx, record in enumerate(iter_jsonl_dicts(tp)):
+                    if record.get("type") != "PLANNER_RESPONSE":
+                        continue
+                    step_key = (record.get("step_index", idx), record.get("created_at", idx))
+                    if step_key in claimed_steps:
+                        continue
+                    if not is_seed_origin and step_key in seed_steps:
+                        continue
+                    steps[step_key] = record
             claimed_steps.update(steps.keys())
             for record in steps.values():
                 model_str = str(record["model"]) if isinstance(record.get("model"), str) else None
@@ -980,13 +993,15 @@ JSONL_USAGE_CACHE: OrderedDict[Path, tuple[int, int, list[dict[str, object]]]] =
 
 
 def agy_workgroup_rank(workgroup_name: str) -> int:
-    """Order `global` (`0`), `watchdog` (`1`), `workgroup-1` (`2`), then later workgroups."""
+    """Order `global` (`0`), `watchdog` (`1`), `experiments` (`2`), then `workgroup-N` (`2 + N`)."""
     if workgroup_name == WorkflowConfig.GLOBAL_WORKGROUP_NAME:
         return 0
     if workgroup_name == "watchdog":
         return 1
+    if workgroup_name == "experiments":
+        return 2
     if match := re.fullmatch(r"workgroup-(\d+)", workgroup_name):
-        return 1 + int(match[1])
+        return 2 + int(match[1])
     return 999_999
 
 
