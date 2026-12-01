@@ -251,30 +251,28 @@ pub(in crate::client::shell) fn resumable_session_dir(
     })
 }
 
-/// Atomically write `<session_dir>/runtime/workflow/resume.request` when `▶ Resume` is clicked.
+/// Atomically write `<session_dir>/runtime/.resume-request` when `▶ Resume` is clicked.
 pub(in crate::client::shell) fn request_workflow_resume(session_dir: &str) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    let workflow_dir = std::path::Path::new(session_dir)
-        .join("runtime")
-        .join("workflow");
+    let runtime_dir = std::path::Path::new(session_dir).join("runtime");
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
-        builder.create(&workflow_dir)?;
+        builder.create(&runtime_dir)?;
     }
     #[cfg(not(unix))]
     {
-        std::fs::create_dir_all(&workflow_dir)?;
+        std::fs::create_dir_all(&runtime_dir)?;
     }
     let sequence = NEXT_UI_LANGUAGE_TEMP.fetch_add(1, Ordering::Relaxed);
-    let temp_path = workflow_dir.join(format!(
-        ".resume.request.tmp-{}-{sequence}",
+    let temp_path = runtime_dir.join(format!(
+        ".resume-request.tmp-{}-{sequence}",
         std::process::id()
     ));
-    let target_path = workflow_dir.join("resume.request");
+    let target_path = runtime_dir.join(".resume-request");
     let write_result = (|| -> std::io::Result<()> {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);

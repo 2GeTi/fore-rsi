@@ -204,7 +204,7 @@ class ExplorationGraph(ScrollableContainer):
         self.selected = selected
         selected_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
         selected_report = selected if isinstance(selected, Path) else None
-        positions, edges, heights, visible_parents, depths, edge_lineages = layout(items, hidden)
+        positions, edges, heights, _, _, edge_lineages = layout(items, hidden)
 
         incoming: dict[str, list[object]] = defaultdict(list)
         for source, target in edges:
@@ -338,9 +338,7 @@ class ExplorationGraph(ScrollableContainer):
             )
             muted = status == "retired"
             glyph = STATUS_GLYPHS.get(status, "◦") if status is not None else "◦"
-            lineage_tag, lineage_style = self.lineage_badge(
-                key, visible_parents.get(key, ()), depths
-            )
+            lineage_tag, lineage_style = self.lineage_badge(key)
             footer_text, footer_style = self.card_footer(item, status)
             card = RenderedCard(
                 node=item,
@@ -682,29 +680,11 @@ class ExplorationGraph(ScrollableContainer):
         )
         self.canvas_surface.update(drawing, layout=layout_changed)
 
-    def lineage_badge(
-        self,
-        key: str,
-        parents: Sequence[str],
-        depths: dict[object, int],
-    ) -> tuple[str, str]:
-        """Return `(badge_text, style)` distinguishing adjacent (`←`), skip-level (`⇐`), and merge (`⊕`)."""
+    def lineage_badge(self, key: str) -> tuple[str, str]:
+        """Return `(badge_text, style)` showing `Baseline` on `#0` without repeating parent arrows."""
         if key == BASELINE_ID:
             return (self.app.tr("Baseline"), "dim")
-        if not parents:
-            return ("", "dim")
-        child_depth = depths.get(key, 0)
-        if len(parents) >= 2:
-            joined = (
-                "+".join(f"#{parent}" for parent in parents)
-                if len(parents) == 2
-                else f"#{parents[0]}+#{parents[1]}+{len(parents) - 2}"
-            )
-            return (f"⊕ {joined}", COLOR_LAVENDER)
-        parent = parents[0]
-        if child_depth > depths.get(parent, 0) + 1:
-            return (f"⇐ #{parent}", COLOR_SKY)
-        return (f"← #{parent}", "dim")
+        return ("", "dim")
 
     def card_footer(
         self,

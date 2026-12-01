@@ -1510,13 +1510,8 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             modifiers: KeyModifiers::empty(),
         })]);
         assert_eq!(
-            std::fs::read_to_string(
-                resume_session_dir
-                    .join("runtime")
-                    .join("workflow")
-                    .join("resume.request")
-            )
-            .expect("written resume request"),
+            std::fs::read_to_string(resume_session_dir.join("runtime").join(".resume-request"))
+                .expect("written resume request"),
             "resume\n"
         );
         let resuming_frame = state

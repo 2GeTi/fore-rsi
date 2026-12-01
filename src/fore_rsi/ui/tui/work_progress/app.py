@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Literal
 
 from loguru import logger
 from rich.style import Style
@@ -17,7 +18,7 @@ from rich.theme import Theme
 from textual import events, on
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
-from textual.widgets import Button, Static, Tab
+from textual.widgets import Button, Static, Tab, Tabs
 
 from fore_rsi.agent_runtimes.usage import (
     SessionUsageSummary,
@@ -60,6 +61,11 @@ from fore_rsi.workflow_runtimes.task import TASK_DIR_NAME, TaskStop, read_task_s
 from fore_rsi.workflow_runtimes.watchdog_reports import WatchdogReports
 from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
 
+from .agent_team_graph import (
+    AgentTeamGraph,
+    AgentTeamSnapshot,
+    build_agent_team_snapshot,
+)
 from .details import SESSION_TABS, ProgressDetails
 from .exploration_graph import ExplorationGraph, GraphNode, nodes_equal
 from .i18n import (
@@ -95,10 +101,10 @@ MARKDOWN_CONSOLE_THEME = Theme(
 
 
 class WorkProgressApp(App[None], inherit_bindings=False):
-    """Render the upper exploration/Watchdog graph and lower session/node detail tabs.
+    """Render the upper exploration/team graph and lower session/node detail tabs.
 
     Launched inside the `Work progress` terminal pane by `work_progress_runner.run_embedded_page()`.
-    Opens `ExplorationPool` in read-only SQLite mode, polls incremental updates every 3 seconds via
+    Opens `ExplorationPool` in read-only SQLite mode, polls incremental updates every 1 second via
     `refresh_items()`, displays a right-aligned live cost/usage badge in `#masthead`, syncs the
     shared UI language preference (`~/.config/fore-rsi/ui-language`) toggled from the terminal
     sidebar, and forwards mouse text selections to the system clipboard.
@@ -146,6 +152,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     #toggle-details:hover { color: #2f6fed; }
     #progress-panels { height: 1fr; }
     #graphs { height: 1fr; padding: 0 2; }
+    #graph-bar { height: 2; }
+    #graph-tabs { height: 2; width: 1fr; }
     #details { height: 1fr; }
     #empty { height: 1fr; content-align: center middle; color: $text-muted; }
     #panel-divider { height: 1; }
@@ -158,12 +166,13 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     .detail-pane { height: 1fr; padding: 1 2; }
     Tab { height: 1; padding: 0 1; background: $background; }
     Tab:hover { color: #2f6fed; background: $background; }
-    Tab.-active, #detail-tabs:focus .-active {
+    Tab.-active, #detail-tabs:focus .-active, #graph-tabs:focus .-active {
         color: #2f6fed;
         background: $background;
         text-style: bold;
     }
-    #detail-tabs .underline--bar, #detail-tabs:focus .underline--bar {
+    #detail-tabs .underline--bar, #detail-tabs:focus .underline--bar,
+    #graph-tabs .underline--bar, #graph-tabs:focus .underline--bar {
         color: #2f6fed;
         background: $background;
     }
@@ -179,6 +188,19 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.session_directory = session_directory.resolve()
         self.task_report_path = self.session_directory / "report.md"
         self.task_dir = self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
+        self.checkpoint_path = (
+            self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
+        )
+        self.agent_states_path = (
+            self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+        )
+        self.checkpoint_sig: tuple[int, int] | None = None
+        self.team_state_sig: tuple[tuple[int, int] | None, tuple[int, int] | None, int] | None = None
+        self.selecting_direction_groups: tuple[tuple[str, str], ...] = ()
+        self.team_snapshot = AgentTeamSnapshot()
+        self.active_graph_mode: Literal["lineage", "team"] = "lineage"
+        self.user_selected_graph_tab = False
+        self.graph_tabs_ready = False
         self.usage_path = usage_record_path(self.session_directory)
         self.entry_archive_path = (
             Path(sys.argv[0]).resolve()
@@ -236,8 +258,19 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             yield cost_badge
         with ProgressPanels(id="progress-panels"):
             with Vertical(id="graphs"):
+                with Horizontal(id="graph-bar"):
+                    graph_tabs = Tabs(
+                        Tab(self.tr("Lineage"), id="lineage-graph-tab"),
+                        Tab(self.tr("Agent team"), id="team-graph-tab"),
+                        id="graph-tabs",
+                    )
+                    graph_tabs.can_focus = False
+                    yield graph_tabs
                 yield Static(self.tr("No explorations to display"), id="empty")
                 yield ExplorationGraph()
+                team_graph = AgentTeamGraph()
+                team_graph.display = False
+                yield team_graph
             with Horizontal(id="panel-divider"):
                 yield ProgressDivider()
                 toggle_btn = Button("─▼─", id="toggle-details")
@@ -249,14 +282,20 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     async def on_mount(self) -> None:
         """Load the initial session snapshot, focus the graph, and start state/language timers."""
         self.graph = self.query_one(ExplorationGraph)
+        self.team_graph = self.query_one(AgentTeamGraph)
         self.details = self.query_one(ProgressDetails)
         await self.refresh_items()
         if self.graph.display:
             self.graph.focus()
-        self.set_interval(3, self.refresh_items)
+        self.set_interval(1.0, self.refresh_items)
         self.set_interval(1.0, self.sync_language)
         self.set_interval(0.5, self.watch_sidebar_resume_request)
+        self.call_after_refresh(self.mark_graph_tabs_ready)
         self.call_after_refresh(self.apply_split)
+
+    def mark_graph_tabs_ready(self) -> None:
+        """Enable user click tracking on `#graph-tabs` once Textual's initial mount settles."""
+        self.graph_tabs_ready = True
 
     async def on_unmount(self) -> None:
         """Close the read-only SQLite `PRAGMA data_version` change generator after any in-flight poll."""
@@ -329,6 +368,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             usage,
             knowledge_entries,
             meta_knowledge_entries,
+            selecting_groups,
         ) = await asyncio.gather(
             asyncio.to_thread(self.watchdog_reports.list),
             asyncio.to_thread(self.read_task_goal),
@@ -338,18 +378,22 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             asyncio.to_thread(collect_session_usage, self.session_directory, items=self.items),
             asyncio.to_thread(self.knowledge_base.list_session, KNOWLEDGE_KIND),
             asyncio.to_thread(self.knowledge_base.list_session, META_KNOWLEDGE_KIND),
+            asyncio.to_thread(self.read_selecting_direction_groups),
         )
         state = (
             None
             if workflow is None
             else WorkflowState(str(workflow.get("state", WorkflowState.UNKNOWN)))
         )
+        if state not in (None, WorkflowState.RUNNING) or task_stop is not None:
+            selecting_groups = ()
         standby_live = bool(workflow.get("standby_live")) if workflow is not None else False
         stop_reason = (
             str(workflow["stop_reason"])
             if workflow is not None and workflow.get("stop_reason")
             else None
         )
+        team_snapshot = await asyncio.to_thread(self.read_team_snapshot, len(paths))
         if (
             task_goal,
             task_stop,
@@ -364,6 +408,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             round(usage.active_seconds or 0.0),
             knowledge_entries,
             meta_knowledge_entries,
+            selecting_groups,
+            team_snapshot,
         ) != (
             self.task_goal,
             self.task_stop,
@@ -378,6 +424,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             round(self.usage_summary.active_seconds or 0.0),
             self.knowledge_entries,
             self.meta_knowledge_entries,
+            self.selecting_direction_groups,
+            self.team_snapshot,
         ):
             (
                 self.task_goal,
@@ -390,6 +438,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 self.usage_summary,
                 self.knowledge_entries,
                 self.meta_knowledge_entries,
+                self.selecting_direction_groups,
+                self.team_snapshot,
             ) = (
                 task_goal,
                 task_stop,
@@ -401,6 +451,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 usage,
                 knowledge_entries,
                 meta_knowledge_entries,
+                selecting_groups,
+                team_snapshot,
             )
             changed = True
         else:
@@ -411,6 +463,55 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         await self.sync_sidebar_resume_metadata()
         if self.details_visible:
             await self.details.refresh_file()
+
+    def read_selecting_direction_groups(self) -> tuple[tuple[str, str], ...]:
+        """Read workgroups actively in `select_direction` before registering their `#ID` node."""
+        sig = file_stat_signature(self.checkpoint_path)
+        if sig is None:
+            self.checkpoint_sig = None
+            return ()
+        if sig == self.checkpoint_sig:
+            return self.selecting_direction_groups
+        try:
+            payload = json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return self.selecting_direction_groups
+        self.checkpoint_sig = sig
+        raw_groups = payload.get("exploration_groups")
+        if not isinstance(raw_groups, list):
+            return ()
+        active: list[tuple[str, str]] = []
+        for entry in raw_groups:
+            if isinstance(entry, dict) and entry.get("stage") == "select_direction":
+                wg = str(entry.get("workgroup_name") or "").strip()
+                ex = str(entry.get("explorer_name") or "").strip()
+                if wg:
+                    active.append((wg, ex))
+        return tuple(active)
+
+    def read_team_snapshot(self, watchdog_count: int) -> AgentTeamSnapshot:
+        """Read `runtime/agent_states.json` + `checkpoint.json` into `AgentTeamSnapshot`."""
+        states_sig = file_stat_signature(self.agent_states_path)
+        ckpt_sig = file_stat_signature(self.checkpoint_path)
+        combined_sig = (states_sig, ckpt_sig, watchdog_count)
+        if combined_sig == self.team_state_sig:
+            return self.team_snapshot
+        raw_states = None
+        if states_sig is not None:
+            try:
+                raw_states = json.loads(self.agent_states_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                raw_states = None
+        raw_ckpt = None
+        if ckpt_sig is not None:
+            try:
+                raw_ckpt = json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                raw_ckpt = None
+        self.team_state_sig = combined_sig
+        return build_agent_team_snapshot(
+            raw_states, raw_ckpt, watchdog_review_count=watchdog_count
+        )
 
     def read_task_goal(self) -> str:
         """Read the latest accepted task goal from `runtime/task/revision_<N>.json` or `report.md`."""
@@ -465,15 +566,74 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             self.details.reset_node_state()
         self.selected = selection
         has_graph_nodes = bool(visible or self.report_paths)
-        self.graph.display = has_graph_nodes
-        empty = self.query_one("#empty", Static)
-        empty.display = not has_graph_nodes
-        if not has_graph_nodes:
-            empty.update(self.empty_message())
+        has_team_nodes = bool(
+            self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
+        )
+        if not self.user_selected_graph_tab:
+            self.active_graph_mode = (
+                "team" if (not has_graph_nodes and has_team_nodes) else "lineage"
+            )
+        target_graph_tab = (
+            "team-graph-tab" if self.active_graph_mode == "team" else "lineage-graph-tab"
+        )
+        graph_tabs = self.query_one("#graph-tabs", Tabs)
+        if graph_tabs.active != target_graph_tab:
+            with graph_tabs.prevent(Tabs.TabActivated):
+                graph_tabs.active = target_graph_tab
+
         self.graph.show_items(self.items, selection, hidden, self.report_paths)
+        self.team_graph.show_team(self.team_snapshot, live=self.show_live_progress)
+        self.sync_upper_graph_visibility(has_graph_nodes=has_graph_nodes, has_team_nodes=has_team_nodes)
         self.details.sync_tabs_for_selection(node_clicked=node_clicked)
         self.apply_split()
         self.details.show_selection()
+
+    def sync_upper_graph_visibility(
+        self,
+        *,
+        has_graph_nodes: bool,
+        has_team_nodes: bool,
+    ) -> None:
+        """Toggle visibility and animations between `ExplorationGraph`, `AgentTeamGraph`, and `#empty`."""
+        empty = self.query_one("#empty", Static)
+        if self.active_graph_mode == "team":
+            self.graph.display = False
+            self.team_graph.display = has_team_nodes
+            empty.display = not has_team_nodes
+            if not has_team_nodes:
+                empty.update(self.empty_message())
+        else:
+            self.team_graph.display = False
+            self.graph.display = has_graph_nodes
+            empty.display = not has_graph_nodes
+            if not has_graph_nodes:
+                empty.update(self.empty_message())
+        self.graph.sync_animation_timer()
+        self.team_graph.sync_animation_timer()
+
+    @on(Tabs.TabActivated, "#graph-tabs")
+    def on_graph_tab_activated(self, event: Tabs.TabActivated) -> None:
+        """Switch upper canvas between `Lineage` and `Agent team` when `#graph-tabs` is clicked."""
+        event.stop()
+        if not self.graph_tabs_ready or event.tab.id is None:
+            return
+        self.user_selected_graph_tab = True
+        self.active_graph_mode = "team" if event.tab.id == "team-graph-tab" else "lineage"
+        hidden = {
+            item.exploration_id
+            for item in self.items
+            if self.display_status(item) == self.hidden_status
+        }
+        has_graph_nodes = bool(
+            any(item.exploration_id not in hidden for item in self.items) or self.report_paths
+        )
+        has_team_nodes = bool(
+            self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
+        )
+        self.sync_upper_graph_visibility(
+            has_graph_nodes=has_graph_nodes, has_team_nodes=has_team_nodes
+        )
+        self.apply_split()
 
     async def select_node(self, selection: GraphNode) -> None:
         """Select a graph node in O(1) without recomputing DAG layout or recomposing footer keys."""
@@ -568,6 +728,10 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             return
         if self.display_status(target) == self.hidden_status:
             self.hidden_status = None
+            self.redraw(target, node_clicked=True)
+        if target.exploration_id is not None and self.active_graph_mode != "lineage":
+            self.user_selected_graph_tab = True
+            self.active_graph_mode = "lineage"
             self.redraw(target, node_clicked=True)
         self.details.node_tab = target_tab
         await self.select_node(target)
@@ -664,6 +828,12 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 current = WorkflowRunner.read_workflow_session(self.session_directory)
                 if current is not None and current.get("state") == WorkflowState.RUNNING.value:
                     self.set_timer(0.1, self.refresh_items)
+                    return
+                if current is not None and current.get("standby_live"):
+                    write_private_text(
+                        WorkflowRunner.resume_request_path(self.session_directory), "resume\n"
+                    )
+                    self.set_timer(0.3, self.refresh_items)
                     return
                 await start_interactive_host(
                     config,
@@ -860,10 +1030,15 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             minimum = min(4, available // 2)
             upper = max(minimum, min(available - minimum, round(available * self.split_ratio)))
             if not self.user_resized_split:
-                if not self.graph.display:
-                    upper = min(upper, max(3, minimum))
-                elif self.graph.canvas_height > 0:
-                    upper = min(upper, max(7, self.graph.canvas_height + 2))
+                active_canvas_h = (
+                    self.team_graph.canvas_height
+                    if self.active_graph_mode == "team" and self.team_graph.display
+                    else (self.graph.canvas_height if self.graph.display else 0)
+                )
+                if active_canvas_h <= 0:
+                    upper = min(upper, max(5, minimum))
+                else:
+                    upper = min(upper, max(9, active_canvas_h + 4))
         else:
             upper = available
         split_key = (available, show_details, upper)
@@ -909,6 +1084,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.language = language
         self.query_one("#empty", Static).update(self.empty_message())
         for tab_id, label in (
+            ("lineage-graph-tab", "Lineage"),
+            ("team-graph-tab", "Agent team"),
             ("overview-tab", "Overview"),
             ("cost-tab", "Cost & usage"),
             ("knowledge-tab", "Knowledge"),

@@ -238,6 +238,42 @@ class WorkflowRunner:
         return session
 
     @staticmethod
+    def conflicting_new_session_options(
+        record_path: Path,
+        requested: WorkflowConfig,
+        supplied_options: Collection[str],
+    ) -> list[str]:
+        """Return sorted creation-only flags (`--harness`, `--task`, `--workflow`) that conflict with `record_path`."""
+        from fore_rsi.agent_runtimes import canonical_harness_name
+
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        conflicts: list[str] = []
+        if "--workflow" in supplied_options:
+            saved_specs = {
+                str(record.get("workflow_spec") or ""),
+                str(record.get("workflow_name") or ""),
+            }
+            if requested.workflow_name not in saved_specs:
+                conflicts.append("--workflow")
+        if "--harness" in supplied_options:
+            saved_harness = canonical_harness_name(str(record.get("harness") or AgentConfig.harness))
+            if canonical_harness_name(requested.harness_or_default) != saved_harness:
+                conflicts.append("--harness")
+        if "--task" in supplied_options:
+            saved_task = record.get("task")
+            saved_resolved = (
+                Path(saved_task).expanduser().resolve()
+                if isinstance(saved_task, str) and saved_task
+                else None
+            )
+            requested_resolved = (
+                requested.task.expanduser().resolve() if requested.task is not None else None
+            )
+            if requested_resolved != saved_resolved:
+                conflicts.append("--task")
+        return conflicts
+
+    @staticmethod
     def resolve_saved_config(
         record_path: Path,
         overrides: WorkflowConfig,

@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from typing import NoReturn
 
 from fore_rsi.cli.parser import parse_args
+from fore_rsi.cli.validation import supplied_option_names
 from fore_rsi.config import Config
 from fore_rsi.logging import setup_logging
 from fore_rsi.sessions import (
@@ -77,6 +78,16 @@ async def main(args: Sequence[str] | None = None) -> None:
             f"Session {name!r} already exists; use 'fore-rsi resume --session {name}' "
             "or choose a new session name."
         )
+    if saved and config.session_action is None:
+        conflicts = WorkflowRunner.conflicting_new_session_options(
+            record, config.workflow, supplied_option_names(arguments)
+        )
+        if conflicts:
+            flags = ", ".join(conflicts)
+            usage_error(
+                f"Session {name!r} already exists with different {flags}; "
+                f"omit {flags} to open it or choose a new session name."
+            )
     if not saved and config.session_action == "resume":
         usage_error(f"Session {name!r} does not exist.")
 

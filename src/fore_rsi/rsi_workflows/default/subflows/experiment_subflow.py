@@ -859,13 +859,21 @@ class ExperimentSubflow:
             self.exploration_pool.update(
                 exploration_item_id,
                 status="experimenting",
+                experimenter_name=member.agent_name,
                 experiment_summary=None,
                 record_entry=f"\n{record_note}\n",
             )
             self.workflow.save_checkpoint()
             failure_reason = await member.run_experiment(exploration_item_id, grant)
+            self.consecutive_team_failures = 0
         except AgentQuotaExhaustedError as error:
             await self.failover_exhausted_experimenter(member, error)
+        except AgentTransientTurnError as error:
+            await self.recover_transient_experimenter(member, error)
+        except BaseException as error:
+            if first_recoverable_fault(error) is not None:
+                self.workflow.shutting_down = True
+            raise
         finally:
             self.busy_members.discard(member)
             if (
@@ -894,8 +902,15 @@ class ExperimentSubflow:
         try:
             if not self.workflow.task.should_stop:
                 failure_reason = await member.check_experiments(due_ids)
+                self.consecutive_team_failures = 0
         except AgentQuotaExhaustedError as error:
             await self.failover_exhausted_experimenter(member, error)
+        except AgentTransientTurnError as error:
+            await self.recover_transient_experimenter(member, error)
+        except BaseException as error:
+            if first_recoverable_fault(error) is not None:
+                self.workflow.shutting_down = True
+            raise
         finally:
             self.busy_members.discard(member)
             for item_id in due_ids:
@@ -924,8 +939,15 @@ class ExperimentSubflow:
                 and (self.can_start_measurements or self.assigned_experiments)
             ):
                 await member.reply_to_teammates()
+                self.consecutive_team_failures = 0
         except AgentQuotaExhaustedError as error:
             await self.failover_exhausted_experimenter(member, error)
+        except AgentTransientTurnError as error:
+            await self.recover_transient_experimenter(member, error)
+        except BaseException as error:
+            if first_recoverable_fault(error) is not None:
+                self.workflow.shutting_down = True
+            raise
         finally:
             self.busy_members.discard(member)
             self.settle_failed_member_runs(member)
@@ -1767,6 +1789,50 @@ class ExperimentSubflow:
         logger.warning(
             "Model quota exhausted on {}; failing over to remaining healthy Experimenter slots: {}",
             member.get_full_name(),
+            error,
+        )
+
+    async def recover_transient_experimenter(
+        self, member: ExperimenterAgent, error: AgentTransientTurnError
+    ) -> None:
+        """Preserve active runs in `interrupted_runs` and restart `member`, or pause on repeated outages."""
+        if self.consecutive_team_failures >= self.workflow.config.max_attempts:
+            self.workflow.shutting_down = True
+            raise error
+        self.consecutive_team_failures += 1
+
+        for item_id, run in tuple(self.running_experiments.items()):
+            if run.owner is member:
+                self.record_fast_shutdown_interruption(item_id, run, owner=member)
+        for item_id, assigned_owner in tuple(self.assigned_experiments.items()):
+            if assigned_owner is member and item_id not in self.awaiting_cleanup:
+                self.record_fast_shutdown_interruption(item_id, owner=member)
+
+        self.busy_members.discard(member)
+        self.member_capacity_overrides.pop(member, None)
+        self.clear_member_deferrals(member)
+        if member in self.members:
+            self.members.remove(member)
+        group = member.workgroup
+        saved_entry = ExperimenterGroupCheckpoint(
+            workgroup_name=group.workgroup_name,
+            experimenter_name=member.agent_name,
+        )
+        await group.discard_member(member)
+        if not group.agents and group.workgroup_name != self.workflow.config.GLOBAL_WORKGROUP_NAME:
+            self.retain_retired_group_records(group)
+            self.workflow.workgroups.workgroups_by_name.pop(group.workgroup_name, None)
+        if saved_entry not in self.saved_experimenter_groups:
+            self.saved_experimenter_groups.appendleft(saved_entry)
+        if self.pending_team_revision is None:
+            self.pending_team_revision = self.workflow.task.current_task
+        self.workflow.save_checkpoint()
+        self.dispatch_requested.set()
+        logger.warning(
+            "Transient runtime failure on {} (recovery {}/{}); preserving active runs and reopening saved session: {}",
+            member.get_full_name(),
+            self.consecutive_team_failures,
+            self.workflow.config.max_attempts,
             error,
         )
 

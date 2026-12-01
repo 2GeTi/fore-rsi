@@ -17,7 +17,7 @@ Optimize BF16 streaming inference for `Qwen/Qwen3.5-35B-A3B` on a single NVIDIA 
 
 ## Agent team
 
-Use backend `agy` with model `gemini-4-neon` and `high` reasoning effort across all roles: 4 Explorers (paired with 4 Checkers) and up to 2 Experimenters.
+Use backend `agy` with model `gemini-4-neon` and `xhigh` reasoning effort across all roles: 4 Explorers (paired with 4 Checkers) and up to 2 Experimenters.
 
 ## Launch a candidate
 

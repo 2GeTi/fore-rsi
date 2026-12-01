@@ -4,6 +4,7 @@
 """Base workflow runtime and reusable cache layout shared by built-in and custom workflows."""
 
 import asyncio
+import json
 import subprocess
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
@@ -21,7 +22,7 @@ from fore_rsi.agent_runtimes.usage import (
     save_session_usage,
 )
 from fore_rsi.config import AgentConfig, WorkflowConfig
-from fore_rsi.utils.paths import resolve_project_path
+from fore_rsi.utils.paths import resolve_project_path, write_private_text
 from fore_rsi.workflow_runtimes.agent_scheduler import AgentScheduler
 from fore_rsi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
@@ -173,6 +174,30 @@ class BaseWorkflow(ABC):
             active_seconds=active_seconds,
             items=items,
         )
+
+    def publish_agent_states(self) -> None:
+        """Persist `<session>/runtime/agent_states.json` for real-time `Agent team` visualization."""
+        members: list[dict[str, object]] = []
+        for wg in self.workgroups.values():
+            for agent in wg.agents.values():
+                cfg = agent.agent_runtime.agent_config
+                members.append(
+                    {
+                        "workgroup": wg.workgroup_name,
+                        "agent": agent.agent_name,
+                        "role": agent.role_name,
+                        "state": agent.state.value,
+                        "step": agent.active_step_name,
+                        "model": cfg.model,
+                        "effort": cfg.effort,
+                    }
+                )
+        with suppress(OSError):
+            self.runtime_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_private_text(
+                self.runtime_directory / "agent_states.json",
+                json.dumps({"members": members}, ensure_ascii=False) + "\n",
+            )
 
     def flush_usage(
         self,

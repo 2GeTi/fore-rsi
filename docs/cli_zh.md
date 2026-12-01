@@ -37,8 +37,8 @@ fore-rsi run --session sglang-throughput \
 ```
 
 - 要求在交互式终端中运行（`stdin` 与 `stdout` 均连接到 TTY）。
-- 省略位置子命令时：若目标会话（省略 `--session` 时为 `default`）尚无 `runtime/workflow.json` 记录，则创建并启动新工作流；若已有 `runtime/workflow.json` 且未传入任何工作流启动选项，则打开该会话的 `Work progress` 页面。对于已停止的会话，在后端凭据就绪时会同步挂载待命的 Coordinator，可在浏览进展时随时点击左下角的 `▶ 恢复运行` 或向 Coordinator 发消息触发全面恢复运行。
-- 未指定 `resume` 时传入 `run` 或任一工作流选项（`--workflow`、`--task`、`--harness`、`--model`、`--effort`、`--max-attempts`、`--max-rounds-without-progress`、`--cache-dir`）表示创建新会话；若同名会话已存在工作流记录会以退出码 `2` 报错退出（若仅存在同名终端快照则以退出码 `1` 退出）。
+- 省略位置子命令时：若目标会话（省略 `--session` 时为 `default`）尚无 `runtime/workflow.json` 记录，则创建并启动新工作流；若已有 `runtime/workflow.json` 且未传入与原会话冲突的 `--workflow`、`--task` 或 `--harness`，则直接打开该会话。对于已停止的会话，在后端凭据就绪时会同步挂载待命的 Coordinator，可在浏览进展时随时点击左侧栏底部的 `▶ 恢复运行` 或向 Coordinator 发消息触发全面恢复运行。
+- 显式传入 `run`（或对已有会话传入不同的 `--workflow`、`--task`、`--harness`）在同名会话已存在工作流记录时会以退出码 `2` 报错退出（若仅存在同名终端快照则以退出码 `1` 退出）。
 - 启动新会话前，若所选后端 CLI 尚未安装，ForeRSI 会自动安装并执行凭据检查（`ensure_authenticated`），按需在当前终端引导完成原生登录或工作区信任确认。
 - 在已连接的 ForeRSI 终端内，所有窗口作为统一整体管理：点击侧边栏左下角的 `后台运行`（或按 `Ctrl+B` 松开再按 `q`）可退回终端并保持会话在后台运行；在活跃或待命工作区连按两次 `Ctrl+C`（离线归档视图按一次 `Ctrl+C`）则快速停止工作流宿主与终端服务，并保留检查点与会话文件。
 

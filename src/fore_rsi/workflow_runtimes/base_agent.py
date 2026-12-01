@@ -108,13 +108,17 @@ QUOTA_EXHAUSTED_RE = re.compile(
     r"|out of extra usage"
     r"|usage[_ ]limit[_ ]reached"
     r"|(?:you(?:'ve|\u2019ve| have) )?hit your (?:usage )?limit"
-    r"|monthly spend limit"
+    r"|exhausted your capacity"
+    r"|(?:daily|weekly|monthly) (?:spend |usage )?limit"
     r"|payment required"
     r"|\b(?:http|status)[_ =:]*402\b",
     re.IGNORECASE,
 )
 
-GENERIC_QUOTA_EXCEEDED_RE = re.compile(r"quota[_ ]exceeded", re.IGNORECASE)
+GENERIC_QUOTA_EXCEEDED_RE = re.compile(
+    r"quota[_ ]exceeded|resource[_ ]exhausted[^\n]{0,120}\bquota\b",
+    re.IGNORECASE,
+)
 
 BURST_RATE_LIMIT_RE = re.compile(
     r"per[_ ](?:min(?:ute)?|sec(?:ond)?)\b"
@@ -129,18 +133,31 @@ AUTH_EXPIRED_RE = re.compile(
     r"|authentication[_ ]error"
     r"|token[_ ]expired"
     r"|not logged in"
-    r"|\bunauthorized\b"
+    r"|\b(?:unauthorized|unauthenticated)\b"
     r"|\b(?:http|status)[_ =:]*401\b"
     r"|re-authenticate"
     r"|sign in again",
     re.IGNORECASE,
 )
 
-RATE_LIMIT_BACKOFF_RE = re.compile(
-    r"(?<![.\w/:-])(?:429|529)(?![.\w/-])"
+UPSTREAM_TRANSIENT_RE = re.compile(
+    r"(?<![.\w/:-])(?:408|429|500|502|503|504|529)(?![.\w/-])"
     r"|rate[_ ]limit"
     r"|too many requests"
-    r"|\boverloaded\b",
+    r"|\b(?:overloaded|resource[_ ]exhausted|service unavailable|bad gateway|gateway timeout|deadline[_ ]exceeded)\b"
+    r"|requested entity was not found"
+    r"|\bnot_found\s*\(code\s*404\)",
+    re.IGNORECASE,
+)
+
+INVALID_MODEL_RE = re.compile(
+    r"\bmodel[_ ]not[_ ]found\b"
+    r"|not_found_error:\s*model:"
+    r"|\bmodels/[^\s'\"]+ is not found\b"
+    r"|\bmodel\s+['\"]?[^\s'\"]+['\"]?\s+(?:does not exist|is not found|not found)\b"
+    r"|\b(?:unknown|unrecognized)\s+model\b"
+    r"|not recognized as a known model"
+    r"|do not have access to (?:the )?model\b",
     re.IGNORECASE,
 )
 
@@ -151,12 +168,14 @@ NON_RETRYABLE_TURN_RE = re.compile(
     r"|context[_ ]length[_ ]exceeded"
     r"|maximum context length"
     r"|prompt is too long"
-    r"|turn ended: (?:MAX_TOKENS|SAFETY|RECITATION)\b",
+    r"|turn ended: (?:MAX_TOKENS|MAX_TOKEN_BUDGET_EXCEEDED|SAFETY|RECITATION|TERMINAL_CUSTOM_HOOK)\b"
+    r"|\b(?:thread|conversation|trajectory|session)\s+(?:id\s+)?['\"]?[0-9a-f-]{8,}['\"]?\s+not found\b"
+    r"|no conversation found with session id",
     re.IGNORECASE,
 )
 
 TRANSIENT_CONTINUATION_PROMPT = (
-    "Your previous turn was interrupted by a transient connection error. "
+    "Your previous turn was interrupted by a transient API or connection error. "
     "Inspect any processes, files, or tool state already created in this turn so nothing is duplicated, "
     "then complete the required tool submission for the instructions above."
 )
@@ -182,12 +201,23 @@ class AgentQuotaExhaustedError(AgentTurnError):
         self.agent = agent
 
 
-def classify_turn_error(agent_label: str, error: BaseException) -> tuple[AgentTurnError, float]:
+def classify_turn_error(
+    agent_label: str,
+    error: BaseException,
+    *,
+    model_verified: bool = False,
+) -> tuple[AgentTurnError, float]:
     """Classify a native runtime failure into `(typed_error, base_backoff_seconds)`.
 
-    Distinguishes non-retryable account/quota/auth exhaustion (`AgentQuotaExhaustedError`,
-    backoff `0.0`) and deterministic aborts (`AgentNonRetryableTurnError`, backoff `0.0`) from
-    retryable rate-limit bursts (`5.0s` base) and network/transport drops (`2.0s` base).
+    Error taxonomy:
+      1. `AgentQuotaExhaustedError` (`0.0s`): billing/credits/plan capacity or auth (`401`/`402`),
+         excluding per-minute/per-second burst rate limits.
+      2. `AgentNonRetryableTurnError` (`0.0s`): operator cancellation, interactive prompt block,
+         context/token-budget overflow, safety/recitation stop, missing conversation/thread ID,
+         or explicit invalid/unknown model error before `model_verified` is established.
+      3. `AgentTransientTurnError` (`5.0s` base): upstream `404 Requested entity was not found`,
+         `408`/`429`/`500`/`502`/`503`/`504`/`529`, overload, or burst `RESOURCE_EXHAUSTED`.
+      4. `AgentTransientTurnError` (`2.0s` base): local socket, IPC, or stream transport glitches.
     """
     if isinstance(error, AgentQuotaExhaustedError):
         return error, 0.0
@@ -208,9 +238,11 @@ def classify_turn_error(agent_label: str, error: BaseException) -> tuple[AgentTu
             AgentQuotaExhaustedError(f"Authentication expired or rejected on {agent_label}: {detail}"),
             0.0,
         )
-    if NON_RETRYABLE_TURN_RE.search(detail):
+    if NON_RETRYABLE_TURN_RE.search(detail) or (
+        not model_verified and INVALID_MODEL_RE.search(detail)
+    ):
         return AgentNonRetryableTurnError(f"{agent_label} turn aborted: {detail}"), 0.0
-    base_delay = 5.0 if RATE_LIMIT_BACKOFF_RE.search(detail) else 2.0
+    base_delay = 5.0 if UPSTREAM_TRANSIENT_RE.search(detail) else 2.0
     return AgentTransientTurnError(f"{agent_label} turn interrupted: {detail}"), base_delay
 
 
@@ -275,7 +307,8 @@ class BaseAgent:
 
     role_name: ClassVar[str]
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
-    TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 3
+    TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
+    MAX_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 45.0
 
     def __init__(
         self,
@@ -294,7 +327,9 @@ class BaseAgent:
         self.workflow_config = workflow.config
         self.system_prompt: str | None = None
         self.needs_seed_study = False
+        self.model_verified = False
         self.state = AgentState.READY
+        self.active_step_name: str | None = None
         self.inbox: list[InboxMessage] = []
         self.last_dispatched_inbox: list[InboxMessage] = []
         self.step_tool_calls: StepToolCalls | None = None
@@ -357,114 +392,136 @@ class BaseAgent:
         prompt_accepted = False
         transient_failures = 0
         status: ToolSubmissionStatus = "not_submitted"
-        while status == "not_submitted":
-            attempt_started = time.monotonic()
-            sent_this_attempt = False
-            try:
-                await self.send_message(
-                    active_prompt,
-                    expected_tool_calls=expected,
-                    completion_check=is_step_complete,
-                )
-                sent_this_attempt = True
-                await self.wait_for_settle()
-                prompt_accepted = True
-            except TURN_RUNTIME_EXCEPTIONS as error:
-                accepted_this_attempt = sent_this_attempt and getattr(
-                    self.agent_runtime, "last_prompt_accepted", True
-                )
-                if sent_this_attempt and not accepted_this_attempt and self.last_dispatched_inbox:
-                    self.restore_dispatched_inbox()
-                if accepted_this_attempt:
+        self.active_step_name = expected.step
+        self.base_workflow.publish_agent_states()
+        try:
+            while status == "not_submitted":
+                attempt_started = time.monotonic()
+                sent_this_attempt = False
+                try:
+                    await self.send_message(
+                        active_prompt,
+                        expected_tool_calls=expected,
+                        completion_check=is_step_complete,
+                    )
+                    sent_this_attempt = True
+                    await self.wait_for_settle()
+                    self.model_verified = True
                     prompt_accepted = True
-                calls = self.step_tool_calls
-                if (
-                    sent_this_attempt
-                    and calls is not None
-                    and calls.outcome is None
-                    and calls.expected is expected
-                    and calls.has_expected_tool_calls()
-                    and (is_step_complete is None or is_step_complete())
-                ):
-                    calls.outcome = "submitted"
-                    if not self.base_workflow.shutting_down and not await self.agent_runtime.is_healthy():
-                        with suppress(*TURN_RUNTIME_EXCEPTIONS):
-                            if await self.agent_runtime.reconnect(initial_state=AgentState.SLEEPING.value):
-                                self.state = AgentState.SLEEPING
-                    if self.state == AgentState.RUNNING:
-                        await self.set_state(AgentState.SLEEPING)
-                    return True
-                # Disarm the interrupted turn without consuming a tool-validation attempt.
-                if sent_this_attempt and calls is not None and calls.expected is expected and calls.outcome is None:
-                    calls.outcome = "interrupted"
-                transient_failures = await self.recover_after_turn_error(
-                    error,
-                    attempt=transient_failures + 1,
-                    limit=self.TRANSIENT_TURN_RETRY_LIMIT,
-                    step=expected.step,
-                )
-                if prompt_accepted and active_prompt == settled_prompt_after_turn:
-                    active_prompt = TRANSIENT_CONTINUATION_PROMPT
-                continue
-            except BaseException:
-                # Disarm expected tools immediately on cancellation so a late native call cannot
-                # mutate workflow state after the caller releases its checkout or assignment.
-                if self.step_tool_calls is not None and self.step_tool_calls.expected is expected:
-                    self.step_tool_calls = None
-                raise
+                except TURN_RUNTIME_EXCEPTIONS as error:
+                    accepted_this_attempt = sent_this_attempt and getattr(
+                        self.agent_runtime, "last_prompt_accepted", True
+                    )
+                    if sent_this_attempt and not accepted_this_attempt and self.last_dispatched_inbox:
+                        self.restore_dispatched_inbox()
+                    if accepted_this_attempt:
+                        prompt_accepted = True
+                    calls = self.step_tool_calls
+                    if (
+                        sent_this_attempt
+                        and calls is not None
+                        and calls.outcome is None
+                        and calls.expected is expected
+                        and calls.has_expected_tool_calls()
+                        and (is_step_complete is None or is_step_complete())
+                    ):
+                        calls.outcome = "submitted"
+                        self.model_verified = True
+                        if not self.base_workflow.shutting_down and not await self.agent_runtime.is_healthy():
+                            with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                                if await self.agent_runtime.reconnect(initial_state=AgentState.SLEEPING.value):
+                                    self.state = AgentState.SLEEPING
+                        if self.state == AgentState.RUNNING:
+                            await self.set_state(AgentState.SLEEPING)
+                        return True
+                    # Disarm the interrupted turn without consuming a tool-validation attempt.
+                    if sent_this_attempt and calls is not None and calls.expected is expected and calls.outcome is None:
+                        calls.outcome = "interrupted"
+                    transient_failures = await self.recover_after_turn_error(
+                        error,
+                        attempt=transient_failures + 1,
+                        limit=self.TRANSIENT_TURN_RETRY_LIMIT,
+                        step=expected.step,
+                    )
+                    if (
+                        prompt_accepted
+                        and active_prompt == settled_prompt_after_turn
+                        and self.agent_runtime.has_saved_conversation()
+                    ):
+                        active_prompt = TRANSIENT_CONTINUATION_PROMPT
+                    continue
+                except BaseException:
+                    # Disarm expected tools immediately on cancellation so a late native call cannot
+                    # mutate workflow state after the caller releases its checkout or assignment.
+                    if self.step_tool_calls is not None and self.step_tool_calls.expected is expected:
+                        self.step_tool_calls = None
+                    raise
 
-            transient_failures = 0
-            status = self.tool_submission_status(max_attempts=limit)
-            self.log_step_attempt(
-                expected,
-                status=status,
-                limit=limit,
-                attempt_elapsed=time.monotonic() - attempt_started,
-                total_elapsed=time.monotonic() - started,
-            )
-            if status == "not_submitted":
-                # Never re-send the full initial `prompt` into a conversation that already settled it.
-                next_prompt = (
-                    retry_prompt
-                    if retry_prompt is not None
-                    else build_step_retry_prompt(expected, self.step_tool_calls)
+                transient_failures = 0
+                status = self.tool_submission_status(max_attempts=limit)
+                self.log_step_attempt(
+                    expected,
+                    status=status,
+                    limit=limit,
+                    attempt_elapsed=time.monotonic() - attempt_started,
+                    total_elapsed=time.monotonic() - started,
                 )
-                settled_prompt_after_turn = next_prompt
-                prompt_accepted = False
-                active_prompt = next_prompt
-        return status == "submitted"
+                if status == "not_submitted":
+                    # Never re-send the full initial `prompt` into a conversation that already settled it.
+                    next_prompt = (
+                        retry_prompt
+                        if retry_prompt is not None
+                        else build_step_retry_prompt(expected, self.step_tool_calls)
+                    )
+                    settled_prompt_after_turn = next_prompt
+                    prompt_accepted = False
+                    active_prompt = next_prompt
+            return status == "submitted"
+        finally:
+            if self.active_step_name == expected.step:
+                self.active_step_name = None
+                self.base_workflow.publish_agent_states()
 
     async def run_unstructured_turn(self, prompt: str, *, step: str = "study") -> None:
         """Execute a non-tool-gated turn (such as `study_framework`) with network backoff & reconnect."""
         active_prompt = prompt
         prompt_accepted = False
         transient_failures = 0
-        while True:
-            sent_this_attempt = False
-            try:
-                await self.send_message(active_prompt)
-                sent_this_attempt = True
-                await self.wait_for_settle()
-                return
-            except TURN_RUNTIME_EXCEPTIONS as error:
-                accepted_this_attempt = sent_this_attempt and getattr(
-                    self.agent_runtime, "last_prompt_accepted", True
-                )
-                if sent_this_attempt and not accepted_this_attempt and self.last_dispatched_inbox:
-                    self.restore_dispatched_inbox()
-                if accepted_this_attempt:
-                    prompt_accepted = True
-                transient_failures = await self.recover_after_turn_error(
-                    error,
-                    attempt=transient_failures + 1,
-                    limit=self.TRANSIENT_TURN_RETRY_LIMIT,
-                    step=step,
-                )
-                if prompt_accepted:
-                    active_prompt = (
-                        "Your previous turn was interrupted by a transient connection error. "
-                        "Continue from your existing context and finish the current step."
+        self.active_step_name = step
+        self.base_workflow.publish_agent_states()
+        try:
+            while True:
+                sent_this_attempt = False
+                try:
+                    await self.send_message(active_prompt)
+                    sent_this_attempt = True
+                    await self.wait_for_settle()
+                    self.model_verified = True
+                    return
+                except TURN_RUNTIME_EXCEPTIONS as error:
+                    accepted_this_attempt = sent_this_attempt and getattr(
+                        self.agent_runtime, "last_prompt_accepted", True
                     )
+                    if sent_this_attempt and not accepted_this_attempt and self.last_dispatched_inbox:
+                        self.restore_dispatched_inbox()
+                    if accepted_this_attempt:
+                        prompt_accepted = True
+                    transient_failures = await self.recover_after_turn_error(
+                        error,
+                        attempt=transient_failures + 1,
+                        limit=self.TRANSIENT_TURN_RETRY_LIMIT,
+                        step=step,
+                    )
+                    if prompt_accepted and self.agent_runtime.has_saved_conversation():
+                        active_prompt = (
+                            "Your previous turn was interrupted by a transient API or connection error. "
+                            "Inspect any processes or files already modified so nothing is duplicated, "
+                            "then continue from your existing context and finish the current step."
+                        )
+        finally:
+            if self.active_step_name == step:
+                self.active_step_name = None
+                self.base_workflow.publish_agent_states()
 
     async def recover_after_turn_error(
         self,
@@ -497,7 +554,9 @@ class BaseAgent:
         while True:
             if self.base_workflow.shutting_down or self.state in (AgentState.RETIRED, AgentState.FAILED):
                 raise error
-            typed_error, base_delay = classify_turn_error(label, error)
+            typed_error, base_delay = classify_turn_error(
+                label, error, model_verified=self.model_verified
+            )
             if (
                 isinstance(typed_error, (AgentQuotaExhaustedError, AgentNonRetryableTurnError))
                 or attempt > limit
@@ -507,7 +566,7 @@ class BaseAgent:
                 await self.set_state(AgentState.FAILED)
                 raise typed_error from error
 
-            delay = min(30.0, base_delay * (2 ** (attempt - 1)))
+            delay = min(self.MAX_TRANSIENT_BACKOFF_SECONDS, base_delay * (2 ** (attempt - 1)))
             logger.warning(
                 "{agent} transient error during {step} (retry {attempt}/{limit}), retrying in {delay:.0f}s: {error}",
                 agent=self.get_full_name(),
@@ -680,6 +739,7 @@ class BaseAgent:
         """Transition `self.state` and update the agent's status badge in the terminal sidebar."""
         if self.state != state:
             self.state = state
+            self.base_workflow.publish_agent_states()
             await self.agent_runtime.publish_agent_state_to_pane(state.value)
 
     async def snapshot_fork_source(self) -> ForkSnapshot:
@@ -709,6 +769,7 @@ class BaseAgent:
                 await self.set_state(AgentState.PAUSED)
             else:
                 self.state = AgentState.RETIRED
+                self.base_workflow.publish_agent_states()
 
     def get_full_name(self) -> str:
         """Return the agent's workgroup-qualified address (`workgroup_name/agent_name`)."""

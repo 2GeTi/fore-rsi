@@ -985,6 +985,56 @@ def build_e2e_workflow_class() -> type:
                 status="experimenting",
                 experiment_spec="Evaluate full c=1 and c=16 AgentX workload against baseline #0.",
                 estimated_seconds=480,
+                workgroup_name="workgroup-1",
+                explorer_name="explorer-1",
+                checker_name="checker-1",
+                experimenter_name="experimenter-1",
+            )
+            write_private_text(
+                self.runtime_directory / "agent_states.json",
+                json.dumps(
+                    {
+                        "members": [
+                            {
+                                "workgroup": "global",
+                                "agent": "coordinator",
+                                "role": "Coordinator",
+                                "state": "sleeping",
+                                "step": None,
+                                "model": "gemini-4-neon",
+                                "effort": "xhigh",
+                            },
+                            {
+                                "workgroup": "workgroup-1",
+                                "agent": "explorer-1",
+                                "role": "Explorer",
+                                "state": "sleeping",
+                                "step": None,
+                                "model": "claude-opus-5-5",
+                                "effort": "high",
+                            },
+                            {
+                                "workgroup": "workgroup-1",
+                                "agent": "checker-1",
+                                "role": "Checker",
+                                "state": "sleeping",
+                                "step": None,
+                                "model": "gemini-4-neon",
+                                "effort": "xhigh",
+                            },
+                            {
+                                "workgroup": "experiments",
+                                "agent": "experimenter-1",
+                                "role": "Experimenter",
+                                "state": "ready",
+                                "step": None,
+                                "model": "gpt-5.4",
+                                "effort": "xhigh",
+                            },
+                        ]
+                    }
+                )
+                + "\n",
             )
 
             # Verify exploratory-published orthogonal `mature` branch alongside `#1`.
@@ -1500,6 +1550,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
     """Verify `report.md`, PNG progress charts, and headless `WorkProgressApp` operator-stop rendering."""
     from textual.widgets import Static, Tabs
 
+    from fore_rsi.ui.tui.work_progress.agent_team_graph import AgentTeamGraph
     from fore_rsi.ui.tui.work_progress.app import WorkProgressApp
     from fore_rsi.ui.tui.work_progress.exploration_graph import ExplorationGraph
 
@@ -1556,7 +1607,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "#1 Fused QKV Rope" not in canvas_text
             or "+40.0% · 120 ms" not in canvas_text
             or "150 ms (ref)" not in canvas_text
-            or "⊕ #1+#2" not in canvas_text
+            or "← #" in canvas_text
             or "├►" not in canvas_text
             or "Watchdog #1" not in canvas_text
             or "►" not in canvas_text
@@ -1644,6 +1695,21 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         ):
             raise AssertionError(f"Expected expandable `Knowledge` tab content in TUI, got:\n{kb_text}")
 
+        await pilot.click("#team-graph-tab")
+        await pilot.pause()
+        team_canvas_text = str(app.query_one(AgentTeamGraph).canvas_surface.render())
+        if (
+            not app.team_graph.display
+            or app.graph.display
+            or "coordinator" not in team_canvas_text
+            or "explorer-1" not in team_canvas_text
+            or "checker-1" not in team_canvas_text
+            or "experimenter-1" not in team_canvas_text
+        ):
+            raise AssertionError(f"Expected `Agent team` tab to render live team topology, got:\n{team_canvas_text}")
+        await pilot.click("#lineage-graph-tab")
+        await pilot.pause()
+
         app.graph.focus()
         await pilot.press("right")
         await pilot.pause()
@@ -1659,6 +1725,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             not app.details.spec_expanded
             or not app.details.commands_expanded
             or "#1  Fused QKV Rope" not in body_text
+            or "Team workgroup-1 (explorer-1 / checker-1)" not in body_text
+            or "Experimenter experimenter-1" not in body_text
             or "Parents #0" not in body_text
             or "estimated 8m" not in body_text
             or "actual 5m 40s" not in body_text

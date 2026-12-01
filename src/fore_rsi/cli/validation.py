@@ -37,17 +37,15 @@ __all__ = [
 def validate_config(config: Config, arguments: Sequence[str]) -> None:
     """Validate cross-option constraints on `config`, exiting with status 2 on usage errors.
 
-    Called by `fore_rsi.cli.parser.parse_args`. Infers `session_action = "run"` whenever
-    startup-only flags (`--task`, `--workflow`, `--harness`, etc.) are supplied without an
-    explicit subcommand so those flags never silently open an already-existing saved session.
+    Called by `fore_rsi.cli.parser.parse_args`. Preserves `session_action = None` when the
+    positional command is omitted so `main` can reopen an existing session when re-running its
+    matching launch command while rejecting conflicting `--workflow` / `--task` / `--harness` flags.
     """
     supplied_options = supplied_option_names(arguments)
     run_options = supplied_options & RUN_ONLY_OPTIONS
     new_only_options = supplied_options & NEW_SESSION_ONLY_OPTIONS
 
     # Stage 1: check subcommand vs flag compatibility and session name syntax.
-    if config.session_action is None and run_options:
-        config.session_action = "run"
     if config.session_action == "resume" and new_only_options:
         options_list = ", ".join(sorted(new_only_options))
         print(f"fore-rsi: resume does not accept {options_list}.", file=sys.stderr)

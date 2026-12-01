@@ -207,10 +207,11 @@ class AgentScheduler:
                     effort=effort,
                 )
                 role_prefix = agent_class.role_name.lower()
+                role_saved = workgroup.saved_agent_names.get(agent_class.role_name)
                 saved_name = (
                     saved_agent_name
-                    if saved_agent_name is not None
-                    else workgroup.saved_agent_names.get(agent_class.role_name)
+                    if saved_agent_name is not None and saved_agent_name not in workgroup.agents
+                    else (role_saved if role_saved not in workgroup.agents else None)
                 )
                 if saved_name is not None:
                     agent_name = saved_name
@@ -238,6 +239,7 @@ class AgentScheduler:
                     agent.state = initial_state
                 workgroup.agents[agent_name] = agent
                 self.active_agents[agent] = (agent_class, settings)
+                workflow.publish_agent_states()
             finally:
                 self.waiting_requests.remove(request)
                 self.scheduler_condition.notify_all()

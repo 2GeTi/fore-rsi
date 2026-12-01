@@ -159,10 +159,19 @@ async def submit_exploration_item(*, explorer: "ExplorerAgent") -> dict[str, str
         status = "pending_confirmation"
 
     # Stage 2: Reserve or auto-allocate `<session>/workspaces/<id>-<name>` and register the node in SQLite.
+    checker_member = next(
+        (agent.agent_name for agent in explorer.workgroup.agents if agent.role_name == "Checker"),
+        None,
+    )
     exploration_item = ExplorationItem(
         **(
             item.model_dump(exclude={"record"})
-            | {"code_workspace_path": str(checkout) if checkout is not None else None}
+            | {
+                "code_workspace_path": str(checkout) if checkout is not None else None,
+                "workgroup_name": explorer.workgroup.workgroup_name,
+                "explorer_name": explorer.agent_name,
+                "checker_name": checker_member,
+            }
         ),
         status=status,
     )

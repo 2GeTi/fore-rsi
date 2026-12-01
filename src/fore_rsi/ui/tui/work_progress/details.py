@@ -19,7 +19,7 @@ from rich.style import Style
 from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
-from textual import events
+from textual import events, on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
@@ -256,6 +256,7 @@ class ProgressDetails(Vertical):
                 self.app.stop_reason,
                 self.app.show_live_progress,
                 self.app.session_progress.blocked_experiments,
+                self.app.selecting_direction_groups,
                 tuple(self.app.items),
                 baseline_sig,
             )
@@ -372,6 +373,7 @@ class ProgressDetails(Vertical):
         if self.pane_signatures.get(pane_id) != sig:
             self.update_pane_if_changed(pane_id, body_id, sig, self.render_proposal_view(item))
 
+    @on(Tabs.TabActivated, "#detail-tabs")
     async def on_tabs_tab_activated(self, event: Tabs.TabActivated) -> None:
         """Switch active tab in O(1), remember node tab preference, and load uncached files."""
         if event.tab.id is None:
@@ -467,7 +469,7 @@ class ProgressDetails(Vertical):
                 parts.extend(measurement_blocks)
 
         # Section 4: Focused exploration progress (active & mature first, retired folded).
-        if items:
+        if items or self.app.selecting_direction_groups:
             if parts:
                 parts.append(Text(""))
             parts.extend(self.render_overview_explorations(items))
@@ -772,7 +774,19 @@ class ProgressDetails(Vertical):
         else:
             shown_items = primary_items
 
-        self.append_overview_branch_rows(blocks, shown_items)
+        if shown_items:
+            self.append_overview_branch_rows(blocks, shown_items)
+        for wg_name, ex_name in self.app.selecting_direction_groups:
+            wg_label = self.localize_workgroup(wg_name)
+            actor = f"{wg_label} ({ex_name})" if ex_name else wg_label
+            row = Text("  ")
+            row.append("◌ ", style=COLOR_BLUE)
+            row.append(actor, style=f"bold {COLOR_BLUE}")
+            row.append(
+                f"  ·  {self.app.tr('Analyzing codebase and proposing next direction…')}",
+                style="dim",
+            )
+            blocks.append(MaxWidthBlock(row, max_width=PROSE_MAX_WIDTH))
 
         if folded_items:
             blocks.append(Text(""))
@@ -1213,8 +1227,16 @@ class ProgressDetails(Vertical):
     # Exploration node views: `Proposal` and `Experiments`
     # ------------------------------------------------------------------
 
+    def localize_workgroup(self, workgroup_name: str) -> str:
+        """Localize `workgroup-N` to `工作组-N` in Chinese mode, matching the left sidebar."""
+        if self.app.language == "zh" and workgroup_name.startswith("workgroup-"):
+            suffix = workgroup_name.removeprefix("workgroup-")
+            if suffix:
+                return f"工作组-{suffix}"
+        return workgroup_name
+
     def render_node_header_block(self, item: ExplorationItem) -> list[RenderableType]:
-        """Build the 2-line node banner: `#ID  Title · Status` + quiet metadata subtitle."""
+        """Build the 2-line node banner: `#ID  Title · Status` + team & metadata subtitle."""
         status = self.app.display_status(item)
         status_label_en, color = STATUS_STYLES[status]
         glyph = STATUS_GLYPHS.get(status, "◦")
@@ -1227,6 +1249,16 @@ class ProgressDetails(Vertical):
         header.append(f"   {glyph} {self.app.tr(status_label_en)}", style=status_style)
 
         subtitle_parts: list[str] = []
+        if item.workgroup_name or item.explorer_name:
+            wg_label = self.localize_workgroup(item.workgroup_name) if item.workgroup_name else ""
+            members = " / ".join(m for m in (item.explorer_name, item.checker_name) if m)
+            if wg_label and members:
+                owner_text = f"{wg_label} ({members})"
+            else:
+                owner_text = wg_label or members
+            subtitle_parts.append(f"{self.app.tr('Team')} {owner_text}")
+        if item.experimenter_name:
+            subtitle_parts.append(f"{self.app.tr('Experimenter')} {item.experimenter_name}")
         if item.parent_exploration_ids:
             parent_ids = ", ".join("#" + parent_id for parent_id in item.parent_exploration_ids)
             subtitle_parts.append(f"{self.app.tr('Parents')} {parent_ids}")

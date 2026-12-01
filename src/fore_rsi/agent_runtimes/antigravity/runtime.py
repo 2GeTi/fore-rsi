@@ -324,7 +324,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     pass
 
         write_private_text(record, parent_id + "\n")
-        if not (seed_record := self.member_file(".seed-id")).is_file():
+        if not (seed_record := self.id_file.with_suffix(".seed-id")).is_file():
             write_private_text(seed_record, parent_id + "\n")
         write_private_text(self.id_file, child_id + "\n")
         self.expected_launch_id = child_id

@@ -58,7 +58,9 @@ UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     required_units=:required_units, target_metrics=:target_metrics,
     experiment_result=:experiment_result, experiment_summary=:experiment_summary,
     measurements=:measurements, analysis_summary=:analysis_summary,
-    adopted_conditions=:adopted_conditions
+    adopted_conditions=:adopted_conditions,
+    workgroup_name=:workgroup_name, explorer_name=:explorer_name,
+    checker_name=:checker_name, experimenter_name=:experimenter_name
     WHERE exploration_id=:exploration_id"""
 
 ExplorationItemStatus = Literal[
@@ -165,6 +167,10 @@ class ExplorationItem(ExplorationSubmission):
     measurements: list[ExperimentMetricResult] = Field(default_factory=list)
     analysis_summary: RequiredText | None = None
     adopted_conditions: list[SingleLineText] = Field(default_factory=list)
+    workgroup_name: SingleLineText | None = None
+    explorer_name: SingleLineText | None = None
+    checker_name: SingleLineText | None = None
+    experimenter_name: SingleLineText | None = None
 
     @property
     def adoptable_conditions(self) -> list[str]:
@@ -274,12 +280,14 @@ class ExplorationPool:
                     cleanup_pending, parent_exploration_ids, code_workspace_path, experiment_spec,
                     experiment_commands, estimated_seconds, prior_stage_durations,
                     experiment_duration_seconds, required_units, target_metrics, experiment_result,
-                    experiment_summary, measurements, analysis_summary, adopted_conditions)
+                    experiment_summary, measurements, analysis_summary, adopted_conditions,
+                    workgroup_name, explorer_name, checker_name, experimenter_name)
                    VALUES (:exploration_id, :task_revision_number, :name, :description, :status, :branch_stop_reason,
                            :cleanup_pending, :parent_exploration_ids, :code_workspace_path, :experiment_spec,
                            :experiment_commands, :estimated_seconds, :prior_stage_durations,
                            :experiment_duration_seconds, :required_units, :target_metrics, :experiment_result,
-                           :experiment_summary, :measurements, :analysis_summary, :adopted_conditions)""",
+                           :experiment_summary, :measurements, :analysis_summary, :adopted_conditions,
+                           :workgroup_name, :explorer_name, :checker_name, :experimenter_name)""",
                 row_values(item),
             )
 
@@ -825,6 +833,10 @@ class ExplorationPool:
                 "measurements": "TEXT NOT NULL DEFAULT '[]'",
                 "analysis_summary": "TEXT",
                 "adopted_conditions": "TEXT NOT NULL DEFAULT '[]'",
+                "workgroup_name": "TEXT",
+                "explorer_name": "TEXT",
+                "checker_name": "TEXT",
+                "experimenter_name": "TEXT",
             }
             progress_schema = ", ".join(f"{name} {definition}" for name, definition in progress_columns.items())
             database.execute(f"""CREATE TABLE IF NOT EXISTS explorations (
@@ -1021,6 +1033,10 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "measurements": json.dumps([measurement.model_dump(mode="json") for measurement in item.measurements], ensure_ascii=False),
         "analysis_summary": item.analysis_summary,
         "adopted_conditions": json.dumps(item.adopted_conditions, ensure_ascii=False),
+        "workgroup_name": item.workgroup_name,
+        "explorer_name": item.explorer_name,
+        "checker_name": item.checker_name,
+        "experimenter_name": item.experimenter_name,
     }
 
 
