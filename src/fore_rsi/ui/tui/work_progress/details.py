@@ -64,6 +64,7 @@ if TYPE_CHECKING:
     from fore_rsi.workflow_runtimes.experiment_report import ExperimentMetricResult
     from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem
     from fore_rsi.workflow_runtimes.knowledge_base import KnowledgeEntry
+    from fore_rsi.workflow_runtimes.shared_docs import SharedDocEntry
 
 __all__ = [
     "SESSION_TABS",
@@ -75,10 +76,11 @@ __all__ = [
     "read_document",
 ]
 
-SESSION_TABS = ("overview-tab", "cost-tab", "knowledge-tab")
+SESSION_TABS = ("overview-tab", "cost-tab", "shared-tab", "knowledge-tab")
 TAB_PANES: dict[str, tuple[str, str]] = {
     "overview-tab": ("overview-pane", "overview-body"),
     "cost-tab": ("cost-pane", "cost-body"),
+    "shared-tab": ("shared-pane", "shared-body"),
     "knowledge-tab": ("knowledge-pane", "knowledge-body"),
     "proposal-tab": ("proposal-pane", "proposal-body"),
     "experiment": ("experiment-pane", "experiment-body"),
@@ -132,6 +134,7 @@ class ProgressDetails(Vertical):
         self.result_expanded = False
         self.members_expanded = False
         self.expanded_knowledge_keys: set[str] = set()
+        self.expanded_shared_keys: set[str] = set()
         self.file_cache: dict[Path, tuple[int, int, str, Markdown | None]] = {}
         self.markdown_cache: dict[str, Markdown] = {}
         self.pane_signatures: dict[str, object] = {}
@@ -143,6 +146,7 @@ class ProgressDetails(Vertical):
             tabs = Tabs(
                 Tab(self.app.tr("Overview"), id="overview-tab"),
                 Tab(self.app.tr("Cost & usage"), id="cost-tab"),
+                Tab(self.app.tr("Shared & profiles"), id="shared-tab"),
                 Tab(self.app.tr("Task knowledge"), id="knowledge-tab"),
                 Tab(self.app.tr("Proposal"), id="proposal-tab"),
                 Tab(self.app.tr("Experiments"), id="experiment"),
@@ -194,10 +198,12 @@ class ProgressDetails(Vertical):
         selected = self.app.selected
         is_watchdog = isinstance(selected, Path)
         has_item = selected is not None and not is_watchdog
+        has_shared = bool(self.app.shared_entries)
         has_knowledge = bool(self.app.knowledge_entries or self.app.meta_knowledge_entries)
 
         self.query_one("#overview-tab", Tab).display = True
         self.query_one("#cost-tab", Tab).display = True
+        self.query_one("#shared-tab", Tab).display = has_shared
         self.query_one("#knowledge-tab", Tab).display = has_knowledge
         self.query_one("#proposal-tab", Tab).display = has_item
         self.query_one("#experiment", Tab).display = has_item
@@ -211,15 +217,19 @@ class ProgressDetails(Vertical):
                 else (self.node_tab if has_item else "overview-tab")
             )
         elif self.pinned_session_tab and (
-            self.tab == "cost-tab" or (self.tab == "knowledge-tab" and has_knowledge)
+            self.tab == "cost-tab"
+            or (self.tab == "shared-tab" and has_shared)
+            or (self.tab == "knowledge-tab" and has_knowledge)
         ):
             pass
         elif (not is_watchdog and not has_item) or (
             self.pinned_session_tab
             and (bool(self.app.task_goal) or self.app.has_task_report or not has_item)
         ):
-            if self.tab not in ("overview-tab", "cost-tab") and not (
-                self.tab == "knowledge-tab" and has_knowledge
+            if (
+                self.tab not in ("overview-tab", "cost-tab")
+                and not (self.tab == "shared-tab" and has_shared)
+                and not (self.tab == "knowledge-tab" and has_knowledge)
             ):
                 self.tab = "overview-tab"
         elif is_watchdog:
@@ -300,7 +310,24 @@ class ProgressDetails(Vertical):
                 )
             return
 
-        # Mode 1c: Session-wide `Knowledge` & `Meta-knowledge` (`<session>/knowledge_base/`).
+        # Mode 1c: Session-wide `Shared & profiles` (`<session>/shared/` + legacy profile/runbook).
+        if self.tab == "shared-tab":
+            expanded_sigs = tuple(
+                (entry.key, self.file_cache.get(entry.path, (0, 0))[0])
+                for entry in self.app.shared_entries
+                if entry.key in self.expanded_shared_keys
+            )
+            sig = (
+                lang,
+                tuple(self.app.shared_entries),
+                frozenset(self.expanded_shared_keys),
+                expanded_sigs,
+            )
+            if self.pane_signatures.get(pane_id) != sig:
+                self.update_pane_if_changed(pane_id, body_id, sig, self.render_shared_view())
+            return
+
+        # Mode 1d: Session-wide `Knowledge` & `Meta-knowledge` (`<session>/knowledge_base/`).
         if self.tab == "knowledge-tab":
             expanded_sigs = tuple(
                 (key, self.file_cache.get(entry.path, (0, 0))[0])
@@ -1268,6 +1295,63 @@ class ProgressDetails(Vertical):
                     )
         return Group(*parts)
 
+    def render_shared_view(self) -> RenderableType:
+        """Render expandable session-wide `target_profile.md`, `experiment_runbook.md`, profiles, & scripts."""
+        entries: list[SharedDocEntry] = self.app.shared_entries
+        if not entries:
+            return Text(self.app.tr("No shared profiles or runbooks yet"), style="dim")
+
+        by_cat: dict[str, list[SharedDocEntry]] = defaultdict(list)
+        for entry in entries:
+            by_cat[entry.category].append(entry)
+
+        parts: list[RenderableType] = []
+        sections = (
+            ("Architecture & runbooks ({count})", by_cat["architecture"]),
+            ("Profiling & Roofline ({count})", by_cat["profiles"]),
+            ("Shared benchmarks & notes ({count})", by_cat["benchmarks"]),
+        )
+        for label_template, group_entries in sections:
+            if not group_entries:
+                continue
+            if parts:
+                parts.append(Text(""))
+            parts.append(
+                section_heading(self.app.tr(label_template).format(count=len(group_entries)))
+            )
+            for idx, entry in enumerate(group_entries):
+                if idx > 0:
+                    parts.append(Text(""))
+                expanded = entry.key in self.expanded_shared_keys
+                parts.append(
+                    self.collapsible_header(
+                        entry.title,
+                        expanded=expanded,
+                        action=f"app.toggle_shared_entry({entry.key!r})",
+                        badge=entry.badge,
+                        indent="  ",
+                    )
+                )
+                if expanded:
+                    cached = self.file_cache.get(entry.path)
+                    body: RenderableType = (
+                        cached[3]
+                        if cached is not None and cached[3] is not None
+                        else Text(self.app.tr("Loading report…"), style="dim")
+                    )
+                    max_w = PROSE_MAX_WIDTH if entry.is_markdown else TABLE_MAX_WIDTH
+                    parts.append(DisclosureBody(MaxWidthBlock(body, max_width=max_w)))
+                elif entry.summary:
+                    snippet, _ = summarize_lead_text(entry.summary, OVERVIEW_NOTE_CELLS)
+                    parts.append(
+                        MaxWidthBlock(
+                            Text(snippet, style="dim"),
+                            max_width=PROSE_MAX_WIDTH,
+                            indent="    ",
+                        )
+                    )
+        return Group(*parts)
+
     # ------------------------------------------------------------------
     # Exploration node views: `Proposal` and `Experiments`
     # ------------------------------------------------------------------
@@ -1953,7 +2037,20 @@ class ProgressDetails(Vertical):
         try:
             text = await asyncio.to_thread(read_document, path, root)
             stripped = text.strip()
-            rendered_md = CleanMarkdown(stripped) if stripped else None
+            if not stripped:
+                rendered_md = None
+            elif path.suffix.lower() in (".md", ".markdown"):
+                rendered_md = CleanMarkdown(stripped)
+            else:
+                lexer = {
+                    ".py": "python",
+                    ".sh": "bash",
+                    ".json": "json",
+                    ".toml": "toml",
+                    ".yaml": "yaml",
+                    ".yml": "yaml",
+                }.get(path.suffix.lower(), "text")
+                rendered_md = CleanMarkdown(f"````{lexer}\n{stripped}\n````")
             self.file_cache[path] = (signature[0], signature[1], text, rendered_md)
             return (True, "")
         except (OSError, UnicodeError) as exc:
@@ -1961,7 +2058,10 @@ class ProgressDetails(Vertical):
             return (True, str(exc))
 
     async def refresh_file(self) -> None:
-        """Load expanded knowledge/record entries or Watchdog Markdown when changed."""
+        """Load expanded shared/knowledge/record entries or Watchdog Markdown when changed."""
+        if self.tab == "shared-tab":
+            await self.refresh_expanded_shared_files()
+            return
         if self.tab == "knowledge-tab":
             await self.refresh_expanded_knowledge_files()
             return
@@ -1990,6 +2090,17 @@ class ProgressDetails(Vertical):
             return
         if changed or error != self.read_error:
             self.read_error = error
+            self.show_selection()
+
+    async def refresh_expanded_shared_files(self) -> None:
+        """Load and cache any expanded `Shared & profiles` documents or scripts when changed."""
+        updated = False
+        for entry in self.app.shared_entries:
+            if entry.key not in self.expanded_shared_keys:
+                continue
+            changed, _ = await self.cache_markdown_file(entry.path, entry.root)
+            updated = updated or changed
+        if updated and self.tab == "shared-tab":
             self.show_selection()
 
     async def refresh_expanded_knowledge_files(self) -> None:

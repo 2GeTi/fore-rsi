@@ -33,7 +33,7 @@ class InferenceWorkflow(DefaultWorkflow):
         Coordinator  --> lock fixed model/dtype, chip & deployment budget, and live cluster/workload
                          targets into versioned `TaskSubmission`s
         Explorer-1   --> inspect model `config.json` & engine hot paths --> write `target_profile.md`
-        Checker-1    --> independently audit model shapes, hot paths, & evaluation anti-gaming gates
+        Checker-1    --> independently audit model shapes, hot paths, & feasibility/correctness invariants
         Experimenter --> inspect live chip SKU, interconnect (`topo`), NUMA, & load; warm shared
                          host compiler/kernel caches (`inference_cache_directory`) --> write `experiment_runbook.md`
         Workgroups   --> consult `knowledge_base` + `target_profile.md` + `experiment_runbook.md`
@@ -58,9 +58,9 @@ class InferenceWorkflow(DefaultWorkflow):
     ) -> None:
         """Bind inference `knowledge_base`, session target profile, and persistent kernel cache root."""
         super().__init__(config, session_directory, cache_directory=cache_directory)
-        self.target_profile_path = (
-            self.workflow_runtime_directory / self.TARGET_PROFILE_FILENAME
-        ).resolve()
+        self.target_profile_path = self.shared_docs.resolve_or_migrate_doc(
+            self.TARGET_PROFILE_FILENAME
+        )
         self.inference_cache_directory = self.shared_cache.workflow_dir(
             self.workflow_name
         ).resolve()

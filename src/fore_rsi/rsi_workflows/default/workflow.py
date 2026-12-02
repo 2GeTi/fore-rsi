@@ -35,6 +35,7 @@ from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
 from fore_rsi.workflow_runtimes.exploration_pool import ExplorationPool
 from fore_rsi.workflow_runtimes.knowledge_base import KnowledgeBase
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
+from fore_rsi.workflow_runtimes.shared_docs import SharedDocs
 from fore_rsi.workflow_runtimes.task import Task, TaskRevision, TaskStop
 from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -63,7 +64,7 @@ class DefaultWorkflow(BaseWorkflow):
     Role responsibilities:
         Coordinator  --> parse user prompts / `--task` file into versioned `TaskSubmission`s
         Explorer     --> study codebase, propose directions, implement changes, conclude items
-        Checker      --> study task/codebase/knowledge base, gate proposals/work/progress/task stops
+        Checker      --> study task/codebase/knowledge base, review feasibility, work, progress, & stops
         Experimenter --> lease shared test resources, run approved commands, verify cleanup & metrics
         Watchdog     --> audit records and transcripts on a timer, remind peers, publish reviews
     """
@@ -91,7 +92,9 @@ class DefaultWorkflow(BaseWorkflow):
         super().__init__(config, session_directory, cache_directory=cache_directory)
         self.workspaces_directory = (self.session_directory / self.WORKSPACES_DIR_NAME).resolve()
         self.overview_report_path = (self.session_directory / "report.md").resolve()
-        self.runbook_path = (self.workflow_runtime_directory / "experiment_runbook.md").resolve()
+        self.shared_docs = SharedDocs(self.session_directory)
+        self.shared_directory = self.shared_docs.directory.resolve()
+        self.runbook_path = self.shared_docs.resolve_or_migrate_doc("experiment_runbook.md")
         self.task = Task(self.session_directory, auto_start_clock=False)
         self.exploration_pool = ExplorationPool(self.session_directory)
         self.knowledge_base = KnowledgeBase(
@@ -334,7 +337,7 @@ class DefaultWorkflow(BaseWorkflow):
         self.stop_reason = None
         self.ensure_subflows_restored()
         if force_search_slots:
-            self.exploration.exhausted_search_state = None
+            self.exploration.clear_idle_search_states()
         if self.on_resumed is not None:
             self.on_resumed()
         if self.coordinator is not None and self.coordinator.state == AgentState.PAUSED:
@@ -422,8 +425,7 @@ class DefaultWorkflow(BaseWorkflow):
         updated_ckpt = checkpoint.model_copy(
             update={
                 "exploration_groups": [],
-                "interrupted_runs": [],
-                "backfilled_experiments": [],
+                "interrupted_runs": {},
             }
         )
         save_checkpoint(session_directory, updated_ckpt)
@@ -666,13 +668,6 @@ class DefaultWorkflow(BaseWorkflow):
             experimenter_groups=experimenter_groups,
             exploration_groups=self.exploration.snapshot_group_checkpoints(),
             requested_directions=list(self.exploration.requested_directions),
-            previous_quota=self.exploration.previous_quota,
-            new_slot_searches=self.exploration.new_slot_searches,
-            replacement_searches=self.exploration.replacement_searches,
-            backfilled_experiments=sorted(
-                self.exploration.backfilled_experiments,
-                key=lambda item_id: (0, int(item_id)) if item_id.isdecimal() else (1, item_id),
-            ),
             interrupted_runs=self.experiments.snapshot_interrupted_runs(),
             retired_records=retired_records,
         )
@@ -701,8 +696,12 @@ class DefaultWorkflow(BaseWorkflow):
         return {
             "overview_report_path": self.overview_report_path,
             "pool_directory": self.exploration_pool.directory.resolve(),
+            "shared_directory": self.shared_directory,
+            "shared_profiles_dir": self.shared_docs.profiles_dir.resolve(),
+            "shared_benchmarks_dir": self.shared_docs.benchmarks_dir.resolve(),
             "runbook_path": self.runbook_path,
             "knowledge_base": self.knowledge_base,
+            "reference_sessions": self.reference_sessions,
         }
 
     # ------------------------------------------------------------------

@@ -758,6 +758,18 @@ class BaseAgent:
         runtime_source = await self.agent_runtime.snapshot_fork_source()
         return ForkSnapshot(role=type(self), runtime_source=runtime_source)
 
+    async def park_in_place(self) -> None:
+        """Retire the agent from active scheduling while keeping its terminal pane open.
+
+        Moves the agent's quota reservation into `AgentScheduler.dormant_agents` and marks it
+        `RETIRED` so workflow turns and peer messages skip it, while leaving the native CLI pane
+        live for operator inspection, direct chat, or later reactivation.
+        """
+        self.step_tool_calls = None
+        self.active_step_name = None
+        await self.agent_scheduler.park_agent(self)
+        await self.set_state(AgentState.RETIRED)
+
     async def close(self) -> None:
         """Retire or pause the agent, close its native runtime, and release its scheduler slot."""
         self.step_tool_calls = None

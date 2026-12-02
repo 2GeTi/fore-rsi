@@ -925,11 +925,6 @@ def build_agent_team_snapshot(
     saved_members: dict[tuple[str, str], tuple[str, str]] = {}
 
     if isinstance(raw_checkpoint, Mapping):
-        raw_new = raw_checkpoint.get("new_slot_searches")
-        raw_rep = raw_checkpoint.get("replacement_searches")
-        pending_slots = (int(raw_new) if isinstance(raw_new, int) and raw_new > 0 else 0) + (
-            int(raw_rep) if isinstance(raw_rep, int) and raw_rep > 0 else 0
-        )
         if coord_name := raw_checkpoint.get("coordinator_name"):
             saved_members["global", str(coord_name)] = ("Coordinator", "paused")
         if isinstance(wd := raw_checkpoint.get("watchdog"), list) and len(wd) >= 2:
@@ -1055,6 +1050,14 @@ def build_agent_team_snapshot(
                     monitoring_gpu=monitoring_gpu if role == "Experimenter" else False,
                 )
             )
+
+    if explorer_slots is not None and isinstance(explorer_slots[1], int):
+        active_wgs = {
+            m.workgroup
+            for m in members
+            if m.role in ("Explorer", "Checker") and m.state != "retired"
+        }
+        pending_slots = max(0, explorer_slots[1] - len(active_wgs))
 
     return AgentTeamSnapshot(
         members=tuple(members),

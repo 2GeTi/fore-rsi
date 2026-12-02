@@ -34,11 +34,17 @@ fore-rsi run --session sglang-throughput \
   --harness pi \
   --model gpt-5.4 \
   --task tasks/inference-optimization/sglang-throughput.md
+
+# Start a fresh session with one or more prior sessions visible as read-only references
+fore-rsi --session sglang-round2 \
+  --workflow inference \
+  --reference sglang-throughput sglang-baseline-exp \
+  --task tasks/inference-optimization/sglang-throughput.md
 ```
 
 - Requires an interactive terminal (`stdin` and `stdout` connected to a TTY).
-- Omitting the positional command starts a new workflow when the session name (`default` if `--session` is omitted) has no saved `runtime/workflow.json`, or opens the existing session when `runtime/workflow.json` already exists and no conflicting `--workflow`, `--task`, or `--harness` flag was supplied. If the existing session is stopped and backend credentials are available, ForeRSI mounts the Coordinator in standby so you can resume execution anytime by clicking `▶ Resume` in the left sidebar or messaging the Coordinator.
-- Passing `run` (or supplying a different `--workflow`, `--task`, or `--harness` when the session already exists) fails with exit code `2` (or `1` if only a terminal snapshot exists) when the session name is already in use.
+- Omitting the positional command starts a new workflow when the session name (`default` if `--session` is omitted) has no saved `runtime/workflow.json`, or opens the existing session when `runtime/workflow.json` already exists and no conflicting `--workflow`, `--task`, `--harness`, or `--reference` flag was supplied. If the existing session is stopped and backend credentials are available, ForeRSI mounts the Coordinator in standby so you can resume execution anytime by clicking `▶ Resume` in the left sidebar or messaging the Coordinator.
+- Passing `run` (or supplying a different `--workflow`, `--task`, `--harness`, or `--reference` when the session already exists) fails with exit code `2` (or `1` if only a terminal snapshot exists) when the session name is already in use.
 - Before creating a new session, ForeRSI installs the selected backend CLI if absent and runs its credential check (`ensure_authenticated`), prompting interactively in the terminal when login or workspace trust is required.
 - Inside the attached ForeRSI terminal, all session panes are managed as a single workspace: click `detach` in the bottom-left sidebar (or press `Ctrl+B` then `q`) to return to your shell while keeping the session running, or press `Ctrl+C` twice in a live or standby workspace (once in an offline archived view) to stop the workflow and terminal server while retaining checkpoints and session files.
 
@@ -54,7 +60,7 @@ fore-rsi resume --session sglang-throughput
 fore-rsi resume --session sglang-throughput --model gpt-5.4 --effort high
 ```
 
-- Requires an interactive terminal and an existing saved session (`default` when `--session` is omitted); exits with code `2` if the session does not exist or if `--workflow`, `--task`, or `--harness` is supplied.
+- Requires an interactive terminal and an existing saved session (`default` when `--session` is omitted); exits with code `2` if the session does not exist or if `--workflow`, `--task`, `--harness`, or `--reference` is supplied.
 - Reattaches directly when the session is already `running`, or verifies backend CLI authentication and resumes execution when `stopped`, `interrupted`, `failed`, or `completed`.
 - Continues in-flight exploration workgroups, candidate checkouts, and queued/interrupted experiments automatically when no task-wide stop was latched (having Experimenters inspect and clean up interrupted test resources on restart), or opens in interactive Coordinator mode when a prior `time_budget`, `stop_conditions`, or user `stop_workflow` (`operator`) latch or `completed` state awaits updated user instructions.
 
@@ -130,12 +136,13 @@ fore-rsi delete --session sglang-throughput
 
 ### Workflow options
 
-`--workflow`, `--task`, and `--harness` apply only when starting a new session (`run` or default launch). `--model`, `--effort`, `--max-attempts`, `--max-rounds-without-progress`, and `--cache-dir` also work with `resume` to override saved settings. Passing workflow options or `--cache-dir` with `list`, `stop`, or `delete` exits with code `2`.
+`--workflow`, `--task`, `--harness`, and `--reference` apply only when starting a new session (`run` or default launch). `--model`, `--effort`, `--max-attempts`, `--max-rounds-without-progress`, and `--cache-dir` also work with `resume` to override saved settings. Passing workflow options or `--cache-dir` with `list`, `stop`, or `delete` exits with code `2`.
 
 | Option | Default | Description |
 | --- | --- | --- |
 | `--workflow NAME \| MODULE:CLASS` | `default` | Built-in workflow name (`default` or `inference`), installed `fore_rsi.workflows` entry-point plugin, or Python `module:ClassName` import target resolved from the working directory or project root |
 | `--task PATH` | None | Markdown task file resolved relative to the current working directory and sent automatically to the entry agent at startup |
+| `--reference SESSION [SESSION ...]` | None | One or more existing prior session names exposed read-only (`report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, `shared/`) so the new team can inspect and select effective ideas, code changes, and evaluation setups without mutating earlier sessions. Accepts space-separated names (`--reference s1 s2`) or repeated `--reference` flags |
 | `--harness {pi,codex,claude,agy}` | `pi` | Default native agent CLI runtime for the entry agent and roles without an explicit `harness` allocation (`antigravity` is also accepted as an alias) |
 | `--model STR` | Backend default | Model identifier passed to the entry agent (such as the Coordinator in `default`) |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | Backend default | Reasoning effort level passed to the entry agent |

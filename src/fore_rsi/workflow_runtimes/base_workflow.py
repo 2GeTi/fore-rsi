@@ -33,6 +33,44 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class ReferenceSession:
+    """Read-only prior session directory exposed to a new workflow run via `--reference`."""
+
+    name: str
+    directory: Path
+
+    @property
+    def report_path(self) -> Path | None:
+        """Return `<directory>/report.md` when present, else `None`."""
+        candidate = self.directory / "report.md"
+        return candidate if candidate.is_file() else None
+
+    @property
+    def explorations_dir(self) -> Path | None:
+        """Return `<directory>/explorations` when present, else `None`."""
+        candidate = self.directory / "explorations"
+        return candidate if candidate.is_dir() else None
+
+    @property
+    def workspaces_dir(self) -> Path | None:
+        """Return `<directory>/workspaces` when present, else `None`."""
+        candidate = self.directory / "workspaces"
+        return candidate if candidate.is_dir() else None
+
+    @property
+    def knowledge_base_dir(self) -> Path | None:
+        """Return `<directory>/knowledge_base` when present, else `None`."""
+        candidate = self.directory / "knowledge_base"
+        return candidate if candidate.is_dir() else None
+
+    @property
+    def shared_dir(self) -> Path | None:
+        """Return `<directory>/shared` when present, else `None`."""
+        candidate = self.directory / "shared"
+        return candidate if candidate.is_dir() else None
+
+
+@dataclass(frozen=True)
 class SharedCache:
     """Cross-branch and cross-session reusable cache layout (`--cache-dir`).
 
@@ -142,6 +180,7 @@ class BaseWorkflow(ABC):
             else resolve_project_path(Path("./cache"))
         )
         self.bind_cache_directory(resolved_cache)
+        self.reference_sessions: tuple[ReferenceSession, ...] = ()
         self.subflow_tasks = asyncio.TaskGroup()
         self.tool_mcp_host = ToolMcpHost()
         self.agent_scheduler = AgentScheduler(
@@ -160,6 +199,10 @@ class BaseWorkflow(ABC):
         """Bind `self.cache_directory` and `self.shared_cache` to `cache_directory`."""
         self.cache_directory = cache_directory.resolve()
         self.shared_cache = SharedCache(self.cache_directory)
+
+    def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
+        """Bind read-only prior sessions supplied via `--reference` onto this workflow."""
+        self.reference_sessions = tuple(reference_sessions)
 
     def collect_usage(
         self,

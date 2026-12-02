@@ -80,6 +80,7 @@ async def verify_end_to_end(
     verify_cli_and_fault_contracts(expect_version=expect_version)
     await verify_agy_post_error_retry_state_machine()
     await verify_submit_and_failure_reporting()
+    await verify_multi_gpu_experimenter_dispatch()
 
     # Verify custom 2-arg `BaseWorkflow.__init__(self, config, session_directory)` compatibility.
     class LegacyTwoArgWorkflow(BaseWorkflow):
@@ -155,6 +156,53 @@ async def verify_end_to_end(
             )
 
         await verify_outputs_and_tui(session_dir)
+
+        # Verify `--reference` resolves prior session(s) read-only, persists across resume, and enters prompts.
+        from fore_rsi.rsi_workflows import load_workflow_class
+
+        inference_cls = load_workflow_class("inference")
+        ref_session_name = f"{session_name}-v2"
+        ref_runner = WorkflowRunner(
+            inference_cls,
+            WorkflowConfig(workflow_name="inference", references=(session_name,)),
+            ref_session_name,
+            output_dir,
+            cache_dir=cache_dir,
+        )
+        if (
+            len(ref_runner.reference_sessions) != 1
+            or ref_runner.reference_sessions[0].name != session_name
+            or ref_runner.reference_sessions[0].directory != session_dir.resolve()
+            or ref_runner.reference_sessions[0].report_path != session_dir.resolve() / "report.md"
+            or ref_runner.reference_sessions[0].explorations_dir != session_dir.resolve() / "explorations"
+            or ref_runner.reference_sessions[0].workspaces_dir != session_dir.resolve() / "workspaces"
+            or ref_runner.reference_sessions[0].knowledge_base_dir != session_dir.resolve() / "knowledge_base"
+        ):
+            raise AssertionError(f"Unexpected resolved reference sessions: {ref_runner.reference_sessions!r}")
+        ref_common_prompt = ref_runner.workflow.render_role_prompt("common/system.j2")
+        if (
+            str(session_dir.resolve() / "report.md") not in ref_common_prompt
+            or "strictly read-only" not in ref_common_prompt
+        ):
+            raise AssertionError(f"`common/system.j2` did not expose read-only reference paths:\n{ref_common_prompt}")
+        ref_runner.write_session_record(WorkflowState.STOPPED, None)
+        ref_record_path = WorkflowRunner.session_record_path(output_dir, ref_session_name)
+        ref_resumed = WorkflowRunner(
+            inference_cls,
+            WorkflowConfig(workflow_name="inference"),
+            ref_session_name,
+            output_dir,
+            cache_dir=cache_dir,
+            resume=True,
+        )
+        if ref_resumed.reference_sessions != ref_runner.reference_sessions:
+            raise AssertionError("Resumed WorkflowRunner did not reload persisted reference sessions.")
+        if "--reference" not in WorkflowRunner.conflicting_new_session_options(
+            ref_record_path,
+            WorkflowConfig(workflow_name="inference", references=("other-session",)),
+            {"--reference"},
+        ):
+            raise AssertionError("Expected conflicting `--reference` detection on existing session.")
 
         list_proc = await asyncio.to_thread(run_cli, ["list", "--output-dir", str(output_dir)])
         if list_proc.returncode != 0 or session_name not in list_proc.stdout:
@@ -235,6 +283,27 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         raise AssertionError("Expected exit status 2 on conflicting CLI arguments.")
     if run_cli(["list", "--cache-dir", "unused-cache"]).returncode != 2:
         raise AssertionError("Expected exit status 2 when passing `--cache-dir` to `list`.")
+    if run_cli(["list", "--reference", "prior-a"]).returncode != 2:
+        raise AssertionError("Expected exit status 2 when passing `--reference` to `list`.")
+    if run_cli(["resume", "--session", "prior-b", "--reference", "prior-a"]).returncode != 2:
+        raise AssertionError("Expected exit status 2 when passing `--reference` to `resume`.")
+    if run_cli(["run", "--session", "same", "--reference", "same"]).returncode != 2:
+        raise AssertionError("Expected exit status 2 when `--reference` points to `--session` itself.")
+
+    from fore_rsi.cli.parser import parse_args
+
+    parsed_multi = parse_args(["--session", "exp-v2", "--reference", "s1", "s2"])
+    parsed_repeat = parse_args(["--session", "exp-v2", "--reference", "s1", "--reference", "s2"])
+    parsed_comma = parse_args(["--session", "exp-v2", "--reference", "s1,s2,s1"])
+    if (
+        parsed_multi.workflow.references != ("s1", "s2")
+        or parsed_repeat.workflow.references != ("s1", "s2")
+        or parsed_comma.workflow.references != ("s1", "s2")
+    ):
+        raise AssertionError(
+            f"Unexpected `--reference` parsing results: {parsed_multi.workflow.references}, "
+            f"{parsed_repeat.workflow.references}, {parsed_comma.workflow.references}"
+        )
 
     if load_workflow_class("default") is not fore_rsi.DefaultWorkflow:
         raise AssertionError("Failed to resolve built-in `DefaultWorkflow`.")
@@ -472,6 +541,174 @@ async def verify_submit_and_failure_reporting() -> None:
             )
 
 
+async def verify_multi_gpu_experimenter_dispatch() -> None:
+    """Verify 2 Experimenters saturate 4 GPUs in one batch, avoid 60s PID churn, and coalesce 3-GPU runs."""
+    import fore_rsi
+    from fore_rsi import WorkflowConfig
+    from fore_rsi.config import AgentConfig
+    from fore_rsi.rsi_workflows.default.agents.experimenter.agent import (
+        ExperimenterAgent,
+    )
+    from fore_rsi.rsi_workflows.default.subflows.experiment_subflow import (
+        ExperimentSubflow,
+    )
+    from fore_rsi.rsi_workflows.default.subflows.exploration_subflow import (
+        ExplorationSubflow,
+    )
+    from fore_rsi.utils.paths import write_private_text
+    from fore_rsi.workflow_runtimes import ExperimentReport, ExplorationItem
+    from fore_rsi.workflow_runtimes.task import (
+        AgentAllocation,
+        AgentTeam,
+        ExperimentResources,
+        Resource,
+        TaskConstraints,
+        TaskSubmission,
+    )
+
+    class DeterministicExperimenter(ExperimenterAgent):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            self.dispatched_batches: list[tuple[str, ...]] = []
+
+        async def run_experiments(self, assignments: object) -> str | None:  # type: ignore[override]
+            pairs = list(assignments)  # type: ignore[call-overload]
+            batch_ids = tuple(eid for eid, _ in pairs)
+            self.dispatched_batches.append(batch_ids)
+            team = self.workflow.experiments
+            for eid in batch_ids:
+                if eid == "4":
+                    team.finish_measurement(
+                        eid,
+                        ExperimentReport(
+                            text="Fast 1-GPU screen complete.",
+                            summary="screen ok",
+                            resources_released=True,
+                            experiment_commands=["python bench.py"],
+                            estimated_seconds=20,
+                        ),
+                    )
+                    self.turn_settled_ids.add(eid)
+                else:
+                    tracked = team.track_member_experiment(
+                        self,
+                        eid,
+                        "running",
+                        f"host=zxcpu1 units={team.experiment_leases[eid]}",
+                        experiment_commands=["bash run_wrapper.sh"],
+                        estimated_seconds=600,
+                        pid=os.getpid(),
+                    )
+                    if float(tracked["next_check_in_seconds"]) < 650.0:  # type: ignore[arg-type]
+                        raise AssertionError(
+                            f"Expected PID-tracked run to avoid 60s polling churn, got {tracked}"
+                        )
+            return None
+
+    with tempfile.TemporaryDirectory(prefix="frsi-multigpu-") as tmp:
+        scratch = Path(tmp).resolve()
+        wf = fore_rsi.DefaultWorkflow(
+            WorkflowConfig(workflow_name="default"),
+            scratch / "session",
+            cache_directory=scratch / "cache",
+        )
+        roles = {
+            "Experimenter": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=2)],
+        }
+        units = {f"gpu{i}": "A100-80GB" for i in range(4)}
+        wf.task.publish_task(
+            TaskSubmission(
+                goal="Test 2-Experimenter 4-GPU batching and 3-GPU coalescing",
+                constraints=TaskConstraints(
+                    common_constraints={},
+                    resources=Resource(
+                        deployment_resources={"gpu": "1xA100"},
+                        experiment_resources=ExperimentResources(units=units),
+                    ),
+                    stop_conditions=[],
+                    time_budget=None,
+                ),
+                agent_team=AgentTeam(roles=roles, watchdog_interval_seconds=None, team_comments=[]),
+                environment_variables={},
+                task_comments=[],
+            )
+        )
+        wf.exploration = ExplorationSubflow(wf, "w1")
+        wf.experiments = ExperimentSubflow(wf, "w1")
+        team = wf.experiments
+        team.resource_units = dict(units)
+        team.pending_team_revision = None
+        exp_wg = team.ensure_experimenter_workgroup("experiments")
+        exp1 = DeterministicExperimenter(
+            "experimenter-1", exp_wg, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf
+        )
+        exp2 = DeterministicExperimenter(
+            "experimenter-2", exp_wg, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf
+        )
+        team.members = [exp1, exp2]
+
+        ws = wf.workspaces_directory / "cand"
+        write_private_text(ws / "run.py", "print('ok')\n")
+        wf.exploration_pool.add(
+            ExplorationItem(name="Baseline", description="Base", status="mature"),
+            task_revision_number=1,
+        )
+        for idx, req_units in ((1, 1), (2, 1), (3, 1), (4, 1), (5, 3), (6, 1)):
+            cid = wf.exploration_pool.add(
+                ExplorationItem(
+                    name=f"Cand-{idx}",
+                    description=f"Test {idx}",
+                    parent_exploration_ids=["0"],
+                    code_workspace_path=str(ws),
+                    experiment_spec=f"Measure item {idx}",
+                    required_units=req_units,
+                    status="exploring",
+                ),
+                task_revision_number=1,
+            )
+            team.queue_exploration_item_for_experiment(cid)
+
+        # Wave 1: 2 Experimenters receive 2 items each in one turn, saturating all 4 GPUs at once.
+        async with asyncio.TaskGroup() as tg:
+            team.dispatch_to_idle_experimenters(tg)
+        if exp1.dispatched_batches != [("1", "3")] or exp2.dispatched_batches != [("2", "4")]:
+            raise AssertionError(
+                f"Expected 2x2 parallel batch across 4 GPUs, got {exp1.dispatched_batches} / {exp2.dispatched_batches}"
+            )
+        if len(team.describe_peer_runs(exp2)) != 2:
+            raise AssertionError(f"Expected peer_active_runs visibility, got {team.describe_peer_runs(exp2)}")
+
+        # Item 4 finished (`gpu3` free), while items 1, 2, 3 occupy `gpu0..gpu2`.
+        # Wave 2 must hold `gpu3` for 3-GPU coalescing on item 5 rather than letting item 6 steal it.
+        async with asyncio.TaskGroup() as tg:
+            team.dispatch_to_idle_experimenters(tg)
+        if "6" in team.assigned_experiments or "5" in team.assigned_experiments:
+            raise AssertionError("Trailing 1-GPU item stole free unit reserved for 3-GPU coalescing.")
+
+        # Release items 1 and 3 (`gpu0` and `gpu2`); 3 GPUs (`gpu0, gpu2, gpu3`) are now free for item 5!
+        for done_id in ("1", "3"):
+            team.finish_measurement(
+                done_id,
+                ExperimentReport(
+                    text="Done",
+                    summary="ok",
+                    resources_released=True,
+                    experiment_commands=["bash run_wrapper.sh"],
+                    estimated_seconds=600,
+                ),
+            )
+        async with asyncio.TaskGroup() as tg:
+            team.dispatch_to_idle_experimenters(tg)
+        if (
+            team.experiment_leases.get("5") != ("gpu0", "gpu2", "gpu3")
+            or team.experiment_leases.get("2") != ("gpu1",)
+            or team.free_units() != ()
+        ):
+            raise AssertionError(
+                f"Expected 3-GPU item #5 + 1-GPU item #2 to saturate all 4 GPUs, got leases={team.experiment_leases}"
+            )
+
+
 def verify_builtin_workflows_and_prompts() -> None:
     """Verify packaged `default` and `inference` workflows, knowledge base, and `StrictUndefined` prompts."""
     import fore_rsi
@@ -659,15 +896,78 @@ def verify_builtin_workflows_and_prompts() -> None:
                         "exploration_record_path": scratch / "record.md",
                         "report_path": scratch / "experiment_report.json",
                         "resource_grant": "gpu0",
-                        "inventory": {"gpu0": "A100-80GB"},
+                        "batch_assignments": [],
+                        "inventory": {"gpu0": "A100-80GB", "gpu1": "A100-80GB"},
                         "leased_units": ["gpu0"],
-                        "free_units": [],
+                        "free_units": ["gpu1"],
                         "allocations": {"1": ["gpu0"]},
                         "active_experiments": [],
+                        "peer_active_experiments": [],
                         "queued_experiments": [],
                         "comparison_catalog": [],
                         "resumed_interrupted": True,
                         "interrupted_note": "running c=16",
+                        "tool": "submit_experiment_report",
+                        "track_tool": "track_experiment",
+                    },
+                ),
+                "experimenter/run_experiment_batch": wf.render_role_prompt(
+                    "experimenter/run_experiment.j2",
+                    {
+                        "task_file": scratch / "task.md",
+                        "runbook_path": wf.runbook_path,
+                        "shared_cache": wf.shared_cache,
+                        "artifacts_directory": scratch / "artifacts",
+                        "exploration_item": sample_item,
+                        "ancestor_ids": ["0"],
+                        "exploration_record_path": scratch / "record.md",
+                        "report_path": scratch / "experiment_report.json",
+                        "resource_grant": "gpu0",
+                        "batch_assignments": [
+                            {
+                                "exploration_item": sample_item,
+                                "ancestor_ids": ["0"],
+                                "exploration_record_path": scratch / "record.md",
+                                "artifacts_directory": scratch / "artifacts",
+                                "report_path": scratch / "experiment_report.json",
+                                "resource_grant": "Leased gpu0",
+                                "leased_units": ["gpu0"],
+                                "resumed_interrupted": False,
+                                "interrupted_note": None,
+                            },
+                            {
+                                "exploration_item": sample_item,
+                                "ancestor_ids": ["0"],
+                                "exploration_record_path": scratch / "record2.md",
+                                "artifacts_directory": scratch / "artifacts2",
+                                "report_path": scratch / "experiment_report2.json",
+                                "resource_grant": "Leased gpu2",
+                                "leased_units": ["gpu2"],
+                                "resumed_interrupted": False,
+                                "interrupted_note": None,
+                            },
+                        ],
+                        "inventory": {"gpu0": "A100-80GB", "gpu1": "A100-80GB", "gpu2": "A100-80GB"},
+                        "leased_units": ["gpu0"],
+                        "free_units": [],
+                        "allocations": {"1": ["gpu0", "gpu2"], "2": ["gpu1"]},
+                        "active_experiments": [],
+                        "peer_active_experiments": [
+                            {
+                                "owner": "experiments/experimenter-2",
+                                "exploration_id": "2",
+                                "name": "Peer Run",
+                                "state": "running",
+                                "units": ["gpu1"],
+                                "elapsed_seconds": 45,
+                                "estimated_seconds": 300,
+                                "note": "host=zxcpu1 CUDA_VISIBLE_DEVICES=1 port=30102",
+                            }
+                        ],
+                        "queued_experiments": [],
+                        "comparison_catalog": [],
+                        "resumed_interrupted": False,
+                        "interrupted_note": None,
                         "tool": "submit_experiment_report",
                         "track_tool": "track_experiment",
                     },
@@ -693,6 +993,7 @@ def verify_builtin_workflows_and_prompts() -> None:
                             }
                         ],
                         "other_active_runs": [],
+                        "peer_active_experiments": [],
                         "your_resources": ["gpu0"],
                         "free_units": [],
                         "allocations": {"1": ["gpu0"]},
@@ -955,6 +1256,21 @@ def build_e2e_workflow_class() -> type:
                 or self.agent_scheduler.quotas[SampleExplorer].get(("antigravity", "gemini-4-neon", "high")) != 2
             ):
                 raise AssertionError("Standby `quota=0` model allocation was not promoted on failover.")
+
+            # Verify in-place dormancy (`park_agent` -> `reactivate_agent`) frees and reclaims
+            # scheduler quota slots while keeping member instances intact without pane teardown.
+            dormant_slot = ("antigravity", "gemini-4-neon", "high")
+            self.agent_scheduler.active_agents[exhausted_claude_exp] = (SampleExplorer, dormant_slot)
+            if (
+                not await self.agent_scheduler.park_agent(exhausted_claude_exp)
+                or exhausted_claude_exp in self.agent_scheduler.active_agents
+                or exhausted_claude_exp not in self.agent_scheduler.dormant_agents
+                or not await self.agent_scheduler.reactivate_agent(exhausted_claude_exp)
+                or exhausted_claude_exp not in self.agent_scheduler.active_agents
+                or exhausted_claude_exp in self.agent_scheduler.dormant_agents
+            ):
+                raise AssertionError("In-place `park_agent` / `reactivate_agent` failed to preserve member.")
+            await self.agent_scheduler.release(exhausted_claude_exp)
 
             exhausted_agy_chk = SampleChecker(
                 "checker-probe",
@@ -1748,6 +2064,19 @@ def build_e2e_workflow_class() -> type:
                 + "\n",
             )
 
+            write_private_text(
+                self.session_directory / "shared" / "target_profile.md",
+                "# Target Model & Roofline Profile\n\nPeak BF16 312 TFLOPS, HBM 1935 GB/s, ridge point 161 FLOP/Byte.\n",
+            )
+            write_private_text(
+                self.session_directory / "shared" / "profiles" / "decode-roofline.md",
+                "# Steady-State Decode Roofline\n\nGDN recurrent state achieves 78% peak HBM bandwidth at C=1.\n",
+            )
+            write_private_text(
+                self.session_directory / "shared" / "benchmarks" / "bench_qkv.py",
+                "# Standalone 1-GPU parity and Roofline microbenchmark\nprint('ok')\n",
+            )
+
             usage_summary = self.flush_usage(active_seconds=125.0, items=pool.list())
             # Expected totals:
             # - explorer-1 (claude-opus-5-5): 100K in ($0.40) + 5K out ($0.10) = 105K tok, $0.50
@@ -1805,6 +2134,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         "workspaces",
         "watchdog",
         "knowledge_base",
+        "shared",
         "runtime",
     }
     if top_level_names != expected_top_level:
@@ -1940,11 +2270,28 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "按角色拆分" not in zh_cost_text
             or "成员明细" not in zh_cost_text
             or str(app.query_one("#knowledge-tab").label) != "任务知识库"
+            or str(app.query_one("#shared-tab").label) != "共享与剖析"
         ):
-            raise AssertionError(f"Expected Chinese localization (`任务知识库` & `Cost & usage`), got:\n{zh_cost_text}")
+            raise AssertionError(f"Expected Chinese localization (`任务知识库`, `共享与剖析` & `Cost & usage`), got:\n{zh_cost_text}")
         app.apply_language("en")
         if str(app.query_one("#knowledge-tab").label) != "Task knowledge":
             raise AssertionError("Expected `#knowledge-tab` label `Task knowledge` in English.")
+
+        app.query_one("#detail-tabs", Tabs).active = "shared-tab"
+        await pilot.pause()
+        await app.action_toggle_shared_entry("shared/target_profile.md")
+        await pilot.pause()
+        shared_console = Console(file=io.StringIO(), width=120, record=True)
+        shared_console.print(app.details.render_shared_view())
+        shared_text = shared_console.export_text()
+        if (
+            app.details.tab != "shared-tab"
+            or "Architecture & runbooks (1)" not in shared_text
+            or "Profiling & Roofline (1)" not in shared_text
+            or "Shared benchmarks & notes (1)" not in shared_text
+            or "ridge point 161 FLOP/Byte" not in shared_text
+        ):
+            raise AssertionError(f"Expected expandable `Shared & profiles` tab content in TUI, got:\n{shared_text}")
 
         app.query_one("#detail-tabs", Tabs).active = "knowledge-tab"
         await pilot.pause()

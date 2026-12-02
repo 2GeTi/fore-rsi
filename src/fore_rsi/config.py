@@ -85,6 +85,11 @@ class WorkflowConfig:
     workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = "default"
     # Markdown task file to start with. Omit to describe the task in the conversation.
     task: Annotated[Path | None, arg(prefix_name=False, help_behavior_hint="")] = None
+    # Prior session name(s) exposed read-only as references for this new session.
+    references: Annotated[
+        tuple[str, ...],
+        arg(name="reference", prefix_name=False, help_behavior_hint=""),
+    ] = ()
     # Agent CLI backend: pi, codex, claude, or agy.
     harness: Annotated[str | None, arg(prefix_name=False, help_behavior_hint="(default: pi)")] = None
     # Model name for the entry agent (such as the Coordinator).
@@ -102,6 +107,13 @@ class WorkflowConfig:
             raise ValueError("--max-attempts must be at least 1.")
         if type(self.max_rounds_without_progress) is not int or self.max_rounds_without_progress < 1:
             raise ValueError("--max-rounds-without-progress must be a positive integer.")
+        normalized_refs: list[str] = []
+        for entry in self.references:
+            for part in entry.split(","):
+                cleaned = part.strip()
+                if cleaned and cleaned not in normalized_refs:
+                    normalized_refs.append(cleaned)
+        self.references = tuple(normalized_refs)
 
     @property
     def harness_or_default(self) -> str:

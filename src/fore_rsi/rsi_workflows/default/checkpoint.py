@@ -48,7 +48,8 @@ class ExplorationGroupCheckpoint(BaseModel):
     workgroup_name: str
     explorer_name: str | None = None
     checker_name: str | None = None
-    refill_eligible: bool = False
+    dormant: bool = False
+    idle_search: bool = False
     finish_review_attempts: int = 0
     rounds_without_progress: int = 0
     stage: WorkgroupStage = "select_direction"
@@ -108,10 +109,6 @@ class DefaultWorkflowCheckpoint(BaseModel):
     experimenter_groups: list[ExperimenterGroupCheckpoint] = Field(default_factory=list)
     exploration_groups: list[ExplorationGroupCheckpoint] = Field(default_factory=list)
     requested_directions: list[str] = Field(default_factory=list)
-    previous_quota: int | Literal["unlimited"] = 0
-    new_slot_searches: int = 0
-    replacement_searches: int = 0
-    backfilled_experiments: list[str] = Field(default_factory=list)
     interrupted_runs: dict[str, InterruptedRunCheckpoint] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
 

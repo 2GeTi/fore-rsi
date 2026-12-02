@@ -62,6 +62,7 @@ from fore_rsi.workflow_runtimes.knowledge_base import (
     KnowledgeEntry,
 )
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
+from fore_rsi.workflow_runtimes.shared_docs import SharedDocEntry, SharedDocs
 from fore_rsi.workflow_runtimes.task import TASK_DIR_NAME, TaskStop, read_task_stop
 from fore_rsi.workflow_runtimes.watchdog_reports import WatchdogReports
 from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -291,6 +292,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.knowledge_base = KnowledgeBase(self.session_directory)
         self.knowledge_entries: list[KnowledgeEntry] = []
         self.meta_knowledge_entries: list[KnowledgeEntry] = []
+        self.shared_docs = SharedDocs(self.session_directory)
+        self.shared_entries: list[SharedDocEntry] = []
         self.language_path = ui_language_path()
         self.language_mtime_ns: int | None = None
         self.language = self.poll_language_file()
@@ -426,6 +429,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             usage,
             knowledge_entries,
             meta_knowledge_entries,
+            shared_entries,
             team_snapshot,
         ) = await asyncio.to_thread(self.poll_disk_snapshot)
         state = (
@@ -453,6 +457,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             round(usage.active_seconds or 0.0),
             knowledge_entries,
             meta_knowledge_entries,
+            shared_entries,
             team_snapshot,
         ) != (
             self.task_goal,
@@ -468,6 +473,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             round(self.usage_summary.active_seconds or 0.0),
             self.knowledge_entries,
             self.meta_knowledge_entries,
+            self.shared_entries,
             self.team_snapshot,
         ):
             (
@@ -481,6 +487,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 self.usage_summary,
                 self.knowledge_entries,
                 self.meta_knowledge_entries,
+                self.shared_entries,
                 self.team_snapshot,
             ) = (
                 task_goal,
@@ -493,6 +500,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 usage,
                 knowledge_entries,
                 meta_knowledge_entries,
+                shared_entries,
                 team_snapshot,
             )
             changed = True
@@ -529,6 +537,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         SessionUsageSummary,
         list[KnowledgeEntry],
         list[KnowledgeEntry],
+        list[SharedDocEntry],
         AgentTeamSnapshot,
     ]:
         """Execute all synchronous session disk reads inside a single background thread."""
@@ -550,6 +559,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         has_report = self.task_report_path.is_file()
         knowledge_entries = self.knowledge_base.list_session(KNOWLEDGE_KIND)
         meta_knowledge_entries = self.knowledge_base.list_session(META_KNOWLEDGE_KIND)
+        shared_entries = self.shared_docs.list_entries()
         team_snapshot = self.read_team_snapshot(len(paths))
 
         raw_state = None if workflow is None else str(workflow.get("state", WorkflowState.UNKNOWN))
@@ -573,6 +583,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             usage,
             knowledge_entries,
             meta_knowledge_entries,
+            shared_entries,
             team_snapshot,
         )
 
@@ -786,6 +797,16 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             self.details.show_selection()
             return
         self.details.expanded_knowledge_keys.add(entry_key)
+        self.details.show_selection()
+        await self.details.refresh_file()
+
+    async def action_toggle_shared_entry(self, entry_key: str) -> None:
+        """Expand or collapse one shared profile, runbook, or benchmark script inside `ProgressDetails`."""
+        if entry_key in self.details.expanded_shared_keys:
+            self.details.expanded_shared_keys.remove(entry_key)
+            self.details.show_selection()
+            return
+        self.details.expanded_shared_keys.add(entry_key)
         self.details.show_selection()
         await self.details.refresh_file()
 
@@ -1312,6 +1333,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             ("team-graph-tab", "Agent team"),
             ("overview-tab", "Overview"),
             ("cost-tab", "Cost & usage"),
+            ("shared-tab", "Shared & profiles"),
             ("knowledge-tab", "Task knowledge"),
             ("proposal-tab", "Proposal"),
             ("experiment", "Experiments"),

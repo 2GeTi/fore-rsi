@@ -72,6 +72,7 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
                 f"Session {name!r} already exists; use 'fore-rsi resume' or choose a new session name."
             )
         validate_workflow_spec(config.workflow.workflow_name)
+        WorkflowRunner.resolve_reference_sessions(config.workflow.references, config.output_dir)
         snapshot = await ensure_unused_terminal_session(name)
 
         # Stage 2: verify CLI installation, then overlap non-interactive auth probing with server boot.
@@ -476,6 +477,7 @@ def serialize_host_config(config: Config) -> str:
     raw["output_dir"] = str(config.output_dir)
     raw["cache_dir"] = str(config.cache_dir)
     raw["workflow"]["task"] = str(config.workflow.task) if config.workflow.task is not None else None
+    raw["workflow"]["references"] = list(config.workflow.references)
     raw["logging"]["file"] = str(config.logging.file) if config.logging.file is not None else None
     return json.dumps(raw)
 
@@ -493,6 +495,7 @@ def deserialize_host_config(payload: str) -> Config:
         workflow=WorkflowConfig(
             workflow_name=wf["workflow_name"],
             task=Path(wf["task"]) if wf.get("task") is not None else None,
+            references=tuple(wf.get("references") or ()),
             harness=wf.get("harness"),
             entry_model=wf.get("entry_model"),
             entry_effort=wf.get("entry_effort"),

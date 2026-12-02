@@ -106,6 +106,11 @@ ZH_TRANSLATIONS: dict[str, str] = {
         "工作流已暂停，点击左下角「恢复运行」或执行 fore-rsi resume 可继续。"
     ),
     "Cost & usage": "成本与用量",
+    "Shared & profiles": "共享与剖析",
+    "Architecture & runbooks ({count})": "架构画像与实验手册（{count} 份）",
+    "Profiling & Roofline ({count})": "稳态剖析与 Roofline（{count} 份）",
+    "Shared benchmarks & notes ({count})": "共享微基准与脚本（{count} 份）",
+    "No shared profiles or runbooks yet": "暂无共享剖析文档或运行手册",
     "Task knowledge": "任务知识库",
     "Domain knowledge ({count})": "知识（{count} 篇）",
     "Meta-knowledge ({count})": "元知识（{count} 篇）",

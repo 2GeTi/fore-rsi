@@ -75,7 +75,7 @@ async def track_experiment(
     experiment_commands: list[RequiredText] | None = None,
     estimated_seconds: PositiveInt | None = None,
     pid: int | None = None,
-    check_after_seconds: float = 60.0,
+    check_after_seconds: float | None = None,
     resource_ids: list[RequiredText] | None = None,
     required_units: int | None = None,
     *,
@@ -84,21 +84,22 @@ async def track_experiment(
     """Register or refresh background execution or capacity deferral for an assigned exploration item.
 
     Before starting commands, estimate the run's wall-clock duration (`estimated_seconds`). Use
-    `state="running"` after launching a non-trivial experiment in the background, passing the
-    concrete `experiment_commands` launched and your `estimated_seconds` on initial launch (optional
-    on later status refreshes unless adding commands). Supply `pid` for a local wrapper process to
-    receive an immediate wakeup when it exits, set `check_after_seconds` (5-1800s) for periodic
-    status reminders (pass `pid=0` when no local PID applies), and optionally pass `resource_ids`
-    to adjust the exact units leased by this run.
+    `state="running"` immediately after launching a background wrapper, passing the concrete
+    `experiment_commands` launched and `estimated_seconds` on initial launch. Supply `pid` for a
+    local wrapper process so the runtime wakes you automatically within 2 seconds as soon as that
+    PID exits—omit `check_after_seconds` when `pid` is provided so unnecessary mid-run polling
+    turns never block you from dispatching other free GPUs/units (set `check_after_seconds` in
+    5-1800s only when `pid=0` / no local PID applies or when you want an explicit mid-run check),
+    and optionally pass `resource_ids` to adjust the exact units leased by this run.
 
     Use `state="waiting_for_capacity"` before starting commands when active experiments across the
-    team currently occupy the units or capacity this item requires; its pre-leased units return to
-    the shared free pool immediately, and passing `required_units` (for example `2` or `4` for a
-    multi-unit run) lets the scheduler coalesce enough free units without starvation before
-    re-dispatching.
+    team currently occupy the units or co-located host capacity this item requires; its pre-leased
+    units return to the shared free pool immediately, and passing `required_units` (for example `3`
+    when an experiment needs 3 GPUs simultaneously) lets the scheduler coalesce enough free units
+    without starvation before re-dispatching.
 
-    Keep `note` a concise single-line summary of used devices/ports, log or job identifiers, and
-    current progress.
+    Keep `note` a concise single-line summary of host, `CUDA_VISIBLE_DEVICES`/devices, ports, and
+    log identifiers so peer Experimenters see your live physical placement at a glance.
     """
     experimenter.require_tool_submission(track_experiment.__name__, allow_multiple=True)
     try:

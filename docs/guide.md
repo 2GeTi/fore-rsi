@@ -130,6 +130,19 @@ You can stop a running session at any time—either from the Coordinator convers
 - Pause or finish via the Coordinator: Tell the Coordinator "Pause the workflow for now" to stop active work while keeping all in-flight branches and checkpoints resumable, or tell it "Stop and finish the task now" to retire unfinished branches and write the final `report.md`.
 - Network and quota resilience: Transient network drops, stream disconnects, and burst rate limits (`429`) trigger automatic exponential backoff and native conversation reconnection without losing in-flight progress. When a role is configured with multiple `(harness, model)` allocations (or a `quota: 0` standby fallback allocation) and one model hits a subscription or billing cap (`402` / quota limit), ForeRSI automatically shifts that role's slots onto its remaining healthy models so working Agent concurrency stays intact while resuming in-flight branches and background experiments in place. If all configured models for a required role are exhausted or connectivity remains down across retries, ForeRSI pauses the clock, checkpoints all active branches, records the cause in `Work progress` and `report.md`, and transitions cleanly to `stopped` so you can continue later with `fore-rsi resume` (including `--model` or Coordinator role updates to switch models).
 
+### Start a fresh session referencing prior sessions
+
+When an earlier session has gone through many iterations and you want a clean new session instead of continuing in place with `resume`, pass one or more prior session names via `--reference`:
+
+```bash
+fore-rsi --session sglang-round2 \
+  --workflow inference \
+  --reference sglang-round1 sglang-exp-alt \
+  --task tasks/inference-optimization/sglang-throughput.md
+```
+
+ForeRSI exposes each referenced session's `report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, and `shared/` directories read-only to the new team while keeping the original sessions untouched. Agents inspect those references on their own to pick up effective ideas, verified code changes, and evaluation setups while leaving behind stale branches and long conversation history.
+
 ### Run experiments yourself (external operator mode)
 
 If benchmarks must run on an external system or under manual operator control, tell the Coordinator to omit the `Experimenter` role (if Experimenters are currently active, let queued team runs finish first).

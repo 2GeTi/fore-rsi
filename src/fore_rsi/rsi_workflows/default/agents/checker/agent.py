@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 class CheckerAgent(BaseAgent):
     """Independent workgroup reviewer for Explorer proposals, implementations, and conclusions.
 
-    Seed study and review gates driven by `ExplorationSubflow`:
+    Seed study and review stages driven by `ExplorationSubflow`:
         [seed per harness]   `study_framework` --> [baseline `#0` review] --> `snapshot_fork_source`
         `review_direction`   --> `submit_direction_check`   (approve/reject proposed direction)
         `review_exploration` --> `submit_exploration_check` (approve/rework/retire implementation)

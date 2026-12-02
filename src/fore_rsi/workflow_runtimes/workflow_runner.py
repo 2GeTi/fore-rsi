@@ -9,7 +9,7 @@ import json
 import math
 import os
 import shutil
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from contextlib import suppress
 from pathlib import Path
 from time import monotonic
@@ -20,6 +20,7 @@ from loguru import logger
 
 from fore_rsi.config import AgentConfig, Config, ReasoningEffort, WorkflowConfig
 from fore_rsi.utils.paths import resolve_project_path, write_private_text
+from fore_rsi.workflow_runtimes.base_workflow import ReferenceSession
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
 
 if TYPE_CHECKING:
@@ -66,10 +67,14 @@ class WorkflowRunner:
                 raise ValueError(
                     f"Session {self.session_name!r} already exists; use 'fore-rsi resume' or choose a new session name."
                 )
+            self.reference_sessions = self.resolve_reference_sessions(
+                workflow_config.references, output_dir
+            )
         else:
             if not self.record_path.is_file():
                 raise FileNotFoundError(f"Session {self.session_name!r} does not exist.")
             record = json.loads(self.record_path.read_text(encoding="utf-8"))
+            self.reference_sessions = parse_saved_reference_sessions(record.get("references"))
             if isinstance(saved_wd := record.get("working_directory"), str) and saved_wd:
                 candidate_wd = Path(saved_wd)
                 if candidate_wd.is_dir():
@@ -98,6 +103,7 @@ class WorkflowRunner:
             session_directory=self.session_dir,
             cache_directory=resolved_cache,
         )
+        self.workflow.bind_reference_sessions(self.reference_sessions)
         self.workflow.resume = resume
         self.workflow.standby = standby
         self.workflow.prior_state = self.prior_state
@@ -271,7 +277,37 @@ class WorkflowRunner:
             )
             if requested_resolved != saved_resolved:
                 conflicts.append("--task")
+        if "--reference" in supplied_options:
+            saved_refs = tuple(
+                ref.name for ref in parse_saved_reference_sessions(record.get("references"))
+            )
+            if requested.references != saved_refs:
+                conflicts.append("--reference")
         return conflicts
+
+    @staticmethod
+    def resolve_reference_sessions(
+        names: Sequence[str],
+        output_dir: Path,
+    ) -> tuple[ReferenceSession, ...]:
+        """Resolve `--reference` session names to verified read-only `ReferenceSession` directories."""
+        if not names:
+            return ()
+        from fore_rsi.sessions.manager import resolve_session_storage
+
+        resolved: list[ReferenceSession] = []
+        seen: set[str] = set()
+        for name in names:
+            if name in seen:
+                continue
+            seen.add(name)
+            ref_output_dir = resolve_session_storage(name, output_dir)
+            ref_record = WorkflowRunner.session_record_path(ref_output_dir, name)
+            if not ref_record.is_file():
+                raise ValueError(f"Referenced session {name!r} does not exist.")
+            ref_dir = WorkflowRunner.session_directory(ref_output_dir, name).resolve()
+            resolved.append(ReferenceSession(name=name, directory=ref_dir))
+        return tuple(resolved)
 
     @staticmethod
     def resolve_saved_config(
@@ -308,9 +344,13 @@ class WorkflowRunner:
                 else fallback_cache
             )
         )
+        saved_refs = tuple(
+            ref.name for ref in parse_saved_reference_sessions(record.get("references"))
+        )
         merged = WorkflowConfig(
             workflow_name=workflow_spec,
             task=Path(saved_task) if isinstance(saved_task, str) and saved_task else None,
+            references=saved_refs,
             harness=str(record.get("harness") or AgentConfig.harness),
             entry_model=(
                 overrides.entry_model
@@ -639,6 +679,11 @@ class WorkflowRunner:
             "working_directory": str(self.working_directory),
             "state": state,
         }
+        if self.reference_sessions:
+            record["references"] = [
+                {"name": ref.name, "directory": str(ref.directory)}
+                for ref in self.reference_sessions
+            ]
         if state != WorkflowState.RUNNING and self.workflow.stop_reason:
             record["stop_reason"] = self.workflow.stop_reason
         if standby and process is not None:
@@ -650,6 +695,21 @@ class WorkflowRunner:
         if os.name == "nt":
             record["windows_stop_request"] = True
         write_private_text(self.record_path, json.dumps(record, indent=2) + "\n")
+
+
+def parse_saved_reference_sessions(raw: object) -> tuple[ReferenceSession, ...]:
+    """Parse persisted `references` entries from `runtime/workflow.json` into `ReferenceSession`s."""
+    if not isinstance(raw, list):
+        return ()
+    parsed: list[ReferenceSession] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        directory = entry.get("directory")
+        if isinstance(name, str) and name and isinstance(directory, str) and directory:
+            parsed.append(ReferenceSession(name=name, directory=Path(directory).expanduser().resolve()))
+    return tuple(parsed)
 
 
 def instantiate_workflow(

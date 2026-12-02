@@ -130,6 +130,19 @@ Coordinator 会将该方向加入待探索队列，交给下一组空闲的 Expl
 - 通过 Coordinator 暂停或终结任务：在对话中告诉 Coordinator「先暂停工作流」，系统会停下当前执行并完整保留在途探索与断点以便后续恢复；告诉 Coordinator「结束并终止整个任务」，系统会归档未完成分支并生成最终 `report.md`。
 - 网络中断与配额自动递补：遇到瞬时网络抖动、流连接断开或短时限流（`429`）时，Agent 会自动按指数退避等待并重连原有本地对话，不丢失在途上下文。若某个角色配置了多个 `(harness, model)` 槽位（或声明了 `quota: 0` 的后备递补模型），当其中某一模型触发订阅上限或余额耗尽（`402` / 配额上限）时，ForeRSI 会自动将该模型的槽位递补至其余可用模型并原地接续在途分支与后台实验，保持工作 Agent 数量不降级；仅当必选角色的所有配置模型均耗尽或长时间断网时，系统才会暂停计时、落盘全部在途分支断点，并在 `Work progress` 顶栏与 `report.md` 记录原因后平稳进入 `stopped` 状态，待额度恢复或通过 `fore-rsi resume --model <新模型>`（或让 Coordinator 调整角色模型）后即可原地续跑。
 
+### 参考历史会话开启新实验
+
+如果上一轮会话已经迭代了很多分支，你希望干干净净新开一组实验而不是原地 `resume`，可以通过 `--reference` 传入一个或多个历史会话名：
+
+```bash
+fore-rsi --session sglang-round2 \
+  --workflow inference \
+  --reference sglang-round1 sglang-exp-alt \
+  --task tasks/inference-optimization/sglang-throughput_zh.md
+```
+
+ForeRSI 会把每个被引用会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/` 目录以只读方式暴露给新团队，同时完全不改动原会话。新会话保持独立的探索池与清爽上下文，由团队自主查阅参考并挑出有效思路、代码改动与评测设置继续推进。
+
 ### 由外部操作员手动执行实验
 
 如果基准测试需要在外部受控环境中由人工执行，可让 Coordinator 在团队配置中省略 `Experimenter` 角色（若当前已有 Experimenter 正在运行或排队，需先等队内实验收尾后再切换）。

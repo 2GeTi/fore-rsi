@@ -27,7 +27,11 @@ if TYPE_CHECKING:
         ForkSnapshot,
         InboxMessage,
     )
-    from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow, SharedCache
+    from fore_rsi.workflow_runtimes.base_workflow import (
+        BaseWorkflow,
+        ReferenceSession,
+        SharedCache,
+    )
     from fore_rsi.workflow_runtimes.experiment_report import (
         ExperimentMetricResult,
         ExperimentReport,
@@ -50,6 +54,11 @@ if TYPE_CHECKING:
         validate_knowledge_tree,
     )
     from fore_rsi.workflow_runtimes.run_state import WorkflowState
+    from fore_rsi.workflow_runtimes.shared_docs import (
+        SHARED_DIR_NAME,
+        SharedDocEntry,
+        SharedDocs,
+    )
     from fore_rsi.workflow_runtimes.task import (
         Task,
         TaskRevision,
@@ -83,8 +92,12 @@ _EXPORTS = {
     "ModelPricing": "fore_rsi.agent_runtimes.usage:ModelPricing",
     "PricingTier": "fore_rsi.agent_runtimes.usage:PricingTier",
     "Quota": "fore_rsi.workflow_runtimes.agent_scheduler:Quota",
+    "ReferenceSession": "fore_rsi.workflow_runtimes.base_workflow:ReferenceSession",
+    "SHARED_DIR_NAME": "fore_rsi.workflow_runtimes.shared_docs:SHARED_DIR_NAME",
     "SessionUsageSummary": "fore_rsi.agent_runtimes.usage:SessionUsageSummary",
     "SharedCache": "fore_rsi.workflow_runtimes.base_workflow:SharedCache",
+    "SharedDocEntry": "fore_rsi.workflow_runtimes.shared_docs:SharedDocEntry",
+    "SharedDocs": "fore_rsi.workflow_runtimes.shared_docs:SharedDocs",
     "Task": "fore_rsi.workflow_runtimes.task:Task",
     "TaskRevision": "fore_rsi.workflow_runtimes.task:TaskRevision",
     "TaskStop": "fore_rsi.workflow_runtimes.task:TaskStop",
@@ -104,6 +117,7 @@ _EXPORTS = {
 }
 
 __all__ = [
+    "SHARED_DIR_NAME",
     "AgentAllocation",
     "AgentScheduler",
     "AgentState",
@@ -126,8 +140,11 @@ __all__ = [
     "ModelPricing",
     "PricingTier",
     "Quota",
+    "ReferenceSession",
     "SessionUsageSummary",
     "SharedCache",
+    "SharedDocEntry",
+    "SharedDocs",
     "Task",
     "TaskRevision",
     "TaskStop",

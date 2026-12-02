@@ -13,6 +13,7 @@ NEW_SESSION_ONLY_OPTIONS = frozenset({
     "--workflow",
     "--task",
     "--harness",
+    "--reference",
 })
 
 RESUME_OVERRIDE_OPTIONS = frozenset({
@@ -68,6 +69,21 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
     ):
         print("fore-rsi: --session must be a single directory name.", file=sys.stderr)
         raise SystemExit(2)
+
+    target_session = config.session if config.session is not None else Config.DEFAULT_SESSION_NAME
+    for ref_name in config.workflow.references:
+        if ref_name in {"", ".", ".."} or Path(ref_name).name != ref_name:
+            print(
+                f"fore-rsi: --reference {ref_name!r} must be a single session directory name.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        if ref_name == target_session:
+            print(
+                f"fore-rsi: --reference cannot point to the current session {target_session!r}.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
 
     # Stage 2: verify task file existence and pluggable workflow / harness names early.
     if config.workflow.task is not None:

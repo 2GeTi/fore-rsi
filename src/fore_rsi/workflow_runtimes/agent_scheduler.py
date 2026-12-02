@@ -98,6 +98,7 @@ class AgentScheduler:
         self.on_capacity_change: Callable[[], None] | None = None
         self.waiting_requests: deque[AgentCreationRequest] = deque()
         self.active_agents: dict[BaseAgent, Slot] = {}
+        self.dormant_agents: dict[BaseAgent, Slot] = {}
         self.scheduler_condition = asyncio.Condition()
 
     async def create_agent[AgentT: BaseAgent](
@@ -300,15 +301,54 @@ class AgentScheduler:
 
         return agent
 
-    async def release(self, agent: BaseAgent) -> bool:
-        """Release `agent`'s reserved slot and wake any queued `create_agent` requests."""
+    async def park_agent(self, agent: BaseAgent) -> bool:
+        """Move `agent` from `active_agents` to `dormant_agents`, freeing its quota slot without closing its pane."""
         async with self.scheduler_condition:
-            if agent not in self.active_agents:
+            slot = self.active_agents.pop(agent, None)
+            if slot is None:
                 return False
-            del self.active_agents[agent]
+            self.dormant_agents[agent] = slot
             self.scheduler_condition.notify_all()
             if self.on_capacity_change is not None:
                 self.on_capacity_change()
+            return True
+
+    async def reactivate_agent(self, agent: BaseAgent) -> bool:
+        """Re-admit a dormant `agent` into `active_agents` when its `(role, settings)` slot has free quota."""
+        if agent.state == AgentState.FAILED or getattr(agent.agent_runtime, "closed", False):
+            await self.release(agent)
+            return False
+        async with self.scheduler_condition:
+            if agent in self.active_agents:
+                return True
+            slot = self.dormant_agents.get(agent)
+            if slot is None:
+                return False
+            role, settings = slot
+            if (settings[0], settings[1]) in self.exhausted_models:
+                return False
+            limit = self.quotas.get(role, {}).get(settings, 0)
+            occupied = Counter(self.active_agents.values())
+            if limit != "unlimited" and occupied[role, settings] >= limit:
+                return False
+            self.active_agents[agent] = self.dormant_agents.pop(agent)
+            self.scheduler_condition.notify_all()
+            if self.on_capacity_change is not None:
+                self.on_capacity_change()
+        await agent.set_state(AgentState.SLEEPING)
+        return True
+
+    async def release(self, agent: BaseAgent) -> bool:
+        """Release `agent`'s reserved or dormant slot and wake any queued `create_agent` requests."""
+        async with self.scheduler_condition:
+            was_active = self.active_agents.pop(agent, None) is not None
+            was_dormant = self.dormant_agents.pop(agent, None) is not None
+            if not was_active and not was_dormant:
+                return False
+            if was_active:
+                self.scheduler_condition.notify_all()
+                if self.on_capacity_change is not None:
+                    self.on_capacity_change()
             return True
 
     @asynccontextmanager

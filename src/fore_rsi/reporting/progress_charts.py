@@ -236,9 +236,9 @@ def render_milestones_chart(
     # Reserve generous top room for phase titles + upper callouts and bottom room for lower callouts.
     upward = scale.use_multiplier or direction == "higher"
     proj_y = ys[-1] + (span * 0.16 if upward else -span * 0.16)
-    low_bound = min(y_min_data, proj_y) - span * 0.28
+    low_bound = min(y_min_data, proj_y) - span * 0.34
     if scale.use_multiplier:
-        low_bound = max(0.0, min(0.84, y_min_data - span * 0.24))
+        low_bound = max(0.0, y_min_data - span * 0.34)
     high_bound = max(y_max_data, proj_y) + span * 0.42
     axis.set_ylim(low_bound, high_bound)
 
@@ -934,7 +934,7 @@ def place_milestone_callouts(
     for seg_idx in range(len(xs) - 1):
         x0, y0 = xs[seg_idx], ys[seg_idx]
         x1, y1 = xs[seg_idx + 1], ys[seg_idx + 1]
-        for frac in (0.25, 0.5, 0.75):
+        for frac in (0.08, 0.16, 0.25, 0.38, 0.5, 0.65, 0.8, 0.92):
             curve_pixels.append(
                 tuple(axis.transData.transform((x0 + (x1 - x0) * frac, y0 + (y1 - y0) * frac)))
             )
@@ -981,6 +981,7 @@ def place_milestone_callouts(
             zorder=6,
         )
 
+    y_span = max(max(ys) - min(ys), 1e-6)
     for idx, (x, y, stop) in enumerate(zip(xs, ys, stops)):
         badge = scale.badge_text(stop.raw_value)
         if idx == 0 or idx == len(ys) - 1:
@@ -989,9 +990,9 @@ def place_milestone_callouts(
             prefer_above = ((len(ys) - 1 - idx) % 2 == 0)
             prev_dy = y - ys[idx - 1]
             next_dy = ys[idx + 1] - y
-            if prev_dy > 0 and next_dy <= 0:
+            if prev_dy > 0 and next_dy <= prev_dy * 0.25:
                 prefer_above = True
-            elif prev_dy == 0 and next_dy > 0:
+            elif next_dy > prev_dy + y_span * 0.12:
                 prefer_above = False
 
         directions = [1, -1] if prefer_above else [-1, 1]

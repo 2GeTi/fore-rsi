@@ -4,6 +4,8 @@
 .venv/
 /cache/
 /outputs/
+/tasks/local/
+*.local.md
 __pycache__/
 *.py[cod]
 *.egg-info/

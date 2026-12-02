@@ -3,17 +3,18 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Before this node finalizes and the workgroup opens a new node, check both **whether finalizing this node now is justified (`approved`)** and **what new progress it added (`made_progress`)**:
+Before this node finalizes and this persistent workgroup moves on to its next node, check both **whether finalizing this node now is justified (`approved`)** and **what new progress it added (`made_progress`)**:
 
 {{ exploration_item }}
 Completed experiment rounds on this node: `{{ in_node_rounds | default(0) }}`
 
 Explorer's conclusion: {{ conclusion }}
-Check the evidence in `{{ exploration_record_path }}` against the starting point, earlier work{% if knowledge_base.active_session_index_path("knowledge") %}, and recorded session knowledge (`{{ knowledge_base.active_session_index_path("knowledge") }}`){% endif %}. For measurement claims, read `progress.md` beside that record and verify each cited value against its `status` (`valid` vs `reference`) and tested configuration:
-- Guard against premature node finalization (`approved=false`, `made_progress=false`):
-  - On baseline `#0`: if `#0` failed to launch or OOMed due to default runtime/cache/memory flags (such as static memory fraction or model-mode settings) while valid CLI/runtime flags on the unmodified codebase can establish a runnable baseline, reject finalization (`approved=false`) and instruct the Explorer to stay on `#0` (`retry_experiment`) until baseline metrics are measured.
-  - On candidate nodes: if the Explorer is closing or abandoning this node prematurely—such as stopping after a fixable 1-line config/flag error instead of retrying in place, or opening a child node to continue the exact same unfinished mechanism that belongs in an in-place `advance_experiment` iteration—reject finalization (`approved=false`) and state what to complete on this node first.
-- When this node's own objective is genuinely complete or cleanly falsified (`approved=true`), assess `made_progress`: a reusable validated implementation, a quantitative bottleneck breakdown or empirical discovery, or a clean falsification counts as `made_progress=true`; repeating a known result, renaming a direction, or proposing future work without new evidence sets `made_progress=false`.
+Check the evidence in `{{ exploration_record_path }}` against the starting point, `{{ shared_directory }}`, and earlier work{% if knowledge_base.active_session_index_path("knowledge") %} (`{{ knowledge_base.active_session_index_path("knowledge") }}`){% endif %}. For measurement claims, read `progress.md` beside that record and verify each cited value against its `status` (`valid` vs `reference`) and tested configuration:
+- Guard against premature node finalization AND misdiagnosing implementation bugs as "direction saturation" (`approved=false`, `made_progress=false`):
+  - On baseline `#0`: if `#0` failed to launch or OOMed due to default runtime/cache/memory flags while valid CLI/runtime flags on the unmodified codebase can establish a runnable baseline, reject finalization (`approved=false`) and instruct the Explorer to stay on `#0` (`retry_experiment`) until baseline metrics are measured.
+  - On candidate nodes: if the Explorer is abandoning a theoretically sound mechanism after a fixable implementation/integration defect (such as an untriggered fast path, accidental slow fallback, hidden host-device sync, graph break, or config bug) or falsely claiming the direction is "saturated" when diagnostics / theoretical Roofline bounds still show large headroom, reject finalization (`approved=false`) and instruct the Explorer either to fix and re-test in place (`retry_experiment` / `advance_experiment`) or to correct the root-cause attribution so a buggy implementation is never recorded as a falsified idea.
+  - Note on tiered evaluation: a single-feature candidate node that cleanly verified its speedup and correctness on a targeted `reference` fast-screen check MAY finalize as `mature` (`publish: true`, `adopted_conditions: []`) without running a slow full-suite `valid` benchmark—full `valid` runs are required only when claiming `adopted_conditions`, confirming `stop_conditions`, or validating multi-parent frontier syntheses / major trunks.
+- When this node's own objective is genuinely complete or rigorously diagnosed (`approved=true`), assess `made_progress`: a verified `mature` implementation (`valid` or fast-screened `reference`), a quantitative bottleneck/Roofline breakdown, or a rigorously attributed negative bound counts as `made_progress=true`; repeating a known result or ending without new evidence sets `made_progress=false`.
 {% if stop_conditions %}
 Whole-task stop conditions (confirmable only when `approved=true` and backed by `valid` measurements when experiments are used): {{ stop_conditions | tojson }}
 {% endif %}

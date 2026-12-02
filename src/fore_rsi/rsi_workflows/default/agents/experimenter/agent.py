@@ -10,6 +10,7 @@ running, construct concrete `experiment_commands` on their leased units while ke
 checkouts untouched, reuse warm state to minimize turnaround time, and publish `experiment_report.json`.
 """
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -102,96 +103,147 @@ class ExperimenterAgent(BaseAgent):
         await self.run_unstructured_turn(prompt, step="study_framework")
 
     async def run_experiment(self, exploration_item_id: str, resource_grant: str) -> str | None:
-        """Start, defer, or complete `exploration_item_id`; return `None` when settled or failure text.
+        """Start, defer, or complete a single assigned item (`run_experiments` single-item entry)."""
+        return await self.run_experiments(((exploration_item_id, resource_grant),))
 
-        Called by `ExperimentSubflow.measure_exploration_item`.
+    async def run_experiments(
+        self,
+        assignments: Sequence[tuple[str, str]],
+    ) -> str | None:
+        """Start, defer, or complete one or more concurrently assigned exploration items.
+
+        Called by `ExperimentSubflow.measure_exploration_items` so a small Experimenter team (e.g.,
+        2 Experimenters managing 4+ GPUs) can launch multiple independent runs onto free units in a
+        single turn without serial turn-by-turn blocking.
 
         Execution and retry safety flow:
             [attempt 1: `run_experiment.j2`]
-                +-- quick run finished          --> `submit_experiment_report(exploration_id)`
-                +-- launched in background      --> `track_experiment(exploration_id, state="running", ...)`
-                +-- team capacity currently full -> `track_experiment(exploration_id, state="waiting_for_capacity", ...)`
-                +-- target item still unsettled --> retry prompt collects existing run/artifacts ONLY (never reruns!)
+                +-- quick run finished          --> `submit_experiment_report(exploration_id=...)`
+                +-- launched in background      --> `track_experiment(exploration_id=..., state="running", pid=...)`
+                +-- team capacity currently full -> `track_experiment(exploration_id=..., state="waiting_for_capacity", ...)`
+                +-- any item still unsettled    --> retry prompt collects unsettled items ONLY (never reruns!)
         """
+        if not assignments:
+            return None
         team = self.workflow.experiments
         self.turn_settled_ids = set()
         report_tool = submit_experiment_report.__name__
         track_tool = track_experiment.__name__
         exploration_pool = self.workflow.exploration_pool
-        exploration_item = exploration_pool.get(exploration_item_id)
-        report_path = exploration_pool.item_file(
-            exploration_item_id, EXPERIMENT_REPORT_FILENAME, name=exploration_item.name,
-        )
-        ancestors = sorted(
-            exploration_pool.ancestor_ids(exploration_item_id),
-            key=lambda key: (0, int(key)) if key.isdecimal() else (1, key),
-        )
-        interrupted_run = team.interrupted_runs.get(exploration_item_id)
-        resumed_interrupted = interrupted_run is not None
-        interrupted_note = (
-            interrupted_run.note if interrupted_run is not None and interrupted_run.note else None
-        )
-        artifacts_directory = (
-            exploration_pool.item_directory(exploration_item_id, exploration_item.name) / "artifacts"
-        ).resolve()
+        assigned_id_set = {eid for eid, _ in assignments}
+
+        batch_entries: list[dict[str, object]] = []
+        for exploration_item_id, resource_grant in assignments:
+            exploration_item = exploration_pool.get(exploration_item_id)
+            report_path = exploration_pool.item_file(
+                exploration_item_id, EXPERIMENT_REPORT_FILENAME, name=exploration_item.name,
+            )
+            ancestors = sorted(
+                exploration_pool.ancestor_ids(exploration_item_id),
+                key=lambda key: (0, int(key)) if key.isdecimal() else (1, key),
+            )
+            interrupted_run = team.interrupted_runs.get(exploration_item_id)
+            artifacts_directory = (
+                exploration_pool.item_directory(exploration_item_id, exploration_item.name)
+                / "artifacts"
+            ).resolve()
+            batch_entries.append({
+                "exploration_item": exploration_item,
+                "ancestor_ids": ancestors,
+                "exploration_record_path": exploration_pool.exploration_record_path(
+                    exploration_item_id, name=exploration_item.name,
+                ),
+                "artifacts_directory": artifacts_directory,
+                "report_path": report_path,
+                "resource_grant": resource_grant,
+                "leased_units": list(team.experiment_leases.get(exploration_item_id, ())),
+                "resumed_interrupted": interrupted_run is not None,
+                "interrupted_note": (
+                    interrupted_run.note if interrupted_run is not None and interrupted_run.note else None
+                ),
+            })
+
+        primary = batch_entries[0]
         current_prompt = self.workflow.render_role_prompt("experimenter/run_experiment.j2", {
             "task_file": self.workflow.task.current_revision_file,
             "runbook_path": self.workflow.runbook_path,
             "shared_cache": self.workflow.shared_cache,
-            "artifacts_directory": artifacts_directory,
-            "exploration_item": exploration_item,
-            "ancestor_ids": ancestors,
-            "exploration_record_path": exploration_pool.exploration_record_path(
-                exploration_item_id, name=exploration_item.name,
-            ),
-            "report_path": report_path,
-            "resource_grant": resource_grant,
+            "artifacts_directory": primary["artifacts_directory"],
+            "exploration_item": primary["exploration_item"],
+            "ancestor_ids": primary["ancestor_ids"],
+            "exploration_record_path": primary["exploration_record_path"],
+            "report_path": primary["report_path"],
+            "resource_grant": primary["resource_grant"],
+            "leased_units": primary["leased_units"],
+            "resumed_interrupted": primary["resumed_interrupted"],
+            "interrupted_note": primary["interrupted_note"],
+            "batch_assignments": batch_entries if len(batch_entries) > 1 else [],
             "inventory": team.resource_units,
-            "leased_units": list(team.experiment_leases.get(exploration_item_id, ())),
             "free_units": list(team.free_units()),
             "allocations": team.resource_assignments(),
-            "active_experiments": team.describe_member_runs(self, exclude_id=exploration_item_id),
-            "queued_experiments": team.queued_experiment_summaries(
-                self, exclude_id=exploration_item_id
-            ),
+            "active_experiments": [
+                run
+                for run in team.describe_member_runs(self)
+                if str(run["exploration_id"]) not in assigned_id_set
+            ],
+            "peer_active_experiments": team.describe_peer_runs(self),
+            "queued_experiments": [
+                q
+                for q in team.queued_experiment_summaries(self)
+                if str(q["exploration_id"]) not in assigned_id_set
+            ],
             "comparison_catalog": exploration_pool.comparison_catalog(),
-            "resumed_interrupted": resumed_interrupted,
-            "interrupted_note": interrupted_note,
             "tool": report_tool,
             "track_tool": track_tool,
         })
 
-        # Invariant: Only the initial prompt may issue experiment commands; retry prompts inspect
-        # existing processes/artifacts so an unsettled turn never double-launches hardware jobs.
-        settle_only = (
-            f"Settle item {exploration_item_id} without starting or repeating commands: "
-            f"if its job is actively running in the background, register it with "
-            f"`{track_tool}(exploration_id={exploration_item_id!r}, state='running', experiment_commands=[...], estimated_seconds=..., note=..., pid=..., check_after_seconds=...)`; "
-            f"if you have not started it and active runs across the team occupy the needed capacity, defer it with "
-            f"`{track_tool}(exploration_id={exploration_item_id!r}, state='waiting_for_capacity', required_units=..., note=...)`; "
-            f"otherwise write or correct `{report_path}` from existing artifacts only and call "
-            f"`{report_tool}(exploration_id={exploration_item_id!r})`. Set resources_released only if reuse is confirmed safe."
-        )
+        def unsettled_ids() -> list[str]:
+            return [
+                eid
+                for eid, _ in assignments
+                if eid in team.assigned_experiments and eid not in self.turn_settled_ids
+            ]
+
+        def build_settle_prompt(remaining_ids: list[str]) -> str:
+            return (
+                f"Settle remaining assigned item(s) {remaining_ids} without starting duplicate commands: "
+                f"for each unsettled item, if its job is running in the background, register it with "
+                f"`{track_tool}(exploration_id=..., state='running', experiment_commands=[...], estimated_seconds=..., note=..., pid=...)`; "
+                f"if not started and active team runs occupy the needed capacity, defer it with "
+                f"`{track_tool}(exploration_id=..., state='waiting_for_capacity', required_units=..., note=...)`; "
+                f"otherwise write its `experiment_report.json` from existing artifacts only and call "
+                f"`{report_tool}(exploration_id=...)`. Set resources_released only if reuse is confirmed safe."
+            )
+
         limit = max(1, self.workflow_config.max_attempts)
         attempts_used = 0
         first_turn = True
         try:
             while attempts_used < limit:
+                remaining = unsettled_ids()
+                if not remaining:
+                    return None
+                previous_remaining = len(remaining)
                 self.allow_resource_changes = first_turn
                 first_turn = False
+                settle_prompt = build_settle_prompt(remaining)
                 submitted = await self.request_submission(
                     current_prompt,
                     self.dispatch_tools,
                     max_attempts=limit - attempts_used,
-                    retry_prompt=settle_only,
-                    is_step_complete=lambda: exploration_item_id in self.turn_settled_ids,
+                    retry_prompt=settle_prompt,
+                    is_step_complete=lambda: not unsettled_ids(),
                 )
-                if exploration_item_id in self.turn_settled_ids:
+                remaining = unsettled_ids()
+                if not remaining:
                     return None
-                attempts_used += self.step_tool_calls.attempt_number if self.step_tool_calls else 1
-                if not submitted:
-                    break
-                current_prompt = settle_only
+                if len(remaining) < previous_remaining:
+                    attempts_used = 0
+                else:
+                    attempts_used += self.step_tool_calls.attempt_number if self.step_tool_calls else 1
+                    if not submitted:
+                        break
+                current_prompt = build_settle_prompt(remaining)
         finally:
             self.allow_resource_changes = False
         return "Report or tracking submission attempts exhausted."
@@ -218,6 +270,7 @@ class ExperimenterAgent(BaseAgent):
             "task_file": self.workflow.task.current_revision_file,
             "due_runs": due_runs,
             "other_active_runs": other_active_runs,
+            "peer_active_experiments": team.describe_peer_runs(self),
             "your_resources": list(team.member_leased_units(self)),
             "free_units": list(team.free_units()),
             "allocations": team.resource_assignments(),

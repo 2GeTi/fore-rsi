@@ -34,11 +34,17 @@ fore-rsi run --session sglang-throughput \
   --harness pi \
   --model gpt-5.4 \
   --task tasks/inference-optimization/sglang-throughput_zh.md
+
+# 新建一组独立会话，同时将一个或多个历史会话作为只读参考暴露给团队
+fore-rsi --session sglang-round2 \
+  --workflow inference \
+  --reference sglang-throughput sglang-baseline-exp \
+  --task tasks/inference-optimization/sglang-throughput_zh.md
 ```
 
 - 要求在交互式终端中运行（`stdin` 与 `stdout` 均连接到 TTY）。
-- 省略位置子命令时：若目标会话（省略 `--session` 时为 `default`）尚无 `runtime/workflow.json` 记录，则创建并启动新工作流；若已有 `runtime/workflow.json` 且未传入与原会话冲突的 `--workflow`、`--task` 或 `--harness`，则直接打开该会话。对于已停止的会话，在后端凭据就绪时会同步挂载待命的 Coordinator，可在浏览进展时随时点击左侧栏底部的 `▶ 恢复运行` 或向 Coordinator 发消息触发全面恢复运行。
-- 显式传入 `run`（或对已有会话传入不同的 `--workflow`、`--task`、`--harness`）在同名会话已存在工作流记录时会以退出码 `2` 报错退出（若仅存在同名终端快照则以退出码 `1` 退出）。
+- 省略位置子命令时：若目标会话（省略 `--session` 时为 `default`）尚无 `runtime/workflow.json` 记录，则创建并启动新工作流；若已有 `runtime/workflow.json` 且未传入与原会话冲突的 `--workflow`、`--task`、`--harness` 或 `--reference`，则直接打开该会话。对于已停止的会话，在后端凭据就绪时会同步挂载待命的 Coordinator，可在浏览进展时随时点击左侧栏底部的 `▶ 恢复运行` 或向 Coordinator 发消息触发全面恢复运行。
+- 显式传入 `run`（或对已有会话传入不同的 `--workflow`、`--task`、`--harness`、`--reference`）在同名会话已存在工作流记录时会以退出码 `2` 报错退出（若仅存在同名终端快照则以退出码 `1` 退出）。
 - 启动新会话前，若所选后端 CLI 尚未安装，ForeRSI 会自动安装并执行凭据检查（`ensure_authenticated`），按需在当前终端引导完成原生登录或工作区信任确认。
 - 在已连接的 ForeRSI 终端内，所有窗口作为统一整体管理：点击侧边栏左下角的 `后台运行`（或按 `Ctrl+B` 松开再按 `q`）可退回终端并保持会话在后台运行；在活跃或待命工作区连按两次 `Ctrl+C`（离线归档视图按一次 `Ctrl+C`）则快速停止工作流宿主与终端服务，并保留检查点与会话文件。
 
@@ -54,7 +60,7 @@ fore-rsi resume --session sglang-throughput
 fore-rsi resume --session sglang-throughput --model gpt-5.4 --effort high
 ```
 
-- 要求在交互式终端中执行且目标会话已存在（省略 `--session` 时为 `default`）；会话不存在或传入 `--workflow`、`--task`、`--harness` 时以退出码 `2` 退出。
+- 要求在交互式终端中执行且目标会话已存在（省略 `--session` 时为 `default`）；会话不存在或传入 `--workflow`、`--task`、`--harness`、`--reference` 时以退出码 `2` 退出。
 - 若会话已在 `running` 状态则直接重连；若处于 `stopped`、`interrupted`、`failed` 或 `completed` 状态，则先校验后端 CLI 登录凭据再恢复运行。
 - 未触发全任务停止锁时会自动续跑在途探索工作组、候选代码目录及排队/中断的实验（重启后由 Experimenter 自检并清理上次中断残留的测试进程）；若上次因 `time_budget` 到期、满足 `stop_conditions`、用户通过 `stop_workflow` 结束任务（`operator`）或已 `completed` 结束，则进入 Coordinator 交互态等待用户补充指令后继续执行。
 
@@ -130,12 +136,13 @@ fore-rsi delete --session sglang-throughput
 
 ### 工作流选项
 
-`--workflow`、`--task` 与 `--harness` 仅在新建会话（`run` 或默认新建）时有效；`--model`、`--effort`、`--max-attempts`、`--max-rounds-without-progress` 与 `--cache-dir` 也可搭配 `resume` 覆盖原保存值。将工作流选项或 `--cache-dir` 与 `list`、`stop`、`delete` 同时传入会以退出码 `2` 退出。
+`--workflow`、`--task`、`--harness` 与 `--reference` 仅在新建会话（`run` 或默认新建）时有效；`--model`、`--effort`、`--max-attempts`、`--max-rounds-without-progress` 与 `--cache-dir` 也可搭配 `resume` 覆盖原保存值。将工作流选项或 `--cache-dir` 与 `list`、`stop`、`delete` 同时传入会以退出码 `2` 退出。
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--workflow NAME \| MODULE:CLASS` | `default` | 内置工作流名称（`default` 或 `inference`）、通过 `fore_rsi.workflows` entry point 安装的插件名，或从当前目录/项目根目录解析的 Python `module:ClassName` 类路径 |
 | `--task PATH` | 无 | 按当前工作目录解析的 Markdown 任务文件路径，启动后自动交由入口 Agent 读取并启动团队 |
+| `--reference SESSION [SESSION ...]` | 无 | 指定一个或多个已有历史会话名，以只读方式暴露其 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/` 目录，让新团队自主查阅并筛选有效思路、代码改动与评测方案，不修改原会话。支持空格分隔多个名称（`--reference s1 s2`）或重复传参 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 入口 Agent 及未单独指定 `harness` 的角色默认使用的原生 CLI 后端（兼容 `antigravity` 别名） |
 | `--model STR` | 后端默认 | 指定入口 Agent（如 `default` 工作流中的 Coordinator）使用的模型名称 |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | 后端默认 | 指定入口 Agent 的推理强度档位 |

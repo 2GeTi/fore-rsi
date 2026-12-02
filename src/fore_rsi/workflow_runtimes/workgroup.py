@@ -91,6 +91,44 @@ class Workgroup:
                         cleanup.push_async_callback(self.discard_member, task.result())
             raise
 
+    def has_active_members(self, roles: Sequence[type[BaseAgent]] = ()) -> bool:
+        """Return whether every required role (or existing member) is live and non-dormant."""
+        if roles:
+            return all(
+                any(
+                    isinstance(agent, role)
+                    and agent.state not in (AgentState.RETIRED, AgentState.FAILED)
+                    for agent in self.agents.values()
+                )
+                for role in roles
+            )
+        return bool(self.agents) and all(
+            agent.state not in (AgentState.RETIRED, AgentState.FAILED)
+            for agent in self.agents.values()
+        )
+
+    async def park_members(self) -> None:
+        """Park all live members into `RETIRED` dormancy without closing their terminal panes."""
+        live = [
+            agent
+            for agent in self.agents.values()
+            if agent.state not in (AgentState.RETIRED, AgentState.FAILED)
+        ]
+        if not live:
+            return
+        await asyncio.gather(*(agent.park_in_place() for agent in live))
+
+    async def reactivate_members(self, workflow: BaseWorkflow) -> bool:
+        """Reactivate dormant `RETIRED` members in place, discarding only failed or quota-ineligible ones."""
+        await self.discard_failed_members()
+        for agent in tuple(self.agents.values()):
+            if (
+                agent.state == AgentState.RETIRED
+                and not await workflow.agent_scheduler.reactivate_agent(agent)
+            ):
+                await self.discard_member(agent)
+        return self.has_active_members()
+
     async def close_members(self) -> None:
         """Close all active members concurrently and retain their transcript paths."""
         members = tuple(self.agents.values())

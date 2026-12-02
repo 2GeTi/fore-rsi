@@ -44,6 +44,9 @@ Trace the complete execution and cleanup path across owning modules before editi
   teardown together unless ownership transfer is explicit in the API.
 - Keep `workflow_runtimes` workflow-neutral and `agent_runtimes` thin over native CLIs. Expose public SDK symbols
   lazily through `src/fore_rsi/__init__.py`, and delete superseded code, fields, or helpers with no consumer.
+- Keep built-in role prompts grounded in first-principles reasoning rather than illustrative examples from discussion:
+  never hard-code named optimization recipes, fixed trick catalogs, or a single analytical formula as exhaustive review
+  or exploration criteria, as prescriptive examples anchor and narrow downstream agent creativity.
 - Respect workflow SDK contracts: register every role in `BaseWorkflow.agent_roles`, accept
   `(self, agent_name, workgroup, agent_config, *, workflow)` in `BaseAgent` subclasses, and set `self.system_prompt`
   in `__init__` before the scheduler starts the native pane. Bind private tool dependencies with `register_agent_tool`
