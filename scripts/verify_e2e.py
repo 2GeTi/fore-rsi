@@ -2241,7 +2241,9 @@ def build_e2e_workflow_class() -> type:
 
             write_private_text(
                 self.session_directory / "shared" / "target_profile.md",
-                "# Target Model & Roofline Profile\n\nPeak BF16 312 TFLOPS, HBM 1935 GB/s, ridge point 161 FLOP/Byte.\n",
+                "# Target Model & Roofline Profile\n\n"
+                "## Hardware limits\n\n"
+                "Peak BF16 312 TFLOPS, HBM 1935 GB/s, ridge point 161 FLOP/Byte.\n",
             )
             write_private_text(
                 self.session_directory / "shared" / "profiles" / "decode-roofline.md",
@@ -2566,6 +2568,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         app.query_one("#detail-tabs", Tabs).active = "shared-tab"
         await pilot.pause()
         await app.action_toggle_shared_entry("shared/target_profile.md")
+        await app.action_toggle_shared_entry("shared/benchmarks/bench_qkv.py")
         await pilot.pause()
         shared_console = Console(file=io.StringIO(), width=120, record=True)
         shared_console.print(app.details.render_shared_view())
@@ -2575,9 +2578,12 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "Message space (1)" not in shared_text
             or "profiles (1)" not in shared_text
             or "benchmarks (1)" not in shared_text
+            or shared_text.count("Target Model & Roofline Profile") != 1
+            or "Hardware limits" not in shared_text
             or "ridge point 161 FLOP/Byte" not in shared_text
+            or "print('ok')" not in shared_text
         ):
-            raise AssertionError(f"Expected expandable `Message space` tab content in TUI, got:\n{shared_text}")
+            raise AssertionError(f"Expected expanded messages with one document title, got:\n{shared_text}")
 
         app.query_one("#detail-tabs", Tabs).active = "knowledge-tab"
         await pilot.pause()
