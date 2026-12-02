@@ -71,14 +71,20 @@ class WatchdogAgent(BaseAgent):
         ])
         await self.run_unstructured_turn(prompt, step="study_framework")
 
-    async def review_progress(self, revision: TaskRevision) -> bool:
+    async def review_progress(
+        self,
+        revision: TaskRevision,
+        *,
+        wake_reasons: tuple[str, ...] = (),
+    ) -> bool:
         """Allocate `<session>/watchdog/<agent>-review-<n>.md`, prompt `watchdog/review.j2`, and await publication.
 
-        Called by `run_watchdog_subflow` when `watchdog_interval_seconds` elapses.
+        Called by `run_watchdog_subflow` when `watchdog_interval_seconds` elapses or an anomaly
+        wake triggers an early inspection.
 
         Review turn flow:
             `reports.start_review` --> index transcript paths (`conversation_records`)
-                --> render `watchdog/review.j2` --> `request_submission(submit_watchdog_report)`
+                --> render `watchdog/review.j2` (with any `wake_reasons`) --> `request_submission(submit_watchdog_report)`
                 +-- report published --> return True
                 +-- retries left     --> prompt to finish report without resending reminders
         """
@@ -92,6 +98,7 @@ class WatchdogAgent(BaseAgent):
         prompt = self.workflow.render_role_prompt("watchdog/review.j2", {
             "revision": revision.revision_number,
             "task_file": revision.revision_file_path.resolve(),
+            "wake_reasons": wake_reasons,
             "pool": self.workflow.exploration_pool,
             "experiment_runtime": self.workflow.experiments.watchdog_snapshot(),
             "usage_summary": {

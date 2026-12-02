@@ -32,7 +32,7 @@ Consult relevant entries from BOTH built-in and session knowledge bases before p
 {% endif %}{% endif %}
 If the task already meets its stop conditions or you find no distinct direction feasible within the remaining budget, call `report_no_viable_direction` with the reason and stop. Do not create a placeholder item.
 
-Read the records of the parents you plan to build on or combine and explain how their changes or findings fit together.
+Read the full `record.md` of the parents you plan to build on or combine, and also inspect the `record.md` of relevant active, `mature`, or retired sibling/prior nodes touching the same bottleneck, subsystem, or mechanism (do not rely solely on one-line summaries in `report.md`) so you reuse proven findings, avoid repeating dead ends, and distinguish fixable bugs from true mechanism limits. Explain how your design builds on or differs from those records.
 {% if feedback %}
 The Checker rejected the previous proposal: {{ feedback }}
 Address the objection in the new proposal.

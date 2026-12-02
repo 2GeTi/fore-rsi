@@ -26,4 +26,5 @@ async def submit_watchdog_report(report_path: RequiredText, *, watchdog: "Watchd
         path = watchdog.reports.publish(Path(report_path), watchdog.review_path)
     except (OSError, ValueError) as error:
         raise ToolError(str(error)) from error
+    watchdog.workflow.report_requested.set()
     return {"report_path": str(path)}

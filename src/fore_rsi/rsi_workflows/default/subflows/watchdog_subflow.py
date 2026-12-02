@@ -159,23 +159,45 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
             workflow.save_checkpoint()
             continue
 
-        # Stage 3: Wait until the next scheduled review timestamp without resetting `last_review_at`
-        # on intermediate task revisions, so model/quota edits do not starve due inspections.
+        # Stage 3: Wait until the next scheduled review timestamp—or wake early once a minimum
+        # cooldown elapses when subflows signal repeated anomalies (e.g. cold-group churn or
+        # consecutive experiment failures). Do not reset `last_review_at` on intermediate task edits.
         interval = revision.task_submission.agent_team.watchdog_interval_seconds
         assert interval is not None  # Enforced by `submit_task` whenever Watchdog has nonzero quota.
+        min_cooldown = min(600.0, interval / 3.0)
         next_review_at = last_review_at + interval
-        if loop.time() < next_review_at:
+        now = loop.time()
+        early_wake_due = workflow.watchdog_wake.is_set() and now >= last_review_at + min_cooldown
+        if now < next_review_at and not early_wake_due:
+            deadline = (
+                min(next_review_at, last_review_at + min_cooldown)
+                if workflow.watchdog_wake.is_set()
+                else next_review_at
+            )
+            task_waiter = asyncio.create_task(task_changed.wait())
+            wake_waiter = (
+                None
+                if workflow.watchdog_wake.is_set()
+                else asyncio.create_task(workflow.watchdog_wake.wait())
+            )
+            waiters = [w for w in (task_waiter, wake_waiter) if w is not None]
             try:
-                async with asyncio.timeout_at(next_review_at):
-                    await task_changed.wait()
+                async with asyncio.timeout_at(deadline):
+                    await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
             except TimeoutError:
                 pass
+            finally:
+                for waiter in waiters:
+                    if not waiter.done():
+                        waiter.cancel()
+                await asyncio.gather(*waiters, return_exceptions=True)
             continue
 
-        # Stage 4: Run one scheduled review turn and log if attempts exhausted without a report.
+        # Stage 4: Run one scheduled or anomaly-triggered review turn.
         watchdog = group.member(WatchdogAgent)
+        wake_reasons = workflow.consume_watchdog_wake_reasons()
         try:
-            ok = await watchdog.review_progress(revision)
+            ok = await watchdog.review_progress(revision, wake_reasons=wake_reasons)
         except AgentTransientTurnError as error:
             logger.warning("Watchdog review interrupted by transient error: {}", error)
             await group.discard_failed_members()

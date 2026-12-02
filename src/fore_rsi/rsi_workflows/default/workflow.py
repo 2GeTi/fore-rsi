@@ -114,6 +114,8 @@ class DefaultWorkflow(BaseWorkflow):
         self.report_requested = asyncio.Event()
         self.report_lock = asyncio.Lock()
         self.report_outcome: str | None = None
+        self.watchdog_wake = asyncio.Event()
+        self.watchdog_wake_reasons: list[str] = []
         self.exploration_pool.on_update = self.report_requested.set
         self.knowledge_base.on_update = self.report_requested.set
         self.exploration: ExplorationSubflow
@@ -676,6 +678,20 @@ class DefaultWorkflow(BaseWorkflow):
     async def close_workflow(self) -> None:
         """Close `Task` submission intake when `BaseWorkflow` initiates shutdown."""
         self.task.close_submissions()
+
+    def request_watchdog_review(self, reason: str) -> None:
+        """Signal `run_watchdog_subflow` to run an early anomaly-driven review once cooldown elapses."""
+        cleaned = reason.strip()
+        if cleaned and cleaned not in self.watchdog_wake_reasons:
+            self.watchdog_wake_reasons.append(cleaned)
+        self.watchdog_wake.set()
+
+    def consume_watchdog_wake_reasons(self) -> tuple[str, ...]:
+        """Drain and return pending anomaly wake reasons while clearing `self.watchdog_wake`."""
+        self.watchdog_wake.clear()
+        reasons = tuple(self.watchdog_wake_reasons)
+        self.watchdog_wake_reasons.clear()
+        return reasons
 
     def render_role_prompt(
         self,

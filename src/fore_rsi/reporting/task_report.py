@@ -35,6 +35,7 @@ from fore_rsi.workflow_runtimes.knowledge_base import (
     KnowledgeBase,
     KnowledgeEntry,
 )
+from fore_rsi.workflow_runtimes.watchdog_reports import WatchdogReports
 
 from . import (
     BASELINE_ID,
@@ -160,12 +161,22 @@ def write_task_report(
         meta_knowledge_entries = format_knowledge_report_entries(
             directory, knowledge_base.list_session(META_KNOWLEDGE_KIND)
         )
+        watchdog_paths = WatchdogReports(directory).list()
+        latest_watchdog = (
+            {
+                "number": len(watchdog_paths),
+                "url": quote(watchdog_paths[-1].relative_to(directory).as_posix()),
+            }
+            if watchdog_paths
+            else None
+        )
         contents = render_prompt(
             REPORT_TEMPLATE,
             {
                 "goal": goal.strip(),
                 "is_zh": is_zh,
                 "outcome": outcome,
+                "latest_watchdog": latest_watchdog,
                 "efficiency_cost": efficiency_cost,
                 "explorations": explorations,
                 "knowledge_entries": knowledge_entries,

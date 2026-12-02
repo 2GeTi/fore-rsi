@@ -153,6 +153,7 @@ class ExplorationSubflow:
 
         # Per-workgroup review counters reset cleanly when finalizing a node or pivoting lineages.
         self.finish_review_attempts: Counter[Workgroup] = Counter()
+        self.consecutive_no_direction_count = 0
         self.rounds_without_progress: Counter[Workgroup] = Counter()
 
         self.requested_directions: deque[str] = deque()
@@ -550,7 +551,19 @@ class ExplorationSubflow:
                         # Constrained child lineage exhausted: pivot this workgroup to the open frontier.
                         self.rounds_without_progress.pop(group, None)
                         return NewExplorationRound()
+                    if explorer.reported_no_viable_direction:
+                        self.consecutive_no_direction_count += 1
+                        if (
+                            self.consecutive_no_direction_count >= 3
+                            and self.consecutive_no_direction_count % 3 == 0
+                        ):
+                            self.workflow.request_watchdog_review(
+                                f"{self.consecutive_no_direction_count} consecutive workgroups reported no "
+                                "viable direction; audit whether the frontier is genuinely saturated or "
+                                "idle quotas are burning tokens."
+                            )
                     return NoViableDirectionFound(state_before_propose)
+                self.consecutive_no_direction_count = 0
                 self.record_group_stage(
                     group,
                     "review_direction",

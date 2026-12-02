@@ -2177,6 +2177,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         or "| #1, #2 |" not in report_md
         or "Stopped by user request" not in report_md
         or "## Efficiency and cost" not in report_md
+        or "[Watchdog #1](watchdog/watchdog-1-review-1.md)" not in report_md
         or "## Knowledge base" not in report_md
         or "knowledge_base/knowledge/kernel-design/fused-qkv-rope-register-bound.md" not in report_md
         or "knowledge_base/meta-knowledge/evaluation/warm-server-cache-flush.md" not in report_md

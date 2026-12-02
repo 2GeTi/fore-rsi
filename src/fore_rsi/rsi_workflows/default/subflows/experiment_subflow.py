@@ -118,6 +118,7 @@ class ExperimentSubflow:
         self.tracking_changed = asyncio.Event()
         self.pending_team_revision: TaskRevision | None = None
         self.consecutive_team_failures = 0
+        self.consecutive_experiment_failures = 0
         self.experimenter_fork_sources: dict[str, ForkSnapshot] = {}
         self.starting_group: asyncio.Task[object] | None = None
         self.resource_units: dict[str, str] = {}
@@ -1406,6 +1407,18 @@ class ExperimentSubflow:
             branch_stop_reason=stop_reason,
             **duration_fields,
         )
+        if any(m.status != "failed" for m in report.measurements):
+            self.consecutive_experiment_failures = 0
+        elif report.measurements and report.resources_released:
+            self.consecutive_experiment_failures += 1
+            if (
+                self.consecutive_experiment_failures >= 3
+                and self.consecutive_experiment_failures % 3 == 0
+            ):
+                self.workflow.request_watchdog_review(
+                    f"{self.consecutive_experiment_failures} consecutive experiments recorded only "
+                    "failed measurements; audit shared environment, harness, or preflight gaps."
+                )
         if not report.resources_released:
             if exploration_item_id not in self.external_experiments:
                 self.awaiting_cleanup.add(exploration_item_id)

@@ -1923,15 +1923,12 @@ class ProgressDetails(Vertical):
         indent: str = "",
     ) -> Text:
         """Build a clean minimal `▸/▾ Title  badge` clickable disclosure header."""
-        chevron_style = Style(color=COLOR_BLUE, bold=True, meta={"@click": action})
-        title_style = Style(color=COLOR_BLUE, bold=expanded, meta={"@click": action})
-        badge_style = Style(dim=True, meta={"@click": action})
+        link_style = Style(color=COLOR_BLUE, bold=expanded, meta={"@click": action})
         icon = "▾" if expanded else "▸"
         header = Text(indent)
-        header.append(f"{icon} ", style=chevron_style)
-        header.append(title, style=title_style)
+        header.append(f"{icon} {title}", style=link_style)
         if badge:
-            header.append(f"  {badge}", style=badge_style)
+            header.append(f"  {badge}", style="dim")
         return header
 
     def item_record_path(self, item: ExplorationItem) -> Path | None:

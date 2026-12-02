@@ -22,6 +22,9 @@
 
 {{ outcome }}
 {% endif %}
+{% if latest_watchdog %}
+- {{ '最新独立巡查：' if is_zh else 'Latest independent review: ' }}{{ report_link(('巡查报告 #' if is_zh else 'Watchdog #') ~ latest_watchdog.number, latest_watchdog.url) }}
+{% endif %}
 {% if efficiency_cost %}
 ## {{ '效率与成本' if is_zh else 'Efficiency and cost' }}
 
