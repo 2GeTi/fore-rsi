@@ -103,7 +103,7 @@ class DefaultWorkflow(BaseWorkflow):
         )
         self.checkpoint = DefaultWorkflowCheckpoint()
         self.subflows_restored = True
-        self.active_gate = asyncio.Event()
+        self.active_event = asyncio.Event()
         self.was_activated = False
         self.stop_requested = asyncio.Event()
         self.operator_pause_reason: str | None = None
@@ -146,7 +146,7 @@ class DefaultWorkflow(BaseWorkflow):
         Orchestration flow:
             [resume] load `checkpoint.json` & restore saved role quotas
                 --> start `CoordinatorAgent` (`PAUSED` in standby, active otherwise)
-                --> [standby or stopped/completed] wait on `active_gate` (`watch_resume_requests` / MCP tools)
+                --> [standby or stopped/completed] wait on `active_event` (`watch_resume_requests` / MCP tools)
                 --> `ensure_subflows_restored` --> start task clock & `wait_for_stop`
                 --> await `TaskRevision` --> run `ExplorationSubflow`, `ExperimentSubflow`,
                     `Watchdog`, `relay_task_revisions`, and `publish_task_reports`
@@ -287,7 +287,7 @@ class DefaultWorkflow(BaseWorkflow):
 
     async def wait_until_active(self) -> None:
         """Block until the workflow transitions out of standby or awaiting-update mode."""
-        await self.active_gate.wait()
+        await self.active_event.wait()
 
     def paused_checkpoint_members(self) -> set[tuple[str, str]]:
         """Return `(workgroup_name, agent_name)` pairs active at pause when not `COMPLETED`."""
@@ -343,7 +343,7 @@ class DefaultWorkflow(BaseWorkflow):
         if self.coordinator is not None and self.coordinator.state == AgentState.PAUSED:
             await self.coordinator.set_state(AgentState.READY)
         self.was_activated = True
-        self.active_gate.set()
+        self.active_event.set()
         self.save_checkpoint()
 
     def request_operator_stop(
@@ -369,7 +369,7 @@ class DefaultWorkflow(BaseWorkflow):
         self.shutting_down = True
         self.task.close_submissions()
         self.stop_requested.set()
-        self.active_gate.set()
+        self.active_event.set()
         return mode
 
     async def watch_stop_requests(self) -> None:
@@ -454,7 +454,7 @@ class DefaultWorkflow(BaseWorkflow):
         while keeping standby `prior_state` intact until `activate_from_coordinator` runs.
         """
         request_file = WorkflowRunner.resume_request_path(self.session_directory)
-        while not self.active_gate.is_set() and not self.shutting_down:
+        while not self.active_event.is_set() and not self.shutting_down:
             if request_file.is_file():
                 try:
                     can_auto_run = (
@@ -496,7 +496,7 @@ class DefaultWorkflow(BaseWorkflow):
             self.resume_guidance_sent
             or coordinator is None
             or self.shutting_down
-            or self.active_gate.is_set()
+            or self.active_event.is_set()
         ):
             return
         self.resume_guidance_sent = True

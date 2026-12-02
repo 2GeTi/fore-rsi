@@ -144,6 +144,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ## Measurement, Profiling, and Simulation
 
+- [Bound Operator and Memory-Traffic Headroom with Roofline Analysis](measurement-simulation/roofline-hardware-bounds.md): Compare operator FLOPs, compulsory vs materialized HBM bytes, and launch floors against chip peak compute and bandwidth to separate implementation waste from hardware saturation across `C=1` and `C=N`.
 - [Diagnose Generation Divergence Through Fixed-Prefix and Task Comparisons](measurement-simulation/divergence-prefix-comparison.md): Separate teacher-forced fixed-prefix full-vocabulary KL and top-logit margin checks from paired task accuracy to distinguish benign tie flips from numerical kernel defects.
 - [Diagnose Latency Bottlenecks Through Causal Trace-Path Reconstruction](measurement-simulation/latency-critical-paths.md): Reconstruct exposed critical-path dependencies across async host launches, overlapped GPU streams, and last-arriving collective ranks instead of summing raw operator durations.
 - [Diagnose Hidden Queueing Through Arrival-Relative Latency Measurement](measurement-simulation/queueing-arrival-clocks.md): Timestamp request latency from intended open-loop arrival times rather than client send times so client-side throttling never hides overload queuing.

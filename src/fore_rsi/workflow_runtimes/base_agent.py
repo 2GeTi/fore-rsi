@@ -484,7 +484,7 @@ class BaseAgent:
                 self.base_workflow.publish_agent_states()
 
     async def run_unstructured_turn(self, prompt: str, *, step: str = "study") -> None:
-        """Execute a non-tool-gated turn (such as `study_framework`) with network backoff & reconnect."""
+        """Execute an unstructured turn without required tool submissions (such as `study_framework`)."""
         active_prompt = prompt
         prompt_accepted = False
         transient_failures = 0
@@ -919,7 +919,7 @@ class BaseAgent:
     def tool_submission_status(self, *, max_attempts: int) -> ToolSubmissionStatus:
         """Evaluate and latch the tool-submission outcome after a native turn settles.
 
-        Note: `completion_check` gates early turn interruption (`notify_step_completed`) and
+        Note: `completion_check` controls early turn interruption (`notify_step_completed`) and
         interrupted-turn salvage, whereas multi-item callers (e.g. `ExperimenterAgent`) inspect
         per-turn progress between settled turns to refresh remaining item lists cleanly.
         """

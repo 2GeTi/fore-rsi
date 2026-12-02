@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Session-wide shared architecture profiles, runbooks, Roofline breakdowns, and microbenchmarks."""
+"""Session-wide shared architecture profiles, runbooks, performance breakdowns, and benchmarks."""
 
 from __future__ import annotations
 

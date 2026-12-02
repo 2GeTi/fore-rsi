@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Checker role gating direction proposals, implementations, progress claims, and task stops.
+"""Checker role reviewing direction proposals, implementations, progress claims, and task stops.
 
 Each Explorer workgroup has its own dedicated `CheckerAgent` so reviews inspect concrete
 code, artifacts, and `record.md` entries independently of the Explorer's conversation.

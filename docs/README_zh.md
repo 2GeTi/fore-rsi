@@ -13,4 +13,4 @@
 | [示例任务](../tasks/README_zh.md) | 可直接运行的 SGLang 单卡与多卡推理优化任务示例 |
 | [贡献指南](../CONTRIBUTING_zh.md) | 源码可编辑安装、pre-commit 检查、发行包构建与 Pull Request 流程 |
 | [代码与文档规范](code-style_zh.md) | 模块职责边界、核心逻辑前置、函数注释、ASCII 流程图与双语文档规范 |
-| [测试、CI 与 CD](ci-cd_zh.md) | 单一端到端会话验证（`verify_e2e.py`）、单任务 CI 门禁，以及多平台原生 wheel/sdist 发布流水线 |
+| [测试、CI 与 CD](ci-cd_zh.md) | 单一端到端会话验证（`verify_e2e.py`）、单任务 CI 验证，以及多平台原生 wheel/sdist 发布流水线 |

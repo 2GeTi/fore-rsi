@@ -2287,7 +2287,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         if (
             app.details.tab != "shared-tab"
             or "Architecture & runbooks (1)" not in shared_text
-            or "Profiling & Roofline (1)" not in shared_text
+            or "Steady-state & performance profiles (1)" not in shared_text
             or "Shared benchmarks & notes (1)" not in shared_text
             or "ridge point 161 FLOP/Byte" not in shared_text
         ):

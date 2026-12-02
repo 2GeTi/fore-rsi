@@ -97,7 +97,7 @@ Give each document a single responsibility instead of piling caveats onto refere
 - `CONTRIBUTING.md` / `CONTRIBUTING_zh.md`: Editable setup, package map, verification, distribution builds, and PRs.
 - `docs/code-style.md` / `docs/code-style_zh.md`: Module layout, core-logic-first ordering, docstrings, ASCII flow
   diagrams, error handling, and documentation standards.
-- `docs/ci-cd.md` / `docs/ci-cd_zh.md`: End-to-end session verification (`verify_e2e.py`), single-job CI gate, and
+- `docs/ci-cd.md` / `docs/ci-cd_zh.md`: End-to-end session verification (`verify_e2e.py`), single-job CI check, and
   multi-platform wheel/sdist CD architecture.
 
 Write direct, human-readable prose without defensive disclaimers, PR caveat piling, or machine-like phrasing. Keep
@@ -112,7 +112,7 @@ Verify one unified end-to-end session lifecycle (`fore-rsi` CLI, `fore-rsi-termi
 `ExplorationPool`, `report.md`, `Work progress`, and teardown) rather than splitting into multiple synthetic sessions or
 preflight file/symbol-existence checks. Keep routine CI on a single Linux job reusing warm caches (reserving multi-OS
 matrices for release CD), never invoke paid external LLM APIs in automated tests or CI, never add micro-unit tests or
-mocks, and do not add permanent CI jobs, matrices, or merge gates without maintainer review.
+mocks, and do not add permanent CI jobs, matrices, or blocking merge checks without maintainer review.
 
 Before reporting completion or committing, perform two full review passes over the final diff:
 

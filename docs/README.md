@@ -13,4 +13,4 @@ Use the guides below to install ForeRSI, run and steer agent teams, look up comm
 | [Example Tasks](../tasks/README.md) | Runnable inference optimization tasks for SGLang on multi-GPU and single-GPU setups |
 | [Contributing](../CONTRIBUTING.md) | Editable source installation, pre-commit checks, distribution builds, and pull request workflow |
 | [Code and Documentation Style](code-style.md) | Package boundaries, core-logic-first ordering, function docstrings, ASCII workflow diagrams, and documentation rules |
-| [Testing, CI, and CD](ci-cd.md) | End-to-end session verification (`verify_e2e.py`), single-job CI gate, and multi-platform wheel/sdist CD pipeline |
+| [Testing, CI, and CD](ci-cd.md) | End-to-end session verification (`verify_e2e.py`), single-job CI check, and multi-platform wheel/sdist CD pipeline |

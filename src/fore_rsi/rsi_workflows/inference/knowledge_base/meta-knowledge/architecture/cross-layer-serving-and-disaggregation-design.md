@@ -20,7 +20,7 @@ Assign every mechanism to the layer that owns its state and invariants, and eval
 1. Operators and graph runtime: owns arithmetic, SRAM/register fusion, operand/scale layouts, persistent/warp-specialized tiling, custom-op compiler metadata, and CUDA/HIP/MACA graph capture and memory pools.
 2. Single-engine internals: owns continuous batching, chunked-prefill token budgets, paged KV and hybrid recurrent state lifecycles, speculative draft/verify scheduling, intra-instance TP/EP/CP/PP collectives, and CPU-GPU overlap loops.
 3. Multi-instance request routing and admission: owns arrival queueing, deadline-feasibility admission, per-tenant fairness, in-flight dispatch reservations, prefix-affinity versus queue-delay scoring, and client disconnect cancellation propagation.
-4. Cross-stage disaggregation and tiered storage: owns encoder/prefill/decode (E/P/D) or attention-FFN (AFD) stage boundaries, pre-registered RDMA/NVLink KV transfers, tiered DRAM/NVMe prefetching, and cross-stage failure/drain cleanup.
+4. Cross-stage disaggregation and tiered storage: owns cross-stage execution boundaries, pre-registered RDMA/NVLink state and activation transfers, tiered DRAM/NVMe prefetching, and cross-stage failure/drain cleanup.
 5. Cluster capacity and placement: owns GPU/NUMA/topology placement, sharded/peer checkpoint loading, sleep/wake recovery, and startup-aware token/KV-pressure autoscaling.
 
 Before implementing a cross-cutting change, account for four conservation checks: what work or byte traffic is removed, what conversion/metadata/transfer work is added, how resident HBM headroom for KV caches changes, and whether behavior flips between low-concurrency latency (`C=1`) and high-concurrency throughput (`C=N`).

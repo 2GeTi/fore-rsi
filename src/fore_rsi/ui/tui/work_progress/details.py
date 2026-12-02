@@ -1308,7 +1308,7 @@ class ProgressDetails(Vertical):
         parts: list[RenderableType] = []
         sections = (
             ("Architecture & runbooks ({count})", by_cat["architecture"]),
-            ("Profiling & Roofline ({count})", by_cat["profiles"]),
+            ("Steady-state & performance profiles ({count})", by_cat["profiles"]),
             ("Shared benchmarks & notes ({count})", by_cat["benchmarks"]),
         )
         for label_template, group_entries in sections:
