@@ -24,9 +24,8 @@ from fore_rsi.utils.prompt_renderer import render_prompt_from_dirs
 from fore_rsi.utils.terminal import run_terminal
 from fore_rsi.workflow_runtimes.base_agent import (
     TURN_RUNTIME_EXCEPTIONS,
-    AgentQuotaExhaustedError,
     AgentState,
-    AgentTransientTurnError,
+    AgentTurnError,
     BaseAgent,
     first_recoverable_fault,
 )
@@ -105,6 +104,7 @@ class DefaultWorkflow(BaseWorkflow):
         self.operator_pause_reason: str | None = None
         self.can_clear_task_stop = False
         self.force_search_slots = False
+        self.resume_guidance_sent = False
         self.coordinator: CoordinatorAgent | None = None
         self.report_requested = asyncio.Event()
         self.report_lock = asyncio.Lock()
@@ -120,7 +120,7 @@ class DefaultWorkflow(BaseWorkflow):
         try:
             try:
                 return await super().run(workspace_id)
-            except* (AgentQuotaExhaustedError, AgentTransientTurnError) as faults:
+            except* AgentTurnError as faults:
                 first_fault = faults.exceptions[0]
                 if not self.stop_reason:
                     self.stop_reason = str(first_fault)
@@ -194,7 +194,7 @@ class DefaultWorkflow(BaseWorkflow):
             )
         else:
             self.save_checkpoint()
-        if self.resume:
+        if self.resume and (self.standby or not needs_operator_update):
             coordinator.add_to_inbox(self.build_resume_notice(needs_operator_update))
 
         operator_stop_waiter = self.subflow_tasks.create_task(self.stop_requested.wait())
@@ -203,6 +203,10 @@ class DefaultWorkflow(BaseWorkflow):
             self.subflow_tasks.create_task(self.watch_resume_requests()),
             self.subflow_tasks.create_task(coordinator.receive_task()),
         ]
+        if not self.standby and needs_operator_update:
+            workers.append(
+                self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
+            )
         completed = False
         paused_by_fault = False
         try:
@@ -326,6 +330,8 @@ class DefaultWorkflow(BaseWorkflow):
         self.operator_pause_reason = None
         self.stop_reason = None
         self.ensure_subflows_restored()
+        if force_search_slots:
+            self.exploration.exhausted_search_state = None
         if self.on_resumed is not None:
             self.on_resumed()
         if self.coordinator is not None and self.coordinator.state == AgentState.PAUSED:
@@ -396,9 +402,35 @@ class DefaultWorkflow(BaseWorkflow):
                                 self.coordinator.agent_runtime.terminal_session_name,
                                 capture_output=True,
                             )
+                        self.subflow_tasks.create_task(
+                            self.prompt_coordinator_for_resume_decision()
+                        )
                 finally:
                     request_file.unlink(missing_ok=True)
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
+
+    async def prompt_coordinator_for_resume_decision(self) -> None:
+        """Greet the operator in the Coordinator pane when a stopped/completed task needs guidance."""
+        coordinator = self.coordinator
+        if (
+            self.resume_guidance_sent
+            or coordinator is None
+            or self.shutting_down
+            or self.active_gate.is_set()
+        ):
+            return
+        self.resume_guidance_sent = True
+        notice = self.build_resume_notice(needs_operator_update=True)
+        prompt = (
+            f"{notice}\n\n"
+            "Briefly summarize in 1-2 sentences why this session previously stopped and ask the user "
+            "how they would like to proceed (do not call `resume_workflow` or `submit_task` until the "
+            "user confirms their choice)."
+        )
+        try:
+            await coordinator.run_unstructured_turn(prompt, step="resume_guidance")
+        except TURN_RUNTIME_EXCEPTIONS as error:
+            logger.warning("Coordinator resume greeting skipped after turn error: {}", error)
 
     def prepare_resumed_identities(self) -> None:
         """Load `checkpoint.json` and restore sequence counters, Coordinator name, and transcripts."""
@@ -618,6 +650,7 @@ class DefaultWorkflow(BaseWorkflow):
         while (current := await self.task.wait_for_revision(after=previous)) is not None:
             if current.task_submission.goal != previous.task_submission.goal:
                 self.report_requested.set()
+            self.exploration.dispatch_requested.set()
             changed_requirements = (
                 current.task_submission.model_dump(exclude=scheduling_fields)
                 != previous.task_submission.model_dump(exclude=scheduling_fields)

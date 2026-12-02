@@ -3,15 +3,18 @@
 
 """Application settings and command-line configuration for ForeRSI."""
 
+from __future__ import annotations
+
 import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, ClassVar, Literal
-
-from tyro.conf import Positional, arg
+from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 
 from fore_rsi.utils.paths import write_private_text
+
+if TYPE_CHECKING:
+    from tyro.conf import Positional, arg
 
 type AgentHarness = Literal["pi", "codex", "claude", "agy", "antigravity"]
 type CanonicalHarness = Literal["pi", "codex", "claude", "antigravity"]

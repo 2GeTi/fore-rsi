@@ -8,22 +8,31 @@
 `create_workflow_runner()` inside the detached workflow host process.
 """
 
+from __future__ import annotations
+
 import inspect
 import sys
 from importlib.metadata import entry_points
 from pathlib import Path
 from pkgutil import resolve_name
+from typing import TYPE_CHECKING
 
 from fore_rsi.config import Config
 from fore_rsi.utils.paths import resolve_project_path
-from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
-from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+if TYPE_CHECKING:
+    from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
+    from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 WORKFLOW_ENTRY_POINT_GROUP = "fore_rsi.workflows"
 
 BUILTIN_WORKFLOWS = {
     "default": "fore_rsi.rsi_workflows.default.workflow:DefaultWorkflow",
     "inference": "fore_rsi.rsi_workflows.inference.workflow:InferenceWorkflow",
+}
+BUILTIN_STANDBY_SUPPORT = {
+    "default": True,
+    "inference": True,
 }
 
 
@@ -38,6 +47,8 @@ def create_workflow_runner(
     Called by the detached session host (`sessions/host.py`) to run or resume the selected
     workflow inside `<output_dir>/<session>/`.
     """
+    from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
+
     return WorkflowRunner(
         workflow_class=load_workflow_class(config.workflow.workflow_name),
         workflow_config=config.workflow,
@@ -50,11 +61,29 @@ def create_workflow_runner(
     )
 
 
+def validate_workflow_spec(workflow_spec: str) -> None:
+    """Verify `workflow_spec` names a built-in, plugin, or `module:ClassName` workflow.
+
+    Called by `cli/validation.py` and `sessions/host.py` on the foreground launcher so built-in
+    workflows succeed without importing full workflow and MCP runtime dependencies twice.
+    """
+    if workflow_spec in BUILTIN_WORKFLOWS:
+        return
+    load_workflow_class(workflow_spec)
+
+
+def workflow_supports_standby(workflow_spec: str) -> bool:
+    """Return `supports_standby` for `workflow_spec` without importing built-in workflow modules."""
+    if workflow_spec in BUILTIN_STANDBY_SUPPORT:
+        return BUILTIN_STANDBY_SUPPORT[workflow_spec]
+    return load_workflow_class(workflow_spec).supports_standby
+
+
 def load_workflow_class(workflow_spec: str) -> type[BaseWorkflow]:
     """Resolve `workflow_spec` by registered name or `module:ClassName` and verify `BaseWorkflow` contracts.
 
-    Called by `cli/validation.py` during startup preflight, `sessions/host.py`, and
-    `create_workflow_runner` so invalid workflow specs fail before creating session state.
+    Called by `validate_workflow_spec` for custom/plugin targets and by `create_workflow_runner`
+    inside the detached host so invalid workflow specs fail before creating session state.
 
     Resolution order:
         `module:ClassName` --> add cwd & project root to `sys.path` --> `pkgutil.resolve_name`
@@ -62,6 +91,8 @@ def load_workflow_class(workflow_spec: str) -> type[BaseWorkflow]:
         plugin name        --> `entry_points(group="fore_rsi.workflows")` --> `plugin.load()`
             --> verify concrete `BaseWorkflow` subclass with non-empty `workflow_name`
     """
+    from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
+
     target: object
     # Stage 1: Resolve explicit `module:ClassName`, built-in alias, or installed entry point.
     if ":" in workflow_spec:

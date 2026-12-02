@@ -116,15 +116,25 @@ def report_status() -> None:
     if total_usd is not None:
         snapshot["cost_usd"] = total_usd
 
-    if status_file := os.environ.get(STATUS_FILE_ENV):
-        atomic_write_json(Path(status_file), snapshot)
+    status_path = Path(raw_status) if (raw_status := os.environ.get(STATUS_FILE_ENV)) else None
+    previous_snapshot = read_existing_json(status_path) if status_path is not None else None
+    snapshot_changed = snapshot != previous_snapshot
+
+    if status_path is not None and snapshot_changed:
+        atomic_write_json(status_path, snapshot)
 
     if conversation_id:
         if id_file := os.environ.get(ID_FILE_ENV):
             persist_id_file(Path(id_file), conversation_id)
-        report_herdr_session(conversation_id, str(snapshot["transcript_path"]))
+        report_herdr_session_if_changed(
+            conversation_id,
+            str(snapshot["transcript_path"]),
+            marker_base=status_path,
+        )
 
-    if address_file := os.environ.get(MCP_ADDRESS_FILE_ENV):
+    if (address_file := os.environ.get(MCP_ADDRESS_FILE_ENV)) and should_post_status(
+        status_path, snapshot_changed
+    ):
         post_status_snapshot(Path(address_file), snapshot)
 
     if footer:
@@ -147,6 +157,60 @@ def report_status() -> None:
                 sys.stdout.buffer.flush()
         except (OSError, subprocess.SubprocessError):
             pass
+
+
+STATUS_HEARTBEAT_INTERVAL_SECONDS = 1.5
+
+
+def read_existing_json(path: Path) -> dict[str, object] | None:
+    """Read `path` as a JSON object when present, returning `None` on missing or corrupt files."""
+    if not path.is_file():
+        return None
+    try:
+        parsed = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def should_post_status(status_path: Path | None, snapshot_changed: bool) -> bool:
+    """Post immediately on state/cost transitions, or every `1.5s` for steady-state heartbeats."""
+    if status_path is None:
+        return True
+    stamp_path = status_path.with_name(f"{status_path.name}.post")
+    now = time.time()
+    if not snapshot_changed:
+        try:
+            if (now - stamp_path.stat().st_mtime) < STATUS_HEARTBEAT_INTERVAL_SECONDS:
+                return False
+        except OSError:
+            pass
+    with suppress(OSError):
+        stamp_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stamp_path.touch(mode=0o600, exist_ok=True)
+        os.utime(stamp_path, (now, now))
+    return True
+
+
+def report_herdr_session_if_changed(
+    conversation_id: str,
+    transcript_path: str,
+    *,
+    marker_base: Path | None,
+) -> None:
+    """Report `(pane_id, conversation_id, transcript_path)` to `fore-rsi-terminal` only when changed."""
+    pane_id = os.environ.get("HERDR_PANE_ID", "").strip()
+    desired = f"{pane_id}\t{conversation_id}\t{transcript_path}\n"
+    marker = marker_base.with_name(f"{marker_base.name}.herdr") if marker_base is not None else None
+    if marker is not None:
+        try:
+            if marker.is_file() and marker.read_text(encoding="utf-8") == desired:
+                return
+        except OSError:
+            pass
+    if report_herdr_session(conversation_id, transcript_path) and marker is not None:
+        with suppress(OSError):
+            persist_id_file(marker, desired.rstrip("\n"))
 
 
 def atomic_write_json(path: Path, payload: dict[str, object]) -> None:
@@ -179,14 +243,14 @@ def persist_id_file(path: Path, conversation_id: str) -> None:
         os.replace(output.name, path)
 
 
-def report_herdr_session(conversation_id: str, transcript_path: str) -> None:
+def report_herdr_session(conversation_id: str, transcript_path: str) -> bool:
     """Report the active Antigravity conversation ID to `fore-rsi-terminal` on POSIX sockets."""
     if os.environ.get("HERDR_ENV") != "1" or not hasattr(socket, "AF_UNIX"):
-        return
+        return False
     socket_path = os.environ.get("HERDR_SOCKET_PATH", "").strip()
     pane_id = os.environ.get("HERDR_PANE_ID", "").strip()
     if not socket_path or not pane_id:
-        return
+        return False
     seq = time.time_ns()
     params: dict[str, object] = {
         "pane_id": pane_id,
@@ -210,8 +274,9 @@ def report_herdr_session(conversation_id: str, transcript_path: str) -> None:
             client.connect(socket_path)
             client.sendall((request + "\n").encode("utf-8"))
             client.recv(4096)
+            return True
     except OSError:
-        pass
+        return False
 
 
 def post_status_snapshot(address_file: Path, snapshot: dict[str, object]) -> None:

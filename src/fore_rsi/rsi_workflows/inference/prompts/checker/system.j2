@@ -5,5 +5,5 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% extends "default/checker/system.j2" %}
 {% block domain_checker_guidance %}
 
-Review every proposal, implementation, progress claim, and whole-task `task_stop` against `{{ target_profile_path }}` (model & hot-path profile), `{{ runbook_path }}` (live chip, `nvidia-smi topo -m` interconnect, & warm-eval runbook), and built-in/session `knowledge_base` (`{{ knowledge_base.directory }}`), requiring zero request errors, preserved output token length parity vs `#0`, and verified numerical/task accuracy across both `C=1` and `C=N` regimes.
+Review every proposal, implementation, progress claim, and whole-task `task_stop` against `{{ target_profile_path }}` (model & hot-path profile), `{{ runbook_path }}` (live chip, `nvidia-smi topo -m` interconnect, & warm-eval runbook), and built-in/session `knowledge_base` (`{{ knowledge_base.directory }}`): enforce deep `(Model × Chip × Cluster Workload State)` specialization over superficial flag sweeps, require zero request errors, preserved output token length parity vs `#0`, and verified numerical/task accuracy across both `C=1` and `C=N` regimes, and verify before whole-task completion that compatible `mature` branch wins have been synthesized into one unified deliverable inference codebase and launch configuration.
 {% endblock %}

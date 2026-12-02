@@ -185,7 +185,7 @@ pub(crate) const APP_EVENT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const APP_EVENT_DRAIN_LIMIT: usize = 64;
 
 fn auto_updates_enabled(background_updates: bool) -> bool {
-    background_updates && !cfg!(debug_assertions)
+    background_updates && !cfg!(debug_assertions) && crate::build_info::FORE_RSI_VERSION.is_none()
 }
 
 fn background_update_check_enabled(background_updates: bool, check_enabled: bool) -> bool {
@@ -504,7 +504,11 @@ impl App {
         };
 
         #[cfg(not(test))]
-        let agent_manifest_summaries = crate::detect::manifest::reload_manifests();
+        let agent_manifest_summaries = if crate::build_info::FORE_RSI_VERSION.is_some() {
+            Vec::new()
+        } else {
+            crate::detect::manifest::reload_manifests()
+        };
         // Nextest runs each unit test in a fresh process. Manifest-sensitive tests reload
         // explicitly; unrelated App tests should not recompile every bundled regex.
         #[cfg(test)]
@@ -580,7 +584,11 @@ impl App {
             theme_runtime,
             host_terminal_appearance: None,
             host_terminal_appearance_explicit: false,
-            integration_recommendations: crate::integration::integration_recommendations(),
+            integration_recommendations: if crate::build_info::FORE_RSI_VERSION.is_some() {
+                Vec::new()
+            } else {
+                crate::integration::integration_recommendations()
+            },
             agent_manifest_summaries,
             agent_manifest_update_status: crate::detect::manifest_update::load_status(),
             installed_plugins: load_plugin_registry(

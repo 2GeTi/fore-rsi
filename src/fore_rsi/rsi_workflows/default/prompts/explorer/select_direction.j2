@@ -44,7 +44,7 @@ Choose the child's workspace strategy before submitting the proposal:
 {% endif %}
 
 Write a JSON object in `{{ submission_path }}` with:
-- `name`: a short, human-friendly title for the graph card (ideally <= 20 Chinese characters or <= 45 English characters; state the core idea plainly without stuffing model SKUs, tensor shapes, or three joined clauses into one title).
+- `name`: a concise, concrete mechanism title fitting within 28 display cells (`<= 14` Chinese characters or `<= 28` English characters) so the graph card never truncates. Always name the specific technical mechanisms introduced or combined (e.g. `扩容池+剪枝+短优先`), never vague slogans or finality claims (`四前沿统一主干合流`, `终极`, `终版`, `新一代`, `ultimate`, `final synthesis`).
 - `description`: a concise, human-readable Markdown summary shown directly in `Work progress -> Proposal`—write 3 short bullet points in plain language explaining (1) what bottleneck or problem is slowing/limiting the system, (2) what approach you will take and why it works intuitively, and (3) how you will test it; do NOT dump source file paths, symbol names, CLI flags, or shape tuples into `description` (put all low-level engineering details in `record`).
 - `parent_exploration_ids`, `code_workspace_path` (`null` for auto-allocation or an absolute path), and `record` (detailed technical Markdown stating the bottleneck share, exact code/system mechanism, hypothesis or integration plan, smallest decisive evaluation goal—starting with a fast exploratory check whenever a small experiment can answer the question—and exact parent references).
 

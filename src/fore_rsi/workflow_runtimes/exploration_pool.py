@@ -26,7 +26,15 @@ from textwrap import indent
 from typing import Literal
 from urllib.parse import quote
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveInt,
+    ValidationError,
+    field_validator,
+)
+from rich.cells import cell_len
 
 from fore_rsi.reporting import (
     ComparisonKey,
@@ -75,6 +83,32 @@ ExplorationItemStatus = Literal[
 ]
 
 
+MAX_EXPLORATION_NAME_CELLS = 28
+BANNED_NAME_SUBSTRINGS: tuple[str, ...] = (
+    "终极",
+    "终版",
+    "新一代",
+    "下一代",
+    "史上",
+    "三前沿",
+    "四前沿",
+    "五前沿",
+    "多前沿",
+    "四底座",
+    "五底座",
+    "统一主干",
+    "全栈主干",
+    "ultimate",
+    "next-gen",
+    "next gen",
+    "final synthesis",
+    "grand unified",
+)
+VAGUE_SYNTHESIS_NAME_RE = re.compile(
+    r"^[一二三四五六七八九十\d多全\s:：+＋、，,\-]*(?:前沿|底座|分支|主干|统一|全栈|合流|融合|优化|方案)+$"
+)
+
+
 class ExplorationSubmission(BaseModel):
     """Proposed direction, parent references, and experiment specification submitted by an Explorer."""
 
@@ -82,10 +116,37 @@ class ExplorationSubmission(BaseModel):
     name: SingleLineText = Field(
         max_length=160,
         description=(
-            "Short, plain-language node card title (keep concise—ideally <= 20 Chinese characters "
-            "or <= 45 English characters—stating the core idea without acronym/shape/flag piles)."
+            "Concrete technical node title within 28 display cells (<= 14 Chinese characters or <= 28 "
+            "English characters); name the specific mechanism(s) without hype or finality words."
         ),
     )
+
+    @field_validator("name")
+    @classmethod
+    def validate_card_name(cls, value: str) -> str:
+        """Enforce `<= 28` display cells and concrete mechanism naming on new submissions."""
+        if cls is ExplorationItem:
+            return value
+        width = cell_len(value)
+        if width > MAX_EXPLORATION_NAME_CELLS:
+            raise ValueError(
+                f"Node `name` is {width} display cells ({value!r}); keep it <= {MAX_EXPLORATION_NAME_CELLS} "
+                "display cells (at most 14 Chinese characters or 28 English characters) so node cards "
+                "never truncate."
+            )
+        lowered = value.lower()
+        for token in BANNED_NAME_SUBSTRINGS:
+            if token in lowered:
+                raise ValueError(
+                    f"Node `name` contains vague hype/finality wording ({token!r} in {value!r}); "
+                    "state the concrete technical mechanisms being introduced or combined instead."
+                )
+        if VAGUE_SYNTHESIS_NAME_RE.match(value):
+            raise ValueError(
+                f"Node `name` ({value!r}) has no concrete technical mechanism; name the actual "
+                "components combined (e.g. '扩容池+剪枝+短优先')."
+            )
+        return value
     description: RequiredText = Field(
         description=(
             "Human-friendly Markdown summary displayed directly in `Work progress -> Proposal`. "

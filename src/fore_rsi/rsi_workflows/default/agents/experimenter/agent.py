@@ -17,8 +17,6 @@ from fore_rsi.agent_runtimes.tool_mcp import register_agent_tool
 from fore_rsi.config import AgentConfig
 from fore_rsi.utils.prompt_renderer import merge_prompts
 from fore_rsi.workflow_runtimes.base_agent import (
-    AgentState,
-    AgentTransientTurnError,
     BaseAgent,
     ExpectedToolCalls,
 )
@@ -194,9 +192,6 @@ class ExperimenterAgent(BaseAgent):
                 if not submitted:
                     break
                 current_prompt = settle_only
-        except AgentTransientTurnError as error:
-            await self.set_state(AgentState.FAILED)
-            return f"Native turn did not settle: {error}"
         finally:
             self.allow_resource_changes = False
         return "Report or tracking submission attempts exhausted."
@@ -284,9 +279,6 @@ class ExperimenterAgent(BaseAgent):
                     f"`{report_tool}(exploration_id=...)`, or refresh its live progress and next reminder with "
                     f"`{track_tool}(exploration_id=..., state='running', note=..., pid=..., check_after_seconds=...)`."
                 )
-        except AgentTransientTurnError as error:
-            await self.set_state(AgentState.FAILED)
-            return f"Native status-check turn did not settle: {error}"
         finally:
             self.allow_resource_changes = False
         return "Experiment status-check attempts exhausted."
@@ -306,8 +298,6 @@ class ExperimenterAgent(BaseAgent):
                 "returns to the shared free pool.",
                 step="reply_to_teammates",
             )
-        except AgentTransientTurnError:
-            await self.set_state(AgentState.FAILED)
         finally:
             self.allow_resource_changes = False
 

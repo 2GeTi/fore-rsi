@@ -3,13 +3,18 @@
 
 """Lazy backend resolution and factory entry points for native agent CLI runtimes."""
 
+from __future__ import annotations
+
 from collections.abc import Sequence
 from pathlib import Path
 from pkgutil import resolve_name
+from typing import TYPE_CHECKING
 
-from fore_rsi.agent_runtimes.base_runtime import AgentRuntime
-from fore_rsi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from fore_rsi.config import AgentConfig, CanonicalHarness, WorkflowConfig
+
+if TYPE_CHECKING:
+    from fore_rsi.agent_runtimes.base_runtime import AgentRuntime
+    from fore_rsi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 
 AGENT_ENTRY_POINTS: dict[CanonicalHarness, str] = {
     "pi": "fore_rsi.agent_runtimes.pi:PiAgentRuntime",
@@ -18,8 +23,22 @@ AGENT_ENTRY_POINTS: dict[CanonicalHarness, str] = {
     "antigravity": "fore_rsi.agent_runtimes.antigravity:AntigravityAgentRuntime",
 }
 
+HARNESS_STORAGE_DIRS: dict[CanonicalHarness, str] = {
+    "pi": "pi",
+    "codex": "codex",
+    "claude": "claude",
+    "antigravity": "agy",
+}
+
+LAZY_RUNTIME_EXPORTS: dict[str, str] = {
+    "AgentRuntime": "fore_rsi.agent_runtimes.base_runtime:AgentRuntime",
+    "AgentTool": "fore_rsi.agent_runtimes.tool_mcp:AgentTool",
+    "ToolMcpHost": "fore_rsi.agent_runtimes.tool_mcp:ToolMcpHost",
+}
+
 __all__ = [
     "AGENT_ENTRY_POINTS",
+    "HARNESS_STORAGE_DIRS",
     "AgentRuntime",
     "AgentTool",
     "ToolMcpHost",
@@ -68,9 +87,9 @@ def create_agent_runtime(
 def get_agent_runtime_class(harness_name: str) -> type[AgentRuntime]:
     """Import and return the `AgentRuntime` subclass registered for `harness_name`.
 
-    Called by `create_agent_runtime`, CLI configuration validation, pre-session installation and
-    authentication checks in `sessions.host`, and storage teardown in `WorkflowRunner`. Accepts
-    `"agy"` as an alias for `"antigravity"` to match the terminal's canonical agent kind.
+    Called by `create_agent_runtime`, pre-session installation and authentication checks in
+    `sessions.host`, and storage teardown in `WorkflowRunner`. Accepts `"agy"` as an alias for
+    `"antigravity"` to match the terminal's canonical agent kind.
     """
     canonical_name = canonical_harness_name(harness_name)
     return resolve_name(AGENT_ENTRY_POINTS[canonical_name])
@@ -86,12 +105,22 @@ def find_saved_member_harnesses(
     if not harnesses_root.is_dir():
         return ()
     found: list[tuple[float, CanonicalHarness]] = []
-    for harness_key in AGENT_ENTRY_POINTS:
+    for harness_key, storage_dir in HARNESS_STORAGE_DIRS.items():
+        if not (harnesses_root / storage_dir).is_dir():
+            continue
         runtime_class = get_agent_runtime_class(harness_key)
-        if (harnesses_root / runtime_class.harness_name).is_dir() and runtime_class.has_saved_member(
-            workflow_directory, workgroup_name, agent_name
-        ):
+        if runtime_class.has_saved_member(workflow_directory, workgroup_name, agent_name):
             mtime = runtime_class.saved_member_mtime(workflow_directory, workgroup_name, agent_name)
             found.append((mtime, harness_key))
     found.sort(key=lambda item: item[0], reverse=True)
     return tuple(harness_key for _, harness_key in found)
+
+
+def __getattr__(name: str) -> object:
+    """Lazily resolve `AgentRuntime`, `AgentTool`, and `ToolMcpHost` on first attribute access."""
+    target = LAZY_RUNTIME_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    resolved = resolve_name(target)
+    globals()[name] = resolved
+    return resolved

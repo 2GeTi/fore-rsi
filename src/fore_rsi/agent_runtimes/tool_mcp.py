@@ -11,13 +11,12 @@ import socket
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
-from functools import partial, update_wrapper
+from functools import cache, partial, update_wrapper
 from inspect import signature
 from pathlib import Path
 from secrets import token_urlsafe
 
 import anyio
-import uvicorn
 from anyio.abc import TaskGroup, TaskStatus
 from mcp.server import MCPServer
 from starlette.routing import Mount, Router
@@ -89,16 +88,9 @@ class ToolMcpHost:
             if server in self.tool_endpoints:
                 return self.tool_endpoints[server].url
             if self.server_origin is None:
-                config = uvicorn.Config(
-                    self.mcp_router,
-                    host="127.0.0.1",
-                    port=0,
-                    lifespan="off",
-                    ws="none",
-                    access_log=False,
-                    log_config=None,
+                self.server_origin = await self.task_group.start(
+                    create_local_mcp_server(self.mcp_router).listen
                 )
-                self.server_origin = await self.task_group.start(LocalMcpServer(config).listen)
             return await self.task_group.start(
                 self.serve_tools, server, self.server_origin, address_file
             )
@@ -295,37 +287,61 @@ def is_tools_list_payload(raw_body: bytes) -> bool:
     return False
 
 
-class LocalMcpServer(uvicorn.Server):
-    """Embedded loopback `uvicorn.Server` that leaves process signal handling to ForeRSI."""
+@cache
+def local_mcp_server_class() -> type:
+    """Import `uvicorn` on demand and return the `LocalMcpServer` subclass."""
+    import uvicorn
 
-    def __init__(self, config: uvicorn.Config) -> None:
-        """Bind `config` and prepare the `anyio` task-status handshake state."""
-        super().__init__(config)
-        self.ready_status: TaskStatus[str] | None = None
-        self.server_origin: str | None = None
+    class LocalMcpServer(uvicorn.Server):
+        """Embedded loopback `uvicorn.Server` that leaves process signal handling to ForeRSI."""
 
-    async def listen(self, *, task_status: TaskStatus[str]) -> None:
-        """Bind an ephemeral `127.0.0.1` TCP socket and serve HTTP until the host task cancels."""
-        self.ready_status = task_status
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-            listener.bind((self.config.host, self.config.port))
-            host, port = listener.getsockname()
-            self.server_origin = f"http://{host}:{port}"
-            try:
-                await self.serve(sockets=[listener])
-            except asyncio.CancelledError:
-                if self.started:
-                    with anyio.CancelScope(shield=True):
-                        await self.shutdown(sockets=[listener])
-                raise
+        def __init__(self, config: uvicorn.Config) -> None:
+            """Bind `config` and prepare the `anyio` task-status handshake state."""
+            super().__init__(config)
+            self.ready_status: TaskStatus[str] | None = None
+            self.server_origin: str | None = None
 
-    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
-        """Notify `ToolMcpHost.publish()` only after Uvicorn is actively accepting connections."""
-        await super().startup(sockets=sockets)
-        if self.ready_status is None or self.server_origin is None:
-            raise RuntimeError("The MCP loopback server was not initialized before startup.")
-        self.ready_status.started(self.server_origin)
+        async def listen(self, *, task_status: TaskStatus[str]) -> None:
+            """Bind an ephemeral `127.0.0.1` TCP socket and serve HTTP until the host task cancels."""
+            self.ready_status = task_status
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                listener.bind((self.config.host, self.config.port))
+                host, port = listener.getsockname()
+                self.server_origin = f"http://{host}:{port}"
+                try:
+                    await self.serve(sockets=[listener])
+                except asyncio.CancelledError:
+                    if self.started:
+                        with anyio.CancelScope(shield=True):
+                            await self.shutdown(sockets=[listener])
+                    raise
 
-    def capture_signals(self) -> AbstractContextManager[None]:
-        """Disable Uvicorn's signal handlers so `SIGINT`/`SIGTERM` stay with the workflow host."""
-        return nullcontext()
+        async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+            """Notify `ToolMcpHost.publish()` only after Uvicorn is actively accepting connections."""
+            await super().startup(sockets=sockets)
+            if self.ready_status is None or self.server_origin is None:
+                raise RuntimeError("The MCP loopback server was not initialized before startup.")
+            self.ready_status.started(self.server_origin)
+
+        def capture_signals(self) -> AbstractContextManager[None]:
+            """Disable Uvicorn's signal handlers so `SIGINT`/`SIGTERM` stay with the workflow host."""
+            return nullcontext()
+
+    return LocalMcpServer
+
+
+def create_local_mcp_server(router: Router) -> object:
+    """Create a loopback `LocalMcpServer` bound to `router`, importing `uvicorn` lazily."""
+    import uvicorn
+
+    config = uvicorn.Config(
+        router,
+        host="127.0.0.1",
+        port=0,
+        lifespan="off",
+        ws="none",
+        access_log=False,
+        log_config=None,
+    )
+    server_cls = local_mcp_server_class()
+    return server_cls(config)

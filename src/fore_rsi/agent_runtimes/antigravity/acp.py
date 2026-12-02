@@ -10,8 +10,6 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import cast
 
-from acp import PROTOCOL_VERSION, Client, RequestError, schema, spawn_agent_process
-
 USER_REQUEST_OPEN = "<USER_REQUEST>"
 USER_REQUEST_CLOSE = "</USER_REQUEST>"
 MCP_TOOL_PREFIX_PATTERN = re.compile(
@@ -30,6 +28,8 @@ async def check_auth_method(
     Called by `AntigravityAgentRuntime.ensure_authenticated()` and `can_open_standby()` for
     `AGY_ADC_AUTH=true` (`agent-platform`) and `GEMINI_API_KEY` (`gemini-api-key`) modes.
     """
+    from acp import PROTOCOL_VERSION, Client, RequestError, schema, spawn_agent_process
+
     clean_env = {
         key: value
         for key, value in environment.items()

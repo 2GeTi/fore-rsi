@@ -202,7 +202,8 @@ class CodexAgentRuntime(AgentRuntime):
         if self.app_server is not None:
             raise RuntimeError("This runtime already owns a Codex app-server.")
         server = self.app_server = CodexAppServer(
-            on_activity=lambda assistant: self.record_stream_activity(assistant_output=assistant)
+            on_activity=lambda assistant: self.record_stream_activity(assistant_output=assistant),
+            on_prompt_accepted=self.mark_prompt_accepted,
         )
         settings = [*self.NON_INTERACTIVE_SETTINGS, *self.tool_mcp_args()]
         if self.system_prompt_text is not None:
@@ -326,10 +327,16 @@ class CodexAgentRuntime(AgentRuntime):
         server = self.app_server
         if server is None:
             raise RuntimeError("Start the Codex member before sending a message.")
+        if mode == "queue":
+            self.last_prompt_accepted = False
         async with server.register_input() as client_id, self.message_lock:
             if await self.get_agent() is None:
                 raise RuntimeError("The Codex member is no longer running.")
             await server.submit_message(client_id, message, mode)
+
+    def mark_prompt_accepted(self) -> None:
+        """Record that `CodexAppServer` committed the queued user message into its native thread."""
+        self.last_prompt_accepted = True
 
     async def wait_for_settle(self) -> None:
         """Wait until `self.app_server` observes completion of all registered workflow inputs."""
@@ -479,9 +486,12 @@ class CodexAgentRuntime(AgentRuntime):
 
     @classmethod
     async def is_authenticated(cls, executable: Path) -> bool:
-        """Start a short-lived `CodexAppServer` to check account auth or custom provider `env_key`."""
+        """Check local Codex credentials/config first, falling back to a short-lived `CodexAppServer`."""
         if codex_home := os.environ.get("CODEX_HOME"):
             Path(codex_home).expanduser().mkdir(mode=0o700, parents=True, exist_ok=True)
+        local_status = check_local_codex_auth()
+        if local_status is not None:
+            return local_status
         server = CodexAppServer()
         try:
             await server.start(executable, [])
@@ -503,3 +513,60 @@ class CodexAgentRuntime(AgentRuntime):
             return not account.get("requiresOpenaiAuth") or account.get("account") is not None
         finally:
             await server.close()
+
+
+def check_local_codex_auth() -> bool | None:
+    """Inspect `$CODEX_HOME/{config.toml,auth.json}` directly when unambiguous; return `None` to fall back."""
+    import tomllib
+
+    codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    if (Path.cwd() / ".codex" / "config.toml").is_file():
+        return None
+    config: dict[str, object] = {}
+    config_file = codex_home / "config.toml"
+    if config_file.is_file():
+        try:
+            config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            return None
+
+    provider_name = config.get("model_provider")
+    if isinstance(provider_name, str) and provider_name != "openai":
+        providers = config.get("model_providers")
+        provider_cfg = providers.get(provider_name) if isinstance(providers, dict) else None
+        if not isinstance(provider_cfg, dict):
+            return None
+        env_key = provider_cfg.get("env_key")
+        if isinstance(env_key, str) and env_key:
+            if not os.environ.get(env_key):
+                raise SystemExit(
+                    f"fore-rsi: Codex model provider {provider_name!r} "
+                    f"requires environment variable {env_key}."
+                )
+            return True
+        if provider_cfg.get("requires_openai_auth") is False:
+            return True
+
+    if os.environ.get("OPENAI_API_KEY", "").strip():
+        return True
+    if config.get("cli_auth_credentials_store") == "keyring":
+        return None
+    auth_file = codex_home / "auth.json"
+    if not auth_file.is_file():
+        return None
+    try:
+        auth = json.loads(auth_file.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(auth, dict):
+        return None
+    api_key = auth.get("OPENAI_API_KEY")
+    if isinstance(api_key, str) and api_key.strip():
+        return True
+    tokens = auth.get("tokens")
+    if isinstance(tokens, dict) and any(
+        isinstance(tokens.get(k), str) and tokens[k].strip()
+        for k in ("access_token", "refresh_token", "id_token")
+    ):
+        return True
+    return None

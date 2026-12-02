@@ -173,9 +173,9 @@ fore-rsi delete --session sglang-throughput
 
 Across both task execution and workflow iteration, ForeRSI evaluates progress by three practical standards:
 
-- Effectiveness: Judge candidates by reproducible comparisons against baselines, keeping and combining changes that genuinely move the target metric while turning verified approaches and dead-end lessons into reusable knowledge.
-- Efficiency: Shorten per-round turnaround and overall convergence time by exploring in parallel, reusing prepared environments and intermediate work, and running quick checks before full evaluations.
-- Cost: Keep model calls and experimental compute in proportion to actual gains by matching model capability and benchmark scale to each role's job.
+- Effectiveness: Deliver measurable gains in accuracy and target metrics.
+- Efficiency: Shorten end-to-end turnaround across exploration, validation, and branch integration.
+- Cost: Keep model calls and experimental compute in proportion to actual progress.
 
 ### Task layer: execute concrete tasks
 
@@ -211,7 +211,9 @@ When workflow evolution surfaces broadly reusable mechanisms or calls for new bu
 
 ## Built-in and custom workflows
 
-ForeRSI includes a general-purpose workflow (`default`) and a target-specialized inference optimization workflow (`inference`), and supports defining custom roles, collaboration logic, and tools in Python for domain-specific workflows. See [Custom Workflows](docs/workflows.md) for architecture and extension guides.
+- `default` (general-purpose workflow): Five-role RSI workflow for software engineering, algorithm design, and open-ended research tasks.
+- `inference` (bespoke inference workflow): Built around the thesis of one model × one chip × one specific cluster workload state, delivering one deeply customized inference codebase. General-purpose serving engines pay recurring runtime dispatch, compatibility-branch, and conservative tiling costs to support hundreds of models, chips, and cluster layouts; `inference` locks onto the exact model dimensions, accelerator microarchitecture and physical interconnect, and live concurrency/traffic regime up front, strips unused generality across fused kernels, CUDA Graphs, KV/recurrent state pools, scheduling, and collectives, and merges proven branches into a single deliverable inference codebase and launch configuration.
+- Custom workflows: Define custom roles, scheduling subflows, and MCP tools in Python for your own domain; see [Custom Workflows](docs/workflows.md) for architecture and extension guides.
 
 ## Documentation
 

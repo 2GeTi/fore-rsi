@@ -60,6 +60,16 @@ def translate(text: str, language: UiLanguage) -> str:
     return text
 
 
+def compact_metric_unit(unit: str) -> str:
+    """Shorten verbose unit strings (`tokens/s` -> `tok/s`, `ms/token` -> `ms/tok`) for compact UI."""
+    return (
+        unit.strip()
+        .replace("tokens/s", "tok/s")
+        .replace("token/s", "tok/s")
+        .replace("ms/token", "ms/tok")
+    )
+
+
 ZH_TRANSLATIONS: dict[str, str] = {
     "No explorations to display": "暂无可显示的探索节点",
     "All explorations are hidden by the active status filter (click the filter dot above to show)": (
@@ -208,18 +218,11 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Technical record": "工程记录",
     "Measurements": "测量指标",
     "Root baseline": "根基线待测",
-    "Baseline · {count} metrics": "根基线 · {count} 项指标",
     "Default config OOM (see child control)": "默认参数显存不足（由子分支补测基线）",
     "Baseline failed ({count})": "默认配置评测失败（{count}项）",
     "Evaluation failed ({count})": "评测失败（{count}项）",
     "Revising for retry": "修复重试实现中",
-    "{value} · {count} metrics": "{value} · 共{count}项",
-    "{value} (ref)": "{value}（筛查参考）",
-    "{arrow}{gain:+.1f}% · {value}": "{arrow}{gain:+.1f}% · {value}",
-    "{arrow}Best {gain:+.1f}% vs #0 ({count})": "{arrow}最佳 {gain:+.1f}% vs #0（{count}项）",
-    "{arrow}{gain:+.1f}% vs #0 · {metric}": "{arrow}{gain:+.1f}% vs #0 · {metric}",
-    "Measured · {count} metrics": "已实测 · {count} 项指标",
-    "Screening · {count} metrics": "快速筛查 · {count} 项指标",
+    "(ref)": "(参考)",
     "Evaluation failed": "评测失败",
     "Running · est. {duration}": "评测中 · 预计 {duration}",
     "Stage {stage} · implementing": "已完成 {stage} 轮筛查 · 实现中",
@@ -233,9 +236,11 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Metric": "指标",
     "Measured value": "实测值",
     "Baseline": "基线",
-    "Baseline #0": "基线 #0",
-    "Gain vs #0": "较 #0 提升",
-    "{gain:+.3g}% vs #0": "较 #0 {gain:+.3g}%",
+    "vs #0": "较 #0 基线",
+    "vs #0 (parent)": "较父 #0（基线）",
+    "vs parent #{id}": "较父 #{id}",
+    "vs #{id}": "较 #{id}",
+    "Control baseline": "对照基线",
     "reported by #{source}": "由 #{source} 报告",
     "Failed": "失败",
     "Reference only": "仅供参考",

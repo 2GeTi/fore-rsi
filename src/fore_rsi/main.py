@@ -11,19 +11,7 @@ from typing import NoReturn
 from fore_rsi.cli.parser import parse_args
 from fore_rsi.cli.validation import supplied_option_names
 from fore_rsi.config import Config
-from fore_rsi.logging import setup_logging
-from fore_rsi.sessions import (
-    delete_session,
-    list_sessions,
-    resolve_session_storage,
-    resume_existing_workflow,
-    run_new_workflow,
-    session_startup,
-    stop_session,
-)
-from fore_rsi.ui.tui.tui_runner import TuiRunner, nested_fore_rsi_blocked
 from fore_rsi.utils.paths import resolve_project_path
-from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 
 async def main(args: Sequence[str] | None = None) -> None:
@@ -48,6 +36,17 @@ async def main(args: Sequence[str] | None = None) -> None:
     config.cache_dir = resolve_project_path(config.cache_dir)
     name = config.session if config.session is not None else Config.DEFAULT_SESSION_NAME
 
+    from fore_rsi.logging import setup_logging
+    from fore_rsi.sessions import (
+        delete_session,
+        list_sessions,
+        resolve_session_storage,
+        resume_existing_workflow,
+        run_new_workflow,
+        session_startup,
+        stop_session,
+    )
+
     # Route 1: non-interactive session inventory and lifecycle commands.
     if config.session_action == "list":
         setup_logging(config.logging)
@@ -62,6 +61,9 @@ async def main(args: Sequence[str] | None = None) -> None:
         except (ValueError, RuntimeError) as error:
             raise SystemExit(f"fore-rsi: {error}") from None
         return
+
+    from fore_rsi.ui.tui.tui_runner import TuiRunner, nested_fore_rsi_blocked
+    from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     # Route 2: starting, resuming, or viewing a session requires an interactive TTY.
     if not (sys.stdin.isatty() and sys.stdout.isatty()):

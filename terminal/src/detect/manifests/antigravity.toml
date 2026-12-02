@@ -23,14 +23,16 @@ aliases = ["antigravity", "antigravity-cli"]
 # "? for shortcuts".
 #
 # Background tasks and subagents show "· N task(s)" in the footer and a task
-# panel under the prompt box. Once the agent is back at its prompt they do
-# not count as working.
+# panel under the prompt box. User-configured `statusLine` scripts can also
+# stack 1-5 status rows underneath the prompt box / dialog footer. Using an
+# 8-line bottom window keeps dialog key hints and `esc to cancel` visible above
+# custom status bars, while returning to idle as soon as `agy` redraws its box.
 
 [[rules]]
 id = "permission_prompt"
 state = "blocked"
 priority = 300
-region = "bottom_non_empty_lines(2)"
+region = "bottom_non_empty_lines(8)"
 visible_blocker = true
 contains = ["navigate", "tab amend"]
 
@@ -38,7 +40,7 @@ contains = ["navigate", "tab amend"]
 id = "question_prompt"
 state = "blocked"
 priority = 290
-region = "bottom_non_empty_lines(2)"
+region = "bottom_non_empty_lines(8)"
 visible_blocker = true
 contains = ["navigate", "esc skip"]
 
@@ -67,7 +69,7 @@ any = [
 id = "esc_cancel_footer_working"
 state = "working"
 priority = 110
-region = "bottom_non_empty_lines(2)"
+region = "bottom_non_empty_lines(8)"
 visible_working = true
 regex = ['(?m)^\s*─{3,}\s*esc to cancel\b']
 

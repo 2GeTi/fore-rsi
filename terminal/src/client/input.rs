@@ -94,6 +94,7 @@ fn unix_stdin_reader_loop(
     let mut reader = stdin.lock();
     let mut scratch = [0u8; 4096];
     let mut framer = crate::raw_input::RawInputByteFramer::for_host_input();
+    framer.set_local_pty(!super::terminal_setup::is_ssh_session());
     framer.set_host_escape_disambiguation_active(host_escape_disambiguation_active);
     if host_color_query_sent {
         framer.host_color_query_sent();
@@ -228,9 +229,14 @@ fn unix_stdin_reader_loop(
                     return;
                 }
 
-                let timeout_ms =
-                    framer.idle_flush_timeout_ms(host_mouse_capture_active.load(Ordering::Acquire));
-                if stdin_read_ready(&reader, timeout_ms) == Some(false) {
+                if (framer.has_pending_input() || !pending_palette.is_empty())
+                    && stdin_read_ready(
+                        &reader,
+                        framer.idle_flush_timeout_ms(
+                            host_mouse_capture_active.load(Ordering::Acquire),
+                        ),
+                    ) == Some(false)
+                {
                     let had_pending = framer.has_pending_input();
                     let chunks = framer.flush_timeout();
                     let held_escape = had_pending && chunks.is_empty();

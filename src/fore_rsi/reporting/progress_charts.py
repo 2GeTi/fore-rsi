@@ -1,29 +1,124 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Headless Matplotlib (`FigureCanvasAgg`) milestone and search-history chart rendering."""
+"""Headless Matplotlib (`FigureCanvasAgg`) milestone-roadmap and search-trajectory charts.
+
+Produces two complementary PNG visuals per comparable `(condition, metric, unit, direction)` series:
+  1. `<stem>-milestones.png` — End-to-end milestone progression roadmap with phase bands, monotonic
+     adopted breakthroughs, two-tier `multiplier + technique` callouts, and frontier projection.
+  2. `<stem>-search.png`     — Full autonomous search trajectory with valid/screening/failed
+     evaluations, step-function best frontier, hollow breakthrough rings, collision-free leader
+     callouts, baseline reference, and session effort summary bar.
+"""
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from textwrap import fill
 from typing import TYPE_CHECKING
 
-from . import BASELINE_ID, MeasuredBaseline, Observation, improvement_percent
+from fore_rsi.workflow_runtimes.exploration_pool import format_seconds
+
+from . import (
+    BASELINE_ID,
+    MeasuredBaseline,
+    Observation,
+    format_improvement_percent,
+    format_multiplier,
+    improvement_percent,
+    speedup_multiplier,
+)
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
+    from matplotlib.backend_bases import RendererBase
+    from matplotlib.figure import Figure
+    from matplotlib.transforms import Bbox
 
-__all__ = ["render_progress_charts"]
+__all__ = ["ChartSessionMeta", "render_progress_charts"]
 
-PAPER_COLOR = "#ffffff"
-INK_COLOR = "#191919"
-MUTED_COLOR = "#666666"
-BLUE_COLOR = "#257de0"
+# Palette for Milestone Roadmap (`*-milestones.png`)
+PAPER_BG = "#ffffff"
+INK_DARK = "#111827"
+INK_SLATE = "#1e293b"
+INK_MUTED = "#64748b"
+BAND_BLUE_A = "#eef3fb"
+BAND_BLUE_B = "#e5eefb"
+BAND_MINT = "#eaf6f3"
+BAND_DIVIDER = "#d5e0f0"
+GRID_LIGHT = "#dce5f2"
+ROADMAP_BLUE = "#2563eb"
+ROADMAP_TEAL = "#0d8a72"
 
-type ChartPoint = tuple[int, float]
+# Palette for Autonomous Search Trajectory (`*-search.png`)
+SEARCH_PANEL_BG = "#fafbfe"
+SEARCH_GRID = "#ebeff7"
+FRONTIER_INDIGO = "#3b38e6"
+VALID_DOT = "#6366f1"
+SCREENING_AMBER = "#f59e0b"
+FAILED_RED = "#dc2626"
+LINEAGE_SLATE = "#cbd5e1"
+LEADER_GRAY = "#94a3b8"
+
+FONT_SEMIBOLD = 600
+MAX_MILESTONE_STOPS = 10
+MAX_SEARCH_CALLOUTS = 8
+
+
+@dataclass(frozen=True)
+class ChartSessionMeta:
+    """Session-level metadata enriching chart titles, phase bands, and effort footers."""
+
+    condition: str = ""
+    metric: str = ""
+    unit: str = ""
+    is_zh: bool = False
+    is_evolving: bool = False
+    total_explorations: int = 0
+    total_turns: int = 0
+    active_seconds: float | None = None
+    baseline_name: str = ""
+
+
+@dataclass(frozen=True)
+class ChartScale:
+    """Coordinate mapping between raw metric observations and plotted Y values."""
+
+    use_multiplier: bool
+    direction: str
+    baseline_raw: float | None
+    baseline_y: float | None
+    unit: str
+    y_label: str
+
+    def to_y(self, raw_value: float) -> float:
+        """Convert `raw_value` into the plotted Y coordinate (`×` gain when normalized)."""
+        if not self.use_multiplier or self.baseline_raw is None or self.baseline_raw <= 0:
+            return raw_value
+        if self.direction == "higher":
+            return raw_value / self.baseline_raw
+        return self.baseline_raw / raw_value
+
+    def badge_text(self, raw_value: float) -> str:
+        """Format the primary bold badge (`2.55×` or compact raw value) for `raw_value`."""
+        if self.use_multiplier:
+            return format_multiplier(self.to_y(raw_value))
+        return format_compact_number(raw_value)
+
+
+@dataclass(frozen=True)
+class MilestoneStop:
+    """One node along the progressive milestone roadmap curve."""
+
+    exploration_id: str
+    raw_value: float
+    y: float
+    label: str
+    parent_ids: tuple[str, ...]
+    is_baseline: bool = False
 
 
 def render_progress_charts(
@@ -34,357 +129,1431 @@ def render_progress_charts(
     observations: list[Observation],
     baseline_index: int | None,
     baseline: MeasuredBaseline | None,
+    *,
+    meta: ChartSessionMeta | None = None,
 ) -> tuple[str, str]:
     """Render `<stem>-milestones.png` and `<stem>-search.png` into `directory`.
 
-    Called by `reporting.task_report.render_comparisons`. Returns the `(milestones_name, search_name)`
-    filenames staged in `directory`.
+    Called by `reporting.task_report.render_comparisons`. Uses isolated headless `Figure`
+    instances (`FigureCanvasAgg`) without touching global `pyplot` state.
+
+    Rendering pipeline:
+        resolve CJK + sans-serif font stack --> build `ChartScale` (`×` gain vs raw fallback)
+            --> `render_milestones_chart()` (`<stem>-milestones.png`)
+            --> `render_search_chart()`     (`<stem>-search.png`)
+            --> return `(milestones_filename, search_filename)`
     """
-    milestones, search = f"{stem}-milestones.png", f"{stem}-search.png"
-    render_chart(
-        directory / milestones,
-        title,
-        direction,
-        observations,
-        baseline,
-        baseline_index,
-        search=False,
-    )
-    render_chart(
-        directory / search,
-        title,
-        direction,
-        observations,
-        baseline,
-        baseline_index,
-        search=True,
-    )
-    return milestones, search
+    from matplotlib import rc_context
+
+    effective_meta = meta or infer_fallback_meta(title, observations)
+    families = resolve_chart_fonts()
+    scale = build_chart_scale(direction, observations, baseline, effective_meta)
+    milestones_name = f"{stem}-milestones.png"
+    search_name = f"{stem}-search.png"
+
+    with rc_context(
+        {
+            "font.family": "sans-serif",
+            "font.sans-serif": families,
+            "axes.unicode_minus": False,
+        }
+    ):
+        render_milestones_chart(
+            directory / milestones_name,
+            title,
+            direction,
+            observations,
+            baseline_index,
+            baseline,
+            scale,
+            effective_meta,
+        )
+        render_search_chart(
+            directory / search_name,
+            title,
+            direction,
+            observations,
+            baseline,
+            scale,
+            effective_meta,
+        )
+    return milestones_name, search_name
 
 
-def render_chart(
+# ---------------------------------------------------------------------------
+# Chart 1: End-to-end milestone progression roadmap (`*-milestones.png`)
+# ---------------------------------------------------------------------------
+
+
+def render_milestones_chart(
     path: Path,
-    subtitle: str,
+    fallback_title: str,
     direction: str,
     observations: list[Observation],
-    baseline: MeasuredBaseline | None,
     baseline_index: int | None,
-    *,
-    search: bool,
+    baseline: MeasuredBaseline | None,
+    scale: ChartScale,
+    meta: ChartSessionMeta,
 ) -> None:
-    """Construct and write one static PNG chart using an isolated `Figure` (never `pyplot`).
+    """Render the phase-banded milestone progression roadmap into `path`.
 
-    Chart composition pipeline:
-        discover installed CJK-capable font fallbacks --> allocate constrained `Figure`
-            +-- `search=True` & unscored runs exist --> 2-row GridSpec (metric axis + `draw_unscored` strip)
-            +-- otherwise                           --> single metric axis
-            --> draw `#0` dashed reference line (if `baseline` known)
-            --> `search=True` ? `draw_search()` (running-best step curve) : `draw_milestones()` (lineage DAG)
-            --> label x-ticks by `#<exploration_id>` in pool order --> print PNG & clear `Figure`
+    Layout stages:
+        `select_milestone_chain()` --> allocate `(13.8, 6.2)` `Figure`
+            --> compute Y headroom & draw vertical phase bands (`build_phase_bands()`)
+            --> plot progressive curve + markers + right-hand evolution ray
+            --> solve collision-free two-tier `AnnotationBbox` callouts (`place_milestone_callouts`)
+            --> expand `ylim` if any callout approaches top/bottom border --> write PNG
     """
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
-    from matplotlib.font_manager import fontManager
-    from matplotlib.ticker import MaxNLocator
+    from matplotlib.ticker import FuncFormatter, MaxNLocator, MultipleLocator
 
-    fonts = {font.name for font in fontManager.ttflist}
-    families = [
-        "DejaVu Sans",
-        *(
-            name
-            for name in (
-                "Noto Sans CJK SC",
-                "Source Han Sans SC",
-                "PingFang SC",
-                "Microsoft YaHei",
-                "Arial Unicode MS",
-            )
-            if name in fonts
-        ),
-    ]
-    if baseline is None:
-        subtitle += " · No measured baseline #0"
-    subtitle = fill(subtitle, width=55)
-    unscored = [row for row in observations if row.measurement.value is None] if search else []
-    figure = Figure(
-        figsize=(9, 4.9 + bool(unscored) * 0.45 + subtitle.count("\n") * 0.16),
-        dpi=150,
-        facecolor=PAPER_COLOR,
-        layout="constrained",
-    )
-    figure.get_layout_engine().set(w_pad=0.16, h_pad=0.10)
+    figure = Figure(figsize=(13.8, 6.2), dpi=200, facecolor=PAPER_BG)
     canvas = FigureCanvasAgg(figure)
-    if unscored:
-        grid = figure.add_gridspec(2, 1, height_ratios=[1, 0.12], hspace=0.01)
-        axis = figure.add_subplot(grid[0])
-        strip = figure.add_subplot(grid[1], sharex=axis)
-        axis.tick_params(axis="x", labelbottom=False)
-        draw_unscored(strip, unscored)
-    else:
-        axis = figure.add_subplot()
-        strip = None
+    axis = figure.add_axes((0.068, 0.135, 0.905, 0.725))
+    axis.set_facecolor(PAPER_BG)
 
-    title = "Search history" if search else "Adopted milestones"
-    figure.suptitle(title, x=0.018, ha="left", fontsize=16, fontweight="bold", color=INK_COLOR)
-    axis.set_title(
-        subtitle,
-        loc="left",
-        pad=11,
-        fontsize=10,
-        fontfamily=families,
-        color=MUTED_COLOR,
-        parse_math=False,
-    )
-    axis.set_ylabel("Measured value", color=MUTED_COLOR, fontsize=10)
-    axis.yaxis.set_major_locator(MaxNLocator(nbins=6))
-    axis.grid(axis="y", color="#e7e7e7", linewidth=0.55)
-    axis.set_axisbelow(True)
-    axis.margins(y=0.16)
+    stops = select_milestone_chain(observations, baseline, baseline_index, scale, meta)
+    headline = format_chart_headline(meta, fallback_title, kind="milestones")
+    subtitle = format_chart_subtitle(observations, baseline, scale, meta, direction)
+    figure.text(0.068, 0.935, headline, fontsize=16.5, fontweight=FONT_SEMIBOLD, color=INK_DARK, ha="left", va="top")
+    figure.text(0.068, 0.892, subtitle, fontsize=10.0, color=INK_MUTED, ha="left", va="top")
 
-    if baseline is not None:
-        axis.axhline(
-            baseline.value,
-            color=MUTED_COLOR,
-            lw=0.9,
-            linestyle="--",
-            label=f"Baseline #0: {baseline.value:.5g}",
-            zorder=1.5,
+    if not stops:
+        draw_empty_notice(
+            axis,
+            "尚无已采纳的有效里程碑测量" if meta.is_zh else "No validated milestone measurements yet",
         )
-    if search:
-        positions = [row.index for row in observations]
-        has_values = draw_search(axis, observations, baseline, direction)
-        empty_label = "No measured values"
-    else:
-        positions = draw_milestones(axis, observations, baseline, baseline_index)
-        has_values = bool(positions)
-        empty_label = "No adopted measurements or measured baseline"
-    if not has_values:
-        axis.set_yticks([])
+        canvas.print_png(path)
+        figure.clear()
+        return
+
+    xs = list(range(len(stops)))
+    ys = [stop.y for stop in stops]
+    y_min_data, y_max_data = min(ys), max(ys)
+    span = max(y_max_data - y_min_data, 0.28 if scale.use_multiplier else max(abs(y_max_data) * 0.15, 1.0))
+
+    # Reserve generous top room for phase titles + upper callouts and bottom room for lower callouts.
+    upward = scale.use_multiplier or direction == "higher"
+    proj_y = ys[-1] + (span * 0.16 if upward else -span * 0.16)
+    low_bound = min(y_min_data, proj_y) - span * 0.28
+    if scale.use_multiplier:
+        low_bound = max(0.0, min(0.84, y_min_data - span * 0.24))
+    high_bound = max(y_max_data, proj_y) + span * 0.42
+    axis.set_ylim(low_bound, high_bound)
+
+    x_left = -0.58
+    tail_span = max(1.15, len(stops) * 0.20)
+    x_right = (len(stops) - 1) + tail_span
+    axis.set_xlim(x_left, x_right)
+
+    # Stage 1: Vertical pastel engineering phase bands + rightmost evolution/frontier zone.
+    bands = build_phase_bands(stops, meta, x_left=x_left, x_right=x_right)
+    for idx, (b_start, b_end, b_title, b_color) in enumerate(bands):
+        axis.axvspan(b_start, b_end, facecolor=b_color, alpha=1.0, zorder=0)
+        if idx > 0:
+            axis.axvline(b_start, color=BAND_DIVIDER, lw=0.85, zorder=1)
         axis.text(
-            0.5,
-            0.5,
-            empty_label,
-            transform=axis.transAxes,
+            (b_start + b_end) * 0.5,
+            0.935,
+            b_title,
+            transform=axis.get_xaxis_transform(),
             ha="center",
-            va="center",
-            color=MUTED_COLOR,
-            fontsize=11,
+            va="top",
+            fontsize=10.8,
+            fontweight=FONT_SEMIBOLD,
+            color=INK_SLATE,
+            zorder=3,
         )
 
-    # Space explorations evenly by pool index while displaying `#<exploration_id>` tick labels.
-    x_axis = strip if strip is not None else axis
-    if positions:
-        ids = {row.index: row.exploration_id for row in observations}
-        if baseline_index is not None:
-            ids[baseline_index] = BASELINE_ID
-        ticks = (
-            positions
-            if len(positions) <= 12
-            else [positions[round(tick * (len(positions) - 1) / 11)] for tick in range(12)]
-        )
-        padding = max(0.5, (positions[-1] - positions[0]) * 0.055)
-        axis.set_xlim(positions[0] - padding, positions[-1] + padding)
-        x_axis.set_xticks(
-            ticks,
-            [f"#{ids[index]}" for index in ticks],
-            fontfamily=families,
-            parse_math=False,
-        )
-        x_axis.set_xlabel("Explorations in pool order", color=MUTED_COLOR, fontsize=10)
+    # Stage 2: Subtle horizontal gridlines, clean multiplier ticks, and milestone curve.
+    if scale.use_multiplier:
+        axis.yaxis.set_major_locator(MultipleLocator(choose_multiplier_tick_step(high_bound - low_bound, target_ticks=6)))
+        axis.yaxis.set_major_formatter(FuncFormatter(lambda val, _: format_axis_multiplier(val)))
     else:
-        x_axis.set_xticks([])
+        axis.yaxis.set_major_locator(MaxNLocator(nbins=6))
+    axis.grid(axis="y", color=GRID_LIGHT, lw=0.75, zorder=1)
+    axis.set_ylabel(scale.y_label, fontsize=10.5, color=INK_SLATE, labelpad=8)
 
-    handles, labels = [], []
-    for panel in (axis,) if strip is None else (axis, strip):
-        panel.spines[["top", "right", "left"]].set_visible(False)
-        panel.spines["bottom"].set_color("#c2c2c2")
-        panel.tick_params(labelsize=9, colors=MUTED_COLOR, length=0, pad=5)
-        panel_handles, panel_labels = panel.get_legend_handles_labels()
-        handles.extend(panel_handles)
-        labels.extend(panel_labels)
-    if labels:
-        figure.legend(
-            handles,
-            labels,
-            loc="outside lower center",
-            ncols=min(3, len(labels)),
-            frameon=False,
-            fontsize=9,
-            labelcolor=INK_COLOR,
-        )
+    axis.plot(xs, ys, color=ROADMAP_BLUE, lw=2.65, solid_capstyle="round", zorder=4)
+    axis.scatter(
+        xs,
+        ys,
+        s=62,
+        facecolor=ROADMAP_BLUE,
+        edgecolor=PAPER_BG,
+        linewidth=1.6,
+        zorder=5,
+    )
+
+    # Dashed frontier continuation into the rightmost mint band.
+    tail_boundary = bands[-1][0]
+    tail_x = x_right - tail_span * 0.07
+    axis.plot(
+        [xs[-1], tail_x],
+        [ys[-1], proj_y],
+        color=ROADMAP_BLUE,
+        lw=2.2,
+        linestyle=(0, (5, 4)),
+        alpha=0.82,
+        zorder=3.5,
+    )
+    tail_note = (
+        ("持续演进中" if meta.is_zh else "Continuously evolving")
+        if meta.is_evolving
+        else ("可继续恢复演进" if meta.is_zh else "Ready to evolve")
+    )
+    note_y = ys[-1] - span * 0.07 if upward else ys[-1] + span * 0.09
+    axis.text(
+        (tail_boundary + x_right) * 0.5,
+        note_y,
+        tail_note,
+        ha="center",
+        va="top" if upward else "bottom",
+        fontsize=9.6,
+        fontweight=FONT_SEMIBOLD,
+        color=ROADMAP_TEAL,
+        zorder=5,
+    )
+
+    # Stage 3: Place curvature-aware, collision-checked two-tier callouts on every milestone.
+    canvas.draw()
+    renderer = canvas.get_renderer()
+    place_milestone_callouts(axis, renderer, xs, ys, stops, scale)
+
+    axis.set_xticks(xs, [f"#{stop.exploration_id}" for stop in stops])
+    axis.set_xlabel(
+        "演进里程碑节点（按突破顺序）" if meta.is_zh else "Optimization milestones",
+        fontsize=10.2,
+        color=INK_SLATE,
+        labelpad=9,
+    )
+    style_clean_axes(axis)
+
     canvas.print_png(path)
     figure.clear()
 
 
-def draw_milestones(
-    axis: Axes,
-    observations: list[Observation],
-    baseline: MeasuredBaseline | None,
-    baseline_index: int | None,
-) -> list[int]:
-    """Plot valid adopted explorations and `#0`, connected by recorded parent-child lineage edges."""
-    adopted = [
-        row
-        for row in observations
-        if row.exploration_id != BASELINE_ID
-        and row.adopted
-        and row.measurement.status == "valid"
-    ]
-    points = {
-        row.exploration_id: (row.index, row.measurement.value)
-        for row in adopted
-        if row.measurement.value is not None
-    }
-    plot_points(axis, list(points.values()), "Adopted measurement", "o", BLUE_COLOR)
-    if baseline is not None and baseline_index is not None:
-        root = baseline_index, baseline.value
-        points[BASELINE_ID] = root
-        plot_points(axis, [root], None, "s", MUTED_COLOR)
-
-    lineage_label: str | None = "Parent links (lineage)"
-    for row in adopted:
-        child_index, child_value = points[row.exploration_id]
-        for parent_id in row.parent_ids:
-            if (parent := points.get(parent_id)) is not None:
-                parent_index, parent_value = parent
-                axis.plot(
-                    [parent_index, child_index],
-                    [parent_value, child_value],
-                    color=MUTED_COLOR,
-                    lw=1,
-                    label=lineage_label,
-                    zorder=2,
-                )
-                lineage_label = None
-    return sorted(index for index, _ in points.values())
+# ---------------------------------------------------------------------------
+# Chart 2: Full autonomous search trajectory & step-frontier (`*-search.png`)
+# ---------------------------------------------------------------------------
 
 
-def draw_search(
-    axis: Axes,
-    observations: list[Observation],
-    baseline: MeasuredBaseline | None,
+def render_search_chart(
+    path: Path,
+    fallback_title: str,
     direction: str,
-) -> bool:
-    """Plot all numeric runs, `#0` control, and the monotonic running-best step curve."""
+    observations: list[Observation],
+    baseline: MeasuredBaseline | None,
+    scale: ChartScale,
+    meta: ChartSessionMeta,
+) -> None:
+    """Render the full evaluation scatter, step-frontier envelope, and leader callouts into `path`.
+
+    Layout stages:
+        partition observations (`valid`, numeric `reference`, floor `failed` / valueless)
+            --> draw subtle 2D grid and `#0` dashed baseline reference
+            --> plot step-frontier envelope, candidate scatter cloud, and floor `×`/`●` rail
+            --> highlight frontier jumps with hollow indigo rings + right-edge peak headline
+            --> solve collision-free leader-line callouts (`place_search_callouts`)
+            --> draw centered legend & bottom session effort bar --> write PNG
+    """
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.ticker import FuncFormatter, MaxNLocator, MultipleLocator
+
+    figure = Figure(figsize=(13.8, 6.9), dpi=200, facecolor=PAPER_BG)
+    canvas = FigureCanvasAgg(figure)
+    axis = figure.add_axes((0.068, 0.175, 0.905, 0.685))
+    axis.set_facecolor(SEARCH_PANEL_BG)
+
+    headline = format_chart_headline(meta, fallback_title, kind="search")
+    subtitle = format_chart_subtitle(observations, baseline, scale, meta, direction)
+    figure.text(0.068, 0.942, headline, fontsize=16.5, fontweight=FONT_SEMIBOLD, color=INK_DARK, ha="left", va="top")
+    figure.text(0.068, 0.900, subtitle, fontsize=10.0, color=INK_MUTED, ha="left", va="top")
+
     valid_rows = [
         row
         for row in observations
-        if row.measurement.status == "valid" and row.exploration_id != BASELINE_ID
+        if row.measurement.status == "valid" and row.measurement.value is not None
     ]
-    valid = measurement_points(valid_rows)
-    reference = measurement_points(
-        row for row in observations if row.measurement.status == "reference"
-    )
-    plot_points(axis, valid, "Valid measurement", "o", BLUE_COLOR)
-    plot_points(axis, reference, "Reference only", "^", MUTED_COLOR, hollow=True)
-
-    # Credit a `#0` control value at the observation index that actually measured it.
-    eligible: dict[int, list[float]] = defaultdict(list)
-    for index, value in valid:
-        eligible[index].append(value)
-    if baseline is not None:
-        baseline_point = baseline.source.index, baseline.value
-        is_control = baseline.source.exploration_id != BASELINE_ID
-        plot_points(
-            axis,
-            [baseline_point],
-            "Measured #0 control" if is_control else None,
-            "s",
-            MUTED_COLOR,
-            hollow=is_control,
-        )
-        eligible[baseline.source.index].append(baseline.value)
-    if eligible:
-        positions = sorted(eligible)
-        best: list[float] = []
-        select = max if direction == "higher" else min
-        for index in positions:
-            values = eligible[index]
-            best.append(select([best[-1], *values]) if best else select(values))
-        end = observations[-1].index
-        if positions[-1] != end:
-            positions.append(end)
-            best.append(best[-1])
-        if len(positions) > 1:
-            axis.step(
-                positions,
-                best,
-                where="post",
-                color=BLUE_COLOR,
-                lw=1.35,
-                label="Best observed so far",
-                zorder=2,
-            )
-        label = f"Best {best[-1]:.5g}"
-        candidate = next(
-            (row for row in valid_rows if row.measurement.value == best[-1]), None
-        )
-        if (
-            candidate is not None
-            and (gain := improvement_percent(candidate.measurement, baseline)) is not None
-        ):
-            label += f" ({gain:+.3g}% vs #0)"
-        axis.annotate(
-            label,
-            (end, best[-1]),
-            xytext=(-4, 7),
-            textcoords="offset points",
-            ha="right",
-            color=INK_COLOR,
-            fontsize=9,
-        )
-    return bool(eligible or reference)
-
-
-def draw_unscored(strip: Axes, observations: list[Observation]) -> None:
-    """Render failed (`x`) and valueless reference (`^`) markers in a dedicated bottom strip."""
-    strip.set_facecolor("#f9f9f9")
-    strip.set_ylim(0, 1)
-    strip.set_yticks([])
-    strip.set_ylabel("No value", rotation=0, ha="right", va="center", color=MUTED_COLOR, fontsize=8)
-    for status, marker, color, label in (
-        ("failed", "x", "#dc3c3d", "Failed"),
-        ("reference", "^", MUTED_COLOR, "Reference (no value)"),
-    ):
-        positions = [row.index for row in observations if row.measurement.status == status]
-        if positions:
-            strip.scatter(
-                positions,
-                [0.5] * len(positions),
-                s=39,
-                marker=marker,
-                color=color,
-                label=label,
-            )
-
-
-def measurement_points(observations: Iterable[Observation]) -> list[ChartPoint]:
-    """Extract `(pool_index, numeric_value)` pairs from `observations` with non-`None` values."""
-    return [
-        (row.index, value)
+    ref_numeric = [
+        row
         for row in observations
-        if (value := row.measurement.value) is not None
+        if row.measurement.status == "reference" and row.measurement.value is not None
+    ]
+    failed_rows = [row for row in observations if row.measurement.status == "failed"]
+    ref_valueless = [
+        row
+        for row in observations
+        if row.measurement.status == "reference" and row.measurement.value is None
+    ]
+
+    if not valid_rows and not ref_numeric and baseline is None:
+        draw_empty_notice(
+            axis,
+            "尚无数值测量结果" if meta.is_zh else "No numeric measurements recorded yet",
+        )
+        canvas.print_png(path)
+        figure.clear()
+        return
+
+    # Collect numeric Y coordinates to establish clean data bounds & floor rail.
+    numeric_ys = [
+        scale.to_y(row.measurement.value)
+        for row in (*valid_rows, *ref_numeric)
+        if row.measurement.value is not None
+    ]
+    if scale.baseline_y is not None:
+        numeric_ys.append(scale.baseline_y)
+
+    max_y = max(numeric_ys)
+    min_y = min(numeric_ys)
+    span = max(max_y - min_y, 0.35 if scale.use_multiplier else max(abs(max_y) * 0.18, 1.0))
+    has_floor_events = bool(failed_rows or ref_valueless)
+    if scale.use_multiplier:
+        floor_y = 0.0 if (has_floor_events or min_y < 0.65) else max(0.0, min(0.75, min_y - span * 0.18))
+        y_bottom = floor_y - span * 0.05 if floor_y == 0.0 else floor_y
+    else:
+        floor_y = min_y - span * 0.16
+        y_bottom = floor_y - span * 0.06
+    y_top = max_y + span * 0.36
+    axis.set_ylim(y_bottom, y_top)
+
+    all_indices = [row.index for row in observations]
+    if baseline is not None:
+        all_indices.append(baseline.source.index)
+    max_x = max(max(all_indices, default=1), max(meta.total_explorations - 1, 1))
+    min_x = min(0, min(all_indices, default=0))
+    x_span = max(1, max_x - min_x)
+    x_right = max_x + max(0.8, x_span * 0.09)
+    axis.set_xlim(min_x - max(0.4, x_span * 0.025), x_right)
+
+    if scale.use_multiplier:
+        axis.yaxis.set_major_locator(MultipleLocator(choose_multiplier_tick_step(y_top - y_bottom, target_ticks=7)))
+        axis.yaxis.set_major_formatter(FuncFormatter(lambda val, _: format_axis_multiplier(val)))
+    else:
+        axis.yaxis.set_major_locator(MaxNLocator(nbins=7))
+    axis.xaxis.set_major_locator(MaxNLocator(nbins=10, integer=True))
+    axis.grid(which="major", axis="both", color=SEARCH_GRID, lw=0.8, zorder=0.5)
+
+    # Stage 1: Monotonic step-function frontier envelope (registered first in legend order).
+    frontier_steps, step_xs, step_ys = compute_search_frontier(
+        valid_rows, baseline, scale, direction, end_x=max_x
+    )
+    if len(step_xs) >= 2:
+        axis.step(
+            step_xs,
+            step_ys,
+            where="post",
+            color=FRONTIER_INDIGO,
+            lw=2.5,
+            label="最优前沿" if meta.is_zh else "Best frontier",
+            zorder=4.5,
+        )
+
+    # Stage 2: Candidate evaluation scatter cloud + floor failure/partial markers.
+    non_base_valid = [row for row in valid_rows if row.exploration_id != BASELINE_ID]
+    if non_base_valid:
+        axis.scatter(
+            [row.index for row in non_base_valid],
+            [scale.to_y(row.measurement.value) for row in non_base_valid if row.measurement.value is not None],
+            s=38,
+            color=VALID_DOT,
+            alpha=0.52,
+            edgecolors="none",
+            label="有效评测" if meta.is_zh else "Valid eval",
+            zorder=3.2,
+        )
+    if ref_numeric:
+        axis.scatter(
+            [row.index for row in ref_numeric],
+            [scale.to_y(row.measurement.value) for row in ref_numeric if row.measurement.value is not None],
+            s=34,
+            color=SCREENING_AMBER,
+            alpha=0.78,
+            edgecolors=PAPER_BG,
+            linewidths=0.6,
+            label="阶段筛查" if meta.is_zh else "Screening eval",
+            zorder=3.4,
+        )
+    if ref_valueless:
+        axis.scatter(
+            [row.index for row in ref_valueless],
+            [floor_y] * len(ref_valueless),
+            s=32,
+            color=SCREENING_AMBER,
+            alpha=0.85,
+            label=("阶段筛查" if meta.is_zh else "Screening eval") if not ref_numeric else None,
+            zorder=3.6,
+        )
+    if failed_rows:
+        axis.scatter(
+            [row.index for row in failed_rows],
+            [floor_y] * len(failed_rows),
+            s=46,
+            marker="x",
+            color=FAILED_RED,
+            linewidths=1.65,
+            label="失败实验" if meta.is_zh else "Failed eval",
+            zorder=3.8,
+        )
+
+    # Stage 3: Baseline `#0` horizontal dashed reference line + right-aligned label.
+    if baseline is not None and scale.baseline_y is not None:
+        base_label = (
+            f"基线 #0 ({format_compact_number(baseline.value)} {meta.unit})".strip()
+            if meta.is_zh
+            else f"Baseline #0 ({format_compact_number(baseline.value)} {meta.unit})".strip()
+        )
+        axis.axhline(
+            scale.baseline_y,
+            color=INK_SLATE,
+            lw=1.3,
+            linestyle=(0, (4, 3)),
+            label=base_label,
+            zorder=2.4,
+        )
+        axis.text(
+            x_right - x_span * 0.01,
+            scale.baseline_y - span * 0.032,
+            f"{'基线 #0' if meta.is_zh else 'Baseline #0'} · {scale.badge_text(baseline.value)}",
+            ha="right",
+            va="top",
+            fontsize=8.8,
+            fontweight=FONT_SEMIBOLD,
+            color=INK_SLATE,
+            zorder=5,
+        )
+
+    # Stage 4: Highlight breakthrough jumps with hollow indigo rings + right-end peak headline.
+    if frontier_steps:
+        jump_steps = select_ring_steps(frontier_steps)
+        axis.scatter(
+            [step.x for step in jump_steps],
+            [step.y for step in jump_steps],
+            s=74,
+            facecolor=PAPER_BG,
+            edgecolor=FRONTIER_INDIGO,
+            linewidth=2.2,
+            zorder=5.8,
+        )
+        best_step = frontier_steps[-1]
+        peak_text = (
+            f"最优 #{best_step.exploration_id}  {scale.badge_text(best_step.raw_value)}"
+            if meta.is_zh
+            else f"Best #{best_step.exploration_id}  {scale.badge_text(best_step.raw_value)}"
+        )
+        axis.text(
+            step_xs[-1],
+            best_step.y + span * 0.042,
+            peak_text,
+            ha="right",
+            va="bottom",
+            fontsize=11.0,
+            fontweight=FONT_SEMIBOLD,
+            color=FRONTIER_INDIGO,
+            zorder=6.5,
+        )
+
+        # Stage 5: Collision-free leader-line callouts for top frontier breakthroughs.
+        canvas.draw()
+        renderer = canvas.get_renderer()
+        place_search_callouts(
+            axis,
+            renderer,
+            jump_steps,
+            step_xs,
+            step_ys,
+            scale,
+            baseline_y=scale.baseline_y,
+        )
+
+    axis.set_ylabel(scale.y_label, fontsize=10.5, color=INK_SLATE, labelpad=8)
+    axis.set_xlabel(
+        "探索节点序号" if meta.is_zh else "Exploration step",
+        fontsize=10.2,
+        color=INK_SLATE,
+        labelpad=7,
+    )
+    style_clean_axes(axis, subtle_frame=True)
+
+    handles, labels = axis.get_legend_handles_labels()
+    if labels:
+        figure.legend(
+            handles,
+            labels,
+            loc="lower center",
+            bbox_to_anchor=(0.52, 0.058),
+            ncols=min(5, len(labels)),
+            frameon=False,
+            fontsize=9.2,
+            labelcolor=INK_SLATE,
+            handletextpad=0.5,
+            columnspacing=1.5,
+        )
+
+    draw_effort_footer(figure, observations, meta)
+    canvas.print_png(path)
+    figure.clear()
+
+
+# ---------------------------------------------------------------------------
+# Milestone selection, frontier step calculation, and phase band grouping
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FrontierJump:
+    """One frontier-advancing jump along the search history step envelope."""
+
+    exploration_id: str
+    x: int
+    raw_value: float
+    y: float
+    gain_delta: float
+    label: str
+    is_baseline: bool = False
+
+
+def select_milestone_chain(
+    observations: list[Observation],
+    baseline: MeasuredBaseline | None,
+    baseline_index: int | None,
+    scale: ChartScale,
+    meta: ChartSessionMeta,
+) -> list[MilestoneStop]:
+    """Extract a clean, monotonically non-regressing milestone sequence for `*-milestones.png`."""
+    valid = [
+        row
+        for row in observations
+        if row.measurement.status == "valid"
+        and row.measurement.value is not None
+        and row.exploration_id != BASELINE_ID
+    ]
+    stops: list[MilestoneStop] = []
+    current_best_y: float | None = None
+
+    if baseline is not None:
+        base_y = scale.to_y(baseline.value)
+        base_title = meta.baseline_name or (
+            baseline.source.item_name if baseline.source.exploration_id == BASELINE_ID else ""
+        )
+        if not base_title:
+            base_title = "初始基线" if meta.is_zh else "Baseline"
+        stops.append(
+            MilestoneStop(
+                exploration_id=BASELINE_ID,
+                raw_value=baseline.value,
+                y=base_y,
+                label=shorten_item_label(base_title, max_units=11.8),
+                parent_ids=(),
+                is_baseline=True,
+            )
+        )
+        current_best_y = base_y
+
+    def is_better(cand_y: float, ref_y: float) -> bool:
+        if scale.use_multiplier or scale.direction == "higher":
+            return cand_y > ref_y + 1e-9
+        return cand_y < ref_y - 1e-9
+
+    def is_non_regressing_consolidation(row: Observation, cand_y: float, ref_y: float) -> bool:
+        if not row.adopted or len(row.parent_ids) < 2:
+            return False
+        if scale.use_multiplier or scale.direction == "higher":
+            return cand_y >= ref_y * 0.998
+        return cand_y <= ref_y * 1.002
+
+    has_adopted_gain = any(
+        row.adopted
+        and row.measurement.value is not None
+        and (current_best_y is None or is_better(scale.to_y(row.measurement.value), current_best_y))
+        for row in valid
+    )
+
+    flat_streak = 0
+    for row in valid:
+        assert row.measurement.value is not None
+        cand_y = scale.to_y(row.measurement.value)
+        if current_best_y is None:
+            accept = not has_adopted_gain or row.adopted
+        elif is_better(cand_y, current_best_y):
+            # Prefer adopted breakthroughs, while still surfacing a strictly higher live peak.
+            accept = row.adopted or not has_adopted_gain or all(
+                not is_better(scale.to_y(later.measurement.value), cand_y)
+                and not (later.adopted and abs(scale.to_y(later.measurement.value) - cand_y) <= 1e-6)
+                for later in valid
+                if later.index > row.index and later.measurement.value is not None
+            )
+            if accept:
+                flat_streak = 0
+        elif flat_streak < 2 and is_non_regressing_consolidation(row, cand_y, current_best_y):
+            accept = True
+            flat_streak += 1
+        else:
+            accept = False
+
+        if accept:
+            if current_best_y is None or is_better(cand_y, current_best_y):
+                current_best_y = cand_y
+            stops.append(
+                MilestoneStop(
+                    exploration_id=row.exploration_id,
+                    raw_value=row.measurement.value,
+                    y=current_best_y,
+                    label=shorten_item_label(
+                        row.item_name or f"#{row.exploration_id}",
+                        max_units=11.8,
+                    ),
+                    parent_ids=tuple(row.parent_ids),
+                )
+            )
+
+    if len(stops) <= MAX_MILESTONE_STOPS:
+        return stops
+
+    # Keep `#0`, the final peak, and the highest-step-gain intermediate milestones.
+    scored_indices = sorted(
+        range(1, len(stops) - 1),
+        key=lambda idx: (
+            abs(stops[idx].y - stops[idx - 1].y),
+            len(stops[idx].parent_ids) > 1,
+            idx,
+        ),
+        reverse=True,
+    )
+    chosen = sorted({0, len(stops) - 1, *scored_indices[: MAX_MILESTONE_STOPS - 2]})
+    return [stops[idx] for idx in chosen]
+
+
+def compute_search_frontier(
+    valid_rows: list[Observation],
+    baseline: MeasuredBaseline | None,
+    scale: ChartScale,
+    direction: str,
+    *,
+    end_x: int,
+) -> tuple[list[FrontierJump], list[int], list[float]]:
+    """Compute frontier-advancing jumps and `(step_xs, step_ys)` for `*-search.png`."""
+    by_x: dict[int, list[tuple[float, float, Observation | None]]] = defaultdict(list)
+    if baseline is not None:
+        base_x = 0 if baseline.source.exploration_id == BASELINE_ID else baseline.source.index
+        by_x[base_x].append((scale.to_y(baseline.value), baseline.value, None))
+
+    for row in valid_rows:
+        if row.exploration_id == BASELINE_ID or row.measurement.value is None:
+            continue
+        by_x[row.index].append((scale.to_y(row.measurement.value), row.measurement.value, row))
+
+    if not by_x:
+        return [], [], []
+
+    maximize = scale.use_multiplier or direction == "higher"
+    jumps: list[FrontierJump] = []
+    step_xs: list[int] = []
+    step_ys: list[float] = []
+    best_y: float | None = None
+
+    for x in sorted(by_x):
+        candidates = by_x[x]
+        top_y, top_raw, top_row = (
+            max(candidates, key=lambda item: item[0])
+            if maximize
+            else min(candidates, key=lambda item: item[0])
+        )
+        improved = best_y is None or (
+            top_y > best_y + 1e-9 if maximize else top_y < best_y - 1e-9
+        )
+        if improved:
+            delta = 0.0 if best_y is None else abs(top_y - best_y)
+            best_y = top_y
+            step_xs.append(x)
+            step_ys.append(best_y)
+            if top_row is None:
+                jumps.append(
+                    FrontierJump(
+                        exploration_id=BASELINE_ID,
+                        x=x,
+                        raw_value=top_raw,
+                        y=top_y,
+                        gain_delta=delta,
+                        label="基线 #0" if scale.y_label and contains_cjk(scale.y_label) else "Baseline #0",
+                        is_baseline=True,
+                    )
+                )
+            else:
+                short_name = shorten_item_label(
+                    top_row.item_name or f"#{top_row.exploration_id}",
+                    max_units=13.5,
+                    max_lines=1,
+                )
+                jumps.append(
+                    FrontierJump(
+                        exploration_id=top_row.exploration_id,
+                        x=x,
+                        raw_value=top_raw,
+                        y=top_y,
+                        gain_delta=delta,
+                        label=f"#{top_row.exploration_id} {short_name}",
+                    )
+                )
+
+    if step_xs and step_xs[-1] < end_x and best_y is not None:
+        step_xs.append(end_x)
+        step_ys.append(best_y)
+    return jumps, step_xs, step_ys
+
+
+def select_ring_steps(frontier_steps: Sequence[FrontierJump]) -> list[FrontierJump]:
+    """Filter consecutive micro-plateaus so hollow rings highlight distinct frontier leaps."""
+    non_base = [step for step in frontier_steps if not step.is_baseline]
+    if not non_base:
+        return list(frontier_steps)
+    if len(non_base) <= 3:
+        return non_base
+
+    y_start = frontier_steps[0].y
+    y_end = frontier_steps[-1].y
+    total_gain = max(abs(y_end - y_start), 1e-6)
+    min_delta = total_gain * 0.025
+    x_total = max(1, frontier_steps[-1].x - frontier_steps[0].x)
+
+    kept: list[FrontierJump] = []
+    for idx, step in enumerate(non_base):
+        is_first_or_last = idx in (0, len(non_base) - 1)
+        far_enough = not kept or (step.x - kept[-1].x) >= max(2, round(x_total * 0.06))
+        if is_first_or_last or step.gain_delta >= min_delta or far_enough:
+            kept.append(step)
+    return kept
+
+
+def build_phase_bands(
+    stops: Sequence[MilestoneStop],
+    meta: ChartSessionMeta,
+    *,
+    x_left: float,
+    x_right: float,
+) -> list[tuple[float, float, str, str]]:
+    """Partition milestone stops into 1-3 coherent engineering bands plus a right-hand evolution band."""
+    count = len(stops)
+    tail_boundary = (count - 1) + 0.50
+    tail_title = (
+        ("持续进化" if meta.is_zh else "Evolving")
+        if meta.is_evolving
+        else ("收敛交付" if meta.is_zh else "Delivered")
+    )
+
+    if count <= 2:
+        main_title = "基线与系统验证" if meta.is_zh else "Baseline & bring-up"
+        return [
+            (x_left, tail_boundary, main_title, BAND_BLUE_A),
+            (tail_boundary, x_right, tail_title, BAND_MINT),
+        ]
+
+    if count <= 5:
+        split = max(1, count // 2)
+        b1_end = split - 0.5
+        t1 = "基线与早期突破" if meta.is_zh else "Baseline & bring-up"
+        t2 = infer_phase_title(stops[split:], meta.is_zh, default_zh="核心机制与合流", default_en="Core optimization & synthesis")
+        return [
+            (x_left, b1_end, t1, BAND_BLUE_A),
+            (b1_end, tail_boundary, t2, BAND_BLUE_B),
+            (tail_boundary, x_right, tail_title, BAND_MINT),
+        ]
+
+    s1 = max(2, round(count * 0.30))
+    s2 = max(s1 + 2, round(count * 0.66))
+    s2 = min(s2, count - 1)
+    b1_end = s1 - 0.5
+    b2_end = s2 - 0.5
+    t1 = "基线与系统打通" if meta.is_zh else "System bring-up & baseline"
+    t2 = infer_phase_title(
+        stops[s1:s2],
+        meta.is_zh,
+        default_zh="架构与核心机制探索",
+        default_en="Architecture & mechanism search",
+    )
+    t3 = infer_phase_title(
+        stops[s2:],
+        meta.is_zh,
+        default_zh="算子融合与多路合流",
+        default_en="Kernel tuning & synthesis",
+    )
+    if t3 == t2:
+        t3 = "多路合流与精调" if meta.is_zh else "Multi-branch synthesis"
+    return [
+        (x_left, b1_end, t1, BAND_BLUE_A),
+        (b1_end, b2_end, t2, BAND_BLUE_B),
+        (b2_end, tail_boundary, t3, BAND_BLUE_A),
+        (tail_boundary, x_right, tail_title, BAND_MINT),
     ]
 
 
-def plot_points(
-    axis: Axes,
-    points: list[ChartPoint],
-    label: str | None,
-    marker: str,
-    color: str,
+def infer_phase_title(
+    segment: Sequence[MilestoneStop],
+    is_zh: bool,
     *,
-    hollow: bool = False,
+    default_zh: str,
+    default_en: str,
+) -> str:
+    """Infer a concise phase header from the milestone labels and merge structure in `segment`."""
+    joined = " ".join(stop.label.lower() for stop in segment)
+    synthesis_ratio = sum(len(stop.parent_ids) > 1 or "合流" in stop.label or "主干" in stop.label for stop in segment)
+    if synthesis_ratio > len(segment) // 2:
+        return "多路合流与精调" if is_zh else "Multi-branch synthesis"
+    if any(k in joined for k in ("算子", "内核", "融合", "量化", "kernel", "fused", "fusion", "triton", "cuda", "quant")):
+        return "算子与内核深度定制" if is_zh else "Kernel & operator optimization"
+    if any(k in joined for k in ("并行", "通信", "重叠", "流水", "parallel", "comm", "overlap", "pipeline")):
+        return "并行与流水调度" if is_zh else "Parallelism & scheduling"
+    if any(k in joined for k in ("缓存", "显存", "调度", "分块", "mtp", "推测", "cache", "kv", "schedul", "speculat")):
+        return "调度、缓存与推测解码" if is_zh else "Scheduling, cache & decoding"
+    return default_zh if is_zh else default_en
+
+
+# ---------------------------------------------------------------------------
+# Exact renderer bounding-box callout placement solvers
+# ---------------------------------------------------------------------------
+
+
+def place_milestone_callouts(
+    axis: Axes,
+    renderer: RendererBase,
+    xs: Sequence[int],
+    ys: Sequence[float],
+    stops: Sequence[MilestoneStop],
+    scale: ChartScale,
 ) -> None:
-    """Scatter `points` onto `axis` when non-empty, supporting filled and hollow marker styles."""
-    if points:
-        axis.scatter(
-            *zip(*points),
-            s=42,
-            marker=marker,
-            facecolors=PAPER_COLOR if hollow else color,
-            edgecolors=color if hollow else PAPER_COLOR,
-            linewidths=1,
-            label=label,
-            zorder=3 if hollow else 4,
+    """Attach alternating, non-overlapping two-tier callouts to every milestone in `*-milestones.png`."""
+    from matplotlib.offsetbox import AnnotationBbox, TextArea, VPacker
+
+    placed_boxes: list[Bbox] = []
+    curve_pixels: list[tuple[float, float]] = [
+        tuple(axis.transData.transform((x, y))) for x, y in zip(xs, ys)
+    ]
+    for seg_idx in range(len(xs) - 1):
+        x0, y0 = xs[seg_idx], ys[seg_idx]
+        x1, y1 = xs[seg_idx + 1], ys[seg_idx + 1]
+        for frac in (0.25, 0.5, 0.75):
+            curve_pixels.append(
+                tuple(axis.transData.transform((x0 + (x1 - x0) * frac, y0 + (y1 - y0) * frac)))
+            )
+
+    axes_bbox = axis.get_window_extent(renderer)
+    safe_top = axes_bbox.y1 - axes_bbox.height * 0.11
+    safe_bottom = axes_bbox.y0 + axes_bbox.height * 0.03
+
+    def build_ab(x: int, y: float, badge: str, label: str, dx: float, dy: float) -> AnnotationBbox:
+        packer = VPacker(
+            children=[
+                TextArea(
+                    badge,
+                    textprops={
+                        "fontsize": 11.2,
+                        "fontweight": FONT_SEMIBOLD,
+                        "color": ROADMAP_TEAL,
+                        "ha": "center",
+                    },
+                ),
+                TextArea(
+                    label,
+                    textprops={
+                        "fontsize": 8.6,
+                        "color": INK_SLATE,
+                        "ha": "center",
+                        "multialignment": "center",
+                    },
+                ),
+            ],
+            align="center",
+            pad=0,
+            sep=2.2,
         )
+        return AnnotationBbox(
+            packer,
+            (x, y),
+            xybox=(dx, dy),
+            xycoords="data",
+            boxcoords="offset points",
+            box_alignment=(0.5, 0.0 if dy > 0 else 1.0),
+            frameon=False,
+            pad=0.1,
+            zorder=6,
+        )
+
+    for idx, (x, y, stop) in enumerate(zip(xs, ys, stops)):
+        badge = scale.badge_text(stop.raw_value)
+        if idx == 0 or idx == len(ys) - 1:
+            prefer_above = True
+        else:
+            prefer_above = ((len(ys) - 1 - idx) % 2 == 0)
+            prev_dy = y - ys[idx - 1]
+            next_dy = ys[idx + 1] - y
+            if prev_dy > 0 and next_dy <= 0:
+                prefer_above = True
+            elif prev_dy == 0 and next_dy > 0:
+                prefer_above = False
+
+        directions = [1, -1] if prefer_above else [-1, 1]
+        magnitudes = (22, 36, 50, 64)
+        candidates = [(0.0, sign * mag) for mag in magnitudes for sign in directions]
+
+        best_offset: tuple[float, float] | None = None
+        best_bbox: Bbox | None = None
+        best_cost = float("inf")
+
+        for dx, dy in candidates:
+            probe_ab = build_ab(x, y, badge, stop.label, dx, dy)
+            axis.add_artist(probe_ab)
+            bbox = probe_ab.get_window_extent(renderer).expanded(1.06, 1.12)
+            cost = score_callout_bbox(
+                bbox,
+                placed_boxes=placed_boxes,
+                point_pixels=curve_pixels,
+                axes_bbox=axes_bbox,
+                safe_top=safe_top,
+                safe_bottom=safe_bottom,
+                distance_penalty=abs(dy) * 0.12 + (0.0 if (dy > 0) == prefer_above else 18.0),
+            )
+            probe_ab.remove()
+            if cost < best_cost:
+                best_cost = cost
+                best_offset = (dx, dy)
+                best_bbox = bbox
+                if cost < 15.0:
+                    break
+
+        if best_offset is not None and best_bbox is not None:
+            axis.add_artist(build_ab(x, y, badge, stop.label, *best_offset))
+            placed_boxes.append(best_bbox)
+
+
+def place_search_callouts(
+    axis: Axes,
+    renderer: RendererBase,
+    frontier_steps: Sequence[FrontierJump],
+    step_xs: Sequence[int],
+    step_ys: Sequence[float],
+    scale: ChartScale,
+    *,
+    baseline_y: float | None,
+) -> None:
+    """Attach leader-line two-tier callouts to key frontier breakthroughs in `*-search.png`."""
+    from matplotlib.offsetbox import AnnotationBbox, TextArea, VPacker
+    from matplotlib.transforms import Bbox as MplBbox
+
+    non_baseline = [step for step in frontier_steps if not step.is_baseline]
+    if not non_baseline:
+        return
+
+    # Exclude the final step when multiple jumps exist because the right-end headline already names it.
+    pool = list(non_baseline[:-1]) if len(non_baseline) > 1 else list(non_baseline)
+    if len(pool) > MAX_SEARCH_CALLOUTS:
+        ranked = sorted(pool, key=lambda s: (s.gain_delta, s.x), reverse=True)[:MAX_SEARCH_CALLOUTS]
+        selected = sorted(ranked, key=lambda s: s.x)
+    else:
+        selected = pool
+
+    if not selected:
+        return
+
+    axes_bbox = axis.get_window_extent(renderer)
+    safe_top = axes_bbox.y1 - 8.0
+    safe_bottom = axes_bbox.y0 + axes_bbox.height * 0.08
+    ring_pixels = [tuple(axis.transData.transform((step.x, step.y))) for step in frontier_steps]
+
+    # Sample both horizontal plateaus and vertical step risers so callouts never cross the step curve.
+    curve_samples: list[tuple[float, float]] = list(ring_pixels)
+    for idx in range(len(step_xs) - 1):
+        x0, x1 = step_xs[idx], step_xs[idx + 1]
+        y0, y1 = step_ys[idx], step_ys[idx + 1]
+        for frac in (0.2, 0.4, 0.6, 0.8):
+            curve_samples.append(tuple(axis.transData.transform((x0 + (x1 - x0) * frac, y0))))
+            if abs(y1 - y0) > 1e-9:
+                curve_samples.append(tuple(axis.transData.transform((x1, y0 + (y1 - y0) * frac))))
+
+    placed_boxes: list[Bbox] = [
+        axis.transAxes.transform_bbox(make_unit_bbox(0.72, 0.84, 0.99, 0.99))
+    ]
+    if baseline_y is not None:
+        bx, by = axis.transData.transform((step_xs[-1], baseline_y))
+        placed_boxes.append(MplBbox.from_bounds(bx - 210, by - 28, 215, 28))
+
+    candidate_offsets = (
+        (-22, 26),
+        (24, -28),
+        (-38, 42),
+        (26, 26),
+        (36, -44),
+        (-54, 56),
+        (18, 46),
+        (-28, -34),
+        (50, -24),
+        (-70, 30),
+    )
+
+    def build_search_ab(step: FrontierJump, badge: str, dx: float, dy: float) -> AnnotationBbox:
+        align_mode = "right" if dx < 0 else "left"
+        packer = VPacker(
+            children=[
+                TextArea(
+                    badge,
+                    textprops={
+                        "fontsize": 10.2,
+                        "fontweight": FONT_SEMIBOLD,
+                        "color": FRONTIER_INDIGO,
+                        "ha": align_mode,
+                    },
+                ),
+                TextArea(
+                    step.label,
+                    textprops={
+                        "fontsize": 8.4,
+                        "color": INK_SLATE,
+                        "ha": align_mode,
+                    },
+                ),
+            ],
+            align=align_mode,
+            pad=0,
+            sep=1.6,
+        )
+        rel_x = 0.96 if dx < 0 else 0.04
+        rel_y = 0.14 if dy > 0 else 0.86
+        return AnnotationBbox(
+            packer,
+            (step.x, step.y),
+            xybox=(dx, dy),
+            xycoords="data",
+            boxcoords="offset points",
+            box_alignment=(1.0 if dx < 0 else 0.0, 0.0 if dy > 0 else 1.0),
+            frameon=True,
+            bboxprops={
+                "boxstyle": "round,pad=0.18",
+                "facecolor": SEARCH_PANEL_BG,
+                "edgecolor": "none",
+                "alpha": 0.88,
+            },
+            arrowprops={
+                "arrowstyle": "-",
+                "color": LEADER_GRAY,
+                "lw": 0.9,
+                "shrinkA": 0,
+                "shrinkB": 5,
+                "relpos": (rel_x, rel_y),
+            },
+            zorder=6.2,
+        )
+
+    for step in selected:
+        badge = scale.badge_text(step.raw_value)
+        best_offset: tuple[float, float] | None = None
+        best_bbox: Bbox | None = None
+        best_cost = float("inf")
+
+        for dx, dy in candidate_offsets:
+            probe_ab = build_search_ab(step, badge, dx, dy)
+            axis.add_artist(probe_ab)
+            bbox = probe_ab.get_window_extent(renderer).expanded(1.05, 1.10)
+            dist = (dx * dx + dy * dy) ** 0.5
+            cost = score_callout_bbox(
+                bbox,
+                placed_boxes=placed_boxes,
+                point_pixels=curve_samples,
+                axes_bbox=axes_bbox,
+                safe_top=safe_top,
+                safe_bottom=safe_bottom,
+                distance_penalty=dist * 0.14,
+            )
+            probe_ab.remove()
+            if cost < best_cost:
+                best_cost = cost
+                best_offset = (dx, dy)
+                best_bbox = bbox
+                if cost < 14.0:
+                    break
+
+        if best_offset is not None and best_bbox is not None:
+            axis.add_artist(build_search_ab(step, badge, *best_offset))
+            placed_boxes.append(best_bbox)
+
+
+def score_callout_bbox(
+    bbox: Bbox,
+    *,
+    placed_boxes: Sequence[Bbox],
+    point_pixels: Sequence[tuple[float, float]],
+    axes_bbox: Bbox,
+    safe_top: float,
+    safe_bottom: float,
+    distance_penalty: float,
+) -> float:
+    """Compute overlap and boundary violation cost for one candidate callout `bbox`."""
+    cost = distance_penalty
+    if bbox.x0 < axes_bbox.x0 + 6:
+        cost += 400.0 + (axes_bbox.x0 + 6 - bbox.x0) * 8.0
+    if bbox.x1 > axes_bbox.x1 - 6:
+        cost += 400.0 + (bbox.x1 - (axes_bbox.x1 - 6)) * 8.0
+    if bbox.y1 > safe_top:
+        cost += 350.0 + (bbox.y1 - safe_top) * 8.0
+    if bbox.y0 < safe_bottom:
+        cost += 350.0 + (safe_bottom - bbox.y0) * 8.0
+
+    for prior in placed_boxes:
+        if bbox.overlaps(prior):
+            ix = max(0.0, min(bbox.x1, prior.x1) - max(bbox.x0, prior.x0))
+            iy = max(0.0, min(bbox.y1, prior.y1) - max(bbox.y0, prior.y0))
+            cost += 2000.0 + ix * iy * 0.5
+
+    for px, py in point_pixels:
+        if (bbox.x0 - 4) <= px <= (bbox.x1 + 4) and (bbox.y0 - 4) <= py <= (bbox.y1 + 4):
+            cost += 260.0
+    return cost
+
+
+def make_unit_bbox(x0: float, y0: float, x1: float, y1: float) -> Bbox:
+    """Construct a `Bbox` in `[0, 1]` axes coordinates."""
+    from matplotlib.transforms import Bbox as MplBbox
+
+    return MplBbox.from_extents(x0, y0, x1, y1)
+
+
+# ---------------------------------------------------------------------------
+# Typography, scale normalization, axis styling, and effort footer helpers
+# ---------------------------------------------------------------------------
+
+
+def resolve_chart_fonts() -> list[str]:
+    """Return installed CJK-capable and clean geometric sans-serif font families."""
+    from matplotlib.font_manager import fontManager
+
+    available = {font.name for font in fontManager.ttflist}
+    preferred = (
+        "PingFang SC",
+        "Hiragino Sans GB",
+        "Noto Sans CJK SC",
+        "Source Han Sans SC",
+        "Microsoft YaHei",
+        "Heiti SC",
+        "STHeiti",
+        "Arial Unicode MS",
+        "Helvetica Neue",
+        "Helvetica",
+    )
+    return [*(name for name in preferred if name in available), "DejaVu Sans"]
+
+
+def build_chart_scale(
+    direction: str,
+    observations: list[Observation],
+    baseline: MeasuredBaseline | None,
+    meta: ChartSessionMeta,
+) -> ChartScale:
+    """Construct `ChartScale`, preferring `1.00×` speedup normalization when values are positive."""
+    numeric_values = [
+        row.measurement.value
+        for row in observations
+        if row.measurement.value is not None
+    ]
+    can_normalize = (
+        baseline is not None
+        and baseline.value > 0
+        and bool(numeric_values)
+        and all(val > 0 for val in numeric_values)
+    )
+    probe = f"{meta.metric} {meta.unit}".lower()
+    if can_normalize:
+        assert baseline is not None
+        if direction == "higher" and any(k in probe for k in ("throughput", "tok/s", "tokens/s", "qps", "rps", "tflops", "gb/s")):
+            y_label = "端到端吞吐提升倍率" if meta.is_zh else "End-to-end throughput gain"
+        elif direction == "lower" and any(k in probe for k in ("ms", "sec", "latency", "ttft", "itl", "tpot", "time")):
+            y_label = "延迟加速倍率" if meta.is_zh else "Latency speedup"
+        else:
+            y_label = "相对基线提升倍率" if meta.is_zh else "Performance gain"
+        return ChartScale(
+            use_multiplier=True,
+            direction=direction,
+            baseline_raw=baseline.value,
+            baseline_y=1.0,
+            unit=meta.unit,
+            y_label=y_label,
+        )
+
+    arrow = "↑" if direction == "higher" else "↓"
+    unit_part = f" ({meta.unit})" if meta.unit else ""
+    y_label = (
+        f"实测数值{unit_part} {arrow}"
+        if meta.is_zh
+        else f"Measured value{unit_part} {arrow}"
+    )
+    return ChartScale(
+        use_multiplier=False,
+        direction=direction,
+        baseline_raw=baseline.value if baseline is not None else None,
+        baseline_y=baseline.value if baseline is not None else None,
+        unit=meta.unit,
+        y_label=y_label,
+    )
+
+
+def format_chart_headline(meta: ChartSessionMeta, fallback_title: str, *, kind: str) -> str:
+    """Format the top-left bold title for `milestones` or `search` charts."""
+    if meta.metric:
+        prefix = f"{meta.condition} · {meta.metric}" if meta.condition else meta.metric
+        if kind == "milestones":
+            return f"{prefix} 端到端优化演进" if meta.is_zh else f"{prefix} optimization milestones"
+        return f"{prefix} 全局探索轨迹与最优前沿" if meta.is_zh else f"{prefix} autonomous search trajectory"
+    return fallback_title
+
+
+def format_chart_subtitle(
+    observations: list[Observation],
+    baseline: MeasuredBaseline | None,
+    scale: ChartScale,
+    meta: ChartSessionMeta,
+    direction: str,
+) -> str:
+    """Format raw baseline -> best grounding summary under the chart headline."""
+    unit_suffix = f" {meta.unit}" if meta.unit else ""
+    valid_candidates = [
+        row
+        for row in observations
+        if row.measurement.status == "valid"
+        and row.measurement.value is not None
+        and row.exploration_id != BASELINE_ID
+    ]
+    best_row = None
+    if valid_candidates:
+        best_row = (
+            max(valid_candidates, key=lambda r: r.measurement.value or 0.0)
+            if direction == "higher"
+            else min(valid_candidates, key=lambda r: r.measurement.value or 0.0)
+        )
+
+    parts: list[str] = []
+    if baseline is not None:
+        base_str = f"{format_compact_number(baseline.value)}{unit_suffix}"
+        parts.append(f"基线 #0: {base_str}" if meta.is_zh else f"Baseline #0: {base_str}")
+    else:
+        parts.append("未测量基线 #0" if meta.is_zh else "No measured baseline #0")
+
+    if best_row is not None and best_row.measurement.value is not None:
+        best_val = best_row.measurement.value
+        best_str = f"{format_compact_number(best_val)}{unit_suffix}"
+        gain_tags: list[str] = []
+        if (mult := speedup_multiplier(best_row.measurement, baseline)) is not None:
+            gain_tags.append(format_multiplier(mult))
+        if (pct := improvement_percent(best_row.measurement, baseline)) is not None:
+            gain_tags.append(format_improvement_percent(pct))
+        tag_str = f" ({', '.join(gain_tags)})" if gain_tags else ""
+        parts.append(
+            f"当前最优 #{best_row.exploration_id}: {best_str}{tag_str}"
+            if meta.is_zh
+            else f"Best #{best_row.exploration_id}: {best_str}{tag_str}"
+        )
+    return "   →   ".join(parts)
+
+
+def draw_effort_footer(
+    figure: Figure,
+    observations: Sequence[Observation],
+    meta: ChartSessionMeta,
+) -> None:
+    """Draw the Qwen-style bottom progress bar summarizing total agent calls, explorations, and runtime."""
+    stats: list[str] = []
+    if meta.total_turns > 0:
+        stats.append(
+            f"{meta.total_turns} 次调用" if meta.is_zh else f"{meta.total_turns} tool/LLM calls"
+        )
+    exp_count = max(meta.total_explorations, len({row.exploration_id for row in observations}))
+    if exp_count > 0:
+        stats.append(f"{exp_count} 个探索节点" if meta.is_zh else f"{exp_count} explorations")
+    if meta.active_seconds and meta.active_seconds >= 60:
+        hours = meta.active_seconds / 3600.0
+        dur_text = f"{hours:.1f}h" if hours >= 1.0 else format_seconds(round(meta.active_seconds))
+        stats.append(dur_text)
+    if not stats:
+        return
+
+    summary = " · ".join(stats)
+    bar_ax = figure.add_axes((0.068, 0.014, 0.905, 0.032))
+    bar_ax.set_xlim(0.0, 1.0)
+    bar_ax.set_ylim(0.0, 1.0)
+    bar_ax.axis("off")
+
+    text_obj = bar_ax.text(
+        1.0,
+        0.5,
+        summary,
+        ha="right",
+        va="center",
+        fontsize=9.5,
+        fontweight=FONT_SEMIBOLD,
+        color=FRONTIER_INDIGO,
+    )
+    figure.canvas.draw()
+    renderer = figure.canvas.get_renderer()
+    text_bbox = text_obj.get_window_extent(renderer)
+    ax_bbox = bar_ax.get_window_extent(renderer)
+    line_end = max(0.12, (text_bbox.x0 - ax_bbox.x0 - 28.0) / max(1.0, ax_bbox.width))
+    bar_ax.plot([0.0, line_end], [0.5, 0.5], color="#e2e8f4", lw=3.2, solid_capstyle="round", zorder=1)
+    bar_ax.plot([0.0, line_end], [0.5, 0.5], color=FRONTIER_INDIGO, lw=2.8, solid_capstyle="round", zorder=2)
+    bar_ax.scatter([line_end], [0.5], s=62, color=FRONTIER_INDIGO, zorder=3)
+
+
+def style_clean_axes(axis: Axes, *, subtle_frame: bool = False) -> None:
+    """Apply clean publication-grade spine and tick styling to `axis`."""
+    if subtle_frame:
+        for side in ("top", "right", "left"):
+            axis.spines[side].set_color("#e5e9f2")
+            axis.spines[side].set_linewidth(0.7)
+        axis.spines["bottom"].set_color("#cbd5e1")
+        axis.spines["bottom"].set_linewidth(0.9)
+    else:
+        axis.spines[["top", "right", "left"]].set_visible(False)
+        axis.spines["bottom"].set_color("#cbd5e1")
+        axis.spines["bottom"].set_linewidth(0.9)
+    axis.tick_params(axis="both", labelsize=9.2, colors=INK_MUTED, length=0, pad=6)
+
+
+def draw_empty_notice(axis: Axes, message: str) -> None:
+    """Render a centered empty-state message when a series has no numeric data yet."""
+    axis.set_xticks([])
+    axis.set_yticks([])
+    style_clean_axes(axis)
+    axis.text(
+        0.5,
+        0.5,
+        message,
+        transform=axis.transAxes,
+        ha="center",
+        va="center",
+        fontsize=11,
+        color=INK_MUTED,
+    )
+
+
+def shorten_item_label(
+    text: str,
+    *,
+    max_units: float = 11.8,
+    max_lines: int = 2,
+) -> str:
+    """Format an exploration title into 1-2 balanced lines using visual CJK/ASCII display widths."""
+    cleaned = " ".join(text.strip().split())
+    if not cleaned:
+        return ""
+    if visual_text_units(cleaned) <= max_units:
+        return cleaned
+    if max_lines <= 1:
+        return clip_by_visual_units(cleaned, max_units)
+
+    # Prefer natural clause breaks (`：`, `、`, `与`, `及`, spaces, hyphens) near half the visual width.
+    target = min(max_units, max(4.0, visual_text_units(cleaned) * 0.5))
+    separators = ("：", ":", "、", "与", "及", "+", " ", "-", "/")
+    best_split: int | None = None
+    best_dist = float("inf")
+    acc = 0.0
+    for idx, ch in enumerate(cleaned):
+        acc += char_visual_units(ch)
+        if 2 <= idx < len(cleaned) - 2 and ch in separators and acc <= max_units + 0.6:
+            dist = abs(acc - target)
+            if dist < best_dist:
+                best_dist = dist
+                best_split = idx + (0 if ch in ("与", "及", "+") else 1)
+
+    if best_split is None:
+        acc = 0.0
+        best_split = len(cleaned)
+        for idx, ch in enumerate(cleaned):
+            if acc + char_visual_units(ch) > max_units:
+                best_split = max(1, idx)
+                break
+            acc += char_visual_units(ch)
+
+    first = cleaned[:best_split].rstrip(" 、：:,-—")
+    second = cleaned[best_split:].lstrip(" 、：:,-—")
+    if visual_text_units(second) > max_units:
+        second = clip_by_visual_units(second, max_units)
+    return f"{first}\n{second}" if second else first
+
+
+def char_visual_units(ch: str) -> float:
+    """Return approximate visual width in CJK-character units (`1.0` fullwidth, `0.54` ASCII)."""
+    return 1.0 if ord(ch) > 0x2E7F else 0.54
+
+
+def visual_text_units(text: str) -> float:
+    """Return approximate total visual width of `text` in CJK-character units."""
+    return sum(char_visual_units(ch) for ch in text)
+
+
+def clip_by_visual_units(text: str, max_units: float) -> str:
+    """Clip `text` with an ellipsis so its visual width fits within `max_units`."""
+    budget = max(1.5, max_units - 0.7)
+    acc = 0.0
+    out: list[str] = []
+    for ch in text:
+        w = char_visual_units(ch)
+        if acc + w > budget:
+            break
+        out.append(ch)
+        acc += w
+    return "".join(out).rstrip(" 、：:,-—") + "…"
+
+
+def choose_multiplier_tick_step(y_span: float, *, target_ticks: int = 6) -> float:
+    """Choose a clean `MultipleLocator` step (`0.1`, `0.2`, `0.25`, `0.5`, `1`, `2`, `5`) hitting `1×`."""
+    raw = max(0.05, y_span / max(3, target_ticks))
+    for step in (0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0):
+        if step >= raw * 0.85:
+            return step
+    return 50.0
+
+
+def format_axis_multiplier(value: float) -> str:
+    """Format Y-axis tick multipliers (`1×`, `1.5×`, `2×`)."""
+    if abs(value) < 1e-9:
+        return "0×"
+    if abs(value - round(value)) < 1e-6:
+        return f"{round(value)}×"
+    return f"{value:.2f}".rstrip("0").rstrip(".") + "×"
+
+
+def format_compact_number(value: float) -> str:
+    """Format raw metric values cleanly without scientific-notation noise."""
+    abs_val = abs(value)
+    if abs_val >= 1000:
+        return f"{value:,.0f}"
+    if abs_val >= 100:
+        return f"{value:.1f}"
+    if abs_val >= 10:
+        return f"{value:.2f}"
+    return f"{value:.4g}"
+
+
+def infer_fallback_meta(title: str, observations: Sequence[Observation]) -> ChartSessionMeta:
+    """Build fallback `ChartSessionMeta` when `render_progress_charts` is called without `meta`."""
+    parts = [part.strip() for part in title.split("·")]
+    condition = parts[0] if len(parts) >= 2 else ""
+    metric = ""
+    unit = ""
+    if len(parts) >= 2:
+        m = re.match(r"^(.*?)\s*\(([^()]*)\)\s*$", parts[1])
+        if m:
+            metric, unit = m.group(1).strip(), m.group(2).strip()
+        else:
+            metric = parts[1]
+    is_zh = contains_cjk(title) or any(contains_cjk(obs.item_name) for obs in observations)
+    return ChartSessionMeta(
+        condition=condition,
+        metric=metric,
+        unit=unit,
+        is_zh=is_zh,
+        total_explorations=len({obs.exploration_id for obs in observations}),
+    )
+
+
+def contains_cjk(text: str) -> bool:
+    """Return whether `text` contains any CJK Unified Ideograph character."""
+    return any("\u4e00" <= char <= "\u9fff" for char in text)

@@ -282,16 +282,20 @@ class AgentScheduler:
                 await self.release(agent)
             if isinstance(error, AgentQuotaExhaustedError) and error.agent is None:
                 error.agent = agent
-            elif isinstance(error, TURN_RUNTIME_EXCEPTIONS) and not isinstance(error, AgentTurnError):
+            elif (
+                not workflow.shutting_down
+                and isinstance(error, TURN_RUNTIME_EXCEPTIONS)
+                and not isinstance(error, AgentTurnError)
+            ):
                 label = (
                     f"{agent.get_full_name()} ({agent.agent_runtime.agent_config.model})"
                     if agent.agent_runtime.agent_config.model
                     else agent.get_full_name()
                 )
-                typed_error, _ = classify_turn_error(label, error)
+                typed_error, _ = classify_turn_error(label, error, model_verified=False)
                 if isinstance(typed_error, AgentQuotaExhaustedError):
                     typed_error.agent = agent
-                    raise typed_error from error
+                raise typed_error from error
             raise
 
         return agent

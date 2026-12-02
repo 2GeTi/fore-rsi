@@ -18,7 +18,6 @@ from collections.abc import Set as AbstractSet
 from pathlib import Path
 
 from fore_rsi.agent_runtimes import find_saved_member_harnesses, get_agent_runtime_class
-from fore_rsi.agent_runtimes.antigravity.runtime import format_native_transcript
 from fore_rsi.config import Config, WorkflowConfig
 from fore_rsi.sessions.manager import get_workflow_session_directory
 from fore_rsi.utils.terminal import ensure_terminal_pane, run_terminal
@@ -86,7 +85,8 @@ async def mount_saved_member_panes(
     )
     entry = [str(archive)] if archive is not None else ["-m", "fore_rsi.ui.tui.work_progress.work_progress_runner"]
     cwd = archive.parent if archive is not None else Path(tempfile.gettempdir())
-    for workgroup_name, agent_name in ordered:
+
+    async def mount_member(workgroup_name: str, agent_name: str) -> None:
         tokens = {
             "fore_rsi_group": workgroup_name,
             "fore_rsi_group_order": workgroup_order(workgroup_name),
@@ -111,6 +111,8 @@ async def mount_saved_member_panes(
                 agent_name,
             ],
         )
+
+    await asyncio.gather(*(mount_member(wg, ag) for wg, ag in ordered))
 
 
 async def remove_preview_pane(
@@ -173,6 +175,10 @@ def render_saved_member_transcript(
     for harness in harnesses:
         runtime_cls = get_agent_runtime_class(harness)
         if runtime_cls.harness_name == "agy":
+            from fore_rsi.agent_runtimes.antigravity.runtime import (
+                format_native_transcript,
+            )
+
             id_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".id"
             )

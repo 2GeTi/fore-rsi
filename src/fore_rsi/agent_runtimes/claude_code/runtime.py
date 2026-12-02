@@ -322,6 +322,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         async with self.changed:
             if not self.connected or self.terminal_id is None:
                 raise RuntimeError("Claude Code's input channel is not connected.")
+            if mode == "queue":
+                self.failure = None
             (self.steers if mode == "steer" else self.queue).append(message)
             self.changed.notify_all()
 
@@ -521,6 +523,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 self.failure = event["error"]
                 self.awaiting_start = False
                 self.awaiting_start_deadline = None
+                self.active_turn = None
+                self.workflow_turn = None
+                self.complete_step_requested = False
             self.changed.notify_all()
         return Response(status_code=200)
 

@@ -84,11 +84,13 @@ The default workflow executes in four coordinated stages:
 
 ## Built-in Inference Workflow
 
-`InferenceWorkflow` (`workflow_name = "inference"`, launched with `--workflow inference`) subclasses `DefaultWorkflow` to specialize an inference engine for one exact deployment point—one model architecture, one accelerator chip, and one specific cluster and workload state—delivering one cohesive, customized inference codebase rather than generic serving flag tweaks.
+`InferenceWorkflow` (`workflow_name = "inference"`, launched with `--workflow inference`) subclasses `DefaultWorkflow` around one thesis—one model × one chip × one specific cluster workload state, delivering one deeply customized inference codebase: instead of sweeping generic server flags, the team locks onto exact model tensor shapes, live silicon microarchitecture and interconnect topology, and concrete concurrency/workload regimes, strips away general-purpose dispatch and compatibility overhead across fused kernels, CUDA Graphs, KV/recurrent state pools, scheduling, and collectives, and converges verified branch wins into one deliverable inference codebase and launch configuration.
 
 ```bash
 fore-rsi --session sglang-throughput \
   --workflow inference \
+  --harness pi \
+  --model gpt-5.4 \
   --task tasks/inference-optimization/sglang-throughput.md
 ```
 

@@ -20,6 +20,8 @@ use super::socket_paths::client_socket_path;
 const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Poll interval when waiting for the server socket to appear.
+const FAST_SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const FAST_SOCKET_POLL_ATTEMPTS: u32 = 40;
 const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Timeout for checking the stable JSON API before attaching to the binary protocol socket.
@@ -269,6 +271,7 @@ fn build_server_daemon_command(exe: PathBuf) -> Command {
 /// ready within the timeout.
 pub fn wait_for_server_socket(socket_path: &Path, timeout: Duration) -> io::Result<()> {
     let deadline = std::time::Instant::now() + timeout;
+    let mut attempts = 0_u32;
 
     while std::time::Instant::now() < deadline {
         #[cfg(windows)]
@@ -282,7 +285,13 @@ pub fn wait_for_server_socket(socket_path: &Path, timeout: Duration) -> io::Resu
             info!(path = %socket_path.display(), "server socket ready");
             return Ok(());
         }
-        std::thread::sleep(SOCKET_POLL_INTERVAL);
+        let poll_interval = if attempts < FAST_SOCKET_POLL_ATTEMPTS {
+            FAST_SOCKET_POLL_INTERVAL
+        } else {
+            SOCKET_POLL_INTERVAL
+        };
+        attempts = attempts.saturating_add(1);
+        std::thread::sleep(poll_interval);
     }
 
     Err(io::Error::new(

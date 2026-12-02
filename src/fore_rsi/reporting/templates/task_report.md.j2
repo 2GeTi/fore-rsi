@@ -8,7 +8,7 @@
   {%- elif result is none -%}—
   {%- elif result.measurement.status == 'failed' -%}{{ '失败' if is_zh else 'Failed' }}
   {%- elif result.measurement.status == 'reference' -%}{{ '参考' if is_zh else 'Ref' }} ({{ result.measurement.value if result.measurement.value is not none else ('无数值' if is_zh else 'no value') }})
-  {%- elif result.improvement is not none -%}{{ result.measurement.value }} ({{ '%+.3g%%' | format(result.improvement) }})
+  {%- elif result.improvement_label is not none -%}{{ result.measurement.value }} ({{ result.improvement_label }})
   {%- else -%}{{ result.measurement.value }}
   {%- endif -%}
 {%- endmacro -%}

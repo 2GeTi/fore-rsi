@@ -78,6 +78,7 @@ async def verify_end_to_end(
     from fore_rsi.workflow_runtimes.workflow_runner import instantiate_workflow
 
     verify_cli_and_fault_contracts(expect_version=expect_version)
+    await verify_agy_post_error_retry_state_machine()
     await verify_submit_and_failure_reporting()
 
     # Verify custom 2-arg `BaseWorkflow.__init__(self, config, session_directory)` compatibility.
@@ -258,6 +259,27 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     cancel_err, cancel_delay = classify_turn_error(
         "global/coordinator", RuntimeError("Antigravity turn ended: USER_CANCELED.")
     )
+    entity_404_err, entity_404_delay = classify_turn_error(
+        "workgroup-1/explorer-1",
+        RuntimeError(
+            "NOT_FOUND (code 404): Requested entity was not found.\n"
+            "Error ID: b91bf29b-080c-430a-99ad-d34428c9c814-431"
+        ),
+    )
+    bad_model_err, bad_model_delay = classify_turn_error(
+        "workgroup-1/explorer-1 (gemini-typo)",
+        RuntimeError("models/gemini-typo is not found for API version v1beta"),
+        model_verified=False,
+    )
+    verified_model_blip_err, _ = classify_turn_error(
+        "workgroup-1/explorer-1 (gemini-4-neon)",
+        RuntimeError("models/gemini-4-neon is not found for API version v1beta"),
+        model_verified=True,
+    )
+    missing_traj_err, missing_traj_delay = classify_turn_error(
+        "workgroup-1/explorer-1",
+        RuntimeError("trajectory b91bf29b-080c-430a-99ad-d34428c9c814 not found"),
+    )
     nested = ExceptionGroup("subflows", [quota_err])
     if (
         not isinstance(quota_err, AgentQuotaExhaustedError)
@@ -269,9 +291,16 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         or port_delay != 2.0
         or not isinstance(cancel_err, AgentNonRetryableTurnError)
         or cancel_delay != 0.0
+        or not isinstance(entity_404_err, AgentTransientTurnError)
+        or entity_404_delay != 5.0
+        or not isinstance(bad_model_err, AgentNonRetryableTurnError)
+        or bad_model_delay != 0.0
+        or not isinstance(verified_model_blip_err, AgentTransientTurnError)
+        or not isinstance(missing_traj_err, AgentNonRetryableTurnError)
+        or missing_traj_delay != 0.0
         or first_recoverable_fault(nested) is not quota_err
     ):
-        raise AssertionError("Turn error classification failed quota vs burst/port invariants.")
+        raise AssertionError("Turn error classification failed quota vs 404/model/port invariants.")
     if resolve_agy_model_args("gemini-4-neon", "high") != ["--model", "gemini-4-neon-high"]:
         raise AssertionError("Expected `gemini-4-neon` + `high` to resolve to `gemini-4-neon-high`.")
     expected_step = ExpectedToolCalls(step="parse_task", tools=frozenset({"submit_task"}))
@@ -279,6 +308,70 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     nudge = build_step_retry_prompt(expected_step, sample_calls)
     if "missing goals" not in nudge or "Do not repeat" not in nudge:
         raise AssertionError(f"Unexpected default step retry prompt: {nudge!r}")
+
+
+async def verify_agy_post_error_retry_state_machine() -> None:
+    """Verify `AntigravityAgentRuntime` preserves `Stop` 404 errors and stays retry-dispatchable."""
+    from fore_rsi.agent_runtimes.antigravity.runtime import (
+        SETTLED_COMPOSER_STATES,
+        AntigravityAgentRuntime,
+    )
+    from fore_rsi.agent_runtimes.tool_mcp import ToolMcpHost
+    from fore_rsi.config import AgentConfig
+
+    with tempfile.TemporaryDirectory(prefix="frsi-agy-err-") as tmp:
+        runtime = AntigravityAgentRuntime(
+            AgentConfig(harness="agy", model="gemini-4-neon"),
+            Path(tmp),
+            workgroup_name="workgroup-1",
+            agent_name="explorer-1",
+            tool_mcp_host=ToolMcpHost(),
+        )
+        runtime.terminal_id = "t1"
+        runtime.status_ready = True
+        runtime.mcp_ready = True
+        runtime.workflow_turn_active = True
+        runtime.active_turn = True
+        runtime.pre_invocation_seen = True
+        runtime.last_prompt_accepted = True
+
+        # Simulate `status.json` posting `agent_state="error"` right before the `Stop` hook arrives.
+        runtime.apply_status_snapshot({"agent_state": "error", "pending_input_count": 0})
+        if not runtime.workflow_turn_active or runtime.failure is not None:
+            raise AssertionError(
+                "`agent_state='error'` must yield briefly to `Stop` hook when `PreInvocation` ran."
+            )
+
+        class FakeStopRequest:
+            async def json(self) -> dict[str, object]:
+                return {
+                    "hookEventName": "Stop",
+                    "terminationReason": "ERROR",
+                    "error": "NOT_FOUND (code 404): Requested entity was not found.",
+                }
+
+        await runtime.on_turn_event(FakeStopRequest())  # type: ignore[arg-type]
+        try:
+            await runtime.wait_for_settle()
+        except RuntimeError as exc:
+            if "NOT_FOUND (code 404): Requested entity was not found." not in str(exc):
+                raise AssertionError(f"Expected preserved 404 detail, got: {exc!r}") from exc
+        else:
+            raise AssertionError("Expected `wait_for_settle()` to raise the 404 turn error.")
+
+        # After consuming `self.failure`, `agent_state` is still `"error"` on disk until the
+        # retry prompt runs; `send_message` + `SETTLED_COMPOSER_STATES` must stay unblocked.
+        await runtime.send_message("Continue after transient 404", mode="queue")
+        if (
+            runtime.agent_state not in SETTLED_COMPOSER_STATES
+            or not runtime.queue
+            or runtime.workflow_turn_active
+            or runtime.active_turn
+            or runtime.awaiting_turn_start
+        ):
+            raise AssertionError("Retry message remained blocked after `agent_state='error'`.")
+        runtime.queue.clear()
+        await runtime.wait_for_settle()
 
 
 async def verify_submit_and_failure_reporting() -> None:
@@ -1435,8 +1528,22 @@ def build_e2e_workflow_class() -> type:
                 check=True,
             )
 
+            from pydantic import ValidationError
+
+            from fore_rsi.workflow_runtimes.exploration_pool import (
+                ExplorationSubmission,
+            )
+
+            for bad_title in ("A" * 29, "四前沿新一代统一主干合流", "终极合流：QKV与批处理"):
+                try:
+                    ExplorationSubmission(name=bad_title, description="Valid summary.")
+                except ValidationError:
+                    pass
+                else:
+                    raise AssertionError(f"Expected `ExplorationSubmission` to reject {bad_title!r}.")
+
             mature_checkout = workspaces_root / "2-Batch Coalescer"
-            retired_checkout = workspaces_root / "3-Combined QKV + Batch Coalescer"
+            retired_checkout = workspaces_root / "3-Fused QKV + Batch Coalescer"
             await asyncio.to_thread(
                 subprocess.run,
                 ["git", "-C", str(cached_repo), "worktree", "add", "-q", "--detach", str(mature_checkout)],
@@ -1451,17 +1558,37 @@ def build_e2e_workflow_class() -> type:
             pool.update(sibling_id, code_workspace_path=str(mature_checkout))
             merged_id = pool.add(
                 ExplorationItem(
-                    name="Combined QKV + Batch Coalescer",
+                    name="Fused QKV + Batch Coalescer",
                     description="Synthesize #1 and #2",
                     parent_exploration_ids=[candidate_id, sibling_id],
                     code_workspace_path=str(retired_checkout),
                     analysis_summary="Profiled GDN base kernel share (58%) before retiring prototype.",
                     status="retired",
+                    measurements=[
+                        ExperimentMetricResult(
+                            condition="agentx-256k-c16",
+                            metric="output throughput",
+                            unit="tok/s",
+                            direction="higher",
+                            status="valid",
+                            value=1200.0,
+                            evidence="artifacts/gdn_profile.json",
+                        ),
+                        ExperimentMetricResult(
+                            condition="stress-c32",
+                            metric="p99 latency",
+                            unit="ms",
+                            direction="lower",
+                            status="valid",
+                            value=132.0,
+                            evidence="artifacts/gdn_profile.json",
+                        ),
+                    ],
                 ),
                 task_revision_number=1,
             )
             write_private_text(
-                pool.item_directory(merged_id, "Combined QKV + Batch Coalescer")
+                pool.item_directory(merged_id, "Fused QKV + Batch Coalescer")
                 / "artifacts"
                 / "gdn_profile.json",
                 '{"gdn_share_pct": 58.0}\n',
@@ -1470,7 +1597,7 @@ def build_e2e_workflow_class() -> type:
                 pool, workspaces_root, shared_cache=self.shared_cache
             )
             archived_patch = (
-                pool.item_directory(merged_id, "Combined QKV + Batch Coalescer") / "workspace.patch"
+                pool.item_directory(merged_id, "Fused QKV + Batch Coalescer") / "workspace.patch"
             )
             if (
                 reclaimed != [merged_id]
@@ -1719,12 +1846,18 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             raise AssertionError(f"Expected dedicated `#session-cost` badge in TUI, got: {cost_banner!r}")
         if (
             "#0 Baseline" not in canvas_text
-            or "1000 tok/s" not in canvas_text
+            or "5m10s" not in canvas_text
+            or "c16 out_tput 1000 tok/s" not in canvas_text
             or "#1 Fused QKV Rope" not in canvas_text
-            or "+40.0% · 120 ms" not in canvas_text
-            or "150 ms (ref)" not in canvas_text
+            or "9m22s" not in canvas_text
+            or "from #0" not in canvas_text
+            or "#3 Fused QKV + Batch Coalescer" not in canvas_text
+            or "from #1, #2" not in canvas_text
+            or "c16 out_tput 1250 tok/s (+25%)" not in canvas_text
+            or "c32 p99_lat 120 ms (↓40%)" not in canvas_text
+            or "c32 p99_lat 150 ms (ref)" not in canvas_text
             or "← #" in canvas_text
-            or "├►" not in canvas_text
+            or "┼►" not in canvas_text and "├►" not in canvas_text
             or "Watchdog #1" not in canvas_text
             or "►" not in canvas_text
             or app.query("#resume-session")
@@ -1892,6 +2025,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "Team workgroup-1 (explorer-1 / checker-1)" not in body_text
             or "Experimenter experimenter-1" not in body_text
             or "Parents #0" not in body_text
+            or "vs #0 (parent)" not in body_text
+            or "+25% (1000)" not in body_text
             or "estimated 8m" not in body_text
             or "actual 5m 40s" not in body_text
             or "42s → 3m" not in body_text
@@ -1900,6 +2035,23 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         ):
             raise AssertionError(
                 f"Expected concrete duration labels and expanded spec/commands in TUI, got:\n{body_text}"
+            )
+
+        await app.action_jump_to_node("3", "experiment")
+        await pilot.pause()
+        merged_console = Console(file=io.StringIO(), width=120, record=True)
+        merged_console.print(app.details.render_experiments_view(app.selected))
+        merged_text = merged_console.export_text()
+        if (
+            "vs #0" not in merged_text
+            or "vs parent #1" not in merged_text
+            or "vs parent #2" not in merged_text
+            or "+20% (1000)" not in merged_text
+            or "-4% (1250)" not in merged_text
+            or "(150 ref)" not in merged_text
+        ):
+            raise AssertionError(
+                f"Expected `#0` and direct-parent comparison columns on `#3`, got:\n{merged_text}"
             )
 
 

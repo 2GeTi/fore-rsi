@@ -20,7 +20,6 @@ from loguru import logger
 
 from fore_rsi.config import AgentConfig, Config, ReasoningEffort, WorkflowConfig
 from fore_rsi.utils.paths import resolve_project_path, write_private_text
-from fore_rsi.workflow_runtimes.base_workflow import SharedCache
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
 
 if TYPE_CHECKING:
@@ -408,6 +407,7 @@ class WorkflowRunner:
                     ) from error
             deadline = monotonic() + WorkflowConfig.STOP_TIMEOUT_SECONDS
             killed = False
+            poll_interval = 0.015
             while True:
                 try:
                     current = WorkflowRunner.matching_workflow_process(pid, created_at)
@@ -439,7 +439,8 @@ class WorkflowRunner:
                     deadline = monotonic() + 5.0
                 elif killed and monotonic() >= deadline:
                     break
-                await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
+                await asyncio.sleep(poll_interval)
+                poll_interval = min(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS, poll_interval * 1.8)
 
         final_record = json.loads(record_path.read_text(encoding="utf-8"))
         if final_record["session_name"] != session_name:
@@ -476,15 +477,18 @@ class WorkflowRunner:
         if not isinstance(recorded_harness, str):
             raise TypeError(f"Workflow session {session_name!r} has an invalid harness.")
         saved_cache_dir = record.get("cache_dir")
-        from fore_rsi.agent_runtimes import AGENT_ENTRY_POINTS, get_agent_runtime_class
+        from fore_rsi.agent_runtimes import (
+            HARNESS_STORAGE_DIRS,
+            get_agent_runtime_class,
+        )
+        from fore_rsi.workflow_runtimes.base_workflow import SharedCache
 
         harnesses_root = WorkflowRunner.harnesses_directory(session_dir)
         runtime_classes = {get_agent_runtime_class(recorded_harness)}
         if harnesses_root.is_dir():
-            for harness_key in AGENT_ENTRY_POINTS:
-                runtime_class = get_agent_runtime_class(harness_key)
-                if (harnesses_root / runtime_class.harness_name).is_dir():
-                    runtime_classes.add(runtime_class)
+            for harness_key, storage_dir in HARNESS_STORAGE_DIRS.items():
+                if (harnesses_root / storage_dir).is_dir():
+                    runtime_classes.add(get_agent_runtime_class(harness_key))
         for runtime_class in runtime_classes:
             await runtime_class.remove_workflow_storage(session_dir)
         try:

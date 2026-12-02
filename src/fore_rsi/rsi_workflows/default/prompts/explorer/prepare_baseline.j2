@@ -7,7 +7,7 @@ Prepare the starting code and baseline evaluation specification for the task in 
 {% block baseline_domain_guidance %}{% endblock %}
 Write the baseline as a JSON object in `{{ submission_path }}`:
 
-- `name`: a short, human-friendly card title identifying the baseline (concise, <= 20 Chinese characters or <= 45 English characters).
+- `name`: a short, human-friendly card title identifying the baseline (must fit within 28 display cells: <= 14 Chinese characters or <= 28 English characters so the graph card displays it without truncation).
 - `description`: 2-3 plain-language sentences or bullets shown directly in `Work progress -> Proposal` explaining what starting version and configuration `#0` represents and what target workload/metrics later branches will compare against (keep low-level file paths and long CLI flag lists in `record` and `experiment_spec`).
 - `parent_exploration_ids`: `[]` because this is the starting point.
 - `code_workspace_path`: the absolute path to the prepared source directory.

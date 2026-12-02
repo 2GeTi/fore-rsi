@@ -29,6 +29,7 @@ class Observation:
     adopted: bool
     parent_ids: list[str]
     ancestor_ids: frozenset[str] = frozenset()
+    item_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,7 @@ def group_measurements(
                     result.condition in item.adopted_conditions,
                     item.parent_exploration_ids,
                     ancestors,
+                    item.name,
                 )
             )
     return baseline_index, dict(groups)
@@ -135,6 +137,25 @@ def comparison_baseline(
     return None
 
 
+def relative_improvement_percent(
+    result: ExperimentMetricResult,
+    reference_value: float | None,
+) -> float | None:
+    """Compute signed percentage gain of a `"valid"` `result` over `reference_value` (positive = better).
+
+    Shared by `#0` baseline comparisons and direct-parent delta columns in `WorkProgressApp`.
+    Returns `None` for failed/reference runs or when `reference_value` is missing or zero.
+    """
+    if result.status != "valid" or result.value is None or reference_value is None or reference_value == 0:
+        return None
+    change = (
+        result.value - reference_value
+        if result.direction == "higher"
+        else reference_value - result.value
+    )
+    return change / abs(reference_value) * 100
+
+
 def improvement_percent(
     result: ExperimentMetricResult,
     baseline: MeasuredBaseline | None,
@@ -144,15 +165,40 @@ def improvement_percent(
     Consumed by Markdown/CSV reports, Matplotlib progress charts, and `WorkProgressApp`. Returns
     `None` for failed/reference runs or when `baseline` is missing or zero.
     """
-    if result.status != "valid" or baseline is None or baseline.value == 0:
+    return relative_improvement_percent(result, baseline.value if baseline is not None else None)
+
+
+def speedup_multiplier(
+    result: ExperimentMetricResult,
+    baseline: MeasuredBaseline | None,
+) -> float | None:
+    """Return positive performance multiplier vs `baseline` (`> 1.0` = better), or `None`."""
+    if (
+        result.value is None
+        or result.value <= 0
+        or baseline is None
+        or baseline.value <= 0
+    ):
         return None
-    assert result.value is not None
-    change = (
-        result.value - baseline.value
-        if result.direction == "higher"
-        else baseline.value - result.value
-    )
-    return change / abs(baseline.value) * 100
+    if result.direction == "higher":
+        return result.value / baseline.value
+    return baseline.value / result.value
+
+
+def format_multiplier(multiplier: float) -> str:
+    """Format a positive speedup multiplier cleanly (`1.00×`, `2.55×`, `10.0×`)."""
+    if multiplier >= 10.0:
+        return f"{multiplier:.1f}×"
+    return f"{multiplier:.2f}×"
+
+
+def format_improvement_percent(gain: float) -> str:
+    """Format a percentage gain cleanly (`+1120%`, `+61.2%`, `0%`) without scientific notation."""
+    if abs(gain) < 0.005:
+        return "0%"
+    if abs(gain) >= 100:
+        return f"{gain:+.0f}%"
+    return f"{gain:+.3g}%"
 
 
 def comparable_groups(

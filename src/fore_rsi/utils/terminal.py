@@ -7,6 +7,7 @@ import asyncio
 import json
 import subprocess
 from collections.abc import Mapping, Sequence
+from functools import cache
 from importlib.metadata import distribution
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
@@ -135,6 +136,7 @@ def terminal_command(arguments: list[str], session: str | None = None) -> list[s
     return command
 
 
+@cache
 def terminal_executable() -> Path:
     """Locate the bundled `libexec/fore-rsi/<terminal>` binary inside the installed distribution.
 

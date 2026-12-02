@@ -624,6 +624,19 @@ impl HeadlessServer {
                     Some(deadline.map_or(pending, |current| current.min(pending)))
                 });
             let event = {
+                #[cfg(unix)]
+                let listener_async_fd = {
+                    use std::os::fd::{AsFd as _, AsRawFd as _};
+                    let LocalListener::UdSocket(ref socket) = self.client_listener;
+                    tokio::io::unix::AsyncFd::with_interest(
+                        socket.as_fd().as_raw_fd(),
+                        tokio::io::Interest::READABLE,
+                    )
+                    .ok()
+                };
+                #[cfg(not(unix))]
+                let listener_async_fd: Option<()> = None;
+
                 tokio::select! {
                     maybe_api = self.app.api_rx.recv() => match maybe_api {
                         Some(msg) => LoopEvent::Api(Box::new(msg)),
@@ -637,6 +650,7 @@ impl HeadlessServer {
                         Some(ev) => LoopEvent::ServerEvent(ev),
                         None => LoopEvent::Timer,
                     },
+                    _ = wait_client_listener_readable(listener_async_fd.as_ref()) => LoopEvent::Timer,
                     _ = sleep_until_or_pending(next_deadline) => LoopEvent::Timer,
                     _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
                 }
@@ -3422,6 +3436,25 @@ async fn sleep_until_or_pending(deadline: Option<Instant>) {
         Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
         None => std::future::pending().await,
     }
+}
+
+/// Wake immediately when the non-blocking Unix client listener becomes readable.
+#[cfg(unix)]
+async fn wait_client_listener_readable(
+    listener: Option<&tokio::io::unix::AsyncFd<std::os::fd::RawFd>>,
+) {
+    match listener {
+        Some(async_fd) => match async_fd.readable().await {
+            Ok(mut guard) => guard.clear_ready(),
+            Err(_) => std::future::pending::<()>().await,
+        },
+        None => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_client_listener_readable(_listener: Option<&()>) {
+    std::future::pending::<()>().await
 }
 
 fn sanitize_notification_text(value: &str, max_chars: usize) -> Option<String> {

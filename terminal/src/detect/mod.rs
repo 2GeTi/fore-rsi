@@ -2261,4 +2261,37 @@ mod tests {
         // In CI/test environments without a terminal, tpgid is typically -1
         let _ = tpgid;
     }
+
+    #[test]
+    fn antigravity_working_and_blocked_survive_custom_multiline_statusline() {
+        let statusline = concat!(
+            "Gemini 4 Neon [Google AI Ultra] | develop | +8643 | -3997 | effort: high\n",
+            "[████                ] 19.9% | 226.9k/1.0M | in 208.9k | out 63.5k\n",
+            "Quota: gemini-5h 50.7% (1h22m) | gemini-7d 86.6% (6d20h)\n",
+        );
+
+        let working = format!(
+            "────────────────────────────────────────\n> \n──── esc to cancel\n{statusline}"
+        );
+        assert_eq!(
+            detect_agent(Some(Agent::Antigravity), &working).state,
+            AgentState::Working,
+        );
+
+        let blocked = format!(
+            "Allow command?\n↑/↓ Navigate · tab Amend · ctrl+g edit command\n──── esc to cancel\n{statusline}"
+        );
+        assert_eq!(
+            detect_agent(Some(Agent::Antigravity), &blocked).state,
+            AgentState::Blocked,
+        );
+
+        let idle = format!(
+            "────────────────────────────────────────\n> \n────────────────────────────────────────\n{statusline}"
+        );
+        assert_eq!(
+            detect_agent(Some(Agent::Antigravity), &idle).state,
+            AgentState::Idle,
+        );
+    }
 }

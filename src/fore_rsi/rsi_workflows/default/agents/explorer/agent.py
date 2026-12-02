@@ -58,6 +58,7 @@ class ExplorerAgent(BaseAgent):
         self.drafts_directory = workflow.workflow_runtime_directory / "drafts"
         self.current_exploration_item_id: str | None = None
         self.required_parent_exploration_id: str | None = None
+        self.reported_no_viable_direction = False
         self.submission_path: Path | None = None
         self.submitted_parent_entries: dict[str, str] = {}
         self.next_action: tuple[NextAction, str, bool] | None = None
@@ -135,6 +136,7 @@ class ExplorerAgent(BaseAgent):
         """
         self.current_exploration_item_id = None
         self.required_parent_exploration_id = required_parent_exploration_id
+        self.reported_no_viable_direction = False
         if await self.request_step(
             "select_direction", submit_exploration_item, report_no_viable_direction,
             exploration_item_id=required_parent_exploration_id, feedback=feedback,

@@ -40,7 +40,9 @@ from fore_rsi.reporting import (
     ComparisonKey,
     Observation,
     comparison_key,
+    format_improvement_percent,
     improvement_percent,
+    relative_improvement_percent,
 )
 from fore_rsi.workflow_runtimes.exploration_pool import format_seconds
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
@@ -55,9 +57,11 @@ from .i18n import (
     COLOR_SKY,
     STATUS_STYLES,
     WORKFLOW_STATUS_LABELS,
+    compact_metric_unit,
 )
 
 if TYPE_CHECKING:
+    from fore_rsi.workflow_runtimes.experiment_report import ExperimentMetricResult
     from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem
     from fore_rsi.workflow_runtimes.knowledge_base import KnowledgeEntry
 
@@ -83,7 +87,6 @@ TAB_PANES: dict[str, tuple[str, str]] = {
 
 PROSE_MAX_WIDTH = 96
 TABLE_MAX_WIDTH = 116
-MAX_OVERVIEW_METRIC_COLUMNS = 4
 GOAL_COLLAPSE_CELLS = 168
 GOAL_PREVIEW_CELLS = 176
 OVERVIEW_NOTE_CELLS = 168
@@ -229,6 +232,16 @@ class ProgressDetails(Vertical):
             with tabs.prevent(Tabs.TabActivated):
                 tabs.active = self.tab
 
+    def on_resize(self) -> None:
+        """Reflow responsive `Overview` and `Experiments` tables when the pane width changes."""
+        if self.is_mounted and self.tab in ("overview-tab", "experiment"):
+            self.show_selection()
+
+    def available_content_width(self) -> int:
+        """Return usable inner character width of `ProgressDetails` for adaptive table layout."""
+        raw_width = self.size.width or self.app.size.width or TABLE_MAX_WIDTH
+        return max(72, raw_width - 4)
+
     def show_selection(self) -> None:
         """Switch `#detail-switcher` to the active tab and refresh its body only if changed."""
         self.sync_tabs_for_selection()
@@ -245,8 +258,10 @@ class ProgressDetails(Vertical):
                 (key, base.value, base.source.exploration_id)
                 for key, base in sorted(self.app.baselines.items())
             )
+            avail_width = self.available_content_width()
             sig = (
                 lang,
+                avail_width,
                 self.app.task_goal,
                 self.goal_expanded,
                 self.overview_retired_expanded,
@@ -344,10 +359,18 @@ class ProgressDetails(Vertical):
                 (key, base.value, base.source.exploration_id)
                 for key, base in self.app.baselines.items()
             )
+            parent_id_set = set(item.parent_exploration_ids) | {BASELINE_ID}
+            parent_items_sig = tuple(
+                it
+                for it in self.app.items
+                if it.exploration_id in parent_id_set
+            )
             sig = (
                 lang,
+                self.available_content_width(),
                 item,
                 baseline_sig,
+                parent_items_sig,
                 self.spec_expanded,
                 self.commands_expanded,
                 self.controls_expanded,
@@ -585,11 +608,14 @@ class ProgressDetails(Vertical):
                         hidden_extra_ids.add(item.exploration_id)
                 row_items = all_rows if self.overview_measured_expanded else primary_rows
 
-            chunks = split_balanced_chunks(series, MAX_OVERVIEW_METRIC_COLUMNS)
+            avail_width = self.available_content_width()
+            max_metric_cols = max(2, (avail_width - 26) // 18)
+            chunks = split_balanced_chunks(series, max_metric_cols)
             for chunk_idx, chunk in enumerate(chunks):
                 if chunk_idx > 0:
                     blocks.append(Text(""))
-                wide_table = len(chunk) >= 4
+                wide_table = len(chunk) >= 3
+                node_max_width = max(24, min(38, avail_width - len(chunk) * 18))
                 table = Table(
                     expand=wide_table,
                     padding=(0, 1) if len(chunk) >= 5 else (0, 2),
@@ -601,7 +627,7 @@ class ProgressDetails(Vertical):
                 table.add_column(
                     self.app.tr("Node"),
                     min_width=14,
-                    max_width=24 if len(chunk) >= 5 else 28,
+                    max_width=node_max_width,
                     no_wrap=True,
                     overflow="ellipsis",
                 )
@@ -650,7 +676,7 @@ class ProgressDetails(Vertical):
                             )
                         )
                     table.add_row(*cells)
-                blocks.append(MaxWidthBlock(table, max_width=TABLE_MAX_WIDTH, indent="  "))
+                blocks.append(MaxWidthBlock(table, max_width=avail_width, indent="  "))
 
         if hidden_extra_ids:
             toggle_label = (
@@ -721,16 +747,17 @@ class ProgressDetails(Vertical):
         if gain is None:
             return Text(val_str, style=COLOR_SKY, no_wrap=True)
         is_winner = best_col_gain is not None and abs(gain - best_col_gain) < 1e-6
+        gain_label = format_improvement_percent(gain)
         if gain > 0.05:
             return Text.assemble(
                 (val_str, "bold" if is_winner else ""),
-                (f" ({gain:+.3g}%)", f"bold {COLOR_GREEN}" if is_winner else COLOR_GREEN),
+                (f" ({gain_label})", f"bold {COLOR_GREEN}" if is_winner else COLOR_GREEN),
                 no_wrap=True,
             )
         if gain < -0.05:
             return Text.assemble(
                 (val_str, "dim"),
-                (f" ({gain:+.3g}%)", COLOR_ROSE),
+                (f" ({gain_label})", COLOR_ROSE),
                 no_wrap=True,
             )
         return Text.assemble((val_str, ""), (" (0%)", "dim"), no_wrap=True)
@@ -1407,112 +1434,289 @@ class ProgressDetails(Vertical):
         )
 
     def render_measurements(self, item: ExplorationItem) -> list[RenderableType]:
-        """Build a condition-grouped `Measurements` table with semantic gain/regression colors."""
-        table = Table(
-            expand=True,
-            padding=(0, 2),
-            border_style="dim",
-            header_style="bold dim",
-            pad_edge=False,
-            box=None,
-        )
-        table.add_column(self.app.tr("Metric"), ratio=3)
-        table.add_column(self.app.tr("Measured value"), justify="right", ratio=1)
-        table.add_column(self.app.tr("Baseline #0"), justify="right", ratio=1)
-        table.add_column(self.app.tr("Gain vs #0"), justify="right", ratio=1)
+        """Build condition-grouped `Measurements` tables comparing against `#0` and direct parents."""
+        items_by_id = {
+            it.exploration_id: it for it in self.app.items if it.exploration_id is not None
+        }
+        direct_parents = list(dict.fromkeys(item.parent_exploration_ids))
+        non_baseline_parents = [pid for pid in direct_parents if pid != BASELINE_ID]
 
-        by_condition: dict[str, list] = defaultdict(list)
+        if item.exploration_id == BASELINE_ID:
+            has_external_control = any(
+                (base := self.app.baselines.get(comparison_key(r))) is not None
+                and base.source.exploration_id != BASELINE_ID
+                for r in item.measurements
+            )
+            reference_targets: list[str] = [BASELINE_ID] if has_external_control else []
+        else:
+            reference_targets = [BASELINE_ID, *non_baseline_parents]
+
+        by_condition: dict[str, list[ExperimentMetricResult]] = defaultdict(list)
+        control_entries: list[tuple[str, str, list]] = []
         for result in item.measurements:
             by_condition[result.condition].append(result)
-
-        control_entries: list[tuple[str, str, list]] = []
-        multi_condition = len(by_condition) > 1 or len(item.measurements) > 1
-        for group_idx, (condition, group_results) in enumerate(by_condition.items()):
-            if multi_condition:
-                if group_idx > 0:
-                    table.add_row(Text(""), Text(""), Text(""), Text(""))
-                table.add_row(
-                    Text(f"◆ {condition}", style=f"bold {COLOR_BLUE}"),
-                    Text(""),
-                    Text(""),
-                    Text(""),
-                )
-            for result in group_results:
-                arrow = "↑" if result.direction == "higher" else "↓"
+            if result.parents:
                 short_unit = compact_metric_unit(result.unit)
-                metric_cell = Text()
+                control_entries.append(
+                    (
+                        result.condition,
+                        f"{result.metric} ({short_unit or result.unit})",
+                        result.parents,
+                    )
+                )
+
+        avail_width = self.available_content_width()
+        max_ref_cols = max(2, (avail_width - 48) // 20)
+        ref_chunks: list[list[str]] = (
+            split_balanced_chunks(reference_targets, max_ref_cols)
+            if reference_targets
+            else [[]]
+        )
+        compact_parent_headers = self.app.language == "en" and len(reference_targets) >= 5
+        multi_condition = len(by_condition) > 1 or len(item.measurements) > 1
+
+        blocks: list[RenderableType] = [section_heading(self.app.tr("Measurements"))]
+        for chunk_idx, ref_chunk in enumerate(ref_chunks):
+            if chunk_idx > 0:
+                blocks.append(Text(""))
+            table = Table(
+                expand=False,
+                padding=(0, 2) if len(ref_chunk) >= 3 else (0, 3),
+                border_style="dim",
+                header_style="bold dim",
+                pad_edge=False,
+                box=None,
+            )
+            table.add_column(
+                self.app.tr("Metric"),
+                min_width=24,
+                max_width=max(36, avail_width - 14 - len(ref_chunk) * 18),
+                no_wrap=True,
+                overflow="ellipsis",
+            )
+            table.add_column(self.app.tr("Measured value"), justify="right", no_wrap=True)
+            for pid in ref_chunk:
+                table.add_column(
+                    self.format_reference_column_header(
+                        item,
+                        pid,
+                        direct_parents=direct_parents,
+                        items_by_id=items_by_id,
+                        compact=compact_parent_headers,
+                    ),
+                    justify="right",
+                    no_wrap=True,
+                )
+
+            blank_row = [Text("") for _ in range(2 + len(ref_chunk))]
+            for group_idx, (condition, group_results) in enumerate(by_condition.items()):
                 if multi_condition:
-                    metric_cell.append("  ")
-                else:
-                    metric_cell.append(f"{condition} · ", style=COLOR_BLUE)
-                metric_cell.append(result.metric)
-                if short_unit:
-                    metric_cell.append(f" ({short_unit}) ", style="dim")
-                else:
-                    metric_cell.append(" ")
-                metric_cell.append(arrow, style=COLOR_SKY)
-
-                if result.status == "failed":
-                    status_label = self.app.tr("Failed")
-                    val_str = (
-                        status_label
-                        if result.value is None
-                        else f"{format_overview_number(result.value)} ({status_label})"
+                    if group_idx > 0:
+                        table.add_row(*blank_row)
+                    cond_row = [
+                        Text(f"◆ {condition}", style=f"bold {COLOR_BLUE}"),
+                        *[Text("") for _ in range(1 + len(ref_chunk))],
+                    ]
+                    table.add_row(*cond_row)
+                for result in group_results:
+                    metric_cell = self.format_measurement_metric_cell(
+                        condition, result, multi_condition=multi_condition
                     )
-                    value_cell = Text(val_str, style=COLOR_ROSE)
-                elif result.status == "reference":
-                    status_label = self.app.tr("Reference only")
-                    val_str = (
-                        status_label
-                        if result.value is None
-                        else f"{format_overview_number(result.value)} ({status_label})"
-                    )
-                    value_cell = Text(val_str, style=COLOR_AMBER)
-                else:
-                    value_cell = Text(
-                        "—" if result.value is None else format_overview_number(result.value),
-                        style="bold",
-                    )
+                    value_cell = self.format_measured_value_cell(result)
+                    ref_cells = [
+                        self.format_reference_comparison_cell(
+                            item,
+                            result,
+                            pid,
+                            items_by_id=items_by_id,
+                        )
+                        for pid in ref_chunk
+                    ]
+                    table.add_row(metric_cell, value_cell, *ref_cells)
 
-                baseline = self.app.baselines.get(comparison_key(result))
-                baseline_str = (
-                    "—" if baseline is None else format_overview_number(baseline.value)
-                )
-                if baseline is not None and baseline.source.exploration_id != BASELINE_ID:
-                    source = self.app.tr("control #{source}").format(
-                        source=baseline.source.exploration_id
-                    )
-                    baseline_str += f" ({source})"
-                baseline_cell = Text(baseline_str, style="dim")
+            blocks.append(MaxWidthBlock(table, max_width=avail_width, indent="  "))
 
-                gain = (
-                    None
-                    if item.exploration_id == BASELINE_ID
-                    else improvement_percent(result, baseline)
-                )
-                if gain is None:
-                    gain_cell = Text("—", style="dim")
-                elif gain > 0.05:
-                    gain_cell = Text(f"{gain:+.3g}%", style=f"bold {COLOR_GREEN}")
-                elif gain < -0.05:
-                    gain_cell = Text(f"{gain:+.3g}%", style=COLOR_ROSE)
-                else:
-                    gain_cell = Text("0%", style="dim")
-
-                table.add_row(metric_cell, value_cell, baseline_cell, gain_cell)
-                if result.parents:
-                    control_entries.append(
-                        (condition, f"{result.metric} ({short_unit or result.unit})", result.parents)
-                    )
-
-        blocks: list[RenderableType] = [
-            section_heading(self.app.tr("Measurements")),
-            MaxWidthBlock(table, max_width=102, indent="  "),
-        ]
         if control_entries:
             blocks.append(Text(""))
             blocks.extend(self.render_collapsible_controls(control_entries))
         return blocks
+
+    def format_reference_column_header(
+        self,
+        item: ExplorationItem,
+        pid: str,
+        *,
+        direct_parents: list[str],
+        items_by_id: dict[str, ExplorationItem],
+        compact: bool,
+    ) -> Text:
+        """Format a clickable column header (`较 #0 基线`, `较父 #29`) jumping to `#pid`."""
+        if item.exploration_id == BASELINE_ID:
+            label = self.app.tr("Control baseline")
+            return Text(label, style="bold dim", no_wrap=True)
+        if pid == BASELINE_ID:
+            label = (
+                self.app.tr("vs #0 (parent)")
+                if BASELINE_ID in direct_parents
+                else self.app.tr("vs #0")
+            )
+        else:
+            template = "vs #{id}" if compact else "vs parent #{id}"
+            label = self.app.tr(template).format(id=pid)
+
+        if pid in items_by_id:
+            return Text(
+                label,
+                style=Style(
+                    color=COLOR_BLUE,
+                    bold=True,
+                    meta={"@click": f"app.jump_to_node({pid!r}, 'experiment')"},
+                ),
+                no_wrap=True,
+            )
+        return Text(label, style="bold dim", no_wrap=True)
+
+    @staticmethod
+    def format_measurement_metric_cell(
+        condition: str,
+        result: ExperimentMetricResult,
+        *,
+        multi_condition: bool,
+    ) -> Text:
+        """Format `<metric> (<short_unit>) ↑/↓` for one row of the `Measurements` table."""
+        arrow = "↑" if result.direction == "higher" else "↓"
+        short_unit = compact_metric_unit(result.unit)
+        metric_cell = Text()
+        if multi_condition:
+            metric_cell.append("  ")
+        else:
+            metric_cell.append(f"{condition} · ", style=COLOR_BLUE)
+        metric_cell.append(result.metric)
+        if short_unit:
+            metric_cell.append(f" ({short_unit}) ", style="dim")
+        else:
+            metric_cell.append(" ")
+        metric_cell.append(arrow, style=COLOR_SKY)
+        return metric_cell
+
+    def format_measured_value_cell(self, result: ExperimentMetricResult) -> Text:
+        """Format the current node's own measured value with semantic status styling."""
+        if result.status == "failed":
+            status_label = self.app.tr("Failed")
+            val_str = (
+                status_label
+                if result.value is None
+                else f"{format_overview_number(result.value)} ({status_label})"
+            )
+            return Text(val_str, style=COLOR_ROSE, no_wrap=True)
+        if result.status == "reference":
+            status_label = self.app.tr("Reference only")
+            val_str = (
+                status_label
+                if result.value is None
+                else f"{format_overview_number(result.value)} ({status_label})"
+            )
+            return Text(val_str, style=COLOR_AMBER, no_wrap=True)
+        return Text(
+            "—" if result.value is None else format_overview_number(result.value),
+            style="bold",
+            no_wrap=True,
+        )
+
+    def format_reference_comparison_cell(
+        self,
+        item: ExplorationItem,
+        result: ExperimentMetricResult,
+        pid: str,
+        *,
+        items_by_id: dict[str, ExplorationItem],
+    ) -> Text:
+        """Format `+gain% (ref_val)` comparing `result` against `#0` or direct parent `#pid`."""
+        key = comparison_key(result)
+        if item.exploration_id == BASELINE_ID:
+            baseline = self.app.baselines.get(key)
+            if baseline is not None and baseline.source.exploration_id != BASELINE_ID:
+                tag = self.app.tr("control #{source}").format(
+                    source=baseline.source.exploration_id
+                )
+                return Text(
+                    f"{format_overview_number(baseline.value)} ({tag})",
+                    style="dim",
+                    no_wrap=True,
+                )
+            return Text("—", style="dim", no_wrap=True)
+
+        ref_value: float | None = None
+        ref_status = "missing"
+        ref_note = ""
+
+        # Priority 1: Explicit same-run control recorded on `result.parents` for `#pid`.
+        control = next((c for c in result.parents if c.exploration_id == pid), None)
+        if control is not None:
+            ref_value = control.value
+            ref_status = "valid"
+        elif pid == BASELINE_ID:
+            baseline = self.app.baselines.get(key)
+            if baseline is not None:
+                ref_value = baseline.value
+                ref_status = "valid"
+                if baseline.source.exploration_id != BASELINE_ID:
+                    ref_note = f"#{baseline.source.exploration_id}"
+            elif (base_item := items_by_id.get(BASELINE_ID)) is not None and any(
+                comparison_key(m) == key and m.status == "failed" for m in base_item.measurements
+            ):
+                ref_status = "failed"
+        elif (parent_item := items_by_id.get(pid)) is not None:
+            matches = [m for m in parent_item.measurements if comparison_key(m) == key]
+            valid_match = next(
+                (m for m in matches if m.status == "valid" and m.value is not None),
+                None,
+            )
+            ref_match = next(
+                (m for m in matches if m.status == "reference" and m.value is not None),
+                None,
+            )
+            if valid_match is not None:
+                ref_value = valid_match.value
+                ref_status = "valid"
+            elif ref_match is not None:
+                ref_value = ref_match.value
+                ref_status = "reference"
+            elif any(m.status == "failed" for m in matches):
+                ref_status = "failed"
+
+        if ref_status == "missing" or (ref_status != "failed" and ref_value is None):
+            return Text("—", style="dim", no_wrap=True)
+        if ref_status == "failed":
+            return Text(self.app.tr("Failed"), style=f"dim {COLOR_ROSE}", no_wrap=True)
+        assert ref_value is not None
+        ref_str = format_overview_number(ref_value)
+        if ref_status == "reference":
+            return Text(
+                f"({ref_str} {self.app.tr('ref')})",
+                style="dim",
+                no_wrap=True,
+            )
+        if ref_note:
+            ref_str = f"{ref_str}·{ref_note}"
+
+        gain = relative_improvement_percent(result, ref_value)
+        if gain is None:
+            return Text(f"({ref_str})", style="dim", no_wrap=True)
+        gain_label = format_improvement_percent(gain)
+        if gain > 0.05:
+            return Text.assemble(
+                (gain_label, f"bold {COLOR_GREEN}"),
+                (f" ({ref_str})", "dim"),
+                no_wrap=True,
+            )
+        if gain < -0.05:
+            return Text.assemble(
+                (gain_label, COLOR_ROSE),
+                (f" ({ref_str})", "dim"),
+                no_wrap=True,
+            )
+        return Text.assemble(("0%", "dim"), (f" ({ref_str})", "dim"), no_wrap=True)
 
     def render_collapsible_result(self, result_md: str) -> list[RenderableType]:
         """Render a clickable toggle for lengthy Markdown `experiment_result` notes."""
@@ -2134,19 +2338,9 @@ def clean_goal_display(goal: str) -> str:
     return re.sub(r"\s*[（(][0-9a-fA-F]{12,40}[)）]", "", cleaned).strip()
 
 
-def compact_metric_unit(unit: str) -> str:
-    """Shorten verbose unit strings (`tokens/s` -> `tok/s`, `ms/token` -> `ms/tok`) for table headers."""
-    return (
-        unit.strip()
-        .replace("tokens/s", "tok/s")
-        .replace("token/s", "tok/s")
-        .replace("ms/token", "ms/tok")
-    )
-
-
 def format_overview_number(value: float) -> str:
-    """Format a benchmark float concisely (`1000`, `28.4`, `0.0125`) without trailing `.0` noise."""
-    if abs(value) >= 100 and value == round(value):
+    """Format a benchmark float concisely (`14723`, `1000`, `28.4`, `0.0125`) without `e+04` noise."""
+    if 1_000 <= abs(value) < 1_000_000 or (abs(value) >= 100 and value == round(value)):
         return f"{round(value)}"
     return f"{value:.4g}"
 

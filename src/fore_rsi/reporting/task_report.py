@@ -40,10 +40,11 @@ from . import (
     Observation,
     comparable_groups,
     comparison_baseline,
+    format_improvement_percent,
     group_measurements,
     improvement_percent,
 )
-from .progress_charts import render_progress_charts
+from .progress_charts import ChartSessionMeta, render_progress_charts
 
 __all__ = ["write_task_report"]
 
@@ -106,6 +107,20 @@ def write_task_report(
             }
         )
 
+    active_statuses = {
+        "pending_confirmation",
+        "approved",
+        "exploring",
+        "queued_for_experiment",
+        "experimenting",
+    }
+    is_evolving = outcome is None or any(item.status in active_statuses for item in items)
+    baseline_name = (
+        items[baseline_index].name
+        if baseline_index is not None and 0 <= baseline_index < len(items)
+        else ""
+    )
+
     needs_assets = bool(groups)
     assets_directory = directory / REPORT_ASSETS_DIRECTORY
     if needs_assets:
@@ -119,7 +134,16 @@ def write_task_report(
     ) as temporary:
         staging = Path(temporary) if temporary is not None else None
         comparisons = (
-            render_comparisons(staging, groups, baseline_index)
+            render_comparisons(
+                staging,
+                groups,
+                baseline_index,
+                is_zh=is_zh,
+                is_evolving=is_evolving,
+                total_explorations=len(items),
+                usage=usage,
+                baseline_name=baseline_name,
+            )
             if staging is not None and groups
             else []
         )
@@ -168,6 +192,12 @@ def render_comparisons(
     staging: Path,
     groups: dict[ComparisonKey, list[Observation]],
     baseline_index: int | None,
+    *,
+    is_zh: bool = False,
+    is_evolving: bool = False,
+    total_explorations: int = 0,
+    usage: SessionUsageSummary | None = None,
+    baseline_name: str = "",
 ) -> list[dict[str, object]]:
     """Generate milestone and search PNG charts and template context dicts into `staging`.
 
@@ -187,6 +217,17 @@ def render_comparisons(
         baseline = comparison_baseline(observations, baseline_index)
         baseline_source = baseline.source.exploration_id if baseline is not None else None
         baseline_value = baseline.value if baseline is not None else None
+        chart_meta = ChartSessionMeta(
+            condition=condition,
+            metric=metric,
+            unit=unit,
+            is_zh=is_zh,
+            is_evolving=is_evolving,
+            total_explorations=total_explorations,
+            total_turns=usage.total.turns if usage is not None else 0,
+            active_seconds=usage.active_seconds if usage is not None else None,
+            baseline_name=baseline_name,
+        )
         milestones, search = render_progress_charts(
             staging,
             stem,
@@ -195,6 +236,7 @@ def render_comparisons(
             observations,
             baseline_index,
             baseline,
+            meta=chart_meta,
         )
 
         results = {}
@@ -208,6 +250,11 @@ def render_comparisons(
             results[row.exploration_id] = {
                 "measurement": measurement,
                 "improvement": improvement,
+                "improvement_label": (
+                    format_improvement_percent(improvement)
+                    if improvement is not None
+                    else None
+                ),
             }
         sections.append(
             {

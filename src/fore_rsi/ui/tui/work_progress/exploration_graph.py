@@ -3,8 +3,9 @@
 
 """Terminal lineage DAG and Watchdog chain canvas with parent-aligned orthogonal routing."""
 
+import re
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from graphlib import TopologicalSorter
 from pathlib import Path
@@ -19,9 +20,17 @@ from textual.scroll_view import ScrollView
 from textual.strip import Strip
 from textual.timer import Timer
 
-from fore_rsi.reporting import BASELINE_ID, comparison_key, improvement_percent
+from fore_rsi.config import UiLanguage
+from fore_rsi.reporting import (
+    BASELINE_ID,
+    ComparisonKey,
+    MeasuredBaseline,
+    comparison_key,
+    format_improvement_percent,
+    improvement_percent,
+)
 from fore_rsi.workflow_runtimes.experiment_report import ExperimentMetricResult
-from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem, format_seconds
+from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem
 
 from .i18n import (
     ACTIVE_STATUSES,
@@ -33,6 +42,7 @@ from .i18n import (
     COLOR_SKY,
     STATUS_STYLES,
     DisplayStatus,
+    compact_metric_unit,
 )
 
 __all__ = [
@@ -55,11 +65,12 @@ __all__ = [
 
 type GraphNode = ExplorationItem | Path
 
-BOX_WIDTH = 32
+BOX_WIDTH = 38
 INNER_WIDTH = BOX_WIDTH - 4
 CARD_HEIGHT = 5
+MAX_CARD_METRIC_ROWS = 3
 WATCHDOG_CARD_HEIGHT = 4
-GUTTER_WIDTH = 10
+GUTTER_WIDTH = 12
 COLUMN_STEP = BOX_WIDTH + GUTTER_WIDTH
 ROW_GAP = 1
 CANVAS_PAD_X = 2
@@ -167,8 +178,7 @@ class RenderedCard:
     status_glyph: str
     lineage_tag: str
     lineage_style: str
-    footer_text: str
-    footer_style: str
+    body_rows: tuple[tuple[str, str], ...]
     working: bool
     baked: BakedCometBox | None = field(default=None, repr=False)
     painted_tick: int | None = None
@@ -206,14 +216,11 @@ class ExplorationGraph(ScrollView):
         self.node_regions: dict[Region, GraphNode] = {}
         self.canvas_width = 0
         self.canvas_height = 0
-        self.edge_h_cells: dict[tuple[int, int], int] = {}
-        self.edge_v_cells: dict[tuple[int, int], int] = {}
+        self.edge_bits: dict[tuple[int, int], int] = {}
         self.junction_cells: set[tuple[int, int]] = set()
         self.bridge_cells: dict[tuple[int, int], str] = {}
-        self.merge_cells: set[tuple[int, int]] = set()
         self.cell_lineages: dict[tuple[int, int], set[tuple[str, str]]] = defaultdict(set)
-        self.cell_h_lineages: dict[tuple[int, int], set[tuple[str, str]]] = defaultdict(set)
-        self.cell_v_lineages: dict[tuple[int, int], set[tuple[str, str]]] = defaultdict(set)
+        self.cell_bit_lineages: dict[tuple[int, int, int], set[tuple[str, str]]] = defaultdict(set)
         self.node_wire_rows: dict[str, set[int]] = defaultdict(set)
         self.edge_arrows: set[tuple[int, int]] = set()
         self.node_boxes: dict[tuple[int, int], Text] = {}
@@ -260,7 +267,16 @@ class ExplorationGraph(ScrollView):
         self.selected = selected
         selected_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
         selected_report = selected if isinstance(selected, Path) else None
-        positions, edges, heights, _, _, edge_lineages = layout(items, hidden)
+        body_rows_by_key: dict[str, tuple[tuple[str, str], ...]] = {
+            key: self.card_body_rows(item, statuses.get(key))
+            for key, item in by_id.items()
+            if key is not None
+        }
+        positions, edges, heights, _, _, edge_lineages = layout(
+            items,
+            hidden,
+            body_row_counts={key: len(rows) for key, rows in body_rows_by_key.items()},
+        )
 
         incoming: dict[str, list[object]] = defaultdict(list)
         for source, target in edges:
@@ -282,14 +298,11 @@ class ExplorationGraph(ScrollView):
             for index, source in enumerate(ordered):
                 source_channels[source_x, source] = (start_lane + index) % usable_channels
 
-        self.edge_h_cells = {}
-        self.edge_v_cells = {}
+        self.edge_bits = {}
         self.junction_cells = set()
         self.bridge_cells = {}
-        self.merge_cells = set()
         self.cell_lineages = defaultdict(set)
-        self.cell_h_lineages = defaultdict(set)
-        self.cell_v_lineages = defaultdict(set)
+        self.cell_bit_lineages = defaultdict(set)
         self.node_wire_rows = defaultdict(set)
         self.edge_arrows = set()
         self.node_boxes = {}
@@ -355,23 +368,18 @@ class ExplorationGraph(ScrollView):
                 pairs = edge_lineages.get((source, target), set())
                 merged_pairs.update(pairs)
                 self.draw_routed_edge((start_x, start_y), (merge_x - 1, attach_y), mid_x, pairs)
-                self.add_h_mask(merge_x, attach_y, LINE_LEFT, pairs)
+                self.add_edge_bits(merge_x, attach_y, LINE_LEFT, pairs)
                 self.junction_cells.add((merge_x, attach_y))
-                self.merge_cells.add((merge_x, attach_y))
                 if attach_y != center_y:
                     step = 1 if center_y > attach_y else -1
                     out_bit = LINE_DOWN if step > 0 else LINE_UP
                     in_bit = LINE_UP if step > 0 else LINE_DOWN
                     for y in range(attach_y, center_y, step):
-                        self.add_v_mask(merge_x, y, out_bit, pairs)
-                        self.add_v_mask(merge_x, y + step, in_bit, pairs)
-                        self.merge_cells.add((merge_x, y))
-                        self.merge_cells.add((merge_x, y + step))
-            self.add_h_mask(merge_x, center_y, LINE_RIGHT, merged_pairs)
+                        self.add_edge_bits(merge_x, y, out_bit, pairs)
+                        self.add_edge_bits(merge_x, y + step, in_bit, pairs)
+                self.add_edge_bits(merge_x, center_y, LINE_RIGHT, pairs)
             self.junction_cells.add((merge_x, center_y))
-            self.merge_cells.add((merge_x, center_y))
             self.edge_arrows.add((arrow_x, center_y))
-            self.merge_cells.add((arrow_x, center_y))
             self.record_cell_lineages(arrow_x, center_y, merged_pairs)
 
         # Stage 3: Build exploration node cards and register active animation targets.
@@ -394,8 +402,11 @@ class ExplorationGraph(ScrollView):
             )
             muted = status == "retired"
             glyph = STATUS_GLYPHS.get(status, "◦") if status is not None else "◦"
-            lineage_tag, lineage_style = self.lineage_badge(key)
-            footer_text, footer_style = self.card_footer(item, status)
+            status_label = format_status_with_duration(self.app.tr(subtitle), item, status)
+            lineage_tag, lineage_style = self.lineage_badge(
+                key, item, status_label=status_label, glyph=glyph
+            )
+            body_rows = body_rows_by_key.get(key) or self.card_body_rows(item, status)
             card = RenderedCard(
                 node=item,
                 x=x,
@@ -406,12 +417,11 @@ class ExplorationGraph(ScrollView):
                 muted=muted,
                 id_prefix=f"#{key}",
                 title=item.name if item else "",
-                status_label=self.app.tr(subtitle),
+                status_label=status_label,
                 status_glyph=glyph,
                 lineage_tag=lineage_tag,
                 lineage_style=lineage_style,
-                footer_text=footer_text,
-                footer_style=footer_style,
+                body_rows=body_rows,
                 working=working,
             )
             self.cards.append(card)
@@ -448,8 +458,7 @@ class ExplorationGraph(ScrollView):
                     status_glyph="✓",
                     lineage_tag=self.app.tr("Published"),
                     lineage_style="dim",
-                    footer_text="",
-                    footer_style="",
+                    body_rows=(),
                     working=False,
                 )
                 self.cards.append(card)
@@ -614,30 +623,19 @@ class ExplorationGraph(ScrollView):
             self.node_wire_rows[parent_id].add(y)
             self.node_wire_rows[child_id].add(y)
 
-    def add_h_mask(
+    def add_edge_bits(
         self,
         x: int,
         y: int,
         mask: int,
         pairs: set[tuple[str, str]],
     ) -> None:
-        """Add horizontal box-drawing bits (`LINE_LEFT`/`LINE_RIGHT`) and lineage metadata at `(x, y)`."""
-        self.edge_h_cells[x, y] = self.edge_h_cells.get((x, y), 0) | mask
+        """Record directional box-drawing bits (`LINE_LEFT`/`RIGHT`/`UP`/`DOWN`) and per-bit lineages."""
+        self.edge_bits[x, y] = self.edge_bits.get((x, y), 0) | mask
         if pairs:
-            self.cell_h_lineages[x, y].update(pairs)
-            self.record_cell_lineages(x, y, pairs)
-
-    def add_v_mask(
-        self,
-        x: int,
-        y: int,
-        mask: int,
-        pairs: set[tuple[str, str]],
-    ) -> None:
-        """Add vertical box-drawing bits (`LINE_UP`/`LINE_DOWN`) and lineage metadata at `(x, y)`."""
-        self.edge_v_cells[x, y] = self.edge_v_cells.get((x, y), 0) | mask
-        if pairs:
-            self.cell_v_lineages[x, y].update(pairs)
+            for bit in (LINE_LEFT, LINE_RIGHT, LINE_UP, LINE_DOWN):
+                if mask & bit:
+                    self.cell_bit_lineages[x, y, bit].update(pairs)
             self.record_cell_lineages(x, y, pairs)
 
     def draw_skip_level_bridge(
@@ -675,33 +673,30 @@ class ExplorationGraph(ScrollView):
             return
         if y0 == y1:
             for x in range(x0, x1 + 1):
-                self.add_h_mask(x, y0, LINE_LEFT | LINE_RIGHT, pairs)
+                self.add_edge_bits(x, y0, LINE_LEFT | LINE_RIGHT, pairs)
             return
         pivot_x = max(x0, min(x1, mid_x))
-        self.add_h_mask(x0, y0, LINE_LEFT, pairs)
+        self.add_edge_bits(x0, y0, LINE_LEFT, pairs)
         for x in range(x0, pivot_x):
-            self.add_h_mask(x, y0, LINE_RIGHT, pairs)
-            self.add_h_mask(x + 1, y0, LINE_LEFT, pairs)
+            self.add_edge_bits(x, y0, LINE_RIGHT, pairs)
+            self.add_edge_bits(x + 1, y0, LINE_LEFT, pairs)
         self.junction_cells.add((pivot_x, y0))
         step = 1 if y1 > y0 else -1
         out_bit = LINE_DOWN if step > 0 else LINE_UP
         in_bit = LINE_UP if step > 0 else LINE_DOWN
         for y in range(y0, y1, step):
-            self.add_v_mask(pivot_x, y, out_bit, pairs)
-            self.add_v_mask(pivot_x, y + step, in_bit, pairs)
+            self.add_edge_bits(pivot_x, y, out_bit, pairs)
+            self.add_edge_bits(pivot_x, y + step, in_bit, pairs)
         self.junction_cells.add((pivot_x, y1))
         for x in range(pivot_x, x1):
-            self.add_h_mask(x, y1, LINE_RIGHT, pairs)
-            self.add_h_mask(x + 1, y1, LINE_LEFT, pairs)
-        self.add_h_mask(x1, y1, LINE_RIGHT, pairs)
+            self.add_edge_bits(x, y1, LINE_RIGHT, pairs)
+            self.add_edge_bits(x + 1, y1, LINE_LEFT, pairs)
+        self.add_edge_bits(x1, y1, LINE_RIGHT, pairs)
 
     def lineage_style_for(
         self,
         pairs: set[tuple[str, str]] | None,
         selected_id: str | None,
-        *,
-        is_merge: bool = False,
-        is_bridge: bool = False,
     ) -> str:
         """Return semantic wire style: bold blue for incoming parents, sky for outgoing children."""
         if selected_id and pairs:
@@ -709,10 +704,6 @@ class ExplorationGraph(ScrollView):
                 return f"bold {COLOR_BLUE}"
             if any(parent == selected_id for parent, _ in pairs):
                 return COLOR_SKY
-        if is_merge:
-            return COLOR_LAVENDER
-        if is_bridge:
-            return EDGE_STYLE
         return EDGE_STYLE
 
     def resolve_edge_cell(
@@ -721,39 +712,40 @@ class ExplorationGraph(ScrollView):
         y: int,
         selected_id: str | None,
     ) -> tuple[str, str | None]:
-        """Resolve `(glyph, style)` for canvas cell `(x, y)` outside node cards."""
-        is_merge = (x, y) in self.merge_cells
+        """Resolve `(glyph, style)` for canvas cell `(x, y)` using directional bit-level selection."""
         if (x, y) in self.edge_arrows:
             return (
                 ARROWHEAD,
-                self.lineage_style_for(
-                    self.cell_lineages.get((x, y)), selected_id, is_merge=is_merge
-                ),
+                self.lineage_style_for(self.cell_lineages.get((x, y)), selected_id),
             )
         if (bridge_ch := self.bridge_cells.get((x, y))) is not None:
             return (
                 bridge_ch,
-                self.lineage_style_for(
-                    self.cell_lineages.get((x, y)), selected_id, is_bridge=True
-                ),
+                self.lineage_style_for(self.cell_lineages.get((x, y)), selected_id),
             )
-        h_mask = self.edge_h_cells.get((x, y), 0)
-        v_mask = self.edge_v_cells.get((x, y), 0)
-        mask = h_mask | v_mask
-        if not mask:
+        total_mask = self.edge_bits.get((x, y), 0)
+        if not total_mask:
             return (" ", None)
-        if h_mask and v_mask and (x, y) not in self.junction_cells:
-            h_style = self.lineage_style_for(self.cell_h_lineages.get((x, y)), selected_id)
-            v_style = self.lineage_style_for(self.cell_v_lineages.get((x, y)), selected_id)
-            if h_style != EDGE_STYLE and v_style == EDGE_STYLE:
-                return (BOX_LINE_GLYPHS.get(h_mask, "─"), h_style)
-            if v_style != EDGE_STYLE and h_style == EDGE_STYLE:
-                return (BOX_LINE_GLYPHS.get(v_mask, "│"), v_style)
-            return (BRIDGE_CROSS_GLYPH, h_style if h_style != EDGE_STYLE else EDGE_STYLE)
-        return (
-            BOX_LINE_GLYPHS.get(mask, " "),
-            self.lineage_style_for(self.cell_lineages.get((x, y)), selected_id, is_merge=is_merge),
-        )
+        if selected_id:
+            in_mask = 0
+            out_mask = 0
+            for bit in (LINE_LEFT, LINE_RIGHT, LINE_UP, LINE_DOWN):
+                bit_pairs = self.cell_bit_lineages.get((x, y, bit))
+                if not bit_pairs:
+                    continue
+                if any(child == selected_id for _, child in bit_pairs):
+                    in_mask |= bit
+                if any(parent == selected_id for parent, _ in bit_pairs):
+                    out_mask |= bit
+            if in_mask:
+                return (BOX_LINE_GLYPHS.get(in_mask, "─"), f"bold {COLOR_BLUE}")
+            if out_mask:
+                return (BOX_LINE_GLYPHS.get(out_mask, "─"), COLOR_SKY)
+        has_h = bool(total_mask & (LINE_LEFT | LINE_RIGHT))
+        has_v = bool(total_mask & (LINE_UP | LINE_DOWN))
+        if has_h and has_v and (x, y) not in self.junction_cells:
+            return (BRIDGE_CROSS_GLYPH, EDGE_STYLE)
+        return (BOX_LINE_GLYPHS.get(total_mask, " "), EDGE_STYLE)
 
     def build_canvas_row(self, y: int) -> Text:
         """Compose horizontal canvas row `y`, coalescing adjacent edge/space runs to minimize Spans."""
@@ -811,20 +803,50 @@ class ExplorationGraph(ScrollView):
             self.virtual_size = Size(self.canvas_width, self.canvas_height)
         self.refresh()
 
-    def lineage_badge(self, key: str) -> tuple[str, str]:
-        """Return `(badge_text, style)` showing `Baseline` on `#0` without repeating parent arrows."""
+    def lineage_badge(
+        self,
+        key: str,
+        item: ExplorationItem | None,
+        *,
+        status_label: str = "",
+        glyph: str = "",
+    ) -> tuple[str, str]:
+        """Return `(badge_text, style)` showing `Baseline` on `#0` or parent `#ID`s on child nodes."""
         if key == BASELINE_ID:
             return (self.app.tr("Baseline"), "dim")
-        return ("", "dim")
+        if item is None or not item.parent_exploration_ids:
+            return ("", "dim")
+        left_cells = Text(f"{glyph} {status_label}".strip(), no_wrap=True).cell_len
+        max_cells = max(10, INNER_WIDTH - min(left_cells, 16) - 2)
+        return (
+            format_parent_lineage_tag(
+                item.parent_exploration_ids,
+                max_cells=max_cells,
+                language=self.app.language,
+            ),
+            "dim",
+        )
 
     def card_footer(
         self,
         item: ExplorationItem | None,
         status: DisplayStatus | None,
     ) -> tuple[str, str]:
-        """Return `(footer_text, style)` for row 3 showing quantitative metrics or concise stage state."""
-        if item is None:
+        """Return a 1-line summary `(text, style)` joining `card_body_rows` for overview fallbacks."""
+        rows = self.card_body_rows(item, status)
+        if not rows:
             return ("", "dim")
+        joined = " · ".join(text for text, _ in rows if text)
+        return (joined, rows[0][1])
+
+    def card_body_rows(
+        self,
+        item: ExplorationItem | None,
+        status: DisplayStatus | None,
+    ) -> tuple[tuple[str, str], ...]:
+        """Return `1..3` `(row_text, style)` lines with one independent metric per line."""
+        if item is None:
+            return (("", "dim"),)
 
         valid_measured = [
             m for m in item.measurements if m.status == "valid" and m.value is not None
@@ -833,81 +855,102 @@ class ExplorationGraph(ScrollView):
             m for m in item.measurements if m.status == "reference" and m.value is not None
         ]
         failed_count = sum(1 for m in item.measurements if m.status == "failed")
-
-        if item.exploration_id != BASELINE_ID and valid_measured:
-            scored: list[tuple[float, ExperimentMetricResult]] = []
-            for measurement in valid_measured:
-                gain = improvement_percent(
-                    measurement, self.app.baselines.get(comparison_key(measurement))
-                )
-                if gain is not None:
-                    scored.append((gain, measurement))
-            if scored:
-                best_gain, best_metric = max(scored, key=lambda pair: pair[0])
-                value_str = format_card_metric(best_metric.value, best_metric.unit)
-                if best_gain > 0.05:
-                    arrow, style = "↑ ", f"bold {COLOR_GREEN}"
-                elif best_gain < -0.05:
-                    arrow, style = "↓ ", COLOR_ROSE
-                else:
-                    arrow, style = "", "dim"
-                return (
-                    self.app.tr("{arrow}{gain:+.1f}% · {value}").format(
-                        arrow=arrow, gain=best_gain, value=value_str
-                    ),
-                    style,
-                )
+        multi_condition = self.has_multiple_conditions(item)
+        language = self.app.language
+        is_baseline = item.exploration_id == BASELINE_ID
 
         if valid_measured:
-            lead = select_lead_measurement(valid_measured)
-            value_str = format_card_metric(lead.value, lead.unit)
-            if len(valid_measured) == 1:
-                return (f"{value_str} · {lead.condition}", COLOR_SKY)
-            return (
-                self.app.tr("{value} · {count} metrics").format(
-                    value=value_str, count=len(valid_measured)
-                ),
-                COLOR_SKY,
+            chosen = select_card_measurements(
+                valid_measured,
+                self.app.baselines,
+                is_baseline=is_baseline,
             )
+            rows: list[tuple[str, str]] = []
+            for measurement in chosen:
+                gain = (
+                    None
+                    if is_baseline
+                    else improvement_percent(
+                        measurement, self.app.baselines.get(comparison_key(measurement))
+                    )
+                )
+                if gain is not None:
+                    text, style = format_scored_metric_row(
+                        measurement,
+                        gain,
+                        multi_condition=multi_condition,
+                        language=language,
+                    )
+                    rows.append((text, style))
+                else:
+                    rows.append(
+                        (
+                            format_unscored_card_footer(
+                                measurement,
+                                total_count=1,
+                                multi_condition=multi_condition,
+                                language=language,
+                            ),
+                            COLOR_SKY,
+                        )
+                    )
+            return tuple(rows)
 
         if reference_measured:
-            lead = select_lead_measurement(reference_measured)
-            value_str = format_card_metric(lead.value, lead.unit)
-            return (self.app.tr("{value} (ref)").format(value=value_str), COLOR_SKY)
+            chosen_ref = select_card_measurements(
+                reference_measured,
+                {},
+                is_baseline=True,
+                max_rows=2,
+            )
+            ref_label = self.app.tr("(ref)")
+            return tuple(
+                (
+                    format_reference_card_footer(
+                        measurement,
+                        ref_label=ref_label,
+                        multi_condition=multi_condition,
+                        language=language,
+                    ),
+                    COLOR_SKY,
+                )
+                for measurement in chosen_ref
+            )
 
         if failed_count:
             if status in ("pending_confirmation", "approved", "exploring"):
-                return (self.app.tr("Revising for retry"), COLOR_BLUE)
-            if item.exploration_id == BASELINE_ID and status == "mature":
-                return (
-                    self.app.tr("Default config OOM (see child control)"),
-                    COLOR_AMBER,
-                )
+                return ((self.app.tr("Revising for retry"), COLOR_BLUE),)
+            if is_baseline and status == "mature":
+                return ((self.app.tr("Default config OOM (see child control)"), COLOR_AMBER),)
             template = (
                 "Baseline failed ({count})"
-                if item.exploration_id == BASELINE_ID
+                if is_baseline
                 else "Evaluation failed ({count})"
             )
-            return (self.app.tr(template).format(count=failed_count), COLOR_ROSE)
+            return ((self.app.tr(template).format(count=failed_count), COLOR_ROSE),)
 
         if item.branch_stop_reason:
-            return (self.app.tr("Stopped"), "dim")
+            return ((self.app.tr("Stopped"), "dim"),)
         if status == "experimenting" and item.estimated_seconds:
             return (
-                self.app.tr("Running · est. {duration}").format(
-                    duration=format_seconds(item.estimated_seconds)
+                (
+                    self.app.tr("Running · est. {duration}").format(
+                        duration=format_compact_duration(item.estimated_seconds)
+                    ),
+                    COLOR_SKY,
                 ),
-                COLOR_SKY,
             )
         if status in ("approved", "exploring") and item.prior_stage_durations:
             return (
-                self.app.tr("Stage {stage} · implementing").format(
-                    stage=len(item.prior_stage_durations)
+                (
+                    self.app.tr("Stage {stage} · implementing").format(
+                        stage=len(item.prior_stage_durations)
+                    ),
+                    COLOR_BLUE,
                 ),
-                COLOR_BLUE,
             )
-        if item.exploration_id == BASELINE_ID and status == "mature":
-            return (self.app.tr("Verified & adopted"), "dim")
+        if is_baseline and status == "mature":
+            return ((self.app.tr("Verified & adopted"), "dim"),)
         stage_defaults: dict[DisplayStatus, str] = {
             "pending_confirmation": "Awaiting direction review",
             "approved": "Implementing & exploring",
@@ -920,7 +963,20 @@ class ExplorationGraph(ScrollView):
             "blocked": "Blocked",
         }
         default_label = stage_defaults.get(status, "") if status is not None else ""
-        return (self.app.tr(default_label) if default_label else "", "dim")
+        return ((self.app.tr(default_label) if default_label else "", "dim"),)
+
+    def has_multiple_conditions(self, item: ExplorationItem) -> bool:
+        """Return whether baselines or `item` span multiple distinct benchmark conditions."""
+        conditions = {
+            compact_condition_label(key[0]) for key in self.app.baselines if key[0].strip()
+        }
+        conditions.update(
+            compact_condition_label(m.condition)
+            for m in item.measurements
+            if m.condition.strip()
+        )
+        conditions.discard("")
+        return len(conditions) > 1
 
     def action_move_node(self, direction: str) -> None:
         """Select and scroll to the nearest exploration or Watchdog card in `direction`."""
@@ -937,9 +993,12 @@ class ExplorationGraph(ScrollView):
         if current is None:
             target = next(iter(self.node_regions))
         else:
+            cur_cx = current.x + current.width // 2
+            cur_cy = node_midpoint(current.y, current.height)
             choices = []
             for region in self.node_regions:
-                dx, dy = region.x - current.x, region.y - current.y
+                dx = (region.x + region.width // 2) - cur_cx
+                dy = node_midpoint(region.y, region.height) - cur_cy
                 forward, side = {
                     "right": (dx, dy),
                     "left": (-dx, dy),
@@ -947,10 +1006,10 @@ class ExplorationGraph(ScrollView):
                     "up": (-dy, dx),
                 }[direction]
                 if forward > 0:
-                    choices.append((forward + abs(side), abs(side), region))
+                    choices.append((forward + abs(side), abs(side), region.y, region.x, region))
             if not choices:
                 return
-            target = min(choices, key=lambda choice: choice[:2])[2]
+            target = min(choices, key=lambda choice: choice[:4])[4]
         self.scroll_to_region(target, animate=False)
         self.post_message(self.Selected(self.node_regions[target]))
 
@@ -978,27 +1037,468 @@ def nodes_equal(left: GraphNode | None, right: GraphNode | None) -> bool:
     return left == right
 
 
+TRIVIAL_CONDITIONS: frozenset[str] = frozenset({"", "default", "overall", "all", "main"})
+STAT_TOKENS: frozenset[str] = frozenset(
+    {"p50", "p90", "p95", "p99", "p999", "avg", "mean", "median", "min", "max"}
+)
+QUANTILE_TOKENS: frozenset[str] = frozenset({"p50", "p90", "p95", "p99", "p999"})
+FALLBACK_WORD_ABBREVIATIONS: dict[str, str] = {
+    "accuracy": "acc",
+    "average": "avg",
+    "bandwidth": "bw",
+    "duration": "time",
+    "generation": "gen",
+    "input": "in",
+    "interactivity": "inter",
+    "kernel": "kern",
+    "latency": "lat",
+    "length": "len",
+    "mean": "avg",
+    "memory": "mem",
+    "milliseconds": "ms",
+    "output": "out",
+    "percent": "pct",
+    "percentage": "pct",
+    "request": "req",
+    "requests": "req",
+    "seconds": "s",
+    "throughput": "tput",
+    "token": "tok",
+    "tokens": "tok",
+}
+FILLER_METRIC_WORDS: frozenset[str] = frozenset(
+    {"at", "by", "for", "full", "in", "of", "per", "response", "the", "to"}
+)
+
+
+def is_throughput_metric(metric: str) -> bool:
+    """Return whether `metric` measures primary throughput (`throughput`, `tps`, `qps`, `吞吐`)."""
+    lowered = metric.lower()
+    return "throughput" in lowered or "吞吐" in lowered or "tps" in lowered or "qps" in lowered
+
+
 def select_lead_measurement(
     measurements: Sequence[ExperimentMetricResult],
 ) -> ExperimentMetricResult:
-    """Pick the primary headline measurement (preferring throughput metrics under higher concurrency)."""
-    for candidate in reversed(measurements):
-        lowered = candidate.metric.lower()
-        if "throughput" in lowered or "吞吐" in lowered or "tps" in lowered:
+    """Pick the primary headline measurement within a condition (preferring throughput metrics)."""
+    for candidate in measurements:
+        if is_throughput_metric(candidate.metric):
             return candidate
     return measurements[0]
 
 
-def format_card_metric(value: float | None, unit: str) -> str:
-    """Format `(value, unit)` compactly (`1250 tok/s`, `28.4 us`) for 28-column node cards."""
+def select_card_measurements(
+    measurements: Sequence[ExperimentMetricResult],
+    baselines: Mapping[ComparisonKey, MeasuredBaseline],
+    *,
+    is_baseline: bool,
+    max_rows: int = MAX_CARD_METRIC_ROWS,
+) -> list[ExperimentMetricResult]:
+    """Select `1..max_rows` independent metrics (one per condition when multi-condition, throughput-aligned)."""
+    if not measurements:
+        return []
+    by_condition: dict[str, list[ExperimentMetricResult]] = defaultdict(list)
+    for m in measurements:
+        cond_key = compact_condition_label(m.condition) or m.condition
+        by_condition[cond_key].append(m)
+
+    if len(by_condition) >= 2:
+        chosen: list[ExperimentMetricResult] = []
+        for cond_ms in list(by_condition.values())[:max_rows]:
+            if is_baseline or not baselines:
+                chosen.append(select_lead_measurement(cond_ms))
+                continue
+            scored = [
+                (gain, m)
+                for m in cond_ms
+                if (gain := improvement_percent(m, baselines.get(comparison_key(m)))) is not None
+            ]
+            if not scored:
+                chosen.append(select_lead_measurement(cond_ms))
+                continue
+            tput_scored = [
+                pair for pair in scored if is_throughput_metric(pair[1].metric) and abs(pair[0]) >= 0.5
+            ]
+            if tput_scored:
+                chosen.append(max(tput_scored, key=lambda pair: pair[0])[1])
+            else:
+                chosen.append(max(scored, key=lambda pair: pair[0])[1])
+        return chosen
+
+    only_group = next(iter(by_condition.values()))
+    if is_baseline or not baselines or len(only_group) == 1:
+        lead = select_lead_measurement(only_group)
+        extras = [
+            m
+            for m in only_group
+            if m is not lead and "interactivity" not in m.metric.lower()
+        ]
+        return [lead, *extras[: max_rows - 1]]
+
+    scored_single = [
+        (gain, m)
+        for m in only_group
+        if (gain := improvement_percent(m, baselines.get(comparison_key(m)))) is not None
+    ]
+    if not scored_single:
+        return [select_lead_measurement(only_group)]
+    tput_single = [pair for pair in scored_single if is_throughput_metric(pair[1].metric)]
+    ordered: list[ExperimentMetricResult] = []
+    if tput_single:
+        ordered.append(max(tput_single, key=lambda pair: pair[0])[1])
+    rest = sorted(
+        (
+            pair
+            for pair in scored_single
+            if pair[1] not in ordered and "interactivity" not in pair[1].metric.lower()
+        ),
+        key=lambda pair: pair[0],
+        reverse=True,
+    )
+    for _, m in rest:
+        if len(ordered) >= max_rows:
+            break
+        ordered.append(m)
+    if not ordered:
+        ordered.append(max(scored_single, key=lambda pair: pair[0])[1])
+    return ordered
+
+
+def count_default_body_rows(item: ExplorationItem | None) -> int:
+    """Estimate the number of metric/stage rows for `item` when `layout()` runs standalone."""
+    if item is None:
+        return 1
+    valid = [m for m in item.measurements if m.status == "valid" and m.value is not None]
+    if valid:
+        return len(select_card_measurements(valid, {}, is_baseline=True))
+    ref = [m for m in item.measurements if m.status == "reference" and m.value is not None]
+    if ref:
+        return len(select_card_measurements(ref, {}, is_baseline=True, max_rows=2))
+    return 1
+
+
+def format_compact_duration(seconds: int) -> str:
+    """Format duration seconds compactly (`42s`, `7m20s`, `23m`, `1h12m`) for card headers."""
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    if total < 600:
+        mins, secs = divmod(total, 60)
+        return f"{mins}m{secs:02d}s" if secs else f"{mins}m"
+    if total < 3600:
+        return f"{round(total / 60)}m"
+    hours, rem = divmod(round(total / 60), 60)
+    return f"{hours}h{rem:02d}m" if rem else f"{hours}h"
+
+
+def format_status_with_duration(
+    status_label: str,
+    item: ExplorationItem | None,
+    status: DisplayStatus | None,
+) -> str:
+    """Append total node experiment duration (`· 23m` or `· ~5m`) onto `status_label` when recorded."""
+    if item is None:
+        return status_label
+    completed = sum(s for s in item.prior_stage_durations if s > 0) + (
+        item.experiment_duration_seconds or 0
+    )
+    if completed > 0:
+        return f"{status_label} · {format_compact_duration(completed)}"
+    if status == "experimenting" and item.estimated_seconds:
+        return f"{status_label} · ~{format_compact_duration(item.estimated_seconds)}"
+    return status_label
+
+
+def format_parent_lineage_tag(
+    parent_ids: Sequence[str],
+    *,
+    max_cells: int,
+    language: UiLanguage,
+) -> str:
+    """Format parent `#ID`s (`父 #1, #3, #7` / `from #1, #3, #7`) without chopping any ID."""
+    refs = [f"#{pid}" for pid in parent_ids if pid]
+    if not refs:
+        return ""
+    prefix = "父 " if language == "zh" else "from "
+    spaced = prefix + ", ".join(refs)
+    if Text(spaced, no_wrap=True).cell_len <= max_cells:
+        return spaced
+    compact = prefix + ",".join(refs)
+    if Text(compact, no_wrap=True).cell_len <= max_cells:
+        return compact
+    for count in range(len(refs) - 1, 0, -1):
+        truncated = f"{prefix}{','.join(refs[:count])} +{len(refs) - count}"
+        if Text(truncated, no_wrap=True).cell_len <= max_cells:
+            return truncated
+    return f"{prefix}{refs[0]}" + (f" +{len(refs) - 1}" if len(refs) > 1 else "")
+
+
+def compact_condition_label(condition: str) -> str:
+    """Extract a concise condition tag (`C=16`, `c32`, `bs=4`) for compact node card footers."""
+    cleaned = re.sub(r"\s*[（(][^（）()]*[)）]", "", condition).strip()
+    if cleaned.lower() in TRIVIAL_CONDITIONS:
+        return ""
+    if Text(cleaned).cell_len <= 6 and " " not in cleaned:
+        return cleaned
+    if kv_match := re.search(r"(?<![A-Za-z0-9])([A-Za-z]{1,4}=\d+)(?![A-Za-z0-9])", cleaned):
+        return kv_match.group(1)
+    if tag_match := re.search(
+        r"(?:^|[-_\s])((?:c|bs|tp|dp|ep|pp|b|n|k)\d+)(?:$|[-_\s])",
+        cleaned,
+        flags=re.IGNORECASE,
+    ):
+        return tag_match.group(1)
+    first_segment = re.split(r"[-_\s/]+", cleaned)[0]
+    fitted = Text(first_segment or cleaned, no_wrap=True)
+    if fitted.cell_len > 6:
+        fitted.truncate(6, overflow="ellipsis")
+    return fitted.plain
+
+
+def abbreviate_metric_name(metric: str, language: UiLanguage) -> str:
+    """Abbreviate `metric` into an unambiguous `<= 9`-cell token (`P95交互`, `输出吞吐`, `p99_lat`)."""
+    cleaned = re.sub(r"\s*[（(][^（）()]*[)）]", "", metric).strip()
+    if not cleaned:
+        return ""
+    if any("\u4e00" <= ch <= "\u9fff" for ch in cleaned):
+        cjk = Text("".join(cleaned.split()), no_wrap=True)
+        if cjk.cell_len > 8:
+            cjk.truncate(8, overflow="ellipsis")
+        return cjk.plain
+
+    raw_tokens = [tok for tok in re.split(r"[_/\-\s]+", cleaned) if tok]
+    lower_tokens = [tok.lower() for tok in raw_tokens]
+    if len(lower_tokens) == 3 and lower_tokens[:2] == ["pass", "at"]:
+        return f"pass@{raw_tokens[2]}"
+
+    stat: str | None = None
+    stat_was_prefix = False
+    stem_tokens = lower_tokens
+    if len(stem_tokens) >= 2 and stem_tokens[0] in STAT_TOKENS:
+        stat = stem_tokens[0]
+        stat_was_prefix = True
+        stem_tokens = stem_tokens[1:]
+    elif len(stem_tokens) >= 2 and stem_tokens[-1] in STAT_TOKENS:
+        stat = stem_tokens[-1]
+        stem_tokens = stem_tokens[:-1]
+
+    stem_set = set(stem_tokens)
+    zh_stem: str | None = None
+    en_stem: str | None = None
+
+    if "qps" in stem_set:
+        zh_stem, en_stem = "QPS", "qps"
+    elif "throughput" in stem_set or "tps" in stem_set:
+        if stem_set & {"request", "requests", "req"}:
+            zh_stem, en_stem = "请求吞吐", "req_tput"
+        elif stem_set & {"total", "tot"}:
+            zh_stem, en_stem = "总吞吐", "tot_tput"
+        elif stem_set & {"prompt", "prefill", "input", "in"}:
+            zh_stem, en_stem = "预填吞吐", "in_tput"
+        elif stem_set & {"output", "out", "generation", "gen", "decode"}:
+            zh_stem, en_stem = "输出吞吐", "out_tput"
+        else:
+            zh_stem, en_stem = "吞吐", "tput"
+    elif "interactivity" in stem_set:
+        zh_stem, en_stem = "交互", ("inter" if stat else "interact")
+    elif stem_tokens == ["ttft"] or stem_tokens == ["time", "to", "first", "token"]:
+        zh_stem, en_stem = "TTFT", "ttft"
+    elif stem_tokens == ["itl"] or stem_tokens == ["inter", "token", "latency"]:
+        zh_stem, en_stem = "ITL", "itl"
+    elif stem_tokens == ["tpot"] or stem_tokens == ["time", "per", "output", "token"]:
+        zh_stem, en_stem = "TPOT", "tpot"
+    elif "latency" in stem_set or "lat" in stem_set:
+        if "kernel" in stem_set and stat is None:
+            zh_stem, en_stem = "内核延迟", "kern_lat"
+        elif "e2e" in stem_set and stat is None:
+            zh_stem, en_stem = "总延迟", "e2e_lat"
+        else:
+            zh_stem, en_stem = "延迟", "lat"
+    elif stem_set & {"bandwidth", "bw"}:
+        has_mem = bool(stem_set & {"memory", "mem", "hbm"})
+        zh_stem, en_stem = "带宽", ("mem_bw" if has_mem else "bw")
+    elif stem_set & {"memory", "vram", "rss"}:
+        zh_stem = "显存" if (stem_set & {"vram", "gpu", "hbm"}) else "内存"
+        en_stem = "mem"
+    elif stem_set & {"accuracy", "acc"}:
+        zh_stem, en_stem = "准确率", "acc"
+    elif "speedup" in stem_set:
+        zh_stem, en_stem = "加速比", "speedup"
+    elif stem_tokens in (["runtime"], ["duration"], ["elapsed"], ["wall", "time"], ["time"]):
+        zh_stem, en_stem = "耗时", "time"
+
+    if zh_stem is not None and en_stem is not None:
+        if language == "zh":
+            return combine_zh_metric_stat(zh_stem, stat)
+        return combine_en_metric_stat(en_stem, stat, stat_was_prefix=stat_was_prefix)
+
+    joined = "_".join(raw_tokens)
+    if len(joined) <= 9:
+        return joined
+    shortened = [
+        FALLBACK_WORD_ABBREVIATIONS.get(tok, tok)
+        for tok in lower_tokens
+        if tok not in FILLER_METRIC_WORDS
+    ]
+    candidate = "_".join(shortened or lower_tokens)
+    if len(candidate) <= 10:
+        return candidate
+    return candidate[:9] + "…"
+
+
+def combine_zh_metric_stat(stem: str, stat: str | None) -> str:
+    """Attach a quantile (`P95`) or summary (`均`) qualifier onto a Chinese or acronym `stem`."""
+    if stat is None:
+        return stem
+    has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in stem)
+    short_cjk = stem[-2:] if has_cjk and len(stem) > 2 else stem
+    if stat in QUANTILE_TOKENS:
+        q = stat.upper()
+        return f"{q}{short_cjk}" if has_cjk else f"{q}·{stem}"
+    if stat in ("avg", "mean"):
+        if has_cjk and len(stem) > 2:
+            return stem
+        return f"{stem}均"
+    prefix = {"median": "中位", "max": "峰值", "min": "最低"}.get(stat, stat.upper())
+    return f"{prefix}{short_cjk}" if has_cjk else f"{prefix}·{stem}"
+
+
+def combine_en_metric_stat(stem: str, stat: str | None, *, stat_was_prefix: bool) -> str:
+    """Attach a quantile or summary `stat` onto an English `stem` (`p95_inter`, `ttft_avg`)."""
+    if stat is None:
+        return stem
+    norm_stat = {"mean": "avg", "median": "p50"}.get(stat, stat)
+    if stat_was_prefix and norm_stat in QUANTILE_TOKENS:
+        return f"{norm_stat}_{stem}"
+    return f"{stem}_{norm_stat}"
+
+
+def format_card_metric(value: float | None, unit: str, *, sig_figs: int = 4) -> str:
+    """Format `(value, unit)` compactly (`1250 tok/s`, `28.4 us`) for node card footers."""
     if value is None:
         return "—"
-    compact_unit = unit.strip().replace("tokens/s", "tok/s").replace("token/s", "tok/s")
-    if abs(value) >= 100 and value == round(value):
+    compact_unit = compact_metric_unit(unit)
+    if abs(value) >= 100 and (sig_figs <= 3 or value == round(value)):
         num = f"{round(value)}"
     else:
-        num = f"{value:.4g}"
+        num = f"{value:.{sig_figs}g}"
     return f"{num} {compact_unit}" if compact_unit else num
+
+
+def format_metric_tag(
+    measurement: ExperimentMetricResult,
+    *,
+    multi_condition: bool,
+    language: UiLanguage,
+) -> tuple[str, str]:
+    """Return `(full_tag, metric_only)` combining compact condition (when needed) and short metric."""
+    short_metric = abbreviate_metric_name(measurement.metric, language)
+    cond = compact_condition_label(measurement.condition) if multi_condition else ""
+    full_tag = f"{cond} {short_metric}".strip() if cond else short_metric
+    return full_tag, short_metric
+
+
+def fit_card_candidates(candidates: Sequence[str]) -> str:
+    """Return the first candidate fitting within `INNER_WIDTH` cells without mid-unit truncation."""
+    for candidate in candidates:
+        if Text(candidate, no_wrap=True).cell_len <= INNER_WIDTH:
+            return candidate
+    return candidates[-1]
+
+
+def format_scored_metric_row(
+    measurement: ExperimentMetricResult,
+    gain: float,
+    *,
+    multi_condition: bool,
+    language: UiLanguage,
+) -> tuple[str, str]:
+    """Build `<cond> <metric> <value unit> (<change>)` with value first and parenthesized change."""
+    if gain > 0.05:
+        style = f"bold {COLOR_GREEN}"
+        if measurement.direction == "lower":
+            change = f"(↓{format_improvement_percent(abs(gain)).lstrip('+')})"
+        else:
+            change = f"({format_improvement_percent(gain)})"
+    elif gain < -0.05:
+        style = COLOR_ROSE
+        if measurement.direction == "lower":
+            change = f"(↑{format_improvement_percent(abs(gain)).lstrip('+')})"
+        else:
+            change = f"({format_improvement_percent(gain)})"
+    else:
+        style = "dim"
+        change = "(0%)"
+
+    full_tag, _ = format_metric_tag(
+        measurement, multi_condition=multi_condition, language=language
+    )
+    val_full = format_card_metric(measurement.value, measurement.unit, sig_figs=4)
+    val_compact = format_card_metric(measurement.value, measurement.unit, sig_figs=3)
+    text = fit_card_candidates(
+        (
+            f"{full_tag} {val_full} {change}",
+            f"{full_tag} {val_compact} {change}",
+            f"{full_tag} {val_compact}{change}",
+            f"{full_tag} {change}",
+        )
+    )
+    return text, style
+
+
+def format_unscored_card_footer(
+    measurement: ExperimentMetricResult,
+    *,
+    total_count: int,
+    multi_condition: bool,
+    language: UiLanguage,
+) -> str:
+    """Build a baseline or unscored valid footer (`C=16 输出吞吐 64.8 tok/s · 12项`) within `INNER_WIDTH`."""
+    full_tag, short_metric = format_metric_tag(
+        measurement, multi_condition=multi_condition, language=language
+    )
+    val_full = format_card_metric(measurement.value, measurement.unit, sig_figs=4)
+    val_compact = format_card_metric(measurement.value, measurement.unit, sig_figs=3)
+    if total_count <= 1:
+        return fit_card_candidates(
+            (
+                f"{full_tag} {val_full}",
+                f"{full_tag} {val_compact}",
+                f"{short_metric} {val_compact}",
+            )
+        )
+    more = f"· {total_count}项" if language == "zh" else f"(+{total_count - 1})"
+    return fit_card_candidates(
+        (
+            f"{full_tag} {val_full} {more}",
+            f"{full_tag} {val_compact} {more}",
+            f"{short_metric} {val_compact} {more}",
+            f"{full_tag} {val_compact}",
+        )
+    )
+
+
+def format_reference_card_footer(
+    measurement: ExperimentMetricResult,
+    *,
+    ref_label: str,
+    multi_condition: bool,
+    language: UiLanguage,
+) -> str:
+    """Build a reference-only footer (`C=16 输出吞吐 75.6 tok/s (参考)`) within `INNER_WIDTH`."""
+    full_tag, short_metric = format_metric_tag(
+        measurement, multi_condition=multi_condition, language=language
+    )
+    val_full = format_card_metric(measurement.value, measurement.unit, sig_figs=4)
+    val_compact = format_card_metric(measurement.value, measurement.unit, sig_figs=3)
+    return fit_card_candidates(
+        (
+            f"{full_tag} {val_full} {ref_label}",
+            f"{full_tag} {val_compact} {ref_label}",
+            f"{short_metric} {val_compact} {ref_label}",
+            f"{full_tag} {ref_label}",
+        )
+    )
 
 
 def padded_card_line(content: Text) -> Text:
@@ -1063,11 +1563,10 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
     return padded_card_line(combined)
 
 
-def format_footer_row(card: RenderedCard) -> Text:
-    """Build row 3 showing headline `% vs #0` gain, experiment summary, or current stage."""
-    style = "dim" if (card.muted and not card.selected) else card.footer_style
-    text = Text(" ".join(card.footer_text.split()), style=style, no_wrap=True)
-    return padded_card_line(text)
+def format_body_row(text: str, style: str, *, muted: bool, selected: bool) -> Text:
+    """Format one metric or stage line inside an exploration card."""
+    row_style = "dim" if (muted and not selected) else style
+    return padded_card_line(Text(" ".join(text.split()), style=row_style, no_wrap=True))
 
 
 def active_comet_styles(color: str) -> tuple[str, str]:
@@ -1274,15 +1773,15 @@ def bake_comet_box(
 
 
 def bake_node_card(card: RenderedCard) -> BakedCometBox:
-    """Pre-bake static and animated frames for a standard 32-col `ExplorationGraph` card."""
+    """Pre-bake static and animated frames for an `ExplorationGraph` card with multi-row metrics."""
     title_row = format_title_row(card)
-    footer_row = format_footer_row(card) if card.height >= 5 else None
+    rendered_body = [
+        format_body_row(text, style, muted=card.muted, selected=card.selected)
+        for text, style in card.body_rows
+    ]
 
     def build_interior(spinner: str | None) -> list[Text]:
-        rows = [title_row, format_status_row(card, spinner)]
-        if footer_row is not None:
-            rows.append(footer_row)
-        return rows
+        return [title_row, format_status_row(card, spinner), *rendered_body]
 
     return bake_comet_box(
         width=BOX_WIDTH,
@@ -1375,7 +1874,12 @@ def place_column_toward_targets(
     return ys
 
 
-def layout(items: Sequence[ExplorationItem], hidden=frozenset()):
+def layout(
+    items: Sequence[ExplorationItem],
+    hidden=frozenset(),
+    *,
+    body_row_counts: Mapping[str, int] | None = None,
+):
     """Compute `(positions, edges, heights, parents, depths, edge_lineages)` with shared skip trunks.
 
     Layout pipeline:
@@ -1386,6 +1890,7 @@ def layout(items: Sequence[ExplorationItem], hidden=frozenset()):
             --> backward Y pass (center multi-child parents over their children)
             --> forward polish pass & normalize `(CANVAS_PAD_X, CANVAS_PAD_Y)`
     """
+    by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
     parents: dict[str, list[str]] = {
         item.exploration_id: list(dict.fromkeys(item.parent_exploration_ids))
         for item in items
@@ -1450,10 +1955,14 @@ def layout(items: Sequence[ExplorationItem], hidden=frozenset()):
             heights[key] = 1
         else:
             in_deg = len(incoming_adj.get(key, ()))
-            if in_deg <= 3:
-                heights[key] = CARD_HEIGHT
-            else:
-                heights[key] = in_deg + 2 + (1 - in_deg % 2)
+            row_count = (
+                body_row_counts.get(str(key))
+                if body_row_counts is not None and str(key) in body_row_counts
+                else count_default_body_rows(by_id.get(str(key)))
+            )
+            min_card_h = max(CARD_HEIGHT, 4 + max(1, row_count or 1))
+            in_deg_h = CARD_HEIGHT if in_deg <= 3 else in_deg + 2 + (1 - in_deg % 2)
+            heights[key] = max(min_card_h, in_deg_h)
 
     max_depth = max(columns)
     columns[0].sort(key=node_sort_key)

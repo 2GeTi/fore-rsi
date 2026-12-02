@@ -322,14 +322,30 @@ def collect_session_usage(
     )
     live_members: dict[tuple[str, str, str], MemberUsage] = {}
     if harnesses_root.is_dir():
+        pricing_sig = tuple(sorted(pricing_overrides.items()))
+        role_sig = tuple(sorted(role_lookup.items()))
         for collector in (
             collect_pi_members,
             collect_claude_members,
             collect_codex_members,
-            collect_agy_members,
         ):
-            for member in collector(session_dir, harnesses_root, role_lookup, pricing_overrides):
+            for member in collector(
+                session_dir,
+                harnesses_root,
+                role_lookup,
+                pricing_overrides,
+                pricing_sig=pricing_sig,
+            ):
                 live_members[(member.workgroup, member.agent, member.harness)] = member
+        for member in collect_agy_members(
+            session_dir,
+            harnesses_root,
+            role_lookup,
+            pricing_overrides,
+            role_sig=role_sig,
+            pricing_sig=pricing_sig,
+        ):
+            live_members[(member.workgroup, member.agent, member.harness)] = member
 
     # Stage 2: Merge live records with any persisted `runtime/usage.json` fallback entries.
     merged_members: list[MemberUsage] = []
@@ -496,6 +512,8 @@ def collect_pi_members(
     harnesses_root: Path,
     role_lookup: Mapping[str, str],
     pricing_overrides: Mapping[str, ModelPricing],
+    *,
+    pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
 ) -> list[MemberUsage]:
     """Scan `runtime/harnesses/pi/member-*` directories, excluding forked seed message IDs."""
     pi_dir = harnesses_root / "pi"
@@ -510,11 +528,26 @@ def collect_pi_members(
         if parsed is None or parsed[2] is not None:
             continue
         workgroup, agent, _ = parsed
+        role = infer_role_name(agent, role_lookup)
         transcript, seed_ids = resolve_pi_transcript(entry, seed_id_cache)
         if transcript is None:
             continue
+        cache_key = (
+            "pi",
+            entry,
+            stat_sig(transcript),
+            stat_sig(entry / "fork.json"),
+            len(seed_ids),
+            role,
+            pricing_sig,
+        )
+        found, cached_member = lookup_cached_member(cache_key)
+        if found:
+            if cached_member is not None:
+                results.append(cached_member)
+            continue
 
-        acc = MemberAccumulator(workgroup, agent, infer_role_name(agent, role_lookup), "pi")
+        acc = MemberAccumulator(workgroup, agent, role, "pi")
         by_id: dict[str, dict[str, object]] = {}
         for idx, record in enumerate(iter_jsonl_dicts(transcript)):
             entry_id = str(record.get("id") or f"line-{idx}")
@@ -557,8 +590,10 @@ def collect_pi_members(
                 pricing_overrides=pricing_overrides,
             )
         built = acc.build()
-        if built.usage.total_tokens > 0 or built.usage.cost_usd > 0.0:
-            results.append(built)
+        kept = built if (built.usage.total_tokens > 0 or built.usage.cost_usd > 0.0) else None
+        store_cached_member(cache_key, kept)
+        if kept is not None:
+            results.append(kept)
     return results
 
 
@@ -567,6 +602,8 @@ def collect_claude_members(
     harnesses_root: Path,
     role_lookup: Mapping[str, str],
     pricing_overrides: Mapping[str, ModelPricing],
+    *,
+    pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
 ) -> list[MemberUsage]:
     """Scan `runtime/harnesses/claude/member-*.session` transcripts with stream and fork dedup."""
     claude_dir = harnesses_root / "claude"
@@ -605,6 +642,22 @@ def collect_claude_members(
         if transcript is None:
             continue
 
+        role = infer_role_name(agent, role_lookup)
+        cache_key = (
+            "claude",
+            entry,
+            stat_sig(entry),
+            stat_sig(transcript),
+            len(seed_msg_ids),
+            role,
+            pricing_sig,
+        )
+        found, cached_member = lookup_cached_member(cache_key)
+        if found:
+            if cached_member is not None:
+                results.append(cached_member)
+            continue
+
         # Claude streams multiple JSONL rows per API response sharing `message.id`; retain the last row.
         responses: dict[str, tuple[dict[str, object], dict[str, object]]] = {}
         for idx, record in enumerate(iter_jsonl_dicts(transcript)):
@@ -615,7 +668,7 @@ def collect_claude_members(
             if msg_id not in seed_msg_ids:
                 responses[msg_id] = (record, msg)
 
-        acc = MemberAccumulator(workgroup, agent, infer_role_name(agent, role_lookup), "claude")
+        acc = MemberAccumulator(workgroup, agent, role, "claude")
         for record, msg in responses.values():
             usage = msg["usage"]
             assert isinstance(usage, dict)
@@ -635,8 +688,10 @@ def collect_claude_members(
                 pricing_overrides=pricing_overrides,
             )
         built = acc.build()
-        if built.usage.total_tokens > 0 or built.usage.cost_usd > 0.0:
-            results.append(built)
+        kept = built if (built.usage.total_tokens > 0 or built.usage.cost_usd > 0.0) else None
+        store_cached_member(cache_key, kept)
+        if kept is not None:
+            results.append(kept)
     return results
 
 
@@ -645,6 +700,8 @@ def collect_codex_members(
     harnesses_root: Path,
     role_lookup: Mapping[str, str],
     pricing_overrides: Mapping[str, ModelPricing],
+    *,
+    pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
 ) -> list[MemberUsage]:
     """Scan registered Codex rollout files via monotonic `total_token_usage` deltas."""
     codex_dir = harnesses_root / "codex"
@@ -672,7 +729,23 @@ def collect_codex_members(
         if not rollouts:
             continue
 
-        acc = MemberAccumulator(workgroup, agent, infer_role_name(agent, role_lookup), "codex")
+        role = infer_role_name(agent, role_lookup)
+        cache_key = (
+            "codex",
+            entry,
+            stat_sig(entry),
+            tuple((p, stat_sig(p)) for p in rollouts),
+            len(seed_events),
+            role,
+            pricing_sig,
+        )
+        found, cached_member = lookup_cached_member(cache_key)
+        if found:
+            if cached_member is not None:
+                results.append(cached_member)
+            continue
+
+        acc = MemberAccumulator(workgroup, agent, role, "codex")
         current_model: str | None = None
         prev_counts = (0, 0, 0, 0, 0)
         seen_events: set[tuple[str, int]] = set()
@@ -734,8 +807,10 @@ def collect_codex_members(
                         pricing_overrides=pricing_overrides,
                     )
         built = acc.build()
-        if built.usage.total_tokens > 0:
-            results.append(built)
+        kept = built if built.usage.total_tokens > 0 else None
+        store_cached_member(cache_key, kept)
+        if kept is not None:
+            results.append(kept)
     return results
 
 
@@ -744,11 +819,21 @@ def collect_agy_members(
     harnesses_root: Path,
     role_lookup: Mapping[str, str],
     pricing_overrides: Mapping[str, ModelPricing],
+    *,
+    role_sig: tuple[tuple[str, str], ...] = (),
+    pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
 ) -> list[MemberUsage]:
     """Scan Antigravity `PLANNER_RESPONSE` entries and status-line USD cost updates."""
     agy_dir = harnesses_root / "agy"
     if not agy_dir.is_dir():
         return []
+
+    agy_sig = build_agy_dir_signature(agy_dir)
+    agy_cache_key = (agy_dir, agy_sig, role_sig, pricing_sig)
+    with JSONL_CACHE_LOCK:
+        if (cached_agy := AGY_SESSION_USAGE_CACHE.get(agy_cache_key)) is not None:
+            AGY_SESSION_USAGE_CACHE.move_to_end(agy_cache_key)
+            return list(cached_agy)
 
     seed_steps: set[tuple[object, object]] = set()
     for snap in sorted(agy_dir.glob("snapshot-*.id")):
@@ -838,6 +923,11 @@ def collect_agy_members(
             )
         if built.usage.total_tokens > 0 or built.usage.cost_usd > 0.0:
             results.append(built)
+    with JSONL_CACHE_LOCK:
+        AGY_SESSION_USAGE_CACHE[agy_cache_key] = tuple(results)
+        AGY_SESSION_USAGE_CACHE.move_to_end(agy_cache_key)
+        while len(AGY_SESSION_USAGE_CACHE) > 32:
+            AGY_SESSION_USAGE_CACHE.popitem(last=False)
     return results
 
 
@@ -990,6 +1080,61 @@ def infer_role_name(agent_name: str, role_lookup: Mapping[str, str]) -> str:
 MAX_CACHED_TRANSCRIPTS = 256
 JSONL_CACHE_LOCK = threading.Lock()
 JSONL_USAGE_CACHE: OrderedDict[Path, tuple[int, int, list[dict[str, object]]]] = OrderedDict()
+MEMBER_USAGE_CACHE: OrderedDict[tuple[object, ...], MemberUsage | None] = OrderedDict()
+AGY_SESSION_USAGE_CACHE: OrderedDict[tuple[object, ...], tuple[MemberUsage, ...]] = OrderedDict()
+
+
+def stat_sig(path: Path) -> tuple[int, int] | None:
+    """Return `(st_mtime_ns, st_size)` for `path`, or `None` when absent."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def lookup_cached_member(key: tuple[object, ...]) -> tuple[bool, MemberUsage | None]:
+    """Look up a previously computed `MemberUsage` snapshot by file-stat signature."""
+    with JSONL_CACHE_LOCK:
+        if key in MEMBER_USAGE_CACHE:
+            MEMBER_USAGE_CACHE.move_to_end(key)
+            return True, MEMBER_USAGE_CACHE[key]
+    return False, None
+
+
+def store_cached_member(key: tuple[object, ...], member: MemberUsage | None) -> None:
+    """Store a computed `MemberUsage` snapshot in the bounded LRU cache."""
+    with JSONL_CACHE_LOCK:
+        MEMBER_USAGE_CACHE[key] = member
+        MEMBER_USAGE_CACHE.move_to_end(key)
+        while len(MEMBER_USAGE_CACHE) > MAX_CACHED_TRANSCRIPTS:
+            MEMBER_USAGE_CACHE.popitem(last=False)
+
+
+def build_agy_dir_signature(agy_dir: Path) -> tuple[object, ...]:
+    """Build a `(path, mtime_ns, size)` signature across `agy` member files and brain transcripts."""
+    entries: list[tuple[str, tuple[int, int] | None, tuple[int, int] | None]] = []
+    try:
+        children = sorted(agy_dir.iterdir())
+    except OSError:
+        return ()
+    for child in children:
+        if not child.is_file():
+            continue
+        suffix = child.suffix
+        if suffix not in (".id", ".seed-id", ".json"):
+            continue
+        child_sig = stat_sig(child)
+        tp_sig: tuple[int, int] | None = None
+        if suffix in (".id", ".seed-id"):
+            try:
+                cid = child.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                cid = ""
+            if cid and (tp := find_agy_transcript(cid)) is not None:
+                tp_sig = stat_sig(tp)
+        entries.append((child.name, child_sig, tp_sig))
+    return tuple(entries)
 
 
 def agy_workgroup_rank(workgroup_name: str) -> int:

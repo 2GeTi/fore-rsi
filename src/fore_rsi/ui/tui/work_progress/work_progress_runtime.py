@@ -8,7 +8,7 @@ import sys
 from importlib.metadata import distribution
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 import fore_rsi
 from fore_rsi.utils.terminal import run_terminal
@@ -29,11 +29,10 @@ async def prepare_progress_runtime(session_name: str) -> Path | None:
     Archive preparation flow:
         `sys.platform != "darwin"` --> return `None`
         query `session info --json`:
-            +-- server already running & `.pyz` exists --> reuse existing `target`
-            +-- otherwise --> build staged `.pyz` in `session_dir`:
-                +-- editable install --> bundle `fore_rsi/**/*.py` & strip editable `sys.path` root
-                +-- wheel install    --> write minimal `__main__.py` `chdir` + runner bootstrap
-                --> atomically `replace()` `target` --> return `target`
+            +-- non-editable & `.pyz` exists & server running --> reuse `target`
+            +-- editable & `.pyz` newer than all `fore_rsi/**/*.py` with matching member set
+            |                                                 --> reuse `target`
+            +-- otherwise --> build staged `.pyz` in `session_dir` --> atomically `replace()` `target`
     """
     if sys.platform != "darwin":
         return None
@@ -43,28 +42,39 @@ async def prepare_progress_runtime(session_name: str) -> Path | None:
     session = json.loads(result.stdout)
     target = Path(session["session_dir"]) / "work-progress-pane.pyz"
     origin = distribution("fore-rsi").read_text("direct_url.json")
-    editable = origin and json.loads(origin).get("dir_info", {}).get("editable")
-    if session["running"] and target.is_file() and not editable:
+    editable = bool(origin and json.loads(origin).get("dir_info", {}).get("editable"))
+    if not editable and session["running"] and target.is_file():
         return target
+
+    sources: list[tuple[Path, str]] = []
+    editable_roots: tuple[str, ...] = ()
+    if editable:
+        package = Path(fore_rsi.__file__).resolve().parent
+        editable_roots = tuple(
+            entry
+            for entry in sys.path
+            if entry and Path(entry).resolve() == package.parent
+        )
+        sources = [
+            (source, source.relative_to(package.parent).as_posix())
+            for source in package.rglob("*.py")
+        ]
+        if archive_matches_sources(target, sources):
+            return target
+
     # Switch out of the project working directory immediately so UI imports never probe cwd.
     bootstrap = "import os, sys\nos.chdir(os.path.dirname(sys.argv[0]))\n"
+    if editable:
+        # Python scans editable `.pth` entries whenever optional modules are probed; remove
+        # the source checkout root from `sys.path` and serve `fore_rsi` from this `.pyz`.
+        bootstrap += (
+            f"sys.path[:] = [entry for entry in sys.path if entry not in {editable_roots!r}]\n"
+        )
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with NamedTemporaryFile(dir=target.parent, delete_on_close=False) as staged:
         with ZipFile(staged, "w") as archive:
-            if editable:
-                package = Path(fore_rsi.__file__).resolve().parent
-                # Python scans editable `.pth` entries whenever optional modules are probed; remove
-                # the source checkout root from `sys.path` and serve `fore_rsi` from this `.pyz`.
-                editable_roots = tuple(
-                    entry
-                    for entry in sys.path
-                    if entry and Path(entry).resolve() == package.parent
-                )
-                bootstrap += (
-                    f"sys.path[:] = [entry for entry in sys.path if entry not in {editable_roots!r}]\n"
-                )
-                for source in package.rglob("*.py"):
-                    archive.write(source, source.relative_to(package.parent))
+            for source, arcname in sources:
+                archive.write(source, arcname)
             archive.writestr(
                 "__main__.py",
                 bootstrap
@@ -76,3 +86,23 @@ async def prepare_progress_runtime(session_name: str) -> Path | None:
         staged.close()
         Path(staged.name).replace(target)
     return target
+
+
+def archive_matches_sources(target: Path, sources: list[tuple[Path, str]]) -> bool:
+    """Return `True` when `target` is newer than every file in `sources` with the identical `.py` member set."""
+    try:
+        target_mtime_ns = target.stat().st_mtime_ns
+        max_source_mtime_ns = max(
+            (source.stat().st_mtime_ns for source, _ in sources),
+            default=0,
+        )
+        if target_mtime_ns < max_source_mtime_ns:
+            return False
+        with ZipFile(target, "r") as archive:
+            names = archive.namelist()
+    except (OSError, BadZipFile):
+        return False
+    if "__main__.py" not in names:
+        return False
+    bundled_py = {name for name in names if name.startswith("fore_rsi/") and name.endswith(".py")}
+    return bundled_py == {arcname for _, arcname in sources}

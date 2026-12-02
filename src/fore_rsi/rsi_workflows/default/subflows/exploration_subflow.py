@@ -15,7 +15,7 @@ from collections import Counter, deque
 from collections.abc import Coroutine
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from loguru import logger
 
@@ -94,6 +94,8 @@ class ExplorationSubflow:
             +-- no commands       --> `conclude_item` immediately
     """
 
+    PAUSED_GROUP_COOLDOWN_SECONDS: ClassVar[float] = 60.0
+
     def __init__(self, workflow: "DefaultWorkflow", workspace_id: str) -> None:
         """Initialize per-workgroup step queues and bind capacity reporting to `AgentScheduler`."""
         self.workflow = workflow
@@ -120,6 +122,8 @@ class ExplorationSubflow:
         self.running_steps: dict[asyncio.Task[ExplorationStepResult], Workgroup] = {}
         self.group_states: dict[Workgroup, ExplorationGroupCheckpoint] = {}
         self.paused_groups: dict[Workgroup, AgentTransientTurnError] = {}
+        self.paused_group_retry_at: dict[Workgroup, float] = {}
+        self.group_transient_recoveries: Counter[Workgroup] = Counter()
 
         # Review budgets are tracked per `Workgroup` so members recreated after a quota pause preserve counts.
         self.finish_review_attempts: Counter[Workgroup] = Counter()
@@ -131,6 +135,7 @@ class ExplorationSubflow:
         self.replacement_searches = 0
         self.previous_quota: Quota = 0
         self.backfilled_experiments: set[str] = set()
+        self.exhausted_search_state: tuple[int, tuple[tuple[str, str], ...]] | None = None
         self.continuing_direction_groups: set[Workgroup] = set()
         self.direction_lock_holder: Workgroup | None = None
         self.preempted_groups: set[Workgroup] = set()
@@ -159,6 +164,7 @@ class ExplorationSubflow:
                 while not self.workflow.task.should_stop:
                     quota_changed = scheduler.quota_changed
                     self.dispatch_requested.clear()
+                    self.wake_cooled_paused_groups()
                     quota = scheduler.max_concurrent_workgroups(self.workflow.exploration_roles)
                     before = (
                         self.previous_quota,
@@ -552,6 +558,13 @@ class ExplorationSubflow:
                     self.direction_lock_holder = None
                     self.direction_selection_lock.release()
                 if exploration_item_id is None:
+                    if (
+                        explorer.reported_no_viable_direction
+                        and pending_suggestion is None
+                        and assignment.suggested_direction is None
+                        and assignment.required_parent_exploration_id is None
+                    ):
+                        self.exhausted_search_state = self.current_search_state()
                     break
                 if (stop_reason := self.workflow.task.stop_reason) is not None:
                     self.retire_pending_direction(exploration_item_id, stop_reason)
@@ -571,6 +584,7 @@ class ExplorationSubflow:
                     break
                 approved, feedback = review
                 if approved:
+                    self.exhausted_search_state = None
                     return exploration_item_id
                 if attempt == limit:
                     self.workflow.exploration_pool.update(
@@ -1256,25 +1270,61 @@ class ExplorationSubflow:
         return None
 
     async def wait_for_progress(self, quota_changed: asyncio.Event) -> None:
-        """Wait until any running step, queued experiment Future, quota update, or direction request fires."""
+        """Wait until any running step, queued experiment Future, cooldown timer, or quota/direction event fires."""
         signals = [
             self.tasks.create_task(event.wait())
             for event in (quota_changed, self.dispatch_requested)
         ]
+        timeout: float | None = None
+        if self.paused_group_retry_at:
+            timeout = max(
+                0.05,
+                min(self.paused_group_retry_at.values()) - asyncio.get_running_loop().time(),
+            )
         try:
             await asyncio.wait(
                 (*self.running_steps, *self.waiting_for_experiment, *signals),
+                timeout=timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
             for signal in signals:
                 signal.cancel()
 
+    def wake_cooled_paused_groups(self) -> None:
+        """Re-enqueue transiently paused sibling workgroups once their cooldown elapses."""
+        if not self.paused_group_retry_at:
+            return
+        now = asyncio.get_running_loop().time()
+        for group, retry_at in tuple(self.paused_group_retry_at.items()):
+            if now >= retry_at:
+                self.paused_group_retry_at.pop(group, None)
+                self.paused_groups.pop(group, None)
+                self.requeue_checkpointed_group(group)
+
+    def requeue_checkpointed_group(self, group: Workgroup) -> None:
+        """Restore `group` onto `exploration_items_ready_for_analysis` or `resumed_rounds` from `group_states`."""
+        cp = self.group_states.get(group)
+        if (
+            cp is not None
+            and cp.stage in ("conclude", "review_continuation")
+            and cp.item_id is not None
+        ):
+            if cp.item_id == BASELINE_ID:
+                self.exploration_items_ready_for_analysis = {
+                    group: cp.item_id,
+                    **self.exploration_items_ready_for_analysis,
+                }
+            else:
+                self.exploration_items_ready_for_analysis[group] = cp.item_id
+        elif cp is not None:
+            self.resumed_rounds[group] = cp
+
     async def collect_finished_work(self) -> int:
         """Route completed step tasks and experiment Futures to their next queues; return refillable exits."""
         exited_branches = 0
         had_step_completion = False
-        transient_errors: list[AgentTransientTurnError] = []
+        transient_errors: list[tuple[Workgroup, AgentTransientTurnError]] = []
         for step in list(self.running_steps):
             if not step.done():
                 continue
@@ -1284,8 +1334,10 @@ class ExplorationSubflow:
             result = step.result()
             match result:
                 case asyncio.Future() as experiment_completion:
+                    self.group_transient_recoveries.pop(group, None)
                     self.waiting_for_experiment[experiment_completion] = group
                 case NewExplorationRound() as next_round:
+                    self.group_transient_recoveries.pop(group, None)
                     prior = self.group_states.get(group)
                     continuing = prior is not None and prior.stage != "select_direction"
                     self.enqueue_direction_round(group, next_round, continuing=continuing)
@@ -1297,6 +1349,7 @@ class ExplorationSubflow:
                         direction_feedback=next_round.initial_feedback,
                     )
                 case "try_refill" | "leave_slot_open":
+                    self.group_transient_recoveries.pop(group, None)
                     if group is self.baseline_group:
                         self.mark_baseline_settled()
                     if result == "try_refill" and group in self.refill_eligible_groups:
@@ -1313,25 +1366,11 @@ class ExplorationSubflow:
                     self.paused_groups[group] = error
                     await group.close_members()
                     self.workflow.save_checkpoint()
-                    transient_errors.append(error)
+                    transient_errors.append((group, error))
                 case StepQuotaFailover(error=error):
                     self.continuing_direction_groups.discard(group)
                     await group.discard_failed_members()
-                    cp = self.group_states.get(group)
-                    if (
-                        cp is not None
-                        and cp.stage in ("conclude", "review_continuation")
-                        and cp.item_id is not None
-                    ):
-                        if cp.item_id == BASELINE_ID:
-                            self.exploration_items_ready_for_analysis = {
-                                group: cp.item_id,
-                                **self.exploration_items_ready_for_analysis,
-                            }
-                        else:
-                            self.exploration_items_ready_for_analysis[group] = cp.item_id
-                    elif cp is not None:
-                        self.resumed_rounds[group] = cp
+                    self.requeue_checkpointed_group(group)
                     self.workflow.save_checkpoint()
                     logger.warning(
                         "Model quota exhausted in {}; failing over to remaining healthy model slots: {}",
@@ -1363,20 +1402,35 @@ class ExplorationSubflow:
                 self.record_group_stage(group, "conclude", item_id=exploration_item_id)
 
         if transient_errors:
-            if (
+            sibling_alive = bool(
                 self.running_steps
                 or self.waiting_for_experiment
                 or self.exploration_items_ready_for_analysis
                 or self.resumed_rounds
                 or self.directions_to_select
-            ):
-                for error in transient_errors:
-                    logger.warning(
-                        "Workgroup paused after transient errors while sibling branches continue: {}",
-                        error,
-                    )
+            )
+            if sibling_alive:
+                now = asyncio.get_running_loop().time()
+                for group, error in transient_errors:
+                    if self.group_transient_recoveries[group] < self.workflow.config.max_attempts:
+                        self.group_transient_recoveries[group] += 1
+                        self.paused_group_retry_at[group] = now + self.PAUSED_GROUP_COOLDOWN_SECONDS
+                        logger.warning(
+                            "{} paused after transient errors; scheduling recovery {}/{} in {:.0f}s while siblings continue: {}",
+                            group.workgroup_name,
+                            self.group_transient_recoveries[group],
+                            self.workflow.config.max_attempts,
+                            self.PAUSED_GROUP_COOLDOWN_SECONDS,
+                            error,
+                        )
+                    else:
+                        logger.warning(
+                            "Workgroup {} remained paused after exhausting recovery budget while sibling branches continue: {}",
+                            group.workgroup_name,
+                            error,
+                        )
             else:
-                raise transient_errors[0]
+                raise transient_errors[0][1]
         return exited_branches
 
     def request_direction(self, direction: str) -> None:
@@ -1473,9 +1527,35 @@ class ExplorationSubflow:
                 self.backfilled_experiments.discard(item_id)
                 remaining -= 1
 
+    def current_search_state(self) -> tuple[int, tuple[tuple[str, str], ...]]:
+        """Return `(task_revision_number, settled_items)` visible to unconstrained direction search."""
+        revision = self.workflow.task.current_task
+        revision_number = revision.revision_number if revision is not None else 0
+        settled = tuple(
+            (item.exploration_id, item.status)
+            for item in self.workflow.exploration_pool.list()
+            if item.exploration_id is not None
+            and item.status in ("mature", "retired")
+            and (
+                item.status == "mature"
+                or item.experiment_result is not None
+                or item.analysis_summary is not None
+            )
+        )
+        return (revision_number, settled)
+
+    def is_search_space_exhausted(self) -> bool:
+        """Return True while an unconstrained `report_no_viable_direction` still covers current evidence."""
+        if self.exhausted_search_state is None or self.requested_directions:
+            return False
+        if self.current_search_state() != self.exhausted_search_state:
+            self.exhausted_search_state = None
+            return False
+        return True
+
     def next_backfill_experiment_id(self, quota: Quota) -> str | None:
         """Return the next un-backfilled waiting experiment ID when active slots and queue headroom permit."""
-        if not self.workflow.experiments.has_backfill_headroom(quota):
+        if self.is_search_space_exhausted() or not self.workflow.experiments.has_backfill_headroom(quota):
             return None
         runnable_conclusions = sum(
             self.can_conclude_item(item_id)
@@ -1514,6 +1594,8 @@ class ExplorationSubflow:
 
     def has_openable_search(self, quota: Quota) -> bool:
         """Return True when primary budgets, Coordinator requests, or elastic backfill can open a group."""
+        if self.is_search_space_exhausted():
+            return False
         return bool(
             self.new_slot_searches
             or self.replacement_searches
@@ -1522,10 +1604,11 @@ class ExplorationSubflow:
         )
 
     def has_live_progress(self, quota: Quota) -> bool:
-        """Return True while at least one running step, experiment, runnable group, or search can advance."""
+        """Return True while at least one running step, experiment, cooldown timer, runnable group, or search can advance."""
         return bool(
             self.running_steps
             or self.waiting_for_experiment
+            or self.paused_group_retry_at
             or self.ready_workgroups()
             or self.has_openable_search(quota)
         )
@@ -1881,7 +1964,7 @@ class ExplorationSubflow:
 
     @property
     def has_work(self) -> bool:
-        """Return True while any active step, pending experiment, queued round, or search budget remains."""
+        """Return True while any active step, pending experiment, queued round, or viable search remains."""
         return bool(
             self.running_steps
             or self.waiting_for_experiment
@@ -1889,8 +1972,10 @@ class ExplorationSubflow:
             or self.resumed_rounds
             or self.directions_to_select
             or self.requested_directions
-            or self.new_slot_searches
-            or self.replacement_searches
+            or (
+                not self.is_search_space_exhausted()
+                and (self.new_slot_searches or self.replacement_searches)
+            )
         )
 
     def record_explorer_snapshot(self, snapshot: ForkSnapshot) -> None:
@@ -2095,6 +2180,8 @@ class ExplorationSubflow:
         self, quota: Quota, free_slots: int | None, waiting: list[Workgroup],
     ) -> None:
         """Create one new `Workgroup` forked from `exploration_fork_sources` when capacity and budgets permit."""
+        if self.is_search_space_exhausted():
+            return
         backfill_id = (
             None
             if (self.new_slot_searches or self.replacement_searches or self.requested_directions)

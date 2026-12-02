@@ -83,6 +83,19 @@ pub(crate) struct AgentManifestSummary {
 
 pub(crate) fn manifest_summaries() -> Vec<AgentManifestSummary> {
     let lock = manifest_cache();
+    let has_unloaded = {
+        let guard = match lock.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .manifests
+            .iter()
+            .any(|(_, slot)| matches!(slot, ManifestCacheSlot::Unloaded))
+    };
+    if has_unloaded {
+        ensure_all_manifests_loaded(lock);
+    }
     let guard = match lock.read() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -132,8 +145,14 @@ struct LoadedManifest {
 }
 
 #[derive(Debug, Clone)]
+enum ManifestCacheSlot {
+    Unloaded,
+    Loaded(Option<Box<LoadedManifest>>),
+}
+
+#[derive(Debug, Clone)]
 struct ManifestCache {
-    manifests: Vec<(Agent, Option<LoadedManifest>)>,
+    manifests: Vec<(Agent, ManifestCacheSlot)>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -300,33 +319,100 @@ pub(crate) fn reload_manifests_for_agents(agents: &[Agent]) {
     let replacements = Agent::SCREEN_MANIFEST_AGENTS
         .into_iter()
         .filter(|agent| agents.contains(agent))
-        .map(|agent| (agent, load_manifest_uncached(agent)))
+        .map(|agent| {
+            (
+                agent,
+                ManifestCacheSlot::Loaded(load_manifest_uncached(agent).map(Box::new)),
+            )
+        })
         .collect::<Vec<_>>();
     let mut cache = match lock.write() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
     for (agent, replacement) in replacements {
-        if let Some((_, loaded)) = cache
+        if let Some((_, slot)) = cache
             .manifests
             .iter_mut()
             .find(|(cached_agent, _)| *cached_agent == agent)
         {
-            *loaded = replacement;
+            *slot = replacement;
         }
     }
 }
 
 fn manifest_cache() -> &'static RwLock<ManifestCache> {
-    MANIFEST_CACHE.get_or_init(|| RwLock::new(build_manifest_cache()))
+    MANIFEST_CACHE.get_or_init(|| RwLock::new(empty_manifest_cache()))
+}
+
+fn empty_manifest_cache() -> ManifestCache {
+    ManifestCache {
+        manifests: Agent::SCREEN_MANIFEST_AGENTS
+            .into_iter()
+            .map(|agent| (agent, ManifestCacheSlot::Unloaded))
+            .collect(),
+    }
 }
 
 fn build_manifest_cache() -> ManifestCache {
     ManifestCache {
         manifests: Agent::SCREEN_MANIFEST_AGENTS
             .into_iter()
-            .map(|agent| (agent, load_manifest_uncached(agent)))
+            .map(|agent| {
+                (
+                    agent,
+                    ManifestCacheSlot::Loaded(load_manifest_uncached(agent).map(Box::new)),
+                )
+            })
             .collect(),
+    }
+}
+
+fn ensure_all_manifests_loaded(lock: &RwLock<ManifestCache>) {
+    let _reload_guard = MANIFEST_RELOAD_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let unloaded_agents = {
+        let guard = match lock.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .manifests
+            .iter()
+            .filter_map(|(agent, slot)| match slot {
+                ManifestCacheSlot::Unloaded => Some(*agent),
+                ManifestCacheSlot::Loaded(_) => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    if unloaded_agents.is_empty() {
+        return;
+    }
+    let loaded_entries = unloaded_agents
+        .into_iter()
+        .map(|agent| {
+            (
+                agent,
+                ManifestCacheSlot::Loaded(load_manifest_uncached(agent).map(Box::new)),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut guard = match lock.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    for (agent, replacement) in loaded_entries {
+        if let Some((_, slot)) = guard
+            .manifests
+            .iter_mut()
+            .find(|(cached_agent, _)| *cached_agent == agent)
+        {
+            if matches!(slot, ManifestCacheSlot::Unloaded) {
+                *slot = replacement;
+            }
+        }
     }
 }
 
@@ -334,10 +420,11 @@ fn manifest_summaries_from_cache(cache: &ManifestCache) -> Vec<AgentManifestSumm
     cache
         .manifests
         .iter()
-        .filter_map(|(agent, loaded)| {
-            loaded
-                .clone()
-                .map(|loaded| manifest_summary_from_loaded(*agent, loaded))
+        .filter_map(|(agent, slot)| match slot {
+            ManifestCacheSlot::Loaded(Some(loaded)) => {
+                Some(manifest_summary_from_loaded(*agent, (**loaded).clone()))
+            }
+            ManifestCacheSlot::Loaded(None) | ManifestCacheSlot::Unloaded => None,
         })
         .collect()
 }
@@ -575,15 +662,53 @@ fn fallback_explain(
 
 fn load_manifest(agent: Agent) -> Option<LoadedManifest> {
     let lock = manifest_cache();
-    let guard = match lock.read() {
+    {
+        let guard = match lock.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match guard
+            .manifests
+            .iter()
+            .find(|(cached_agent, _)| *cached_agent == agent)
+            .map(|(_, slot)| slot)
+        {
+            Some(ManifestCacheSlot::Loaded(loaded)) => return loaded.as_deref().cloned(),
+            Some(ManifestCacheSlot::Unloaded) => {}
+            None => return None,
+        }
+    }
+
+    let _reload_guard = MANIFEST_RELOAD_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    {
+        let guard = match lock.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some((_, ManifestCacheSlot::Loaded(loaded))) = guard
+            .manifests
+            .iter()
+            .find(|(cached_agent, _)| *cached_agent == agent)
+        {
+            return loaded.as_deref().cloned();
+        }
+    }
+    let loaded = load_manifest_uncached(agent);
+    let mut guard = match lock.write() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    guard
+    if let Some((_, slot)) = guard
         .manifests
-        .iter()
+        .iter_mut()
         .find(|(cached_agent, _)| *cached_agent == agent)
-        .and_then(|(_, loaded)| loaded.clone())
+    {
+        *slot = ManifestCacheSlot::Loaded(loaded.clone().map(Box::new));
+    }
+    loaded
 }
 
 fn load_manifest_uncached(agent: Agent) -> Option<LoadedManifest> {

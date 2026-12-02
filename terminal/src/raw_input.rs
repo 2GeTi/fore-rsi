@@ -42,6 +42,11 @@ const ESC: u8 = 0x1b;
 pub(crate) const RAW_INPUT_IDLE_FLUSH_TIMEOUT_MS: i32 = 10;
 #[cfg(any(unix, test))]
 pub(crate) const MOUSE_ACTIVE_ESCAPE_SEQUENCE_FLUSH_TIMEOUT_MS: i32 = 150;
+/// Local non-SSH Unix PTYs deliver mouse sequences without network packet splits,
+/// so a short disambiguation window keeps lone Escape responsive while still
+/// bridging local PTY write boundaries.
+#[cfg(any(unix, test))]
+pub(crate) const LOCAL_MOUSE_ACTIVE_ESCAPE_SEQUENCE_FLUSH_TIMEOUT_MS: i32 = 25;
 /// Covers the 33 ms split in #4630 without gluing legacy Alt+[ to the next key.
 #[cfg(any(unix, test))]
 pub(crate) const MOUSE_ACTIVE_CSI_INTRODUCER_FLUSH_TIMEOUT_MS: i32 = 50;
@@ -226,6 +231,8 @@ pub(crate) struct RawInputByteFramer {
     split_coalesced_escape: bool,
     #[cfg(unix)]
     host_escape_disambiguation_active: bool,
+    #[cfg(any(unix, test))]
+    local_pty: bool,
     #[cfg(unix)]
     awaiting_mouse_tail_after: Option<usize>,
 }
@@ -419,6 +426,11 @@ impl RawInputByteFramer {
         self.host_escape_disambiguation_active = active;
     }
 
+    #[cfg(any(unix, test))]
+    pub(crate) fn set_local_pty(&mut self, local_pty: bool) {
+        self.local_pty = local_pty;
+    }
+
     /// Pending bytes that could still be a key on their own: a lone ESC or ESC
     /// plus one introducer. Legacy hosts send those for Escape and Alt+key, and
     /// host text bindings (e.g. Ghostty `text:\x1bO`) send them even when the
@@ -445,7 +457,13 @@ impl RawInputByteFramer {
                 return RAW_INPUT_IDLE_FLUSH_TIMEOUT_MS;
             }
             return match self.buffer.as_slice() {
-                [ESC] => MOUSE_ACTIVE_ESCAPE_SEQUENCE_FLUSH_TIMEOUT_MS,
+                [ESC] => {
+                    if self.local_pty {
+                        LOCAL_MOUSE_ACTIVE_ESCAPE_SEQUENCE_FLUSH_TIMEOUT_MS
+                    } else {
+                        MOUSE_ACTIVE_ESCAPE_SEQUENCE_FLUSH_TIMEOUT_MS
+                    }
+                }
                 // A mouse report split after ESC[ is still ambiguous with legacy Alt+[.
                 b"\x1b[" => MOUSE_ACTIVE_CSI_INTRODUCER_FLUSH_TIMEOUT_MS,
                 _ => RAW_INPUT_IDLE_FLUSH_TIMEOUT_MS,

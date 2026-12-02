@@ -53,6 +53,7 @@ PLACEHOLDER_PREFIXES = (
     "Type a message",
 )
 ANSI_DIM_COMPOSER_RE = re.compile(r">\s*(?:\x1b\[[0-9;]*[2m]|\x1b\[90m|\x1b\[38;5;24\dm)")
+SETTLED_COMPOSER_STATES = frozenset({"idle", "error"})
 
 
 class AntigravityAgentRuntime(AgentRuntime):
@@ -127,12 +128,14 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.active_turn = False
         self.pre_invocation_seen = False
         self.idle_since: float | None = None
+        self.error_since: float | None = None
         self.workflow_turn_active = False
         self.awaiting_turn_start = False
         self.awaiting_start_deadline: float | None = None
         self.completed_step_cancelled = False
         self.failure: str | None = None
         self.fork_cost_baseline: float | None = None
+        self.last_recorded_cost_usd: float | None = None
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation, authentication, and workspace trust
@@ -272,6 +275,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.active_turn = False
             self.pre_invocation_seen = False
             self.idle_since = None
+            self.error_since = None
             self.workflow_turn_active = False
             self.awaiting_turn_start = False
             self.awaiting_start_deadline = None
@@ -293,7 +297,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 or self.awaiting_turn_start
                 or self.workflow_turn_active
                 or self.active_turn
-                or self.agent_state != "idle"
+                or self.agent_state not in SETTLED_COMPOSER_STATES
             ):
                 raise RuntimeError(
                     "Snapshotting requires an identified, settled Antigravity conversation."
@@ -537,7 +541,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     or self.awaiting_turn_start
                     or self.pending_input_count > 0
                     or self.tool_confirmation_pending
-                    or self.agent_state != "idle"
+                    or self.agent_state not in SETTLED_COMPOSER_STATES
                 ):
                     raise RuntimeError(
                         f"Cannot submit {prompt_text!r}: Antigravity member is not idle "
@@ -589,6 +593,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                 or not self.mcp_ready
             ):
                 raise RuntimeError("Antigravity workflow dispatch requires a live TUI member.")
+            if mode == "queue":
+                self.failure = None
             (self.steers if mode == "steer" else self.queue).append(message)
             self.changed.notify_all()
 
@@ -608,7 +614,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     and not self.awaiting_turn_start
                     and not self.workflow_turn_active
                     and not self.active_turn
-                    and self.agent_state == "idle"
+                    and self.agent_state in SETTLED_COMPOSER_STATES
                     and self.pending_input_count == 0
                 ):
                     return
@@ -626,6 +632,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                             f"{self.START_ACK_TIMEOUT_SECONDS:.0f}s."
                         )
                     timeout = min(0.5, remaining)
+                elif self.idle_since is not None or self.error_since is not None:
+                    timeout = 0.25
                 else:
                     timeout = 1.0
                 try:
@@ -785,7 +793,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                                     bool(self.queue)
                                     and not self.workflow_turn_active
                                     and not self.active_turn
-                                    and self.agent_state == "idle"
+                                    and self.agent_state in SETTLED_COMPOSER_STATES
                                     and self.pending_input_count == 0
                                 )
                             )
@@ -796,7 +804,9 @@ class AntigravityAgentRuntime(AgentRuntime):
                     return
                 target = self.terminal_id
                 in_turn_steer = bool(self.steers) and (
-                    self.workflow_turn_active or self.active_turn or self.agent_state != "idle"
+                    self.workflow_turn_active
+                    or self.active_turn
+                    or self.agent_state not in SETTLED_COMPOSER_STATES
                 )
 
             if in_turn_steer:
@@ -835,7 +845,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     or self.awaiting_turn_start
                     or self.workflow_turn_active
                     or self.active_turn
-                    or self.agent_state != "idle"
+                    or self.agent_state not in SETTLED_COMPOSER_STATES
                     or self.pending_input_count > 0
                 ):
                     continue
@@ -899,7 +909,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         for idx in range(len(plain_lines) - 1, 1, -1):
             if plain_lines[idx] and set(plain_lines[idx]) == {"─"}:
                 if set(plain_lines[idx - 2]) != {"─"} or not plain_lines[idx - 1].startswith(">"):
-                    return False
+                    continue
                 draft = plain_lines[idx - 1][1:].strip()
                 if not draft or draft.startswith(PLACEHOLDER_PREFIXES):
                     return False
@@ -973,12 +983,14 @@ class AntigravityAgentRuntime(AgentRuntime):
 
         if new_state in {"working", "tool_use", "reviewing"}:
             self.idle_since = None
+            self.error_since = None
             self.record_stream_activity(assistant_output=(new_state == "working"))
             if self.awaiting_turn_start:
                 self.awaiting_turn_start = False
                 self.awaiting_start_deadline = None
                 self.last_prompt_accepted = True
         elif new_state == "idle":
+            self.error_since = None
             now = time.monotonic()
             if prior_state in {"working", "tool_use", "reviewing"} and self.idle_since is None:
                 self.idle_since = now
@@ -1000,12 +1012,20 @@ class AntigravityAgentRuntime(AgentRuntime):
                     self.workflow_turn_active = False
                     self.completed_step_cancelled = False
         elif new_state == "error" and self.workflow_turn_active:
-            self.failure = "Antigravity reported an execution error during the workflow turn."
-            self.awaiting_turn_start = False
-            self.awaiting_start_deadline = None
-            self.active_turn = False
-            self.pre_invocation_seen = False
-            self.workflow_turn_active = False
+            now = time.monotonic()
+            if self.error_since is None:
+                self.error_since = now
+            # Prefer `Stop` hook for 1.5s when `PreInvocation` ran so upstream HTTP/gRPC error
+            # details (e.g. `NOT_FOUND (code 404)` or quota limits) are not replaced by a generic string.
+            if not self.pre_invocation_seen or (now - self.error_since) >= 1.5:
+                if self.failure is None:
+                    self.failure = "Antigravity reported an execution error during the workflow turn."
+                self.awaiting_turn_start = False
+                self.awaiting_start_deadline = None
+                self.active_turn = False
+                self.pre_invocation_seen = False
+                self.error_since = None
+                self.workflow_turn_active = False
 
         if self.tool_confirmation_pending and self.workflow_turn_active and not self.is_entry_pane:
             self.failure = (
@@ -1038,6 +1058,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 self.active_turn = True
                 self.pre_invocation_seen = True
                 self.idle_since = None
+                self.error_since = None
                 self.record_stream_activity(assistant_output=False)
                 if self.awaiting_turn_start:
                     self.awaiting_turn_start = False
@@ -1083,9 +1104,17 @@ class AntigravityAgentRuntime(AgentRuntime):
                 self.active_turn = False
                 self.pre_invocation_seen = False
                 self.idle_since = None
+                self.error_since = None
+                self.awaiting_turn_start = False
+                self.awaiting_start_deadline = None
                 self.record_stream_activity(assistant_output=True)
                 if self.workflow_turn_active and not self.steers and self.pending_input_count == 0:
-                    accepted = reason in {"", "NO_TOOL_CALL", "INJECTED_RESPONSE"} or (
+                    accepted = reason in {
+                        "",
+                        "NO_TOOL_CALL",
+                        "INJECTED_RESPONSE",
+                        "MAX_INVOCATIONS",
+                    } or (
                         self.completed_step_cancelled and reason == "USER_CANCELED"
                     )
                     if not accepted:
@@ -1169,13 +1198,14 @@ class AntigravityAgentRuntime(AgentRuntime):
     def record_status_cost(self, total_usd: float) -> None:
         """Persist cumulative USD cost reported by `agy`'s status line to `<member>.cost.json`."""
         baseline = self.fork_cost_baseline if self.fork_cost_baseline is not None else 0.0
-        incremental = max(0.0, total_usd - baseline)
-        if incremental <= 0:
+        incremental = round(max(0.0, total_usd - baseline), 6)
+        if incremental <= 0 or incremental == self.last_recorded_cost_usd:
             return
+        self.last_recorded_cost_usd = incremental
         cost_path = self.get_agent_file_path(".cost.json")
         write_private_text(
             cost_path,
-            json.dumps({"amount": round(incremental, 6), "currency": "USD"}) + "\n",
+            json.dumps({"amount": incremental, "currency": "USD"}) + "\n",
         )
 
     def ensure_mcp_server_name(self) -> str:
@@ -1208,7 +1238,10 @@ class AntigravityAgentRuntime(AgentRuntime):
         command = raw.get("command")
         if not isinstance(command, str) or not command.strip():
             return None, False
-        return command.strip(), bool(raw.get("stack_with_default", False))
+        cleaned = command.strip()
+        if "FORE_RSI_AGY_STATUSLINE" in cleaned or "native_status.py" in cleaned:
+            return None, False
+        return cleaned, bool(raw.get("stack_with_default", False))
 
     @classmethod
     async def has_account_login(cls, executable: Path) -> bool:

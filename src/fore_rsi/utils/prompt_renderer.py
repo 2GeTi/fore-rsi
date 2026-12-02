@@ -6,14 +6,6 @@
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
-from jinja2 import (
-    ChoiceLoader,
-    Environment,
-    FileSystemLoader,
-    PrefixLoader,
-    StrictUndefined,
-)
-
 
 def render_prompt(
     template_path: str | Path,
@@ -42,6 +34,14 @@ def render_prompt_from_dirs(
     prefix (such as `default/...`), allowing domain workflows like `InferenceWorkflow` to write
     `{% extends "default/<role>/<step>.j2" %}` and override only domain-specific `{% block %}`s.
     """
+    from jinja2 import (
+        ChoiceLoader,
+        Environment,
+        FileSystemLoader,
+        PrefixLoader,
+        StrictUndefined,
+    )
+
     paths = [Path(directory) for directory in search_dirs]
     prefixed = {
         path.parent.name: FileSystemLoader(path)

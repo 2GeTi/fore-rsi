@@ -3,6 +3,8 @@
 
 """Prepare a new ForeRSI session and spawn its detached workflow host process."""
 
+from __future__ import annotations
+
 import asyncio
 import json
 import os
@@ -10,18 +12,17 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from contextlib import ExitStack
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from threading import Thread
 from time import monotonic
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import psutil
 from loguru import logger
 
-from fore_rsi.cli.parser import parse_args
 from fore_rsi.cli.validation import RESUME_OVERRIDE_OPTIONS, supplied_option_names
-from fore_rsi.config import Config, WorkflowConfig
+from fore_rsi.config import Config, LoggingConfig, WorkflowConfig
 from fore_rsi.logging import setup_logging
 from fore_rsi.sessions.manager import (
     bind_session_storage,
@@ -31,12 +32,15 @@ from fore_rsi.sessions.manager import (
     stop_workflow_and_terminal,
     unbind_session_storage,
 )
-from fore_rsi.ui.tui.tui_runner import TuiRunner
 from fore_rsi.utils.paths import resolve_project_path, write_private_text
 from fore_rsi.utils.terminal import run_terminal
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
 from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
 
+if TYPE_CHECKING:
+    from fore_rsi.ui.tui.tui_runner import TuiRunner
+
+HOST_CONFIG_ENV_VAR = "FORE_RSI_HOST_CONFIG"
 STANDBY_RESUME_TIMEOUT_SECONDS = 10.0
 
 
@@ -47,13 +51,15 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
 
     Startup flow:
         lock session name --> validate workflow & unused session/terminal records
-                          --> install & authenticate selected CLI backend on foreground TTY
-                          --> start terminal server --> bind storage --> prepare Work progress pane
+                          --> ensure CLI installed
+                          --> [parallel] non-interactive auth check + start terminal server
+                              +-- not signed in --> run interactive login on foreground TTY
+                          --> bind storage --> prepare Work progress pane
                           --> spawn detached host --> wait for runtime/workflow.json --> release lock
         [any startup error] --> stop newly started terminal & unbind storage (rollback_failed_launch)
     """
     from fore_rsi.agent_runtimes import get_agent_runtime_class
-    from fore_rsi.rsi_workflows import load_workflow_class
+    from fore_rsi.rsi_workflows import validate_workflow_spec
 
     name = cast(str, config.session)
     with ExitStack() as startup:
@@ -65,14 +71,13 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
             raise ValueError(
                 f"Session {name!r} already exists; use 'fore-rsi resume' or choose a new session name."
             )
-        load_workflow_class(config.workflow.workflow_name)
+        validate_workflow_spec(config.workflow.workflow_name)
         snapshot = await ensure_unused_terminal_session(name)
 
-        # Stage 2: install and authenticate the native agent CLI while we still own the TTY.
+        # Stage 2: verify CLI installation, then overlap non-interactive auth probing with server boot.
         setup_logging(replace(config.logging, file=None))
         runtime_class = get_agent_runtime_class(config.workflow.harness_or_default)
         executable = await runtime_class.ensure_installed()
-        await runtime_class.ensure_authenticated(executable, model=config.workflow.entry_model)
         if (task := config.workflow.task) is not None:
             config.workflow.task = task.resolve()
 
@@ -80,7 +85,14 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
         started = False
         bound = False
         try:
-            await start_terminal_server_shielded(terminal)
+            ready, _ = await asyncio.gather(
+                runtime_class.can_open_standby(model=config.workflow.entry_model),
+                start_terminal_server_shielded(terminal),
+            )
+            if not ready:
+                await runtime_class.ensure_authenticated(
+                    executable, model=config.workflow.entry_model
+                )
             bound = bind_session_storage(name, config.output_dir)
             workspace_id = await terminal.prepare()
             await start_interactive_host(config, record, workspace_id, arguments, mode="run")
@@ -124,7 +136,7 @@ async def resume_existing_workflow(
                                                        --> return True
     """
     from fore_rsi.agent_runtimes import get_agent_runtime_class
-    from fore_rsi.rsi_workflows import load_workflow_class
+    from fore_rsi.rsi_workflows import validate_workflow_spec, workflow_supports_standby
 
     name = cast(str, config.session)
     supplied_options = supplied_option_names(arguments)
@@ -165,12 +177,12 @@ async def resume_existing_workflow(
         config.cache_dir = resolved_cache
         if isinstance(saved_wd := session.get("working_directory"), str) and Path(saved_wd).is_dir():
             os.chdir(saved_wd)
-        workflow_class = load_workflow_class(workflow_spec)
+        validate_workflow_spec(workflow_spec)
         runtime_class = get_agent_runtime_class(merged_workflow.harness_or_default)
 
         setup_logging(replace(config.logging, file=None))
         if standby:
-            if not workflow_class.supports_standby or not await runtime_class.can_open_standby(
+            if not workflow_supports_standby(workflow_spec) or not await runtime_class.can_open_standby(
                 model=merged_workflow.entry_model
             ):
                 from fore_rsi.agent_runtimes.saved_transcript import (
@@ -284,12 +296,16 @@ async def start_interactive_host(
     session_dir = WorkflowRunner.session_directory(config.output_dir, cast(str, config.session))
     log_path = (config.logging.file or WorkflowRunner.host_log_path(session_dir)).expanduser()
     log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    from fore_rsi.ui.tui.tui_runner import sanitized_terminal_env
+
+    host_env = sanitized_terminal_env(extra={HOST_CONFIG_ENV_VAR: serialize_host_config(config)})
     with log_path.open("ab") as diagnostics:
         host = subprocess.Popen(  # noqa: ASYNC220
             [sys.executable, "-P", "-m", __name__, mode, workspace_id, *arguments],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=diagnostics,
+            env=host_env,
             start_new_session=os.name != "nt",
             creationflags=subprocess.DETACHED_PROCESS if os.name == "nt" else 0,
         )
@@ -316,8 +332,10 @@ async def start_interactive_host(
         return mode == "standby" or data.get("state") == WorkflowState.RUNNING.value
 
     async def wait_for_record() -> None:
+        poll_interval = 0.015
         while not record_published() and host.poll() is None:
-            await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
+            await asyncio.sleep(poll_interval)
+            poll_interval = min(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS, poll_interval * 1.8)
 
     try:
         await wait_for_record()
@@ -350,7 +368,13 @@ async def run_interactive_host(
     """Run or resume the selected workflow inside `workspace_id` from the detached host subprocess."""
     from fore_rsi.rsi_workflows import create_workflow_runner
 
-    config = parse_args(arguments)
+    serialized_config = os.environ.pop(HOST_CONFIG_ENV_VAR, None)
+    if serialized_config:
+        config = deserialize_host_config(serialized_config)
+    else:
+        from fore_rsi.cli.parser import parse_args
+
+        config = parse_args(arguments)
     if config.session is None:
         config.session = Config.DEFAULT_SESSION_NAME
     config.output_dir = resolve_session_storage(
@@ -396,6 +420,7 @@ async def request_standby_resume(session_dir: Path) -> bool:
     request = WorkflowRunner.resume_request_path(session_dir)
     write_private_text(request, "resume\n")
     deadline = monotonic() + STANDBY_RESUME_TIMEOUT_SECONDS
+    poll_interval = 0.015
     while (
         request.is_file()
         and (session := WorkflowRunner.read_workflow_session(session_dir)) is not None
@@ -407,7 +432,8 @@ async def request_standby_resume(session_dir: Path) -> bool:
                 f"The standby workflow host did not resume within {STANDBY_RESUME_TIMEOUT_SECONDS:.0f}s; "
                 f"see {WorkflowRunner.host_log_path(session_dir)}."
             )
-        await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
+        await asyncio.sleep(poll_interval)
+        poll_interval = min(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS, poll_interval * 1.8)
     session = WorkflowRunner.read_workflow_session(session_dir)
     if session is not None and (
         session.get("state") == WorkflowState.RUNNING.value or session.get("standby_live")
@@ -442,6 +468,43 @@ async def start_terminal_server_shielded(terminal: TuiRunner) -> None:
     except asyncio.CancelledError:
         await asyncio.gather(server, return_exceptions=True)
         raise
+
+
+def serialize_host_config(config: Config) -> str:
+    """Encode a validated `Config` into JSON for direct handoff to the detached host subprocess."""
+    raw = asdict(config)
+    raw["output_dir"] = str(config.output_dir)
+    raw["cache_dir"] = str(config.cache_dir)
+    raw["workflow"]["task"] = str(config.workflow.task) if config.workflow.task is not None else None
+    raw["logging"]["file"] = str(config.logging.file) if config.logging.file is not None else None
+    return json.dumps(raw)
+
+
+def deserialize_host_config(payload: str) -> Config:
+    """Reconstruct `Config` inside `run_interactive_host` without re-importing `tyro`."""
+    raw = json.loads(payload)
+    wf = raw["workflow"]
+    lg = raw["logging"]
+    return Config(
+        session_action=raw.get("session_action"),
+        session=raw.get("session"),
+        output_dir=Path(raw["output_dir"]),
+        cache_dir=Path(raw["cache_dir"]),
+        workflow=WorkflowConfig(
+            workflow_name=wf["workflow_name"],
+            task=Path(wf["task"]) if wf.get("task") is not None else None,
+            harness=wf.get("harness"),
+            entry_model=wf.get("entry_model"),
+            entry_effort=wf.get("entry_effort"),
+            max_attempts=int(wf["max_attempts"]),
+            max_rounds_without_progress=int(wf["max_rounds_without_progress"]),
+        ),
+        logging=LoggingConfig(
+            level=lg["level"],
+            file=Path(lg["file"]) if lg.get("file") is not None else None,
+            format=lg["format"],
+        ),
+    )
 
 
 async def rollback_failed_launch(

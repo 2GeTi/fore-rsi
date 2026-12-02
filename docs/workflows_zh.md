@@ -84,11 +84,13 @@ flowchart TD
 
 ## 内置 Inference 推理工作流
 
-`InferenceWorkflow`（`workflow_name = "inference"`，通过 `--workflow inference` 启动）继承自 `DefaultWorkflow`，围绕“一个模型、一个芯片、一个特定集群状态，交付一套定制化推理代码”的核心理念定制：剥离通用推理框架的热路径动态分发与冗余拷贝开销，将内核、图捕获、KV/状态池、调度与通信直接收敛为一套完整可验证的定制化推理实现。
+`InferenceWorkflow`（`workflow_name = "inference"`，通过 `--workflow inference` 启动）继承自 `DefaultWorkflow`，围绕“一个模型 × 一个芯片 × 一个特定集群负载状态，交付一套极致定制化推理代码”的核心理念构建：不再停留在黑盒服务参数扫描，而是锁定目标模型的精确张量形状、实机芯片与互连拓扑以及具体集群并发负载状态，剥离通用推理框架热路径上的动态分发、兼容分支与冗余拷贝开销，将算子融合、图捕获、KV/循环状态池、调度与集合通信持续合并收敛为一套完整可交付的定制推理代码与启动配置。
 
 ```bash
 fore-rsi --session sglang-throughput \
   --workflow inference \
+  --harness pi \
+  --model gpt-5.4 \
   --task tasks/inference-optimization/sglang-throughput_zh.md
 ```
 

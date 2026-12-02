@@ -207,6 +207,7 @@ async def submit_exploration_item(*, explorer: "ExplorerAgent") -> dict[str, str
 async def report_no_viable_direction(reason: RequiredText, *, explorer: "ExplorerAgent") -> dict[str, bool]:
     """End this direction search without creating an item. Explain why no distinct, feasible work remains."""
     explorer.require_tool_submission(report_no_viable_direction.__name__)
+    explorer.reported_no_viable_direction = True
     logger.info("{} found no viable direction: {}", explorer.get_full_name(), reason)
     return {"submitted": True}
 

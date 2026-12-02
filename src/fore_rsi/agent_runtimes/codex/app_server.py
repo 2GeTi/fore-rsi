@@ -53,10 +53,16 @@ class CodexAppServer:
     TOKEN_ENV = "FORE_RSI_CODEX_REMOTE_TOKEN"
     TERMINATE_TIMEOUT_SECONDS = 5.0
 
-    def __init__(self, *, on_activity: Callable[[bool], None] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        on_activity: Callable[[bool], None] | None = None,
+        on_prompt_accepted: Callable[[], None] | None = None,
+    ) -> None:
         """Allocate a fresh capability token and empty RPC/turn tracking tables."""
         self.codex_home: Path
         self.on_activity = on_activity
+        self.on_prompt_accepted = on_prompt_accepted
         self.token = token_urlsafe(32)
         self.url: str | None = None
         self.process: asyncio.subprocess.Process | None = None
@@ -240,6 +246,9 @@ class CodexAppServer:
         mode: Literal["queue", "steer"],
     ) -> None:
         """Send a registered `client_id` message via `thread/queue/add` or `turn/start` (`steer`)."""
+        if mode == "queue":
+            async with self.settled:
+                self.turn_failure = None
         parameters = {
             "threadId": self.thread_id,
             "clientUserMessageId": client_id,
@@ -382,6 +391,8 @@ class CodexAppServer:
             client_id = item.get("clientId")
             if item_type == "userMessage" and client_id in self.pending_inputs:
                 self.pending_inputs[client_id] = parameters["turnId"]
+                if self.on_prompt_accepted is not None:
+                    self.on_prompt_accepted()
             return
         if method == "item/completed":
             item = parameters.get("item") or {}
@@ -427,6 +438,8 @@ class CodexAppServer:
         ):
             completed = [client for client, target in self.pending_inputs.items() if target is None]
         if completed:
+            if error is None and self.on_prompt_accepted is not None:
+                self.on_prompt_accepted()
             async with self.settled:
                 for client in completed:
                     self.pending_inputs.pop(client, None)

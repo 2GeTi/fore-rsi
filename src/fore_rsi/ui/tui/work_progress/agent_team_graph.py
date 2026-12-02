@@ -350,7 +350,7 @@ class AgentTeamGraph(ScrollView):
             wg_cell.truncate(WG_WIDTH, overflow="ellipsis", pad=True)
             row.append_text(wg_cell)
             if has_exp_col:
-                row.append(" ──►".ljust(BUS_WIDTH), style="dim")
+                row.append(" " * BUS_WIDTH)
 
         if has_exp_col:
             exp_title = f"{self.app.tr('Experiment pool')} {exp_busy}/{exp_total}"

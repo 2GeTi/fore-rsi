@@ -346,6 +346,8 @@ class PiAgentRuntime(AgentRuntime):
         """
         if mode not in {"queue", "steer"}:
             raise ValueError(f"Unsupported Pi message delivery mode: {mode!r}")
+        if mode == "queue":
+            self.last_prompt_accepted = False
         async with self.message_lock:
             agent = await self.get_agent()
             if agent is None:
@@ -357,6 +359,8 @@ class PiAgentRuntime(AgentRuntime):
                     raise RuntimeError(response.json()["error"])
                 response.raise_for_status()
                 self.pending_settled_seq = response.json()["after"]
+                if mode == "queue":
+                    self.last_prompt_accepted = True
 
     async def wait_for_settle(self) -> None:
         """Wait until `ipc.ts` reports that all turns up to `pending_settled_seq` have settled.
@@ -577,6 +581,9 @@ class PiAgentRuntime(AgentRuntime):
             detail = (stderr or stdout).strip() or f"Pi credentials for model {model!r} are invalid."
             raise SystemExit(f"fore-rsi: {detail}")
 
+        if has_local_pi_credentials(environment):
+            return True, None
+
         returncode, stdout, stderr = await run_auth_probe(
             [str(executable), "--offline", "--list-models"],
             environment=environment,
@@ -586,6 +593,42 @@ class PiAgentRuntime(AgentRuntime):
             raise SystemExit(f"fore-rsi: {detail}")
         has_models = bool(stdout.strip()) and not stdout.lstrip().startswith("No models available.")
         return has_models, None
+
+
+PI_AMBIENT_KEY_ENV_VARS = (
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "XAI_API_KEY",
+    "MISTRAL_API_KEY",
+    "GROQ_API_KEY",
+    "DEEPSEEK_API_KEY",
+)
+
+
+def has_local_pi_credentials(environment: dict[str, str]) -> bool:
+    """Return `True` when Pi's `auth.json` or standard provider env vars already hold credentials."""
+    merged_env = os.environ | environment
+    if any(merged_env.get(name, "").strip() for name in PI_AMBIENT_KEY_ENV_VARS):
+        return True
+    override = merged_env.get("PI_CODING_AGENT_DIR")
+    profile_dir = Path(override).expanduser().absolute() if override else Path.home() / ".pi" / "agent"
+    auth_file = profile_dir / "auth.json"
+    if not auth_file.is_file():
+        return False
+    try:
+        parsed = json.loads(auth_file.read_bytes())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    return any(
+        (isinstance(val, str) and bool(val.strip()))
+        or (isinstance(val, dict) and any(bool(v) for v in val.values()))
+        for val in parsed.values()
+    )
 
 
 class IpcEndpoint(TypedDict):

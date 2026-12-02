@@ -5,5 +5,5 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% extends "default/common/system.j2" %}
 {% block workflow_focus %}
 
-In this `inference` workflow, the objective is bespoke co-design: for one fixed model architecture, one fixed accelerator chip, and one specific cluster and workload state, strip away general-purpose serving overhead and deliver one cohesive, customized inference codebase backed by verified throughput, latency, and quality measurements.
+In this `inference` workflow, the core thesis is bespoke specialization across `1 Model × 1 Chip × 1 Specific Cluster Workload State -> 1 Customized Inference Codebase`: lock onto the exact model dimensions, silicon microarchitecture and interconnect, and live concurrency/workload regime, strip away general-purpose serving dispatch and compatibility overhead across fused kernels, CUDA Graphs, KV/state pools, scheduling, and collectives (never settling for surface CLI flag sweeps), and converge verified branch wins into one unified, self-contained inference codebase and launch configuration.
 {% endblock %}
