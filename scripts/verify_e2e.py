@@ -2317,7 +2317,7 @@ def build_e2e_workflow_class() -> type:
 
 async def verify_outputs_and_tui(session_dir: Path) -> None:
     """Verify `report.md`, PNG progress charts, and headless `WorkProgressApp` operator-stop rendering."""
-    from textual.widgets import Static, Tabs
+    from textual.widgets import Button, Static, Tabs
 
     from fore_rsi.ui.tui.work_progress.agent_team_graph import AgentTeamGraph
     from fore_rsi.ui.tui.work_progress.app import WorkProgressApp
@@ -2383,7 +2383,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         await pilot.pause()
         status_banner = str(app.query_one("#session-status", Static).render())
         cost_banner = str(app.query_one("#session-cost", Static).render())
-        canvas_text = str(app.query_one(ExplorationGraph).canvas_surface.render())
+        graph = app.query_one(ExplorationGraph)
+        canvas_text = str(graph.canvas_surface.render())
         if (
             "Stopped by user" in status_banner
             or app.query("#session-actions")
@@ -2421,6 +2422,41 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             raise AssertionError(f"Expected 1 Watchdog report in TUI, got {app.report_paths}")
         if app.details.tab != "overview-tab" or app.query("#detail-name") or app.query("#detail-parents"):
             raise AssertionError("Expected static left-aligned `#detail-tabs` bar opened on `overview-tab`.")
+
+        selected = app.selected
+        original_width, original_height = graph.canvas_width, graph.canvas_height
+        zoom_out = app.query_one("#graph-zoom-out", Button)
+        zoom_in = app.query_one("#graph-zoom-in", Button)
+        zoom_reset = app.query_one("#graph-zoom-reset", Button)
+        await pilot.click(zoom_out)
+        await pilot.press("minus")
+        await pilot.pause()
+        if (
+            str(zoom_reset.label) != "50%"
+            or not zoom_out.disabled
+            or graph.canvas_width >= original_width
+            or graph.canvas_height >= original_height
+            or "►" not in str(graph.canvas_surface.render())
+        ):
+            raise AssertionError("Expected a compact lineage graph with links at the lower zoom limit.")
+
+        await pilot.click(zoom_reset)
+        await pilot.press("plus", "equals_sign")
+        await pilot.pause()
+        if (
+            str(zoom_reset.label) != "150%"
+            or not zoom_in.disabled
+            or graph.canvas_width <= original_width
+            or graph.canvas_height <= original_height
+            or app.selected != selected
+        ):
+            raise AssertionError("Expected zoom-in to retain the selected node and enlarge the graph.")
+
+        await pilot.press("0")
+        await pilot.pause()
+        if str(zoom_reset.label) != "100%" or str(graph.canvas_surface.render()) != canvas_text:
+            raise AssertionError("Expected reset to restore the default lineage layout.")
+
         import io
 
         from rich.console import Console

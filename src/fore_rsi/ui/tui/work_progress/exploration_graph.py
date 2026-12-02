@@ -180,6 +180,7 @@ class RenderedCard:
     lineage_style: str
     body_rows: tuple[tuple[str, str], ...]
     working: bool
+    width: int = BOX_WIDTH
     baked: BakedCometBox | None = field(default=None, repr=False)
     painted_tick: int | None = None
 
@@ -205,14 +206,19 @@ class ExplorationGraph(ScrollView):
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [
-        (key, f"move_node('{key}')", "") for key in ("left", "right", "up", "down")
+        *((key, f"move_node('{key}')", "") for key in ("left", "right", "up", "down")),
+        ("minus", "app.zoom_graph(-1)", ""),
+        ("plus,equals_sign", "app.zoom_graph(1)", ""),
+        ("0", "app.zoom_graph(0)", ""),
     ]
+    ZOOM_LEVELS = (50, 75, 100, 125, 150)
 
     def __init__(self) -> None:
         """Initialize empty canvas buffers, Strip row cache, and paused animation state."""
         super().__init__()
         self.canvas_surface = CanvasSurfaceProxy(self)
         self.selected: GraphNode | None = None
+        self.zoom_percent = 100
         self.node_regions: dict[Region, GraphNode] = {}
         self.canvas_width = 0
         self.canvas_height = 0
@@ -259,6 +265,15 @@ class ExplorationGraph(ScrollView):
                 --> `sync_animation_timer()` --> rebuild `canvas_rows` --> `flush_canvas`
         """
         old_size = (self.canvas_width, self.canvas_height)
+        scale = self.zoom_percent / 100
+        box_width = self.box_width
+        # Leave room for edge lanes, merge collectors, and arrowheads at compact zooms.
+        gutter_width = max(7, round(GUTTER_WIDTH * scale))
+        column_step = box_width + gutter_width
+        card_height = max(4, round(CARD_HEIGHT * scale))
+        watchdog_height = max(4, round(WATCHDOG_CARD_HEIGHT * scale))
+        row_gap = max(1, round(ROW_GAP * scale))
+        body_row_limit = None if scale >= 1 else card_height - 4
         by_id = {item.exploration_id: item for item in items}
         statuses: dict[str, DisplayStatus] = {
             key: self.app.display_status(item) for key, item in by_id.items()
@@ -268,7 +283,7 @@ class ExplorationGraph(ScrollView):
         selected_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
         selected_report = selected if isinstance(selected, Path) else None
         body_rows_by_key: dict[str, tuple[tuple[str, str], ...]] = {
-            key: self.card_body_rows(item, statuses.get(key))
+            key: self.card_body_rows(item, statuses.get(key))[:body_row_limit]
             for key, item in by_id.items()
             if key is not None
         }
@@ -276,6 +291,9 @@ class ExplorationGraph(ScrollView):
             items,
             hidden,
             body_row_counts={key: len(rows) for key, rows in body_rows_by_key.items()},
+            column_step=column_step,
+            card_height=card_height,
+            row_gap=row_gap,
         )
 
         incoming: dict[str, list[object]] = defaultdict(list)
@@ -291,7 +309,7 @@ class ExplorationGraph(ScrollView):
             if source not in column_sources[source_x]:
                 column_sources[source_x].append(source)
         source_channels: dict[tuple[int, object], int] = {}
-        usable_channels = max(1, GUTTER_WIDTH - 5)
+        usable_channels = gutter_width - 5
         for source_x, group in column_sources.items():
             ordered = sorted(group, key=lambda key: node_midpoint(positions[key][1], heights[key]))
             start_lane = max(0, (usable_channels - min(len(ordered), usable_channels)) // 2)
@@ -330,7 +348,7 @@ class ExplorationGraph(ScrollView):
                 continue
             source_x, source_y = positions[source]
             target_x, target_y = positions[target]
-            start_x = source_x + BOX_WIDTH
+            start_x = source_x + box_width
             start_y = node_midpoint(source_y, heights[source])
             mid_x = start_x + 1 + source_channels[source_x, source]
             self.draw_routed_edge(
@@ -348,7 +366,7 @@ class ExplorationGraph(ScrollView):
             if len(sources) == 1:
                 source = sources[0]
                 source_x, source_y = positions[source]
-                start_x = source_x + BOX_WIDTH
+                start_x = source_x + box_width
                 start_y = node_midpoint(source_y, heights[source])
                 mid_x = start_x + 1 + source_channels[source_x, source]
                 pairs = edge_lineages.get((source, target), set())
@@ -362,7 +380,7 @@ class ExplorationGraph(ScrollView):
             merged_pairs: set[tuple[str, str]] = set()
             for attach_y, source in zip(branch_rows, sources):
                 source_x, source_y = positions[source]
-                start_x = source_x + BOX_WIDTH
+                start_x = source_x + box_width
                 start_y = node_midpoint(source_y, heights[source])
                 mid_x = start_x + 1 + source_channels[source_x, source]
                 pairs = edge_lineages.get((source, target), set())
@@ -390,7 +408,7 @@ class ExplorationGraph(ScrollView):
             item = by_id.get(key)
             height = heights[key]
             if item:
-                self.node_regions[Region(x, y, BOX_WIDTH, height)] = item
+                self.node_regions[Region(x, y, box_width, height)] = item
             status = statuses.get(key)
             subtitle, color = styles.get(key, ("External reference", "default"))
             is_selected = key == selected_id
@@ -406,7 +424,7 @@ class ExplorationGraph(ScrollView):
             lineage_tag, lineage_style = self.lineage_badge(
                 key, item, status_label=status_label, glyph=glyph
             )
-            body_rows = body_rows_by_key.get(key) or self.card_body_rows(item, status)
+            body_rows = body_rows_by_key.get(key, ())
             card = RenderedCard(
                 node=item,
                 x=x,
@@ -423,13 +441,14 @@ class ExplorationGraph(ScrollView):
                 lineage_style=lineage_style,
                 body_rows=body_rows,
                 working=working,
+                width=box_width,
             )
             self.cards.append(card)
             if working:
                 self.active_nodes.append(card)
             self.paint_card(card)
 
-        dag_width = max((x + BOX_WIDTH + CANVAS_PAD_X for x, _ in positions.values()), default=0)
+        dag_width = max((x + box_width + CANVAS_PAD_X for x, _ in positions.values()), default=0)
         dag_bottom = max(
             (y + heights[key] for key, (_, y) in positions.items()),
             default=0,
@@ -441,14 +460,14 @@ class ExplorationGraph(ScrollView):
         if watchdog_reports:
             chain_y = dag_bottom + 2 if dag_bottom else CANVAS_PAD_Y
             for index, report_path in enumerate(watchdog_reports):
-                x = CANVAS_PAD_X + index * COLUMN_STEP
+                x = CANVAS_PAD_X + index * column_step
                 number = index + 1
                 is_selected = report_path == selected_report
                 card = RenderedCard(
                     node=report_path,
                     x=x,
                     y=chain_y,
-                    height=WATCHDOG_CARD_HEIGHT,
+                    height=watchdog_height,
                     selected=is_selected,
                     color=COLOR_SKY,
                     muted=False,
@@ -460,14 +479,15 @@ class ExplorationGraph(ScrollView):
                     lineage_style="dim",
                     body_rows=(),
                     working=False,
+                    width=box_width,
                 )
                 self.cards.append(card)
                 self.paint_card(card)
-                self.node_regions[Region(x, chain_y, BOX_WIDTH, WATCHDOG_CARD_HEIGHT)] = report_path
+                self.node_regions[Region(x, chain_y, box_width, watchdog_height)] = report_path
                 if index > 0:
-                    prev_end = CANVAS_PAD_X + (index - 1) * COLUMN_STEP + BOX_WIDTH
+                    prev_end = x - gutter_width
                     arrow_x = x - 2
-                    wire_y = node_midpoint(chain_y, WATCHDOG_CARD_HEIGHT)
+                    wire_y = node_midpoint(chain_y, watchdog_height)
                     self.edge_arrows.add((arrow_x, wire_y))
                     self.draw_routed_edge(
                         (prev_end, wire_y),
@@ -476,9 +496,9 @@ class ExplorationGraph(ScrollView):
                         set(),
                     )
             watchdog_width = (
-                CANVAS_PAD_X + (len(watchdog_reports) - 1) * COLUMN_STEP + BOX_WIDTH + CANVAS_PAD_X
+                (len(watchdog_reports) - 1) * column_step + box_width + 2 * CANVAS_PAD_X
             )
-            total_height = chain_y + WATCHDOG_CARD_HEIGHT + CANVAS_PAD_Y
+            total_height = chain_y + watchdog_height + CANVAS_PAD_Y
 
         self.canvas_width = max(dag_width, watchdog_width)
         self.canvas_height = total_height
@@ -646,13 +666,14 @@ class ExplorationGraph(ScrollView):
         pairs: set[tuple[str, str]],
     ) -> None:
         """Draw a `┄┄┄ #parent ┄┄┄` pass-through bridge across a skipped intermediate column."""
-        max_tag = BOX_WIDTH - 6
+        box_width = self.box_width
+        max_tag = box_width - 6
         raw_tag = f"#{parent_id}"
         if len(raw_tag) > max_tag:
             raw_tag = raw_tag[: max_tag - 1] + "…"
         tag = f" {raw_tag} "
-        left_pad = (BOX_WIDTH - len(tag)) // 2
-        right_pad = BOX_WIDTH - len(tag) - left_pad
+        left_pad = (box_width - len(tag)) // 2
+        right_pad = box_width - len(tag) - left_pad
         bridge = (SKIP_RAIL_GLYPH * left_pad) + tag + (SKIP_RAIL_GLYPH * right_pad)
         for offset, ch in enumerate(bridge):
             cx = x0 + offset
@@ -764,7 +785,7 @@ class ExplorationGraph(ScrollView):
                     run_chars.clear()
                     run_style = None
                 row.append_text(box_line)
-                x += BOX_WIDTH
+                x += self.box_width
                 continue
             char, style = self.resolve_edge_cell(x, y, selected_id)
             if style != run_style and run_chars:
@@ -817,7 +838,7 @@ class ExplorationGraph(ScrollView):
         if item is None or not item.parent_exploration_ids:
             return ("", "dim")
         left_cells = Text(f"{glyph} {status_label}".strip(), no_wrap=True).cell_len
-        max_cells = max(10, INNER_WIDTH - min(left_cells, 16) - 2)
+        max_cells = max(10, self.box_width - 4 - min(left_cells, 16) - 2)
         return (
             format_parent_lineage_tag(
                 item.parent_exploration_ids,
@@ -978,11 +999,24 @@ class ExplorationGraph(ScrollView):
         conditions.discard("")
         return len(conditions) > 1
 
-    def action_move_node(self, direction: str) -> None:
-        """Select and scroll to the nearest exploration or Watchdog card in `direction`."""
-        if not self.node_regions:
-            return
-        current = next(
+    @property
+    def box_width(self) -> int:
+        """Return the terminal cells reserved for cards and skip rails at the current zoom."""
+        return BOX_WIDTH * self.zoom_percent // 100
+
+    def change_zoom(self, step: int) -> bool:
+        """Move through the zoom levels, reset on zero, and report whether to redraw."""
+        levels = self.ZOOM_LEVELS
+        current = levels.index(self.zoom_percent)
+        index = max(0, min(len(levels) - 1, current + step)) if step else levels.index(100)
+        if index == current:
+            return False
+        self.zoom_percent = levels[index]
+        return True
+
+    def selected_region(self) -> Region | None:
+        """Find the selected card in document coordinates."""
+        return next(
             (
                 region
                 for region, node in self.node_regions.items()
@@ -990,6 +1024,17 @@ class ExplorationGraph(ScrollView):
             ),
             None,
         )
+
+    def reveal_selection(self) -> None:
+        """Reveal the selected card once the zoomed layout has been rendered."""
+        if (region := self.selected_region()) is not None:
+            self.scroll_to_region(region, animate=False, immediate=True)
+
+    def action_move_node(self, direction: str) -> None:
+        """Select and scroll to the nearest exploration or Watchdog card in `direction`."""
+        if not self.node_regions:
+            return
+        current = self.selected_region()
         if current is None:
             target = next(iter(self.node_regions))
         else:
@@ -1501,11 +1546,11 @@ def format_reference_card_footer(
     )
 
 
-def padded_card_line(content: Text) -> Text:
-    """Truncate or right-pad `content` to `INNER_WIDTH` cells with 1-space inner card margins."""
+def padded_card_line(content: Text, width: int) -> Text:
+    """Fit `content` inside a card of `width` cells with a margin at each border."""
     fitted = content.copy()
     fitted.no_wrap = True
-    fitted.truncate(INNER_WIDTH, overflow="ellipsis", pad=True)
+    fitted.truncate(width - 4, overflow="ellipsis", pad=True)
     return Text.assemble(" ", fitted, " ")
 
 
@@ -1526,7 +1571,7 @@ def format_title_row(card: RenderedCard) -> Text:
     else:
         title_style = f"bold {card.color}" if card.selected and card.color != "default" else "bold"
         row.append(clean_title, style=title_style)
-    return padded_card_line(row)
+    return padded_card_line(row, card.width)
 
 
 def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
@@ -1553,20 +1598,21 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
     )
     right = Text(card.lineage_tag, style=tag_style, no_wrap=True) if card.lineage_tag else Text()
     if not right.plain:
-        return padded_card_line(left)
+        return padded_card_line(left, card.width)
 
-    max_left = max(8, INNER_WIDTH - right.cell_len - 1)
+    inner_width = card.width - 4
+    max_left = max(8, inner_width - right.cell_len - 1)
     if left.cell_len > max_left:
         left.truncate(max_left, overflow="ellipsis")
-    gap = max(1, INNER_WIDTH - left.cell_len - right.cell_len)
+    gap = max(1, inner_width - left.cell_len - right.cell_len)
     combined = Text.assemble(left, " " * gap, right)
-    return padded_card_line(combined)
+    return padded_card_line(combined, card.width)
 
 
-def format_body_row(text: str, style: str, *, muted: bool, selected: bool) -> Text:
+def format_body_row(text: str, style: str, *, width: int, muted: bool, selected: bool) -> Text:
     """Format one metric or stage line inside an exploration card."""
     row_style = "dim" if (muted and not selected) else style
-    return padded_card_line(Text(" ".join(text.split()), style=row_style, no_wrap=True))
+    return padded_card_line(Text(" ".join(text.split()), style=row_style, no_wrap=True), width)
 
 
 def active_comet_styles(color: str) -> tuple[str, str]:
@@ -1776,7 +1822,7 @@ def bake_node_card(card: RenderedCard) -> BakedCometBox:
     """Pre-bake static and animated frames for an `ExplorationGraph` card with multi-row metrics."""
     title_row = format_title_row(card)
     rendered_body = [
-        format_body_row(text, style, muted=card.muted, selected=card.selected)
+        format_body_row(text, style, width=card.width, muted=card.muted, selected=card.selected)
         for text, style in card.body_rows
     ]
 
@@ -1784,7 +1830,7 @@ def bake_node_card(card: RenderedCard) -> BakedCometBox:
         return [title_row, format_status_row(card, spinner), *rendered_body]
 
     return bake_comet_box(
-        width=BOX_WIDTH,
+        width=card.width,
         height=card.height,
         color=card.color,
         selected=card.selected,
@@ -1824,6 +1870,8 @@ def place_column_toward_targets(
     column: Sequence[object],
     heights: dict[object, int],
     desired_centers: dict[object, float],
+    *,
+    row_gap: int = ROW_GAP,
 ) -> dict[object, int]:
     """Place `column` items near `desired_centers` without overlap via colliding-block centering.
 
@@ -1835,14 +1883,14 @@ def place_column_toward_targets(
     block_starts: list[float] = []
 
     def block_span(members: Sequence[object]) -> int:
-        return sum(heights[m] for m in members) + ROW_GAP * (len(members) - 1)
+        return sum(heights[m] for m in members) + row_gap * (len(members) - 1)
 
     def ideal_block_start(members: Sequence[object]) -> float:
         offsets: list[tuple[int, object]] = []
         offset = 0
         for member in members:
             offsets.append((offset, member))
-            offset += heights[member] + ROW_GAP
+            offset += heights[member] + row_gap
         deltas = [
             desired_centers[member] - (rel_y + heights[member] // 2)
             for rel_y, member in offsets
@@ -1854,7 +1902,7 @@ def place_column_toward_targets(
         blocks.append([key])
         block_starts.append(ideal_block_start(blocks[-1]))
         while len(blocks) >= 2:
-            prev_end = block_starts[-2] + block_span(blocks[-2]) + ROW_GAP
+            prev_end = block_starts[-2] + block_span(blocks[-2]) + row_gap
             if prev_end <= block_starts[-1]:
                 break
             merged = blocks[-2] + blocks[-1]
@@ -1866,11 +1914,11 @@ def place_column_toward_targets(
     for members, start in zip(blocks, block_starts):
         cursor = round(start)
         if prev_bottom is not None:
-            cursor = max(cursor, prev_bottom + ROW_GAP)
+            cursor = max(cursor, prev_bottom + row_gap)
         for member in members:
             ys[member] = cursor
-            cursor += heights[member] + ROW_GAP
-        prev_bottom = cursor - ROW_GAP
+            cursor += heights[member] + row_gap
+        prev_bottom = cursor - row_gap
     return ys
 
 
@@ -1879,6 +1927,9 @@ def layout(
     hidden=frozenset(),
     *,
     body_row_counts: Mapping[str, int] | None = None,
+    column_step: int = COLUMN_STEP,
+    card_height: int = CARD_HEIGHT,
+    row_gap: int = ROW_GAP,
 ):
     """Compute `(positions, edges, heights, parents, depths, edge_lineages)` with shared skip trunks.
 
@@ -1960,8 +2011,8 @@ def layout(
                 if body_row_counts is not None and str(key) in body_row_counts
                 else count_default_body_rows(by_id.get(str(key)))
             )
-            min_card_h = max(CARD_HEIGHT, 4 + max(1, row_count or 1))
-            in_deg_h = CARD_HEIGHT if in_deg <= 3 else in_deg + 2 + (1 - in_deg % 2)
+            min_card_h = max(card_height, 4 + (row_count or 0))
+            in_deg_h = 2 * (in_deg // 2) + 3
             heights[key] = max(min_card_h, in_deg_h)
 
     max_depth = max(columns)
@@ -1987,7 +2038,7 @@ def layout(
     cursor = 0
     for key in columns[0]:
         y_coords[key] = cursor
-        cursor += heights[key] + ROW_GAP
+        cursor += heights[key] + row_gap
 
     for depth in range(1, max_depth + 1):
         desired = {
@@ -1996,7 +2047,7 @@ def layout(
             for key in columns[depth]
             if incoming_adj.get(key)
         }
-        y_coords.update(place_column_toward_targets(columns[depth], heights, desired))
+        y_coords.update(place_column_toward_targets(columns[depth], heights, desired, row_gap=row_gap))
 
     # Pass 2 (right-to-left): center parents over the vertical span of their outgoing children.
     for depth in range(max_depth - 1, -1, -1):
@@ -2008,7 +2059,9 @@ def layout(
                 desired_parents[key] = (min(child_mids) + max(child_mids)) / 2.0
             else:
                 desired_parents[key] = float(node_midpoint(y_coords[key], heights[key]))
-        y_coords.update(place_column_toward_targets(columns[depth], heights, desired_parents))
+        y_coords.update(
+            place_column_toward_targets(columns[depth], heights, desired_parents, row_gap=row_gap)
+        )
 
     # Pass 3 (left-to-right): keep skip-level bridges straight and snap leaf columns to parents.
     for depth in range(1, max_depth + 1):
@@ -2025,12 +2078,14 @@ def layout(
                 ) / len(sources)
             else:
                 desired_final[key] = float(node_midpoint(y_coords[key], heights[key]))
-        y_coords.update(place_column_toward_targets(columns[depth], heights, desired_final))
+        y_coords.update(
+            place_column_toward_targets(columns[depth], heights, desired_final, row_gap=row_gap)
+        )
 
     min_y = min(y_coords.values(), default=0)
     shift_y = CANVAS_PAD_Y - min_y
     positions = {
-        key: (CANVAS_PAD_X + depths[key] * COLUMN_STEP, y + shift_y)
+        key: (CANVAS_PAD_X + depths[key] * column_step, y + shift_y)
         for key, y in y_coords.items()
     }
     return positions, edges, heights, parents, depths, edge_lineages

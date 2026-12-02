@@ -63,6 +63,9 @@ def compact_metric_unit(unit: str) -> str:
 
 ZH_TRANSLATIONS: dict[str, str] = {
     "No explorations to display": "暂无可显示的探索节点",
+    "Zoom out (-)": "缩小进展图 (-)",
+    "Reset zoom (0)": "重置进展图缩放 (0)",
+    "Zoom in (+)": "放大进展图 (+)",
     "All explorations are hidden by the active status filter (click the filter dot above to show)": (
         "所有节点已被顶栏状态过滤隐藏（点击上方状态圆点可恢复显示）"
     ),
