@@ -1871,6 +1871,7 @@ def build_e2e_workflow_class() -> type:
 
                     write_private_text(
                         kb_entry_file,
+                        "<!--\nSPDX-License-Identifier: Apache-2.0\n-->\n\n"
                         "# Fusing QKV Projection and RoPE Cuts HBM Round-Trips Below 64 Registers\n\n"
                         "Fusing QKV projection with rotary position embedding eliminates an intermediate HBM "
                         "write-read pass during 256K-context decoding, delivering a verified +25% output "
@@ -2547,6 +2548,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         await app.action_toggle_knowledge_entry(
             "knowledge/kernel-design/fused-qkv-rope-register-bound.md"
         )
+        await app.action_toggle_knowledge_entry("meta-knowledge/evaluation/warm-server-cache-flush.md")
         await pilot.pause()
         kb_console = Console(file=io.StringIO(), width=120, record=True)
         kb_console.print(app.details.render_knowledge_view())
@@ -2555,10 +2557,14 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             app.details.tab != "knowledge-tab"
             or "Domain knowledge (1)" not in kb_text
             or "Meta-knowledge (1)" not in kb_text
+            or any(
+                kb_text.count(entry.title) != 1
+                for entry in (*app.knowledge_entries, *app.meta_knowledge_entries)
+            )
             or "apply_rope_in_registers" not in kb_text
-            or "跨并发顺序评测时复用常驻热服务" not in kb_text
+            or "原理与判断" not in kb_text
         ):
-            raise AssertionError(f"Expected expandable `Knowledge` tab content in TUI, got:\n{kb_text}")
+            raise AssertionError(f"Expected expanded `Knowledge` content with one title per entry, got:\n{kb_text}")
 
         graphs_h_before = app.query_one("#graphs").region.height
         await pilot.click("#team-graph-tab")

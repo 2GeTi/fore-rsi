@@ -46,6 +46,7 @@ from fore_rsi.reporting import (
     relative_improvement_percent,
 )
 from fore_rsi.workflow_runtimes.exploration_pool import format_seconds
+from fore_rsi.workflow_runtimes.knowledge_base import HTML_COMMENT_RE
 
 from .exploration_graph import STATUS_GLYPHS
 from .i18n import (
@@ -1270,12 +1271,7 @@ class ProgressDetails(Vertical):
                     )
                 )
                 if expanded:
-                    cached = self.file_cache.get(entry.path)
-                    body: RenderableType = (
-                        cached[3]
-                        if cached is not None and cached[3] is not None
-                        else Text(entry.summary, style="dim")
-                    )
+                    body = self.render_knowledge_body(entry)
                     parts.append(
                         DisclosureBody(MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH))
                     )
@@ -1346,6 +1342,20 @@ class ProgressDetails(Vertical):
                         )
                     )
         return Group(*parts)
+
+    def render_knowledge_body(self, entry: KnowledgeEntry) -> RenderableType:
+        """Render a cached entry, omitting its leading H1 if the disclosure already shows that title."""
+        cached = self.file_cache.get(entry.path)
+        if cached is None or cached[3] is None:
+            return Text(entry.summary, style="dim")
+
+        source = cached[2].lstrip("\ufeff").lstrip()
+        while comment := HTML_COMMENT_RE.match(source):
+            source = source[comment.end():].lstrip()
+        heading, _, body = source.partition("\n")
+        if heading.startswith("# ") and HTML_COMMENT_RE.sub("", heading[2:]).strip() == entry.title:
+            return self.cached_markdown(body.rstrip())
+        return cached[3]
 
     # ------------------------------------------------------------------
     # Exploration node views: `Proposal` and `Experiments`
