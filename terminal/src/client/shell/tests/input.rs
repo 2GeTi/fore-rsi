@@ -1521,6 +1521,55 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let resuming_text = rendered_lines(&resuming_frame).join("\n");
         assert!(resuming_text.contains("↻ 恢复中…"), "{resuming_text}");
 
+        // Advertising a running session pins `⏸ 暂停` + `■ 终止` (with 2-click confirmation).
+        let mut running_snap = state.snapshot.as_deref().expect("snapshot").clone();
+        running_snap.revision = 4;
+        running_snap.panes[0]
+            .tokens
+            .retain(|(k, _)| !k.starts_with("fore_rsi_can_"));
+        running_snap.panes[0]
+            .tokens
+            .push(("fore_rsi_can_pause".into(), "1".into()));
+        running_snap.panes[0]
+            .tokens
+            .push(("fore_rsi_can_finish".into(), "1".into()));
+        let mut running_surface = surface();
+        running_surface.projection_revision = 4;
+        state.set_snapshot(Box::new(running_snap));
+        state.set_pane_surface(running_surface);
+        let running_frame = state
+            .compose(106, 24)
+            .expect("compose running controls")
+            .frame;
+        let running_text = rendered_lines(&running_frame).join("\n");
+        assert!(running_text.contains("⏸ 暂停"), "{running_text}");
+        assert!(running_text.contains("■ 终止"), "{running_text}");
+        let finish_hit = state.hits.sidebar_finish;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: finish_hit.x + 1,
+            row: finish_hit.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        let confirm_frame = state
+            .compose(106, 24)
+            .expect("compose confirm finish")
+            .frame;
+        let confirm_text = rendered_lines(&confirm_frame).join("\n");
+        assert!(confirm_text.contains("■ 确认终止"), "{confirm_text}");
+        let confirm_hit = state.hits.sidebar_finish;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: confirm_hit.x + 1,
+            row: confirm_hit.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert_eq!(
+            std::fs::read_to_string(resume_session_dir.join("runtime").join(".stop-request"))
+                .expect("written stop request"),
+            "finish\n"
+        );
+
         // Right-click context menu and Prefix mode bar also localize in Chinese.
         let pane_rect = state.hits.panes[0].rect;
         let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {

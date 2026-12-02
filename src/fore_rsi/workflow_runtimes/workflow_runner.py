@@ -136,9 +136,10 @@ class WorkflowRunner:
         if os.name == "nt":
             stop_request.unlink(missing_ok=True)
 
-        # Stage: drop resume requests addressed to an earlier host before publishing this host's
-        # identity, so a request written after publication is never discarded.
+        # Stage: drop resume/stop requests addressed to an earlier host before publishing this
+        # host's identity, so a request written after publication is never discarded.
         self.resume_request_path(self.session_dir).unlink(missing_ok=True)
+        self.stop_request_path(self.session_dir).unlink(missing_ok=True)
         if self.workflow.standby and self.prior_state is not None:
             self.write_session_record(self.prior_state, process, standby=True)
         else:
@@ -543,6 +544,14 @@ class WorkflowRunner:
         return (
             WorkflowRunner.runtime_directory(session_directory)
             / WorkflowConfig.RESUME_REQUEST_NAME
+        )
+
+    @staticmethod
+    def stop_request_path(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime/.stop-request` for UI pause/terminate requests."""
+        return (
+            WorkflowRunner.runtime_directory(session_directory)
+            / WorkflowConfig.STOP_REQUEST_NAME
         )
 
     async def run_until_windows_stop(self, workspace_id: str, stop_request: Path) -> WorkflowState:

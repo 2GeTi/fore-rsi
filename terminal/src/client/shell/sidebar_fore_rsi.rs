@@ -27,6 +27,8 @@ const MEMBER_TOKEN: &str = "fore_rsi_member";
 const ENTRY_TOKEN: &str = "fore_rsi_entry";
 const VIEW_TOKEN: &str = "fore_rsi_view";
 const CAN_RESUME_TOKEN: &str = "fore_rsi_can_resume";
+const CAN_PAUSE_TOKEN: &str = "fore_rsi_can_pause";
+const CAN_FINISH_TOKEN: &str = "fore_rsi_can_finish";
 const SESSION_DIR_TOKEN: &str = "fore_rsi_session_dir";
 const AGENT_STATE_METADATA_KEY: &str = "fore_rsi_state";
 const WORK_PROGRESS_LABEL: &str = "Work progress";
@@ -38,6 +40,16 @@ const RESUME_LABEL: &str = "▶ Resume";
 const RESUME_LABEL_ZH: &str = "▶ 恢复运行";
 const RESUMING_LABEL: &str = "↻ Resuming…";
 const RESUMING_LABEL_ZH: &str = "↻ 恢复中…";
+const PAUSE_LABEL: &str = "⏸ Pause";
+const PAUSE_LABEL_ZH: &str = "⏸ 暂停";
+const PAUSING_LABEL: &str = "↻ Pausing…";
+const PAUSING_LABEL_ZH: &str = "↻ 暂停中…";
+const FINISH_LABEL: &str = "■ Terminate";
+const FINISH_LABEL_ZH: &str = "■ 终止";
+const CONFIRM_FINISH_LABEL: &str = "■ Confirm";
+const CONFIRM_FINISH_LABEL_ZH: &str = "■ 确认终止";
+const FINISHING_LABEL: &str = "↻ Terminating…";
+const FINISHING_LABEL_ZH: &str = "↻ 终止中…";
 const DETACH_LABEL: &str = "detach";
 const DETACH_LABEL_ZH: &str = "后台运行";
 const DETACH_COMPACT_LABEL_ZH: &str = "后台";
@@ -45,6 +57,7 @@ const MENU_LABEL: &str = "menu";
 const MENU_LABEL_ZH: &str = "菜单";
 const UI_LANGUAGE_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
 const RESUME_OPTIMISTIC_TTL: std::time::Duration = std::time::Duration::from_secs(6);
+const CONFIRM_FINISH_TTL: std::time::Duration = std::time::Duration::from_secs(4);
 
 static NEXT_UI_LANGUAGE_TEMP: AtomicU64 = AtomicU64::new(1);
 
@@ -53,9 +66,21 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static RESUMING_SESSION: std::cell::RefCell<Option<(String, std::time::Instant)>> =
         const { std::cell::RefCell::new(None) };
+    static STOPPING_SESSION: std::cell::RefCell<Option<(String, bool, std::time::Instant)>> =
+        const { std::cell::RefCell::new(None) };
+    static CONFIRM_FINISH_SESSION: std::cell::RefCell<Option<(String, std::time::Instant)>> =
+        const { std::cell::RefCell::new(None) };
     #[cfg(test)]
     static TEST_UI_LANGUAGE_PATH: std::cell::RefCell<Option<std::path::PathBuf>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::client::shell) struct ForeRsiControlBar<'a> {
+    pub(in crate::client::shell) session_dir: &'a str,
+    pub(in crate::client::shell) can_resume: bool,
+    pub(in crate::client::shell) can_pause: bool,
+    pub(in crate::client::shell) can_finish: bool,
 }
 
 /// Pane identity is available before the harness has been detected as an agent.
@@ -221,38 +246,72 @@ pub(in crate::client::shell) fn has_active_workflow_agents(snapshot: &ClientShel
     })
 }
 
-/// Return `<session_dir>` when `Work progress` advertises a resumable stopped/failed session.
-pub(in crate::client::shell) fn resumable_session_dir(
-    snapshot: &ClientShellSnapshot,
-) -> Option<&str> {
-    let pane = progress_pane(snapshot)?;
-    let can_resume = token(&pane.tokens, CAN_RESUME_TOKEN).or_else(|| {
+fn progress_flag<'a>(
+    snapshot: &'a ClientShellSnapshot,
+    pane: &'a ClientShellPane,
+    key: &str,
+) -> bool {
+    let val = token(&pane.tokens, key).or_else(|| {
         snapshot
             .agents
             .iter()
             .find(|agent| agent.pane_id == pane.pane_id)
-            .and_then(|agent| token(&agent.tokens, CAN_RESUME_TOKEN))
+            .and_then(|agent| token(&agent.tokens, key))
     });
-    if can_resume != Some("1") {
-        RESUMING_SESSION.with(|slot| {
-            let mut active = slot.borrow_mut();
-            if active.is_some() {
-                *active = None;
-            }
-        });
-        return None;
-    }
-    token(&pane.tokens, SESSION_DIR_TOKEN).or_else(|| {
+    val == Some("1")
+}
+
+/// Return `<session_dir>` and active control flags advertised by `Work progress`.
+pub(in crate::client::shell) fn session_controls(
+    snapshot: &ClientShellSnapshot,
+) -> Option<ForeRsiControlBar<'_>> {
+    let pane = progress_pane(snapshot)?;
+    let session_dir = token(&pane.tokens, SESSION_DIR_TOKEN).or_else(|| {
         snapshot
             .agents
             .iter()
             .find(|agent| agent.pane_id == pane.pane_id)
             .and_then(|agent| token(&agent.tokens, SESSION_DIR_TOKEN))
+    })?;
+    let can_resume = progress_flag(snapshot, pane, CAN_RESUME_TOKEN);
+    let can_pause = progress_flag(snapshot, pane, CAN_PAUSE_TOKEN);
+    let can_finish = progress_flag(snapshot, pane, CAN_FINISH_TOKEN);
+    if !can_resume {
+        RESUMING_SESSION.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+    if !can_pause && !can_finish {
+        STOPPING_SESSION.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+    if !can_finish {
+        CONFIRM_FINISH_SESSION.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+    if !can_resume && !can_pause && !can_finish {
+        return None;
+    }
+    Some(ForeRsiControlBar {
+        session_dir,
+        can_resume,
+        can_pause,
+        can_finish,
     })
 }
 
-/// Atomically write `<session_dir>/runtime/.resume-request` when `▶ Resume` is clicked.
-pub(in crate::client::shell) fn request_workflow_resume(session_dir: &str) -> std::io::Result<()> {
+/// Return `<session_dir>` when `Work progress` advertises a resumable stopped/failed session.
+pub(in crate::client::shell) fn resumable_session_dir(
+    snapshot: &ClientShellSnapshot,
+) -> Option<&str> {
+    session_controls(snapshot)
+        .filter(|ctrl| ctrl.can_resume)
+        .map(|ctrl| ctrl.session_dir)
+}
+
+fn write_runtime_request(session_dir: &str, filename: &str, payload: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
     let runtime_dir = std::path::Path::new(session_dir).join("runtime");
@@ -268,11 +327,8 @@ pub(in crate::client::shell) fn request_workflow_resume(session_dir: &str) -> st
         std::fs::create_dir_all(&runtime_dir)?;
     }
     let sequence = NEXT_UI_LANGUAGE_TEMP.fetch_add(1, Ordering::Relaxed);
-    let temp_path = runtime_dir.join(format!(
-        ".resume-request.tmp-{}-{sequence}",
-        std::process::id()
-    ));
-    let target_path = runtime_dir.join(".resume-request");
+    let temp_path = runtime_dir.join(format!("{filename}.tmp-{}-{sequence}", std::process::id()));
+    let target_path = runtime_dir.join(filename);
     let write_result = (|| -> std::io::Result<()> {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -282,15 +338,23 @@ pub(in crate::client::shell) fn request_workflow_resume(session_dir: &str) -> st
             options.mode(0o600);
         }
         let mut file = options.open(&temp_path)?;
-        file.write_all(b"resume\n")?;
+        file.write_all(payload)?;
         file.flush()?;
         drop(file);
         std::fs::rename(&temp_path, &target_path)
     })();
     if write_result.is_err() {
         let _ = std::fs::remove_file(&temp_path);
-        return write_result;
     }
+    write_result
+}
+
+/// Atomically write `<session_dir>/runtime/.resume-request` when `▶ Resume` is clicked.
+pub(in crate::client::shell) fn request_workflow_resume(session_dir: &str) -> std::io::Result<()> {
+    write_runtime_request(session_dir, ".resume-request", b"resume\n")?;
+    CONFIRM_FINISH_SESSION.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
     RESUMING_SESSION.with(|slot| {
         *slot.borrow_mut() = Some((
             session_dir.to_owned(),
@@ -300,8 +364,76 @@ pub(in crate::client::shell) fn request_workflow_resume(session_dir: &str) -> st
     Ok(())
 }
 
+/// Atomically write `<session_dir>/runtime/.stop-request` (`pause` or `finish`).
+pub(in crate::client::shell) fn request_workflow_stop(
+    session_dir: &str,
+    finish: bool,
+) -> std::io::Result<()> {
+    let payload: &[u8] = if finish { b"finish\n" } else { b"pause\n" };
+    write_runtime_request(session_dir, ".stop-request", payload)?;
+    CONFIRM_FINISH_SESSION.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    STOPPING_SESSION.with(|slot| {
+        *slot.borrow_mut() = Some((
+            session_dir.to_owned(),
+            finish,
+            std::time::Instant::now() + RESUME_OPTIMISTIC_TTL,
+        ));
+    });
+    Ok(())
+}
+
+/// Arm a 4-second inline confirmation on 1st click; return `true` on 2nd click within TTL.
+pub(in crate::client::shell) fn arm_or_confirm_workflow_finish(session_dir: &str) -> bool {
+    CONFIRM_FINISH_SESSION.with(|slot| {
+        let now = std::time::Instant::now();
+        let mut active = slot.borrow_mut();
+        if let Some((dir, until)) = active.as_ref() {
+            if dir == session_dir && now < *until {
+                *active = None;
+                return true;
+            }
+        }
+        *active = Some((session_dir.to_owned(), now + CONFIRM_FINISH_TTL));
+        false
+    })
+}
+
 fn is_session_resuming(session_dir: &str) -> bool {
     RESUMING_SESSION.with(|slot| {
+        let mut active = slot.borrow_mut();
+        match active.as_ref() {
+            Some((dir, until)) if dir == session_dir && std::time::Instant::now() < *until => true,
+            Some(_) => {
+                *active = None;
+                false
+            }
+            None => false,
+        }
+    })
+}
+
+fn session_stopping_mode(session_dir: &str) -> Option<bool> {
+    STOPPING_SESSION.with(|slot| {
+        let mut active = slot.borrow_mut();
+        match active.as_ref() {
+            Some((dir, finish, until))
+                if dir == session_dir && std::time::Instant::now() < *until =>
+            {
+                Some(*finish)
+            }
+            Some(_) => {
+                *active = None;
+                None
+            }
+            None => None,
+        }
+    })
+}
+
+fn is_confirming_finish(session_dir: &str) -> bool {
+    CONFIRM_FINISH_SESSION.with(|slot| {
         let mut active = slot.borrow_mut();
         match active.as_ref() {
             Some((dir, until)) if dir == session_dir && std::time::Instant::now() < *until => true,
@@ -831,15 +963,17 @@ pub(crate) fn render_sidebar(
         return;
     }
     let palette = &config.palette;
-    let resume_dir = if config.fore_rsi && config.mouse_capture && area.height >= 3 {
-        resumable_session_dir(snapshot)
+    let controls = if config.fore_rsi && config.mouse_capture && area.height >= 3 {
+        session_controls(snapshot)
     } else {
         None
     };
-    let bottom_chrome_rows = 1 + u16::from(resume_dir.is_some());
+    let bottom_chrome_rows = 1 + u16::from(controls.is_some());
     hits.sidebar_divider = Rect::new(area.right() - 1, area.y, 1, area.height);
     hits.sidebar_section_divider = Rect::default();
     hits.sidebar_resume = Rect::default();
+    hits.sidebar_pause = Rect::default();
+    hits.sidebar_finish = Rect::default();
     let body = Rect::new(
         area.x,
         area.y,
@@ -971,11 +1105,11 @@ pub(crate) fn render_sidebar(
         );
     }
     let footer_y = area.bottom() - 1;
-    if let Some(session_dir) = resume_dir {
-        render_fore_rsi_resume_bar(
+    if let Some(ctrl) = controls {
+        render_fore_rsi_control_bar(
             buffer,
             Rect::new(area.x, footer_y.saturating_sub(1), body.width, 1),
-            session_dir,
+            ctrl,
             config,
             hits,
         );
@@ -1029,15 +1163,17 @@ pub(crate) fn render_endpoint_sidebar(
         .iter()
         .find(|endpoint| &endpoint.endpoint_id == state.active_endpoint_id)
         .and_then(|endpoint| endpoint.snapshot.as_deref());
-    let resume_dir = if config.fore_rsi && config.mouse_capture && area.height >= 3 {
-        active_snapshot.and_then(resumable_session_dir)
+    let controls = if config.fore_rsi && config.mouse_capture && area.height >= 3 {
+        active_snapshot.and_then(session_controls)
     } else {
         None
     };
-    let bottom_chrome_rows = 1 + u16::from(resume_dir.is_some());
+    let bottom_chrome_rows = 1 + u16::from(controls.is_some());
     hits.sidebar_divider = Rect::new(area.right() - 1, area.y, 1, area.height);
     hits.sidebar_section_divider = Rect::default();
     hits.sidebar_resume = Rect::default();
+    hits.sidebar_pause = Rect::default();
+    hits.sidebar_finish = Rect::default();
     hits.workspace_body = Rect::new(
         area.x,
         area.y,
@@ -1225,11 +1361,11 @@ pub(crate) fn render_endpoint_sidebar(
         super::scroll::render_list_scrollbar(buffer, hits.workspace_scrollbar, metrics, palette);
     }
     let footer_y = area.bottom() - 1;
-    if let Some(session_dir) = resume_dir {
-        render_fore_rsi_resume_bar(
+    if let Some(ctrl) = controls {
+        render_fore_rsi_control_bar(
             buffer,
             Rect::new(area.x, footer_y.saturating_sub(1), body.width, 1),
-            session_dir,
+            ctrl,
             config,
             hits,
         );
@@ -1462,11 +1598,11 @@ fn render_fore_rsi_footer(
     }
 }
 
-/// Render the pinned `▶ Resume` (`▶ 恢复运行`) row directly above the left-sidebar footer.
-fn render_fore_rsi_resume_bar(
+/// Render the pinned `▶ Resume` / `⏸ Pause` / `■ Terminate` row above the left-sidebar footer.
+fn render_fore_rsi_control_bar(
     buffer: &mut Buffer,
     area: Rect,
-    session_dir: &str,
+    ctrl: ForeRsiControlBar<'_>,
     config: &ClientShellConfig,
     hits: &mut ShellHitMap,
 ) {
@@ -1474,30 +1610,138 @@ fn render_fore_rsi_resume_bar(
         return;
     }
     let is_zh = ui_language_is_chinese();
-    let resuming = is_session_resuming(session_dir);
-    let label = match (resuming, is_zh) {
-        (true, true) => RESUMING_LABEL_ZH,
-        (true, false) => RESUMING_LABEL,
-        (false, true) => RESUME_LABEL_ZH,
-        (false, false) => RESUME_LABEL,
-    };
-    let style = if resuming {
-        Style::default().fg(config.palette.subtext0)
+    if is_session_resuming(ctrl.session_dir) {
+        let label = if is_zh {
+            RESUMING_LABEL_ZH
+        } else {
+            RESUMING_LABEL
+        };
+        let pad = u16::from(area.width > display_width(label).saturating_add(1));
+        hits.sidebar_resume = area;
+        put_text(
+            buffer,
+            area.x.saturating_add(pad),
+            area.y,
+            area.width.saturating_sub(pad),
+            label,
+            Style::default().fg(config.palette.subtext0),
+        );
+        return;
+    }
+    if let Some(finishing) = session_stopping_mode(ctrl.session_dir) {
+        let label = match (finishing, is_zh) {
+            (true, true) => FINISHING_LABEL_ZH,
+            (true, false) => FINISHING_LABEL,
+            (false, true) => PAUSING_LABEL_ZH,
+            (false, false) => PAUSING_LABEL,
+        };
+        let pad = u16::from(area.width > display_width(label).saturating_add(1));
+        put_text(
+            buffer,
+            area.x.saturating_add(pad),
+            area.y,
+            area.width.saturating_sub(pad),
+            label,
+            Style::default().fg(config.palette.subtext0),
+        );
+        return;
+    }
+
+    let left_btn = if ctrl.can_resume {
+        Some((
+            if is_zh { RESUME_LABEL_ZH } else { RESUME_LABEL },
+            Style::default()
+                .fg(config.palette.green)
+                .add_modifier(Modifier::BOLD),
+            true,
+        ))
+    } else if ctrl.can_pause {
+        Some((
+            if is_zh { PAUSE_LABEL_ZH } else { PAUSE_LABEL },
+            Style::default()
+                .fg(config.palette.yellow)
+                .add_modifier(Modifier::BOLD),
+            false,
+        ))
     } else {
-        Style::default()
-            .fg(config.palette.green)
-            .add_modifier(Modifier::BOLD)
+        None
     };
-    let pad = u16::from(area.width > display_width(label).saturating_add(1));
-    hits.sidebar_resume = area;
-    put_text(
-        buffer,
-        area.x.saturating_add(pad),
-        area.y,
-        area.width.saturating_sub(pad),
-        label,
-        style,
-    );
+
+    let right_btn = if ctrl.can_finish {
+        let confirming = is_confirming_finish(ctrl.session_dir);
+        let label = match (confirming, is_zh) {
+            (true, true) => CONFIRM_FINISH_LABEL_ZH,
+            (true, false) => CONFIRM_FINISH_LABEL,
+            (false, true) => FINISH_LABEL_ZH,
+            (false, false) => FINISH_LABEL,
+        };
+        let mut style = Style::default().fg(config.palette.red);
+        if confirming {
+            style = style
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED);
+        }
+        Some((label, style))
+    } else {
+        None
+    };
+
+    match (left_btn, right_btn) {
+        (Some((label, style, is_resume)), None) => {
+            let pad = u16::from(area.width > display_width(label).saturating_add(1));
+            if is_resume {
+                hits.sidebar_resume = area;
+            } else {
+                hits.sidebar_pause = area;
+            }
+            put_text(
+                buffer,
+                area.x.saturating_add(pad),
+                area.y,
+                area.width.saturating_sub(pad),
+                label,
+                style,
+            );
+        }
+        (None, Some((label, style))) => {
+            let pad = u16::from(area.width > display_width(label).saturating_add(1));
+            hits.sidebar_finish = area;
+            put_text(
+                buffer,
+                area.x.saturating_add(pad),
+                area.y,
+                area.width.saturating_sub(pad),
+                label,
+                style,
+            );
+        }
+        (Some((l_label, l_style, is_resume)), Some((r_label, r_style))) => {
+            let pad = u16::from(area.width > 16);
+            let l_w = display_width(l_label).min(area.width.saturating_sub(pad));
+            let l_x = area.x.saturating_add(pad);
+            let l_rect = Rect::new(l_x, area.y, l_w, 1);
+            if is_resume {
+                hits.sidebar_resume = l_rect;
+            } else {
+                hits.sidebar_pause = l_rect;
+            }
+            put_text(buffer, l_x, area.y, l_w, l_label, l_style);
+
+            let r_w = display_width(r_label);
+            let avail_after_left = area
+                .right()
+                .saturating_sub(l_x.saturating_add(l_w).saturating_add(2));
+            if avail_after_left >= r_w && r_w > 0 {
+                let r_x = area
+                    .right()
+                    .saturating_sub(r_w.saturating_add(pad))
+                    .max(l_x + l_w + 2);
+                hits.sidebar_finish = Rect::new(r_x, area.y, r_w, 1);
+                put_text(buffer, r_x, area.y, r_w, r_label, r_style);
+            }
+        }
+        (None, None) => {}
+    }
 }
 
 fn workflow_member_sort_key(member_name: Option<&str>) -> (u8, u64, &str) {

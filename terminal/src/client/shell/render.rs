@@ -452,6 +452,8 @@ pub(super) fn render_shell(
         hits.agent_sort_toggle = Rect::default();
         hits.new_workspace = Rect::default();
         hits.sidebar_resume = Rect::default();
+        hits.sidebar_pause = Rect::default();
+        hits.sidebar_finish = Rect::default();
         hits.sidebar_detach = Rect::default();
         hits.language_toggle = Rect::default();
         hits.global_launcher = Rect::default();

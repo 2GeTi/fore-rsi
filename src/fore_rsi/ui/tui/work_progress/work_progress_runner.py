@@ -25,13 +25,18 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
     packages remain importable without prepending the project's working directory to `sys.path`,
     using `archive` (`.pyz`) on macOS when provided by `prepare_progress_runtime()`.
     """
+    from fore_rsi.workflow_runtimes.task import read_task_stop
     from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     entry = [str(archive)] if archive is not None else ["-m", __name__]
     cwd = archive.parent if archive is not None else Path.cwd()
     session_dir = get_workflow_session_directory(session_name)
     workflow = WorkflowRunner.read_workflow_session(session_dir)
-    can_resume = workflow is not None and str(workflow.get("state")) in RESUMABLE_STATES
+    state = str(workflow.get("state")) if workflow is not None else ""
+    has_task_stop = read_task_stop(session_dir) is not None
+    can_resume = state in RESUMABLE_STATES
+    can_pause = state == "running" and not has_task_stop
+    can_finish = not has_task_stop and state in {"running", "stopped", "failed", "interrupted"}
     pane = await ensure_terminal_pane(
         session_name,
         key=Config.WORK_PROGRESS_PANE_KEY,
@@ -41,6 +46,8 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
             "fore_rsi_view": "progress",
             "fore_rsi_session_dir": str(session_dir),
             "fore_rsi_can_resume": "1" if can_resume else "0",
+            "fore_rsi_can_pause": "1" if can_pause else "0",
+            "fore_rsi_can_finish": "1" if can_finish else "0",
         },
         command=[sys.executable, "-P", *entry, session_name],
     )

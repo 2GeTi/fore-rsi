@@ -1215,11 +1215,11 @@ def format_parent_lineage_tag(
     max_cells: int,
     language: UiLanguage,
 ) -> str:
-    """Format parent `#ID`s (`父 #1, #3, #7` / `from #1, #3, #7`) without chopping any ID."""
+    """Format parent `#ID`s (`源自 #1, #3, #7` / `from #1, #3, #7`) without chopping any ID."""
     refs = [f"#{pid}" for pid in parent_ids if pid]
     if not refs:
         return ""
-    prefix = "父 " if language == "zh" else "from "
+    prefix = "源自 " if language == "zh" else "from "
     spaced = prefix + ", ".join(refs)
     if Text(spaced, no_wrap=True).cell_len <= max_cells:
         return spaced

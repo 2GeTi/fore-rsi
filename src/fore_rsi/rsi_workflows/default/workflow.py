@@ -9,6 +9,7 @@ and keeps `<session>/report.md` synchronized with live and terminal pool updates
 """
 
 import asyncio
+import json
 import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
@@ -20,6 +21,7 @@ from loguru import logger
 from fore_rsi.config import WorkflowConfig
 from fore_rsi.reporting import BASELINE_ID
 from fore_rsi.reporting.task_report import write_task_report
+from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.prompt_renderer import render_prompt_from_dirs
 from fore_rsi.utils.terminal import run_terminal
 from fore_rsi.workflow_runtimes.base_agent import (
@@ -201,6 +203,7 @@ class DefaultWorkflow(BaseWorkflow):
         workers: list[asyncio.Task[object]] = [
             operator_stop_waiter,
             self.subflow_tasks.create_task(self.watch_resume_requests()),
+            self.subflow_tasks.create_task(self.watch_stop_requests()),
             self.subflow_tasks.create_task(coordinator.receive_task()),
         ]
         if not self.standby and needs_operator_update:
@@ -365,6 +368,81 @@ class DefaultWorkflow(BaseWorkflow):
         self.stop_requested.set()
         self.active_gate.set()
         return mode
+
+    async def watch_stop_requests(self) -> None:
+        """Watch `<session>/runtime/.stop-request` (`pause` or `finish`) from UI controls."""
+        request_file = WorkflowRunner.stop_request_path(self.session_directory)
+        while not self.shutting_down:
+            if request_file.is_file():
+                try:
+                    raw = request_file.read_text(encoding="utf-8", errors="replace").strip().lower()
+                except OSError:
+                    raw = "pause"
+                finally:
+                    request_file.unlink(missing_ok=True)
+                finish_task = raw == "finish"
+                reason = "Stopped from UI" if finish_task else "Paused from UI"
+                self.request_operator_stop(reason, finish_task=finish_task)
+                return
+            await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
+
+    @staticmethod
+    def finalize_paused_session_stop(session_directory: Path, reason: str) -> None:
+        """Finalize an already-paused session offline when the user clicks `Terminate` (`finish`)."""
+        task = Task(session_directory)
+        if task.current_task is None:
+            return
+        stop = task.record_operator_stop(reason.strip())
+        pool = ExplorationPool(session_directory)
+        checkpoint = load_checkpoint(session_directory)
+        interrupted_ids = {run.item_id for run in checkpoint.interrupted_runs}
+        for item in pool.list():
+            if item.exploration_id is None:
+                continue
+            if item.status == "experimenting" or item.exploration_id in interrupted_ids:
+                status = "mature" if item.exploration_id == BASELINE_ID else "retired"
+                pool.update(
+                    item.exploration_id,
+                    status=status,
+                    cleanup_pending=True,
+                    branch_stop_reason=stop.reason,
+                )
+            elif item.status in (
+                "pending_confirmation",
+                "approved",
+                "exploring",
+                "queued_for_experiment",
+            ):
+                status = "mature" if item.exploration_id == BASELINE_ID else "retired"
+                pool.update(
+                    item.exploration_id,
+                    status=status,
+                    branch_stop_reason=stop.reason,
+                )
+        updated_ckpt = checkpoint.model_copy(
+            update={
+                "exploration_groups": [],
+                "interrupted_runs": [],
+                "backfilled_experiments": [],
+            }
+        )
+        save_checkpoint(session_directory, updated_ckpt)
+        record_path = (
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        if record_path.is_file():
+            try:
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+                record["state"] = WorkflowState.STOPPED.value
+                record["stop_reason"] = stop.reason
+                write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                pass
+        write_task_report(
+            pool,
+            task.current_task.task_submission.goal,
+            outcome=stop.reason,
+        )
 
     async def watch_resume_requests(self) -> None:
         """Watch `<session>/runtime/.resume-request` from `WorkProgressApp` or `fore-rsi resume` while in standby.

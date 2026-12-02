@@ -1472,7 +1472,6 @@ class ProgressDetails(Vertical):
             if reference_targets
             else [[]]
         )
-        compact_parent_headers = self.app.language == "en" and len(reference_targets) >= 5
         multi_condition = len(by_condition) > 1 or len(item.measurements) > 1
 
         blocks: list[RenderableType] = [section_heading(self.app.tr("Measurements"))]
@@ -1497,13 +1496,7 @@ class ProgressDetails(Vertical):
             table.add_column(self.app.tr("Measured value"), justify="right", no_wrap=True)
             for pid in ref_chunk:
                 table.add_column(
-                    self.format_reference_column_header(
-                        item,
-                        pid,
-                        direct_parents=direct_parents,
-                        items_by_id=items_by_id,
-                        compact=compact_parent_headers,
-                    ),
+                    self.format_reference_column_header(item, pid, items_by_id=items_by_id),
                     justify="right",
                     no_wrap=True,
                 )
@@ -1546,24 +1539,13 @@ class ProgressDetails(Vertical):
         item: ExplorationItem,
         pid: str,
         *,
-        direct_parents: list[str],
         items_by_id: dict[str, ExplorationItem],
-        compact: bool,
     ) -> Text:
-        """Format a clickable column header (`较 #0 基线`, `较父 #29`) jumping to `#pid`."""
+        """Format a clickable column header (`较 #0`, `较 #29`) jumping to `#pid`."""
         if item.exploration_id == BASELINE_ID:
             label = self.app.tr("Control baseline")
             return Text(label, style="bold dim", no_wrap=True)
-        if pid == BASELINE_ID:
-            label = (
-                self.app.tr("vs #0 (parent)")
-                if BASELINE_ID in direct_parents
-                else self.app.tr("vs #0")
-            )
-        else:
-            template = "vs #{id}" if compact else "vs parent #{id}"
-            label = self.app.tr(template).format(id=pid)
-
+        label = self.app.tr("vs #{id}").format(id=pid)
         if pid in items_by_id:
             return Text(
                 label,

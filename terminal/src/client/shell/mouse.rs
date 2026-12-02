@@ -34,6 +34,59 @@ impl ClientShellState {
             outcome.repaint = true;
             return true;
         }
+        if super::contains(self.hits.sidebar_pause, point) {
+            if matches!(self.overlay, Some(ClientShellOverlay::ContextMenu(_))) {
+                self.overlay = None;
+            }
+            if let Some(ctrl) = self
+                .snapshot
+                .as_deref()
+                .and_then(super::render::sidebar_fore_rsi::session_controls)
+                .filter(|ctrl| ctrl.can_pause)
+            {
+                let session_dir = ctrl.session_dir.to_owned();
+                if super::render::sidebar_fore_rsi::request_workflow_stop(&session_dir, false)
+                    .is_err()
+                {
+                    self.set_endpoint_error(
+                        if super::render::sidebar_fore_rsi::ui_language_is_chinese() {
+                            "无法触发工作流暂停"
+                        } else {
+                            "Cannot trigger workflow pause"
+                        },
+                    );
+                }
+            }
+            outcome.repaint = true;
+            return true;
+        }
+        if super::contains(self.hits.sidebar_finish, point) {
+            if matches!(self.overlay, Some(ClientShellOverlay::ContextMenu(_))) {
+                self.overlay = None;
+            }
+            if let Some(ctrl) = self
+                .snapshot
+                .as_deref()
+                .and_then(super::render::sidebar_fore_rsi::session_controls)
+                .filter(|ctrl| ctrl.can_finish)
+            {
+                let session_dir = ctrl.session_dir.to_owned();
+                if super::render::sidebar_fore_rsi::arm_or_confirm_workflow_finish(&session_dir)
+                    && super::render::sidebar_fore_rsi::request_workflow_stop(&session_dir, true)
+                        .is_err()
+                {
+                    self.set_endpoint_error(
+                        if super::render::sidebar_fore_rsi::ui_language_is_chinese() {
+                            "无法触发任务终止"
+                        } else {
+                            "Cannot trigger task termination"
+                        },
+                    );
+                }
+            }
+            outcome.repaint = true;
+            return true;
+        }
         if super::contains(self.hits.sidebar_detach, point) {
             self.overlay = None;
             self.record_binding(

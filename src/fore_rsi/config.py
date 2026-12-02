@@ -77,6 +77,7 @@ class WorkflowConfig:
     USAGE_RECORD_NAME: ClassVar[str] = "usage.json"
     HOST_LOG_NAME: ClassVar[str] = "workflow.log"
     RESUME_REQUEST_NAME: ClassVar[str] = ".resume-request"
+    STOP_REQUEST_NAME: ClassVar[str] = ".stop-request"
     STOP_POLL_INTERVAL_SECONDS: ClassVar[float] = 0.1
     STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
 

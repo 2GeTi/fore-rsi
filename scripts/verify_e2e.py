@@ -1534,7 +1534,7 @@ def build_e2e_workflow_class() -> type:
                 ExplorationSubmission,
             )
 
-            for bad_title in ("A" * 29, "四前沿新一代统一主干合流", "终极合流：QKV与批处理"):
+            for bad_title in ("A" * 29, "超长探索节点名称测试超过十四个中文字上限"):
                 try:
                     ExplorationSubmission(name=bad_title, description="Valid summary.")
                 except ValidationError:
@@ -1815,6 +1815,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
     report_md = (session_dir / "report.md").read_text(encoding="utf-8")
     assets_dir = session_dir / "report_assets"
     usage_json = session_dir / "runtime" / "usage.json"
+    png_files = sorted(assets_dir.glob("*.png"))
+    milestones_pngs = [p for p in png_files if p.name.endswith("-milestones.png")]
+    search_pngs = [p for p in png_files if p.name.endswith("-search.png")]
     if (
         "+25%" not in report_md
         or "+40%" not in report_md
@@ -1828,11 +1831,21 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         or "$1.52" not in report_md
         or not usage_json.is_file()
         or list(assets_dir.glob("*.csv"))
-        or not list(assets_dir.glob("*.png"))
+        or len(milestones_pngs) != 2
+        or len(search_pngs) != 2
     ):
         raise AssertionError(
-            "Expected gain summary, efficiency/cost table, knowledge base links, usage.json, and PNGs (no CSVs) in session output."
+            "Expected gain summary, efficiency/cost table, knowledge base links, usage.json, and 2 milestone/search PNG pairs in session output."
         )
+    for png_path in png_files:
+        header = png_path.read_bytes()[:24]
+        if header[:8] != b"\x89PNG\r\n\x1a\n" or png_path.stat().st_size < 25_000:
+            raise AssertionError(f"Invalid or unexpectedly small chart PNG: {png_path} ({png_path.stat().st_size}B)")
+        width = int.from_bytes(header[16:20], "big")
+        height = int.from_bytes(header[20:24], "big")
+        expected_dims = (2760, 1240) if png_path.name.endswith("-milestones.png") else (2760, 1380)
+        if (width, height) != expected_dims:
+            raise AssertionError(f"Unexpected PNG dimensions for {png_path.name}: {(width, height)} != {expected_dims}")
 
     app = WorkProgressApp(session_dir)
     async with app.run_test(size=(150, 30)) as pilot:
@@ -2025,7 +2038,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "Team workgroup-1 (explorer-1 / checker-1)" not in body_text
             or "Experimenter experimenter-1" not in body_text
             or "Parents #0" not in body_text
-            or "vs #0 (parent)" not in body_text
+            or "vs #0" not in body_text
             or "+25% (1000)" not in body_text
             or "estimated 8m" not in body_text
             or "actual 5m 40s" not in body_text
@@ -2044,8 +2057,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         merged_text = merged_console.export_text()
         if (
             "vs #0" not in merged_text
-            or "vs parent #1" not in merged_text
-            or "vs parent #2" not in merged_text
+            or "vs #1" not in merged_text
+            or "vs #2" not in merged_text
             or "+20% (1000)" not in merged_text
             or "-4% (1250)" not in merged_text
             or "(150 ref)" not in merged_text
@@ -2053,6 +2066,29 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             raise AssertionError(
                 f"Expected `#0` and direct-parent comparison columns on `#3`, got:\n{merged_text}"
             )
+
+        actions_text = str(app.query_one("#session-actions", Static).render())
+        if "▶ Resume" not in actions_text or "■ Terminate" in actions_text:
+            raise AssertionError(f"Expected only `▶ Resume` after operator TaskStop, got: {actions_text!r}")
+
+        from fore_rsi.workflow_runtimes.run_state import WorkflowState
+
+        saved_stop2, saved_state2 = app.task_stop, app.workflow_state
+        try:
+            app.task_stop = None
+            app.workflow_state = WorkflowState.RUNNING
+            app.update_action_badges()
+            running_actions = str(app.query_one("#session-actions", Static).render())
+            if "⏸ Pause" not in running_actions or "■ Terminate" not in running_actions:
+                raise AssertionError(f"Expected `⏸ Pause` + `■ Terminate` while running, got: {running_actions!r}")
+            await app.action_terminate_session()
+            confirm_actions = str(app.query_one("#session-actions", Static).render())
+            if "■ Confirm" not in confirm_actions:
+                raise AssertionError(f"Expected 2-step `■ Confirm` on first click, got: {confirm_actions!r}")
+        finally:
+            app.confirm_finish_until = 0.0
+            app.task_stop, app.workflow_state = saved_stop2, saved_state2
+            app.update_action_badges()
 
 
 def run_in_isolated_sandbox(raw_args: list[str]) -> int:
