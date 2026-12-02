@@ -95,6 +95,10 @@ class ExplorerAgent(BaseAgent):
     # Seed initialization and per-round exploration steps
     # ------------------------------------------------------------------
 
+    def active_usage_node_ids(self) -> tuple[str, ...]:
+        """Attribute Explorer turns to `current_exploration_item_id` when bound to a node."""
+        return (self.current_exploration_item_id,) if self.current_exploration_item_id is not None else ()
+
     async def study_framework(self, task_file: Path) -> None:
         """Study the task requirements and repository architecture in the seed conversation before forking.
 

@@ -479,6 +479,9 @@ class BaseAgent:
                     active_prompt = next_prompt
             return status == "submitted"
         finally:
+            self.base_workflow.record_member_turn_usage(
+                self, node_ids=self.active_usage_node_ids()
+            )
             if self.active_step_name == expected.step:
                 self.active_step_name = None
                 self.base_workflow.publish_agent_states()
@@ -520,9 +523,16 @@ class BaseAgent:
                             "then continue from your existing context and finish the current step."
                         )
         finally:
+            self.base_workflow.record_member_turn_usage(
+                self, node_ids=self.active_usage_node_ids()
+            )
             if self.active_step_name == step:
                 self.active_step_name = None
                 self.base_workflow.publish_agent_states()
+
+    def active_usage_node_ids(self) -> tuple[str, ...]:
+        """Return exploration ID(s) owning tokens consumed in the current turn, or `()` for session overhead."""
+        return ()
 
     async def recover_after_turn_error(
         self,

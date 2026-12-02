@@ -7,7 +7,6 @@ from typing import Literal
 
 from fore_rsi.config import UiLanguage
 from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItemStatus
-from fore_rsi.workflow_runtimes.run_state import WorkflowState
 
 type DisplayStatus = ExplorationItemStatus | Literal["blocked"]
 
@@ -37,14 +36,6 @@ STATUS_STYLES: dict[DisplayStatus, tuple[str, str]] = {
     "blocked": ("Blocked", COLOR_LAVENDER),
     "retired": ("Not adopted", "default"),
     "mature": ("Mature", COLOR_GREEN),
-}
-
-WORKFLOW_STATUS_LABELS: dict[WorkflowState, str] = {
-    WorkflowState.COMPLETED: "Workflow completed",
-    WorkflowState.STOPPED: "Workflow stopped",
-    WorkflowState.FAILED: "Workflow failed",
-    WorkflowState.INTERRUPTED: "Workflow interrupted",
-    WorkflowState.UNKNOWN: "Workflow state unknown",
 }
 
 
@@ -85,10 +76,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Collapse goal": "收起",
     "Explorations": "探索进展",
     "Benchmark comparison": "实测对比",
-    "Show {count} more measured branches": "显示其余 {count} 个未达标分支",
-    "Hide extra measured branches": "收起未达标分支",
-    "Show {count} retired / unadopted branches": "展开 {count} 个未采纳/已拒绝分支",
-    "Hide retired / unadopted branches": "收起未采纳/已拒绝分支",
     "Details →": "详情 →",
     "{count} nodes": "共 {count} 个",
     "Node": "节点",
@@ -106,11 +93,9 @@ ZH_TRANSLATIONS: dict[str, str] = {
         "工作流已暂停，点击左下角「恢复运行」或执行 fore-rsi resume 可继续。"
     ),
     "Cost & usage": "成本与用量",
-    "Shared & profiles": "共享与剖析",
-    "Architecture & runbooks ({count})": "架构画像与实验手册（{count} 份）",
-    "Steady-state & performance profiles ({count})": "稳态与性能剖析（{count} 份）",
-    "Shared benchmarks & notes ({count})": "共享微基准与脚本（{count} 份）",
-    "No shared profiles or runbooks yet": "暂无共享剖析文档或运行手册",
+    "Message space": "消息空间",
+    "Message space ({count})": "消息空间（{count} 条）",
+    "No messages in message space yet": "消息空间暂无内容",
     "Task knowledge": "任务知识库",
     "Domain knowledge ({count})": "知识（{count} 篇）",
     "Meta-knowledge ({count})": "元知识（{count} 篇）",
@@ -139,9 +124,12 @@ ZH_TRANSLATIONS: dict[str, str] = {
     ),
     "By role": "按角色拆分",
     "By model": "按模型拆分",
+    "By node": "按节点拆分",
     "($/1M: in/cache/out, ↑ tiered)": "（单价 $/1M：输入/缓存/输出，↑ 含长上下文阶梯）",
     "Role": "角色",
     "Model": "模型",
+    "Session overhead": "会话公共开销",
+    "Cost": "成本",
     "Rate ($/1M)": "单价 ($/1M)",
     "Share": "占比",
     "Calls": "调用",

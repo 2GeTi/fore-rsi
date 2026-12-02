@@ -44,6 +44,14 @@
 | {{ markdown_cell(row.label) }} | {{ row.turns }} | {{ row.input }} | {{ row.cache_read }} | {{ row.cache_write }} | {{ row.output }} | {{ row.total }} | {{ row.cost }} |
 {% endfor -%}
 {% endif -%}
+{% if efficiency_cost.node_rows %}
+
+| {{ '节点' if is_zh else 'Node' }} | {{ '调用次数' if is_zh else 'Calls' }} | {{ '未缓存输入' if is_zh else 'Uncached input' }} | {{ '缓存读取' if is_zh else 'Cache read' }} | {{ '缓存写入' if is_zh else 'Cache write' }} | {{ '输出' if is_zh else 'Output' }} | {{ '总 Token' if is_zh else 'Total tokens' }} | {{ '估算成本 (USD)' if is_zh else 'Est. cost (USD)' }} |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+{% for row in efficiency_cost.node_rows -%}
+| {{ markdown_cell(row.label) }} | {{ row.turns }} | {{ row.input }} | {{ row.cache_read }} | {{ row.cache_write }} | {{ row.output }} | {{ row.total }} | {{ row.cost }} |
+{% endfor -%}
+{% endif -%}
 {% endif %}
 
 ## {{ '探索进展' if is_zh else 'Explorations' }}

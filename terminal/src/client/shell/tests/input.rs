@@ -1472,12 +1472,15 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         assert!(zh_text.contains("重载配置"), "{zh_text}");
         assert!(state.hits.sidebar_resume.is_empty());
 
-        // Advertising a resumable session pins `▶ 恢复运行` in the left sidebar above the footer.
+        // Advertising a resumable session pins workflow status + `▶ 恢复运行` above the footer.
         let resume_session_dir = temp_dir.join("resumable-session");
         snap.panes[0].tokens.push((
             "fore_rsi_session_dir".into(),
             resume_session_dir.to_string_lossy().into_owned(),
         ));
+        snap.panes[0]
+            .tokens
+            .push(("fore_rsi_workflow_status".into(), "paused".into()));
         snap.panes[0]
             .tokens
             .push(("fore_rsi_can_resume".into(), "1".into()));
@@ -1498,6 +1501,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .frame;
         let focused_zh_text = rendered_lines(&focused_zh_frame).join("\n");
         assert!(focused_zh_text.contains("◉ 工作进展"), "{focused_zh_text}");
+        assert!(focused_zh_text.contains("⏸ 已暂停"), "{focused_zh_text}");
         assert!(focused_zh_text.contains("▶ 恢复运行"), "{focused_zh_text}");
         assert!(!state.hits.sidebar_resume.is_empty());
         assert!(state.hits.sidebar_resume.y < state.hits.language_toggle.y);
@@ -1521,12 +1525,15 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let resuming_text = rendered_lines(&resuming_frame).join("\n");
         assert!(resuming_text.contains("↻ 恢复中…"), "{resuming_text}");
 
-        // Advertising a running session pins `⏸ 暂停` + `■ 终止` (with 2-click confirmation).
+        // Advertising a running session pins `● 运行中` + `⏸ 暂停` + `■ 终止` (with 2-click confirmation).
         let mut running_snap = state.snapshot.as_deref().expect("snapshot").clone();
         running_snap.revision = 4;
         running_snap.panes[0]
             .tokens
-            .retain(|(k, _)| !k.starts_with("fore_rsi_can_"));
+            .retain(|(k, _)| !k.starts_with("fore_rsi_can_") && k != "fore_rsi_workflow_status");
+        running_snap.panes[0]
+            .tokens
+            .push(("fore_rsi_workflow_status".into(), "running".into()));
         running_snap.panes[0]
             .tokens
             .push(("fore_rsi_can_pause".into(), "1".into()));
@@ -1542,6 +1549,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .expect("compose running controls")
             .frame;
         let running_text = rendered_lines(&running_frame).join("\n");
+        assert!(running_text.contains("● 运行中"), "{running_text}");
         assert!(running_text.contains("⏸ 暂停"), "{running_text}");
         assert!(running_text.contains("■ 终止"), "{running_text}");
         let finish_hit = state.hits.sidebar_finish;

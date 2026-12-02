@@ -95,6 +95,10 @@ class CheckerAgent(BaseAgent):
     # Seed initialization and ExplorationSubflow review entry points
     # ------------------------------------------------------------------
 
+    def active_usage_node_ids(self) -> tuple[str, ...]:
+        """Attribute Checker review turns to the exploration node currently under review."""
+        return (self.current_review[1],) if self.current_review is not None else ()
+
     async def study_framework(self, task_file: Path) -> None:
         """Study the task constraints, knowledge base, and target codebase before reviewing items.
 

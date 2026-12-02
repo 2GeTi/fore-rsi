@@ -29,6 +29,7 @@ const VIEW_TOKEN: &str = "fore_rsi_view";
 const CAN_RESUME_TOKEN: &str = "fore_rsi_can_resume";
 const CAN_PAUSE_TOKEN: &str = "fore_rsi_can_pause";
 const CAN_FINISH_TOKEN: &str = "fore_rsi_can_finish";
+const WORKFLOW_STATUS_TOKEN: &str = "fore_rsi_workflow_status";
 const SESSION_DIR_TOKEN: &str = "fore_rsi_session_dir";
 const AGENT_STATE_METADATA_KEY: &str = "fore_rsi_state";
 const WORK_PROGRESS_LABEL: &str = "Work progress";
@@ -246,19 +247,34 @@ pub(in crate::client::shell) fn has_active_workflow_agents(snapshot: &ClientShel
     })
 }
 
-fn progress_flag<'a>(
+fn progress_token<'a>(
     snapshot: &'a ClientShellSnapshot,
     pane: &'a ClientShellPane,
     key: &str,
-) -> bool {
-    let val = token(&pane.tokens, key).or_else(|| {
+) -> Option<&'a str> {
+    token(&pane.tokens, key).or_else(|| {
         snapshot
             .agents
             .iter()
             .find(|agent| agent.pane_id == pane.pane_id)
             .and_then(|agent| token(&agent.tokens, key))
-    });
-    val == Some("1")
+    })
+}
+
+fn progress_flag<'a>(
+    snapshot: &'a ClientShellSnapshot,
+    pane: &'a ClientShellPane,
+    key: &str,
+) -> bool {
+    progress_token(snapshot, pane, key) == Some("1")
+}
+
+/// Return the workflow lifecycle status token advertised by `Work progress`, if any.
+pub(in crate::client::shell) fn workflow_status_token(
+    snapshot: &ClientShellSnapshot,
+) -> Option<&str> {
+    let pane = progress_pane(snapshot)?;
+    progress_token(snapshot, pane, WORKFLOW_STATUS_TOKEN).filter(|value| !value.is_empty())
 }
 
 /// Return `<session_dir>` and active control flags advertised by `Work progress`.
@@ -266,13 +282,7 @@ pub(in crate::client::shell) fn session_controls(
     snapshot: &ClientShellSnapshot,
 ) -> Option<ForeRsiControlBar<'_>> {
     let pane = progress_pane(snapshot)?;
-    let session_dir = token(&pane.tokens, SESSION_DIR_TOKEN).or_else(|| {
-        snapshot
-            .agents
-            .iter()
-            .find(|agent| agent.pane_id == pane.pane_id)
-            .and_then(|agent| token(&agent.tokens, SESSION_DIR_TOKEN))
-    })?;
+    let session_dir = progress_token(snapshot, pane, SESSION_DIR_TOKEN)?;
     let can_resume = progress_flag(snapshot, pane, CAN_RESUME_TOKEN);
     let can_pause = progress_flag(snapshot, pane, CAN_PAUSE_TOKEN);
     let can_finish = progress_flag(snapshot, pane, CAN_FINISH_TOKEN);
@@ -968,7 +978,13 @@ pub(crate) fn render_sidebar(
     } else {
         None
     };
-    let bottom_chrome_rows = 1 + u16::from(controls.is_some());
+    let workflow_status = if config.fore_rsi && area.height >= 4 {
+        workflow_status_token(snapshot)
+    } else {
+        None
+    };
+    let bottom_chrome_rows =
+        1 + u16::from(controls.is_some()) + u16::from(workflow_status.is_some());
     hits.sidebar_divider = Rect::new(area.right() - 1, area.y, 1, area.height);
     hits.sidebar_section_divider = Rect::default();
     hits.sidebar_resume = Rect::default();
@@ -1105,6 +1121,15 @@ pub(crate) fn render_sidebar(
         );
     }
     let footer_y = area.bottom() - 1;
+    if let Some(status) = workflow_status {
+        let status_y = footer_y.saturating_sub(1 + u16::from(controls.is_some()));
+        render_fore_rsi_workflow_status(
+            buffer,
+            Rect::new(area.x, status_y, body.width, 1),
+            status,
+            config,
+        );
+    }
     if let Some(ctrl) = controls {
         render_fore_rsi_control_bar(
             buffer,
@@ -1168,7 +1193,13 @@ pub(crate) fn render_endpoint_sidebar(
     } else {
         None
     };
-    let bottom_chrome_rows = 1 + u16::from(controls.is_some());
+    let workflow_status = if config.fore_rsi && area.height >= 4 {
+        active_snapshot.and_then(workflow_status_token)
+    } else {
+        None
+    };
+    let bottom_chrome_rows =
+        1 + u16::from(controls.is_some()) + u16::from(workflow_status.is_some());
     hits.sidebar_divider = Rect::new(area.right() - 1, area.y, 1, area.height);
     hits.sidebar_section_divider = Rect::default();
     hits.sidebar_resume = Rect::default();
@@ -1361,6 +1392,15 @@ pub(crate) fn render_endpoint_sidebar(
         super::scroll::render_list_scrollbar(buffer, hits.workspace_scrollbar, metrics, palette);
     }
     let footer_y = area.bottom() - 1;
+    if let Some(status) = workflow_status {
+        let status_y = footer_y.saturating_sub(1 + u16::from(controls.is_some()));
+        render_fore_rsi_workflow_status(
+            buffer,
+            Rect::new(area.x, status_y, body.width, 1),
+            status,
+            config,
+        );
+    }
     if let Some(ctrl) = controls {
         render_fore_rsi_control_bar(
             buffer,
@@ -1596,6 +1636,73 @@ fn render_fore_rsi_footer(
             );
         }
     }
+}
+
+/// Render the pinned workflow lifecycle badge (`● Running`, `⏸ Paused`, `■ Stopped`, etc.)
+/// directly above the left-sidebar control bar.
+fn render_fore_rsi_workflow_status(
+    buffer: &mut Buffer,
+    area: Rect,
+    status: &str,
+    config: &ClientShellConfig,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let is_zh = ui_language_is_chinese();
+    let (glyph, label, color) = match status {
+        "running" => (
+            "●",
+            if is_zh { "运行中" } else { "Running" },
+            config.palette.green,
+        ),
+        "paused" => (
+            "⏸",
+            if is_zh { "已暂停" } else { "Paused" },
+            config.palette.yellow,
+        ),
+        "stopped_deadline" => (
+            "■",
+            if is_zh { "预算用尽" } else { "Time up" },
+            config.palette.yellow,
+        ),
+        "stopped_condition" => (
+            "■",
+            if is_zh { "达标停止" } else { "Goal met" },
+            config.palette.green,
+        ),
+        "stopped" => (
+            "■",
+            if is_zh { "已停止" } else { "Stopped" },
+            config.palette.red,
+        ),
+        "completed" => (
+            "✓",
+            if is_zh { "已完成" } else { "Completed" },
+            config.palette.green,
+        ),
+        "failed" => (
+            "✕",
+            if is_zh { "运行失败" } else { "Failed" },
+            config.palette.red,
+        ),
+        "interrupted" => (
+            "!",
+            if is_zh { "已中断" } else { "Interrupted" },
+            config.palette.yellow,
+        ),
+        _ => ("·", status, config.palette.subtext0),
+    };
+    let text = format!("{glyph} {label}");
+    let pad = u16::from(area.width > display_width(&text).saturating_add(1));
+    put_text(
+        buffer,
+        area.x.saturating_add(pad),
+        area.y,
+        area.width.saturating_sub(pad),
+        &text,
+        Style::default().fg(color).add_modifier(Modifier::BOLD),
+    );
 }
 
 /// Render the pinned `▶ Resume` / `⏸ Pause` / `■ Terminate` row above the left-sidebar footer.

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +19,7 @@ from fore_rsi.agent_runtimes.usage import (
     collect_session_usage,
     format_token_count,
     format_usd,
+    session_overhead_usage,
 )
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.prompt_renderer import render_prompt
@@ -148,7 +150,9 @@ def write_task_report(
             else []
         )
         condition_tables = build_condition_tables(comparisons, explorations)
-        efficiency_cost = build_efficiency_cost_context(usage, is_zh=is_zh)
+        efficiency_cost = build_efficiency_cost_context(
+            usage, is_zh=is_zh, explorations=explorations
+        )
         knowledge_base = KnowledgeBase(directory)
         knowledge_entries = format_knowledge_report_entries(
             directory, knowledge_base.list_session(KNOWLEDGE_KIND)
@@ -323,6 +327,7 @@ def build_efficiency_cost_context(
     usage: SessionUsageSummary,
     *,
     is_zh: bool,
+    explorations: Sequence[dict[str, object]] = (),
 ) -> dict[str, object] | None:
     """Format localized runtime, experiment compute, and LLM token/cost rows for `report.md`."""
     if usage.is_empty:
@@ -412,10 +417,31 @@ def build_efficiency_cost_context(
         if len(usage.by_model) > 1
         else []
     )
+    node_rows: list[dict[str, str]] = []
+    if usage.by_node:
+        names_by_id = {
+            str(entry["id"]): (
+                ("基线" if is_zh else "Baseline")
+                if entry.get("is_baseline")
+                else str(entry.get("name") or "")
+            )
+            for entry in explorations
+            if entry.get("id") is not None
+        }
+        for node_id, node_usage in usage.by_node.items():
+            node_name = names_by_id.get(node_id, "")
+            label = f"#{node_id} {node_name}".strip()
+            node_rows.append(format_usage_row(label, node_usage))
+        overhead = session_overhead_usage(usage)
+        if overhead.total_tokens > 0 or overhead.cost_usd > 0.0:
+            node_rows.append(
+                format_usage_row("会话公共开销" if is_zh else "Session overhead", overhead)
+            )
     return {
         "bullets": bullets,
         "role_rows": role_rows,
         "model_rows": model_rows,
+        "node_rows": node_rows,
     }
 
 

@@ -697,8 +697,6 @@ class DefaultWorkflow(BaseWorkflow):
             "overview_report_path": self.overview_report_path,
             "pool_directory": self.exploration_pool.directory.resolve(),
             "shared_directory": self.shared_directory,
-            "shared_profiles_dir": self.shared_docs.profiles_dir.resolve(),
-            "shared_benchmarks_dir": self.shared_docs.benchmarks_dir.resolve(),
             "runbook_path": self.runbook_path,
             "knowledge_base": self.knowledge_base,
             "reference_sessions": self.reference_sessions,

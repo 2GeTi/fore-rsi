@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Session-wide shared architecture profiles, runbooks, performance breakdowns, and benchmarks."""
+"""Session-wide cross-workgroup message space stored under `<session>/shared/`."""
 
 from __future__ import annotations
 
@@ -9,13 +9,11 @@ import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 from fore_rsi.config import WorkflowConfig
 
 __all__ = [
     "SHARED_DIR_NAME",
-    "SharedDocCategory",
     "SharedDocEntry",
     "SharedDocs",
 ]
@@ -26,17 +24,15 @@ TEXT_EXTENSIONS = frozenset(
     {".md", ".markdown", ".json", ".py", ".sh", ".toml", ".yaml", ".yml", ".txt", ".csv"}
 )
 
-type SharedDocCategory = Literal["architecture", "profiles", "benchmarks"]
-
 
 @dataclass(frozen=True, slots=True)
 class SharedDocEntry:
-    """Metadata and disk location for one cross-node shared document, profile, or script."""
+    """Metadata and disk location for one readable file in `<session>/shared/`."""
 
     key: str
     title: str
     summary: str
-    category: SharedDocCategory
+    group: str
     badge: str
     path: Path
     root: Path
@@ -44,19 +40,17 @@ class SharedDocEntry:
 
 
 class SharedDocs:
-    """Manage `<session>/shared/` (`target_profile.md`, `experiment_runbook.md`, `profiles/`, `benchmarks/`).
+    """Manage `<session>/shared/`, the workflow-neutral cross-workgroup message space.
 
     Provides backwards-compatible fallback discovery over `<session>/runtime/workflow/` so sessions
-    created before `<session>/shared/` (or resumed across upgrades) expose their architecture profile
-    and experiment runbook immediately in `Work progress -> Shared & profiles`.
+    created before `<session>/shared/` (or resumed across upgrades) expose legacy workflow files
+    immediately in `Work progress -> Message space`.
     """
 
     def __init__(self, session_directory: Path) -> None:
-        """Bind `<session>/shared/` subdirectories and legacy `runtime/workflow/` fallback root."""
+        """Bind `<session>/shared/` and the legacy `runtime/workflow/` fallback root."""
         self.session_directory = session_directory.resolve()
         self.directory = self.session_directory / SHARED_DIR_NAME
-        self.profiles_dir = self.directory / "profiles"
-        self.benchmarks_dir = self.directory / "benchmarks"
         self.legacy_workflow_dir = (
             self.session_directory
             / WorkflowConfig.RUNTIME_DIR_NAME
@@ -73,14 +67,14 @@ class SharedDocs:
         return target
 
     def list_entries(self) -> list[SharedDocEntry]:
-        """List readable shared profiles, runbooks, and benchmark scripts ordered by category."""
+        """List readable files in `<session>/shared/` grouped neutrally by top-level directory."""
         entries: list[SharedDocEntry] = []
         seen_names: set[str] = set()
 
         if self.directory.is_dir():
             candidates = sorted(
                 (p for p in self.directory.rglob("*") if p.is_file()),
-                key=lambda p: shared_sort_key(p.relative_to(self.directory)),
+                key=lambda p: p.relative_to(self.directory).as_posix(),
             )
             for path in candidates:
                 resolved = path.resolve()
@@ -98,18 +92,19 @@ class SharedDocs:
                 if size == 0 or size > MAX_SHARED_PREVIEW_BYTES:
                     continue
                 rel_posix = rel.as_posix()
+                group = rel.parts[0] if len(rel.parts) > 1 else ""
                 seen_names.add(rel_posix)
                 entries.append(
                     build_shared_entry(
                         key=f"shared/{rel_posix}",
-                        rel_posix=rel_posix,
+                        group=group,
                         badge=f"shared/{rel_posix} · {format_byte_size(size)}",
                         path=resolved,
                         root=self.directory,
                     )
                 )
 
-        # Fallback for pre-`shared/` sessions whose profile/runbook lives in `runtime/workflow/`.
+        # Fallback for pre-`shared/` sessions whose documents still live in `runtime/workflow/`.
         for legacy_name in ("target_profile.md", "experiment_runbook.md"):
             if legacy_name in seen_names:
                 continue
@@ -125,46 +120,26 @@ class SharedDocs:
             entries.append(
                 build_shared_entry(
                     key=f"legacy/{legacy_name}",
-                    rel_posix=legacy_name,
+                    group="",
                     badge=f"runtime/workflow/{legacy_name} · {format_byte_size(size)}",
                     path=legacy_path,
                     root=self.legacy_workflow_dir,
                 )
             )
 
-        category_rank = {"architecture": 0, "profiles": 1, "benchmarks": 2}
-        entries.sort(key=lambda e: (category_rank[e.category], shared_sort_key(Path(e.key))))
+        entries.sort(key=lambda e: (0 if e.group == "" else 1, e.group, e.key))
         return entries
-
-
-def shared_sort_key(rel_path: Path) -> tuple[int, str]:
-    """Place `target_profile.md` and `experiment_runbook.md` ahead of alphabetical subpaths."""
-    posix = rel_path.as_posix()
-    if posix.endswith("target_profile.md"):
-        return (0, posix)
-    if posix.endswith("experiment_runbook.md"):
-        return (1, posix)
-    return (2, posix)
-
-
-def classify_shared_category(rel_posix: str) -> SharedDocCategory:
-    """Classify a relative path inside `shared/` into one of three UI sections."""
-    if rel_posix in ("target_profile.md", "experiment_runbook.md"):
-        return "architecture"
-    if rel_posix.startswith("profiles/") or "profile" in rel_posix.lower() or "roofline" in rel_posix.lower():
-        return "profiles"
-    return "benchmarks"
 
 
 def build_shared_entry(
     *,
     key: str,
-    rel_posix: str,
+    group: str,
     badge: str,
     path: Path,
     root: Path,
 ) -> SharedDocEntry:
-    """Extract human-friendly title and lead summary from a Markdown or code/data file."""
+    """Extract human-friendly title and lead summary from a Markdown or text file."""
     suffix = path.suffix.lower()
     is_markdown = suffix in (".md", ".markdown")
     title = path.name
@@ -210,7 +185,7 @@ def build_shared_entry(
         key=key,
         title=title,
         summary=summary,
-        category=classify_shared_category(rel_posix),
+        group=group,
         badge=badge,
         path=path,
         root=root,

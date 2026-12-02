@@ -18,8 +18,11 @@ from loguru import logger
 from fore_rsi.agent_runtimes.tool_mcp import ToolMcpHost
 from fore_rsi.agent_runtimes.usage import (
     SessionUsageSummary,
+    TokenUsage,
     collect_session_usage,
+    read_saved_session_usage,
     save_session_usage,
+    sort_usage_map,
 )
 from fore_rsi.config import AgentConfig, WorkflowConfig
 from fore_rsi.utils.paths import resolve_project_path, write_private_text
@@ -194,6 +197,9 @@ class BaseWorkflow(ABC):
         self.on_resumed: Callable[[], None] | None = None
         self.shutting_down = False
         self.stop_reason: str | None = None
+        self.node_usage_loaded = False
+        self.by_node_usage: dict[str, TokenUsage] = {}
+        self.member_usage_watermarks: dict[str, TokenUsage] = {}
 
     def bind_cache_directory(self, cache_directory: Path) -> None:
         """Bind `self.cache_directory` and `self.shared_cache` to `cache_directory`."""
@@ -216,7 +222,85 @@ class BaseWorkflow(ABC):
             role_names=self.agent_roles.keys(),
             active_seconds=active_seconds,
             items=items,
+            by_node=self.by_node_usage if self.node_usage_loaded else None,
+            member_watermarks=self.member_usage_watermarks if self.node_usage_loaded else None,
         )
+
+    def ensure_node_usage_loaded(self) -> None:
+        """Seed in-memory per-node usage and member watermarks from saved `runtime/usage.json` once."""
+        if self.node_usage_loaded:
+            return
+        self.node_usage_loaded = True
+        saved = read_saved_session_usage(self.session_directory)
+        if saved is not None:
+            self.by_node_usage = dict(saved.by_node)
+            self.member_usage_watermarks = dict(saved.member_watermarks)
+        if self.resume:
+            # Snapshot any pre-existing member transcripts lacking a watermark before the first
+            # resumed turn executes, preventing pre-upgrade or pre-crash spend from bleeding onto new nodes.
+            live_baseline = collect_session_usage(
+                self.session_directory,
+                role_names=self.agent_roles.keys(),
+                by_node=self.by_node_usage,
+                member_watermarks=self.member_usage_watermarks,
+            )
+            for member in live_baseline.members:
+                wm_key = f"{member.workgroup}/{member.agent}/{member.harness}"
+                if wm_key not in self.member_usage_watermarks:
+                    self.member_usage_watermarks[wm_key] = member.usage
+
+    def record_member_turn_usage(
+        self,
+        agent: BaseAgent,
+        *,
+        node_ids: Sequence[str] = (),
+    ) -> None:
+        """Attribute a member's newly consumed tokens/cost since its last turn watermark to `node_ids`.
+
+        Called from `BaseAgent` at the end of every settled or interrupted workflow turn so all
+        harnesses (`pi`, `codex`, `claude`, `agy`) maintain exact, double-count-free per-node
+        accounting in `runtime/usage.json`.
+        """
+        from fore_rsi.agent_runtimes import canonical_harness_name
+
+        with suppress(OSError, ValueError):
+            self.ensure_node_usage_loaded()
+            canonical = canonical_harness_name(agent.agent_runtime.agent_config.harness)
+            short_harness = {"antigravity": "agy", "claude_code": "claude"}.get(canonical, canonical)
+            wg_name = agent.workgroup.workgroup_name
+            agent_name = agent.agent_name
+            summary = self.collect_usage()
+            matched = next(
+                (
+                    member
+                    for member in summary.members
+                    if member.workgroup == wg_name
+                    and member.agent == agent_name
+                    and member.harness == short_harness
+                ),
+                None,
+            )
+            if matched is None:
+                return
+            wm_key = f"{matched.workgroup}/{matched.agent}/{matched.harness}"
+            previous = self.member_usage_watermarks.get(wm_key, TokenUsage())
+            delta = matched.usage.subtract(previous)
+            if delta.total_tokens <= 0 and delta.cost_usd <= 0.0:
+                if wm_key not in self.member_usage_watermarks:
+                    self.member_usage_watermarks[wm_key] = matched.usage
+                return
+            self.member_usage_watermarks[wm_key] = matched.usage
+            clean_ids = tuple(dict.fromkeys(nid for nid in node_ids if nid))
+            if clean_ids:
+                for node_id, share in zip(clean_ids, delta.split(len(clean_ids))):
+                    self.by_node_usage[node_id] = self.by_node_usage.get(node_id, TokenUsage()).add(share)
+            updated = replace(
+                summary,
+                by_node=sort_usage_map(self.by_node_usage),
+                member_watermarks=dict(self.member_usage_watermarks),
+            )
+            if not updated.is_empty:
+                save_session_usage(self.session_directory, updated)
 
     def publish_agent_states(self, *, paused_all: bool = False) -> None:
         """Persist `<session>/runtime/agent_states.json` for real-time `Agent team` visualization."""
@@ -286,6 +370,8 @@ class BaseWorkflow(ABC):
         """
         outcome: WorkflowState | None = None
         failed = False
+        if self.resume:
+            self.ensure_node_usage_loaded()
         try:
             async with self.subflow_tasks:
                 try:

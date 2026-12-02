@@ -49,6 +49,8 @@ __all__ = [
     "read_saved_session_usage",
     "resolve_model_pricing",
     "save_session_usage",
+    "session_overhead_usage",
+    "sort_usage_map",
     "usage_record_path",
 ]
 
@@ -119,6 +121,43 @@ class TokenUsage:
             priced_tokens=self.priced_tokens + other.priced_tokens,
             unpriced_tokens=self.unpriced_tokens + other.unpriced_tokens,
         )
+
+    def subtract(self, earlier: TokenUsage) -> TokenUsage:
+        """Return the non-negative component-wise delta `self - earlier`."""
+        return TokenUsage(
+            turns=max(0, self.turns - earlier.turns),
+            input_tokens=max(0, self.input_tokens - earlier.input_tokens),
+            cache_read_tokens=max(0, self.cache_read_tokens - earlier.cache_read_tokens),
+            cache_write_tokens=max(0, self.cache_write_tokens - earlier.cache_write_tokens),
+            output_tokens=max(0, self.output_tokens - earlier.output_tokens),
+            cost_usd=max(0.0, self.cost_usd - earlier.cost_usd),
+            priced_tokens=max(0, self.priced_tokens - earlier.priced_tokens),
+            unpriced_tokens=max(0, self.unpriced_tokens - earlier.unpriced_tokens),
+        )
+
+    def split(self, parts: int) -> list[TokenUsage]:
+        """Partition `self` into `parts` shares whose component-wise sum equals `self`."""
+        if parts <= 1:
+            return [self]
+
+        def share_int(total: int, index: int) -> int:
+            quotient, remainder = divmod(total, parts)
+            return quotient + (1 if index < remainder else 0)
+
+        cost_share = self.cost_usd / parts
+        return [
+            TokenUsage(
+                turns=share_int(self.turns, idx),
+                input_tokens=share_int(self.input_tokens, idx),
+                cache_read_tokens=share_int(self.cache_read_tokens, idx),
+                cache_write_tokens=share_int(self.cache_write_tokens, idx),
+                output_tokens=share_int(self.output_tokens, idx),
+                cost_usd=cost_share,
+                priced_tokens=share_int(self.priced_tokens, idx),
+                unpriced_tokens=share_int(self.unpriced_tokens, idx),
+            )
+            for idx in range(parts)
+        ]
 
     def to_dict(self) -> dict[str, object]:
         """Serialize token counts and USD cost for `runtime/usage.json`."""
@@ -204,6 +243,8 @@ class SessionUsageSummary:
     total: TokenUsage = field(default_factory=TokenUsage)
     by_role: dict[str, TokenUsage] = field(default_factory=dict)
     by_model: dict[str, TokenUsage] = field(default_factory=dict)
+    by_node: dict[str, TokenUsage] = field(default_factory=dict)
+    member_watermarks: dict[str, TokenUsage] = field(default_factory=dict)
     members: tuple[MemberUsage, ...] = ()
     unpriced_models: tuple[str, ...] = ()
     active_seconds: float | None = None
@@ -221,7 +262,7 @@ class SessionUsageSummary:
 
     def to_dict(self) -> dict[str, object]:
         """Serialize the complete session summary for `runtime/usage.json` and Watchdog prompts."""
-        return {
+        payload: dict[str, object] = {
             "total": self.total.to_dict(),
             "by_role": {role: usage.to_dict() for role, usage in self.by_role.items()},
             "by_model": {model: usage.to_dict() for model, usage in self.by_model.items()},
@@ -233,6 +274,13 @@ class SessionUsageSummary:
             "experiment_seconds": self.experiment_seconds,
             "experiment_unit_seconds": self.experiment_unit_seconds,
         }
+        if self.by_node:
+            payload["by_node"] = {node_id: usage.to_dict() for node_id, usage in self.by_node.items()}
+        if self.member_watermarks:
+            payload["member_watermarks"] = {
+                key: usage.to_dict() for key, usage in self.member_watermarks.items()
+            }
+        return payload
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> SessionUsageSummary:
@@ -261,6 +309,8 @@ class SessionUsageSummary:
             total=total,
             by_role=parse_usage_map(raw.get("by_role")),
             by_model=parse_usage_map(raw.get("by_model")),
+            by_node=parse_usage_map(raw.get("by_node")),
+            member_watermarks=parse_usage_map(raw.get("member_watermarks")),
             members=members,
             unpriced_models=unpriced,
             active_seconds=active_seconds,
@@ -290,6 +340,8 @@ def collect_session_usage(
     active_seconds: float | None = None,
     items: Sequence[ExplorationItem] | None = None,
     custom_pricing: Mapping[str, ModelPricing] | None = None,
+    by_node: Mapping[str, TokenUsage] | None = None,
+    member_watermarks: Mapping[str, TokenUsage] | None = None,
 ) -> SessionUsageSummary:
     """Scan all harness member transcripts under `session_directory` and aggregate usage and cost.
 
@@ -377,16 +429,36 @@ def collect_session_usage(
 
     resolved_active = read_active_elapsed_seconds(session_dir, active_seconds, saved)
     exp_seconds, exp_unit_seconds = sum_experiment_compute(items, saved)
+    resolved_by_node = (
+        dict(by_node)
+        if by_node is not None
+        else (dict(saved.by_node) if saved is not None else {})
+    )
+    resolved_watermarks = (
+        dict(member_watermarks)
+        if member_watermarks is not None
+        else (dict(saved.member_watermarks) if saved is not None else {})
+    )
     return SessionUsageSummary(
         total=total,
         by_role=sort_usage_map(by_role),
         by_model=sort_usage_map(by_model),
+        by_node=sort_usage_map(resolved_by_node),
+        member_watermarks=resolved_watermarks,
         members=tuple(merged_members),
         unpriced_models=tuple(sorted(unpriced_models)),
         active_seconds=resolved_active,
         experiment_seconds=exp_seconds,
         experiment_unit_seconds=exp_unit_seconds,
     )
+
+
+def session_overhead_usage(summary: SessionUsageSummary) -> TokenUsage:
+    """Return unattributed session-level usage (`total - sum(by_node)`, e.g. Coordinator/Watchdog/study)."""
+    attributed = TokenUsage()
+    for node_usage in summary.by_node.values():
+        attributed = attributed.add(node_usage)
+    return summary.total.subtract(attributed)
 
 
 def save_session_usage(session_directory: Path, summary: SessionUsageSummary) -> Path:

@@ -2077,6 +2077,22 @@ def build_e2e_workflow_class() -> type:
                 "# Standalone 1-GPU parity and Roofline microbenchmark\nprint('ok')\n",
             )
 
+            # Record per-node usage deltas across all three cross-harness members (`claude`, `agy`, `pi`),
+            # verifying multi-role accumulation on `#1` and exact multi-node split across `#2` and `#3`.
+            from types import SimpleNamespace
+
+            for wg_name, member_name, harness_name, target_nodes in (
+                ("workgroup-1", "explorer-1", "claude", (candidate_id,)),
+                ("workgroup-1", "checker-1", "pi", (candidate_id,)),
+                ("workgroup-2", "explorer-2", "claude", (sibling_id, merged_id)),
+            ):
+                stub_agent = SimpleNamespace(
+                    workgroup=SimpleNamespace(workgroup_name=wg_name),
+                    agent_name=member_name,
+                    agent_runtime=SimpleNamespace(agent_config=SimpleNamespace(harness=harness_name)),
+                )
+                self.record_member_turn_usage(stub_agent, node_ids=target_nodes)  # type: ignore[arg-type]
+
             usage_summary = self.flush_usage(active_seconds=125.0, items=pool.list())
             # Expected totals:
             # - explorer-1 (claude-opus-5-5): 100K in ($0.40) + 5K out ($0.10) = 105K tok, $0.50
@@ -2085,12 +2101,18 @@ def build_e2e_workflow_class() -> type:
             # - checker-1 (built-in gemini-4-neon $3 / $0.15 / $15):
             #     50K in * $3/M ($0.15) + 100K cr * $0.15/M ($0.015) + 2K out * $15/M ($0.03) = 152K tok, $0.195
             # Sum: 3 calls, 567,000 tokens, $1.52 USD; experiment_seconds = 310 + (42+180+340) + 95 = 967s.
+            # Per-node split: #1 = $0.695 (257K tok), #2 = $0.4125 (155K tok), #3 = $0.4125 (155K tok).
             if (
                 usage_summary.total.turns != 3
                 or usage_summary.total.total_tokens != 567_000
                 or abs(usage_summary.total.cost_usd - 1.52) > 1e-6
                 or usage_summary.unpriced_models
                 or usage_summary.experiment_seconds != 967
+                or set(usage_summary.by_node.keys()) != {candidate_id, sibling_id, merged_id}
+                or usage_summary.by_node[candidate_id].total_tokens != 257_000
+                or abs(usage_summary.by_node[candidate_id].cost_usd - 0.695) > 1e-6
+                or usage_summary.by_node[sibling_id].total_tokens + usage_summary.by_node[merged_id].total_tokens
+                != 310_000
             ):
                 raise AssertionError(f"Unexpected aggregated session usage/cost: {usage_summary}")
 
@@ -2159,6 +2181,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         or "knowledge_base/knowledge/kernel-design/fused-qkv-rope-register-bound.md" not in report_md
         or "knowledge_base/meta-knowledge/evaluation/warm-server-cache-flush.md" not in report_md
         or "$1.52" not in report_md
+        or "| Node | Calls |" not in report_md
+        or "#1 Fused QKV Rope" not in report_md
+        or ("$0.70" not in report_md and "$0.69" not in report_md)
         or not usage_json.is_file()
         or list(assets_dir.glob("*.csv"))
         or len(milestones_pngs) != 2
@@ -2183,8 +2208,14 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         status_banner = str(app.query_one("#session-status", Static).render())
         cost_banner = str(app.query_one("#session-cost", Static).render())
         canvas_text = str(app.query_one(ExplorationGraph).canvas_surface.render())
-        if "Stopped by user" not in status_banner:
-            raise AssertionError(f"Expected operator stop in TUI status banner, got: {status_banner!r}")
+        if (
+            "Stopped by user" in status_banner
+            or app.query("#session-actions")
+            or app.sidebar_workflow_status() != "stopped"
+        ):
+            raise AssertionError(
+                f"Expected workflow stop indicator and controls moved to left sidebar, got status={status_banner!r}, token={app.sidebar_workflow_status()!r}"
+            )
         if "$1.52" not in cost_banner or "567K tok" not in cost_banner or "55% cache" not in cost_banner:
             raise AssertionError(f"Expected dedicated `#session-cost` badge in TUI, got: {cost_banner!r}")
         if (
@@ -2223,16 +2254,30 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "◆ stress-c32" not in overview_text
             or "1250 (+25%)" not in overview_text
             or "120 (+40%)" not in overview_text
+            or "#3" not in overview_text
             or "Explorations" not in overview_text
+            or "Show " in overview_text and "branches" in overview_text
             or "Knowledge base" in overview_text
             or "Efficiency and cost" in overview_text
         ):
             raise AssertionError(
-                f"Expected concise condition-grouped `Overview` without duplicate KB/cost tables, got:\n{overview_text}"
+                f"Expected concise condition-grouped `Overview` showing all branches without folding, got:\n{overview_text}"
+            )
+        # Verify lineage-aware metric coloring: #3 (1200 tok/s, child of #1 at 1250 tok/s) sits above
+        # #0 (+20%) yet regressed vs its parent #1 (-4%), so its metric cell renders muted (`dim`), not green.
+        c16_key = next(k for k in app.comparable_groups if k[0] == "agentx-256k-c16")
+        c16_obs_map = {obs.exploration_id: obs for obs in app.comparable_groups[c16_key]}
+        regressed_cell = app.details.format_overview_metric_cell(
+            "3", c16_key, c16_obs_map["3"], item_map=c16_obs_map, best_col_gain=25.0
+        )
+        regressed_styles = [str(span.style) for span in regressed_cell.spans]
+        if any("#16a34a" in st for st in regressed_styles) or not all("dim" in st for st in regressed_styles):
+            raise AssertionError(
+                f"Expected regressed child #3 cell above #0 to render muted (`dim`), got spans={regressed_styles!r}"
             )
 
         overview_body = app.query_one("#overview-body", Static)
-        sel_y = overview_body.region.y + 2
+        sel_y = overview_body.region.y + 1
         await pilot.mouse_down(offset=(2, sel_y))
         await pilot.hover(offset=(32, sel_y))
         await pilot.mouse_up(offset=(32, sel_y))
@@ -2255,11 +2300,23 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "$2.5/$0.25/$15↑" not in cost_text
             or "Explorer" not in cost_text
             or "Checker" not in cost_text
+            or "By node" not in cost_text
+            or "#1 Fused QKV Rope" not in cost_text
+            or ("$0.69" not in cost_text and "$0.70" not in cost_text)
             or "gpt-5.4" not in cost_text
             or "gemini-4-neon" not in cost_text
             or "workgroup-2/explorer-2" not in cost_text
         ):
             raise AssertionError(f"Expected `Cost & usage` KPI, share bars, and members in TUI, got:\n{cost_text}")
+
+        node_header_console = Console(file=io.StringIO(), width=120, record=True)
+        node_1 = next(item for item in app.items if item.exploration_id == "1")
+        node_header_console.print(app.details.render_proposal_view(node_1))
+        node_header_text = node_header_console.export_text()
+        if (
+            "Cost $0.69" not in node_header_text and "Cost $0.70" not in node_header_text
+        ) or "257K tok" not in node_header_text:
+            raise AssertionError(f"Expected per-node cost chip in node header, got:\n{node_header_text}")
 
         app.apply_language("zh")
         zh_cost_console = Console(file=io.StringIO(), width=120, record=True)
@@ -2268,14 +2325,18 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         if (
             "估算成本" not in zh_cost_text
             or "按角色拆分" not in zh_cost_text
+            or "按节点拆分" not in zh_cost_text
             or "成员明细" not in zh_cost_text
             or str(app.query_one("#knowledge-tab").label) != "任务知识库"
-            or str(app.query_one("#shared-tab").label) != "共享与剖析"
+            or str(app.query_one("#shared-tab").label) != "消息空间"
         ):
-            raise AssertionError(f"Expected Chinese localization (`任务知识库`, `共享与剖析` & `Cost & usage`), got:\n{zh_cost_text}")
+            raise AssertionError(f"Expected Chinese localization (`任务知识库`, `消息空间` & `Cost & usage`), got:\n{zh_cost_text}")
         app.apply_language("en")
-        if str(app.query_one("#knowledge-tab").label) != "Task knowledge":
-            raise AssertionError("Expected `#knowledge-tab` label `Task knowledge` in English.")
+        if (
+            str(app.query_one("#knowledge-tab").label) != "Task knowledge"
+            or str(app.query_one("#shared-tab").label) != "Message space"
+        ):
+            raise AssertionError("Expected `#knowledge-tab` and `#shared-tab` labels in English.")
 
         app.query_one("#detail-tabs", Tabs).active = "shared-tab"
         await pilot.pause()
@@ -2286,12 +2347,12 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         shared_text = shared_console.export_text()
         if (
             app.details.tab != "shared-tab"
-            or "Architecture & runbooks (1)" not in shared_text
-            or "Steady-state & performance profiles (1)" not in shared_text
-            or "Shared benchmarks & notes (1)" not in shared_text
+            or "Message space (1)" not in shared_text
+            or "profiles (1)" not in shared_text
+            or "benchmarks (1)" not in shared_text
             or "ridge point 161 FLOP/Byte" not in shared_text
         ):
-            raise AssertionError(f"Expected expandable `Shared & profiles` tab content in TUI, got:\n{shared_text}")
+            raise AssertionError(f"Expected expandable `Message space` tab content in TUI, got:\n{shared_text}")
 
         app.query_one("#detail-tabs", Tabs).active = "knowledge-tab"
         await pilot.pause()
@@ -2414,9 +2475,10 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 f"Expected `#0` and direct-parent comparison columns on `#3`, got:\n{merged_text}"
             )
 
-        actions_text = str(app.query_one("#session-actions", Static).render())
-        if "▶ Resume" not in actions_text or "■ Terminate" in actions_text:
-            raise AssertionError(f"Expected only `▶ Resume` after operator TaskStop, got: {actions_text!r}")
+        if not app.can_resume_session or app.can_pause_session or app.can_finish_session:
+            raise AssertionError(
+                "Expected only sidebar resume enabled after operator TaskStop."
+            )
 
         from fore_rsi.workflow_runtimes.run_state import WorkflowState
 
@@ -2424,18 +2486,23 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         try:
             app.task_stop = None
             app.workflow_state = WorkflowState.RUNNING
-            app.update_action_badges()
-            running_actions = str(app.query_one("#session-actions", Static).render())
-            if "⏸ Pause" not in running_actions or "■ Terminate" not in running_actions:
-                raise AssertionError(f"Expected `⏸ Pause` + `■ Terminate` while running, got: {running_actions!r}")
-            await app.action_terminate_session()
-            confirm_actions = str(app.query_one("#session-actions", Static).render())
-            if "■ Confirm" not in confirm_actions:
-                raise AssertionError(f"Expected 2-step `■ Confirm` on first click, got: {confirm_actions!r}")
+            if (
+                app.sidebar_workflow_status() != "running"
+                or not app.can_pause_session
+                or not app.can_finish_session
+                or app.can_resume_session
+            ):
+                raise AssertionError("Expected sidebar running status with pause + finish controls while running.")
+            app.workflow_state = WorkflowState.STOPPED
+            if (
+                app.sidebar_workflow_status() != "paused"
+                or not app.can_resume_session
+                or not app.can_finish_session
+                or app.can_pause_session
+            ):
+                raise AssertionError("Expected sidebar paused status with resume + finish controls when paused.")
         finally:
-            app.confirm_finish_until = 0.0
             app.task_stop, app.workflow_state = saved_stop2, saved_state2
-            app.update_action_badges()
 
 
 def run_in_isolated_sandbox(raw_args: list[str]) -> int:

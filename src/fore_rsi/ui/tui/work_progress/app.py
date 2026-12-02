@@ -8,7 +8,6 @@ import json
 import os
 import subprocess
 import sys
-import time
 from math import ceil
 from pathlib import Path
 from typing import Literal
@@ -79,10 +78,8 @@ from .i18n import (
     COLOR_BLUE,
     COLOR_GREEN,
     COLOR_LAVENDER,
-    COLOR_ROSE,
     COLOR_SKY,
     STATUS_STYLES,
-    WORKFLOW_STATUS_LABELS,
     DisplayStatus,
     translate,
 )
@@ -199,7 +196,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     }
     #masthead { height: 1; padding: 0 2; }
     #session-status { width: 1fr; height: 1; padding-right: 1; text-wrap: nowrap; text-overflow: ellipsis; }
-    #session-actions { width: auto; height: 1; padding: 0 0 0 1; text-wrap: nowrap; }
     #session-cost { width: auto; height: 1; padding: 0 0 0 1; text-wrap: nowrap; }
     #toggle-details,
     #toggle-details:hover,
@@ -283,8 +279,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.standby_live = False
         self.resuming_session = False
         self.stopping_mode: Literal["pause", "finish"] | None = None
-        self.confirm_finish_until: float = 0.0
-        self.published_controls: tuple[bool, bool, bool] | None = None
+        self.published_controls: tuple[bool, bool, bool, str] | None = None
         self.has_task_report = False
         self.usage_summary = SessionUsageSummary()
         self.watchdog_reports = WatchdogReports(self.session_directory)
@@ -318,10 +313,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             status = Static(id="session-status", markup=False)
             status.auto_links = False
             yield status
-            actions_badge = Static(id="session-actions", markup=False)
-            actions_badge.auto_links = False
-            actions_badge.display = False
-            yield actions_badge
             cost_badge = Static(id="session-cost", markup=False)
             cost_badge.auto_links = False
             cost_badge.display = False
@@ -519,8 +510,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
 
         if changed or (self.selected is None and (self.items or self.report_paths)):
             self.redraw()
-        else:
-            self.update_action_badges()
         await self.sync_sidebar_resume_metadata()
         if self.details_visible:
             await self.details.refresh_file()
@@ -820,16 +809,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.details.goal_expanded = not self.details.goal_expanded
         self.details.show_selection()
 
-    def action_toggle_overview_retired(self) -> None:
-        """Expand or collapse retired/rejected branches inside `Overview`."""
-        self.details.overview_retired_expanded = not self.details.overview_retired_expanded
-        self.details.show_selection()
-
-    def action_toggle_overview_measured(self) -> None:
-        """Expand or collapse regressed/retired rows inside `Overview` benchmark tables."""
-        self.details.overview_measured_expanded = not self.details.overview_measured_expanded
-        self.details.show_selection()
-
     def action_toggle_experiment_result(self) -> None:
         """Expand or collapse lengthy Markdown experiment notes inside `Experiments`."""
         self.details.result_expanded = not self.details.result_expanded
@@ -900,12 +879,33 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             WorkflowState.INTERRUPTED,
         }
 
+    def sidebar_workflow_status(self) -> str:
+        """Return the canonical workflow lifecycle token displayed in the left terminal sidebar."""
+        if self.task_stop is not None:
+            if self.task_stop.cause == "deadline":
+                return "stopped_deadline"
+            if self.task_stop.cause == "condition":
+                return "stopped_condition"
+            return "stopped"
+        if self.workflow_state == WorkflowState.RUNNING:
+            return "running"
+        if self.workflow_state == WorkflowState.STOPPED:
+            return "paused"
+        if self.workflow_state == WorkflowState.COMPLETED:
+            return "completed"
+        if self.workflow_state == WorkflowState.FAILED:
+            return "failed"
+        if self.workflow_state == WorkflowState.INTERRUPTED:
+            return "interrupted"
+        return ""
+
     async def sync_sidebar_resume_metadata(self) -> None:
-        """Publish `fore_rsi_can_resume/pause/finish` on this pane for the left terminal sidebar."""
+        """Publish workflow status and `can_resume/pause/finish` tokens for the left terminal sidebar."""
         can_resume = self.can_resume_session and not self.resuming_session and self.stopping_mode is None
         can_pause = self.can_pause_session and self.stopping_mode is None
         can_finish = self.can_finish_session and not self.resuming_session and self.stopping_mode is None
-        controls = (can_resume, can_pause, can_finish)
+        workflow_status = self.sidebar_workflow_status()
+        controls = (can_resume, can_pause, can_finish, workflow_status)
         if controls == self.published_controls:
             return
         herdr_session = os.environ.get("HERDR_SESSION") or self.session_directory.name
@@ -920,6 +920,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 {
                     "fore_rsi_view": "progress",
                     "fore_rsi_session_dir": str(self.session_directory),
+                    "fore_rsi_workflow_status": workflow_status,
                     "fore_rsi_can_resume": "1" if can_resume else "0",
                     "fore_rsi_can_pause": "1" if can_pause else "0",
                     "fore_rsi_can_finish": "1" if can_finish else "0",
@@ -955,42 +956,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         if mode == "finish" and self.can_finish_session:
             await self.execute_terminate_session()
 
-    async def action_pause_session(self) -> None:
-        """Request a resumable workflow pause (`finish_task=False`) from `#masthead`."""
-        if not self.can_pause_session or self.stopping_mode is not None:
-            return
-        self.confirm_finish_until = 0.0
-        self.stopping_mode = "pause"
-        self.update_action_badges()
-        await self.sync_sidebar_resume_metadata()
-        self.notify(self.tr("Pausing workflow…"))
-        try:
-            write_private_text(
-                WorkflowRunner.stop_request_path(self.session_directory), "pause\n"
-            )
-            self.set_timer(0.3, self.refresh_items)
-        except OSError as exc:
-            self.stopping_mode = None
-            self.update_action_badges()
-            self.notify(str(exc), severity="error")
-
-    async def action_terminate_session(self) -> None:
-        """Confirm (within 4s) and terminate the task (`finish_task=True`) from `#masthead`."""
-        if not self.can_finish_session or self.stopping_mode is not None or self.resuming_session:
-            return
-        now = time.monotonic()
-        if now >= self.confirm_finish_until:
-            self.confirm_finish_until = now + 4.0
-            self.update_action_badges()
-            self.notify(self.tr("Click Confirm again within 4s to terminate task"))
-            return
-        self.confirm_finish_until = 0.0
-        await self.execute_terminate_session()
-
     async def execute_terminate_session(self) -> None:
-        """Execute confirmed task termination either via live `.stop-request` or offline finalizer."""
+        """Execute confirmed task termination requested from the left terminal sidebar."""
         self.stopping_mode = "finish"
-        self.update_action_badges()
         await self.sync_sidebar_resume_metadata()
         self.notify(self.tr("Terminating task…"))
         try:
@@ -1009,16 +977,14 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             self.set_timer(0.3, self.refresh_items)
         except Exception as exc:  # noqa: BLE001
             self.stopping_mode = None
-            self.update_action_badges()
+            await self.sync_sidebar_resume_metadata()
             self.notify(str(exc), severity="error")
 
     async def action_resume_session(self) -> None:
-        """Trigger workflow resumption requested from `#masthead` or the left terminal sidebar."""
+        """Trigger workflow resumption requested from the left terminal sidebar."""
         if not self.can_resume_session or self.resuming_session or self.stopping_mode is not None:
             return
-        self.confirm_finish_until = 0.0
         self.resuming_session = True
-        self.update_action_badges()
         await self.sync_sidebar_resume_metadata()
         self.notify(self.tr("Resuming workflow…"))
         try:
@@ -1066,44 +1032,10 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             await self.sync_sidebar_resume_metadata()
 
     def show_session_status(self) -> None:
-        """Render workflow status, active Explorer slots, blockers, and status filters on one row."""
-        can_resume = self.can_resume_session
+        """Render active Explorer slots, experiment blockers, and status filters on one row."""
         status = self.query_one("#session-status", Static)
         segments: list[Text] = []
         details: list[str] = []
-
-        if self.task_stop is not None:
-            title = self.tr("Task stopped")
-            cause_key = {
-                "deadline": "Time budget exhausted",
-                "condition": "Stop condition met",
-                "operator": "Stopped by user",
-            }.get(self.task_stop.cause, "Task stopped")
-            segment = Text.assemble((title + ": ", "bold"), self.tr(cause_key))
-            if can_resume:
-                segment.append(
-                    f" · {self.tr('Click Resume or message Coordinator to resume')}",
-                    style="dim",
-                )
-            segments.append(segment)
-            details.append(
-                "\n\n".join(
-                    part for part in (self.task_stop.reason, self.task_stop.evidence) if part
-                )
-            )
-        elif self.workflow_state in WORKFLOW_STATUS_LABELS:
-            segment = Text(self.tr(WORKFLOW_STATUS_LABELS[self.workflow_state]), style="bold")
-            if self.stop_reason:
-                one_line = " ".join(self.stop_reason.split())
-                short = one_line if len(one_line) <= 56 else f"{one_line[:53]}..."
-                segment.append(f": {short}")
-                details.append(self.stop_reason)
-            if can_resume:
-                segment.append(
-                    f" · {self.tr('Click Resume or message Coordinator to resume')}",
-                    style="dim",
-                )
-            segments.append(segment)
 
         if self.show_live_progress and (slots := self.session_progress.explorer_slots) is not None:
             active, quota = slots
@@ -1130,54 +1062,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             line.append_text(part)
         status.update(line)
         status.tooltip = Text("\n\n".join(details)) if details else None
-        self.update_action_badges()
         self.update_cost_badge()
-
-    def update_action_badges(self) -> None:
-        """Render clickable `▶ Resume` / `⏸ Pause` / `■ Terminate` controls in `#masthead`."""
-        widget = self.query_one("#session-actions", Static)
-        now = time.monotonic()
-        if self.confirm_finish_until and now >= self.confirm_finish_until:
-            self.confirm_finish_until = 0.0
-
-        row = Text(no_wrap=True)
-        if self.resuming_session:
-            row.append(self.tr("↻ Resuming…"), style="dim")
-        elif self.stopping_mode == "pause":
-            row.append(self.tr("↻ Pausing…"), style="dim")
-        elif self.stopping_mode == "finish":
-            row.append(self.tr("↻ Terminating…"), style="dim")
-        else:
-            if self.can_resume_session:
-                row.append(
-                    self.tr("▶ Resume"),
-                    Style(color=COLOR_GREEN, bold=True, meta={"@click": "app.resume_session"}),
-                )
-            elif self.can_pause_session:
-                row.append(
-                    self.tr("⏸ Pause"),
-                    Style(color=COLOR_AMBER, bold=True, meta={"@click": "app.pause_session"}),
-                )
-            if self.can_finish_session:
-                if row:
-                    row.append("  ")
-                confirming = self.confirm_finish_until > now
-                finish_label = self.tr("■ Confirm") if confirming else self.tr("■ Terminate")
-                row.append(
-                    finish_label,
-                    Style(
-                        color=COLOR_ROSE,
-                        bold=confirming,
-                        underline=confirming,
-                        meta={"@click": "app.terminate_session"},
-                    ),
-                )
-
-        if not row:
-            widget.display = False
-            return
-        widget.display = True
-        widget.update(row)
 
     def update_cost_badge(self) -> None:
         """Render the right-aligned clickable `#session-cost` summary in `#masthead`."""
@@ -1333,7 +1218,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             ("team-graph-tab", "Agent team"),
             ("overview-tab", "Overview"),
             ("cost-tab", "Cost & usage"),
-            ("shared-tab", "Shared & profiles"),
+            ("shared-tab", "Message space"),
             ("knowledge-tab", "Task knowledge"),
             ("proposal-tab", "Proposal"),
             ("experiment", "Experiments"),

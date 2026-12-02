@@ -34,6 +34,7 @@ from fore_rsi.agent_runtimes.usage import (
     format_token_count,
     format_usd,
     resolve_model_pricing,
+    session_overhead_usage,
 )
 from fore_rsi.reporting import (
     BASELINE_ID,
@@ -45,7 +46,6 @@ from fore_rsi.reporting import (
     relative_improvement_percent,
 )
 from fore_rsi.workflow_runtimes.exploration_pool import format_seconds
-from fore_rsi.workflow_runtimes.run_state import WorkflowState
 
 from .exploration_graph import STATUS_GLYPHS
 from .i18n import (
@@ -56,7 +56,6 @@ from .i18n import (
     COLOR_ROSE,
     COLOR_SKY,
     STATUS_STYLES,
-    WORKFLOW_STATUS_LABELS,
     compact_metric_unit,
 )
 
@@ -125,8 +124,6 @@ class ProgressDetails(Vertical):
         self.node_tab = "proposal-tab"
         self.pinned_session_tab = True
         self.goal_expanded = False
-        self.overview_retired_expanded = False
-        self.overview_measured_expanded = False
         self.spec_expanded = False
         self.commands_expanded = False
         self.controls_expanded = False
@@ -146,7 +143,7 @@ class ProgressDetails(Vertical):
             tabs = Tabs(
                 Tab(self.app.tr("Overview"), id="overview-tab"),
                 Tab(self.app.tr("Cost & usage"), id="cost-tab"),
-                Tab(self.app.tr("Shared & profiles"), id="shared-tab"),
+                Tab(self.app.tr("Message space"), id="shared-tab"),
                 Tab(self.app.tr("Task knowledge"), id="knowledge-tab"),
                 Tab(self.app.tr("Proposal"), id="proposal-tab"),
                 Tab(self.app.tr("Experiments"), id="experiment"),
@@ -274,11 +271,6 @@ class ProgressDetails(Vertical):
                 avail_width,
                 self.app.task_goal,
                 self.goal_expanded,
-                self.overview_retired_expanded,
-                self.overview_measured_expanded,
-                self.app.task_stop,
-                self.app.workflow_state,
-                self.app.stop_reason,
                 self.app.show_live_progress,
                 self.app.session_progress.blocked_experiments,
                 self.app.team_snapshot.members,
@@ -301,6 +293,7 @@ class ProgressDetails(Vertical):
                 usage.experiment_unit_seconds,
                 round(usage.active_seconds or 0.0),
                 len(usage.members),
+                tuple(usage.by_node.items()),
                 usage.unpriced_models,
                 self.members_expanded,
             )
@@ -310,7 +303,7 @@ class ProgressDetails(Vertical):
                 )
             return
 
-        # Mode 1c: Session-wide `Shared & profiles` (`<session>/shared/` + legacy profile/runbook).
+        # Mode 1c: Session-wide `Message space` (`<session>/shared/` + legacy doc fallback).
         if self.tab == "shared-tab":
             expanded_sigs = tuple(
                 (entry.key, self.file_cache.get(entry.path, (0, 0))[0])
@@ -398,6 +391,9 @@ class ProgressDetails(Vertical):
                 item,
                 baseline_sig,
                 parent_items_sig,
+                self.app.usage_summary.by_node.get(item.exploration_id)
+                if item.exploration_id is not None
+                else None,
                 self.spec_expanded,
                 self.commands_expanded,
                 self.controls_expanded,
@@ -415,6 +411,9 @@ class ProgressDetails(Vertical):
             lang,
             item,
             blocker,
+            self.app.usage_summary.by_node.get(item.exploration_id)
+            if item.exploration_id is not None
+            else None,
             self.spec_expanded,
             self.commands_expanded,
             self.record_expanded,
@@ -444,17 +443,12 @@ class ProgressDetails(Vertical):
         """Render a calm, progressive-disclosure executive overview."""
         items: list[ExplorationItem] = self.app.items
         goal = clean_goal_display(self.app.task_goal)
-        if (
-            not goal
-            and not items
-            and self.app.task_stop is None
-            and not self.app.stop_reason
-        ):
+        if not goal and not items:
             return Text(self.app.empty_message(), style="dim")
 
         parts: list[RenderableType] = []
 
-        # Section 1: Actionable resource-cleanup or stop status callouts (shown only when active).
+        # Section 1: Actionable resource-cleanup callout (shown only when active).
         pending_cleanup = [
             item.exploration_id for item in items if item.cleanup_pending and item.exploration_id
         ]
@@ -472,10 +466,6 @@ class ProgressDetails(Vertical):
                 style=COLOR_ROSE,
             )
             parts.append(MaxWidthBlock(warn, max_width=PROSE_MAX_WIDTH))
-
-        status_note = self.format_overview_status_note()
-        if status_note is not None:
-            parts.append(MaxWidthBlock(status_note, max_width=PROSE_MAX_WIDTH))
 
         # Section 2: Concise 1–2 line collapsible task goal.
         if goal:
@@ -518,7 +508,7 @@ class ProgressDetails(Vertical):
                     parts.append(Text(""))
                 parts.extend(measurement_blocks)
 
-        # Section 4: Focused exploration progress (active & mature first, retired folded).
+        # Section 4: Complete exploration progress ordered by status and distinguished by color.
         prenode_rows = self.active_prenode_activities()
         if items or prenode_rows:
             if parts:
@@ -530,27 +520,6 @@ class ProgressDetails(Vertical):
             parts.append(Text(self.app.empty_message(), style="dim"))
 
         return Group(*parts)
-
-    def format_overview_status_note(self) -> Text | None:
-        """Build a 1-line localized outcome note when a stop or pause reason is recorded."""
-        if self.app.task_stop is not None:
-            reason = self.app.tr(self.app.task_stop.reason)
-            note = Text()
-            note.append(f"{self.app.tr('Task stopped')}  ", style=f"bold {COLOR_AMBER}")
-            note.append(reason)
-            return note
-        if self.app.workflow_state in WORKFLOW_STATUS_LABELS and self.app.stop_reason:
-            label = self.app.tr(WORKFLOW_STATUS_LABELS[self.app.workflow_state])
-            style = (
-                f"bold {COLOR_GREEN}"
-                if self.app.workflow_state == WorkflowState.COMPLETED
-                else f"bold {COLOR_AMBER}"
-            )
-            note = Text()
-            note.append(f"{label}  ", style=style)
-            note.append(self.app.tr(self.app.stop_reason.strip()))
-            return note
-        return None
 
     def active_benchmark_conditions(
         self,
@@ -583,7 +552,7 @@ class ProgressDetails(Vertical):
         active_conditions: list[tuple[str, list[tuple[ComparisonKey, list[Observation]]]]],
         items: list[ExplorationItem],
     ) -> list[RenderableType]:
-        """Render clean, width-bounded per-condition benchmark tables without orphan 1-col chunks."""
+        """Render all measured branches per condition without folding, using status and lineage colors."""
         blocks: list[RenderableType] = []
         single_condition = len(active_conditions) == 1
         if single_condition:
@@ -593,7 +562,6 @@ class ProgressDetails(Vertical):
         else:
             blocks.append(section_heading(self.app.tr("Benchmark comparison")))
 
-        hidden_extra_ids: set[str] = set()
         for cond_idx, (condition, series) in enumerate(active_conditions):
             if not single_condition:
                 if cond_idx > 0:
@@ -605,35 +573,11 @@ class ProgressDetails(Vertical):
                 for _, observations in series
                 for obs in observations
             }
-            positive_ids = {
-                obs.exploration_id
-                for key, observations in series
-                for obs in observations
-                if obs.exploration_id != BASELINE_ID
-                and obs.measurement.status == "valid"
-                and (gain := improvement_percent(obs.measurement, self.app.baselines.get(key))) is not None
-                and gain > 0.05
-            }
-            all_rows = [
+            row_items = [
                 item
                 for item in items
                 if item.exploration_id == BASELINE_ID or item.exploration_id in measured_ids
             ]
-            primary_rows = [
-                item
-                for item in all_rows
-                if item.exploration_id == BASELINE_ID
-                or item.adopted_conditions
-                or item.exploration_id in positive_ids
-                or self.app.display_status(item) not in ("retired", "rejected")
-            ]
-            if len(primary_rows) <= 1:
-                row_items = all_rows
-            else:
-                for item in all_rows:
-                    if item not in primary_rows and item.exploration_id:
-                        hidden_extra_ids.add(item.exploration_id)
-                row_items = all_rows if self.overview_measured_expanded else primary_rows
 
             avail_width = self.available_content_width()
             max_metric_cols = max(2, (avail_width - 26) // 18)
@@ -678,11 +622,23 @@ class ProgressDetails(Vertical):
 
                 for item in row_items:
                     eid = item.exploration_id or ""
+                    status = self.app.display_status(item)
+                    muted_row = eid == BASELINE_ID or status in ("retired", "rejected")
+                    id_color: str | None = (
+                        None
+                        if muted_row
+                        else (COLOR_GREEN if status == "mature" else COLOR_BLUE)
+                    )
                     click = {"@click": f"app.jump_to_node({eid!r}, 'experiment')"}
                     node_cell = Text(no_wrap=True)
                     node_cell.append(
                         f"#{eid}",
-                        style=Style(color=COLOR_BLUE, bold=True, meta=click),
+                        style=Style(
+                            color=id_color,
+                            bold=not muted_row,
+                            dim=muted_row,
+                            meta=click,
+                        ),
                     )
                     short_name = (
                         self.app.tr("Baseline")
@@ -692,37 +648,23 @@ class ProgressDetails(Vertical):
                     if short_name:
                         node_cell.append(
                             f" {short_name}",
-                            style=Style(dim=(eid == BASELINE_ID), meta=click),
+                            style=Style(dim=muted_row, meta=click),
                         )
 
                     cells: list[RenderableType] = [node_cell]
                     for key, item_map, best_col_gain in obs_by_item:
                         cells.append(
                             self.format_overview_metric_cell(
-                                eid, key, item_map.get(eid), best_col_gain=best_col_gain
+                                eid,
+                                key,
+                                item_map.get(eid),
+                                item_map=item_map,
+                                best_col_gain=best_col_gain,
                             )
                         )
                     table.add_row(*cells)
                 blocks.append(MaxWidthBlock(table, max_width=avail_width, indent="  "))
 
-        if hidden_extra_ids:
-            toggle_label = (
-                f"▾ {self.app.tr('Hide extra measured branches')}"
-                if self.overview_measured_expanded
-                else "▸ "
-                + self.app.tr("Show {count} more measured branches").format(
-                    count=len(hidden_extra_ids)
-                )
-            )
-            blocks.append(
-                Text(
-                    f"  {toggle_label}",
-                    style=Style(
-                        color=COLOR_BLUE,
-                        meta={"@click": "app.toggle_overview_measured"},
-                    ),
-                )
-            )
         return blocks
 
     def format_overview_metric_cell(
@@ -731,9 +673,10 @@ class ProgressDetails(Vertical):
         key: ComparisonKey,
         observation: Observation | None,
         *,
+        item_map: dict[str, Observation] | None = None,
         best_col_gain: float | None = None,
     ) -> Text:
-        """Format one combined `value (+gain%)` cell, highlighting column winners cleanly."""
+        """Format one `value (+gain%)` cell using `#0` and measured-ancestor progress for color."""
         baseline = self.app.baselines.get(key)
         if exploration_id == BASELINE_ID:
             if baseline is not None:
@@ -773,9 +716,44 @@ class ProgressDetails(Vertical):
         gain = improvement_percent(measurement, baseline)
         if gain is None:
             return Text(val_str, style=COLOR_SKY, no_wrap=True)
-        is_winner = best_col_gain is not None and abs(gain - best_col_gain) < 1e-6
+
+        # A child that sits above `#0` solely by inheriting a stronger parent, while regressing
+        # relative to its own measured ancestor(s), renders muted instead of green.
+        regressed_vs_ancestor = False
+        ancestor_values: list[float] = []
+        for parent_ctrl in measurement.parents:
+            if parent_ctrl.exploration_id != BASELINE_ID:
+                ancestor_values.append(parent_ctrl.value)
+        if item_map:
+            for ancestor_id in observation.ancestor_ids:
+                if ancestor_id == BASELINE_ID:
+                    continue
+                anc_obs = item_map.get(ancestor_id)
+                if (
+                    anc_obs is not None
+                    and anc_obs.measurement.status == "valid"
+                    and anc_obs.measurement.value is not None
+                ):
+                    ancestor_values.append(anc_obs.measurement.value)
+        for anc_val in ancestor_values:
+            anc_gain = relative_improvement_percent(measurement, anc_val)
+            if anc_gain is not None and anc_gain < -0.05:
+                regressed_vs_ancestor = True
+                break
+
+        is_winner = (
+            best_col_gain is not None
+            and not regressed_vs_ancestor
+            and abs(gain - best_col_gain) < 1e-6
+        )
         gain_label = format_improvement_percent(gain)
         if gain > 0.05:
+            if regressed_vs_ancestor:
+                return Text.assemble(
+                    (val_str, "dim"),
+                    (f" ({gain_label})", "dim"),
+                    no_wrap=True,
+                )
             return Text.assemble(
                 (val_str, "bold" if is_winner else ""),
                 (f" ({gain_label})", f"bold {COLOR_GREEN}" if is_winner else COLOR_GREEN),
@@ -787,7 +765,11 @@ class ProgressDetails(Vertical):
                 (f" ({gain_label})", COLOR_ROSE),
                 no_wrap=True,
             )
-        return Text.assemble((val_str, ""), (" (0%)", "dim"), no_wrap=True)
+        return Text.assemble(
+            (val_str, "dim" if regressed_vs_ancestor else ""),
+            (" (0%)", "dim"),
+            no_wrap=True,
+        )
 
     def active_prenode_activities(self) -> list[tuple[str, str]]:
         """Return `(actor_label, activity_text)` for live members working before registering a `#ID` node."""
@@ -815,7 +797,7 @@ class ProgressDetails(Vertical):
         items: list[ExplorationItem],
         prenode_rows: list[tuple[str, str]] = (),
     ) -> list[RenderableType]:
-        """Render left-aligned branch rows with concise 1–2 line takeaways and folded retired items."""
+        """Render all exploration branches ordered by status priority and distinguished by color."""
         status_counts: dict[str, int] = defaultdict(int)
         for item in items:
             status_counts[self.app.display_status(item)] += 1
@@ -830,29 +812,16 @@ class ProgressDetails(Vertical):
             section_heading(self.app.tr("Explorations"), " · ".join(subtitle_parts))
         ]
 
-        primary_items: list[ExplorationItem] = []
-        folded_items: list[ExplorationItem] = []
-        for item in items:
-            st = self.app.display_status(item)
-            if item.exploration_id == BASELINE_ID or st not in ("retired", "rejected"):
-                primary_items.append(item)
-            else:
-                folded_items.append(item)
-
-        primary_items.sort(
+        ordered_items = sorted(
+            items,
             key=lambda it: (
-                0 if it.exploration_id == BASELINE_ID else OVERVIEW_STATUS_PRIORITY.get(self.app.display_status(it), 99),
-            )
+                0
+                if it.exploration_id == BASELINE_ID
+                else OVERVIEW_STATUS_PRIORITY.get(self.app.display_status(it), 99),
+            ),
         )
-
-        if not primary_items:
-            shown_items = folded_items
-            folded_items = []
-        else:
-            shown_items = primary_items
-
-        if shown_items:
-            self.append_overview_branch_rows(blocks, shown_items)
+        if ordered_items:
+            self.append_overview_branch_rows(blocks, ordered_items)
         for actor, activity in prenode_rows:
             row = Text("  ")
             row.append("◌ ", style=COLOR_BLUE)
@@ -860,27 +829,6 @@ class ProgressDetails(Vertical):
             row.append(f"  ·  {activity}", style="dim")
             blocks.append(MaxWidthBlock(row, max_width=PROSE_MAX_WIDTH))
 
-        if folded_items:
-            blocks.append(Text(""))
-            toggle_text = (
-                f"▾ {self.app.tr('Hide retired / unadopted branches')}"
-                if self.overview_retired_expanded
-                else "▸ "
-                + self.app.tr("Show {count} retired / unadopted branches").format(
-                    count=len(folded_items)
-                )
-            )
-            blocks.append(
-                Text(
-                    f"  {toggle_text}",
-                    style=Style(
-                        color=COLOR_BLUE,
-                        meta={"@click": "app.toggle_overview_retired"},
-                    ),
-                )
-            )
-            if self.overview_retired_expanded:
-                self.append_overview_branch_rows(blocks, folded_items)
         return blocks
 
     def append_overview_branch_rows(
@@ -1119,7 +1067,41 @@ class ProgressDetails(Vertical):
                 )
             )
 
-        # Section 4: Collapsible per-member drill-down.
+        # Section 4: Per-exploration node cost and token breakdown (with session overhead row).
+        if summary.by_node:
+            if parts:
+                parts.append(Text(""))
+            item_names = {
+                item.exploration_id: (
+                    self.app.tr("Baseline") if item.exploration_id == BASELINE_ID else item.name
+                )
+                for item in self.app.items
+                if item.exploration_id is not None
+            }
+            node_rows: list[tuple[str, TokenUsage]] = [
+                (
+                    f"#{node_id} {item_names[node_id]}" if node_id in item_names else f"#{node_id}",
+                    node_usage,
+                )
+                for node_id, node_usage in summary.by_node.items()
+            ]
+            overhead = session_overhead_usage(summary)
+            if overhead.total_tokens > 0 or overhead.cost_usd > 0.0:
+                node_rows.append((self.app.tr("Session overhead"), overhead))
+            parts.append(section_heading(self.app.tr("By node")))
+            parts.append(
+                MaxWidthBlock(
+                    self.build_usage_table(
+                        self.app.tr("Node"),
+                        node_rows,
+                        total=tot,
+                    ),
+                    max_width=TABLE_MAX_WIDTH,
+                    indent="  ",
+                )
+            )
+
+        # Section 5: Collapsible per-member drill-down.
         if summary.members:
             if parts:
                 parts.append(Text(""))
@@ -1296,29 +1278,29 @@ class ProgressDetails(Vertical):
         return Group(*parts)
 
     def render_shared_view(self) -> RenderableType:
-        """Render expandable session-wide `target_profile.md`, `experiment_runbook.md`, profiles, & scripts."""
+        """Render expandable cross-workgroup messages and files from `<session>/shared/`."""
         entries: list[SharedDocEntry] = self.app.shared_entries
         if not entries:
-            return Text(self.app.tr("No shared profiles or runbooks yet"), style="dim")
+            return Text(self.app.tr("No messages in message space yet"), style="dim")
 
-        by_cat: dict[str, list[SharedDocEntry]] = defaultdict(list)
+        by_group: dict[str, list[SharedDocEntry]] = defaultdict(list)
         for entry in entries:
-            by_cat[entry.category].append(entry)
+            by_group[entry.group].append(entry)
 
+        group_order = sorted(by_group, key=lambda g: (0 if g == "" else 1, g))
         parts: list[RenderableType] = []
-        sections = (
-            ("Architecture & runbooks ({count})", by_cat["architecture"]),
-            ("Steady-state & performance profiles ({count})", by_cat["profiles"]),
-            ("Shared benchmarks & notes ({count})", by_cat["benchmarks"]),
-        )
-        for label_template, group_entries in sections:
+        for group in group_order:
+            group_entries = by_group[group]
             if not group_entries:
                 continue
             if parts:
                 parts.append(Text(""))
-            parts.append(
-                section_heading(self.app.tr(label_template).format(count=len(group_entries)))
+            heading = (
+                self.app.tr("Message space ({count})").format(count=len(group_entries))
+                if group == ""
+                else f"{group} ({len(group_entries)})"
             )
+            parts.append(section_heading(heading))
             for idx, entry in enumerate(group_entries):
                 if idx > 0:
                     parts.append(Text(""))
@@ -1393,6 +1375,24 @@ class ProgressDetails(Vertical):
             subtitle_parts.append(f"{self.app.tr('Parents')} {parent_ids}")
         if timing := self.format_experiment_timing(item):
             subtitle_parts.append(f"{self.app.tr('Duration')} {timing}")
+        if (
+            item.exploration_id is not None
+            and (node_usage := self.app.usage_summary.by_node.get(item.exploration_id)) is not None
+            and (node_usage.total_tokens > 0 or node_usage.cost_usd > 0.0)
+        ):
+            cost_bits: list[str] = []
+            if node_usage.has_cost:
+                cost_bits.append(
+                    format_usd(node_usage.cost_usd, partial=node_usage.unpriced_tokens > 0)
+                )
+            detail_bits = [
+                self.app.tr("{turns} calls").format(turns=node_usage.turns),
+                self.app.tr("{tokens} tok").format(
+                    tokens=format_token_count(node_usage.total_tokens)
+                ),
+            ]
+            lead = f"{cost_bits[0]} ({' · '.join(detail_bits)})" if cost_bits else " · ".join(detail_bits)
+            subtitle_parts.append(f"{self.app.tr('Cost')} {lead}")
         if item.code_workspace_path:
             subtitle_parts.append(self.compact_workspace_path(item.code_workspace_path))
 
@@ -2093,7 +2093,7 @@ class ProgressDetails(Vertical):
             self.show_selection()
 
     async def refresh_expanded_shared_files(self) -> None:
-        """Load and cache any expanded `Shared & profiles` documents or scripts when changed."""
+        """Load and cache any expanded `Message space` documents or files when changed."""
         updated = False
         for entry in self.app.shared_entries:
             if entry.key not in self.expanded_shared_keys:

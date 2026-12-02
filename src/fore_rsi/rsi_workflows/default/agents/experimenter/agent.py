@@ -67,6 +67,7 @@ class ExperimenterAgent(BaseAgent):
         self.workflow = workflow
         self.allow_resource_changes = False
         self.turn_settled_ids: set[str] = set()
+        self.current_usage_node_ids: tuple[str, ...] = ()
         tools = [
             *(
                 register_agent_tool(tool, experimenter=self)
@@ -89,6 +90,10 @@ class ExperimenterAgent(BaseAgent):
     # ------------------------------------------------------------------
     # Seed study, launch, status-check, and teammate-reply turns
     # ------------------------------------------------------------------
+
+    def active_usage_node_ids(self) -> tuple[str, ...]:
+        """Attribute Experimenter turns to the exploration item(s) being dispatched or checked."""
+        return self.current_usage_node_ids
 
     async def study_framework(self, task_file: Path) -> None:
         """Audit the evaluation setup, prepare shared host caches/environments, and plan fast reuse.
@@ -218,6 +223,7 @@ class ExperimenterAgent(BaseAgent):
         limit = max(1, self.workflow_config.max_attempts)
         attempts_used = 0
         first_turn = True
+        self.current_usage_node_ids = tuple(dict.fromkeys(eid for eid, _ in assignments))
         try:
             while attempts_used < limit:
                 remaining = unsettled_ids()
@@ -246,6 +252,7 @@ class ExperimenterAgent(BaseAgent):
                 current_prompt = build_settle_prompt(remaining)
         finally:
             self.allow_resource_changes = False
+            self.current_usage_node_ids = ()
         return "Report or tracking submission attempts exhausted."
 
     async def check_experiments(self, due_ids: tuple[str, ...]) -> str | None:
@@ -283,6 +290,7 @@ class ExperimenterAgent(BaseAgent):
         limit = max(1, self.workflow_config.max_attempts)
         attempts_used = 0
         first_turn = True
+        self.current_usage_node_ids = tuple(dict.fromkeys(due_ids))
         try:
             while attempts_used < limit:
                 remaining = [
@@ -334,6 +342,7 @@ class ExperimenterAgent(BaseAgent):
                 )
         finally:
             self.allow_resource_changes = False
+            self.current_usage_node_ids = ()
         return "Experiment status-check attempts exhausted."
 
     async def reply_to_teammates(self) -> None:
