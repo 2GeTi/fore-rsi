@@ -161,6 +161,7 @@ async def verify_end_to_end(
             raise AssertionError(
                 f"Expected stopped session to keep paused transcript panes in sidebar: {post_panes}"
             )
+        await verify_dormant_pane_and_persistent_ipc(session_name, workspace_id, output_dir)
 
         await verify_outputs_and_tui(session_dir)
 
@@ -493,6 +494,84 @@ async def verify_end_to_end(
             await run_terminal(["session", "stop", "--", session_name], capture_output=True)
         with suppress(Exception):
             await run_terminal(["session", "delete", "--", session_name], capture_output=True)
+
+
+async def verify_dormant_pane_and_persistent_ipc(
+    session_name: str,
+    workspace_id: str,
+    tmp_root: Path,
+) -> None:
+    """Verify persistent socket RPCs and zero-PTY `dormant -> live -> dormant` pane transitions."""
+    from fore_rsi.utils.terminal import (
+        call_terminal_rpc,
+        ensure_terminal_pane,
+        run_terminal,
+    )
+
+    dormant_key = "fore-rsi.agent/workgroup-9/explorer-9"
+    dormant_pane = await ensure_terminal_pane(
+        session_name,
+        key=dormant_key,
+        working_directory=tmp_root,
+        workspace_id=workspace_id,
+        label="workgroup-9/explorer-9",
+        tokens={"fore_rsi_group": "workgroup-9", "fore_rsi_state": "sleeping"},
+        dormant=True,
+        dormant_text="\x1b[1;36mworkgroup-9/explorer-9\x1b[0m\n\nSaved turn summary\n",
+    )
+    if os.name != "nt":
+        read_res = await call_terminal_rpc(
+            session_name,
+            "pane.read",
+            {"pane_id": dormant_pane["pane_id"], "source": "recent", "strip_ansi": True},
+        )
+        if read_res is None or "Saved turn summary" not in str(read_res.get("read", {}).get("text")):
+            raise AssertionError(f"Expected dormant pane.read to return transcript, got: {read_res}")
+
+    # Activate live runtime in place on the exact same `pane_id` and `terminal_id`.
+    live_pane = await ensure_terminal_pane(
+        session_name,
+        key=dormant_key,
+        working_directory=tmp_root,
+        workspace_id=workspace_id,
+        label="workgroup-9/explorer-9",
+        command=[sys.executable, "-c", "import time; print('LIVE_OK', flush=True); time.sleep(30)"],
+        tokens={"fore_rsi_group": "workgroup-9", "fore_rsi_state": "running"},
+        dormant=False,
+    )
+    if (
+        live_pane["pane_id"] != dormant_pane["pane_id"]
+        or live_pane["terminal_id"] != dormant_pane["terminal_id"]
+    ):
+        raise AssertionError(
+            f"Expected in-place dormant->live activation to preserve IDs: {dormant_pane} vs {live_pane}"
+        )
+
+    # Suspend back to zero-PTY dormant mode in place while preserving `pane_id` and `terminal_id`.
+    suspended_pane = await ensure_terminal_pane(
+        session_name,
+        key=dormant_key,
+        working_directory=tmp_root,
+        workspace_id=workspace_id,
+        label="workgroup-9/explorer-9",
+        tokens={"fore_rsi_group": "workgroup-9", "fore_rsi_state": "sleeping"},
+        dormant=True,
+        dormant_text="\x1b[1;36mworkgroup-9/explorer-9\x1b[0m\n\nUpdated dormant summary\n",
+    )
+    if (
+        suspended_pane["pane_id"] != dormant_pane["pane_id"]
+        or suspended_pane["terminal_id"] != dormant_pane["terminal_id"]
+    ):
+        raise AssertionError("Expected live->dormant suspension to preserve pane and terminal IDs.")
+    if os.name != "nt":
+        snap_res = await call_terminal_rpc(session_name, "session.snapshot")
+        if snap_res is None or snap_res.get("snapshot", {}).get("attached_clients", 0) != 0:
+            raise AssertionError(f"Expected `attached_clients=0` in headless test: {snap_res}")
+    await run_terminal(
+        ["pane", "remove", "--key", dormant_key, "--terminal-id", suspended_pane["terminal_id"]],
+        session_name,
+        capture_output=True,
+    )
 
 
 def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:

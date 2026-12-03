@@ -2,6 +2,7 @@ use ratatui::{
     buffer::Buffer,
     layout::{Direction, Rect},
     style::{Color, Modifier, Style},
+    text::{Line, Span, Text},
     widgets::{Block, Borders, Paragraph, Wrap},
     Frame,
 };
@@ -504,21 +505,119 @@ pub(super) fn render_panes(
                 && app.pane_exposes_host_cursor(ws_idx, info.id);
             rt.render(frame, info.inner_rect, show_cursor);
             render_pane_scrollbar(app, frame, info, rt);
-        } else if let Some(reason) = ws
+        } else if let Some(terminal) = ws
             .tabs
             .get(target.tab_index)
             .and_then(|tab| tab.terminal_id(info.id))
             .and_then(|id| app.terminals.get(id))
-            .and_then(|terminal| terminal.restore_error.as_deref())
         {
-            frame.render_widget(
-                Paragraph::new(reason).wrap(Wrap { trim: false }),
-                info.inner_rect,
-            );
+            if let Some(reason) = terminal.restore_error.as_deref() {
+                frame.render_widget(
+                    Paragraph::new(reason).wrap(Wrap { trim: false }),
+                    info.inner_rect,
+                );
+            } else if let Some(dormant_text) = terminal.dormant_text.as_deref() {
+                render_dormant_ansi_text(frame, info.inner_rect, dormant_text);
+            }
         }
     }
 
     render_pane_borders(app, ws, pane_infos, split_borders, frame);
+}
+
+fn render_dormant_ansi_text(frame: &mut Frame, area: Rect, raw: &str) {
+    if area.width == 0 || area.height == 0 || raw.is_empty() {
+        return;
+    }
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut style = Style::default();
+    for raw_line in raw.split('\n') {
+        let clean_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut plain = String::new();
+        let mut chars = clean_line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                if !plain.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut plain), style));
+                }
+                let mut seq = String::new();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        if c == 'm' {
+                            style = apply_ansi_sgr(style, &seq);
+                        }
+                        break;
+                    }
+                    seq.push(c);
+                }
+            } else {
+                plain.push(ch);
+            }
+        }
+        if !plain.is_empty() {
+            spans.push(Span::styled(plain, style));
+        }
+        lines.push(Line::from(spans));
+    }
+    let visible_rows = area.height as usize;
+    let start = lines.len().saturating_sub(visible_rows);
+    let visible = Text::from(lines[start..].to_vec());
+    frame.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), area);
+}
+
+fn apply_ansi_sgr(mut style: Style, params: &str) -> Style {
+    if params.is_empty() {
+        return Style::default();
+    }
+    let codes: Vec<u16> = params
+        .split(';')
+        .map(|part| part.parse::<u16>().unwrap_or(0))
+        .collect();
+    let mut idx = 0;
+    while idx < codes.len() {
+        match codes[idx] {
+            0 => style = Style::default(),
+            1 => style = style.add_modifier(Modifier::BOLD),
+            2 => style = style.add_modifier(Modifier::DIM),
+            3 => style = style.add_modifier(Modifier::ITALIC),
+            4 => style = style.add_modifier(Modifier::UNDERLINED),
+            22 => style = style.remove_modifier(Modifier::BOLD | Modifier::DIM),
+            30 => style.fg = Some(Color::Black),
+            31 => style.fg = Some(Color::Red),
+            32 => style.fg = Some(Color::Green),
+            33 => style.fg = Some(Color::Yellow),
+            34 => style.fg = Some(Color::Blue),
+            35 => style.fg = Some(Color::Magenta),
+            36 => style.fg = Some(Color::Cyan),
+            37 => style.fg = Some(Color::Gray),
+            38 if idx + 2 < codes.len() && codes[idx + 1] == 5 => {
+                style.fg = Some(Color::Indexed(codes[idx + 2] as u8));
+                idx += 2;
+            }
+            38 if idx + 4 < codes.len() && codes[idx + 1] == 2 => {
+                style.fg = Some(Color::Rgb(
+                    codes[idx + 2] as u8,
+                    codes[idx + 3] as u8,
+                    codes[idx + 4] as u8,
+                ));
+                idx += 4;
+            }
+            39 => style.fg = Some(Color::Reset),
+            90 => style.fg = Some(Color::DarkGray),
+            91 => style.fg = Some(Color::LightRed),
+            92 => style.fg = Some(Color::LightGreen),
+            93 => style.fg = Some(Color::LightYellow),
+            94 => style.fg = Some(Color::LightBlue),
+            95 => style.fg = Some(Color::LightMagenta),
+            96 => style.fg = Some(Color::LightCyan),
+            97 => style.fg = Some(Color::White),
+            _ => {}
+        }
+        idx += 1;
+    }
+    style
 }
 
 pub(crate) fn popup_pane_rects(app: &AppState, area: Rect) -> Option<(Rect, Rect)> {

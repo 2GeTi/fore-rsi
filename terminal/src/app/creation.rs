@@ -142,6 +142,36 @@ impl App {
         Ok(idx)
     }
 
+    /// Open a workspace whose root tab starts in zero-PTY dormant mode.
+    pub(super) fn create_dormant_workspace(
+        &mut self,
+        initial_cwd: PathBuf,
+        focus: bool,
+        dormant_text: Option<String>,
+    ) -> usize {
+        let (ws, terminal) = Workspace::new_dormant(
+            initial_cwd,
+            dormant_text,
+            self.event_tx.clone(),
+            self.render_notify.clone(),
+            self.render_dirty.clone(),
+        );
+        self.state.terminals.insert(terminal.id.clone(), terminal);
+        let idx = self.state.workspaces.len();
+        self.register_workspace(idx, ws);
+        self.state
+            .remove_alias_shadowed_by_new_pane(self.state.workspaces[idx].tabs[0].root_pane);
+        let workspace_id = self.state.workspaces[idx].id.clone();
+        let root_pane = self.state.workspaces[idx].tabs[0].root_pane.raw();
+        crate::logging::workspace_created(&workspace_id, root_pane);
+        if focus || self.state.active.is_none() {
+            self.state.switch_workspace(idx);
+            self.state.mode = Mode::Terminal;
+        }
+        self.schedule_session_save();
+        idx
+    }
+
     /// Register the layout immediately; the Git worker fills in the repository label and branch.
     pub(super) fn register_workspace(&mut self, index: usize, workspace: Workspace) {
         self.state.workspaces.insert(index, workspace);

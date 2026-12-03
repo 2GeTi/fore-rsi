@@ -1884,6 +1884,7 @@ fn localized_group_label(label: &str, is_zh: bool) -> Cow<'_, str> {
     match label {
         "global" => Cow::Borrowed("全局"),
         "watchdog" => Cow::Borrowed("巡查"),
+        "checkers" => Cow::Borrowed("审核组"),
         "experiments" => Cow::Borrowed("实验组"),
         _ => match label.strip_prefix("workgroup-") {
             Some(suffix) if !suffix.is_empty() => Cow::Owned(format!("工作组-{suffix}")),

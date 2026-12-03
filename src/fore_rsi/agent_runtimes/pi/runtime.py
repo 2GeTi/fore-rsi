@@ -300,6 +300,42 @@ class PiAgentRuntime(AgentRuntime):
             launch_arguments.extend(["--append-system-prompt", str(instructions)])
         return [*launcher, str(executable), *self.tool_mcp_args(), *launch_arguments]
 
+    def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
+        """Persist `.instructions.md` and member session directory before mounting a dormant pane."""
+        self.harness_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.session_directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if system_prompt is not None:
+            write_private_text(self.get_agent_file_path(".instructions.md"), system_prompt)
+
+    async def reset_conversation(self) -> bool:
+        """Archive the active Pi `session.jsonl` so the next turn opens a clean conversation."""
+        async with self.lifecycle, self.message_lock:
+            if not self.dormant:
+                await self.stop_agent_runtime(fast=True)
+            archived = False
+            candidates = [self.record_file]
+            if self.binding_file.is_file():
+                try:
+                    rel = json.loads(self.binding_file.read_text(encoding="utf-8")).get("record_file")
+                    if isinstance(rel, str) and rel:
+                        candidates.append(self.session_directory / rel)
+                except (OSError, ValueError):
+                    pass
+                self.binding_file.unlink(missing_ok=True)
+            self.branch = None
+            for record in candidates:
+                if record.is_file():
+                    archive_path = self.session_directory / f"archive-{uuid4().hex}.jsonl"
+                    record.replace(archive_path)
+                    archived = True
+            if self.workspace_id is not None:
+                pane = await self.mount_dormant_pane(
+                    self.workspace_id, initial_state=self.current_pane_state
+                )
+                self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
+                self.dormant = True
+            return archived
+
     def refresh_agent_config(self) -> None:
         """Rewrite `.instructions.md` when `max_subagents` changes on a live/parked Pi member."""
         instructions = self.get_agent_file_path(".instructions.md")
@@ -353,7 +389,10 @@ class PiAgentRuntime(AgentRuntime):
         """
         if mode not in {"queue", "steer"}:
             raise ValueError(f"Unsupported Pi message delivery mode: {mode!r}")
+        if self.dormant and mode == "steer":
+            raise RuntimeError("Pi member has no active workflow turn to steer.")
         if mode == "queue":
+            await self.ensure_turn_ready()
             self.last_prompt_accepted = False
         async with self.message_lock:
             if mode == "steer" and self.pending_settled_seq is None:

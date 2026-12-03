@@ -292,6 +292,35 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             self.profile_environment["FORE_RSI_ROLE_FILE"] = str(instructions)
         return [str(executable), *self.tool_mcp_args(), *options]
 
+    def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
+        """Allocate `.session` UUID and `.instructions.md` so `native_session_id` resolves while dormant."""
+        profile = Path(
+            os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
+        ).expanduser().resolve()
+        self.profile_environment, _, self.conversation_id = prepare_claude_session(
+            self.get_agent_file_path(""), profile
+        )
+        if system_prompt is not None:
+            write_private_text(self.get_agent_file_path(".instructions.md"), system_prompt)
+
+    async def reset_conversation(self) -> bool:
+        """Unlink `.session` while keeping prior `<uuid>.jsonl` transcripts for monotonic usage."""
+        async with self.lifecycle, self.message_lock:
+            if not self.dormant:
+                await self.stop_agent_runtime(fast=True)
+            session_file = self.get_agent_file_path(".session")
+            had_session = session_file.is_file()
+            session_file.unlink(missing_ok=True)
+            self.conversation_id = None
+            if self.workspace_id is not None:
+                self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
+                pane = await self.mount_dormant_pane(
+                    self.workspace_id, initial_state=self.current_pane_state
+                )
+                self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
+                self.dormant = True
+            return had_session
+
     def refresh_agent_config(self) -> None:
         """Rewrite `.instructions.md` and schedule a resume restart if `max_subagents=0` toggled."""
         instructions = self.get_agent_file_path(".instructions.md")
@@ -333,7 +362,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         """
         if mode not in {"queue", "steer"} or not message.strip():
             raise ValueError("Claude Code requires a nonempty queue or steer message.")
+        if self.dormant and mode == "steer":
+            raise RuntimeError("Claude Code member has no active workflow turn to steer.")
         if mode == "queue":
+            await self.ensure_turn_ready()
             self.last_prompt_accepted = False
         async with self.changed:
             if not self.connected or self.terminal_id is None:
@@ -416,6 +448,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     async def is_healthy(self) -> bool:
         """Return whether the pane and `/inputs` stream are live and no CLI flag restart is pending."""
+        if self.dormant:
+            return await super().is_healthy()
         if self.config_restart_pending and self.active_turn is None and not self.awaiting_start:
             return False
         return self.connected and await super().is_healthy()
