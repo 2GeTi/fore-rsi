@@ -838,14 +838,15 @@ class ExplorationSubflow:
                 self.finish_review_attempts.pop(group, None)
                 if action == "advance_experiment":
                     pool.advance_experiment_stage(exploration_item_id)
+                next_feedback = None if action == "advance_experiment" else conclusion
                 self.record_group_stage(
                     group,
                     "implement",
                     item_id=exploration_item_id,
-                    direction_feedback=conclusion,
+                    direction_feedback=next_feedback,
                 )
                 return await self.implement_and_review_item(
-                    group, exploration_item_id, initial_feedback=conclusion
+                    group, exploration_item_id, initial_feedback=next_feedback
                 )
             if action != "finish":
                 required_parent = exploration_item_id if action == "continue_exploration" else None
@@ -1020,7 +1021,7 @@ class ExplorationSubflow:
                 self.mark_baseline_settled()
                 return "task_stopped"
             action, conclusion, _publish = decision
-            if action in ("retry_experiment", "advance_experiment"):
+            if action == "retry_experiment":
                 if not allow_in_node_loop:
                     self.finish_review_attempts[group] += 1
                     feedback = (
@@ -1029,8 +1030,6 @@ class ExplorationSubflow:
                     )
                     continue
                 self.finish_review_attempts.pop(group, None)
-                if action == "advance_experiment":
-                    pool.advance_experiment_stage(BASELINE_ID)
                 self.baseline_attempts += 1
                 self.record_group_stage(
                     group,
@@ -1704,7 +1703,10 @@ class ExplorationSubflow:
             baseline_item = items_by_id[BASELINE_ID]
             self.baseline_settled = baseline_item.status in ("mature", "retired")
             self.baseline_initialized = not (
-                baseline_item.status == "exploring" and baseline_item.experiment_result is None
+                baseline_item.status == "exploring"
+                and baseline_item.experiment_result is None
+                and self.baseline_attempts == 0
+                and not baseline_item.prior_stage_durations
             )
 
         claimed_items: set[str] = set()
@@ -1746,7 +1748,20 @@ class ExplorationSubflow:
                         ):
                             cp.stage = "conclude"
                     else:
-                        cp.stage = "implement"
+                        stage_advanced_after_checkpoint = (
+                            cp.completed_stages is not None
+                            and len(item.prior_stage_durations) > cp.completed_stages
+                        )
+                        if stage_advanced_after_checkpoint or cp.stage not in (
+                            "conclude",
+                            "review_continuation",
+                        ):
+                            cp.stage = "implement"
+                            if stage_advanced_after_checkpoint:
+                                cp.direction_feedback = None
+                                cp.continuation_conclusion = None
+                                cp.continuation_publish = False
+                    cp.completed_stages = len(item.prior_stage_durations)
             reconciled_groups.append(cp)
 
         existing_wg_names = {cp.workgroup_name for cp in reconciled_groups}
@@ -1870,6 +1885,15 @@ class ExplorationSubflow:
             self.group_states[group] = cp
         cp.stage = stage
         cp.item_id = item_id
+        completed_stages: int | None = None
+        if item_id is not None:
+            try:
+                completed_stages = len(
+                    self.workflow.exploration_pool.get(item_id).prior_stage_durations
+                )
+            except FileNotFoundError:
+                completed_stages = None
+        cp.completed_stages = completed_stages
         cp.awaiting_implementation_review = awaiting_implementation_review
         cp.suggested_direction = suggested_direction
         cp.required_parent_exploration_id = required_parent_exploration_id
