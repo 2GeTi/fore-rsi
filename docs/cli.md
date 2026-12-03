@@ -62,7 +62,7 @@ fore-rsi resume --session sglang-throughput --model gpt-5.4 --effort high
 
 - Requires an interactive terminal and an existing saved session (`default` when `--session` is omitted); exits with code `2` if the session does not exist or if `--workflow`, `--task`, `--harness`, or `--reference` is supplied.
 - Reattaches directly when the session is already `running`, or verifies backend CLI authentication and resumes execution when `stopped`, `interrupted`, `failed`, or `completed`.
-- Continues in-flight exploration workgroups, candidate checkouts, and queued/interrupted experiments automatically when no task-wide stop was latched (having Experimenters inspect and clean up interrupted test resources on restart), or opens in interactive Coordinator mode when a prior `time_budget`, `stop_conditions`, or user `stop_workflow` (`operator`) latch or `completed` state awaits updated user instructions.
+- Continues in-flight exploration workgroups, candidate checkouts, and queued/interrupted experiments automatically when no task-wide stop was latched (having Experimenters inspect and clean up interrupted test resources on restart), or opens in interactive Coordinator mode when a prior `time_budget`, `token_budget`, `cost_budget`, `stop_conditions`, or user `stop_workflow` (`operator`) latch or `completed` state awaits updated user instructions.
 
 ### `list`
 
@@ -80,7 +80,7 @@ fore-rsi list
 | --- | --- |
 | `running` | Saved state is `running`, and the local host process matching the recorded PID and creation timestamp is alive |
 | `completed` | Workflow finished all scheduled work normally |
-| `stopped` | Workflow stopped cleanly via `fore-rsi stop`, `Ctrl+C`, a Coordinator stop/pause request, an elapsed time budget, a confirmed stop condition, or a resumable quota/network pause |
+| `stopped` | Workflow stopped cleanly via `fore-rsi stop`, `Ctrl+C`, a Coordinator stop/pause request, an elapsed time, token, or cost budget, a confirmed stop condition, or a resumable quota/network pause |
 | `failed` | Workflow host exited with an unhandled exception |
 | `interrupted` | Saved state is `running`, but the recorded host process exited or its PID was reused without recording shutdown |
 | `unknown` | Host PID or creation timestamp is missing, or the OS denied process inspection |

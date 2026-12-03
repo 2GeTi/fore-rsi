@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import dataclass
 from math import ceil
 from pathlib import Path
 from typing import Literal
@@ -83,6 +84,25 @@ from .i18n import (
     DisplayStatus,
     translate,
 )
+
+
+@dataclass(frozen=True)
+class TaskBudgets:
+    """Declared whole-task time, token, and USD cost caps read from the latest `revision_<N>.json`."""
+
+    time_budget: float | None = None
+    token_budget: int | None = None
+    cost_budget: float | None = None
+
+    @property
+    def has_any(self) -> bool:
+        """Return whether at least one whole-task budget cap is configured."""
+        return (
+            self.time_budget is not None
+            or self.token_budget is not None
+            or self.cost_budget is not None
+        )
+
 
 MARKDOWN_CONSOLE_THEME = Theme(
     {
@@ -272,6 +292,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.refresh_pending = False
         self.session_progress = SessionProgress()
         self.task_goal: str = ""
+        self.task_budgets = TaskBudgets()
         self.task_goal_sig: tuple[Path, int, int] | None = None
         self.task_stop: TaskStop | None = None
         self.workflow_state: WorkflowState | None = None
@@ -414,6 +435,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             changed,
             paths,
             task_goal,
+            task_budgets,
             task_stop,
             workflow,
             has_report,
@@ -436,6 +458,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         )
         if (
             task_goal,
+            task_budgets,
             task_stop,
             state,
             standby_live,
@@ -452,6 +475,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             team_snapshot,
         ) != (
             self.task_goal,
+            self.task_budgets,
             self.task_stop,
             self.workflow_state,
             self.standby_live,
@@ -469,6 +493,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         ):
             (
                 self.task_goal,
+                self.task_budgets,
                 self.task_stop,
                 self.workflow_state,
                 self.standby_live,
@@ -482,6 +507,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 self.team_snapshot,
             ) = (
                 task_goal,
+                task_budgets,
                 task_stop,
                 state,
                 standby_live,
@@ -520,6 +546,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         bool,
         list[Path],
         str,
+        TaskBudgets,
         TaskStop | None,
         dict[str, object] | None,
         bool,
@@ -542,7 +569,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             }
 
         paths = self.watchdog_reports.list()
-        task_goal = self.read_task_goal()
+        task_goal, task_budgets = self.read_task_metadata()
         task_stop = read_task_stop(self.session_directory)
         workflow = WorkflowRunner.read_workflow_session(self.session_directory)
         has_report = self.task_report_path.is_file()
@@ -566,6 +593,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             changed,
             paths,
             task_goal,
+            task_budgets,
             task_stop,
             workflow,
             has_report,
@@ -609,8 +637,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             watchdog_review_count=watchdog_count,
         )
 
-    def read_task_goal(self) -> str:
-        """Read the latest accepted task goal from `runtime/task/revision_<N>.json` or `report.md`."""
+    def read_task_metadata(self) -> tuple[str, TaskBudgets]:
+        """Read the latest accepted task goal and budgets from `revision_<N>.json` or `report.md`."""
         revision_number = 1
         latest_revision: Path | None = None
         while (candidate := self.task_dir / f"revision_{revision_number}.json").is_file():
@@ -619,28 +647,56 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         if latest_revision is not None:
             sig = file_stat_signature(latest_revision)
             if sig is not None and (latest_revision, *sig) == self.task_goal_sig:
-                return self.task_goal
+                return (self.task_goal, self.task_budgets)
             try:
                 payload = json.loads(latest_revision.read_text(encoding="utf-8"))
                 goal = str(payload.get("goal") or "").strip()
+                raw_constraints = payload.get("constraints")
+                constraints = raw_constraints if isinstance(raw_constraints, dict) else {}
+                raw_time = constraints.get("time_budget")
+                raw_tokens = constraints.get("token_budget")
+                raw_cost = constraints.get("cost_budget")
+                budgets = TaskBudgets(
+                    time_budget=(
+                        float(raw_time)
+                        if isinstance(raw_time, (int, float))
+                        and not isinstance(raw_time, bool)
+                        and raw_time > 0
+                        else None
+                    ),
+                    token_budget=(
+                        int(raw_tokens)
+                        if isinstance(raw_tokens, int)
+                        and not isinstance(raw_tokens, bool)
+                        and raw_tokens > 0
+                        else None
+                    ),
+                    cost_budget=(
+                        float(raw_cost)
+                        if isinstance(raw_cost, (int, float))
+                        and not isinstance(raw_cost, bool)
+                        and raw_cost > 0
+                        else None
+                    ),
+                )
                 if sig is not None:
                     self.task_goal_sig = (latest_revision, *sig)
-                return goal
+                return (goal, budgets)
             except (OSError, UnicodeError, json.JSONDecodeError):
-                return self.task_goal
+                return (self.task_goal, self.task_budgets)
 
         sig = file_stat_signature(self.task_report_path)
         if sig is None:
             self.task_goal_sig = None
-            return ""
+            return ("", TaskBudgets())
         if (self.task_report_path, *sig) == self.task_goal_sig:
-            return self.task_goal
+            return (self.task_goal, self.task_budgets)
         try:
             report_text = self.task_report_path.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
-            return self.task_goal
+            return (self.task_goal, self.task_budgets)
         self.task_goal_sig = (self.task_report_path, *sig)
-        return extract_goal_from_report_markdown(report_text)
+        return (extract_goal_from_report_markdown(report_text), TaskBudgets())
 
     def redraw(self, selection: GraphNode | None = None, *, node_clicked: bool = False) -> None:
         """Re-render the single-row top bar, exploration/Watchdog graph, and lower detail tabs."""
@@ -884,6 +940,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         if self.task_stop is not None:
             if self.task_stop.cause == "deadline":
                 return "stopped_deadline"
+            if self.task_stop.cause == "budget":
+                return "stopped_budget"
             if self.task_stop.cause == "condition":
                 return "stopped_condition"
             return "stopped"
@@ -1068,22 +1126,45 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         """Render the right-aligned clickable `#session-cost` summary in `#masthead`."""
         badge_widget = self.query_one("#session-cost", Static)
         tot = self.usage_summary.total
-        if tot.total_tokens <= 0 and self.usage_summary.experiment_seconds <= 0:
+        budgets = self.task_budgets
+        has_token_or_cost_cap = (
+            budgets.cost_budget is not None or budgets.token_budget is not None
+        )
+        if (
+            tot.total_tokens <= 0
+            and self.usage_summary.experiment_seconds <= 0
+            and not has_token_or_cost_cap
+        ):
             badge_widget.display = False
             return
         badge_widget.display = True
         click = {"@click": "app.show_cost"}
         badge = Text(no_wrap=True)
-        if tot.total_tokens > 0:
-            if tot.has_cost:
+        if tot.total_tokens > 0 or has_token_or_cost_cap:
+            show_cost = tot.has_cost or budgets.cost_budget is not None
+            if show_cost:
                 cost_str = format_usd(tot.cost_usd, partial=bool(self.usage_summary.unpriced_models))
                 badge.append(cost_str, Style(color=COLOR_GREEN, bold=True, meta=click))
-                badge.append(" · ", Style(dim=True, meta=click))
-            tok_label = self.tr("{tokens} tok").format(tokens=format_token_count(tot.total_tokens))
-            badge.append(
-                tok_label,
-                Style(color=None if tot.has_cost else COLOR_SKY, bold=not tot.has_cost, meta=click),
-            )
+                if budgets.cost_budget is not None:
+                    badge.append(
+                        f" / {format_usd(budgets.cost_budget)}",
+                        Style(dim=True, meta=click),
+                    )
+                if tot.total_tokens > 0 or budgets.token_budget is not None:
+                    badge.append(" · ", Style(dim=True, meta=click))
+            if tot.total_tokens > 0 or budgets.token_budget is not None:
+                tok_text = format_token_count(tot.total_tokens)
+                if budgets.token_budget is not None:
+                    tok_text = f"{tok_text} / {format_token_count(budgets.token_budget)}"
+                tok_label = self.tr("{tokens} tok").format(tokens=tok_text)
+                badge.append(
+                    tok_label,
+                    Style(
+                        color=None if show_cost else COLOR_SKY,
+                        bold=not show_cost,
+                        meta=click,
+                    ),
+                )
             if tot.cache_hit_rate is not None and tot.cache_read_tokens > 0:
                 badge.append(
                     f" ({tot.cache_hit_rate * 100:.0f}% {self.tr('cache')})",

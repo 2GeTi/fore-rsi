@@ -183,6 +183,7 @@ async def verify_end_to_end(
         if (
             str(session_dir.resolve() / "report.md") not in ref_common_prompt
             or "strictly read-only" not in ref_common_prompt
+            or "freely copying, cherry-picking, or adapting verified code" not in ref_common_prompt
         ):
             raise AssertionError(f"`common/system.j2` did not expose read-only reference paths:\n{ref_common_prompt}")
         ref_runner.write_session_record(WorkflowState.STOPPED, None)
@@ -532,6 +533,64 @@ async def verify_submit_and_failure_reporting() -> None:
         failure_desc = wf.describe_unhandled_failure(
             ExceptionGroup("subflows", [RuntimeError("explorer-1 did not register the baseline")])
         )
+
+        # Verify Watchdog report publication + native nudge delivery (Coordinator wakeup, RUNNING steer
+        # fallback to inbox when runtime is detached, and clean skip of retired/unknown targets).
+        from fore_rsi.rsi_workflows.default.agents.coordinator.agent import (
+            CoordinatorAgent,
+        )
+        from fore_rsi.rsi_workflows.default.agents.watchdog.agent import WatchdogAgent
+        from fore_rsi.rsi_workflows.default.agents.watchdog.tools import (
+            submit_watchdog_report,
+        )
+        from fore_rsi.workflow_runtimes.base_agent import AgentState
+
+        global_wg = wf.workgroups.global_workgroup
+        coord_agent = CoordinatorAgent(
+            "coordinator", global_wg, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf
+        )
+        wd_agent = WatchdogAgent(
+            "watchdog-1", global_wg, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf
+        )
+        wf.coordinator = coord_agent
+        wf.agent_scheduler.active_agents.update(
+            {coord_agent: "Coordinator", wd_agent: "Watchdog", ex_agent: "Explorer"}
+        )
+        ex_agent.state = AgentState.RUNNING
+        wd_agent.review_number = 1
+        wd_agent.review_revision = wf.task.current_task
+        wd_agent.review_path = wd_agent.reports.start_review("watchdog-1", 1)
+        write_private_text(wd_agent.review_path, "# Watchdog #1\n\n## Critique\n- Regression on C=16.\n")
+        wd_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="review", tools=frozenset({"submit_watchdog_report"})),
+            attempt_number=1,
+        )
+        wf.report_requested.clear()
+        await submit_watchdog_report(
+            str(wd_agent.review_path),
+            nudges={
+                "global/coordinator": "Rebalance Explorer/Experimenter quotas.",
+                "workgroup-1/explorer-1": "Synthesize unmerged mature branches.",
+                "workgroup-99/retired-9": "Should be ignored cleanly.",
+            },
+            watchdog=wd_agent,
+        )
+        if (
+            not wf.report_requested.is_set()
+            or not coord_agent.peer_inbox_ready.is_set()
+            or len(coord_agent.inbox) != 1
+            or "Rebalance Explorer/Experimenter quotas." not in coord_agent.inbox[0]["message"]
+            or len(ex_agent.inbox) != 1
+            or "Synthesize unmerged mature branches." not in ex_agent.inbox[0]["message"]
+        ):
+            raise AssertionError(
+                f"Watchdog native nudge delivery failed: coord={coord_agent.inbox}, ex={ex_agent.inbox}"
+            )
+        for tmp_agent in (coord_agent, wd_agent, ex_agent):
+            wf.agent_scheduler.active_agents.pop(tmp_agent, None)
+        wf.coordinator = None
+        ex_agent.inbox.clear()
+        ex_agent.state = AgentState.READY
         if (
             "explorer-1 did not register the baseline" not in failure_desc
             or "AttributeError: boom" not in failure_desc
@@ -539,6 +598,119 @@ async def verify_submit_and_failure_reporting() -> None:
             raise AssertionError(
                 f"Expected unwrapped leaf + tool error in failure_desc, got {failure_desc!r}"
             )
+
+        # Verify legacy revision compatibility, unpriced-model `cost_budget` guard, and `budget` stop/resume.
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        from fore_rsi.rsi_workflows.default.agents.coordinator.tools import submit_task
+        from fore_rsi.workflow_runtimes.agent_scheduler import AgentAllocation
+        from fore_rsi.workflow_runtimes.task import Task, read_task_stop
+
+        legacy_json = json.loads(wf.task.current_revision_file.read_text(encoding="utf-8"))
+        legacy_json["constraints"].pop("token_budget", None)
+        legacy_json["constraints"].pop("cost_budget", None)
+        parsed_legacy = TaskSubmission.model_validate_json(json.dumps(legacy_json))
+        if (
+            parsed_legacy.constraints.token_budget is not None
+            or parsed_legacy.constraints.cost_budget is not None
+        ):
+            raise AssertionError("Legacy revision JSON without token/cost budgets failed to default to None.")
+
+        unpriced_submission = TaskSubmission(
+            goal="Verify cost_budget pricing check",
+            constraints=TaskConstraints(
+                common_constraints={},
+                resources=Resource(
+                    deployment_resources={},
+                    experiment_resources=ExperimentResources(units={}),
+                ),
+                stop_conditions=[],
+                time_budget=None,
+                token_budget=None,
+                cost_budget=5.0,
+            ),
+            agent_team=AgentTeam(
+                roles={
+                    "Explorer": [AgentAllocation(model="custom-unpriced-70b", effort="high", quota=1)],
+                    "Checker": [AgentAllocation(model="gpt-5.4", effort="high", quota=1)],
+                },
+                watchdog_interval_seconds=None,
+                team_comments=[],
+            ),
+            environment_variables={},
+            task_comments=[],
+        )
+        try:
+            await submit_task(unpriced_submission, workflow=wf)
+        except ToolError as err:
+            if "pricing.toml" not in str(err) or "constraints.token_budget" not in str(err):
+                raise AssertionError(f"Unexpected unpriced `cost_budget` ToolError: {err}") from err
+        else:
+            raise AssertionError("Expected `submit_task` to reject `cost_budget` with an unpriced model.")
+
+        budget_dir = scratch / "budget-session"
+        budget_task = Task(budget_dir)
+        base_budget_sub = unpriced_submission.model_copy(
+            update={
+                "constraints": TaskConstraints(
+                    common_constraints={},
+                    resources=Resource(
+                        deployment_resources={},
+                        experiment_resources=ExperimentResources(units={}),
+                    ),
+                    stop_conditions=[],
+                    time_budget=None,
+                    token_budget=200_000,
+                    cost_budget=1.0,
+                ),
+                "agent_team": AgentTeam(roles={}, watchdog_interval_seconds=None, team_comments=[]),
+            }
+        )
+        budget_task.publish_task(base_budget_sub)
+        stop_waiter = asyncio.create_task(budget_task.wait_for_stop())
+        await asyncio.sleep(0)
+        latched = budget_task.record_usage(total_tokens=150_000, cost_usd=1.25)
+        awaited_stop = await asyncio.wait_for(stop_waiter, timeout=1.0)
+        if (
+            latched is None
+            or latched.cause != "budget"
+            or awaited_stop != latched
+            or read_task_stop(budget_dir) != latched
+            or "$1.25 / $1.00" not in latched.reason
+        ):
+            raise AssertionError(f"Expected `cost_budget` to latch and persist `budget` TaskStop, got {latched!r}")
+        for still_exhausted in (
+            {"token_budget": 200_000, "cost_budget": 1.25},
+            {"token_budget": 150_000, "cost_budget": 5.0},
+        ):
+            try:
+                budget_task.publish_task(
+                    base_budget_sub.model_copy(
+                        update={
+                            "constraints": base_budget_sub.constraints.model_copy(update=still_exhausted)
+                        }
+                    ),
+                    allow_clear_stop=True,
+                )
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"Expected `publish_task` to reject exhausted budget {still_exhausted!r}")
+        resumed_rev = budget_task.publish_task(
+            base_budget_sub.model_copy(
+                update={
+                    "constraints": base_budget_sub.constraints.model_copy(
+                        update={"token_budget": 500_000, "cost_budget": 5.0}
+                    )
+                }
+            ),
+            allow_clear_stop=True,
+        )
+        if resumed_rev.revision_number != 2 or budget_task.recorded_stop is not None or read_task_stop(budget_dir) is not None:
+            raise AssertionError("Raising `token_budget`/`cost_budget` on resume did not clear `stop.json`.")
+        tok_latched = budget_task.record_usage(total_tokens=520_000, cost_usd=2.10)
+        if tok_latched is None or tok_latched.cause != "budget" or "520K / 500K tokens" not in tok_latched.reason:
+            raise AssertionError(f"Expected `token_budget` to latch `budget` TaskStop, got {tok_latched!r}")
 
 
 async def verify_multi_gpu_experimenter_dispatch() -> None:
@@ -1211,6 +1383,8 @@ def build_e2e_workflow_class() -> type:
                             ),
                             stop_conditions=["Throughput >= 1200 tok/s"],
                             time_budget=300.0,
+                            token_budget=2_000_000,
+                            cost_budget=10.0,
                         ),
                         agent_team=AgentTeam(roles=roles, watchdog_interval_seconds=None, team_comments=[]),
                         environment_variables={},
@@ -2217,8 +2391,12 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             raise AssertionError(
                 f"Expected workflow stop indicator and controls moved to left sidebar, got status={status_banner!r}, token={app.sidebar_workflow_status()!r}"
             )
-        if "$1.52" not in cost_banner or "567K tok" not in cost_banner or "55% cache" not in cost_banner:
-            raise AssertionError(f"Expected dedicated `#session-cost` badge in TUI, got: {cost_banner!r}")
+        if (
+            "$1.52 / $10.00" not in cost_banner
+            or "567K / 2.00M tok" not in cost_banner
+            or "55% cache" not in cost_banner
+        ):
+            raise AssertionError(f"Expected dedicated `#session-cost` badge with budget caps in TUI, got: {cost_banner!r}")
         if (
             "#0 Baseline" not in canvas_text
             or "5m10s" not in canvas_text
@@ -2296,7 +2474,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         if (
             app.details.tab != "cost-tab"
             or not app.details.members_expanded
-            or "$1.52" not in cost_text
+            or "$1.52 / $10.00" not in cost_text
+            or "567K / 2.00M" not in cost_text
+            or "/ 5m" not in cost_text
             or "$3/$0.15/$15" not in cost_text
             or "$2.5/$0.25/$15↑" not in cost_text
             or "Explorer" not in cost_text
@@ -2308,7 +2488,14 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "gemini-4-neon" not in cost_text
             or "workgroup-2/explorer-2" not in cost_text
         ):
-            raise AssertionError(f"Expected `Cost & usage` KPI, share bars, and members in TUI, got:\n{cost_text}")
+            raise AssertionError(f"Expected `Cost & usage` KPI, budgets, share bars, and members in TUI, got:\n{cost_text}")
+        from fore_rsi.workflow_runtimes.task import TaskStop
+
+        saved_stop = app.task_stop
+        app.task_stop = TaskStop("budget", "Task cost budget exhausted ($10.10 / $10.00).", 1)
+        if app.sidebar_workflow_status() != "stopped_budget":
+            raise AssertionError(f"Expected `stopped_budget` sidebar status token, got {app.sidebar_workflow_status()!r}")
+        app.task_stop = saved_stop
 
         node_header_console = Console(file=io.StringIO(), width=120, record=True)
         node_1 = next(item for item in app.items if item.exploration_id == "1")

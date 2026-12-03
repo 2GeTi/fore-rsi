@@ -281,6 +281,7 @@ class BaseWorkflow(ABC):
                 None,
             )
             if matched is None:
+                self.on_usage_updated(summary)
                 return
             wm_key = f"{matched.workgroup}/{matched.agent}/{matched.harness}"
             previous = self.member_usage_watermarks.get(wm_key, TokenUsage())
@@ -288,6 +289,7 @@ class BaseWorkflow(ABC):
             if delta.total_tokens <= 0 and delta.cost_usd <= 0.0:
                 if wm_key not in self.member_usage_watermarks:
                     self.member_usage_watermarks[wm_key] = matched.usage
+                self.on_usage_updated(summary)
                 return
             self.member_usage_watermarks[wm_key] = matched.usage
             clean_ids = tuple(dict.fromkeys(nid for nid in node_ids if nid))
@@ -301,6 +303,7 @@ class BaseWorkflow(ABC):
             )
             if not updated.is_empty:
                 save_session_usage(self.session_directory, updated)
+            self.on_usage_updated(updated)
 
     def publish_agent_states(self, *, paused_all: bool = False) -> None:
         """Persist `<session>/runtime/agent_states.json` for real-time `Agent team` visualization."""
@@ -362,6 +365,9 @@ class BaseWorkflow(ABC):
         if not summary.is_empty:
             save_session_usage(self.session_directory, summary)
         return summary
+
+    def on_usage_updated(self, summary: SessionUsageSummary) -> None:
+        """Optional event-loop hook invoked when turn or report usage snapshots are refreshed."""
 
     async def run(self, workspace_id: str) -> WorkflowState:
         """Execute `run_workflow`, drain `subflow_tasks`, and close all agent sessions concurrently.

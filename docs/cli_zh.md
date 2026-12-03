@@ -62,7 +62,7 @@ fore-rsi resume --session sglang-throughput --model gpt-5.4 --effort high
 
 - 要求在交互式终端中执行且目标会话已存在（省略 `--session` 时为 `default`）；会话不存在或传入 `--workflow`、`--task`、`--harness`、`--reference` 时以退出码 `2` 退出。
 - 若会话已在 `running` 状态则直接重连；若处于 `stopped`、`interrupted`、`failed` 或 `completed` 状态，则先校验后端 CLI 登录凭据再恢复运行。
-- 未触发全任务停止锁时会自动续跑在途探索工作组、候选代码目录及排队/中断的实验（重启后由 Experimenter 自检并清理上次中断残留的测试进程）；若上次因 `time_budget` 到期、满足 `stop_conditions`、用户通过 `stop_workflow` 结束任务（`operator`）或已 `completed` 结束，则进入 Coordinator 交互态等待用户补充指令后继续执行。
+- 未触发全任务停止锁时会自动续跑在途探索工作组、候选代码目录及排队/中断的实验（重启后由 Experimenter 自检并清理上次中断残留的测试进程）；若上次因 `time_budget`、`token_budget`、`cost_budget` 达到上限、满足 `stop_conditions`、用户通过 `stop_workflow` 结束任务（`operator`）或已 `completed` 结束，则进入 Coordinator 交互态等待用户补充指令后继续执行。
 
 ### `list`
 
@@ -80,7 +80,7 @@ fore-rsi list
 | --- | --- |
 | `running` | 记录状态为 `running`，且本机存在与记录的 PID 及进程创建时间一致的存活宿主进程 |
 | `completed` | 工作流已正常完成全部计划工作 |
-| `stopped` | 工作流已通过 `fore-rsi stop`、`Ctrl+C`、Coordinator 暂停/停止指令、时间预算到期、经确认的停止条件，或因模型额度/网络中断触发安全断点挂起而正常停止 |
+| `stopped` | 工作流已通过 `fore-rsi stop`、`Ctrl+C`、Coordinator 暂停/停止指令、时间/Token/金额预算耗尽、经确认的停止条件，或因模型额度/网络中断触发安全断点挂起而正常停止 |
 | `failed` | 工作流宿主进程因未处理异常退出 |
 | `interrupted` | 记录状态为 `running`，但宿主进程已退出或 PID 已被其他进程复用，未能写入结束状态 |
 | `unknown` | 记录缺少宿主进程身份信息，或操作系统拒绝查询该进程状态 |

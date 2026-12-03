@@ -322,6 +322,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         async with self.changed:
             if not self.connected or self.terminal_id is None:
                 raise RuntimeError("Claude Code's input channel is not connected.")
+            if mode == "steer" and self.workflow_turn is None and not self.awaiting_start:
+                raise RuntimeError("Claude Code member has no active workflow turn to steer.")
             if mode == "queue":
                 self.failure = None
             (self.steers if mode == "steer" else self.queue).append(message)

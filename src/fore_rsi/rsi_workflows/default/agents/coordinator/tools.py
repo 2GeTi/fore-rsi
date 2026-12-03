@@ -13,6 +13,9 @@ from typing import TYPE_CHECKING
 from mcp.server.mcpserver.exceptions import ToolError
 
 from fore_rsi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
+from fore_rsi.agent_runtimes.pricing import resolve_model_pricing
+from fore_rsi.agent_runtimes.usage import SessionUsageSummary
+from fore_rsi.config import user_pricing_path
 from fore_rsi.workflow_runtimes.task import TaskSubmission
 from fore_rsi.workflow_runtimes.types import RequiredText
 
@@ -62,6 +65,21 @@ async def submit_task(
         raise ToolError(
             "Task declaration was not accepted: agent_team.watchdog_interval_seconds is required when Watchdog is enabled."
         )
+    usage_summary = workflow.collect_usage()
+    workflow.task.sync_usage(
+        total_tokens=usage_summary.total.total_tokens,
+        cost_usd=usage_summary.total.cost_usd,
+    )
+    if task_submission.constraints.cost_budget is not None and (
+        unpriced := find_unpriced_budget_models(workflow, roles, usage_summary)
+    ):
+        models_text = ", ".join(repr(name) for name in unpriced)
+        raise ToolError(
+            "Task declaration was not accepted: constraints.cost_budget requires USD pricing "
+            f"for every active model, but no rate was found for {models_text}. Configure "
+            f"per-1M-token USD rates in {user_pricing_path()} or use constraints.token_budget instead."
+        )
+
     workflow.ensure_subflows_restored()
     try:
         workflow.experiments.validate_execution_mode(task_submission)
@@ -130,12 +148,41 @@ async def check_team_backends_ready(
     return None
 
 
+def find_unpriced_budget_models(
+    workflow: "DefaultWorkflow",
+    roles: dict[str, list],
+    usage_summary: SessionUsageSummary,
+) -> tuple[str, ...]:
+    """Return distinct active or standby-fallback models lacking USD pricing rules for `cost_budget`."""
+    priced_in_session = {
+        model_name
+        for model_name, usage in usage_summary.by_model.items()
+        if usage.unpriced_tokens == 0 and usage.has_cost
+    }
+    unpriced: list[str] = list(usage_summary.unpriced_models)
+    candidates: list[str] = []
+    if workflow.config.entry_model:
+        candidates.append(workflow.config.entry_model)
+    for role_name, allocations in roles.items():
+        if role_name != "Coordinator" and any(item.quota != 0 for item in allocations):
+            for allocation in allocations:
+                candidates.append(allocation.model)
+    for model_name in candidates:
+        if (
+            model_name not in priced_in_session
+            and model_name not in unpriced
+            and resolve_model_pricing(model_name) is None
+        ):
+            unpriced.append(model_name)
+    return tuple(unpriced)
+
+
 async def resume_workflow(*, workflow: "DefaultWorkflow") -> dict[str, object]:
     """Resume team execution of a paused, stopped, or completed session under its current accepted task.
 
     Call this when the user asks to continue a stopped, paused, or completed session without
-    changing the task declaration. If the task previously stopped due to an exhausted time_budget
-    or confirmed stop_conditions, update the task with submit_task instead.
+    changing the task declaration. If the task previously stopped due to an exhausted time_budget,
+    token_budget, or cost_budget, or confirmed stop_conditions, update the task with submit_task instead.
     """
     revision = workflow.task.current_task
     if revision is None:
@@ -150,8 +197,8 @@ async def resume_workflow(*, workflow: "DefaultWorkflow") -> dict[str, object]:
             workflow.task.clear_stop()
         else:
             raise ToolError(
-                f"{recorded_stop.reason} Update constraints.time_budget or "
-                "constraints.stop_conditions with submit_task to continue."
+                f"{recorded_stop.reason} Update constraints.time_budget, constraints.token_budget, "
+                "constraints.cost_budget, or constraints.stop_conditions with submit_task to continue."
             )
     await workflow.activate_from_coordinator(force_search_slots=True)
     return {"resumed": True, "revision_number": revision.revision_number}

@@ -28,8 +28,6 @@ from fore_rsi.agent_runtimes import (
 )
 from fore_rsi.agent_runtimes.base_runtime import MessageDeliveryMode, RuntimeForkSource
 from fore_rsi.config import AgentConfig
-from fore_rsi.utils.terminal import run_terminal
-from fore_rsi.workflow_runtimes.types import RequiredText
 
 if TYPE_CHECKING:
     from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -50,12 +48,11 @@ class AgentState(StrEnum):
 
 
 class InboxMessage(TypedDict):
-    """Unread peer or workflow message queued for delivery on an agent's inbox."""
+    """Workflow notice queued for native delivery on an agent's next turn."""
 
     sender: str
     received_at: str
     message: str
-    request_reply: bool
 
 
 @dataclass(frozen=True)
@@ -300,9 +297,8 @@ class BaseAgent:
     """Base class for workflow agent roles backed by a native CLI runtime (`AgentRuntime`).
 
     Subclasses set `role_name`, bind role-specific MCP tools with `register_agent_tool`,
-    assign `self.system_prompt` in `__init__`, and drive structured turns via
-    `request_submission()` or `send_message()`. Every agent automatically receives three
-    team communication tools (`list_team_members`, `send_team_message`, `read_team_messages`).
+    assign `self.system_prompt` in `__init__`, and drive turns natively through `AgentRuntime`
+    (`request_submission()` or `send_message()`).
     """
 
     role_name: ClassVar[str]
@@ -319,7 +315,7 @@ class BaseAgent:
         workflow: "BaseWorkflow",
         tools: Sequence[AgentTool] = (),
     ) -> None:
-        """Construct the agent and register its peer-messaging and observed role MCP tools."""
+        """Construct the agent and register its observed role MCP tools."""
         self.agent_name = agent_name
         self.workgroup = workgroup
         self.base_workflow = workflow
@@ -340,12 +336,7 @@ class BaseAgent:
             workgroup_name=workgroup.workgroup_name,
             agent_name=agent_name,
             tool_mcp_host=workflow.tool_mcp_host,
-            tools=[
-                self.list_team_members,
-                self.send_team_message,
-                self.read_team_messages,
-                *(self.observe_tool_submission(tool) for tool in tools),
-            ],
+            tools=[*(self.observe_tool_submission(tool) for tool in tools)],
         )
 
     # ------------------------------------------------------------------
@@ -631,9 +622,12 @@ class BaseAgent:
                                          +-- send error --> restore drained inbox messages --> raise
                                          +-- queued     --> set_state(RUNNING)
         """
-        await self.agent_runtime.wait_for_operator_turn()
+        if mode == "queue":
+            await self.agent_runtime.wait_for_operator_turn()
         if self.state in (AgentState.RETIRED, AgentState.FAILED):
             raise RuntimeError(f"{self.agent_name} is {self.state.value} and cannot receive workflow prompts.")
+        if mode == "steer" and self.state != AgentState.RUNNING:
+            raise RuntimeError(f"{self.agent_name} is not running a workflow turn (`{self.state.value}`).")
 
         previous_step_tool_calls = self.step_tool_calls
         if mode == "queue":
@@ -667,7 +661,7 @@ class BaseAgent:
             if pending:
                 now = datetime.now(UTC).astimezone().isoformat(sep=" ", timespec="seconds")
                 inbox_json = json.dumps(pending, ensure_ascii=False)
-                message = f"Unread messages:\n{inbox_json}\n\n[Current time: {now}]\n{message}"
+                message = f"Workflow notices:\n{inbox_json}\n\n[Current time: {now}]\n{message}"
             await self.agent_runtime.send_message(message, mode=mode)
         except BaseException:
             # Restore step tracking and prepend unsent inbox items ahead of newer arrivals.
@@ -675,8 +669,6 @@ class BaseAgent:
             if mode == "queue":
                 self.last_dispatched_inbox = []
             self.inbox[:0] = pending
-            if any(entry["request_reply"] for entry in pending):
-                self.on_reply_requested()
             raise
 
         if mode == "queue" and self.state in (
@@ -692,8 +684,6 @@ class BaseAgent:
         pending, self.last_dispatched_inbox = self.last_dispatched_inbox, []
         if pending:
             self.inbox[:0] = pending
-            if any(entry["request_reply"] for entry in pending):
-                self.on_reply_requested()
 
     async def wait_for_settle(self) -> None:
         """Wait for the active native turn to complete, settling orphaned post-submission waiters in place."""
@@ -799,120 +789,30 @@ class BaseAgent:
         return f"{self.workgroup.workgroup_name}/{self.agent_name}"
 
     # ------------------------------------------------------------------
-    # Peer messaging MCP tools and inbox management
+    # Workflow notice buffer delivered natively at turn start
     # ------------------------------------------------------------------
-
-    async def list_team_members(self) -> dict[str, object]:
-        """List reachable teammates in this workflow and return your own `workgroup/agent` name."""
-        teammates = await self.live_teammates()
-        return {
-            "your_name": self.get_full_name(),
-            "members": [
-                {
-                    "name": name,
-                    "session_name": member.agent_runtime.session_display_name,
-                    "role": member.role_name,
-                    "state": member.state.value,
-                }
-                for name, member in teammates.items()
-            ],
-        }
-
-    async def send_team_message(
-        self,
-        recipient: RequiredText,
-        message: RequiredText,
-        request_reply: bool = False,
-    ) -> dict[str, str]:
-        """Queue a message for a teammate listed by `list_team_members`.
-
-        Set `request_reply=True` only when you need an answer. The recipient receives queued
-        messages via `read_team_messages` or at the start of its next workflow prompt.
-        """
-        teammates = await self.live_teammates()
-        member = teammates.get(recipient)
-        if member is None:
-            raise ToolError(
-                f"No reachable teammate named {recipient!r}. Use list_team_members for current names."
-            )
-        member.add_to_inbox(message, sender=self, request_reply=request_reply)
-        return {"queued_for": recipient}
-
-    async def read_team_messages(self) -> dict[str, list[InboxMessage]]:
-        """Drain and return unread peer and workflow messages from your inbox."""
-        if not self.accepts_team_messages:
-            raise ToolError("This session is not an active team member.")
-        return {"messages": self.take_inbox()}
-
-    @property
-    def accepts_team_messages(self) -> bool:
-        """Return whether this agent owns an active or standby working session."""
-        return (
-            self in self.agent_scheduler.active_agents
-            and self.state in (
-                AgentState.READY,
-                AgentState.RUNNING,
-                AgentState.SLEEPING,
-                AgentState.PAUSED,
-            )
-        )
-
-    async def live_teammates(self) -> dict[str, "BaseAgent"]:
-        """Cross-check active scheduler members against live panes in the terminal session."""
-        result = await run_terminal(
-            ["agent", "list"],
-            self.agent_runtime.terminal_session_name,
-            capture_output=True,
-        )
-        live = {
-            (native["terminal_id"], native.get("agent"))
-            for native in json.loads(result.stdout)["result"]["agents"]
-            if native.get("interactive_ready") and native.get("name") == native["terminal_id"]
-        }
-        # Recheck sender status after awaiting `fore-rsi-terminal agent list`.
-        if not self.accepts_team_messages:
-            raise ToolError("This session is not an active team member.")
-        return {
-            member.get_full_name(): member
-            for member in self.agent_scheduler.active_agents
-            if member is not self
-            and member.accepts_team_messages
-            and (member.agent_runtime.terminal_id, member.agent_runtime.harness_name) in live
-        }
 
     def add_to_inbox(
         self,
         message: str,
         *,
         sender: "BaseAgent | None" = None,
-        request_reply: bool = False,
     ) -> None:
-        """Append a peer message or workflow notice (`sender=None`) without interrupting a turn."""
+        """Append a workflow or Watchdog escalation notice without interrupting an active turn."""
         self.inbox.append(
             {
                 "sender": "workflow" if sender is None else sender.get_full_name(),
                 "received_at": datetime.now(UTC).isoformat(timespec="seconds"),
                 "message": message,
-                "request_reply": request_reply,
             }
         )
-        self.on_inbox_message(sender=sender, request_reply=request_reply)
-        if request_reply:
-            self.on_reply_requested()
+        self.on_inbox_message(sender=sender)
 
-    @property
-    def has_reply_request(self) -> bool:
-        """Return whether any unread inbox message has `request_reply=True`."""
-        return any(entry["request_reply"] for entry in self.inbox)
-
-    def on_inbox_message(self, *, sender: "BaseAgent | None", request_reply: bool) -> None:
-        """Hook invoked whenever a message or workflow notice is queued in `self.inbox`."""
-
-    def on_reply_requested(self) -> None:
-        """Hook invoked when a peer message with `request_reply=True` arrives."""
+    def on_inbox_message(self, *, sender: "BaseAgent | None") -> None:
+        """Hook invoked whenever a workflow or escalation notice is queued in `self.inbox`."""
 
     def take_inbox(self) -> list[InboxMessage]:
-        """Atomically drain and return all currently queued inbox messages."""
+        """Atomically drain and return all currently queued inbox notices."""
         pending, self.inbox = self.inbox, []
         return pending
 

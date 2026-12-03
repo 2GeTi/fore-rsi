@@ -45,7 +45,7 @@ class ExperimenterAgent(BaseAgent):
 
     Session lifecycle managed by `ExperimentSubflow`:
         [first Experimenter]    `study_framework` --> `snapshot_fork_source` --> joins resident pool
-        [resident Experimenter] [loop: `run_experiment` | `check_experiments` | `reply_to_teammates`]
+        [resident Experimenter] [loop: `run_experiments` | `check_experiments`]
     """
 
     role_name = "Experimenter"
@@ -345,31 +345,9 @@ class ExperimenterAgent(BaseAgent):
             self.current_usage_node_ids = ()
         return "Experiment status-check attempts exhausted."
 
-    async def reply_to_teammates(self) -> None:
-        """Answer unread peer messages and adjust active background-run leases if needed.
-
-        Called by `ExperimentSubflow.handle_team_question` when `has_reply_request` is set.
-        """
-        self.allow_resource_changes = True
-        try:
-            await self.run_unstructured_turn(
-                "Answer pending teammate questions using `send_team_message`. Do not start a new experiment. "
-                "If one of your background runs holds an extra unit it no longer uses, verify its processes "
-                "are clear of that unit and shrink its lease with "
-                "`set_experiment_resources(resource_ids=..., exploration_id=..., reason=...)` so the unit "
-                "returns to the shared free pool.",
-                step="reply_to_teammates",
-            )
-        finally:
-            self.allow_resource_changes = False
-
     # ------------------------------------------------------------------
-    # Wakeup hook and unsettled cleanup fallback
+    # Unsettled cleanup fallback
     # ------------------------------------------------------------------
-
-    def on_reply_requested(self) -> None:
-        """Wake `ExperimentSubflow` when a teammate sends a message requesting a reply."""
-        self.workflow.experiments.dispatch_requested.set()
 
     def unsettled_report(self, reason: str) -> ExperimentReport:
         """Return an `ExperimentReport` with `resources_released=False` for an unsettled measurement."""

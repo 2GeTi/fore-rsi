@@ -252,7 +252,7 @@ class AgentRuntime(ABC):
     ) -> None:
         """Deliver `message` to the native conversation via `"queue"` or `"steer"` mode.
 
-        Called by `BaseAgent.send_message` after prepending unread team messages. Implementations
+        Called by `BaseAgent.send_message` after prepending queued workflow notices. Implementations
         must deliver `message` through a private control channel without clobbering any human draft
         in the interactive prompt editor.
         """

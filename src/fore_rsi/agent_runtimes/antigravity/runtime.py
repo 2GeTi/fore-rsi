@@ -593,6 +593,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                 or not self.mcp_ready
             ):
                 raise RuntimeError("Antigravity workflow dispatch requires a live TUI member.")
+            if mode == "steer" and not self.workflow_turn_active:
+                raise RuntimeError("Antigravity member has no active workflow turn to steer.")
             if mode == "queue":
                 self.failure = None
             (self.steers if mode == "steer" else self.queue).append(message)

@@ -13,4 +13,4 @@ Read `{{ task_file }}`{% for idx in knowledge_base.active_builtin_index_paths("m
    - fast exploratory execution patterns (standalone component harnesses, single-slice short windows, fail-fast checks) vs full task evaluation patterns (reusing a single warm process across sequential conditions via state/cache reset when safe and apples-to-apples, polling readiness instead of sleeping fixed intervals, and tracking a local wrapper `pid` so completion wakes immediately);
    - lightweight workspace syncing/overlay and post-run scratch cleanup rules so neither local nor remote disks accumulate duplicate multi-GB source trees.{% endblock %}
 
-If you identify budget or evaluation-efficiency guidance that Explorers or the Coordinator should know immediately, share a brief note via `send_team_message`. Leave per-item resource leases and benchmark runs to the measurement turns.
+Record any budget or evaluation-efficiency guidance directly in `{{ runbook_path }}` (under `{{ shared_directory }}`) so all teammates read it immediately. Leave per-item resource leases and benchmark runs to the measurement turns.

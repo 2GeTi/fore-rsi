@@ -349,6 +349,8 @@ class PiAgentRuntime(AgentRuntime):
         if mode == "queue":
             self.last_prompt_accepted = False
         async with self.message_lock:
+            if mode == "steer" and self.pending_settled_seq is None:
+                raise RuntimeError("Pi member has no active workflow turn to steer.")
             agent = await self.get_agent()
             if agent is None:
                 raise RuntimeError("Start the Pi member before sending a message.")

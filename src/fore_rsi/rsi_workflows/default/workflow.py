@@ -18,6 +18,11 @@ from typing import ClassVar, Literal
 
 from loguru import logger
 
+from fore_rsi.agent_runtimes.usage import (
+    SessionUsageSummary,
+    format_token_count,
+    format_usd,
+)
 from fore_rsi.config import WorkflowConfig
 from fore_rsi.reporting import BASELINE_ID
 from fore_rsi.reporting.task_report import write_task_report
@@ -225,6 +230,7 @@ class DefaultWorkflow(BaseWorkflow):
                 self.ensure_subflows_restored()
 
                 self.task.start_clock()
+                self.on_usage_updated(self.collect_usage())
                 task_stop_waiter = self.subflow_tasks.create_task(self.task.wait_for_stop())
                 workers.append(task_stop_waiter)
 
@@ -232,6 +238,7 @@ class DefaultWorkflow(BaseWorkflow):
                 start_revision = await self.task.wait_for_revision()
                 if start_revision is not None and not self.stop_requested.is_set():
                     self.task.start_clock()
+                    self.on_usage_updated(self.collect_usage())
                     workers.extend((
                         self.subflow_tasks.create_task(self.relay_task_revisions(start_revision)),
                         self.subflow_tasks.create_task(self.experiments.run()),
@@ -544,6 +551,10 @@ class DefaultWorkflow(BaseWorkflow):
             else "no accepted task yet"
         )
         elapsed = f"{self.task.elapsed_seconds:.1f}s"
+        usage_note = ""
+        if self.task.used_tokens > 0:
+            cost_suffix = f" ({format_usd(self.task.used_cost_usd)})" if self.task.used_cost_usd > 0 else ""
+            usage_note = f"; accumulated usage: {format_token_count(self.task.used_tokens)} tokens{cost_suffix}"
         if self.standby:
             mode = (
                 "Session opened in standby inspection mode. Team execution is paused until "
@@ -560,14 +571,19 @@ class DefaultWorkflow(BaseWorkflow):
                 next_action = "call `resume_workflow`, `submit_task`, or `request_exploration_direction` to continue."
             elif recorded_stop.cause == "operator":
                 next_action = "call `resume_workflow` to continue under the current task, or `submit_task` to revise requirements."
+            elif recorded_stop.cause in ("deadline", "budget"):
+                next_action = (
+                    "call `submit_task` with an updated `time_budget`, `token_budget`, "
+                    "or `cost_budget` to continue."
+                )
             else:
-                next_action = "call `submit_task` with updated `time_budget` or `stop_conditions` to continue."
+                next_action = "call `submit_task` with updated `stop_conditions` or budgets to continue."
             mode = f"Session resumed in interactive mode ({reason}). Wait for the user's instructions, then {next_action}"
         else:
             mode = "Session resumed; in-flight workgroups and experiments are continuing."
         return (
             f"[Session recovery] Prior state: {self.prior_state or 'unknown'}; {rev_text}; "
-            f"accumulated active runtime: {elapsed}; pool items: {summary}. {mode}"
+            f"accumulated active runtime: {elapsed}{usage_note}; pool items: {summary}. {mode}"
         )
 
     def save_checkpoint(self) -> None:
@@ -679,6 +695,14 @@ class DefaultWorkflow(BaseWorkflow):
         """Close `Task` submission intake when `BaseWorkflow` initiates shutdown."""
         self.task.close_submissions()
 
+    def on_usage_updated(self, summary: SessionUsageSummary) -> None:
+        """Evaluate cumulative `token_budget` and `cost_budget` against live session usage."""
+        if not self.shutting_down:
+            self.task.record_usage(
+                total_tokens=summary.total.total_tokens,
+                cost_usd=summary.total.cost_usd,
+            )
+
     def request_watchdog_review(self, reason: str) -> None:
         """Signal `run_watchdog_subflow` to run an early anomaly-driven review once cooldown elapses."""
         cleaned = reason.strip()
@@ -692,6 +716,66 @@ class DefaultWorkflow(BaseWorkflow):
         reasons = tuple(self.watchdog_wake_reasons)
         self.watchdog_wake_reasons.clear()
         return reasons
+
+    async def deliver_agent_notice(
+        self,
+        agent: BaseAgent,
+        message: str,
+        *,
+        sender: BaseAgent | None = None,
+        steer: bool = True,
+    ) -> None:
+        """Deliver `message` via bounded mid-turn `steer` when `agent` is `RUNNING`, else via `inbox`."""
+        if steer and agent.state == AgentState.RUNNING:
+            try:
+                async with asyncio.timeout(5.0):
+                    await agent.send_message(message, mode="steer")
+                return
+            except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
+                logger.warning(
+                    "Could not steer {} immediately; queued notice for next turn: {}",
+                    agent.get_full_name(),
+                    error,
+                )
+        if agent.state not in (AgentState.RETIRED, AgentState.FAILED):
+            agent.add_to_inbox(message, sender=sender)
+
+    async def deliver_watchdog_nudges(
+        self,
+        watchdog: WatchdogAgent,
+        report_path: Path,
+        nudges: Mapping[str, str] | None,
+    ) -> None:
+        """Deliver Watchdog review nudges natively to `Coordinator` and live teammates.
+
+        Skips delivery if the reviewed `TaskRevision` was superseded mid-audit. `Coordinator`
+        notices wake `serve_team_inbox()`; `RUNNING` teammates receive an immediate native
+        `steer` (falling back to `inbox` if settled or unreachable), and idle/sleeping
+        teammates receive the notice at their next turn boundary.
+        """
+        if not nudges or watchdog.review_revision is not self.task.current_task:
+            return
+        active_by_name = {
+            agent.get_full_name(): agent for agent in tuple(self.agent_scheduler.active_agents)
+        }
+        header = f"[Watchdog #{watchdog.review_number} (`{report_path}`)]"
+        for raw_target, raw_text in nudges.items():
+            target = raw_target.strip()
+            text = raw_text.strip()
+            if not target or not text:
+                continue
+            formatted = f"{header}\n{text}"
+            if self.coordinator is not None and target in {
+                "global/coordinator",
+                self.coordinator.get_full_name(),
+            }:
+                self.coordinator.add_to_inbox(formatted, sender=watchdog)
+                continue
+            member = active_by_name.get(target)
+            if member is None or member is watchdog:
+                logger.debug("Skipping Watchdog nudge to inactive member {}", target)
+                continue
+            await self.deliver_agent_notice(member, formatted, sender=watchdog, steer=True)
 
     def render_role_prompt(
         self,
@@ -731,12 +815,17 @@ class DefaultWorkflow(BaseWorkflow):
                 +-> goal or requirement changed  --> steer `RUNNING` agents immediately; inbox others
             [task stopped or intake closed] --> END
         """
-        # Invariant: Role quotas, Watchdog cadence, experiment units, and time budgets are applied
-        # by their owning schedulers after in-flight turns drain; steering running agents for
-        # scheduling-only edits would interrupt active measurements unnecessarily.
+        # Invariant: Role quotas, Watchdog cadence, experiment units, and time/token/cost budgets
+        # are applied by their owning schedulers after in-flight turns drain; steering running
+        # agents for scheduling-only edits would interrupt active measurements unnecessarily.
         scheduling_fields = {
             "agent_team": {"roles", "watchdog_interval_seconds"},
-            "constraints": {"resources": {"experiment_resources"}, "time_budget": True},
+            "constraints": {
+                "resources": {"experiment_resources"},
+                "time_budget": True,
+                "token_budget": True,
+                "cost_budget": True,
+            },
         }
         while (current := await self.task.wait_for_revision(after=previous)) is not None:
             if current.task_submission.goal != previous.task_submission.goal:
@@ -772,19 +861,7 @@ class DefaultWorkflow(BaseWorkflow):
                     " Do not restart a measurement already issued. If its authorization or limits "
                     "changed, stop the affected work and report the actual outcome and cleanup status."
                 )
-            if steer and agent.state == AgentState.RUNNING:
-                try:
-                    await agent.send_message(agent_message, mode="steer")
-                except TURN_RUNTIME_EXCEPTIONS as error:
-                    logger.warning(
-                        "Could not steer {} with task revision {}; queued it instead: {}",
-                        agent.get_full_name(),
-                        task_revision.revision_number,
-                        error,
-                    )
-                    agent.add_to_inbox(agent_message)
-            elif agent.state not in (AgentState.RETIRED, AgentState.FAILED):
-                agent.add_to_inbox(agent_message)
+            await self.deliver_agent_notice(agent, agent_message, steer=steer)
         if steer and hasattr(self, "experiments") and self.experiments.running_experiments:
             now = monotonic()
             for run in self.experiments.running_experiments.values():
@@ -865,7 +942,7 @@ class DefaultWorkflow(BaseWorkflow):
         revision = self.task.current_task
         assert revision is not None
 
-        def render_snapshot() -> None:
+        def render_snapshot() -> SessionUsageSummary:
             items = self.exploration_pool.list()
             usage = self.flush_usage(
                 active_seconds=self.task.elapsed_seconds,
@@ -877,14 +954,17 @@ class DefaultWorkflow(BaseWorkflow):
                 outcome=outcome,
                 usage=usage,
             )
+            return usage
 
         async with self.report_lock:
             publication = asyncio.create_task(asyncio.to_thread(render_snapshot))
             # Invariant: Wait for any in-flight staged file replacement to finish before propagating cancellation.
             try:
-                await asyncio.shield(publication)
+                usage_snapshot = await asyncio.shield(publication)
             except asyncio.CancelledError:
                 await asyncio.gather(publication, return_exceptions=True)
                 raise
             except (OSError, sqlite3.Error, RuntimeError, ValueError, ArithmeticError):
                 logger.exception("Could not refresh {}", self.overview_report_path)
+            else:
+                self.on_usage_updated(usage_snapshot)

@@ -1,17 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Watchdog role auditing exploration records and native transcripts on a periodic schedule.
+"""Watchdog role auditing exploration records, transcripts, and session knowledge on a schedule.
 
-`WatchdogAgent` observes `ExplorationPool` snapshots and live/retired agent transcript
-files without controlling workflow dispatch, alerting peers via `send_team_message` and
-publishing Markdown audit reports to `WatchdogReports`.
+`WatchdogAgent` observes `ExplorationPool` snapshots and live/retired agent transcript files
+from an objective cross-branch perspective, curating verified domain `knowledge/` and team
+`meta-knowledge/` entries and publishing diagnostic Markdown reviews to `WatchdogReports`.
 """
 
 from pathlib import Path
 from typing import TYPE_CHECKING
-
-from mcp.server.mcpserver.exceptions import ToolError
 
 from fore_rsi.agent_runtimes.tool_mcp import register_agent_tool
 from fore_rsi.config import AgentConfig
@@ -127,20 +125,6 @@ class WatchdogAgent(BaseAgent):
             )
         finally:
             self.review_revision = None
-
-    async def live_teammates(self) -> dict[str, BaseAgent]:
-        """Resolve live recipients for `send_team_message`, blocking reminders if the task revision changed.
-
-        Invariant: Prevents the Watchdog from nudging teammates based on constraints from a
-        superseded `TaskRevision` when the Coordinator updates the task mid-audit.
-        """
-        revision = self.review_revision
-        teammates = await super().live_teammates()
-        if revision is not None and self.workflow.task.current_task is not revision:
-            raise ToolError(
-                "The task changed during this review. Submit your report for the reviewed revision without reminders."
-            )
-        return teammates
 
     def conversation_records(self) -> dict[str, tuple[str, tuple[Path, ...]]]:
         """Index `{full_member_name: (state_label, transcript_file_paths)}` across active and retired groups."""

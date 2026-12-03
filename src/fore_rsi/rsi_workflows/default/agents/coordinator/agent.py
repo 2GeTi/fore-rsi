@@ -84,16 +84,16 @@ class CoordinatorAgent(BaseAgent):
         )
 
     async def receive_task(self) -> None:
-        """Parse `--task` when configured, then process teammate escalations while the run is active.
+        """Parse `--task` when configured, then process Watchdog escalations while the run is active.
 
         Launched as a background task by `DefaultWorkflow.run_workflow`.
 
         Coordinator loop:
             `--task` supplied --> render `parse_task.j2` --> `request_submission(submit_task)`
             wait until workflow active & revision 1 published
-                --> `serve_team_inbox()`: wake on peer messages (e.g. Watchdog / Experimenter escalations)
+                --> `serve_team_inbox()`: wake on Watchdog escalations or cleanup notices
                     and execute authorized Coordinator actions (`request_exploration_direction`,
-                    `confirm_experiment_cleanup`, or `send_team_message`)
+                    `confirm_experiment_cleanup`)
         """
         task_file = self.workflow_config.task
         if task_file is not None and self.task.current_task is None:
@@ -135,14 +135,13 @@ class CoordinatorAgent(BaseAgent):
         await self.serve_team_inbox()
 
     async def serve_team_inbox(self) -> None:
-        """Wake the Coordinator only when teammates queue actionable escalations."""
+        """Wake the Coordinator natively when Watchdog queues an actionable escalation."""
         prompt = (
-            "Handle the unread teammate message(s) above within the active task's authorized boundaries: "
-            "if a teammate or Watchdog identified a high-value synthesis or investigation to queue, call "
-            "`request_exploration_direction`; if a teammate provided verified evidence clearing a "
-            "`cleanup_pending` hold, call `confirm_experiment_cleanup`; and reply via `send_team_message` "
-            "when `request_reply` is true. Do not change user-declared goals, stop conditions, or resource "
-            "limits without user instructions."
+            "Handle the escalation notice(s) above within the active task's authorized boundaries: "
+            "if the Watchdog identified a high-value synthesis or investigation to queue, call "
+            "`request_exploration_direction`; if verified evidence clears a `cleanup_pending` hold, "
+            "call `confirm_experiment_cleanup`. Do not change user-declared goals, stop conditions, "
+            "or resource limits without user instructions."
         )
         while not self.workflow.shutting_down and not self.task.should_stop:
             self.peer_inbox_ready.clear()
@@ -165,18 +164,14 @@ class CoordinatorAgent(BaseAgent):
                 raise
 
     def is_actionable_inbox_entry(self, entry: InboxMessage) -> bool:
-        """Return whether `entry` warrants waking the user-facing Coordinator conversation pane.
-
-        Drops internal `"workflow"` revision echoes and passive (`request_reply=False`) status
-        broadcasts from non-Watchdog teammates unless an item has `cleanup_pending=True`.
-        """
+        """Return whether `entry` warrants waking the user-facing Coordinator conversation pane."""
         sender = entry["sender"]
         if sender == "workflow":
             return False
-        if entry["request_reply"] or sender.startswith("watchdog/"):
+        if sender.startswith("watchdog/"):
             return True
         return any(item.cleanup_pending for item in self.workflow.exploration_pool.list())
 
-    def on_inbox_message(self, *, sender: BaseAgent | None, request_reply: bool) -> None:
-        """Wake `serve_team_inbox` whenever a message arrives so it can filter or handle it."""
+    def on_inbox_message(self, *, sender: BaseAgent | None) -> None:
+        """Wake `serve_team_inbox` whenever an escalation notice arrives."""
         self.peer_inbox_ready.set()

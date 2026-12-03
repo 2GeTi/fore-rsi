@@ -295,6 +295,7 @@ class ProgressDetails(Vertical):
                 len(usage.members),
                 tuple(usage.by_node.items()),
                 usage.unpriced_models,
+                self.app.task_budgets,
                 self.members_expanded,
             )
             if self.pane_signatures.get(pane_id) != sig:
@@ -957,7 +958,8 @@ class ProgressDetails(Vertical):
 
     def render_cost_view(self, summary: SessionUsageSummary) -> RenderableType:
         """Render a clean KPI strip, 6-column role/model tables, and collapsible member drill-down."""
-        if summary.is_empty:
+        budgets = self.app.task_budgets
+        if summary.is_empty and not budgets.has_any:
             return Text(self.app.tr("No token or experiment usage recorded yet"), style="dim")
 
         parts: list[RenderableType] = []
@@ -965,22 +967,31 @@ class ProgressDetails(Vertical):
 
         # Section 1: Clean, breathable KPI strip without nested parenthetical token noise.
         kpi = Text()
-        if tot.total_tokens > 0:
+        if (
+            tot.total_tokens > 0
+            or budgets.cost_budget is not None
+            or budgets.token_budget is not None
+        ):
             kpi.append(f"{self.app.tr('Estimated cost')}  ", style="dim")
-            if tot.has_cost:
+            if tot.has_cost or budgets.cost_budget is not None:
                 kpi.append(
                     format_usd(tot.cost_usd, partial=bool(summary.unpriced_models)),
                     style=f"bold {COLOR_GREEN}",
                 )
+                if budgets.cost_budget is not None:
+                    kpi.append(f" / {format_usd(budgets.cost_budget)}", style="dim")
             else:
                 kpi.append(self.app.tr("Unpriced"), style=f"bold {COLOR_AMBER}")
 
             kpi.append(f"      {self.app.tr('Total tokens')}  ", style="dim")
             kpi.append(format_token_count(tot.total_tokens), style="bold")
-            kpi.append(
-                " · " + self.app.tr("{turns} calls").format(turns=tot.turns),
-                style="dim",
-            )
+            if budgets.token_budget is not None:
+                kpi.append(f" / {format_token_count(budgets.token_budget)}", style="dim")
+            if tot.turns > 0:
+                kpi.append(
+                    " · " + self.app.tr("{turns} calls").format(turns=tot.turns),
+                    style="dim",
+                )
 
             if tot.cache_hit_rate is not None:
                 pct = tot.cache_hit_rate * 100.0
@@ -992,11 +1003,13 @@ class ProgressDetails(Vertical):
                 kpi.append(f"      {self.app.tr('Cache hit')}  ", style="dim")
                 kpi.append(f"{pct:.0f}%", style=hit_style)
 
-        if summary.active_seconds and summary.active_seconds >= 1.0:
+        if (summary.active_seconds and summary.active_seconds >= 1.0) or budgets.time_budget is not None:
             if kpi:
                 kpi.append("      ")
             kpi.append(f"{self.app.tr('Active runtime')}  ", style="dim")
-            kpi.append(format_seconds(round(summary.active_seconds)))
+            kpi.append(format_seconds(round(summary.active_seconds or 0.0)))
+            if budgets.time_budget is not None:
+                kpi.append(f" / {format_seconds(round(budgets.time_budget))}", style="dim")
 
         if summary.experiment_seconds > 0:
             if kpi:

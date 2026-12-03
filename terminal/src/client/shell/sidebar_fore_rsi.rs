@@ -1663,7 +1663,12 @@ fn render_fore_rsi_workflow_status(
         ),
         "stopped_deadline" => (
             "■",
-            if is_zh { "预算用尽" } else { "Time up" },
+            if is_zh { "时限已到" } else { "Time up" },
+            config.palette.yellow,
+        ),
+        "stopped_budget" => (
+            "■",
+            if is_zh { "预算用尽" } else { "Budget up" },
             config.palette.yellow,
         ),
         "stopped_condition" => (

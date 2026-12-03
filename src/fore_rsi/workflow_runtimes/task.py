@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Versioned task declarations, monotonic time-budget tracking, and latched stop decisions.
+"""Versioned task declarations, monotonic time/token/cost budgets, and latched stop decisions.
 
 `Task` is the single runtime owner of `<session>/runtime/task/revision_<N>.json`,
 `<session>/runtime/task/elapsed.json`, and `<session>/runtime/task/stop.json`. The
 Coordinator publishes revisions via `publish_task()`, subflows subscribe to updates via
-`wait_for_revision()`, and workflow supervision awaits the terminal deadline or
-Checker-confirmed stop condition via `wait_for_stop()`.
+`wait_for_revision()`, and workflow supervision awaits the terminal deadline, token/cost
+budget cap, or Checker-confirmed stop condition via `wait_for_stop()`.
 """
 
 import asyncio
@@ -19,6 +19,11 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt
 
+from fore_rsi.agent_runtimes.usage import (
+    format_token_count,
+    format_usd,
+    read_saved_session_usage,
+)
 from fore_rsi.config import WorkflowConfig
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.workflow_runtimes.agent_scheduler import AgentAllocation
@@ -51,18 +56,35 @@ class Resource(BaseModel):
 
 
 class TaskConstraints(BaseModel):
-    """Task constraints, resource budgets, whole-task stop conditions, and wall-clock time budget."""
+    """Task constraints, resource budgets, whole-task stop conditions, and time/token/cost budgets."""
 
     common_constraints: dict[str, object]
     resources: Resource
     stop_conditions: list[RequiredText] = Field(description=(
         "User-declared conditions that end the whole task once confirmed with evidence. "
-        "Do not include branch-local finish criteria or the time budget."
+        "Do not include branch-local finish criteria or time, token, or cost budgets."
     ))
-    time_budget: Annotated[FiniteFloat, Field(strict=True, gt=0)] | None = Field(description=(
-        "Total elapsed seconds from the first accepted task. Revisions do not restart the clock. "
-        "Use null for no deadline."
-    ))
+    time_budget: Annotated[FiniteFloat, Field(strict=True, gt=0)] | None = Field(
+        default=None,
+        description=(
+            "Total elapsed seconds from the first accepted task. Revisions do not restart the clock. "
+            "Use null for no deadline."
+        ),
+    )
+    token_budget: PositiveInt | None = Field(
+        default=None,
+        description=(
+            "Maximum cumulative LLM tokens (input + output across all roles, deduplicated across forks) "
+            "for the entire session. Revisions do not reset prior usage. Use null for no token limit."
+        ),
+    )
+    cost_budget: Annotated[FiniteFloat, Field(strict=True, gt=0)] | None = Field(
+        default=None,
+        description=(
+            "Maximum cumulative estimated LLM cost in USD across all roles for the entire session. "
+            "Revisions do not reset prior spend. Use null for no USD cost limit."
+        ),
+    )
 
 
 class AgentTeam(BaseModel):
@@ -105,27 +127,28 @@ class TaskRevision:
 
 @dataclass(frozen=True)
 class TaskStop:
-    """Latched task-wide stop decision (`deadline`, `condition`, or `operator`) persisted to `runtime/task/stop.json`."""
+    """Latched task-wide stop decision (`deadline`, `budget`, `condition`, or `operator`) persisted to `stop.json`."""
 
-    cause: Literal["deadline", "condition", "operator"]
+    cause: Literal["deadline", "budget", "condition", "operator"]
     reason: str
     revision_number: int
     evidence: str | None = None
 
 
 class Task:
-    """Own task revision history, elapsed monotonic clock, and terminal stop latching for one session.
+    """Own task revision history, monotonic time/token/cost budgets, and stop latching for one session.
 
     Task lifecycle:
         publish_task() [revision 1 starts monotonic clock]
             --> wait_for_revision() wakes workflow & revision-relay listeners
-            --> publish_task() [revision N updates goal/quotas/time_budget without resetting clock]
-            --> confirm_stop_condition() OR deadline elapsed --> record_stop() (`runtime/task/stop.json`)
+            --> publish_task() [revision N updates goal/quotas/budgets without resetting usage or clock]
+            --> confirm_stop_condition() OR deadline/token_budget/cost_budget reached
+                --> record_stop() (`runtime/task/stop.json`)
             --> close_submissions() --> all `wait_for_revision()` / `wait_for_stop()` callers settle
     """
 
     def __init__(self, session_directory: Path, *, auto_start_clock: bool = True) -> None:
-        """Load any saved task revisions, stop latch, and active elapsed runtime from `session_directory`."""
+        """Load any saved task revisions, stop latch, cumulative usage, and elapsed runtime."""
         self.session_directory = session_directory
         self.directory = (
             session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
@@ -134,6 +157,8 @@ class Task:
         self.changed = asyncio.Event()
         self.submissions_closed = False
         self.base_elapsed_seconds = 0.0
+        self.used_tokens = 0
+        self.used_cost_usd = 0.0
         self.active_since: float | None = None
         self.auto_start_clock = auto_start_clock
         self.recorded_stop: TaskStop | None = None
@@ -154,14 +179,14 @@ class Task:
         Called by the Coordinator's `submit_task` MCP tool inside `role_quota_update`.
 
         Publication flow:
-            [intake closed]                 --> raise ValueError
-            [time_budget already exhausted] --> raise ValueError with accumulated active seconds
-            [task stopped & !allow_clear]   --> raise ValueError
-            [identical to current & live]   --> return `current_task` (idempotent replay)
-            [first, modified, or unstopped] --> clear `runtime/task/stop.json` if needed
-                                            --> write `runtime/task/revision_<N>.json`
-                                            --> start active clock (when `auto_start_clock`)
-                                            --> append revision & wake observers
+            [intake closed]                              --> raise ValueError
+            [time/token/cost budget already exhausted]   --> raise ValueError with accumulated usage
+            [task stopped & !allow_clear]                --> raise ValueError
+            [identical to current & live]                --> return `current_task` (idempotent replay)
+            [first, modified, or unstopped]              --> clear `runtime/task/stop.json` if needed
+                                                         --> write `runtime/task/revision_<N>.json`
+                                                         --> start active clock (when `auto_start_clock`)
+                                                         --> append revision & wake observers
         """
         if self.submissions_closed:
             raise ValueError("This workflow is no longer accepting task submissions.")
@@ -174,6 +199,19 @@ class Task:
             raise ValueError(
                 f"Active runtime has already reached {elapsed:.1f}s; increase "
                 f"constraints.time_budget above {elapsed:.1f} or set it to null to continue."
+            )
+        token_budget = task_submission.constraints.token_budget
+        if token_budget is not None and self.used_tokens >= token_budget:
+            raise ValueError(
+                f"Session token usage has already reached {self.used_tokens:,} tokens; increase "
+                f"constraints.token_budget above {self.used_tokens} or set it to null to continue."
+            )
+        cost_budget = task_submission.constraints.cost_budget
+        if cost_budget is not None and self.used_cost_usd >= cost_budget:
+            bound = format_usd_bound(self.used_cost_usd)
+            raise ValueError(
+                f"Session estimated cost has already reached ${bound}; increase "
+                f"constraints.cost_budget above {bound} or set it to null to continue."
             )
         current = self.current_task
         if current is not None and not had_stop and current.task_submission == task_submission:
@@ -245,6 +283,20 @@ class Task:
         stop = TaskStop("operator", f"Stopped by user request: {cleaned}", revision_number)
         self.record_stop(stop)
         return stop
+
+    def sync_usage(self, *, total_tokens: int, cost_usd: float) -> None:
+        """Sync cumulative session token count and USD spend without evaluating `stop_decision`."""
+        self.used_tokens = max(self.used_tokens, int(total_tokens))
+        self.used_cost_usd = max(self.used_cost_usd, float(cost_usd))
+
+    def record_usage(self, *, total_tokens: int, cost_usd: float) -> TaskStop | None:
+        """Update cumulative session token/USD usage and latch a `budget` stop if exceeded.
+
+        Called on the event loop thread by `DefaultWorkflow.on_usage_updated` after each settled
+        turn or live report refresh so `wait_for_stop()` wakes immediately when a cap is reached.
+        """
+        self.sync_usage(total_tokens=total_tokens, cost_usd=cost_usd)
+        return self.stop_decision
 
     def close_submissions(self) -> None:
         """Pause the active clock, close task intake, and wake pending `wait_for_revision` callers."""
@@ -318,15 +370,33 @@ class Task:
 
     @property
     def stop_decision(self) -> TaskStop | None:
-        """Return the latched `TaskStop`, recording a `deadline` stop first if `deadline` has passed."""
-        if self.recorded_stop is None and (deadline := self.deadline) is not None and monotonic() >= deadline:
-            revision = self.current_task
-            assert revision is not None
-            budget = revision.task_submission.constraints.time_budget
-            assert budget is not None
-            self.record_stop(TaskStop(
-                "deadline", f"Task time budget exhausted ({budget:g} seconds).", revision.revision_number,
-            ))
+        """Return the latched `TaskStop`, recording a `deadline` or `budget` stop first if reached."""
+        if self.recorded_stop is None and self.active_since is not None and (revision := self.current_task) is not None:
+            constraints = revision.task_submission.constraints
+            if (deadline := self.deadline) is not None and monotonic() >= deadline:
+                budget = constraints.time_budget
+                assert budget is not None
+                self.record_stop(TaskStop(
+                    "deadline", f"Task time budget exhausted ({budget:g} seconds).", revision.revision_number,
+                ))
+            elif constraints.cost_budget is not None and self.used_cost_usd >= constraints.cost_budget:
+                self.record_stop(TaskStop(
+                    "budget",
+                    (
+                        "Task cost budget exhausted "
+                        f"({format_usd(self.used_cost_usd)} / {format_usd(constraints.cost_budget)})."
+                    ),
+                    revision.revision_number,
+                ))
+            elif constraints.token_budget is not None and self.used_tokens >= constraints.token_budget:
+                self.record_stop(TaskStop(
+                    "budget",
+                    (
+                        "Task token budget exhausted "
+                        f"({format_token_count(self.used_tokens)} / {format_token_count(constraints.token_budget)} tokens)."
+                    ),
+                    revision.revision_number,
+                ))
         return self.recorded_stop
 
     @property
@@ -345,13 +415,17 @@ class Task:
     # ------------------------------------------------------------------
 
     def load_persisted_state(self) -> None:
-        """Populate `task_revisions`, `recorded_stop`, and `base_elapsed_seconds` from disk if present."""
+        """Populate revisions, `recorded_stop`, cumulative usage, and `base_elapsed_seconds` from disk."""
         revision_number = 1
         while (path := self.directory / f"revision_{revision_number}.json").is_file():
             submission = TaskSubmission.model_validate_json(path.read_text(encoding="utf-8"))
             self.task_revisions.append(TaskRevision(revision_number, path, submission))
             revision_number += 1
         self.recorded_stop = read_task_stop(self.session_directory)
+        saved_usage = read_saved_session_usage(self.session_directory)
+        if saved_usage is not None:
+            self.used_tokens = saved_usage.total.total_tokens
+            self.used_cost_usd = saved_usage.total.cost_usd
         elapsed_path = self.directory / TASK_ELAPSED_FILENAME
         if elapsed_path.is_file():
             data = json.loads(elapsed_path.read_text(encoding="utf-8"))
@@ -386,6 +460,15 @@ class Task:
             revision_file_path=destination,
             task_submission=task_submission,
         )
+
+
+def format_usd_bound(amount: float) -> str:
+    """Format `amount` without rounding down so values strictly above the text exceed `amount`."""
+    for decimals in (2, 4, 6):
+        rounded = round(amount, decimals)
+        if rounded >= amount:
+            return f"{rounded:.{decimals}f}"
+    return f"{amount:.6g}"
 
 
 def read_task_stop(session_directory: Path) -> TaskStop | None:

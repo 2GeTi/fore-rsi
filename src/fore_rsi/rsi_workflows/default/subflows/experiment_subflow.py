@@ -101,9 +101,8 @@ class ExperimentSubflow:
                 --> first Experimenter per backend `study_framework` & `snapshot_fork_source`
                 --> `resize_team` --> `adopt_interrupted_runs`
         [idle Experimenter between turns]
-            --> Priority 1: `handle_team_question` (unread peer reply requests)
-            --> Priority 2: `check_member_experiments` (PID exited or `next_check_at` elapsed)
-            --> Priority 3: capacity-aware `measure_exploration_item` (`#0` first, anti-starvation FIFO)
+            --> Priority 1: `check_member_experiments` (PID exited or `next_check_at` elapsed)
+            --> Priority 2: capacity-aware `measure_exploration_items` (`#0` first, anti-starvation FIFO)
                 +-- `submit_experiment_report`  --> release lease to shared pool & resolve Future
                 +-- `track_experiment(running)` --> keep lease in `running_experiments`; free turn
                 +-- `track_experiment(waiting_for_capacity)` --> return lease to pool & coalesce units
@@ -737,12 +736,11 @@ class ExperimentSubflow:
                 await asyncio.wait_for(self.tracking_changed.wait(), timeout=delay)
 
     def dispatch_to_idle_experimenters(self, tasks: asyncio.TaskGroup) -> None:
-        """Dispatch peer replies, due background checks, or capacity-matched FIFO batches.
+        """Dispatch due background checks or capacity-matched FIFO batches across idle Experimenters.
 
         Priority & anti-starvation scheduling:
-            1. `handle_team_question`      — unread peer message requesting a reply
-            2. `check_member_experiments`  — tracked PID exited or `next_check_at` elapsed
-            3. `measure_exploration_items` — queue-order matching across idle Experimenters
+            1. `check_member_experiments`  — tracked PID exited or `next_check_at` elapsed
+            2. `measure_exploration_items` — queue-order matching across idle Experimenters
                (spreading items evenly across lightest-loaded members and batching multiple
                free-unit items onto the same turn when free units exceed idle Experimenters),
                while reserving `free_units` for waiting multi-unit items whenever draining
@@ -761,10 +759,6 @@ class ExperimentSubflow:
         for _, index, member in idle_entries:
             if self.workflow.task.should_stop:
                 return
-            if member.has_reply_request:
-                self.busy_members.add(member)
-                tasks.create_task(self.handle_team_question(member))
-                continue
             if due_ids := self.due_running_ids(member):
                 self.busy_members.add(member)
                 tasks.create_task(self.check_member_experiments(member, due_ids))
@@ -980,30 +974,6 @@ class ExperimentSubflow:
                         )
             self.settle_failed_member_runs(member)
             self.workflow.save_checkpoint()
-            if not self.workflow.shutting_down:
-                self.dispatch_requested.set()
-
-    async def handle_team_question(self, member: ExperimenterAgent) -> None:
-        """Run a non-measurement turn so idle `member` can answer peer messages or adjust active leases."""
-        try:
-            if (
-                not self.workflow.task.should_stop
-                and member.has_reply_request
-                and (self.can_start_measurements or self.assigned_experiments)
-            ):
-                await member.reply_to_teammates()
-                self.consecutive_team_failures = 0
-        except AgentQuotaExhaustedError as error:
-            await self.failover_exhausted_experimenter(member, error)
-        except AgentTransientTurnError as error:
-            await self.recover_transient_experimenter(member, error)
-        except BaseException as error:
-            if first_recoverable_fault(error) is not None:
-                self.workflow.shutting_down = True
-            raise
-        finally:
-            self.busy_members.discard(member)
-            self.settle_failed_member_runs(member)
             if not self.workflow.shutting_down:
                 self.dispatch_requested.set()
 
