@@ -971,7 +971,7 @@ class ExplorationGraph(ScrollView):
             return (
                 (
                     self.app.tr("Stage {stage} · implementing").format(
-                        stage=len(item.prior_stage_durations)
+                        stage=len(item.prior_stage_durations) + 1
                     ),
                     COLOR_BLUE,
                 ),

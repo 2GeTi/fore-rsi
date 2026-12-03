@@ -54,6 +54,7 @@ class ExplorationGroupCheckpoint(BaseModel):
     rounds_without_progress: int = 0
     stage: WorkgroupStage = "select_direction"
     item_id: str | None = None
+    completed_stages: int | None = None
     awaiting_implementation_review: bool = False
     suggested_direction: str | None = None
     required_parent_exploration_id: str | None = None
