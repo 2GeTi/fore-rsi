@@ -2583,7 +2583,7 @@ def build_e2e_workflow_class() -> type:
                 state_ids.get("workgroup-1/explorer-1") != ("agy", agy_uuid)
                 or state_ids.get("workgroup-1/checker-1") != ("claude", claude_uuid)
                 or state_ids.get("experiments/experimenter-1") != ("codex", codex_uuid)
-                or state_ids.get("workgroup-1/explorer-2") != ("pi", str(pi_session_file.resolve()))
+                or state_ids.get("workgroup-1/explorer-2") != ("pi", "pi-1")
             ):
                 raise AssertionError(f"Unexpected `agent_states.json` session IDs: {state_ids}")
 
@@ -2627,6 +2627,7 @@ def build_e2e_workflow_class() -> type:
                     active_rows = active_payload["members"]
                     all_rows = json.loads(team_all.content[0].text)["members"]  # type: ignore[union-attr]
                     by_member = {row["member"]: row for row in active_rows}
+                    all_by_member = {row["member"]: row for row in all_rows}
                     if (
                         len(active_rows) != 3
                         or active_payload["total_matching"] != 3
@@ -2643,6 +2644,9 @@ def build_e2e_workflow_class() -> type:
                         or by_member["workgroup-1/checker-1"]["native_session_id"] != claude_uuid
                         or by_member["experiments/experimenter-1"]["active_step"] != "run_experiment"
                         or by_member["experiments/experimenter-1"]["native_session_id"] != codex_uuid
+                        or all_by_member["workgroup-1/explorer-2"]["native_session_id"] != "pi-1"
+                        or all_by_member["workgroup-1/explorer-2"]["transcript_path"]
+                        != str(pi_session_file.resolve())
                     ):
                         raise AssertionError(f"Unexpected `list_team_members` payload: {active_rows}")
                     candidate_dir = pool.item_directory(candidate_id, "Fused QKV Rope")

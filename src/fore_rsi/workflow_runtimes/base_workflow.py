@@ -335,6 +335,7 @@ class BaseWorkflow(ABC):
                     continue
                 runtime = agent.agent_runtime
                 cfg = runtime.agent_config
+                files = runtime.conversation_files()
                 entry: dict[str, object] = {
                     "member": f"{wg.workgroup_name}/{agent.agent_name}",
                     "workgroup": wg.workgroup_name,
@@ -346,6 +347,7 @@ class BaseWorkflow(ABC):
                     "active_step": agent.active_step_name,
                     "active_node_ids": active_nodes,
                     "native_session_id": runtime.native_session_id(),
+                    "transcript_path": str(files[0]) if files else None,
                 }
                 if caller is not None:
                     entry["is_self"] = agent is caller

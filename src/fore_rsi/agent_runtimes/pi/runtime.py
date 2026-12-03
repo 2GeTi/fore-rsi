@@ -80,6 +80,7 @@ class PiAgentRuntime(AgentRuntime):
         )
         self.ipc_endpoint: IpcEndpoint | None = None
         self.pending_settled_seq: int | None = None
+        self.session_id: str | None = None
         self.session_directory = self.get_agent_file_path("").resolve()
         self.binding_file = self.session_directory / "fork.json"
         self.branch: dict[str, str] | None = (
@@ -432,11 +433,35 @@ class PiAgentRuntime(AgentRuntime):
             return False
 
     def native_session_id(self) -> str | None:
-        """Return this member's bound Pi `.jsonl` session path (or pending fork UUID before launch)."""
-        if files := self.conversation_files():
-            return str(files[0])
-        if self.branch is not None and isinstance(branch_id := self.branch.get("id"), str):
-            return branch_id
+        """Return this member's bound Pi session ID (live, fork binding, or `.jsonl` session header)."""
+        if self.session_id is not None:
+            return self.session_id
+        if (
+            self.branch is not None
+            and isinstance(branch_id := self.branch.get("id"), str)
+            and branch_id.strip()
+        ):
+            self.session_id = branch_id.strip()
+            return self.session_id
+        for path in self.conversation_files():
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as handle:
+                    for raw_line in handle:
+                        stripped = raw_line.strip()
+                        if not stripped:
+                            continue
+                        parsed = json.loads(stripped)
+                        if (
+                            isinstance(parsed, dict)
+                            and parsed.get("type") == "session"
+                            and isinstance(sid := parsed.get("id"), str)
+                            and sid.strip()
+                        ):
+                            self.session_id = sid.strip()
+                            return self.session_id
+                        break
+            except (OSError, json.JSONDecodeError):
+                continue
         return None
 
     def conversation_files(self) -> tuple[Path, ...]:
@@ -493,6 +518,8 @@ class PiAgentRuntime(AgentRuntime):
                 self.branch = binding
         if record != self.record_file.resolve():
             raise RuntimeError(f"Pi is using another member's transcript: {record}")
+        if isinstance(live_id := state.get("session_id"), str) and live_id.strip():
+            self.session_id = live_id.strip()
 
     def create_ipc_endpoint(self) -> "IpcEndpoint":
         """Allocate a `0600` bearer-token file plus a short `0700` Unix socket or loopback port.
