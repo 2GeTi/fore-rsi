@@ -10,7 +10,11 @@ The Explorer asks to finish this workgroup for the following reason:
 Current item:
 {{ exploration_item }}
 
+Requested publication: `publish={{ publish | tojson }}`.
+
 Verify the conclusion against the evidence linked from `{{ exploration_record_path }}`{% if knowledge_base.active_session_index_path("knowledge") %} and session knowledge (`{{ knowledge_base.active_session_index_path("knowledge") }}`){% endif %}. For performance claims, read `progress.md` beside the record and check that the cited measurements and comparisons match the stated configurations and `status` (`reference` exploratory results cannot claim final task-level gains without `valid` evaluation). Source evidence or a conclusive exploratory check can rule out a direction without a full evaluation. If more work is warranted, identify what the Explorer still needs to resolve.
+
+For a synthesis with `publish=true`, verify the approved objective, retained gains, hard limits, and allowed regressions against comparable `#0`, base, and parent results (full `valid` evaluation when experiments apply, agreed task checks otherwise). Reject the finish request if the evidence does not meet those criteria.
 {% if stop_conditions %}
 Whole-task stop conditions (confirmable only from `valid` measurements when experiments are used): {{ stop_conditions | tojson }}
 {% endif %}

@@ -7,13 +7,17 @@ Propose the highest-leverage next direction for `{{ task_file }}`. Parallel work
 
 {% block direction_strategy %}Choose the form that creates the most leverage right now:
 - Empirical investigation or fast diagnostic experiment: attribute steady-state bottlenecks, profile stage shares, test a built-in engine capability, or isolate whether a prior branch hit an implementation flaw vs a fundamental mechanism limit.
-- Architectural or cross-module optimization: redesign execution flow, stage overlap, data layout, or coupled critical-path components as one coherent design whose theoretical ceiling justifies the work.
-- Multi-branch synthesis onto one trunk: merge compatible `mature` branches (including fast-screened `reference` winners) into a multi-parent child (`parent_exploration_ids` listing all merged parents) and run full validation so orthogonal gains compound on one trunk.{% endblock %}
+- Architectural or cross-module optimization: redesign execution flow, stage overlap, data layout, or coupled critical-path components as one coherent design whose theoretical ceiling justifies the work.{% endblock %}
+
+Use `{{ overview_report_path }}` and the relevant node records to assess the frontier and convergence:
+- Pareto comparison: compare `mature` nodes that meet hard task constraints using matching workloads, protocols, and metric directions. Keep non-dominated nodes on the frontier, treating differences within known measurement noise or task tolerance as ties and unmeasured conditions as unknown.
+- Multi-branch synthesis onto one trunk: prioritize combining verified, complementary gains that remain split across compatible `mature` branches, including `reference` winners within their tested scope. Choose a stable frontier base, list all contributing parents in `parent_exploration_ids`, and state each contribution, the round objective, hard limits, and allowed regressions in the proposal.
 
 {% if exploration_item is defined %}
 Continue from item {{ exploration_item.exploration_id }} ({{ exploration_item.name }}, `{{ exploration_item.status }}`). Include `{{ exploration_item.exploration_id }}` as a direct parent; any additional parents must be `"0"` or `mature` items in this pool. Workspace: `{{ exploration_item.code_workspace_path }}`. Conclusion: {{ exploration_item.analysis_summary or 'See the working record.' }} (`{{ exploration_record_path }}`).
+Explain why this lineage serves the round's objective. If no viable direction can include this parent, call `report_no_viable_direction` to reopen parent selection.
 {% else %}
-Choose direct parents from the current Pareto frontier of `mature` nodes in `{{ overview_report_path }}` (using baseline `"0"`—which may be branched from while its baseline run is queued or running—only when no compatible `mature` parent exists or when isolating a conflicting mechanism), and prioritize merging uncombined `mature` winners onto one trunk.
+Choose the compatible Pareto-frontier `mature` parent best suited to the round's objective. Break ties by evidence stability and reusability, favoring the accepted synthesis trunk when it is suitable. If comparisons are incomplete, explain the limits and choose the best-supported parent for the tested scope. Use baseline `"0"` (which may still be queued or running) when no compatible frontier parent is available or when isolating a conflicting mechanism.
 {% endif %}
 {% if comparison_catalog %}
 Canonical comparison targets and resolved `#0` baselines: {{ comparison_catalog | tojson }}
@@ -31,7 +35,7 @@ Knowledge base indexes (note whether prior negative entries hit a fixable bug vs
 {% endif %}{% endif %}
 Read the full `record.md` of your chosen parents AND inspect the `record.md` of relevant active, `mature`, or retired sibling/prior nodes touching the same bottleneck or mechanism (do not rely solely on one-line `report.md` summaries) so you reuse proven findings, avoid dead ends, and separate fixable bugs from true limits.
 
-Reserve `report_no_viable_direction` strictly for when whole-task stop conditions are already met or no distinct direction fits within the remaining budget; never create a placeholder item.
+Reserve `report_no_viable_direction` strictly for when whole-task stop conditions are already met or no distinct direction fits the current assignment and remaining budget; never create a placeholder item.
 {% if feedback %}
 Checker feedback on previous proposal: {{ feedback }}
 Address this objection directly.
@@ -43,7 +47,7 @@ Workspace strategy:
 {% endif %}
 
 Submit your proposal in two lightweight steps (no JSON-escaped Markdown):
-1. Write the detailed technical proposal directly as plain Markdown to `{{ record_draft_path }}` with {% block proposal_record_template %}`record` covering parent baseline & bottleneck share, quantitative ceiling/feasibility analysis, concrete mechanism & correctness invariants, and smallest decisive evaluation plan—starting with a fast targeted check and leaving unrelated conditions unmeasured{% endblock %}.
+1. Write the detailed technical proposal directly as plain Markdown to `{{ record_draft_path }}` with {% block proposal_record_template %}`record` covering parent choice & bottleneck share, quantitative ceiling/feasibility analysis, concrete mechanism & correctness invariants, and the smallest decisive evaluation plan (`reference` screening for single-feature work, full `valid` evaluation for synthesis when experiments apply){% endblock %}.
 2. Call `{{ tool }}(name=..., description=..., parent_exploration_ids=[...], code_workspace_path=...)`:
    - `name`: concise technical mechanism title within 28 display cells (`<= 14` Chinese or `<= 28` English characters), avoiding vague slogans (`统一主干合流`, `终极合流`).
    - `description`: 3 short plain-language bullets for `Work progress -> Proposal` stating (1) the bottleneck, (2) the intuitive approach, and (3) how it will be tested—keeping file paths, symbols, and flag dumps in `{{ record_draft_path }}`.

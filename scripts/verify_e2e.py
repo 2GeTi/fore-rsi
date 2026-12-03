@@ -1275,6 +1275,7 @@ def verify_builtin_workflows_and_prompts() -> None:
                 "tool": "submit_exploration_check",
                 "conclusion": "Verified +20% gain.",
                 "reason": "Branch goals completed.",
+                "publish": True,
             }
             renders = {
                 "common/system": wf.render_role_prompt("common/system.j2"),
@@ -1311,6 +1312,13 @@ def verify_builtin_workflows_and_prompts() -> None:
                 "explorer/conclude_exploration": wf.render_role_prompt(
                     "explorer/conclude_exploration.j2", item_explorer_ctx
                 ),
+                "explorer/conclude_synthesis": wf.render_role_prompt(
+                    "explorer/conclude_exploration.j2",
+                    {
+                        **item_explorer_ctx,
+                        "exploration_item": sample_item.model_copy(update={"parent_exploration_ids": ["2", "3"]}),
+                    },
+                ),
                 "checker/system": wf.render_role_prompt(
                     "checker/system.j2",
                     {
@@ -1328,7 +1336,7 @@ def verify_builtin_workflows_and_prompts() -> None:
                     "checker/check_progress.j2", checker_ctx
                 ),
                 "checker/check_finish": wf.render_role_prompt(
-                    "checker/check_finish.j2", checker_ctx
+                    "checker/check_finish.j2", {**checker_ctx, "publish": False}
                 ),
                 "experimenter/system": wf.render_role_prompt("experimenter/system.j2"),
                 "experimenter/study_framework": wf.render_role_prompt(
@@ -1502,6 +1510,17 @@ def verify_builtin_workflows_and_prompts() -> None:
             }
             if any(not text.strip() for text in renders.values()):
                 raise AssertionError(f"Empty rendered role prompt in {wf.workflow_name}.")
+            if (
+                "Requested publication: `publish=true`" not in renders["checker/check_progress"]
+                or "Requested publication: `publish=false`" not in renders["checker/check_finish"]
+            ):
+                raise AssertionError(f"Missing Checker publication context in {wf.workflow_name}.")
+            synthesis_rule = "Publish as the next trunk"
+            if (
+                synthesis_rule not in renders["explorer/conclude_synthesis"]
+                or synthesis_rule in renders["explorer/conclude_exploration"]
+            ):
+                raise AssertionError(f"Synthesis acceptance is scoped incorrectly in {wf.workflow_name}.")
             for read_key in (
                 "coordinator/system",
                 "explorer/study_framework",
