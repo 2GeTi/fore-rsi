@@ -392,6 +392,14 @@ class DefaultWorkflow(BaseWorkflow):
         self.active_event.set()
         self.save_checkpoint()
 
+    @property
+    def is_resumable_shutdown(self) -> bool:
+        """Return whether an active shutdown preserves in-flight branches and experiments for resume."""
+        if not self.shutting_down:
+            return False
+        stop = self.task.stop_decision
+        return stop is None or stop.is_budget_limit
+
     def request_operator_stop(
         self,
         reason: str,
@@ -444,7 +452,7 @@ class DefaultWorkflow(BaseWorkflow):
         stop = task.record_operator_stop(reason.strip())
         pool = ExplorationPool(session_directory)
         checkpoint = load_checkpoint(session_directory)
-        interrupted_ids = {run.item_id for run in checkpoint.interrupted_runs}
+        interrupted_ids = set(checkpoint.interrupted_runs)
         for item in pool.list():
             if item.exploration_id is None:
                 continue

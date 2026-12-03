@@ -7,16 +7,16 @@ import asyncio
 import json
 import os
 import selectors
+import sys
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pyte
 
-AUTH_SETTLE_TIMEOUT_SECONDS = 15.0
-
 from .native_status import (
     FORK_FOOTER_ENV,
+    stage_agy_script,
     status_line_environment,
     status_line_settings,
 )
@@ -25,6 +25,8 @@ if os.name == "nt":
     from winpty import PtyProcess
 else:
     from ptyprocess import PtyProcessUnicode as PtyProcess
+
+AUTH_SETTLE_TIMEOUT_SECONDS = 15.0
 
 
 async def fork_conversation(
@@ -62,6 +64,11 @@ async def fork_conversation(
         ):
             settings["modelProvider"] = "gemini"
         command = [
+            sys.executable,
+            "-I",
+            "-S",
+            str(stage_agy_script("agy_launch.py")),
+            "",
             str(executable),
             "--dangerously-skip-permissions",
             "--conversation",

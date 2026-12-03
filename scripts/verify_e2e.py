@@ -617,6 +617,92 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         raise AssertionError("Turn error classification failed quota vs 404/model/port invariants.")
     if resolve_agy_model_args("gemini-4-neon", "high") != ["--model", "gemini-4-neon-high"]:
         raise AssertionError("Expected `gemini-4-neon` + `high` to resolve to `gemini-4-neon-high`.")
+    if os.name != "nt":
+        import pty
+        import termios
+
+        from fore_rsi.agent_runtimes.antigravity.native_status import stage_agy_script
+
+        launcher_path = stage_agy_script("agy_launch.py")
+        with tempfile.TemporaryDirectory(prefix="frsi-agy-launch-") as launch_tmp:
+            id_path = Path(launch_tmp) / "member.id"
+            expected_uuid = "11111111-2222-3333-4444-555555555555"
+            id_path.write_text(f"{expected_uuid}\n", encoding="utf-8")
+            probe_out = Path(launch_tmp) / "probe.json"
+            fake_agy = Path(launch_tmp) / "fake-agy"
+            fake_agy.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys, termios\n"
+                "from pathlib import Path\n"
+                "try:\n"
+                "    fd = os.open('/dev/tty', os.O_RDWR | os.O_NONBLOCK)\n"
+                "    os.close(fd)\n"
+                "    ctty_open = True\n"
+                "except OSError:\n"
+                "    ctty_open = False\n"
+                "cflag = termios.tcgetattr(0)[2]\n"
+                f"Path({str(probe_out)!r}).write_text(json.dumps({{\n"
+                "    'argv': sys.argv[1:],\n"
+                "    'herdr_agent': os.environ.get('HERDR_AGENT'),\n"
+                "    'sid': os.getsid(0),\n"
+                "    'ppid': os.getppid(),\n"
+                "    'clocal': bool(cflag & termios.CLOCAL),\n"
+                "    'ctty_open': ctty_open,\n"
+                "}), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(0o700)
+            pane_leader_code = (
+                "import fcntl, os, sys, termios\n"
+                "fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
+                "os.execv(sys.argv[1], sys.argv[1:])\n"
+            )
+            master_fd, slave_fd = pty.openpty()
+            try:
+                attrs = termios.tcgetattr(slave_fd)
+                attrs[2] &= ~termios.CLOCAL
+                termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+                launch_env = os.environ.copy()
+                launch_env["HERDR_AGENT"] = "agy"
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-S",
+                        "-c",
+                        pane_leader_code,
+                        sys.executable,
+                        "-I",
+                        "-S",
+                        str(launcher_path),
+                        str(id_path),
+                        str(fake_agy),
+                        "--flag",
+                    ],
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    env=launch_env,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            finally:
+                os.close(slave_fd)
+            try:
+                if proc.wait(timeout=5.0) != 0:
+                    raise AssertionError(f"`agy_launch.py` exited with {proc.returncode}")
+                probe = json.loads(probe_out.read_text(encoding="utf-8"))
+                if probe["argv"] != ["--conversation", expected_uuid, "--flag"]:
+                    raise AssertionError(f"Unexpected `agy_launch.py` argv forwarding: {probe!r}")
+                if sys.platform == "darwin" and (
+                    probe["herdr_agent"] is not None
+                    or not probe["clocal"]
+                    or probe["ctty_open"]
+                    or probe["sid"] == proc.pid
+                ):
+                    raise AssertionError(f"macOS `agy_launch.py` PTY isolation failed: {probe!r}")
+            finally:
+                os.close(master_fd)
     expected_step = ExpectedToolCalls(step="parse_task", tools=frozenset({"submit_task"}))
     sample_calls = StepToolCalls(expected_step, attempt_number=1, tool_errors=[("submit_task", "missing goals")])
     nudge = build_step_retry_prompt(expected_step, sample_calls)
@@ -1382,6 +1468,12 @@ async def verify_submit_and_failure_reporting() -> None:
         if tok_latched is None or tok_latched.cause != "budget" or "520K / 500K tokens" not in tok_latched.reason:
             raise AssertionError(f"Expected `token_budget` to latch `budget` TaskStop, got {tok_latched!r}")
 
+        from fore_rsi.config import AgentConfig
+        from fore_rsi.reporting.task_report import write_task_report
+        from fore_rsi.rsi_workflows.default.agents.experimenter.agent import (
+            ExperimenterAgent,
+        )
+
         wf.exploration = ExplorationSubflow(wf, "w1")
         wf.experiments = ExperimentSubflow(wf, "w1")
 
@@ -1439,20 +1531,106 @@ async def verify_submit_and_failure_reporting() -> None:
             ),
             task_revision_number=1,
         )
-        assert cand_id is not None
+        exp_cand_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="InflightExp",
+                description="Running experiment when budget cap hit",
+                parent_exploration_ids=["0"],
+                status="exploring",
+                code_workspace_path=str(inflight_ws),
+                experiment_spec="Run 300s benchmark",
+            ),
+            task_revision_number=1,
+        )
+        queued_cand_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="QueuedExp",
+                description="Queued experiment when budget cap hit",
+                parent_exploration_ids=["0"],
+                status="queued_for_experiment",
+                code_workspace_path=str(inflight_ws),
+            ),
+            task_revision_number=1,
+        )
+        rejected_cand_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="RejectedDup",
+                description="Duplicate direction rejected before measurement",
+                parent_exploration_ids=["0"],
+                status="rejected",
+                analysis_summary="Duplicate of active sibling.",
+            ),
+            task_revision_number=1,
+        )
+        assert cand_id is not None and exp_cand_id is not None and queued_cand_id is not None and rejected_cand_id is not None
+        exp_wg = wf.experiments.ensure_experimenter_workgroup("budget-exp")
+        budget_exp = ExperimenterAgent(
+            "experimenter-1", exp_wg, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf,
+        )
+        wf.experiments.members = [budget_exp]
+        wf.experiments.resource_units = {"gpu0": "A100"}
+        wf.experiments.queue_exploration_item_for_experiment(exp_cand_id)
+        wf.exploration_pool.update(exp_cand_id, status="experimenting")
+        wf.experiments.assigned_experiments[exp_cand_id] = budget_exp
+        wf.experiments.experiment_leases[exp_cand_id] = ("gpu0",)
+        wf.experiments.track_member_experiment(
+            budget_exp,
+            exp_cand_id,
+            "running",
+            "host=zxcpu1 gpu=0",
+            experiment_commands=["bash run.sh"],
+            estimated_seconds=600,
+        )
         budget_stop_obj = TaskStop("budget", "Task cost budget exhausted ($5.10 / $5.00).", 1)
         wf.task.record_stop(budget_stop_obj)
+        wf.shutting_down = True
+        if not wf.is_resumable_shutdown:
+            raise AssertionError("Expected `is_resumable_shutdown` to be True on budget exhaustion.")
+        await wf.experiments.check_member_experiments(budget_exp, (exp_cand_id,))
         wf.finalize_progress(completed=False, task_stop=budget_stop_obj)
         if (
             wf.exploration_pool.get(cand_id).status != "exploring"
+            or wf.exploration_pool.get(exp_cand_id).status != "experimenting"
+            or exp_cand_id not in wf.experiments.interrupted_runs
             or not inflight_ws.is_dir()
             or wf.report_outcome != budget_stop_obj.reason
         ):
-            raise AssertionError("Budget exhaustion prematurely retired in-flight candidate or deleted checkout.")
+            raise AssertionError(
+                "Budget exhaustion prematurely clobbered in-flight candidate or running experiment: "
+                f"cand={wf.exploration_pool.get(cand_id).status!r}, "
+                f"exp={wf.exploration_pool.get(exp_cand_id).status!r}, "
+                f"ir={list(wf.experiments.interrupted_runs)!r}, "
+                f"stop={wf.task.stop_decision!r}, out={wf.report_outcome!r}"
+            )
+        zh_paused_report = write_task_report(
+            wf.exploration_pool, "测试预算耗尽暂停展示", outcome=wf.report_outcome,
+        ).read_text(encoding="utf-8")
+        if (
+            "探索中（已暂停）" not in zh_paused_report
+            or "实验中（已暂停）" not in zh_paused_report
+            or "已暂停（预计 10m）" not in zh_paused_report
+            or "排队待测（已暂停）" not in zh_paused_report
+            or "已拒绝 | 未测量 |" not in zh_paused_report
+            or "评测运行中" in zh_paused_report
+        ):
+            raise AssertionError(f"Unexpected Chinese paused `report.md` statuses:\n{zh_paused_report}")
+        en_paused_report = write_task_report(
+            wf.exploration_pool, "Verify paused budget report", outcome=wf.report_outcome,
+        ).read_text(encoding="utf-8")
+        if (
+            "exploring (paused)" not in en_paused_report
+            or "experimenting (paused)" not in en_paused_report
+            or "Paused (est. 10m)" not in en_paused_report
+            or "Queued (paused)" not in en_paused_report
+            or "Running (est." in en_paused_report
+        ):
+            raise AssertionError(f"Unexpected English paused `report.md` statuses:\n{en_paused_report}")
         fore_rsi.DefaultWorkflow.finalize_paused_session_stop(wf.session_directory, "Stopped from UI")
         final_stop = read_task_stop(wf.session_directory)
         if (
             wf.exploration_pool.get(cand_id).status != "retired"
+            or wf.exploration_pool.get(exp_cand_id).status != "retired"
+            or wf.exploration_pool.get(queued_cand_id).status != "retired"
             or final_stop is None
             or final_stop.cause != "operator"
         ):

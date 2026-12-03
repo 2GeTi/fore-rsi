@@ -666,10 +666,15 @@ class ExplorationSubflow:
                         else self.next_unconstrained_round()
                     )
         except BaseException:
-            if explorer.current_exploration_item_id is not None and self.workflow.task.should_stop:
+            stop = self.workflow.task.stop_decision
+            if (
+                explorer.current_exploration_item_id is not None
+                and stop is not None
+                and not stop.is_budget_limit
+            ):
                 self.retire_pending_direction(
                     explorer.current_exploration_item_id,
-                    self.workflow.task.stop_reason or "Selection interrupted before a decision.",
+                    stop.reason or "Selection interrupted before a decision.",
                 )
             elif explorer.current_exploration_item_id is not None:
                 self.record_group_stage(
