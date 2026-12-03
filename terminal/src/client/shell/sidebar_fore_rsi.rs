@@ -155,8 +155,7 @@ pub(in crate::client::shell) fn ui_language_is_chinese() -> bool {
 ///
 /// Called by `ClientShellState::handle_mouse` when clicking the sidebar footer language button.
 /// Writes `<config_dir>/ui-language` via a private (`0o600`) sibling staging file in a `0o700`
-/// parent directory, matching `fore_rsi.config.write_ui_language`, and returns whether the newly
-/// persisted preference is Chinese.
+/// parent directory and returns whether the newly persisted preference is Chinese.
 pub(in crate::client::shell) fn toggle_ui_language() -> std::io::Result<bool> {
     use std::io::Write as _;
 

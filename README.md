@@ -190,10 +190,10 @@ In the built-in general workflow, five roles divide the work:
 | Role | Responsibility |
 | --- | --- |
 | Coordinator | Understands task goals and constraints, coordinates budgets and team size during a run, and responds to user input |
-| Explorer | Studies the problem and prior data, proposes and implements candidates, summarizes findings, and records domain knowledge |
+| Explorer | Researches the problem and prior evidence, proposes and implements candidates, and concludes each branch from measured results |
 | Checker | Independently checks proposed ideas, code changes, test plans, and stop conditions against task constraints and evidence |
 | Experimenter | Manages test resources, runs evaluations, confirms cleanup, and reports structured measurements |
-| Watchdog | Periodically checks overall progress and collaboration across effectiveness, efficiency, and cost, nudging teammates when work stalls or drifts and summarizing lessons across branches |
+| Watchdog | Independently critiques cross-branch regressions, blind spots, and process waste, nudges teammates when needed, and curates the session knowledge base |
 
 ### Workflow layer: evolve workflows
 

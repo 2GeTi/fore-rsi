@@ -54,7 +54,7 @@ if TYPE_CHECKING:
     from fore_rsi.workflow_runtimes.run_state import WorkflowState
     from fore_rsi.workflow_runtimes.workgroup import Workgroup, Workgroups
 
-_EXPORTS = {
+LAZY_EXPORTS = {
     "AgentAllocation": "fore_rsi.workflow_runtimes.agent_scheduler:AgentAllocation",
     "AgentConfig": "fore_rsi.config:AgentConfig",
     "AgentHarness": "fore_rsi.config:AgentHarness",
@@ -133,7 +133,7 @@ __all__ = [
 
 def __getattr__(name: str) -> object:
     """Resolve public framework symbols on first access."""
-    target = _EXPORTS.get(name)
+    target = LAZY_EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     value = resolve_name(target)
@@ -142,4 +142,4 @@ def __getattr__(name: str) -> object:
 
 
 def __dir__() -> list[str]:
-    return sorted([*globals(), *_EXPORTS])
+    return sorted([*globals(), *LAZY_EXPORTS])

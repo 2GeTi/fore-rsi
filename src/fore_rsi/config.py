@@ -11,8 +11,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 
-from fore_rsi.utils.paths import write_private_text
-
 if TYPE_CHECKING:
     from tyro.conf import Positional, arg
 
@@ -191,8 +189,3 @@ def read_ui_language(path: Path) -> UiLanguage:
         return "zh" if path.read_bytes().strip() == b"zh" else "en"
     except OSError:
         return "en"
-
-
-def write_ui_language(path: Path, language: UiLanguage) -> None:
-    """Persist the UI language preference atomically."""
-    write_private_text(path, language + "\n")

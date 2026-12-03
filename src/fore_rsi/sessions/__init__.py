@@ -22,7 +22,7 @@ if TYPE_CHECKING:
         unbind_session_storage,
     )
 
-_EXPORTS = {
+LAZY_EXPORTS = {
     "bind_session_storage": "fore_rsi.sessions.manager:bind_session_storage",
     "delete_session": "fore_rsi.sessions.manager:delete_session",
     "find_terminal_session": "fore_rsi.sessions.manager:find_terminal_session",
@@ -57,7 +57,7 @@ __all__ = [
 
 def __getattr__(name: str) -> object:
     """Resolve session lifecycle helpers lazily so lightweight callers avoid CLI/host imports."""
-    target = _EXPORTS.get(name)
+    target = LAZY_EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     value = resolve_name(target)
@@ -66,4 +66,4 @@ def __getattr__(name: str) -> object:
 
 
 def __dir__() -> list[str]:
-    return sorted([*globals(), *_EXPORTS])
+    return sorted([*globals(), *LAZY_EXPORTS])

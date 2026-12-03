@@ -864,12 +864,6 @@ class ExperimentSubflow:
         if hasattr(self.workflow, "exploration"):
             self.workflow.exploration.dispatch_requested.set()
 
-    async def measure_exploration_item(
-        self, member: ExperimenterAgent, exploration_item_id: str,
-    ) -> None:
-        """Start or complete a single `exploration_item_id` on `member`."""
-        await self.measure_exploration_items(member, (exploration_item_id,))
-
     async def measure_exploration_items(
         self, member: ExperimenterAgent, exploration_item_ids: tuple[str, ...],
     ) -> None:

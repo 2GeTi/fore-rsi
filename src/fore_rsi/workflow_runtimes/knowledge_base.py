@@ -178,16 +178,6 @@ class KnowledgeBase:
         """Return `<session>/knowledge_base/<kind>/index.md`."""
         return self.kind_directory(kind) / INDEX_FILENAME
 
-    def builtin_index_paths(self, kind: KnowledgeKind) -> list[Path]:
-        """Return existing built-in `<root>/<kind>/index.md` paths across `self.builtin_roots`."""
-        validate_kind(kind)
-        paths: list[Path] = []
-        for root in self.builtin_roots:
-            candidate = root / kind / INDEX_FILENAME
-            if candidate.is_file():
-                paths.append(candidate)
-        return paths
-
     def active_builtin_index_paths(self, kind: KnowledgeKind) -> list[Path]:
         """Return built-in `<root>/<kind>/index.md` paths that contain at least one entry."""
         validate_kind(kind)
@@ -289,19 +279,6 @@ class KnowledgeBase:
                     seen.add(entry.relative_path)
                     entries.append(entry)
         return entries
-
-    def list_all(self, kind: KnowledgeKind) -> list[KnowledgeEntry]:
-        """Return session entries followed by built-in entries not overridden in this session."""
-        session_entries = self.list_session(kind)
-        seen = {entry.relative_path for entry in session_entries}
-        builtin_entries = [
-            entry for entry in self.list_builtin(kind) if entry.relative_path not in seen
-        ]
-        return [*session_entries, *builtin_entries]
-
-    def has_session_entries(self) -> bool:
-        """Return whether this session has recorded at least one `knowledge` or `meta-knowledge` entry."""
-        return bool(self.list_session(KNOWLEDGE_KIND) or self.list_session(META_KNOWLEDGE_KIND))
 
 
 async def record_knowledge_entry(

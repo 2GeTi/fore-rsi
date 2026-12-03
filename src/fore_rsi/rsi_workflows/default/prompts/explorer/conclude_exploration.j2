@@ -3,48 +3,40 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Conclude item {{ exploration_item.exploration_id }}, **{{ exploration_item.name }}**, against the task in `{{ task_file }}`. Use the working record at `{{ exploration_record_path }}` and leave the workspace at `{{ exploration_item.code_workspace_path }}` unchanged.
+Conclude item {{ exploration_item.exploration_id }}, **{{ exploration_item.name }}**, against `{{ task_file }}` using `{{ exploration_record_path }}` while leaving `{{ exploration_item.code_workspace_path }}` unchanged.
 
 {% if feedback %}
 Checker feedback: {{ feedback }}
-Reconsider your conclusion in light of this feedback. Use the working record for supporting evidence.
+Reconsider your conclusion against the working record.
 {% elif exploration_item.experiment_result %}
 Experiment completed{% if exploration_item.estimated_seconds or exploration_item.experiment_duration_seconds is not none or exploration_item.prior_stage_durations %} ({% if exploration_item.estimated_seconds %}estimated {{ exploration_item.estimated_seconds }}s{% endif %}{% if exploration_item.experiment_duration_seconds is not none %}{% if exploration_item.estimated_seconds %}, {% endif %}actual {{ exploration_item.experiment_duration_seconds }}s{% endif %}{% if exploration_item.prior_stage_durations %}, prior stages {{ exploration_item.prior_stage_durations | tojson }}s{% endif %}){% endif %}.
-Read the experiment result (including executed `experiment_commands`, time estimates, and efficiency notes from the Experimenter) in the working record and the exact values and references in `progress.md` beside it. Compare measured outcomes only on the tested conditions and quality criteria, accounting for failures or uncertainty.
-{% block conclusion_integrity_checks %}{% endblock %}- Separate implementation defects from true mechanism limits: before concluding that a direction is "saturated" or "falsified" after a flat or negative run, check diagnostic counters, actual code-path activation, fallback branches, unintended copies/synchronizations, and remaining gap to theoretical bounds. If a sound mechanism underperformed due to a fixable implementation or integration flaw, fix it in place (`retry_experiment` / `advance_experiment`)—or if moving on, state explicitly that *only this specific implementation failed* rather than declaring the direction itself exhausted.
-Conditions eligible for formal adoption when finalizing this node (`valid` measurements only): {{ exploration_item.adoptable_conditions | tojson }}.
+Read the experiment result in `{{ exploration_record_path }}` and exact metrics in `progress.md` beside it, comparing only tested conditions and accounting for errors or uncertainty.
+{% block conclusion_integrity_checks %}{% endblock %}- Separate implementation bugs from mechanism limits: before calling a direction "saturated" or "falsified", inspect activation counters, fallback branches, unintended copies/syncs, and theoretical headroom. Fix implementation bugs in place (`retry_experiment` / `advance_experiment`), or state explicitly when moving on that only this specific implementation failed.
+Conditions eligible for formal adoption (`valid` measurements only): {{ exploration_item.adoptable_conditions | tojson }}.
 
-Your workgroup persists across many nodes and directions. Each node represents one cohesive exploration goal that can iterate in place across multiple stages before freezing:
+Choose whether to continue inside this node or finalize and move your persistent workgroup to its next node:
 {% if exploration_item.exploration_id == "0" %}
-- You are on root baseline `#0`, whose goal is to establish a **runnable, quantitatively measured baseline** on the unmodified starting codebase.
-- If `#0` failed to launch, hit startup/cache OOM under default flags, or missed valid baseline metrics due to runtime parameters or `experiment_spec` settings while valid CLI/runtime flags on the unedited source can make it run, **stay on `#0`**: set `action` to `"retry_experiment"`, `adopted_conditions` to `[]`, and `publish` to `false` (or `true`), stating the exact runtime/flag fix in `analysis_summary` so `#0` runs again without opening a broken baseline.
-- Finalize `#0` (`publish: true`, plus `start_new_round`, `continue_exploration`, or `finish`) once `#0` has recorded baseline measurements—or only when you have verified that the unedited binary genuinely cannot run the workload under any valid CLI/runtime configuration within the task's hardware limits.
+- Baseline `#0` must establish a runnable, measured baseline on the unmodified starting codebase. If `#0` failed to launch or OOMed under default flags while valid CLI/runtime flags on the unedited source can make it run, keep `#0` open with `action: "retry_experiment"` and `adopted_conditions: []`. Finalize `#0` (`publish: true`) once baseline metrics are recorded or unrunnability is rigorously verified.
 {% else %}
-- **Keep iterating inside this node (`retry_experiment` or `advance_experiment`, with `adopted_conditions: []` and `publish: false`)** whenever this node's own implementation or hypothesis is not yet settled:
-  - Choose `"retry_experiment"` if the run failed to launch, hit a config/flag/memory error, or missed triggering the intended fast path due to a fixable workspace or `experiment_spec` bug.
-  - Choose `"advance_experiment"` when you want another `explore -> experiment` cycle on **this same node**—for example fixing an implementation bottleneck exposed by Stage 1 counters/profiles, tuning tile/batch/threshold parameters, or promoting a major trunk/synthesis from fast screening to full `valid` evaluation.
-- **Finalize this node and move your persistent workgroup to its next node (`start_new_round` or `continue_exploration`)** once this node's goal is cleanly settled:
-  - Set `publish: true` when this checkout delivers a clean, standalone verified improvement worth freezing as an immutable `mature` parent—either with `adopted_conditions` from a `valid` milestone run, OR with `adopted_conditions: []` after a decisive `reference` fast-screen win so a subsequent multi-parent synthesis can combine multiple fast-screened `mature` branches into one full `valid` evaluation! When a new `mature` milestone substantially shifts bottleneck shares or key findings, publish a compact summary note in `{{ shared_directory }}/` for teammates.
-  - Set `publish: false` (`adopted_conditions: []`) for pure diagnostic/helper-script studies or attempts that did not produce a reusable checkout; choose `start_new_round` to pivot your workgroup to a fresh frontier parent or different subsystem/direction, reserving `finish` strictly for when whole-task stop conditions are met or no viable directions remain anywhere in the task.
+- Iterate in place (`adopted_conditions: []`, `publish: false`): use `"retry_experiment"` to fix launch, config, or untriggered-fast-path bugs; use `"advance_experiment"` for another `explore -> experiment` cycle on this node (fixing profiled bottlenecks, tuning parameters, or promoting a major synthesis to full `valid` evaluation).
+- Finalize and advance (`start_new_round` or `continue_exploration`): set `publish: true` when freezing a standalone verified checkout as an immutable `mature` parent—either with `adopted_conditions` from a `valid` run or with `adopted_conditions: []` after a decisive `reference` screen ready for multi-parent synthesis (posting a brief summary in `{{ shared_directory }}/` when hotspot shares shift). Set `publish: false` (`adopted_conditions: []`) for diagnostic-only or regressed workspaces. Reserve `finish` strictly for met whole-task stop conditions or zero remaining viable directions.
 {% endif %}
 {% elif exploration_item.prior_stage_durations %}
-No additional experiment was run on the latest stage after {{ exploration_item.prior_stage_durations | length }} completed exploratory stage(s) (`{{ exploration_item.prior_stage_durations | tojson }}`s). Summarize the cumulative findings from `{{ exploration_record_path }}` without claiming `adopted_conditions`.
+No experiment ran on the latest stage after {{ exploration_item.prior_stage_durations | length }} completed stage(s) (`{{ exploration_item.prior_stage_durations | tojson }}`s). Summarize cumulative findings from `{{ exploration_record_path }}` without claiming `adopted_conditions`.
 {% else %}
-No experiment was run for this item. Read the working record and the Checker's review to summarize what the research or implementation delivered, what the evidence supports, and what remains unknown. Do not claim measurements or `adopted_conditions`.
+No experiment ran for this item. Summarize what the research or implementation delivered and what remains unknown from `{{ exploration_record_path }}` without claiming measurements or `adopted_conditions`.
 {% endif %}
 
 {% if comparison_catalog %}
-Target comparison keys and resolved `#0` baselines: {{ comparison_catalog | tojson }}
-
+Target comparison keys & `#0` baselines: {{ comparison_catalog | tojson }}
 {% endif %}
 Write a JSON object in `{{ submission_path }}` with:
-
 - `exploration_id`: `{{ exploration_item.exploration_id | tojson }}`.
-- `analysis_summary`: one or two plain-language sentences written for a human reader stating what happened, the key measured gain/regression or root cause (explicitly distinguishing implementation bugs from fundamental mechanism limits), and the next decision—without stuffing source line numbers or internal flag dumps into the summary (put detailed diagnostics in `record`).
-- `adopted_conditions`: measured conditions backed by `valid` measurements that you formally adopt when finalizing this node, or `[]` when iterating in place (`retry_experiment` / `advance_experiment`), publishing a `reference`-screened `mature` branch for later synthesis, or adopting none.
-- `publish`: `true` to freeze a complete, standalone repository checkout as an immutable `mature` parent when finalizing (`true` is required when finalizing `#0`, allowed with `adopted_conditions: []` for verified `reference`-screened checkouts ready for multi-parent synthesis, must be `false` on candidate `advance_experiment` / `retry_experiment`, and must be `false` for empty or helper-script-only diagnostic workspaces and regressed attempts).
-- `action`: {% if exploration_item.experiment_result %}`retry_experiment` to fix launch/config/fast-path bugs and re-measure this node in place, `advance_experiment` to archive this stage and run another `explore -> experiment` iteration on this same node, {% endif %}`continue_exploration` to finalize this node and open a child node for a distinct follow-on mechanism, `start_new_round` to finalize this node and move your workgroup to a fresh direction or multi-parent synthesis from `mature` frontier parents, or `finish` only when whole-task stop conditions are met or no viable directions remain.
+- `analysis_summary`: 1–2 plain-language sentences stating the outcome, measured gain/regression or root cause (distinguishing implementation flaws from mechanism limits), and next step—keeping line numbers and flag dumps in `record`.
+- `adopted_conditions`: `valid`-measured conditions formally adopted on finalization, or `[]`.
+- `publish`: `true` only when finalizing `#0` or a complete, verified standalone repository checkout (`valid` or `reference`-screened `mature` parent); `false` on `retry_experiment` / `advance_experiment`, diagnostic-only checkouts, or regressions.
+- `action`: {% if exploration_item.experiment_result %}`retry_experiment`, `advance_experiment`, {% endif %}`continue_exploration`, `start_new_round`, or `finish`.
 
-Record clear quantitative evidence and root-cause diagnostics in `record` so the objective Watchdog can synthesize cross-branch `knowledge/` entries. `Watchdog` is the primary curator of `{{ knowledge_base.directory }}`, though you may optionally write and index a standalone entry at `{{ knowledge_base.kind_directory("knowledge") }}/<category>/<slug>.md` with `record_knowledge_entry(kind="knowledge", entry_path="<category>/<slug>.md", summary=...)` (following `{{ knowledge_base.template_path("knowledge") }}` or Chinese `{{ knowledge_base.template_path("knowledge", language="zh") }}`) when a major verified finding warrants immediate sharing before the next Watchdog review—never marking a mechanism "saturated" or "falsified" due to an unfixed implementation bug.
+Record clear quantitative diagnostics in `record` for cross-branch synthesis. `Watchdog` is primary curator of `{{ knowledge_base.directory }}`, though you may optionally index a standalone verified finding via `record_knowledge_entry` (`{{ knowledge_base.template_path("knowledge") }}` or `{{ knowledge_base.template_path("knowledge", language="zh") }}`) when immediate sharing is warranted.
 
-Call `{{ tool }}` without arguments. If rejected, correct the same file and resubmit.
+Call `{{ tool }}` without arguments. If rejected, fix the file and resubmit.

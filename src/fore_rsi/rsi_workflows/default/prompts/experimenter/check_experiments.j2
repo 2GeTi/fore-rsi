@@ -6,35 +6,22 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 Check your background experiment(s) now due for inspection.
 
 Task: `{{ task_file }}`
-Your leased resources: {{ your_resources | tojson }}
-Shared free pool: {{ free_units | tojson }}
-Active team leases: {{ allocations | tojson }}
-Due or exited experiments to settle or refresh in this turn:
+Your leased resources: {{ your_resources | tojson }} | Shared free pool: {{ free_units | tojson }} | Active team leases: {{ allocations | tojson }}
+Due or exited experiments:
 {% for run in due_runs %}
 - Item {{ run.exploration_id }} ({{ run.name }}{% if run.estimated_seconds %}, est. {{ run.estimated_seconds }}s{% endif %}): leased={{ run.units | tojson }}, elapsed {{ run.elapsed_seconds }}s, {% if run.pid is not none %}PID {{ run.pid }} ({% if run.pid_running %}still running{% else %}exited{% endif %}){% else %}no local PID{% endif %}, note={{ run.note | tojson }}, workspace=`{{ run.code_workspace_path }}`, artifacts=`{{ run.artifacts_directory }}`, record=`{{ run.exploration_record_path }}`, report=`{{ run.report_path }}`
 {% endfor %}
-{% if other_active_runs %}
-Other background experiments currently running on your session: {{ other_active_runs | tojson }}
+{% if other_active_runs %}Other active runs on your session: {{ other_active_runs | tojson }}
+{% endif %}{% if peer_active_experiments %}Peer Experimenters' active runs: {{ peer_active_experiments | tojson }}
+{% endif %}{% if queued_experiments %}Queued items waiting: {{ queued_experiments | tojson }}
+{% endif %}{% if comparison_catalog %}Target comparison keys & `#0` baselines: {{ comparison_catalog | tojson }}
+{% endif %}{% if knowledge_base.active_session_index_path("knowledge") or knowledge_base.active_session_index_path("meta-knowledge") %}Session knowledge indexes: {% if knowledge_base.active_session_index_path("knowledge") %}`{{ knowledge_base.active_session_index_path("knowledge") }}`{% endif %}{% if knowledge_base.active_session_index_path("knowledge") and knowledge_base.active_session_index_path("meta-knowledge") %}, {% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}`{{ knowledge_base.active_session_index_path("meta-knowledge") }}`{% endif %}
 {% endif %}
-{% if peer_active_experiments %}
-Peer Experimenters' active or launching runs across the team: {{ peer_active_experiments | tojson }}
-{% endif %}
-{% if queued_experiments %}
-Items currently waiting in the experiment queue: {{ queued_experiments | tojson }}
-{% endif %}
-{% if comparison_catalog %}
-Target comparison keys and `#0` baselines: {{ comparison_catalog | tojson }}
-{% endif %}
-{% if knowledge_base.active_session_index_path("knowledge") or knowledge_base.active_session_index_path("meta-knowledge") %}
-Session knowledge indexes: {% if knowledge_base.active_session_index_path("knowledge") %}`{{ knowledge_base.active_session_index_path("knowledge") }}`{% endif %}{% if knowledge_base.active_session_index_path("knowledge") and knowledge_base.active_session_index_path("meta-knowledge") %}, {% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}`{{ knowledge_base.active_session_index_path("meta-knowledge") }}`{% endif %}
-{% endif %}
-
-Inspect the live process/job state and log or artifact files for every due item listed above (call `list_experiments` anytime to re-check session state). Keep other active runs and shared services undisturbed, and do not re-launch commands that are still executing or already completed.
+Inspect live process/job state and log/artifact files for each due item (call `list_experiments` anytime). Leave other active runs and shared services undisturbed, and never re-launch commands that are still running or already finished.
 {% block domain_status_checks %}{% endblock %}
 For each due item:
-
-1. If the run completed, failed, stalled irrecoverably, or (on an exploratory check) already failed correctness or missed viability on an early step: stop any remaining processes or services started solely for that item, remove transient scratch/staging copies not needed as evidence or a shared baseline, verify raw output against the task's evaluation criteria and comparison keys, write its JSON report (`exploration_id`, `experiment_commands`, `estimated_seconds`, `report` including wall-clock phase breakdown and turnaround-efficiency notes, `experiment_summary`, `resources_released`, `measurements`, and optional `parents`) at its `report` path, and call `{{ tool }}(exploration_id=...)`. Update `{{ runbook_path }}` (or add a note in `{{ shared_directory }}/`) whenever you discover a reusable evaluation speedup, and optionally call `record_knowledge_entry` if a portable measurement finding warrants immediate sharing (`Watchdog` curates `{{ knowledge_base.directory }}` across branches). Set `resources_released` to `true` once that item's own processes and leased units are clear for reuse—its lease returns automatically to the shared free pool while your other tracked background runs keep their own leases.
-2. If an earlier step in a multi-condition run finished cleanly and the next condition is ready (reusing the warm process/service when valid): adjust leased units with `set_experiment_resources(resource_ids=..., exploration_id=..., reason=...)` if needed, launch the next step in the background with isolated bindings and logs, then call `{{ track_tool }}(exploration_id=..., state="running", experiment_commands=..., estimated_seconds=..., note=..., pid=...)` (pass the local wrapper `pid` and omit `check_after_seconds` so OS exit wakes you within `2s` without mid-run polling churn, or set `pid=0` with `check_after_seconds` if no local PID applies).
-3. If the run is still healthy and making progress: call `{{ track_tool }}(exploration_id=..., state="running", note=..., pid=...)` with an updated one-line progress note from its logs (omit `check_after_seconds` when `pid` is alive so OS exit wakes you automatically, or set `check_after_seconds` in 5-1800s only when `pid=0` / explicit mid-run inspection is needed). If queued items are waiting and your active background runs leave safe non-interfering headroom on your already-leased units, call `set_experiment_capacity(accept_additional=true, reason=...)` (or `accept_additional=false` if saturated).
+1. Completed, failed, stalled irrecoverably, or failed an early exploratory viability/correctness check: stop processes started solely for that item, clean transient scratch staging, verify raw output against comparison keys, write `experiment_report.json` (`exploration_id`, `experiment_commands`, `estimated_seconds`, `report` with wall-clock phase breakdown, `experiment_summary`, `resources_released: true` once clean, `measurements`, and optional `parents`) at its `report` path, and call `{{ tool }}(exploration_id=...)`. Update `{{ runbook_path }}` (or `{{ shared_directory }}/`) with reusable speedups, and optionally call `record_knowledge_entry` for standout portable measurement findings (`Watchdog` curates `{{ knowledge_base.directory }}`).
+2. Multi-condition run ready for its next condition (reusing the warm service when valid): adjust leased units via `set_experiment_resources` if needed, launch the next step in the background, and call `{{ track_tool }}(exploration_id=..., state="running", experiment_commands=..., estimated_seconds=..., note=..., pid=...)` (omitting `check_after_seconds` when `pid` is set).
+3. Still healthy and progressing: call `{{ track_tool }}(exploration_id=..., state="running", note=..., pid=...)` with an updated one-line log note (omitting `check_after_seconds` while `pid` is alive, or setting `5..1800s` only when `pid=0`), and update `set_experiment_capacity(accept_additional=true|false, reason=...)` if headroom changed.
 
 Account for every due item before ending your turn.

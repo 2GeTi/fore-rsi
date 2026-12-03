@@ -88,13 +88,6 @@ type ExplorationStepResult = (
 )
 
 
-def workgroup_sort_key(workgroup_name: str) -> tuple[int, int | str]:
-    """Order `workgroup-1..N` numerically ahead of custom workgroup names."""
-    if match := re.fullmatch(r"workgroup-(\d+)", workgroup_name):
-        return (0, int(match[1]))
-    return (1, workgroup_name)
-
-
 class ExplorationSubflow:
     """Own baseline `Explorer`/`Checker` snapshots, persistent resident workgroups, and round queues.
 
@@ -2019,3 +2012,10 @@ class ExplorationSubflow:
         }
         quota = scheduler.max_concurrent_workgroups(self.workflow.exploration_roles)
         self.workflow.exploration_pool.set_explorer_slots(len(explorers & checkers), quota)
+
+
+def workgroup_sort_key(workgroup_name: str) -> tuple[int, int | str]:
+    """Order `workgroup-1..N` numerically ahead of custom workgroup names."""
+    if match := re.fullmatch(r"workgroup-(\d+)", workgroup_name):
+        return (0, int(match[1]))
+    return (1, workgroup_name)

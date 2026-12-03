@@ -305,7 +305,7 @@ class ProgressDetails(Vertical):
                 )
             return
 
-        # Mode 1c: Session-wide `Message space` (`<session>/shared/` + legacy doc fallback).
+        # Mode 1c: Session-wide `Message space` (`<session>/shared/`).
         if self.tab == "shared-tab":
             expanded_sigs = tuple(
                 (entry.key, self.file_cache.get(entry.path, (0, 0))[0])

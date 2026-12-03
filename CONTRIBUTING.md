@@ -25,7 +25,7 @@ Edits to Python modules under `src/fore_rsi/` take effect immediately on `fore-r
 | `src/fore_rsi/rsi_workflows/` | Workflow resolution (`fore_rsi.workflows` entry points and `module:ClassName` targets) and the built-in `default` (`DefaultWorkflow`, prompts, and built-in `knowledge_base/`) and `inference` (`InferenceWorkflow`, prompts, and inference playbooks) workflows. See [docs/workflows.md](docs/workflows.md) for the architecture and extension API. |
 | `src/fore_rsi/agent_runtimes/` | Native agent CLI adapters (`pi`, `codex`, `claude_code`, `antigravity`), installation and authentication checks, and the loopback MCP tool host ([tool_mcp.py](src/fore_rsi/agent_runtimes/tool_mcp.py), `tool_stdio.py`). |
 | `src/fore_rsi/reporting/` | Live `report.md` generation, baseline comparison tables, and Matplotlib progress charts. |
-| `src/fore_rsi/ui/tui/` | Terminal workspace orchestration and the Textual `Work progress` lineage and Watchdog viewer. |
+| `src/fore_rsi/ui/tui/` | Terminal workspace orchestration and the Textual `Work progress` viewer (lineage, agent team, overview, cost, message space, and knowledge tabs). |
 | `terminal/` | Built-in Rust terminal multiplexer and workspace server (`terminal/vendor/` contains vendored upstream crates and patches). |
 | `docs/`, `tasks/` | User and developer guides (`guide`, `cli`, `workflows`, `code-style`, `ci-cd`) and maintained task examples. |
 

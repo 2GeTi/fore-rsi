@@ -198,77 +198,6 @@ class AgentQuotaExhaustedError(AgentTurnError):
         self.agent = agent
 
 
-def classify_turn_error(
-    agent_label: str,
-    error: BaseException,
-    *,
-    model_verified: bool = False,
-) -> tuple[AgentTurnError, float]:
-    """Classify a native runtime failure into `(typed_error, base_backoff_seconds)`.
-
-    Error taxonomy:
-      1. `AgentQuotaExhaustedError` (`0.0s`): billing/credits/plan capacity or auth (`401`/`402`),
-         excluding per-minute/per-second burst rate limits.
-      2. `AgentNonRetryableTurnError` (`0.0s`): operator cancellation, interactive prompt block,
-         context/token-budget overflow, safety/recitation stop, missing conversation/thread ID,
-         or explicit invalid/unknown model error before `model_verified` is established.
-      3. `AgentTransientTurnError` (`5.0s` base): upstream `404 Requested entity was not found`,
-         `408`/`429`/`500`/`502`/`503`/`504`/`529`, overload, or burst `RESOURCE_EXHAUSTED`.
-      4. `AgentTransientTurnError` (`2.0s` base): local socket, IPC, or stream transport glitches.
-    """
-    if isinstance(error, AgentQuotaExhaustedError):
-        return error, 0.0
-    if isinstance(error, AgentNonRetryableTurnError):
-        return error, 0.0
-    detail = str(error).strip() or type(error).__name__
-    is_quota_phrase = bool(QUOTA_EXHAUSTED_RE.search(detail)) or (
-        bool(GENERIC_QUOTA_EXCEEDED_RE.search(detail))
-        and not bool(BURST_RATE_LIMIT_RE.search(detail))
-    )
-    if is_quota_phrase:
-        return (
-            AgentQuotaExhaustedError(f"Model quota or billing limit reached on {agent_label}: {detail}"),
-            0.0,
-        )
-    if AUTH_EXPIRED_RE.search(detail):
-        return (
-            AgentQuotaExhaustedError(f"Authentication expired or rejected on {agent_label}: {detail}"),
-            0.0,
-        )
-    if NON_RETRYABLE_TURN_RE.search(detail) or (
-        not model_verified and INVALID_MODEL_RE.search(detail)
-    ):
-        return AgentNonRetryableTurnError(f"{agent_label} turn aborted: {detail}"), 0.0
-    base_delay = 5.0 if UPSTREAM_TRANSIENT_RE.search(detail) else 2.0
-    return AgentTransientTurnError(f"{agent_label} turn interrupted: {detail}"), base_delay
-
-
-def first_recoverable_fault(error: BaseException) -> AgentTurnError | None:
-    """Return the first `AgentTurnError` leaf inside `error` or `BaseExceptionGroup`."""
-    if isinstance(error, AgentTurnError):
-        return error
-    if isinstance(error, BaseExceptionGroup):
-        for child in error.exceptions:
-            if (found := first_recoverable_fault(child)) is not None:
-                return found
-    return None
-
-
-def extract_quota_errors(error: BaseException) -> list[AgentQuotaExhaustedError]:
-    """Return leaf `AgentQuotaExhaustedError`s when `error` consists solely of quota faults."""
-    if isinstance(error, AgentQuotaExhaustedError):
-        return [error]
-    if isinstance(error, BaseExceptionGroup):
-        collected: list[AgentQuotaExhaustedError] = []
-        for child in error.exceptions:
-            nested = extract_quota_errors(child)
-            if not nested:
-                return []
-            collected.extend(nested)
-        return collected
-    return []
-
-
 @dataclass
 class StepToolCalls:
     """Track accepted tool calls and `ToolError` rejections during one attempt of a workflow step."""
@@ -930,6 +859,77 @@ class BaseAgent:
             total_elapsed=total_elapsed,
             errors=errors,
         )
+
+
+def classify_turn_error(
+    agent_label: str,
+    error: BaseException,
+    *,
+    model_verified: bool = False,
+) -> tuple[AgentTurnError, float]:
+    """Classify a native runtime failure into `(typed_error, base_backoff_seconds)`.
+
+    Error taxonomy:
+      1. `AgentQuotaExhaustedError` (`0.0s`): billing/credits/plan capacity or auth (`401`/`402`),
+         excluding per-minute/per-second burst rate limits.
+      2. `AgentNonRetryableTurnError` (`0.0s`): operator cancellation, interactive prompt block,
+         context/token-budget overflow, safety/recitation stop, missing conversation/thread ID,
+         or explicit invalid/unknown model error before `model_verified` is established.
+      3. `AgentTransientTurnError` (`5.0s` base): upstream `404 Requested entity was not found`,
+         `408`/`429`/`500`/`502`/`503`/`504`/`529`, overload, or burst `RESOURCE_EXHAUSTED`.
+      4. `AgentTransientTurnError` (`2.0s` base): local socket, IPC, or stream transport glitches.
+    """
+    if isinstance(error, AgentQuotaExhaustedError):
+        return error, 0.0
+    if isinstance(error, AgentNonRetryableTurnError):
+        return error, 0.0
+    detail = str(error).strip() or type(error).__name__
+    is_quota_phrase = bool(QUOTA_EXHAUSTED_RE.search(detail)) or (
+        bool(GENERIC_QUOTA_EXCEEDED_RE.search(detail))
+        and not bool(BURST_RATE_LIMIT_RE.search(detail))
+    )
+    if is_quota_phrase:
+        return (
+            AgentQuotaExhaustedError(f"Model quota or billing limit reached on {agent_label}: {detail}"),
+            0.0,
+        )
+    if AUTH_EXPIRED_RE.search(detail):
+        return (
+            AgentQuotaExhaustedError(f"Authentication expired or rejected on {agent_label}: {detail}"),
+            0.0,
+        )
+    if NON_RETRYABLE_TURN_RE.search(detail) or (
+        not model_verified and INVALID_MODEL_RE.search(detail)
+    ):
+        return AgentNonRetryableTurnError(f"{agent_label} turn aborted: {detail}"), 0.0
+    base_delay = 5.0 if UPSTREAM_TRANSIENT_RE.search(detail) else 2.0
+    return AgentTransientTurnError(f"{agent_label} turn interrupted: {detail}"), base_delay
+
+
+def first_recoverable_fault(error: BaseException) -> AgentTurnError | None:
+    """Return the first `AgentTurnError` leaf inside `error` or `BaseExceptionGroup`."""
+    if isinstance(error, AgentTurnError):
+        return error
+    if isinstance(error, BaseExceptionGroup):
+        for child in error.exceptions:
+            if (found := first_recoverable_fault(child)) is not None:
+                return found
+    return None
+
+
+def extract_quota_errors(error: BaseException) -> list[AgentQuotaExhaustedError]:
+    """Return leaf `AgentQuotaExhaustedError`s when `error` consists solely of quota faults."""
+    if isinstance(error, AgentQuotaExhaustedError):
+        return [error]
+    if isinstance(error, BaseExceptionGroup):
+        collected: list[AgentQuotaExhaustedError] = []
+        for child in error.exceptions:
+            nested = extract_quota_errors(child)
+            if not nested:
+                return []
+            collected.extend(nested)
+        return collected
+    return []
 
 
 def build_step_retry_prompt(
