@@ -35,6 +35,7 @@ from fore_rsi.workflow_runtimes.knowledge_base import (
     KnowledgeBase,
     KnowledgeEntry,
 )
+from fore_rsi.workflow_runtimes.task import TaskBudgets, read_task_budgets
 from fore_rsi.workflow_runtimes.watchdog_reports import WatchdogReports
 
 from . import (
@@ -152,7 +153,10 @@ def write_task_report(
         )
         condition_tables = build_condition_tables(comparisons, explorations)
         efficiency_cost = build_efficiency_cost_context(
-            usage, is_zh=is_zh, explorations=explorations
+            usage,
+            is_zh=is_zh,
+            explorations=explorations,
+            budgets=read_task_budgets(directory),
         )
         knowledge_base = KnowledgeBase(directory)
         knowledge_entries = format_knowledge_report_entries(
@@ -339,13 +343,17 @@ def build_efficiency_cost_context(
     *,
     is_zh: bool,
     explorations: Sequence[dict[str, object]] = (),
+    budgets: TaskBudgets | None = None,
 ) -> dict[str, object] | None:
     """Format localized runtime, experiment compute, and LLM token/cost rows for `report.md`."""
     if usage.is_empty:
         return None
+    resolved_budgets = budgets or TaskBudgets()
     bullets: list[str] = []
     if usage.active_seconds and usage.active_seconds >= 1.0:
         dur = format_seconds(round(usage.active_seconds))
+        if resolved_budgets.time_budget is not None:
+            dur = f"{dur} / {format_seconds(round(resolved_budgets.time_budget))}"
         bullets.append(f"活跃运行时长：{dur}" if is_zh else f"Active runtime: {dur}")
     if usage.experiment_seconds > 0:
         wall = format_seconds(usage.experiment_seconds)
@@ -364,9 +372,12 @@ def build_efficiency_cost_context(
     tot = usage.total
     if tot.total_tokens > 0:
         hit = f"{tot.cache_hit_rate * 100:.0f}%" if tot.cache_hit_rate is not None else "0%"
+        tok_str = format_token_count(tot.total_tokens)
+        if resolved_budgets.token_budget is not None:
+            tok_str = f"{tok_str} / {format_token_count(resolved_budgets.token_budget)}"
         if is_zh:
             bullets.append(
-                f"LLM Token 用量：{format_token_count(tot.total_tokens)}（{tot.turns} 次调用 · "
+                f"LLM Token 用量：{tok_str}（{tot.turns} 次调用 · "
                 f"未缓存输入 {format_token_count(tot.input_tokens)}、缓存命中 {format_token_count(tot.cache_read_tokens)}"
                 + (
                     f"、缓存写入 {format_token_count(tot.cache_write_tokens)}"
@@ -377,7 +388,7 @@ def build_efficiency_cost_context(
             )
         else:
             bullets.append(
-                f"LLM token usage: {format_token_count(tot.total_tokens)} ({tot.turns} calls · "
+                f"LLM token usage: {tok_str} ({tot.turns} calls · "
                 f"{format_token_count(tot.input_tokens)} uncached input, "
                 f"{format_token_count(tot.cache_read_tokens)} cache read"
                 + (
@@ -393,6 +404,8 @@ def build_efficiency_cost_context(
                 if tot.has_cost
                 else ("未配置单价" if is_zh else "unpriced")
             )
+            if tot.has_cost and resolved_budgets.cost_budget is not None:
+                cost_str = f"{cost_str} / {format_usd(resolved_budgets.cost_budget)}"
             if usage.unpriced_models:
                 models_note = ", ".join(usage.unpriced_models)
                 bullets.append(

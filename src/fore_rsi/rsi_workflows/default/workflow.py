@@ -270,6 +270,8 @@ class DefaultWorkflow(BaseWorkflow):
             self.shutting_down = True
             self.task.close_submissions()
             task_stop = None if completed or not self.was_activated else self.task.stop_decision
+            if task_stop is not None and not self.stop_reason:
+                self.stop_reason = task_stop.reason
             for worker in workers:
                 if not worker.done() and not worker.cancelling():
                     worker.cancel()
@@ -344,6 +346,7 @@ class DefaultWorkflow(BaseWorkflow):
             self.force_search_slots = True
         self.operator_pause_reason = None
         self.stop_reason = None
+        self.can_clear_task_stop = False
         self.ensure_subflows_restored()
         if force_search_slots:
             self.exploration.clear_idle_search_states()
@@ -892,6 +895,15 @@ class DefaultWorkflow(BaseWorkflow):
                 self.operator_pause_reason
                 or "Workflow paused before exploration finished. Run `fore-rsi resume` to continue."
             )
+            return
+
+        if task_stop.is_budget_limit:
+            # Time/token/cost budget reached: latch `stop.json` and publish the budget outcome in
+            # `report.md`, while preserving in-flight workgroups, checkouts, and experiment leases
+            # on disk so raising the budget on `fore-rsi resume` continues without losing active
+            # work (and clicking `Terminate` can still finalize and reclaim branches later).
+            self.save_checkpoint()
+            self.report_outcome = task_stop.reason
             return
 
         reason = task_stop.reason

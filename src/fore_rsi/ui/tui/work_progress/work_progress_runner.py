@@ -33,10 +33,13 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
     session_dir = get_workflow_session_directory(session_name)
     workflow = WorkflowRunner.read_workflow_session(session_dir)
     state = str(workflow.get("state")) if workflow is not None else ""
-    has_task_stop = read_task_stop(session_dir) is not None
+    task_stop = read_task_stop(session_dir)
+    has_task_stop = task_stop is not None
     can_resume = state in RESUMABLE_STATES
     can_pause = state == "running" and not has_task_stop
-    can_finish = not has_task_stop and state in {"running", "stopped", "failed", "interrupted"}
+    can_finish = (
+        task_stop is None or task_stop.is_budget_limit
+    ) and state in {"running", "stopped", "failed", "interrupted"}
     pane = await ensure_terminal_pane(
         session_name,
         key=Config.WORK_PROGRESS_PANE_KEY,

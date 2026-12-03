@@ -12,6 +12,7 @@ budget cap, or Checker-confirmed stop condition via `wait_for_stop()`.
 
 import asyncio
 import json
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import monotonic
@@ -126,6 +127,24 @@ class TaskRevision:
 
 
 @dataclass(frozen=True)
+class TaskBudgets:
+    """Declared whole-task time, token, and USD cost caps projected for read-only viewers/reports."""
+
+    time_budget: float | None = None
+    token_budget: int | None = None
+    cost_budget: float | None = None
+
+    @property
+    def has_any(self) -> bool:
+        """Return whether at least one whole-task budget cap is configured."""
+        return (
+            self.time_budget is not None
+            or self.token_budget is not None
+            or self.cost_budget is not None
+        )
+
+
+@dataclass(frozen=True)
 class TaskStop:
     """Latched task-wide stop decision (`deadline`, `budget`, `condition`, or `operator`) persisted to `stop.json`."""
 
@@ -133,6 +152,11 @@ class TaskStop:
     reason: str
     revision_number: int
     evidence: str | None = None
+
+    @property
+    def is_budget_limit(self) -> bool:
+        """Return whether this stop represents a resumable time, token, or cost budget cap."""
+        return self.cause in ("deadline", "budget")
 
 
 class Task:
@@ -273,11 +297,11 @@ class Task:
         return True
 
     def record_operator_stop(self, reason: str) -> TaskStop:
-        """Latch an explicit user-requested whole-task stop routed via the Coordinator."""
+        """Latch an explicit user-requested whole-task stop routed via the Coordinator or UI `Terminate`."""
         cleaned = reason.strip()
         if not cleaned:
             raise ValueError("A non-empty stop reason is required.")
-        if self.recorded_stop is not None:
+        if self.recorded_stop is not None and not self.recorded_stop.is_budget_limit:
             return self.recorded_stop
         revision_number = self.current_task.revision_number if self.current_task is not None else 0
         stop = TaskStop("operator", f"Stopped by user request: {cleaned}", revision_number)
@@ -469,6 +493,49 @@ def format_usd_bound(amount: float) -> str:
         if rounded >= amount:
             return f"{rounded:.{decimals}f}"
     return f"{amount:.6g}"
+
+
+def parse_task_budgets(payload: Mapping[str, object]) -> TaskBudgets:
+    """Extract `TaskBudgets` from a raw `revision_<N>.json` dictionary without full validation."""
+    raw_constraints = payload.get("constraints")
+    constraints = raw_constraints if isinstance(raw_constraints, Mapping) else {}
+    raw_time = constraints.get("time_budget")
+    raw_tokens = constraints.get("token_budget")
+    raw_cost = constraints.get("cost_budget")
+    return TaskBudgets(
+        time_budget=(
+            float(raw_time)
+            if isinstance(raw_time, (int, float)) and not isinstance(raw_time, bool) and raw_time > 0
+            else None
+        ),
+        token_budget=(
+            int(raw_tokens)
+            if isinstance(raw_tokens, int) and not isinstance(raw_tokens, bool) and raw_tokens > 0
+            else None
+        ),
+        cost_budget=(
+            float(raw_cost)
+            if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and raw_cost > 0
+            else None
+        ),
+    )
+
+
+def read_task_budgets(session_directory: Path) -> TaskBudgets:
+    """Read `TaskBudgets` from the latest `<session>/runtime/task/revision_<N>.json`, if present."""
+    task_dir = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
+    revision_number = 1
+    latest: Path | None = None
+    while (candidate := task_dir / f"revision_{revision_number}.json").is_file():
+        latest = candidate
+        revision_number += 1
+    if latest is None:
+        return TaskBudgets()
+    try:
+        payload = json.loads(latest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return TaskBudgets()
+    return parse_task_budgets(payload) if isinstance(payload, Mapping) else TaskBudgets()
 
 
 def read_task_stop(session_directory: Path) -> TaskStop | None:

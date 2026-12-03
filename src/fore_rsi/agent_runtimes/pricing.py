@@ -33,11 +33,18 @@ __all__ = [
     "int_field",
     "load_pi_catalog_pricing",
     "load_pricing_overrides",
+    "pricing_slug_candidates",
     "resolve_model_pricing",
 ]
 
 EFFORT_SUFFIX_RE = re.compile(r"-(?:xhigh|high|medium|low|minimal|max)$")
 JSON_COMMENT_OR_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/')
+SHORTHAND_MODEL_ALIASES: dict[str, str] = {
+    "opus": "claude-opus-4-6",
+    "opusplan": "claude-opus-4-6",
+    "sonnet": "claude-sonnet-4",
+    "haiku": "claude-haiku-4-5",
+}
 
 PRICING_FILE_CACHE: dict[Path, tuple[int, dict[str, ModelPricing]]] = {}
 PI_CATALOG_CACHE: dict[Path, tuple[int, dict[str, ModelPricing]]] = {}
@@ -282,12 +289,17 @@ def parse_pricing_entry(entry: Mapping[str, object]) -> ModelPricing | None:
 
 
 def pricing_slug_candidates(model: str) -> tuple[str, ...]:
-    """Return normalized slug candidates for `model`, with and without effort suffixes (`-high`)."""
+    """Return normalized slug candidates for `model`, including effort-stripped and CLI aliases."""
     base = normalize_model_slug(model)
     if not base:
         return ()
     stripped = EFFORT_SUFFIX_RE.sub("", base)
-    return (base, stripped) if stripped and stripped != base else (base,)
+    ordered: list[str] = [base]
+    if stripped and stripped != base:
+        ordered.append(stripped)
+    if alias := SHORTHAND_MODEL_ALIASES.get(stripped or base):
+        ordered.append(alias)
+    return tuple(dict.fromkeys(ordered))
 
 
 def int_field(mapping: Mapping[str, object], key: str, default: int = 0) -> int:

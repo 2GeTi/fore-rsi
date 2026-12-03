@@ -602,9 +602,33 @@ async def verify_submit_and_failure_reporting() -> None:
         # Verify legacy revision compatibility, unpriced-model `cost_budget` guard, and `budget` stop/resume.
         from mcp.server.mcpserver.exceptions import ToolError
 
-        from fore_rsi.rsi_workflows.default.agents.coordinator.tools import submit_task
+        from fore_rsi.agent_runtimes.pricing import resolve_model_pricing
+        from fore_rsi.rsi_workflows.default.agents.coordinator.tools import (
+            find_unpriced_budget_models,
+            submit_task,
+        )
+        from fore_rsi.rsi_workflows.default.subflows.experiment_subflow import (
+            ExperimentSubflow,
+        )
+        from fore_rsi.rsi_workflows.default.subflows.exploration_subflow import (
+            ExplorationSubflow,
+        )
         from fore_rsi.workflow_runtimes.agent_scheduler import AgentAllocation
-        from fore_rsi.workflow_runtimes.task import Task, read_task_stop
+        from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem
+        from fore_rsi.workflow_runtimes.task import Task, TaskStop, read_task_stop
+
+        for shorthand_alias in ("opus", "opusplan", "opus[1m]", "sonnet", "haiku"):
+            if resolve_model_pricing(shorthand_alias) is None:
+                raise AssertionError(f"Expected built-in pricing support for CLI alias {shorthand_alias!r}.")
+        if find_unpriced_budget_models(
+            wf,
+            {
+                "Explorer": [AgentAllocation(harness="claude", model="opus", effort="high", quota=1)],
+                "Checker": [AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)],
+            },
+            wf.collect_usage(),
+        ):
+            raise AssertionError("Expected `opus` and `gpt-5.4` to pass `cost_budget` pricing validation.")
 
         legacy_json = json.loads(wf.task.current_revision_file.read_text(encoding="utf-8"))
         legacy_json["constraints"].pop("token_budget", None)
@@ -711,6 +735,40 @@ async def verify_submit_and_failure_reporting() -> None:
         tok_latched = budget_task.record_usage(total_tokens=520_000, cost_usd=2.10)
         if tok_latched is None or tok_latched.cause != "budget" or "520K / 500K tokens" not in tok_latched.reason:
             raise AssertionError(f"Expected `token_budget` to latch `budget` TaskStop, got {tok_latched!r}")
+
+        # Verify budget exhaustion preserves in-flight worktrees/status until explicit `Terminate`.
+        wf.exploration = ExplorationSubflow(wf, "w1")
+        wf.experiments = ExperimentSubflow(wf, "w1")
+        inflight_ws = wf.workspaces_directory / "1-Inflight"
+        write_private_text(inflight_ws / "kernel.py", "x = 2\n")
+        cand_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Inflight",
+                description="Active candidate when budget cap hit",
+                parent_exploration_ids=["0"],
+                status="exploring",
+                code_workspace_path=str(inflight_ws),
+            ),
+            task_revision_number=1,
+        )
+        assert cand_id is not None
+        budget_stop_obj = TaskStop("budget", "Task cost budget exhausted ($5.10 / $5.00).", 1)
+        wf.task.record_stop(budget_stop_obj)
+        wf.finalize_progress(completed=False, task_stop=budget_stop_obj)
+        if (
+            wf.exploration_pool.get(cand_id).status != "exploring"
+            or not inflight_ws.is_dir()
+            or wf.report_outcome != budget_stop_obj.reason
+        ):
+            raise AssertionError("Budget exhaustion prematurely retired in-flight candidate or deleted checkout.")
+        fore_rsi.DefaultWorkflow.finalize_paused_session_stop(wf.session_directory, "Stopped from UI")
+        final_stop = read_task_stop(wf.session_directory)
+        if (
+            wf.exploration_pool.get(cand_id).status != "retired"
+            or final_stop is None
+            or final_stop.cause != "operator"
+        ):
+            raise AssertionError(f"Explicit `Terminate` did not finalize budget-stopped session: {final_stop!r}")
 
 
 async def verify_multi_gpu_experimenter_dispatch() -> None:
@@ -2358,7 +2416,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         or "## Knowledge base" not in report_md
         or "knowledge_base/knowledge/kernel-design/fused-qkv-rope-register-bound.md" not in report_md
         or "knowledge_base/meta-knowledge/evaluation/warm-server-cache-flush.md" not in report_md
-        or "$1.52" not in report_md
+        or "$1.52 / $10.00" not in report_md
+        or "567K / 2.00M" not in report_md
         or "| Node | Calls |" not in report_md
         or "#1 Fused QKV Rope" not in report_md
         or ("$0.70" not in report_md and "$0.69" not in report_md)
@@ -2558,8 +2617,10 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
 
         saved_stop = app.task_stop
         app.task_stop = TaskStop("budget", "Task cost budget exhausted ($10.10 / $10.00).", 1)
-        if app.sidebar_workflow_status() != "stopped_budget":
-            raise AssertionError(f"Expected `stopped_budget` sidebar status token, got {app.sidebar_workflow_status()!r}")
+        if app.sidebar_workflow_status() != "stopped_budget" or not app.can_finish_session:
+            raise AssertionError(
+                f"Expected `stopped_budget` status and enabled `Terminate` on budget stop, got {app.sidebar_workflow_status()!r}"
+            )
         app.task_stop = saved_stop
 
         node_header_console = Console(file=io.StringIO(), width=120, record=True)

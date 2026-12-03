@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     )
     from fore_rsi.workflow_runtimes.task import (
         Task,
+        TaskBudgets,
         TaskRevision,
         TaskStop,
         TaskSubmission,
@@ -69,7 +70,7 @@ if TYPE_CHECKING:
     from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
     from fore_rsi.workflow_runtimes.workgroup import Workgroup, Workgroups
 
-_EXPORTS = {
+LAZY_EXPORTS = {
     "AgentAllocation": "fore_rsi.workflow_runtimes.agent_scheduler:AgentAllocation",
     "AgentScheduler": "fore_rsi.workflow_runtimes.agent_scheduler:AgentScheduler",
     "AgentState": "fore_rsi.workflow_runtimes.base_agent:AgentState",
@@ -99,6 +100,7 @@ _EXPORTS = {
     "SharedDocEntry": "fore_rsi.workflow_runtimes.shared_docs:SharedDocEntry",
     "SharedDocs": "fore_rsi.workflow_runtimes.shared_docs:SharedDocs",
     "Task": "fore_rsi.workflow_runtimes.task:Task",
+    "TaskBudgets": "fore_rsi.workflow_runtimes.task:TaskBudgets",
     "TaskRevision": "fore_rsi.workflow_runtimes.task:TaskRevision",
     "TaskStop": "fore_rsi.workflow_runtimes.task:TaskStop",
     "TaskSubmission": "fore_rsi.workflow_runtimes.task:TaskSubmission",
@@ -146,6 +148,7 @@ __all__ = [
     "SharedDocEntry",
     "SharedDocs",
     "Task",
+    "TaskBudgets",
     "TaskRevision",
     "TaskStop",
     "TaskSubmission",
@@ -166,7 +169,7 @@ __all__ = [
 
 def __getattr__(name: str) -> object:
     """Resolve workflow runtime symbols on first access."""
-    target = _EXPORTS.get(name)
+    target = LAZY_EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     value = resolve_name(target)
@@ -175,4 +178,4 @@ def __getattr__(name: str) -> object:
 
 
 def __dir__() -> list[str]:
-    return sorted([*globals(), *_EXPORTS])
+    return sorted([*globals(), *LAZY_EXPORTS])
