@@ -194,6 +194,7 @@ class AgentQuotaExhaustedError(AgentTurnError):
     """Raised immediately (without blind retries) when model quota, credits, or auth are exhausted."""
 
     def __init__(self, message: str, *, agent: "BaseAgent | None" = None) -> None:
+        """Record `message` and the exhausted `agent` instance for role-slot failover."""
         super().__init__(message)
         self.agent = agent
 
@@ -251,7 +252,6 @@ class BaseAgent:
         self.agent_scheduler = workflow.agent_scheduler
         self.workflow_config = workflow.config
         self.system_prompt: str | None = None
-        self.needs_seed_study = False
         self.model_verified = False
         self.state = AgentState.READY
         self.active_step_name: str | None = None

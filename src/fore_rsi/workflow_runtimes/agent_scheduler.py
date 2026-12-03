@@ -120,6 +120,14 @@ class AgentScheduler:
         Called by `BaseWorkflow.start_entry_agent`, `Workgroup.start_members`, and shared role
         pools (`ExperimentSubflow`). Reuses explicit `saved_agent_name` (or single-role
         `workgroup.saved_agent_names`) and prefers slots matching that member's saved harness.
+
+        Slot reservation and startup flow:
+            [Stage 1: under `scheduler_condition`]
+                wait for eligible `(harness, model, effort)` quota slot --> bind `agent_name`
+                --> construct `agent_class` --> register in `workgroup.agents` & `active_agents`
+            [Stage 2: outside lock]
+                resolve `fork_source` when no saved conversation exists --> `agent_runtime.start(...)`
+                +-- [startup error] --> mark `FAILED`, release slot reservation, classify turn error
         """
         requested_settings: ModelSettings | None = (
             (
@@ -261,10 +269,6 @@ class AgentScheduler:
                         effective_fork = fork_source
                 elif fork_source is not None and type(fork_source) is type(agent.agent_runtime):
                     effective_fork = fork_source
-            if effective_fork is not None:
-                agent.needs_seed_study = False
-            else:
-                agent.needs_seed_study = not agent.agent_runtime.has_completed_seed_study()
             await agent.agent_runtime.start(
                 workspace_id,
                 initial_state=agent.state.value,
@@ -273,8 +277,6 @@ class AgentScheduler:
                 system_prompt=agent.system_prompt,
                 fork_source=effective_fork,
             )
-            if effective_fork is not None:
-                agent.agent_runtime.mark_seed_study_completed()
         except BaseException as error:
             workgroup.agents.pop(agent_name, None)
             try:

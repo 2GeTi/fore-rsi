@@ -404,7 +404,14 @@ class ExplorationSubflow:
         resume_explore: bool = False,
         initial_feedback: str | None = None,
     ) -> bool:
-        """Run static Checker review on `#0`'s unedited checkout, commands, and `target_metrics`."""
+        """Run static Checker review on `#0`'s unedited checkout, commands, and `target_metrics`.
+
+        Baseline review loop:
+            [rework / `resume_explore`] `explorer.explore_item("#0")` --> `checker.review_exploration("#0")`
+                +-- `approve`               --> return `True`
+                +-- `continue_exploration`  --> loop up to `max_attempts` with Checker feedback
+                +-- `retire_workgroup`      --> settle `#0` if `task_stop` confirmed, else raise
+        """
         explorer = group.member(ExplorerAgent)
         checker = group.member(CheckerAgent)
         pool = self.workflow.exploration_pool
@@ -563,7 +570,16 @@ class ExplorationSubflow:
         *,
         initial_feedback: str | None = None,
     ) -> str | NewExplorationRound | NoViableDirectionFound | None:
-        """Propose a candidate direction concurrently and obtain Checker approval."""
+        """Propose a candidate direction concurrently and obtain Checker approval.
+
+        Proposal and review loop:
+            `explorer.propose_direction`
+                +-- `None` (constrained parent exhausted) --> `NewExplorationRound()` (open frontier)
+                +-- `None` (open frontier saturated)      --> `NoViableDirectionFound`
+                +-- `item_id` --> `checker.review_direction(item_id)`
+                                      +-- approved --> return `item_id`
+                                      +-- rejected --> retry with feedback up to `max_attempts`
+        """
         explorer = group.member(ExplorerAgent)
         checker = group.member(CheckerAgent)
         pending_suggestion = assignment.suggested_direction
@@ -676,7 +692,16 @@ class ExplorationSubflow:
         skip_initial_explore: bool = False,
         initial_feedback: str | None = None,
     ) -> ExplorationStepResult:
-        """Execute candidate changes (or `#0` command fixes), run Checker review, and dispatch experiments."""
+        """Execute candidate changes (or `#0` command fixes), run Checker review, and dispatch experiments.
+
+        Implementation and review loop:
+            `explorer.explore_item` --> `checker.review_exploration`
+                +-- `approve` (`experiment_spec` set)  --> enqueue on `ExperimentSubflow` (`Future`)
+                +-- `approve` (`experiment_spec` null) --> `conclude_item` directly
+                +-- `continue_exploration`             --> rework in place up to `max_attempts`
+                +-- `conclude_item`                    --> `conclude_item(allow_in_node_loop=False)`
+                +-- `retire_workgroup`                 --> finalize node & start `next_unconstrained_round`
+        """
         workflow = self.workflow
         if workflow.task.should_stop:
             return "task_stopped"
@@ -783,7 +808,14 @@ class ExplorationSubflow:
         initial_feedback: str | None = None,
         allow_in_node_loop: bool = True,
     ) -> ExplorationStepResult:
-        """Analyze completed evidence for `exploration_item_id` in the same `Workgroup` and decide next step."""
+        """Analyze completed evidence for `exploration_item_id` in the same `Workgroup` and decide next step.
+
+        Conclusion routing flow:
+            `explorer.conclude_exploration`
+                +-- `retry_experiment` | `advance_experiment` --> archive stage & loop `implement_and_review_item`
+                +-- `continue_exploration` | `start_new_round` --> `checker.review_progress` --> `NewExplorationRound`
+                +-- `finish`                                  --> `checker.review_finish`   --> `NoViableDirectionFound`
+        """
         if exploration_item_id == BASELINE_ID:
             return await self.conclude_baseline_item(
                 group,
@@ -978,7 +1010,14 @@ class ExplorationSubflow:
         initial_feedback: str | None = None,
         allow_in_node_loop: bool = True,
     ) -> ExplorationStepResult:
-        """Conclude `#0`'s measurement, iterating broken baseline configs or capturing Snapshot v2."""
+        """Conclude `#0`'s measurement, iterating broken baseline setups or publishing `#0` as `mature`.
+
+        Baseline conclusion flow:
+            `explorer.conclude_exploration("#0")`
+                +-- `retry_experiment` | `advance_experiment` --> re-enter `implement_and_review_item("#0")`
+                +-- `continue_exploration` | `start_new_round` --> `checker.review_progress("#0")` --> `settle_baseline`
+                +-- `finish`                                  --> `checker.review_finish("#0")`   --> `settle_baseline`
+        """
         if not await self.ensure_group_members(group):
             self.mark_baseline_settled()
             return "task_stopped"
@@ -1184,7 +1223,14 @@ class ExplorationSubflow:
     # ------------------------------------------------------------------
 
     async def reconcile_workgroup_pool(self, quota: Quota) -> None:
-        """Wake idle groups when search state advances, park over-quota groups in place, and scale up to `quota`."""
+        """Wake idle groups when search state advances, park over-quota groups in place, and scale up to `quota`.
+
+        Pool reconciliation flow:
+            wake `idle_search_groups` if frontier/requests changed --> park surplus groups dormant
+                --> replace failed or model-exhausted members on idle groups
+                --> bind pending `requested_directions` to queued unconstrained groups
+                --> reactivate `dormant_groups` first, then create new `workgroup-N` up to `quota`
+        """
         changed = self.wake_idle_search_groups()
         scheduler = self.workflow.agent_scheduler
         active_pool = [g for g in self.managed_groups if g not in self.dormant_groups]
@@ -1450,7 +1496,17 @@ class ExplorationSubflow:
             self.resumed_rounds[group] = cp
 
     async def collect_finished_work(self) -> None:
-        """Route completed step tasks and experiment Futures back to their owning `Workgroup`s."""
+        """Route completed step tasks and experiment Futures back to their owning `Workgroup`s.
+
+        Completion routing:
+            `running_steps` done:
+                +-- `Future`               --> register in `waiting_for_experiment`
+                +-- `NewExplorationRound`  --> `enqueue_direction_round`
+                +-- `NoViableDirectionFound` --> consume `requested_directions` or park in `idle_search_groups`
+                +-- `StepTransientFailure` --> schedule cooldown retry while healthy siblings continue
+                +-- `StepQuotaFailover`    --> discard exhausted members & requeue checkpointed stage
+            `waiting_for_experiment` done  --> move group to `exploration_items_ready_for_analysis`
+        """
         had_step_completion = False
         transient_errors: list[tuple[Workgroup, AgentTransientTurnError]] = []
         for step in list(self.running_steps):
@@ -1897,16 +1953,12 @@ class ExplorationSubflow:
     async def ensure_target_profile(self, explorer: ExplorerAgent) -> None:
         """Generate `shared/target_profile.md` once when absent, skipping immediately if already persisted."""
         if self.workflow.task.should_stop or self.workflow.has_target_profile() or self.target_profile_attempted:
-            explorer.needs_seed_study = False
             return
         async with self.target_profile_lock:
             if self.workflow.task.should_stop or self.workflow.has_target_profile() or self.target_profile_attempted:
-                explorer.needs_seed_study = False
                 return
             await explorer.study_framework(self.workflow.task.current_revision_file)
             self.target_profile_attempted = True
-            explorer.agent_runtime.mark_seed_study_completed()
-            explorer.needs_seed_study = False
 
     async def ensure_group_members(self, group: Workgroup) -> bool:
         """Reactivate dormant members or start clean zero-context `Explorer`/`Checker` sessions for `group`."""

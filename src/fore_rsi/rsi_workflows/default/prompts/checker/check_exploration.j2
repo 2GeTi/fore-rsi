@@ -20,4 +20,4 @@ Read the latest submission at `{{ exploration_record_path }}` (consulting `{{ ov
 {% if stop_conditions %}
 Whole-task stop conditions (confirmable only from `valid` measurements or tasks without experiments): {{ stop_conditions | tojson }}
 {% endif %}
-Submit your decision and its supporting evidence with `{{ tool }}(result=..., reason=...)` (`result` and `reason` are both required). If you retire the group, distinguish a useful empirical or negative finding (`made_progress: true`) from ending work that added nothing new.
+Submit your decision and its supporting evidence with `{{ tool }}(result="approve" | "continue_exploration" | "conclude_item" | "retire_workgroup", reason=...)` (`result` and `reason` are both required). If you retire the group, distinguish a useful empirical or negative finding (`made_progress: true`) from ending work that added nothing new.

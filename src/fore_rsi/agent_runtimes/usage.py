@@ -324,15 +324,6 @@ class SessionUsageSummary:
 # ------------------------------------------------------------------
 
 
-def usage_record_path(session_directory: Path) -> Path:
-    """Return `<session>/runtime/usage.json`."""
-    return (
-        session_directory.resolve()
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.USAGE_RECORD_NAME
-    )
-
-
 def collect_session_usage(
     session_directory: Path,
     *,
@@ -480,6 +471,15 @@ def read_saved_session_usage(session_directory: Path) -> SessionUsageSummary | N
     return SessionUsageSummary.from_dict(raw) if isinstance(raw, dict) else None
 
 
+def usage_record_path(session_directory: Path) -> Path:
+    """Return `<session>/runtime/usage.json`."""
+    return (
+        session_directory.resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.USAGE_RECORD_NAME
+    )
+
+
 def format_token_count(tokens: int) -> str:
     """Format `tokens` compactly (`0`, `850`, `42.5K`, `3.18M`, `1.04B`)."""
     if tokens >= 1_000_000_000:
@@ -510,6 +510,7 @@ class MemberAccumulator:
     """Accumulate normalized model calls into an immutable `MemberUsage` snapshot."""
 
     def __init__(self, workgroup: str, agent: str, role: str, harness: str) -> None:
+        """Initialize per-model token accumulators for `(workgroup, agent)` on `harness`."""
         self.workgroup = workgroup
         self.agent = agent
         self.role = role

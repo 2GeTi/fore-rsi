@@ -23,6 +23,7 @@ from fore_rsi.agent_runtimes.usage import (
 )
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.prompt_renderer import render_prompt
+from fore_rsi.utils.text import contains_cjk
 from fore_rsi.workflow_runtimes.exploration_pool import (
     PROGRESS_FILENAME,
     ExplorationItem,
@@ -480,11 +481,6 @@ ZH_STATUS_NAMES: dict[str, str] = {
     "retired": "未采纳",
     "mature": "已成熟",
 }
-
-
-def contains_cjk(text: str) -> bool:
-    """Return whether `text` contains any CJK Unified Ideograph characters."""
-    return any("\u4e00" <= char <= "\u9fff" for char in text)
 
 
 def format_report_status(status: str, *, is_zh: bool) -> str:
