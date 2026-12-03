@@ -209,7 +209,7 @@ class ReviewWorkflow(BaseWorkflow):
 
 每个角色继承 `BaseAgent` 并声明类属性 `role_name`：
 
-- 保持与调度器一致的构造函数签名：`AgentScheduler.create_agent` 会以 `agent_class(agent_name, workgroup, config, workflow=workflow)` 创建实例，因此子类 `__init__` 必须接收 `(self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: MyWorkflow)`，并将绑定后的 `tools` 传给 `super().__init__(...)`。
+- 保持与调度器一致的构造函数签名：`AgentScheduler.create_agent` 会以 `agent_class(agent_name, workgroup, config, workflow=workflow)` 创建实例，因此子类 `__init__` 必须接收 `(self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: MyWorkflow)`，并将绑定后的 `tools` 传给 `super().__init__(...)`（`BaseAgent` 会默认挂载只读的 `list_team_members` 工具，便于成员查询在岗队友、当前步骤、关联节点及供原生 CLI 通信使用的 `native_session_id`）。
 - 在 `__init__` 内设置 `self.system_prompt`。调度器在构造实例后会立即启动原生终端窗格，并将 `self.system_prompt` 传给 `agent_runtime.start(...)`。
 - 使用 `await self.request_submission(prompt, ExpectedToolCalls(step="review", tools=frozenset({"submit_verdict"})))` 发起受控轮次。当多个候选工具任选其一即可完成步骤时，将 `ExpectedToolCalls` 的 `require_all` 设为 `False`；若补交重试不应重复执行耗时副作用，可通过 `retry_prompt` 指定仅提交结果的提示词。
 

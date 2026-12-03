@@ -1939,7 +1939,6 @@ def build_e2e_workflow_class() -> type:
         find_saved_member_harnesses,
         get_agent_runtime_class,
     )
-    from fore_rsi.agent_runtimes.tool_mcp import create_tool_mcp
     from fore_rsi.reporting.task_report import write_task_report
     from fore_rsi.rsi_workflows.default.agents.coordinator.tools import (
         resume_workflow,
@@ -2461,16 +2460,134 @@ def build_e2e_workflow_class() -> type:
             )
 
             knowledge_base = KnowledgeBase(self.session_directory)
-            mcp_server = create_tool_mcp(
-                (
+            from fore_rsi.agent_runtimes.codex.threads import CodexThread
+            from fore_rsi.workflow_runtimes.base_agent import AgentState, BaseAgent
+            from fore_rsi.workflow_runtimes.workgroup import Workgroup
+
+            class TeamProbeAgent(BaseAgent):
+                role_name = "Explorer"
+
+                def __init__(
+                    self,
+                    agent_name: str,
+                    workgroup: Workgroup,
+                    agent_config: AgentConfig,
+                    *,
+                    workflow: BaseWorkflow,
+                    role_override: str = "Explorer",
+                    node_ids: tuple[str, ...] = (),
+                    extra_tools: tuple[object, ...] = (),
+                ) -> None:
+                    self.role_name = role_override  # type: ignore[misc]
+                    self.bound_node_ids = node_ids
+                    super().__init__(
+                        agent_name,
+                        workgroup,
+                        agent_config,
+                        workflow=workflow,
+                        tools=extra_tools,  # type: ignore[arg-type]
+                    )
+
+                def active_usage_node_ids(self) -> tuple[str, ...]:
+                    return self.bound_node_ids
+
+            wg1 = await self.workgroups.create(
+                workspace_id=workspace_id, workgroup_name="workgroup-1"
+            )
+            wg_exp = await self.workgroups.create(
+                workspace_id=workspace_id, workgroup_name="experiments"
+            )
+            agy_uuid = "11111111-2222-3333-4444-555555555555"
+            claude_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            codex_uuid = "01960000-0000-7000-8000-000000000001"
+            e2e_agent = TeamProbeAgent(
+                "explorer-1",
+                wg1,
+                AgentConfig(harness="agy", model="gemini-3.1-pro"),
+                workflow=self,
+                node_ids=(candidate_id,),
+                extra_tools=(
                     register_agent_tool(
                         record_candidate_report, pool=pool, baseline_evidence=str(baseline_file)
                     ),
                     register_agent_tool(record_knowledge_entry, knowledge_base=knowledge_base),
                     register_agent_tool(stop_workflow, workflow=self),
                     register_agent_tool(resume_workflow, workflow=self),
-                )
+                ),
             )
+            e2e_agent.state = AgentState.RUNNING
+            e2e_agent.active_step_name = "exploration"
+            agy_id_file = e2e_agent.agent_runtime.get_agent_file_path(".id")
+            write_private_text(agy_id_file, agy_uuid + "\n")
+
+            checker_peer = TeamProbeAgent(
+                "checker-1",
+                wg1,
+                AgentConfig(harness="claude", model="claude-opus-4-6"),
+                workflow=self,
+                role_override="Checker",
+            )
+            checker_peer.state = AgentState.SLEEPING
+            claude_session_file = checker_peer.agent_runtime.get_agent_file_path(".session")
+            write_private_text(
+                claude_session_file,
+                json.dumps({"id": claude_uuid}) + "\n",
+            )
+
+            exp_peer = TeamProbeAgent(
+                "experimenter-1",
+                wg_exp,
+                AgentConfig(harness="codex", model="gpt-5.4"),
+                workflow=self,
+                role_override="Experimenter",
+                node_ids=(sibling_id,),
+            )
+            exp_peer.state = AgentState.RUNNING
+            exp_peer.active_step_name = "run_experiment"
+            exp_peer.agent_runtime.thread = CodexThread(  # type: ignore[attr-defined]
+                id=codex_uuid,
+                rollout=self.runtime_directory / "rollout.jsonl",
+                home=self.runtime_directory,
+                sqlite_home=self.runtime_directory,
+                log_dir=None,
+            )
+
+            retired_peer = TeamProbeAgent(
+                "explorer-2",
+                wg1,
+                AgentConfig(harness="pi", model="gpt-5.4"),
+                workflow=self,
+            )
+            retired_peer.state = AgentState.RETIRED
+            pi_session_file = retired_peer.agent_runtime.get_agent_file_path("") / "session.jsonl"
+            write_private_text(pi_session_file, '{"type":"session","id":"pi-1"}\n')
+
+            wg1.agents.update(
+                {
+                    "explorer-1": e2e_agent,
+                    "checker-1": checker_peer,
+                    "explorer-2": retired_peer,
+                }
+            )
+            wg_exp.agents["experimenter-1"] = exp_peer
+            states_path = self.runtime_directory / "agent_states.json"
+            prior_states_text = states_path.read_text(encoding="utf-8")
+            self.publish_agent_states()
+            saved_states = json.loads(states_path.read_text(encoding="utf-8"))["members"]
+            write_private_text(states_path, prior_states_text)
+            state_ids = {
+                f"{row['workgroup']}/{row['agent']}": (row.get("harness"), row.get("native_session_id"))
+                for row in saved_states
+            }
+            if (
+                state_ids.get("workgroup-1/explorer-1") != ("agy", agy_uuid)
+                or state_ids.get("workgroup-1/checker-1") != ("claude", claude_uuid)
+                or state_ids.get("experiments/experimenter-1") != ("codex", codex_uuid)
+                or state_ids.get("workgroup-1/explorer-2") != ("pi", "pi-1")
+            ):
+                raise AssertionError(f"Unexpected `agent_states.json` session IDs: {state_ids}")
+
+            mcp_server = e2e_agent.agent_runtime.tool_mcp
             address_file = self.runtime_directory / "e2e-agent.mcp-url"
             await self.tool_mcp_host.publish(mcp_server, address_file=address_file)
             try:
@@ -2488,8 +2605,50 @@ def build_e2e_workflow_class() -> type:
                         raise AssertionError("`has_listed_tools` fired before `tools/list`.")
                     listed = await client.list_tools()
                     await self.tool_mcp_host.wait_for_tools_listed(mcp_server, timeout=1.0)
-                    if "record_candidate_report" not in {tool.name for tool in listed.tools}:
-                        raise AssertionError("`tools/list` did not expose expected workflow tools.")
+                    exposed_names = {tool.name for tool in listed.tools}
+                    if not {"record_candidate_report", "list_team_members"}.issubset(exposed_names):
+                        raise AssertionError(f"`tools/list` missing expected tools: {exposed_names}")
+                    team_active = await client.call_tool("list_team_members", {})
+                    team_filtered = await client.call_tool(
+                        "list_team_members", {"node_id": sibling_id, "limit": 1}
+                    )
+                    team_paged = await client.call_tool("list_team_members", {"limit": 2})
+                    team_all = await client.call_tool("list_team_members", {"include_retired": True})
+                    if (
+                        team_active.is_error
+                        or team_filtered.is_error
+                        or team_paged.is_error
+                        or team_all.is_error
+                    ):
+                        raise AssertionError("`list_team_members` MCP call failed.")
+                    active_payload = json.loads(team_active.content[0].text)  # type: ignore[union-attr]
+                    filtered_payload = json.loads(team_filtered.content[0].text)  # type: ignore[union-attr]
+                    paged_payload = json.loads(team_paged.content[0].text)  # type: ignore[union-attr]
+                    active_rows = active_payload["members"]
+                    all_rows = json.loads(team_all.content[0].text)["members"]  # type: ignore[union-attr]
+                    by_member = {row["member"]: row for row in active_rows}
+                    all_by_member = {row["member"]: row for row in all_rows}
+                    if (
+                        len(active_rows) != 3
+                        or active_payload["total_matching"] != 3
+                        or active_payload["truncated"] is not False
+                        or len(all_rows) != 4
+                        or [r["member"] for r in filtered_payload["members"]] != ["experiments/experimenter-1"]
+                        or paged_payload["total_matching"] != 3
+                        or paged_payload["truncated"] is not True
+                        or len(paged_payload["members"]) != 2
+                        or by_member["workgroup-1/explorer-1"]["is_self"] is not True
+                        or by_member["workgroup-1/explorer-1"]["active_node_ids"] != [candidate_id]
+                        or by_member["workgroup-1/explorer-1"]["native_session_id"] != agy_uuid
+                        or by_member["workgroup-1/checker-1"]["is_self"] is not False
+                        or by_member["workgroup-1/checker-1"]["native_session_id"] != claude_uuid
+                        or by_member["experiments/experimenter-1"]["active_step"] != "run_experiment"
+                        or by_member["experiments/experimenter-1"]["native_session_id"] != codex_uuid
+                        or all_by_member["workgroup-1/explorer-2"]["native_session_id"] != "pi-1"
+                        or all_by_member["workgroup-1/explorer-2"]["transcript_path"]
+                        != str(pi_session_file.resolve())
+                    ):
+                        raise AssertionError(f"Unexpected `list_team_members` payload: {active_rows}")
                     candidate_dir = pool.item_directory(candidate_id, "Fused QKV Rope")
                     write_private_text(
                         candidate_dir / "artifacts" / "metrics.json",
@@ -2676,6 +2835,11 @@ def build_e2e_workflow_class() -> type:
                     if not resume_while_stopping.is_error or self.task.recorded_stop is None:
                         raise AssertionError("Expected `resume_workflow` during shutdown to preserve `TaskStop`.")
             finally:
+                self.workgroups.workgroups_by_name.pop("workgroup-1", None)
+                self.workgroups.workgroups_by_name.pop("experiments", None)
+                agy_id_file.unlink(missing_ok=True)
+                claude_session_file.unlink(missing_ok=True)
+                shutil.rmtree(pi_session_file.parent, ignore_errors=True)
                 await self.tool_mcp_host.unpublish(mcp_server)
 
             catalog_sources = {

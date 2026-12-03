@@ -490,6 +490,10 @@ class AgentRuntime(ABC):
                     error,
                 )
 
+    def native_session_id(self) -> str | None:
+        """Return this member's native CLI conversation, thread, or session identifier if bound."""
+        return None
+
     def conversation_files(self) -> tuple[Path, ...]:
         """Return resolved on-disk transcript files owned by this member, or `()` if unavailable.
 

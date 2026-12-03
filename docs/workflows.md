@@ -209,7 +209,7 @@ Role tools are `async def` callables returning `dict[str, object]`. MCP derives 
 
 Each role subclasses `BaseAgent` and sets a unique class-level `role_name`:
 
-- Match the scheduler constructor contract: `AgentScheduler.create_agent` instantiates roles via `agent_class(agent_name, workgroup, config, workflow=workflow)`. Always accept `(self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: MyWorkflow)` in `__init__` and pass bound `tools` to `super().__init__(...)`.
+- Match the scheduler constructor contract: `AgentScheduler.create_agent` instantiates roles via `agent_class(agent_name, workgroup, config, workflow=workflow)`. Always accept `(self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: MyWorkflow)` in `__init__` and pass bound `tools` to `super().__init__(...)` (`BaseAgent` also binds a read-only `list_team_members` tool automatically so members can inspect active teammates, steps, node IDs, and `native_session_id` values for native CLI coordination).
 - Assign `self.system_prompt` in `__init__`. The scheduler launches the native pane immediately after constructing the `BaseAgent` instance and passes `self.system_prompt` to `agent_runtime.start(...)`.
 - Drive structured turns with `await self.request_submission(prompt, ExpectedToolCalls(step="review", tools=frozenset({"submit_verdict"})))`. Set `require_all=False` on `ExpectedToolCalls` when any one of several tools (such as submitting a proposal or reporting no remaining work) satisfies the step, and pass `retry_prompt` when retries should avoid repeating side effects.
 
