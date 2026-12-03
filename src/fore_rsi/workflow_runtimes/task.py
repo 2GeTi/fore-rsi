@@ -391,6 +391,35 @@ class Task:
             return None
         return monotonic() + (budget - self.elapsed_seconds)
 
+    def budget_status(self) -> dict[str, object] | None:
+        """Return live elapsed and remaining time, token, and USD budget telemetry when configured.
+
+        Consumed by workflow prompt context builders and experiment tracking checks as a read-only
+        snapshot; returns `None` before revision 1 is published or when no budget caps are set.
+        """
+        revision = self.current_task
+        if revision is None:
+            return None
+        constraints = revision.task_submission.constraints
+        status: dict[str, object] = {}
+        if constraints.time_budget is not None:
+            elapsed = round(self.elapsed_seconds)
+            budget = round(constraints.time_budget)
+            status["elapsed_seconds"] = elapsed
+            status["time_budget_seconds"] = budget
+            status["remaining_seconds"] = max(0, budget - elapsed)
+        if constraints.token_budget is not None:
+            status["used_tokens"] = self.used_tokens
+            status["token_budget"] = constraints.token_budget
+            status["remaining_tokens"] = max(0, constraints.token_budget - self.used_tokens)
+        if constraints.cost_budget is not None:
+            status["used_cost_usd"] = round(self.used_cost_usd, 2)
+            status["cost_budget_usd"] = round(constraints.cost_budget, 2)
+            status["remaining_cost_usd"] = round(
+                max(0.0, constraints.cost_budget - self.used_cost_usd), 2
+            )
+        return status or None
+
     @property
     def stop_decision(self) -> TaskStop | None:
         """Return the latched `TaskStop`, recording a `deadline` or `budget` stop first if reached."""

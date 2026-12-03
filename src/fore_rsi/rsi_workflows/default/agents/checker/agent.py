@@ -257,6 +257,7 @@ class CheckerAgent(BaseAgent):
             ),
             experiment_report_path=report_path if report_path.is_file() else None,
             in_node_rounds=in_node_rounds,
+            active_items=exploration_pool.active_items_summary(exclude_id=exploration_item_id),
             stop_conditions=revision.task_submission.constraints.stop_conditions,
             tool=name,
         )

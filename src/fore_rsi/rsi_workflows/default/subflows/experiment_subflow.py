@@ -1158,6 +1158,17 @@ class ExperimentSubflow:
                 f"Process {tracked_pid} has already exited; submit_experiment_report now if finished, "
                 "or inspect its output on the immediate status check."
             )
+        if (
+            resolved_estimate is not None
+            and (budget := self.workflow.task.budget_status()) is not None
+            and isinstance(remaining := budget.get("remaining_seconds"), int)
+            and resolved_estimate > remaining
+        ):
+            result["budget_warning"] = (
+                f"estimated_seconds ({resolved_estimate}s) exceeds remaining task time_budget "
+                f"({remaining}s); the session will pause at the budget cap before this run finishes "
+                "unless shortened to a faster targeted check."
+            )
         return result
 
     def defer_member_experiment(

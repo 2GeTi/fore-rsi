@@ -1549,7 +1549,49 @@ async def verify_submit_and_failure_reporting() -> None:
         wf.exploration_pool.update(exp_cand_id, status="experimenting")
         wf.experiments.assigned_experiments[exp_cand_id] = budget_exp
         wf.experiments.experiment_leases[exp_cand_id] = ("gpu0",)
-        wf.experiments.track_member_experiment(
+        active_sibs = wf.exploration_pool.active_items_summary(exclude_id=cand_id)
+        active_sib_ids = {str(entry["id"]) for entry in active_sibs}
+        if (
+            exp_cand_id not in active_sib_ids
+            or queued_cand_id not in active_sib_ids
+            or cand_id in active_sib_ids
+            or rejected_cand_id in active_sib_ids
+        ):
+            raise AssertionError(f"Unexpected `active_items_summary`: {active_sibs!r}")
+        cur_sub = wf.task.current_task.task_submission
+        wf.task.publish_task(
+            cur_sub.model_copy(
+                update={
+                    "constraints": cur_sub.constraints.model_copy(
+                        update={"time_budget": 300.0, "cost_budget": 10.0}
+                    )
+                }
+            )
+        )
+        b_status = wf.task.budget_status()
+        if b_status is None or b_status.get("remaining_seconds") != 300 or b_status.get("cost_budget_usd") != 10.0:
+            raise AssertionError(f"Unexpected `Task.budget_status()`: {b_status!r}")
+        rendered_sel = wf.render_role_prompt(
+            "explorer/select_direction.j2",
+            {
+                "task_file": wf.task.current_revision_file,
+                "workspaces_directory": wf.workspaces_directory,
+                "record_draft_path": wf.session_directory / "draft.md",
+                "tool": "submit_exploration_item",
+                "comparison_catalog": [],
+                "feedback": None,
+                "workgroup_name": "workgroup-1",
+                "selecting_peers": ["workgroup-2", "workgroup-3"],
+                "active_items": active_sibs,
+            },
+        )
+        if (
+            "Session budget status:" not in rendered_sel
+            or "Active sibling branches" not in rendered_sel
+            or "Concurrent direction selection:" not in rendered_sel
+        ):
+            raise AssertionError(f"`select_direction.j2` missing budget/sibling context:\n{rendered_sel}")
+        tracked_res = wf.experiments.track_member_experiment(
             budget_exp,
             exp_cand_id,
             "running",
@@ -1557,6 +1599,8 @@ async def verify_submit_and_failure_reporting() -> None:
             experiment_commands=["bash run.sh"],
             estimated_seconds=600,
         )
+        if "budget_warning" not in tracked_res:
+            raise AssertionError(f"Expected `budget_warning` when `estimated_seconds > remaining_seconds`: {tracked_res!r}")
         budget_stop_obj = TaskStop("budget", "Task cost budget exhausted ($5.10 / $5.00).", 1)
         wf.task.record_stop(budget_stop_obj)
         if not wf.is_resumable_shutdown:

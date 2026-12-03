@@ -16,6 +16,8 @@ Shared experiment runbook: `{{ runbook_path }}` | Shared cache: `{{ shared_cache
 {% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}Session meta-knowledge: `{{ knowledge_base.active_session_index_path("meta-knowledge") }}`
 {% endif %}Resource inventory: {{ inventory | tojson }}
 Shared free pool: {{ free_units | tojson }} | Active team leases: {{ allocations | tojson }}
+{% if budget_status is defined and budget_status %}Session budget status: {{ budget_status | tojson }} — compare `estimated_seconds` against `remaining_seconds`; when a requested full benchmark exceeds remaining task time, message the Explorer/Coordinator or run the fastest informative slice that fits unless resuming an already-running job.
+{% endif %}
 {% if active_experiments %}Your active background experiments (keep their devices, ports, services, and logs isolated): {{ active_experiments | tojson }}
 {% endif %}{% if peer_active_experiments %}Peer Experimenters' active runs (check hosts, devices, ports, and ETAs to avoid collisions): {{ peer_active_experiments | tojson }}
 {% endif %}{% if queued_experiments %}Queued experiments waiting: {{ queued_experiments | tojson }}
