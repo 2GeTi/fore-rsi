@@ -175,6 +175,15 @@ class ExplorerAgent(BaseAgent):
         self.required_parent_exploration_id = required_parent_exploration_id
         self.reported_no_viable_direction = False
         prefix = f"{self.workgroup.workgroup_name}-{self.agent_name}"
+        selecting_peers = (
+            sorted(
+                g.workgroup_name
+                for g, st in self.workflow.exploration.group_states.items()
+                if g is not self.workgroup and st.stage == "select_direction"
+            )
+            if hasattr(self.workflow, "exploration")
+            else []
+        )
         if await self.request_step(
             "select_direction",
             submit_exploration_item,
@@ -182,6 +191,9 @@ class ExplorerAgent(BaseAgent):
             record_draft_path=self.drafts_directory / f"{prefix}-record.md",
             exploration_item_id=required_parent_exploration_id,
             feedback=feedback,
+            workgroup_name=self.workgroup.workgroup_name,
+            selecting_peers=selecting_peers,
+            active_items=self.workflow.exploration_pool.active_items_summary(),
         ):
             return self.current_exploration_item_id
         return None

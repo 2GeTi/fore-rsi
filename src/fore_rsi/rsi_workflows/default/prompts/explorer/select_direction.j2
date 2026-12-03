@@ -21,6 +21,12 @@ Choose the compatible Pareto-frontier `mature` parent best suited to the round's
 {% endif %}
 {% if comparison_catalog %}
 Canonical comparison targets and resolved `#0` baselines: {{ comparison_catalog | tojson }}
+{% endif %}{% if budget_status is defined and budget_status %}
+Session budget status: {{ budget_status | tojson }} — size validation stages so `estimated_seconds` fits comfortably inside `remaining_seconds` (preferring fast `reference` checks, unmeasured milestones, or finishing active syntheses when time is tight).
+{% endif %}{% if active_items is defined and active_items %}
+Active sibling branches (do not duplicate an identical mechanism on the same parent): {{ active_items | tojson }}
+{% endif %}{% if selecting_peers is defined and selecting_peers %}
+Concurrent direction selection: your workgroup (`{{ workgroup_name }}`) is selecting alongside {{ selecting_peers | tojson }}. Check or note one-line direction intents under `{{ shared_directory }}` (and use native peer messaging via `list_team_members` when your CLI provides it) so simultaneous proposals diversify across synthesis and orthogonal bottlenecks instead of colliding.
 {% endif %}
 {% set session_kb = knowledge_base.active_session_index_path("knowledge") %}
 {% set session_meta = knowledge_base.active_session_index_path("meta-knowledge") %}
@@ -47,7 +53,7 @@ Workspace strategy:
 {% endif %}
 
 Submit your proposal in two lightweight steps (no JSON-escaped Markdown):
-1. Write the detailed technical proposal directly as plain Markdown to `{{ record_draft_path }}` with {% block proposal_record_template %}`record` covering parent choice & bottleneck share, quantitative ceiling/feasibility analysis, concrete mechanism & correctness invariants, and a proportional validation plan (an unmeasured structural milestone or targeted `reference` check for early stages, full `valid` evaluation for synthesis when experiments apply){% endblock %}.
+1. Write the technical proposal directly as concise Markdown (`<= ~400 words`, no repeated parent history) to `{{ record_draft_path }}` with {% block proposal_record_template %}`record` covering parent choice & bottleneck share, quantitative ceiling/feasibility analysis, concrete mechanism & correctness invariants, and a proportional validation plan (an unmeasured structural milestone or targeted `reference` check for early stages, full `valid` evaluation for synthesis when experiments apply){% endblock %}.
 2. Re-check `{{ overview_report_path }}` so sibling items registered while you drafted are not duplicated, then call `{{ tool }}(name=..., description=..., parent_exploration_ids=[...], code_workspace_path=...)`:
    - `name`: concise technical mechanism title within 28 display cells (`<= 14` Chinese or `<= 28` English characters), avoiding vague slogans (`统一主干合流`, `终极合流`).
    - `description`: 3 short plain-language bullets for `Work progress -> Proposal` stating (1) the bottleneck, (2) the intuitive approach, and (3) how it will be tested—keeping file paths, symbols, and flag dumps in `{{ record_draft_path }}`.

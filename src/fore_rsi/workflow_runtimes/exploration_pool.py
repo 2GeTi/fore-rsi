@@ -646,6 +646,34 @@ class ExplorationPool:
                 undo.callback(write_private_text, progress, before)
         return updated
 
+    def active_items_summary(self, *, exclude_id: str | None = None) -> list[dict[str, object]]:
+        """Return compact read-only descriptors for in-flight pool items (`pending_confirmation`..`experimenting`).
+
+        Called by workflow agents when rendering direction-selection and review prompts so
+        concurrent workgroups see active sibling mechanisms and parents without mutating pool state.
+        """
+        active_statuses = {
+            "pending_confirmation",
+            "approved",
+            "exploring",
+            "queued_for_experiment",
+            "experimenting",
+        }
+        summary: list[dict[str, object]] = []
+        for item in self.list():
+            if item.exploration_id == exclude_id or item.status not in active_statuses:
+                continue
+            entry: dict[str, object] = {
+                "id": item.exploration_id,
+                "name": item.name,
+                "status": item.status,
+                "parents": item.parent_exploration_ids,
+            }
+            if item.workgroup_name:
+                entry["workgroup"] = item.workgroup_name
+            summary.append(entry)
+        return summary
+
     def comparison_catalog(self) -> list[dict[str, object]]:
         """Return canonical comparison keys across declared `target_metrics` and observed measurements.
 

@@ -6,6 +6,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 Should this workgroup pursue the direction proposed in this pending exploration item?
 
 {{ exploration_item }}
+{% if active_items is defined and active_items %}
+Active sibling branches in flight: {{ active_items | tojson }}
+{% endif %}{% if budget_status is defined and budget_status %}
+Session budget status: {{ budget_status | tojson }}
+{% endif %}
 
 Read its proposal at `{{ exploration_record_path }}` and consult the session overview at `{{ overview_report_path }}` (when present; `{{ target_profile_path }}`, `{{ runbook_path }}`, and shared profiles live under `{{ shared_directory }}`, and per-node `record.md`, `experiment_report.md`, `experiment_report.json`, and `artifacts/` live under `{{ pool_directory }}`). Open the `record.md` of relevant active or prior sibling nodes touching the same bottleneck or mechanism whenever `report.md`'s one-line summary is insufficient to verify novelty, prior failure causes, or trade-offs. Keep direction review focused on leverage, novelty, theoretical soundness, and substantive feasibility analysis, leaving line-by-line code checks for implementation review.
 {% set session_kb = knowledge_base.active_session_index_path("knowledge") %}

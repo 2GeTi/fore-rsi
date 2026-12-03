@@ -29,9 +29,11 @@ No experiment ran for this item. Summarize what the research or implementation d
 
 {% if comparison_catalog %}
 Target comparison keys & `#0` baselines: {{ comparison_catalog | tojson }}
+{% endif %}{% if budget_status is defined and budget_status %}
+Session budget status: {{ budget_status | tojson }}
 {% endif %}
 Submit your conclusion in two lightweight steps (write Markdown directly to `.md`, no JSON escaping):
-1. Write clear quantitative diagnostics directly to `{{ record_draft_path }}` for cross-branch synthesis (`Watchdog` is primary curator of `{{ knowledge_base.directory }}`, though you may optionally index a standalone verified finding via `record_knowledge_entry` following `{{ knowledge_base.template_path("knowledge") }}` or `{{ knowledge_base.template_path("knowledge", language="zh") }}` when immediate sharing is warranted).
+1. Write concise quantitative diagnostics (`<= ~300 words`, measured deltas, counters, and decision rationale without repeating prior stage prose) directly to `{{ record_draft_path }}` for cross-branch synthesis (`Watchdog` is primary curator of `{{ knowledge_base.directory }}`, though you may optionally index a standalone verified finding via `record_knowledge_entry` following `{{ knowledge_base.template_path("knowledge") }}` or `{{ knowledge_base.template_path("knowledge", language="zh") }}` when immediate sharing is warranted).
 2. Call `{{ tool }}` with:
    - `exploration_id`: `{{ exploration_item.exploration_id | tojson }}`.
    - `analysis_summary`: 1–2 plain-language sentences stating the outcome, measured delta or structural/diagnostic milestone (distinguishing implementation flaws and masked prototype gains from mechanism limits), and next step—keeping line numbers and flag dumps in `{{ record_draft_path }}`.

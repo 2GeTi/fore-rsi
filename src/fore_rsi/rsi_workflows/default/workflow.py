@@ -829,6 +829,7 @@ class DefaultWorkflow(BaseWorkflow):
             "runbook_path": self.runbook_path,
             "knowledge_base": self.knowledge_base,
             "reference_sessions": self.reference_sessions,
+            "budget_status": self.task.budget_status(),
         }
 
     # ------------------------------------------------------------------
