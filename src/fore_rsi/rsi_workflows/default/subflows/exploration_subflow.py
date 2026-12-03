@@ -615,10 +615,20 @@ class ExplorationSubflow:
                 )
                 if self.workflow.task.should_stop:
                     if exploration_item_id is not None:
-                        self.retire_pending_direction(
-                            exploration_item_id,
-                            self.workflow.task.stop_reason or "Task stopped.",
-                        )
+                        stop = self.workflow.task.stop_decision
+                        if stop is not None and stop.is_budget_limit:
+                            self.record_group_stage(
+                                group,
+                                "review_direction",
+                                item_id=exploration_item_id,
+                                suggested_direction=pending_suggestion,
+                                required_parent_exploration_id=assignment.required_parent_exploration_id,
+                            )
+                        else:
+                            self.retire_pending_direction(
+                                exploration_item_id,
+                                self.workflow.task.stop_reason or "Task stopped.",
+                            )
                     return None
                 if exploration_item_id is None:
                     if explorer.reported_no_viable_direction and not was_unconstrained:
@@ -736,8 +746,6 @@ class ExplorationSubflow:
                         "Explorer did not submit the implementation for review.",
                     )
                     return self.round_after_aborted_item(group)
-            if workflow.task.should_stop:
-                return "task_stopped"
             self.record_group_stage(
                 group,
                 "implement",
@@ -745,6 +753,8 @@ class ExplorationSubflow:
                 awaiting_implementation_review=True,
                 submitted_parent_entries=explorer.submitted_parent_entries,
             )
+            if workflow.task.should_stop:
+                return "task_stopped"
             review = await checker.review_exploration(exploration_item_id)
             if review is None:
                 self.finalize_aborted_item(

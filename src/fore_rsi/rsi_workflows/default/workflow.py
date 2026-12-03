@@ -394,11 +394,11 @@ class DefaultWorkflow(BaseWorkflow):
 
     @property
     def is_resumable_shutdown(self) -> bool:
-        """Return whether an active shutdown preserves in-flight branches and experiments for resume."""
-        if not self.shutting_down:
-            return False
+        """Return whether an active stop/shutdown preserves in-flight branches and experiments for resume."""
         stop = self.task.stop_decision
-        return stop is None or stop.is_budget_limit
+        if stop is not None:
+            return stop.is_budget_limit
+        return self.shutting_down
 
     def request_operator_stop(
         self,

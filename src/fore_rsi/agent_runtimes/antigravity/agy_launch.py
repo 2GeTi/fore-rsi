@@ -58,10 +58,14 @@ def run_without_controlling_tty(argv: list[str]) -> int:
         pass
 
     child_env = {key: value for key, value in os.environ.items() if key != "HERDR_AGENT"}
-    proc = subprocess.Popen(argv, env=child_env, start_new_session=True)
+    proc: subprocess.Popen[bytes] | None = None
+    pending_signals: list[int] = []
 
     def forward_signal(signum: int, frame: object) -> None:
         del frame
+        if proc is None:
+            pending_signals.append(signum)
+            return
         try:
             os.killpg(proc.pid, signum)
         except ProcessLookupError:
@@ -76,11 +80,25 @@ def run_without_controlling_tty(argv: list[str]) -> int:
     ):
         signal.signal(sig, forward_signal)
 
-    while True:
-        try:
-            return proc.wait()
-        except InterruptedError:
-            continue
+    proc = subprocess.Popen(argv, env=child_env, start_new_session=True)
+    try:
+        for queued_sig in pending_signals:
+            try:
+                os.killpg(proc.pid, queued_sig)
+            except ProcessLookupError:
+                pass
+        pending_signals.clear()
+        while True:
+            try:
+                return proc.wait()
+            except InterruptedError:
+                continue
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
 
 
 def read_conversation_args(id_file: Path) -> list[str]:

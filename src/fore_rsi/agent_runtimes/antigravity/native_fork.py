@@ -7,11 +7,14 @@ import asyncio
 import json
 import os
 import selectors
+import signal
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import psutil
 import pyte
 
 from .native_status import (
@@ -121,7 +124,7 @@ async def fork_conversation(
                 "Check CLI authentication and workspace trust."
             ) from error
         finally:
-            process.close(force=True)
+            close_fork_pty(process)
 
 
 class ForkTerminal:
@@ -255,3 +258,25 @@ class ForkTerminal:
             if not output:
                 return
             self.stream.feed(output)
+
+
+def close_fork_pty(process: PtyProcess) -> None:
+    """Close `process` and terminate any surviving detached child session (`agy_launch.py` child)."""
+    descendants: list[psutil.Process] = []
+    if process.pid is not None:
+        with suppress(psutil.Error):
+            descendants = psutil.Process(process.pid).children(recursive=True)
+    process.close(force=True)
+    for child in descendants:
+        with suppress(psutil.Error):
+            if os.name != "nt":
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(child.pid, signal.SIGTERM)
+            child.terminate()
+    _, alive = psutil.wait_procs(descendants, timeout=0.5)
+    for child in alive:
+        with suppress(psutil.Error):
+            if os.name != "nt":
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(child.pid, signal.SIGKILL)
+            child.kill()

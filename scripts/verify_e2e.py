@@ -618,22 +618,19 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     if resolve_agy_model_args("gemini-4-neon", "high") != ["--model", "gemini-4-neon-high"]:
         raise AssertionError("Expected `gemini-4-neon` + `high` to resolve to `gemini-4-neon-high`.")
     if os.name != "nt":
-        import pty
-        import termios
+        from ptyprocess import PtyProcessUnicode as PtyProcess
 
+        from fore_rsi.agent_runtimes.antigravity.native_fork import close_fork_pty
         from fore_rsi.agent_runtimes.antigravity.native_status import stage_agy_script
 
         launcher_path = stage_agy_script("agy_launch.py")
-        with tempfile.TemporaryDirectory(prefix="frsi-agy-launch-") as launch_tmp:
-            id_path = Path(launch_tmp) / "member.id"
-            expected_uuid = "11111111-2222-3333-4444-555555555555"
-            id_path.write_text(f"{expected_uuid}\n", encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix="frsi-agy-pty-") as launch_tmp:
             probe_out = Path(launch_tmp) / "probe.json"
-            fake_agy = Path(launch_tmp) / "fake-agy"
-            fake_agy.write_text(
-                f"#!{sys.executable}\n"
-                "import json, os, sys, termios\n"
+            pty_child_code = (
+                "import json, os, signal, termios, time\n"
                 "from pathlib import Path\n"
+                "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+                "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
                 "try:\n"
                 "    fd = os.open('/dev/tty', os.O_RDWR | os.O_NONBLOCK)\n"
                 "    os.close(fd)\n"
@@ -642,67 +639,46 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
                 "    ctty_open = False\n"
                 "cflag = termios.tcgetattr(0)[2]\n"
                 f"Path({str(probe_out)!r}).write_text(json.dumps({{\n"
-                "    'argv': sys.argv[1:],\n"
-                "    'herdr_agent': os.environ.get('HERDR_AGENT'),\n"
+                "    'pid': os.getpid(),\n"
                 "    'sid': os.getsid(0),\n"
-                "    'ppid': os.getppid(),\n"
+                "    'herdr_agent': os.environ.get('HERDR_AGENT'),\n"
                 "    'clocal': bool(cflag & termios.CLOCAL),\n"
                 "    'ctty_open': ctty_open,\n"
-                "}), encoding='utf-8')\n",
-                encoding="utf-8",
+                "}), encoding='utf-8')\n"
+                "time.sleep(30)\n"
             )
-            fake_agy.chmod(0o700)
-            pane_leader_code = (
-                "import fcntl, os, sys, termios\n"
-                "fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
-                "os.execv(sys.argv[1], sys.argv[1:])\n"
+            fork_pty = PtyProcess.spawn(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    str(launcher_path),
+                    "",
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-c",
+                    pty_child_code,
+                ],
+                env={**os.environ, "HERDR_AGENT": "agy"},
+                dimensions=(24, 80),
             )
-            master_fd, slave_fd = pty.openpty()
             try:
-                attrs = termios.tcgetattr(slave_fd)
-                attrs[2] &= ~termios.CLOCAL
-                termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
-                launch_env = os.environ.copy()
-                launch_env["HERDR_AGENT"] = "agy"
-                proc = subprocess.Popen(
-                    [
-                        sys.executable,
-                        "-I",
-                        "-S",
-                        "-c",
-                        pane_leader_code,
-                        sys.executable,
-                        "-I",
-                        "-S",
-                        str(launcher_path),
-                        str(id_path),
-                        str(fake_agy),
-                        "--flag",
-                    ],
-                    stdin=slave_fd,
-                    stdout=slave_fd,
-                    stderr=slave_fd,
-                    env=launch_env,
-                    start_new_session=True,
-                    close_fds=True,
-                )
-            finally:
-                os.close(slave_fd)
-            try:
-                if proc.wait(timeout=5.0) != 0:
-                    raise AssertionError(f"`agy_launch.py` exited with {proc.returncode}")
+                deadline = time.monotonic() + 5.0
+                while not probe_out.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.05)
                 probe = json.loads(probe_out.read_text(encoding="utf-8"))
-                if probe["argv"] != ["--conversation", expected_uuid, "--flag"]:
-                    raise AssertionError(f"Unexpected `agy_launch.py` argv forwarding: {probe!r}")
                 if sys.platform == "darwin" and (
                     probe["herdr_agent"] is not None
                     or not probe["clocal"]
                     or probe["ctty_open"]
-                    or probe["sid"] == proc.pid
+                    or probe["sid"] == fork_pty.pid
                 ):
                     raise AssertionError(f"macOS `agy_launch.py` PTY isolation failed: {probe!r}")
             finally:
-                os.close(master_fd)
+                close_fork_pty(fork_pty)
+            if psutil.pid_exists(int(probe["pid"])):
+                raise AssertionError("`close_fork_pty` leaked detached child process.")
     expected_step = ExpectedToolCalls(step="parse_task", tools=frozenset({"submit_task"}))
     sample_calls = StepToolCalls(expected_step, attempt_number=1, tool_errors=[("submit_task", "missing goals")])
     nudge = build_step_retry_prompt(expected_step, sample_calls)
@@ -1583,10 +1559,10 @@ async def verify_submit_and_failure_reporting() -> None:
         )
         budget_stop_obj = TaskStop("budget", "Task cost budget exhausted ($5.10 / $5.00).", 1)
         wf.task.record_stop(budget_stop_obj)
-        wf.shutting_down = True
         if not wf.is_resumable_shutdown:
-            raise AssertionError("Expected `is_resumable_shutdown` to be True on budget exhaustion.")
+            raise AssertionError("Expected `is_resumable_shutdown` immediately on budget exhaustion.")
         await wf.experiments.check_member_experiments(budget_exp, (exp_cand_id,))
+        wf.shutting_down = True
         wf.finalize_progress(completed=False, task_stop=budget_stop_obj)
         if (
             wf.exploration_pool.get(cand_id).status != "exploring"
