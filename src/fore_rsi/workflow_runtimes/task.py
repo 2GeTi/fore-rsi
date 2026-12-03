@@ -344,9 +344,8 @@ class Task:
 
     def flush_elapsed(self) -> None:
         """Persist total accumulated active seconds to `<session>/runtime/task/elapsed.json`."""
-        if not self.task_revisions:
+        if not self.task_revisions or not self.directory.is_dir():
             return
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_text(
             self.directory / TASK_ELAPSED_FILENAME,
             json.dumps({"elapsed_seconds": round(self.elapsed_seconds, 3)}, indent=2) + "\n",
@@ -464,6 +463,8 @@ class Task:
         self.recorded_stop = stop
         self.pause_clock()
         self.notify_observers()
+        if not self.session_directory.is_dir():
+            return
         write_private_text(
             self.directory / TASK_STOP_FILENAME, json.dumps(asdict(stop), indent=2) + "\n"
         )

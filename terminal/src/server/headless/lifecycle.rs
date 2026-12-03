@@ -365,6 +365,17 @@ impl HeadlessServer {
         Ok(())
     }
 
+    /// Returns whether this server still owns its public client and API socket files on disk.
+    pub(super) fn owns_public_sockets(&self) -> bool {
+        let client_owned = socket_file_identity(&self.client_socket_path)
+            .is_ok_and(|current| current == self.client_socket_identity);
+        let api_owned = self
+            .api_server
+            .as_ref()
+            .is_none_or(api::ServerHandle::owns_socket_file);
+        client_owned && api_owned
+    }
+
     /// Removes socket files created by the server.
     pub(super) fn cleanup_sockets(&self) -> io::Result<()> {
         if let Err(err) =

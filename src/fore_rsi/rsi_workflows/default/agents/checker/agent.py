@@ -183,10 +183,12 @@ class CheckerAgent(BaseAgent):
         if confirmation.condition not in revision.task_submission.constraints.stop_conditions:
             raise ToolError("task_stop.condition must match a declared whole-task stop condition verbatim.")
         item = self.workflow.exploration_pool.get(exploration_item_id)
+        item_dir = self.workflow.exploration_pool.item_directory(exploration_item_id, item.name)
         uses_experiments = bool(
             revision.task_submission.agent_team.roles.get("Experimenter")
             or item.experiment_spec
-            or item.prior_stage_durations
+            or any(s > 0 for s in item.prior_stage_durations)
+            or any(item_dir.glob("experiment_report.stage-*"))
             or item.experiment_result is not None
         )
         if (

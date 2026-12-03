@@ -366,7 +366,7 @@ async def submit_exploration_update(
             elif exploration_item.prior_stage_durations and has_experiment:
                 heading = f"Stage {stage_number} submission"
             elif exploration_item.prior_stage_durations and not has_experiment:
-                heading = f"Stage {stage_number} conclusion submission (no additional experiment)"
+                heading = f"Stage {stage_number} submission (no experiment)"
             else:
                 heading = "Exploration submission"
 
@@ -432,9 +432,15 @@ async def submit_next_action(
             explorer.record_draft_path, required=False, label="conclusion record"
         )
         if action in ("retry_experiment", "advance_experiment"):
-            if item.experiment_result is None:
+            if item_id == BASELINE_ID and action == "advance_experiment":
                 raise ValueError(
-                    f"Cannot use {action!r} when no experiment report has been recorded on this item."
+                    "Baseline item '0' cannot use 'advance_experiment'; use 'retry_experiment' to revise "
+                    "baseline setup or finalize '#0' with publish=true."
+                )
+            if action == "retry_experiment" and item.experiment_result is None:
+                raise ValueError(
+                    "Cannot use 'retry_experiment' when no experiment report has been recorded on this item; "
+                    "use 'advance_experiment' to continue to the next stage in place."
                 )
             if adopted_conditions:
                 raise ValueError(
@@ -780,6 +786,17 @@ def archive_retired_workspace(checkout: Path, patch_file: Path) -> None:
         truncation_marker = "\n# [truncated]\n"
         reserved_bytes = (1 if status_header else 0) + len(truncation_marker.encode("utf-8"))
         truncated_early = False
+        if tracked_blocks := list(diff_blocks):
+            diff_blocks.clear()
+            budget_bytes = len(status_header.encode("utf-8")) if status_header else 0
+            for full_tracked in tracked_blocks:
+                for file_patch in split_git_diff_blocks(full_tracked):
+                    entry_bytes = len(file_patch.encode("utf-8"))
+                    if budget_bytes + entry_bytes + reserved_bytes > MAX_ARCHIVED_DIFF_BYTES:
+                        truncated_early = True
+                        continue
+                    diff_blocks.append(file_patch)
+                    budget_bytes += entry_bytes
         for rel_str in untracked_rel_paths:
             if budget_bytes + reserved_bytes >= MAX_ARCHIVED_DIFF_BYTES:
                 truncated_early = True
@@ -835,6 +852,20 @@ def archive_retired_workspace(checkout: Path, patch_file: Path) -> None:
         elif truncated_early:
             combined = combined.rstrip("\n") + truncation_marker
         write_private_text(patch_file, combined)
+
+
+def split_git_diff_blocks(tracked_diff: str) -> list[str]:
+    """Split `git diff HEAD` output into complete per-file unified diff blocks."""
+    if not tracked_diff:
+        return []
+    blocks: list[str] = []
+    start = 0
+    marker = "\ndiff --git "
+    while (pos := tracked_diff.find(marker, start)) != -1:
+        blocks.append(tracked_diff[start : pos + 1])
+        start = pos + 1
+    blocks.append(tracked_diff[start:])
+    return blocks
 
 
 def format_untracked_file_diff(rel_posix: str, text: str, *, executable: bool = False) -> str:

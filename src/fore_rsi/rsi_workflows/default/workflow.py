@@ -629,6 +629,8 @@ class DefaultWorkflow(BaseWorkflow):
         Flushing `runtime/task/elapsed.json` at the same cadence bounds how much active runtime a
         host crash or forced kill can lose before `time_budget` is re-evaluated on resume.
         """
+        if self.storage_abandoned:
+            return
         self.task.flush_elapsed()
         if not hasattr(self, "exploration") or not hasattr(self, "experiments"):
             return
@@ -890,7 +892,7 @@ class DefaultWorkflow(BaseWorkflow):
 
     def finalize_progress(self, *, completed: bool, task_stop: TaskStop | None) -> None:
         """Finalize exploration items on completion/task-stop, or checkpoint resumable state on pause."""
-        if self.task.current_task is None:
+        if self.storage_abandoned or self.task.current_task is None:
             return
         if completed:
             self.exploration.group_states.clear()
@@ -967,6 +969,8 @@ class DefaultWorkflow(BaseWorkflow):
         and `run` for the final outcome. `report.md` is a projection of `ExplorationPool` and
         session usage, so a rendering failure is logged and retried instead of cancelling subflows.
         """
+        if self.storage_abandoned:
+            return
         revision = self.task.current_task
         assert revision is not None
 

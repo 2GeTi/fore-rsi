@@ -2232,7 +2232,7 @@ class ExperimentSubflow:
             return 0
         item = self.exploration_pool.get(item_id)
         if (
-            item.prior_stage_durations
+            any(s > 0 for s in item.prior_stage_durations)
             or len(item.parent_exploration_ids) > 1
             or item_id in self.deferred_by
             or (max(1, item.required_units) > 1 and self.fast_lane_bypasses.get(item_id, 0) >= 1)

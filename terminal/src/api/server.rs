@@ -54,6 +54,10 @@ impl Drop for ServerHandle {
 }
 
 impl ServerHandle {
+    pub(crate) fn owns_socket_file(&self) -> bool {
+        socket_file_identity(&self.path).is_ok_and(|current| current == self.identity)
+    }
+
     pub(crate) fn remove_socket_file_if_owned(&self) -> std::io::Result<()> {
         remove_socket_file_if_owned(&self.path, &self.identity)
     }

@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import platform
+import sqlite3
 from collections.abc import Sequence
 from itertools import groupby
 from operator import itemgetter
@@ -94,6 +95,9 @@ class CodexAgentRuntime(AgentRuntime):
         )
         self.app_server: CodexAppServer | None = None
         self.thread: CodexThread | None = None
+        self.saved_thread_id: str | None = None
+        self.launched_max_subagents: int | None = agent_config.max_subagents
+        self.config_restart_pending = False
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation and interactive authentication
@@ -232,11 +236,31 @@ class CodexAgentRuntime(AgentRuntime):
             on_activity=lambda assistant: self.record_stream_activity(assistant_output=assistant),
             on_prompt_accepted=self.mark_prompt_accepted,
         )
-        settings = [*self.NON_INTERACTIVE_SETTINGS, *self.tool_mcp_args()]
-        if self.system_prompt_text is not None:
-            settings.extend(["-c", f"developer_instructions={json.dumps(self.system_prompt_text)}"])
+        settings = [
+            *self.NON_INTERACTIVE_SETTINGS,
+            *self.subagent_settings(),
+            *self.tool_mcp_args(),
+        ]
+        if (effective_prompt := self.effective_system_prompt()) is not None:
+            settings.extend(["-c", f"developer_instructions={json.dumps(effective_prompt)}"])
+        self.launched_max_subagents = self.agent_config.max_subagents
+        self.config_restart_pending = False
         await server.start(await self.ensure_installed(), settings)
         return server
+
+    def subagent_settings(self) -> list[str]:
+        """Return native Codex `-c` overrides enforcing `self.agent_config.max_subagents`."""
+        limit = self.agent_config.max_subagents
+        if limit is None:
+            return []
+        if limit <= 0:
+            return [
+                "-c",
+                "features.multi_agent=false",
+                "-c",
+                "features.multi_agent_v2=false",
+            ]
+        return ["-c", f"agents.max_threads={limit}"]
 
     async def capture_fork_snapshot(self) -> RuntimeForkSource:
         """Fork this settled Codex thread into an immutable snapshot thread registered for cleanup."""
@@ -326,6 +350,14 @@ class CodexAgentRuntime(AgentRuntime):
             self.app_server.thread_id,
         ]
 
+    def refresh_agent_config(self) -> None:
+        """Schedule an `app_server` restart on the next idle boundary when `max_subagents` changes."""
+        if (
+            self.app_server is not None
+            and self.launched_max_subagents != self.agent_config.max_subagents
+        ):
+            self.config_restart_pending = True
+
     def launch_environment(self) -> dict[str, str]:
         """Pass `CODEX_HOME` and the private WebSocket capability token to the attached TUI pane."""
         if self.app_server is None:
@@ -401,12 +433,37 @@ class CodexAgentRuntime(AgentRuntime):
             return False
 
     async def is_healthy(self) -> bool:
-        """Return whether `CodexAppServer`'s WebSocket and the attached TUI pane are both live."""
+        """Return whether `CodexAppServer`'s WebSocket and pane are live with up-to-date instructions."""
+        if (
+            self.config_restart_pending
+            and self.app_server is not None
+            and not self.app_server.pending_inputs
+            and not self.app_server.in_flight_items
+        ):
+            return False
         return (
             self.app_server is not None
             and self.app_server.connection is not None
             and await super().is_healthy()
         )
+
+    def native_session_id(self) -> str | None:
+        """Return this member's Codex `thread_id` (live on `self.thread` or persisted in `.id`)."""
+        if self.thread is not None:
+            self.saved_thread_id = self.thread.id
+            return self.thread.id
+        if self.saved_thread_id is not None:
+            return self.saved_thread_id
+        record = self.get_agent_file_path(".id")
+        if not record.is_file():
+            return None
+        try:
+            resolved = member_thread_id(self.workflow_directory, record)
+        except (OSError, ValueError, sqlite3.Error):
+            return None
+        if resolved is not None:
+            self.saved_thread_id = resolved
+        return resolved
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return rollout files belonging exclusively to this member's pinned `CodexThread`."""

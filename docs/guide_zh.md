@@ -14,7 +14,7 @@
 | 固定约束 | 所有候选方案必须保持不变的前提，例如模型权重、数值精度、接口兼容性或部署资源上限 |
 | 实验资源 | 可用硬件或集群总容量、可独立分配的设备槽位或并发名额（permits），以及作业清理核验要求 |
 | 评测方式 | 建立基线 `#0` 和完整候选验收所用的参考命令、数据集、随机种子、预热设置及质量检查方法，以及可选的快速探索验证方式（如独立脚本或单工况切片；Experimenter 会在启动初期将宿主机共享原生环境、只读资产与持久化缓存准备一次并在各分支间直接复用） |
-| 团队与排期 | 各角色配额（`Explorer`、`Checker`、`Experimenter` 以及默认每 1 小时巡查一次的 `Watchdog`，可按需调整或关闭）、可选的角色后端（`harness`）与模型及推理强度、巡查间隔、时间/Token/美元金额预算或全任务停止条件 |
+| 团队与排期 | 各角色配额（`Explorer`、`Checker`、`Experimenter` 以及默认每 1 小时巡查一次的 `Watchdog`，可按需调整或关闭）、可选的角色后端（`harness`）、模型、推理强度与单成员并发子代理上限（`max_subagents`）、巡查间隔、时间/Token/美元金额预算或全任务停止条件 |
 
 ### 最小可用任务模板
 
@@ -94,9 +94,9 @@ ForeRSI 会根据所选模型的容量上限尽可能按最大窗口自动配置
 
 ### 调整团队规模、混搭后端与模型，或配置 Watchdog 巡查频率
 
-你可以随时让 Coordinator 增减各角色并发数、为不同角色（或同一角色的不同槽位）指定后端（`pi`、`codex`、`claude`、`agy`）、模型与推理强度，或启用及调整 Watchdog 巡查周期。例如：
+你可以随时让 Coordinator 增减各角色并发数、为不同角色（或同一角色的不同槽位）指定后端（`pi`、`codex`、`claude`、`agy`）、模型、推理强度及单成员并发原生子代理上限（`max_subagents`，设为 `0` 可禁用子代理），或启用及调整 Watchdog 巡查周期。例如：
 
-> 配置 2 个 Explorer 使用 claude 的 opus、2 个 Explorer 使用 codex 的 gpt-5.4（均为 high 推理强度），4 个 Checker 使用 codex 的 gpt-5.4，2 个 Experimenter 使用 pi 共用 4 张 GPU，并让 Watchdog 每 20 分钟巡查一次进展。
+> 配置 2 个 Explorer 使用 claude 的 opus（每个最多 3 个子代理）、2 个 Explorer 使用 codex 的 gpt-5.4（均为 high 推理强度），4 个 Checker 使用 codex 的 gpt-5.4，2 个 Experimenter 使用 pi 共用 4 张 GPU，并让 Watchdog 每 20 分钟巡查一次进展。
 
 当 Experimenter 人数或实验资源池发生变更时，ForeRSI 会先暂停新实验派发，等待正在运行的测试收尾后刷新共享资源池并调整团队规模，随后恢复执行队列中的实验。
 

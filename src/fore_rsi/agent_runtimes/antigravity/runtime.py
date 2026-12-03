@@ -8,11 +8,13 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
 from collections import deque
 from collections.abc import Sequence
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import ClassVar, Self
 from uuid import UUID, uuid4
@@ -34,7 +36,12 @@ from fore_rsi.agent_runtimes.base_runtime import (
 )
 from fore_rsi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
 from fore_rsi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
-from fore_rsi.config import AgentConfig
+from fore_rsi.agent_runtimes.usage import (
+    AGY_SUBAGENT_CREATED_RE,
+    discover_agy_descendant_ids,
+    find_agy_transcript,
+)
+from fore_rsi.config import AgentConfig, WorkflowConfig
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.terminal import run_terminal
 
@@ -53,6 +60,8 @@ PLACEHOLDER_PREFIXES = (
     "Type a message",
 )
 ANSI_DIM_COMPOSER_RE = re.compile(r">\s*(?:\x1b\[[0-9;]*[2m]|\x1b\[90m|\x1b\[38;5;24\dm)")
+AGY_MESSAGE_SENT_RE = re.compile(r'Message sent to "([0-9a-fA-F-]{36})"')
+AGY_SYSTEM_SENDER_RE = re.compile(r"\bsender=([0-9a-fA-F-]{36})\b")
 SETTLED_COMPOSER_STATES = frozenset({"idle", "error"})
 
 
@@ -137,6 +146,19 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.awaiting_start_deadline: float | None = None
         self.awaiting_background_tasks = False
         self.background_wait_deadline: float | None = None
+        self.background_wait_started_wall = 0.0
+        self.background_wait_started_mono = 0.0
+        self.subagent_cursor_path: Path | None = None
+        self.subagent_cursor_ino = 0
+        self.subagent_cursor_offset = 0
+        self.session_spawned_subagents = 0
+        self.known_subagent_ids: set[str] = set()
+        self.running_subagent_ids: set[str] = set()
+        self.latest_planner_step_index = -1
+        self.pending_step_spawns = 0
+        self.pending_step_anchor = -1
+        self.last_child_mtime_check_mono = 0.0
+        self.cached_child_mtime = 0.0
         self.completed_step_cancelled = False
         self.failure: str | None = None
         self.fork_cost_baseline: float | None = None
@@ -270,6 +292,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.expected_launch_id = self.conversation_id
         self.status_file.unlink(missing_ok=True)
         self.prepare_member_customizations(system_prompt=self.system_prompt_text)
+        self.reset_subagent_session_watermark()
 
         async with self.changed:
             self.status_ready = False
@@ -286,6 +309,9 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.awaiting_start_deadline = None
             self.awaiting_background_tasks = False
             self.background_wait_deadline = None
+            self.background_wait_started_wall = 0.0
+            self.background_wait_started_mono = 0.0
+            self.pending_step_spawns = 0
             self.completed_step_cancelled = False
             self.failure = None
             self.changed.notify_all()
@@ -625,7 +651,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         Settle state machine:
             `failure` or `closed`                      --> raise `RuntimeError`
             `awaiting_background_tasks` & `step_completed` --> clear wait & `workflow_turn_active`
-            `awaiting_background_tasks` >= 600s        --> clear readiness & raise timeout `RuntimeError`
+            `awaiting_background_tasks` >= 1800s       --> clear readiness & raise timeout `RuntimeError`
             queues empty & `!workflow_turn_active` & `!active_turn` & `idle` --> return
         """
         while True:
@@ -648,21 +674,37 @@ class AntigravityAgentRuntime(AgentRuntime):
                         self.workflow_turn_active = False
                         self.completed_step_cancelled = False
                         self.changed.notify_all()
-                    elif (
-                        self.background_wait_deadline is not None
-                        and time.monotonic() >= self.background_wait_deadline
-                    ):
-                        self.awaiting_background_tasks = False
-                        self.background_wait_deadline = None
-                        self.workflow_turn_active = False
-                        self.completed_step_cancelled = False
-                        self.status_ready = False
-                        self.mcp_ready = False
-                        self.changed.notify_all()
-                        raise RuntimeError(
-                            "Antigravity background task did not wake the workflow turn within "
-                            f"{self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS:.0f}s."
-                        )
+                    else:
+                        if self.background_wait_deadline is not None:
+                            _, _, child_mtime = self.inspect_subagent_state(
+                                include_child_mtime=True
+                            )
+                            if (
+                                child_mtime > 0.0
+                                and child_mtime >= self.background_wait_started_wall - 1.0
+                            ):
+                                child_mono = self.background_wait_started_mono + max(
+                                    0.0, child_mtime - self.background_wait_started_wall
+                                )
+                                self.background_wait_deadline = max(
+                                    self.background_wait_deadline,
+                                    child_mono + self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS,
+                                )
+                        if (
+                            self.background_wait_deadline is not None
+                            and time.monotonic() >= self.background_wait_deadline
+                        ):
+                            self.awaiting_background_tasks = False
+                            self.background_wait_deadline = None
+                            self.workflow_turn_active = False
+                            self.completed_step_cancelled = False
+                            self.status_ready = False
+                            self.mcp_ready = False
+                            self.changed.notify_all()
+                            raise RuntimeError(
+                                "Antigravity background task did not wake the workflow turn within "
+                                f"{self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS:.0f}s."
+                            )
                 if (
                     not self.steers
                     and not self.queue
@@ -725,6 +767,8 @@ class AntigravityAgentRuntime(AgentRuntime):
             if self.agent_state in SETTLED_COMPOSER_STATES:
                 self.awaiting_background_tasks = False
                 self.background_wait_deadline = None
+                self.background_wait_started_wall = 0.0
+                self.background_wait_started_mono = 0.0
                 self.workflow_turn_active = False
                 self.completed_step_cancelled = False
                 self.changed.notify_all()
@@ -753,6 +797,9 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.awaiting_start_deadline = None
             self.awaiting_background_tasks = False
             self.background_wait_deadline = None
+            self.background_wait_started_wall = 0.0
+            self.background_wait_started_mono = 0.0
+            self.pending_step_spawns = 0
             self.active_turn = False
             self.workflow_turn_active = False
             self.failure = None
@@ -797,18 +844,23 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Return whether the native `agy` terminal pane is live and reported ready."""
         return self.status_ready and self.mcp_ready and await super().is_healthy()
 
-    def conversation_files(self) -> tuple[Path, ...]:
-        """Return native `transcript.jsonl` files for this member's bound `conversation_id`."""
+    def native_session_id(self) -> str | None:
+        """Return this member's Antigravity `conversation_id` UUID (live or persisted in `.id`)."""
         if self.conversation_id is None and self.id_file.is_file():
             try:
                 self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
             except (OSError, ValueError):
                 pass
-        if self.conversation_id is None:
+        return self.conversation_id
+
+    def conversation_files(self) -> tuple[Path, ...]:
+        """Return native `transcript.jsonl` files for this member's bound `conversation_id`."""
+        conv_id = self.native_session_id()
+        if conv_id is None:
             return ()
         native_root = Path.home() / ".gemini"
         roots = [
-            (native_root / store / "brain" / self.conversation_id).resolve()
+            (native_root / store / "brain" / conv_id).resolve()
             for store in ("antigravity-cli", "antigravity")
         ]
         records: list[Path] = []
@@ -824,25 +876,85 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     @classmethod
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
-        """Delete `.pb` conversation blobs, `brain/<uuid>` trees, and `frsi_*` MCP caches."""
+        """Delete `.db`/`.pb` conversation stores, `brain/<uuid>` trees, summaries, and `frsi_*` MCP caches."""
         agy_directory = cls.harness_dir(workflow_directory)
         native_root = Path.home() / ".gemini"
-        for record in (*agy_directory.glob("member-*.id"), *agy_directory.glob("snapshot-*.id")):
+        session_ids: set[str] = set()
+        for record in (
+            *agy_directory.glob("member-*.id"),
+            *agy_directory.glob("member-*.seed-id"),
+            *agy_directory.glob("snapshot-*.id"),
+        ):
             try:
-                session_id = str(UUID(record.read_text(encoding="utf-8").strip()))
+                session_ids.add(str(UUID(record.read_text(encoding="utf-8").strip())))
             except (OSError, ValueError):
                 continue
-            for store in ("antigravity-cli", "antigravity"):
-                store_root = native_root / store
-                (store_root / "conversations" / f"{session_id}.pb").unlink(missing_ok=True)
+
+        checkpoint_path = (
+            workflow_directory
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            / "checkpoint.json"
+        )
+        if checkpoint_path.is_file():
+            with suppress(OSError, ValueError):
+                raw_ckpt = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+                retired = raw_ckpt.get("retired_records") if isinstance(raw_ckpt, dict) else None
+                if isinstance(retired, dict):
+                    for paths in retired.values():
+                        if not isinstance(paths, list):
+                            continue
+                        for raw_path in paths:
+                            if not isinstance(raw_path, str):
+                                continue
+                            parts = Path(raw_path).parts
+                            if "brain" in parts:
+                                idx = parts.index("brain")
+                                if idx + 1 < len(parts):
+                                    with suppress(ValueError):
+                                        session_ids.add(str(UUID(parts[idx + 1])))
+
+        if session_ids:
+            session_ids.update(discover_agy_descendant_ids(tuple(session_ids)))
+
+        for store in ("antigravity-cli", "antigravity"):
+            store_root = native_root / store
+            conv_root = store_root / "conversations"
+            for session_id in session_ids:
+                for suffix in (".pb", ".db", ".db-wal", ".db-shm"):
+                    (conv_root / f"{session_id}{suffix}").unlink(missing_ok=True)
                 shutil.rmtree(store_root / "brain" / session_id, ignore_errors=True)
+            summaries_db = store_root / "conversation_summaries.db"
+            if session_ids and summaries_db.is_file():
+                with suppress(sqlite3.Error, OSError), closing(
+                    sqlite3.connect(summaries_db, timeout=2.0)
+                ) as conn, conn:
+                    placeholders = ",".join("?" for _ in session_ids)
+                    params = tuple(session_ids)
+                    for table in ("conversation_summaries", "conversations_fts"):
+                        with suppress(sqlite3.Error):
+                            conn.execute(
+                                f"DELETE FROM {table} WHERE conversation_id IN ({placeholders})",
+                                params,
+                            )
+                    with suppress(sqlite3.Error):
+                        conn.execute(
+                            f"DELETE FROM conversation_parents WHERE conversation_id IN ({placeholders}) "
+                            f"OR parent_id IN ({placeholders})",
+                            params + params,
+                        )
+
         name_file = agy_directory / "mcp-name"
         if name_file.is_file():
             try:
                 mcp_name = name_file.read_text(encoding="utf-8").strip()
             except OSError:
                 mcp_name = ""
-            if mcp_name.startswith("frsi_") and "/" not in mcp_name and "\\" not in mcp_name:
+            if (
+                mcp_name.startswith(("frsi_", "fore_rsi_"))
+                and "/" not in mcp_name
+                and "\\" not in mcp_name
+            ):
                 for store in ("antigravity-cli", "antigravity"):
                     shutil.rmtree(native_root / store / "mcp" / mcp_name, ignore_errors=True)
 
@@ -1132,6 +1244,9 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.awaiting_start_deadline = None
             self.awaiting_background_tasks = False
             self.background_wait_deadline = None
+            self.background_wait_started_wall = 0.0
+            self.background_wait_started_mono = 0.0
+            self.pending_step_spawns = 0
             self.active_turn = False
             self.workflow_turn_active = False
 
@@ -1167,6 +1282,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 self.pre_invocation_seen = True
                 self.awaiting_background_tasks = False
                 self.background_wait_deadline = None
+                self.pending_step_spawns = 0
                 self.idle_since = None
                 self.error_since = None
                 self.record_stream_activity(assistant_output=False)
@@ -1192,6 +1308,37 @@ class AntigravityAgentRuntime(AgentRuntime):
                     )
                 ):
                     return JSONResponse({"decision": "allow"})
+                if tool_name == "invoke_subagent" and (
+                    max_sub := self.agent_config.max_subagents
+                ) is not None:
+                    if max_sub <= 0:
+                        return JSONResponse(
+                            {
+                                "decision": "deny",
+                                "reason": (
+                                    "Subagents are disabled for this role (`max_subagents=0`); "
+                                    "complete the work directly in this session."
+                                ),
+                            }
+                        )
+                    _, active_on_disk, _ = self.inspect_subagent_state(include_child_mtime=False)
+                    if self.latest_planner_step_index != self.pending_step_anchor:
+                        self.pending_step_spawns = 0
+                        self.pending_step_anchor = self.latest_planner_step_index
+                    active_total = active_on_disk + self.pending_step_spawns
+                    if active_total >= max_sub:
+                        return JSONResponse(
+                            {
+                                "decision": "deny",
+                                "reason": (
+                                    f"Role subagent limit reached ({active_total}/{max_sub} active "
+                                    f"subagents; `max_subagents={max_sub}`). Wait for an active "
+                                    "subagent to finish before invoking another."
+                                ),
+                            }
+                        )
+                    self.pending_step_spawns += 1
+                    return JSONResponse({"decision": "allow"})
                 if self.workflow_turn_active and tool_name in {
                     "ask_question",
                     "ask_user",
@@ -1214,6 +1361,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 fully_idle = payload.get("fullyIdle") is not False
                 self.active_turn = False
                 self.pre_invocation_seen = False
+                self.pending_step_spawns = 0
                 self.idle_since = None
                 self.error_since = None
                 self.awaiting_turn_start = False
@@ -1244,9 +1392,12 @@ class AntigravityAgentRuntime(AgentRuntime):
                     ):
                         # Stage: `agy` backgrounds commands exceeding `WaitMsBeforeAsync` (10s) and
                         # prompts the model to pause its invocation until reactive task wakeup.
+                        now_mono = time.monotonic()
                         self.awaiting_background_tasks = True
+                        self.background_wait_started_wall = time.time()
+                        self.background_wait_started_mono = now_mono
                         self.background_wait_deadline = (
-                            time.monotonic() + self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS
+                            now_mono + self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS
                         )
                     else:
                         self.awaiting_background_tasks = False
@@ -1279,7 +1430,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         else:
             mcp_path.unlink(missing_ok=True)
 
-        effective_prompt = system_prompt if system_prompt is not None else self.system_prompt_text
+        effective_prompt = self.effective_system_prompt(system_prompt)
         rule_path = agents_root / "rules" / "fore-rsi-role.md"
         if effective_prompt:
             write_private_text(
@@ -1295,7 +1446,8 @@ class AntigravityAgentRuntime(AgentRuntime):
             else 'exec "$FORE_RSI_AGY_PYTHON" -I -S "$FORE_RSI_AGY_TURN_HOOK"'
         )
         matcher = (
-            f"ask_question|ask_user|ask_user_question|mcp_{self.server_name}_.*|mcp__{self.server_name}__.*"
+            "ask_question|ask_user|ask_user_question|invoke_subagent|"
+            f"mcp_{self.server_name}_.*|mcp__{self.server_name}__.*"
         )
         hooks_config = {
             "fore-rsi": {
@@ -1326,6 +1478,169 @@ class AntigravityAgentRuntime(AgentRuntime):
         ):
             settings["modelProvider"] = "gemini"
         write_private_text(self.settings_file, json.dumps(settings, ensure_ascii=False) + "\n")
+
+    def refresh_agent_config(self) -> None:
+        """Update `.agents/rules/fore-rsi-role.md` when `max_subagents` changes mid-session."""
+        agents_root = self.member_workspace / ".agents"
+        if not agents_root.is_dir():
+            return
+        rule_path = agents_root / "rules" / "fore-rsi-role.md"
+        if effective_prompt := self.effective_system_prompt():
+            write_private_text(
+                rule_path,
+                f"---\ntrigger: always_on\n---\n\n{effective_prompt.strip()}\n",
+            )
+        else:
+            rule_path.unlink(missing_ok=True)
+
+    def reset_subagent_session_watermark(self) -> None:
+        """Advance the live subagent cursor past pre-restart transcript history on launch/resume."""
+        self.session_spawned_subagents = 0
+        self.known_subagent_ids.clear()
+        self.running_subagent_ids.clear()
+        self.latest_planner_step_index = -1
+        self.pending_step_spawns = 0
+        self.pending_step_anchor = -1
+        self.last_child_mtime_check_mono = 0.0
+        self.cached_child_mtime = 0.0
+        files = self.conversation_files()
+        if not files:
+            self.subagent_cursor_path = None
+            self.subagent_cursor_ino = 0
+            self.subagent_cursor_offset = 0
+            return
+        primary = files[0]
+        try:
+            st = primary.stat()
+        except OSError:
+            self.subagent_cursor_path = None
+            self.subagent_cursor_ino = 0
+            self.subagent_cursor_offset = 0
+            return
+        self.subagent_cursor_path = primary
+        self.subagent_cursor_ino = st.st_ino
+        self.subagent_cursor_offset = st.st_size
+
+    def inspect_subagent_state(self, *, include_child_mtime: bool = False) -> tuple[int, int, float]:
+        """Incrementally scan newly appended `transcript.jsonl` bytes for active subagent state."""
+        files = self.conversation_files()
+        if files:
+            primary = files[0]
+            try:
+                st = primary.stat()
+            except OSError:
+                st = None
+            if st is not None:
+                if (
+                    self.subagent_cursor_path != primary
+                    or self.subagent_cursor_ino != st.st_ino
+                    or st.st_size < self.subagent_cursor_offset
+                ):
+                    self.subagent_cursor_path = primary
+                    self.subagent_cursor_ino = st.st_ino
+                    self.subagent_cursor_offset = 0
+                    self.session_spawned_subagents = 0
+                    self.known_subagent_ids.clear()
+                    self.running_subagent_ids.clear()
+                    self.latest_planner_step_index = -1
+                    self.pending_step_spawns = 0
+                    self.pending_step_anchor = -1
+                if st.st_size > self.subagent_cursor_offset:
+                    try:
+                        with primary.open("rb") as stream:
+                            stream.seek(self.subagent_cursor_offset)
+                            chunk = stream.read()
+                    except OSError:
+                        chunk = b""
+                    last_nl = chunk.rfind(b"\n")
+                    if last_nl != -1:
+                        complete = chunk[: last_nl + 1]
+                        self.subagent_cursor_offset += len(complete)
+                        for raw_line in complete.decode("utf-8", errors="replace").splitlines():
+                            stripped = raw_line.strip()
+                            if not stripped:
+                                continue
+                            try:
+                                entry = json.loads(stripped)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(entry, dict):
+                                continue
+                            self.apply_subagent_transcript_entry(entry)
+
+        if not include_child_mtime or not self.known_subagent_ids:
+            return (self.session_spawned_subagents, len(self.running_subagent_ids), 0.0)
+
+        now_mono = time.monotonic()
+        if (now_mono - self.last_child_mtime_check_mono) >= 2.0:
+            self.last_child_mtime_check_mono = now_mono
+            latest_mtime = 0.0
+            all_children = dict.fromkeys(
+                (*self.known_subagent_ids, *discover_agy_descendant_ids(self.known_subagent_ids))
+            )
+            for cid in all_children:
+                if (child_tp := find_agy_transcript(cid)) is not None:
+                    try:
+                        latest_mtime = max(latest_mtime, child_tp.stat().st_mtime)
+                    except OSError:
+                        continue
+            self.cached_child_mtime = latest_mtime
+        return (
+            self.session_spawned_subagents,
+            len(self.running_subagent_ids),
+            self.cached_child_mtime,
+        )
+
+    def apply_subagent_transcript_entry(self, entry: dict[str, object]) -> None:
+        """Update live subagent tracking counters from one newly appended `transcript.jsonl` row."""
+        entry_type = entry.get("type")
+        content = entry.get("content")
+        if entry_type == "GENERIC" and isinstance(content, str):
+            if "Created the following subagent:" in content:
+                for raw_cid in AGY_SUBAGENT_CREATED_RE.findall(content):
+                    cid = raw_cid.lower()
+                    self.session_spawned_subagents += 1
+                    self.known_subagent_ids.add(cid)
+                    self.running_subagent_ids.add(cid)
+                    self.pending_step_spawns = max(0, self.pending_step_spawns - 1)
+            elif 'Message sent to "' in content:
+                for raw_cid in AGY_MESSAGE_SENT_RE.findall(content):
+                    cid = raw_cid.lower()
+                    if cid in self.known_subagent_ids:
+                        self.running_subagent_ids.add(cid)
+        elif entry_type == "SYSTEM_MESSAGE" and isinstance(content, str):
+            for raw_cid in AGY_SYSTEM_SENDER_RE.findall(content):
+                self.running_subagent_ids.discard(raw_cid.lower())
+        elif entry_type == "PLANNER_RESPONSE":
+            raw_step = entry.get("step_index")
+            if isinstance(raw_step, int):
+                self.latest_planner_step_index = raw_step
+            tool_calls = entry.get("tool_calls")
+            if not isinstance(tool_calls, list):
+                return
+            for call in tool_calls:
+                if not isinstance(call, dict) or call.get("name") != "manage_subagents":
+                    continue
+                args = call.get("args")
+                if not isinstance(args, dict):
+                    continue
+                action_raw = args.get("Action")
+                action = decode_transcript_arg(action_raw) if isinstance(action_raw, str) else ""
+                if action == "kill_all":
+                    self.running_subagent_ids.clear()
+                elif action == "kill":
+                    ids_raw = args.get("ConversationIds")
+                    if isinstance(ids_raw, str):
+                        try:
+                            ids_raw = json.loads(ids_raw)
+                        except json.JSONDecodeError:
+                            ids_raw = []
+                    if isinstance(ids_raw, list):
+                        for killed in ids_raw:
+                            if isinstance(killed, str):
+                                self.running_subagent_ids.discard(
+                                    decode_transcript_arg(killed).lower()
+                                )
 
     def record_status_cost(self, total_usd: float) -> None:
         """Persist cumulative USD cost reported by `agy`'s status line to `<member>.cost.json`."""

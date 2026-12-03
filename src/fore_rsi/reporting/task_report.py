@@ -509,8 +509,9 @@ def experiment_outcome(item: ExplorationItem, *, is_zh: bool = False) -> str:
         count = len(item.prior_stage_durations)
         durations = [format_seconds(s) for s in item.prior_stage_durations if s > 0]
         if is_zh:
-            suffix = f"（{' → '.join(durations)}）" if durations else ""
-            return f"已完成 {count} 轮阶段实验{suffix}"
+            if durations:
+                return f"已完成 {count} 轮阶段实验（{' → '.join(durations)}）"
+            return f"已完成 {count} 个阶段"
         suffix = f" ({' -> '.join(durations)})" if durations else ""
         return f"Completed {count} stage(s){suffix}"
     return "待测量" if is_zh else "Not measured"
