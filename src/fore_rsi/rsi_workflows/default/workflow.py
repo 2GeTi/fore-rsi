@@ -11,7 +11,7 @@ and keeps `<session>/report.md` synchronized with live and terminal pool updates
 import asyncio
 import json
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from time import monotonic
 from typing import ClassVar, Literal
@@ -36,7 +36,7 @@ from fore_rsi.workflow_runtimes.base_agent import (
     BaseAgent,
     first_recoverable_fault,
 )
-from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
+from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow, ReferenceSession
 from fore_rsi.workflow_runtimes.exploration_pool import ExplorationPool
 from fore_rsi.workflow_runtimes.knowledge_base import KnowledgeBase
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
@@ -327,6 +327,14 @@ class DefaultWorkflow(BaseWorkflow):
                 paused.add((group.workgroup_name, group.checker_name))
         return paused
 
+    def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
+        """Bind read-only `--reference` sessions and gate Experimenter seed study until adoption resolves."""
+        super().bind_reference_sessions(reference_sessions)
+        if self.reference_sessions and self.exploration_pool.is_empty():
+            self.initial_reference_resolved.clear()
+        else:
+            self.initial_reference_resolved.set()
+
     def has_target_profile(self) -> bool:
         """Return whether a non-empty `shared/target_profile.md` already exists on disk."""
         try:
@@ -343,7 +351,9 @@ class DefaultWorkflow(BaseWorkflow):
 
     def ensure_subflows_restored(self) -> None:
         """Restore subflow queues and group checkpoints once before mutating resumed subflows."""
-        if not self.reference_sessions or not self.exploration_pool.is_empty():
+        if self.reference_sessions and self.exploration_pool.is_empty():
+            self.initial_reference_resolved.clear()
+        else:
             self.initial_reference_resolved.set()
         if self.subflows_restored:
             return

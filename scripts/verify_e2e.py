@@ -235,6 +235,10 @@ async def verify_end_to_end(
             raise AssertionError(f"`common/system.j2` did not expose read-only reference paths:\n{ref_common_prompt}")
 
         ref_wf = ref_runner.workflow
+        if ref_wf.initial_reference_resolved.is_set():
+            raise AssertionError(
+                "Expected `initial_reference_resolved` to start cleared on empty `--reference` session."
+            )
         ref_task_sub = TaskSubmission.model_validate_json(
             (session_dir / "runtime" / "task" / "revision_1.json").read_text(encoding="utf-8")
         )
