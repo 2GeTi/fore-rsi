@@ -1501,7 +1501,10 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .frame;
         let focused_zh_text = rendered_lines(&focused_zh_frame).join("\n");
         assert!(focused_zh_text.contains("◉ 工作进展"), "{focused_zh_text}");
-        assert!(focused_zh_text.contains("⏸ 已暂停"), "{focused_zh_text}");
+        assert!(
+            focused_zh_text.contains("⏸ 当前状态：已暂停"),
+            "{focused_zh_text}"
+        );
         assert!(focused_zh_text.contains("▶ 恢复运行"), "{focused_zh_text}");
         assert!(!state.hits.sidebar_resume.is_empty());
         assert!(state.hits.sidebar_resume.y < state.hits.language_toggle.y);
@@ -1525,7 +1528,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let resuming_text = rendered_lines(&resuming_frame).join("\n");
         assert!(resuming_text.contains("↻ 恢复中…"), "{resuming_text}");
 
-        // Advertising a running session pins `● 运行中` + `⏸ 暂停` + `■ 终止` (with 2-click confirmation).
+        // Advertising a running session pins `● 当前状态：运行中` + `⏸ 暂停` + `■ 终止` (with 2-click confirmation).
         let mut running_snap = state.snapshot.as_deref().expect("snapshot").clone();
         running_snap.revision = 4;
         running_snap.panes[0]
@@ -1549,7 +1552,10 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .expect("compose running controls")
             .frame;
         let running_text = rendered_lines(&running_frame).join("\n");
-        assert!(running_text.contains("● 运行中"), "{running_text}");
+        assert!(
+            running_text.contains("● 当前状态：运行中"),
+            "{running_text}"
+        );
         assert!(running_text.contains("⏸ 暂停"), "{running_text}");
         assert!(running_text.contains("■ 终止"), "{running_text}");
         let finish_hit = state.hits.sidebar_finish;

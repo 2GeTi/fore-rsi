@@ -454,6 +454,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Return pane environment variables configuring compaction, status reporting, and hooks."""
         compact_tokens = AgentConfig.CONTEXT_WINDOW_TOKENS * AgentConfig.AUTO_COMPACT_PERCENT // 100
         environment = {
+            "HERDR_AGENT": self.harness_name,
             "AGY_CLI_AUTO_COMPACT_OVERRIDE": os.environ.get(
                 "AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens)
             ),
