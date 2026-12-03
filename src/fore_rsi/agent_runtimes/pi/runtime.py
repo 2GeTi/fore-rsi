@@ -431,6 +431,14 @@ class PiAgentRuntime(AgentRuntime):
         except (OSError, TimeoutError, httpx2.HTTPError):
             return False
 
+    def native_session_id(self) -> str | None:
+        """Return this member's bound Pi `.jsonl` session path (or pending fork UUID before launch)."""
+        if files := self.conversation_files():
+            return str(files[0])
+        if self.branch is not None and isinstance(branch_id := self.branch.get("id"), str):
+            return branch_id
+        return None
+
     def conversation_files(self) -> tuple[Path, ...]:
         """Return this member's bound `.jsonl` transcript once materialized, never its fork seed."""
         if self.branch is not None and "record_file" not in self.branch:
