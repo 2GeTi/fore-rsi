@@ -129,3 +129,11 @@ Run the checks covering your changes and report the actual results:
 - `fore-rsi --help` and `fore-rsi --version`
 - `python scripts/verify_e2e.py` (isolated end-to-end CLI, terminal workspace, MCP bridge, pool, report, and TUI check)
 - End-to-end execution of any additional CLI commands, workflow loading paths, or session actions affected by the change
+
+## Review Guidelines
+
+When reviewing pull requests, treat violations of the following repository invariants as actionable review findings (skip vendored crates under `terminal/vendor/`):
+
+- Architecture and dead code: Flag ForeRSI logic placed in `terminal/vendor/`, domain-specific policy placed in `workflow_runtimes/`, duplicated parsers/helpers, unused symbols or translation strings, and superseded code paths not deleted with their consumer.
+- Ordering, naming, and headers: Flag helpers or auxiliary widgets placed above a module's primary class or entry point, leading-underscore names (`_foo`) on functions/methods/classes/globals, missing Apache-2.0 SPDX headers on new first-party files, and PR/chat history left in comments or docstrings.
+- Prompts, docs, and tests: Flag repetitive or multi-thousand-character run-on prompt blocks, bold emphasis (`**...**`) in Markdown docs, user-visible doc edits missing their paired `*_zh.md` / English update, and micro-unit tests, mocks, or paid external API calls in automated tests/CI.
