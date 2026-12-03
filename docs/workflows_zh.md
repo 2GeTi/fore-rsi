@@ -25,7 +25,7 @@ ForeRSI 将团队编排逻辑与底层原生 Agent CLI、会话存储解耦。�
 3. 调用 `await workflow.run(workspace_id)`：在 `self.subflow_tasks` 任务组中运行 `run_workflow(workspace_id)`，退出前执行 `close_workflow()`，并在清理阶段统一关闭所有工作组成员。
 4. 将最终 `WorkflowState`（`completed`、`stopped` 或 `failed`）写回 `runtime/workflow.json`。
 
-在工作流内部，`AgentScheduler` 按角色配额（`AgentAllocation`）准入并发请求、按序分配成员名称（如 `explorer-1`、`checker-1`），并在某一 `(harness, model)` 额度耗尽时自动将其配额递补至同角色其余可用槽位（含声明为 `quota: 0` 的后备递补模型）以维持工作 Agent 数量稳定。每个 `BaseAgent` 实例仅挂载该角色的专属工具，并通过对应的原生 CLI 适配器（`AgentRuntime`）驱动对话回合。当成员完成共享上下文调研并进入静止状态后，调用 `await agent.snapshot_fork_source()` 可生成不可变的 `ForkSnapshot` 供子工作组分叉复用，同时该成员可在原终端窗格内继续后续工作。
+在工作流内部，`AgentScheduler` 按角色配额（`AgentAllocation`，含可选的单成员并发子代理上限 `max_subagents`）准入并发请求、按序分配成员名称（如 `explorer-1`、`checker-1`），并在某一 `(harness, model)` 额度耗尽时自动将其配额递补至同角色其余可用槽位（含声明为 `quota: 0` 的后备递补模型）以维持工作 Agent 数量稳定。每个 `BaseAgent` 实例仅挂载该角色的专属工具，并通过对应的原生 CLI 适配器（`AgentRuntime`）驱动对话回合，同时由 `collect_session_usage` 将主对话及其派生的原生子代理 Token 用量与美元成本统一归集到所属成员、角色与探索节点。当成员完成共享上下文调研并进入静止状态后，调用 `await agent.snapshot_fork_source()` 可生成不可变的 `ForkSnapshot` 供子工作组分叉复用，同时该成员可在原终端窗格内继续后续工作。
 
 ## 内置 Default 工作流
 

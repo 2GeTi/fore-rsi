@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from fore_rsi.utils.text import contains_cjk
 from fore_rsi.workflow_runtimes.exploration_pool import format_seconds
 
 from . import (
@@ -1552,8 +1553,3 @@ def infer_fallback_meta(title: str, observations: Sequence[Observation]) -> Char
         is_zh=is_zh,
         total_explorations=len({obs.exploration_id for obs in observations}),
     )
-
-
-def contains_cjk(text: str) -> bool:
-    """Return whether `text` contains any CJK Unified Ideograph character."""
-    return any("\u4e00" <= char <= "\u9fff" for char in text)

@@ -42,7 +42,9 @@ __all__ = [
     "SessionUsageSummary",
     "TokenUsage",
     "collect_session_usage",
+    "discover_agy_descendant_ids",
     "estimate_call_cost",
+    "find_agy_transcript",
     "format_model_rate",
     "format_token_count",
     "format_usd",
@@ -56,6 +58,10 @@ __all__ = [
 
 MEMBER_ENTRY_RE = re.compile(r"^member-([0-9a-f]+)-([0-9a-f]+)(?:\.(.+))?$")
 AGENT_NUMBER_SUFFIX_RE = re.compile(r"-(\d+)$")
+AGY_SUBAGENT_CREATED_RE = re.compile(
+    r'Created the following subagent:\s*\{.*?"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"',
+    re.DOTALL,
+)
 BUILTIN_ROLE_NAMES: dict[str, str] = {
     "coordinator": "Coordinator",
     "explorer": "Explorer",
@@ -324,15 +330,6 @@ class SessionUsageSummary:
 # ------------------------------------------------------------------
 
 
-def usage_record_path(session_directory: Path) -> Path:
-    """Return `<session>/runtime/usage.json`."""
-    return (
-        session_directory.resolve()
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.USAGE_RECORD_NAME
-    )
-
-
 def collect_session_usage(
     session_directory: Path,
     *,
@@ -480,6 +477,15 @@ def read_saved_session_usage(session_directory: Path) -> SessionUsageSummary | N
     return SessionUsageSummary.from_dict(raw) if isinstance(raw, dict) else None
 
 
+def usage_record_path(session_directory: Path) -> Path:
+    """Return `<session>/runtime/usage.json`."""
+    return (
+        session_directory.resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.USAGE_RECORD_NAME
+    )
+
+
 def format_token_count(tokens: int) -> str:
     """Format `tokens` compactly (`0`, `850`, `42.5K`, `3.18M`, `1.04B`)."""
     if tokens >= 1_000_000_000:
@@ -510,6 +516,7 @@ class MemberAccumulator:
     """Accumulate normalized model calls into an immutable `MemberUsage` snapshot."""
 
     def __init__(self, workgroup: str, agent: str, role: str, harness: str) -> None:
+        """Initialize per-model token accumulators for `(workgroup, agent)` on `harness`."""
         self.workgroup = workgroup
         self.agent = agent
         self.role = role
@@ -714,12 +721,29 @@ def collect_claude_members(
         if transcript is None:
             continue
 
+        subagent_dirs = [owned.parent / conv_id / "subagents"]
+        if isinstance(link, str) and link:
+            subagent_dirs.append(Path(link).parent / conv_id / "subagents")
+        seen_sub_paths: set[Path] = set()
+        subagent_transcripts: list[Path] = []
+        for sub_dir in subagent_dirs:
+            if not sub_dir.is_dir():
+                continue
+            for sub_file in sorted(sub_dir.glob("*.jsonl")):
+                if not sub_file.is_file():
+                    continue
+                resolved_sub = sub_file.resolve()
+                if resolved_sub not in seen_sub_paths:
+                    seen_sub_paths.add(resolved_sub)
+                    subagent_transcripts.append(sub_file)
+
         role = infer_role_name(agent, role_lookup)
         cache_key = (
             "claude",
             entry,
             stat_sig(entry),
             stat_sig(transcript),
+            tuple((p, stat_sig(p)) for p in subagent_transcripts),
             len(seed_msg_ids),
             role,
             pricing_sig,
@@ -732,13 +756,17 @@ def collect_claude_members(
 
         # Claude streams multiple JSONL rows per API response sharing `message.id`; retain the last row.
         responses: dict[str, tuple[dict[str, object], dict[str, object]]] = {}
-        for idx, record in enumerate(iter_jsonl_dicts(transcript)):
-            msg = record.get("message")
-            if not isinstance(msg, dict) or not isinstance(msg.get("usage"), dict):
-                continue
-            msg_id = str(msg.get("id") or record.get("uuid") or f"line-{idx}")
-            if msg_id not in seed_msg_ids:
-                responses[msg_id] = (record, msg)
+        for tpath, exclude_seed in (
+            (transcript, True),
+            *((sub_path, False) for sub_path in subagent_transcripts),
+        ):
+            for idx, record in enumerate(iter_jsonl_dicts(tpath)):
+                msg = record.get("message")
+                if not isinstance(msg, dict) or not isinstance(msg.get("usage"), dict):
+                    continue
+                msg_id = str(msg.get("id") or record.get("uuid") or f"{tpath.name}:line-{idx}")
+                if not (exclude_seed and msg_id in seed_msg_ids):
+                    responses[msg_id] = (record, msg)
 
         acc = MemberAccumulator(workgroup, agent, role, "claude")
         for record, msg in responses.values():
@@ -907,13 +935,21 @@ def collect_agy_members(
             AGY_SESSION_USAGE_CACHE.move_to_end(agy_cache_key)
             return list(cached_agy)
 
-    seed_steps: set[tuple[object, object]] = set()
+    seed_root_steps: set[tuple[object, object]] = set()
+    seed_sub_steps: set[tuple[str, object, object]] = set()
     for snap in sorted(agy_dir.glob("snapshot-*.id")):
         conv_id = snap.read_text(encoding="utf-8", errors="replace").strip()
-        if conv_id and (tp := find_agy_transcript(conv_id)) is not None:
+        if not conv_id:
+            continue
+        if (tp := find_agy_transcript(conv_id)) is not None:
             for record in iter_jsonl_dicts(tp):
                 if record.get("type") == "PLANNER_RESPONSE":
-                    seed_steps.add((record.get("step_index"), record.get("created_at")))
+                    seed_root_steps.add((record.get("step_index"), record.get("created_at")))
+        for sub_id in discover_agy_descendant_ids((conv_id,)):
+            if (sub_tp := find_agy_transcript(sub_id)) is not None:
+                for record in iter_jsonl_dicts(sub_tp):
+                    if record.get("type") == "PLANNER_RESPONSE":
+                        seed_sub_steps.add((sub_id, record.get("step_index"), record.get("created_at")))
 
     member_entries: list[tuple[int, str, str, Path]] = []
     for entry in agy_dir.iterdir():
@@ -926,7 +962,7 @@ def collect_agy_members(
         member_entries.append((agy_workgroup_rank(workgroup), workgroup, agent, entry))
     member_entries.sort(key=lambda item: (item[0], item[1], item[2]))
 
-    claimed_steps: set[tuple[object, object]] = set()
+    claimed_steps: set[tuple[object, ...]] = set()
     claimed_seed_roles: set[str] = set()
     results: list[MemberUsage] = []
     for wg_rank, workgroup, agent, entry in member_entries:
@@ -946,27 +982,58 @@ def collect_agy_members(
             claimed_seed_roles.add(role)
 
         acp_cost_usd = read_acp_usd_cost(entry.with_suffix(".cost.json"))
-        transcript_paths = [
-            tp
-            for cid in dict.fromkeys((seed_conv_id, conv_id))
-            if cid and (tp := find_agy_transcript(cid)) is not None
+        root_cids = tuple(cid for cid in dict.fromkeys((seed_conv_id, conv_id)) if cid)
+        root_sources = [
+            (cid, tp) for cid in root_cids if (tp := find_agy_transcript(cid)) is not None
         ]
-        if not transcript_paths and acp_cost_usd is None:
+        sub_sources = [
+            (sub_id, sub_tp)
+            for sub_id in discover_agy_descendant_ids(root_cids)
+            if (sub_tp := find_agy_transcript(sub_id)) is not None
+        ]
+        if not root_sources and not sub_sources and acp_cost_usd is None:
             continue
 
         acc = MemberAccumulator(workgroup, agent, role, "agy")
-        if transcript_paths:
-            steps: dict[tuple[object, object], dict[str, object]] = {}
-            for tp in transcript_paths:
+        if root_sources or sub_sources:
+            steps: dict[tuple[object, ...], dict[str, object]] = {}
+            for cid, tp in root_sources:
+                norm_cid = cid.lower()
+                is_seed_file = bool(seed_conv_id) and norm_cid == seed_conv_id.lower()
                 for idx, record in enumerate(iter_jsonl_dicts(tp)):
                     if record.get("type") != "PLANNER_RESPONSE":
                         continue
-                    step_key = (record.get("step_index", idx), record.get("created_at", idx))
+                    pair = (record.get("step_index", idx), record.get("created_at", idx))
+                    in_seed = is_seed_file or pair in seed_root_steps
+                    if not is_seed_origin and in_seed:
+                        continue
+                    step_key: tuple[object, ...] = (
+                        ("seed", role, pair[0], pair[1])
+                        if in_seed
+                        else ("member", norm_cid, pair[0], pair[1])
+                    )
                     if step_key in claimed_steps:
                         continue
-                    if not is_seed_origin and step_key in seed_steps:
-                        continue
                     steps[step_key] = record
+            for sub_id, sub_tp in sub_sources:
+                for idx, record in enumerate(iter_jsonl_dicts(sub_tp)):
+                    if record.get("type") != "PLANNER_RESPONSE":
+                        continue
+                    sub_key: tuple[object, ...] = (
+                        "subagent",
+                        sub_id,
+                        record.get("step_index", idx),
+                        record.get("created_at", idx),
+                    )
+                    if not is_seed_origin and (
+                        sub_id,
+                        record.get("step_index", idx),
+                        record.get("created_at", idx),
+                    ) in seed_sub_steps:
+                        continue
+                    if sub_key in claimed_steps:
+                        continue
+                    steps[sub_key] = record
             claimed_steps.update(steps.keys())
             for record in steps.values():
                 model_str = str(record["model"]) if isinstance(record.get("model"), str) else None
@@ -998,7 +1065,7 @@ def collect_agy_members(
     with JSONL_CACHE_LOCK:
         AGY_SESSION_USAGE_CACHE[agy_cache_key] = tuple(results)
         AGY_SESSION_USAGE_CACHE.move_to_end(agy_cache_key)
-        while len(AGY_SESSION_USAGE_CACHE) > 32:
+        while len(AGY_SESSION_USAGE_CACHE) > 256:
             AGY_SESSION_USAGE_CACHE.popitem(last=False)
     return results
 
@@ -1149,7 +1216,7 @@ def infer_role_name(agent_name: str, role_lookup: Mapping[str, str]) -> str:
     return stem.replace("_", " ").replace("-", " ").title() or agent_name
 
 
-MAX_CACHED_TRANSCRIPTS = 256
+MAX_CACHED_TRANSCRIPTS = 16_384
 JSONL_CACHE_LOCK = threading.Lock()
 JSONL_USAGE_CACHE: OrderedDict[Path, tuple[int, int, list[dict[str, object]]]] = OrderedDict()
 MEMBER_USAGE_CACHE: OrderedDict[tuple[object, ...], MemberUsage | None] = OrderedDict()
@@ -1186,6 +1253,7 @@ def store_cached_member(key: tuple[object, ...], member: MemberUsage | None) -> 
 def build_agy_dir_signature(agy_dir: Path) -> tuple[object, ...]:
     """Build a `(path, mtime_ns, size)` signature across `agy` member files and brain transcripts."""
     entries: list[tuple[str, tuple[int, int] | None, tuple[int, int] | None]] = []
+    root_cids: list[str] = []
     try:
         children = sorted(agy_dir.iterdir())
     except OSError:
@@ -1203,9 +1271,14 @@ def build_agy_dir_signature(agy_dir: Path) -> tuple[object, ...]:
                 cid = child.read_text(encoding="utf-8", errors="replace").strip()
             except OSError:
                 cid = ""
-            if cid and (tp := find_agy_transcript(cid)) is not None:
-                tp_sig = stat_sig(tp)
+            if cid:
+                root_cids.append(cid)
+                if (tp := find_agy_transcript(cid)) is not None:
+                    tp_sig = stat_sig(tp)
         entries.append((child.name, child_sig, tp_sig))
+    for sub_id in discover_agy_descendant_ids(root_cids):
+        sub_tp = find_agy_transcript(sub_id)
+        entries.append((f"subagent:{sub_id}", None, stat_sig(sub_tp) if sub_tp is not None else None))
     return tuple(entries)
 
 
@@ -1239,6 +1312,13 @@ def slim_usage_record(parsed: dict[str, object]) -> dict[str, object] | None:
         ):
             if agy_key in parsed:
                 slim[agy_key] = parsed[agy_key]
+    elif (
+        parsed.get("type") == "GENERIC"
+        and isinstance(content := parsed.get("content"), str)
+        and "Created the following subagent:" in content
+        and (subagent_ids := [cid.lower() for cid in AGY_SUBAGENT_CREATED_RE.findall(content)])
+    ):
+        slim["subagent_ids"] = subagent_ids
 
     msg = parsed.get("message")
     if isinstance(msg, dict):
@@ -1376,3 +1456,28 @@ def find_agy_transcript(conversation_id: str) -> Path | None:
         if candidate.is_file():
             return candidate
     return None
+
+
+def discover_agy_descendant_ids(root_ids: Iterable[str]) -> tuple[str, ...]:
+    """Return unique descendant subagent conversation UUIDs spawned via `invoke_subagent`."""
+    seen: set[str] = {cid.lower() for cid in root_ids if cid}
+    descendants: list[str] = []
+    frontier = [cid for cid in root_ids if cid]
+    while frontier:
+        current = frontier.pop(0)
+        tp = find_agy_transcript(current)
+        if tp is None:
+            continue
+        for record in iter_jsonl_dicts(tp):
+            raw_children = record.get("subagent_ids")
+            if not isinstance(raw_children, list):
+                continue
+            for child in raw_children:
+                if not isinstance(child, str):
+                    continue
+                norm = child.lower()
+                if norm not in seen:
+                    seen.add(norm)
+                    descendants.append(norm)
+                    frontier.append(norm)
+    return tuple(descendants)

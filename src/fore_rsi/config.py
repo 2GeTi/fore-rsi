@@ -14,41 +14,27 @@ from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 if TYPE_CHECKING:
     from tyro.conf import Positional, arg
 
+__all__ = [
+    "AgentConfig",
+    "AgentHarness",
+    "CanonicalHarness",
+    "Config",
+    "LoggingConfig",
+    "ReasoningEffort",
+    "UiLanguage",
+    "WorkflowConfig",
+    "read_ui_language",
+    "session_index_path",
+    "ui_language_path",
+    "user_config_dir",
+    "user_pricing_path",
+    "user_state_dir",
+]
+
 type AgentHarness = Literal["pi", "codex", "claude", "agy", "antigravity"]
 type CanonicalHarness = Literal["pi", "codex", "claude", "antigravity"]
 type ReasoningEffort = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 type UiLanguage = Literal["en", "zh"]
-
-
-def user_config_dir() -> Path:
-    """Return the user-level configuration directory shared with `fore-rsi-terminal`."""
-    # Match terminal/src/config/io.rs::config_dir().
-    if xdg := os.environ.get("XDG_CONFIG_HOME"):
-        return Path(xdg) / "fore-rsi"
-    if os.name == "nt":
-        if appdata := os.environ.get("APPDATA"):
-            return Path(appdata) / "fore-rsi"
-        if profile := os.environ.get("USERPROFILE"):
-            return Path(profile) / "AppData" / "Roaming" / "fore-rsi"
-    if home := os.environ.get("HOME"):
-        return Path(home) / ".config" / "fore-rsi"
-    return Path.home() / ".config" / "fore-rsi"
-
-
-def user_state_dir() -> Path:
-    """Return the user-level runtime state directory shared with `fore-rsi-terminal`."""
-    # Match terminal/src/config/io.rs::state_dir() so Python session bindings/locks and
-    # native terminal sessions/sockets/logs live under one unified state directory.
-    if xdg := os.environ.get("XDG_STATE_HOME"):
-        return Path(xdg) / "fore-rsi"
-    if os.name == "nt":
-        if local_appdata := os.environ.get("LOCALAPPDATA"):
-            return Path(local_appdata) / "fore-rsi"
-        if profile := os.environ.get("USERPROFILE"):
-            return Path(profile) / "AppData" / "Local" / "fore-rsi"
-    if home := os.environ.get("HOME"):
-        return Path(home) / ".local" / "state" / "fore-rsi"
-    return Path(tempfile.gettempdir()) / "fore-rsi-state"
 
 
 @dataclass
@@ -61,6 +47,7 @@ class AgentConfig:
     harness: str = "pi"
     model: str | None = None
     effort: ReasoningEffort | None = None
+    max_subagents: int | None = None
 
 
 @dataclass
@@ -166,6 +153,37 @@ class Config:
 # ------------------------------------------------------------------
 # Shared user-level state and UI language preference helpers
 # ------------------------------------------------------------------
+
+
+def user_config_dir() -> Path:
+    """Return the user-level configuration directory shared with `fore-rsi-terminal`."""
+    # Match terminal/src/config/io.rs::config_dir().
+    if xdg := os.environ.get("XDG_CONFIG_HOME"):
+        return Path(xdg) / "fore-rsi"
+    if os.name == "nt":
+        if appdata := os.environ.get("APPDATA"):
+            return Path(appdata) / "fore-rsi"
+        if profile := os.environ.get("USERPROFILE"):
+            return Path(profile) / "AppData" / "Roaming" / "fore-rsi"
+    if home := os.environ.get("HOME"):
+        return Path(home) / ".config" / "fore-rsi"
+    return Path.home() / ".config" / "fore-rsi"
+
+
+def user_state_dir() -> Path:
+    """Return the user-level runtime state directory shared with `fore-rsi-terminal`."""
+    # Match terminal/src/config/io.rs::state_dir() so Python session bindings/locks and
+    # native terminal sessions/sockets/logs live under one unified state directory.
+    if xdg := os.environ.get("XDG_STATE_HOME"):
+        return Path(xdg) / "fore-rsi"
+    if os.name == "nt":
+        if local_appdata := os.environ.get("LOCALAPPDATA"):
+            return Path(local_appdata) / "fore-rsi"
+        if profile := os.environ.get("USERPROFILE"):
+            return Path(profile) / "AppData" / "Local" / "fore-rsi"
+    if home := os.environ.get("HOME"):
+        return Path(home) / ".local" / "state" / "fore-rsi"
+    return Path(tempfile.gettempdir()) / "fore-rsi-state"
 
 
 def session_index_path() -> Path:

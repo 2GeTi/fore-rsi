@@ -5,6 +5,7 @@
 
 let endpoint;
 let activeTurn;
+let roleFile;
 let roleInstructions;
 let steeredTurn;
 let completedTurn;
@@ -14,7 +15,7 @@ let workflowPrompt = false;
 export function register(on) {
   on('session.start', async ($, e, next) => {
     const started = await next(e);
-    const roleFile = await $.env.get('FORE_RSI_ROLE_FILE');
+    roleFile = await $.env.get('FORE_RSI_ROLE_FILE');
     if (roleFile) {
       try { roleInstructions = await $.fs.read(roleFile); } catch { roleInstructions = undefined; }
     }
@@ -35,6 +36,9 @@ export function register(on) {
   // Add the member's role alongside the launcher's own instructions, including on native forks.
   on('prompt.compose', async ($, e, next) => {
     const result = await next(e);
+    if (roleFile) {
+      try { roleInstructions = await $.fs.read(roleFile); } catch {}
+    }
     if (!roleInstructions) return result;
     return { sections: [...result.sections, { id: 'fore-rsi-turn-events:role', scope: 'session', text: roleInstructions }] };
   });

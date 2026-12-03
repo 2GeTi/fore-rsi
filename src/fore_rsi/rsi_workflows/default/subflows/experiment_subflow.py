@@ -286,7 +286,13 @@ class ExperimentSubflow:
             raise
 
     async def resize_team(self, revision: "TaskRevision", team_size: int) -> None:
-        """Park surplus Experimenters dormant (keeping panes open), discard failed ones, and scale up to `team_size`."""
+        """Park surplus Experimenters dormant (keeping panes open), discard failed ones, and scale up to `team_size`.
+
+        Resize flow:
+            retire surplus/exhausted idle members (`FAILED`/exhausted -> `discard_member`, healthy -> `dormant_members`)
+                --> while `len(members) < team_size` & work demands launch: `start_experimenter()`
+                --> commit `resource_units` & unblock satisfied capacity deferrals
+        """
         scheduler = self.workflow.agent_scheduler
         while self.pending_team_revision is revision:
             retiring = scheduler.select_agent_to_retire(
@@ -2359,7 +2365,15 @@ class ExperimentSubflow:
                 )
 
     async def start_experimenter(self) -> ExperimenterAgent | None:
-        """Reactivate a dormant `ExperimenterAgent` if available, else launch and seed one in `experiments`."""
+        """Reactivate a dormant `ExperimenterAgent` if available, else launch and seed one in `experiments`.
+
+        Launch flow:
+            reactivate healthy `dormant_members` first (discarding `FAILED` / model-exhausted ones)
+                --> else claim `saved_experimenter_groups` identity (or allocate fresh in `experiments`)
+                --> `agent_scheduler.create_agent(ExperimenterAgent)`
+                --> run `study_framework` once if `shared/experiment_runbook.md` is absent
+                +-- [cancel / quota failure] --> discard member & restore unclaimed saved entry
+        """
         for dormant in tuple(self.dormant_members):
             if await self.workflow.agent_scheduler.reactivate_agent(dormant):
                 self.dormant_members.remove(dormant)
@@ -2411,8 +2425,6 @@ class ExperimentSubflow:
                         return None
                     await member.study_framework(self.workflow.task.current_revision_file)
                     self.runbook_study_attempted = True
-                    member.agent_runtime.mark_seed_study_completed()
-                    member.needs_seed_study = False
                     self.workflow.save_checkpoint()
                 except BaseException as error:
                     if extract_quota_errors(error):
@@ -2422,8 +2434,6 @@ class ExperimentSubflow:
                             group.saved_agent_names.pop(ExperimenterAgent.role_name, None)
                     await group.discard_member(member)
                     raise
-            else:
-                member.needs_seed_study = False
             return member
 
         launch = self.starting_group = asyncio.create_task(create_and_seed())

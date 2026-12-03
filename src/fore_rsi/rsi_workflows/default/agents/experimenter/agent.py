@@ -14,6 +14,7 @@ units while keeping candidate checkouts untouched, reuse warm state, and publish
 
 from collections.abc import Sequence
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from fore_rsi.agent_runtimes.tool_mcp import register_agent_tool
@@ -142,6 +143,9 @@ class ExperimenterAgent(BaseAgent):
             return None
         team = self.workflow.experiments
         self.turn_settled_ids = set()
+        # Stage: Wait for any in-flight reactive background-task wakeup on this member before
+        # snapshotting free leases, active runs, and comparison catalog into `run_experiment.j2`.
+        await self.agent_runtime.wait_for_operator_turn()
         report_tool = submit_experiment_report.__name__
         track_tool = track_experiment.__name__
         exploration_pool = self.workflow.exploration_pool
@@ -275,11 +279,24 @@ class ExperimenterAgent(BaseAgent):
 
         Called by `ExperimentSubflow.check_member_experiments` when a tracked PID exits or
         `next_check_at` elapses.
+
+        Status-check flow:
+            wait for any reactive background wakeup --> skip runs already reported or rescheduled
+                +-- no remaining due runs --> return `None` without a redundant LLM poll
+                +-- due runs remain       --> `check_experiments.j2` --> `submit_experiment_report` | `track_experiment`
         """
         team = self.workflow.experiments
         self.turn_settled_ids = set()
+        # Stage: Let any concurrent reactive wakeup finish first so runs reported or rescheduled
+        # out of band are skipped without firing a duplicate `check_experiments` prompt.
+        await self.agent_runtime.wait_for_operator_turn()
+        now = monotonic()
+        for item_id in due_ids:
+            run = team.running_experiments.get(item_id)
+            if run is None or (not run.pid_exited and now < run.next_check_at):
+                self.turn_settled_ids.add(item_id)
         all_runs = team.describe_member_runs(self)
-        due_set = set(due_ids)
+        due_set = {item_id for item_id in due_ids if item_id not in self.turn_settled_ids}
         due_runs = [entry for entry in all_runs if str(entry["exploration_id"]) in due_set]
         if not due_runs:
             return None

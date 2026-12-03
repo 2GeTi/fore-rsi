@@ -397,6 +397,14 @@ async def verify_end_to_end(
         )
         if delete_proc.returncode != 0 or session_dir.exists() or session_name in read_session_bindings():
             raise AssertionError(f"`fore-rsi delete` left residual session state: {delete_proc.stderr}")
+        descendant_sub_id = "00000000-0000-0000-0000-000000000099"
+        agy_cleanup_store = Path.home() / ".gemini" / "antigravity-cli"
+        if (
+            (agy_cleanup_store / "conversations" / f"{descendant_sub_id}.pb").exists()
+            or (agy_cleanup_store / "conversations" / f"{descendant_sub_id}.db").exists()
+            or (agy_cleanup_store / "brain" / descendant_sub_id).exists()
+        ):
+            raise AssertionError("`fore-rsi delete` did not clean up descendant `agy` subagent storage.")
         if not cached_repo.is_dir():
             raise AssertionError("`fore-rsi delete` must preserve reusable assets in `--cache-dir`.")
         wt_list = (
@@ -741,6 +749,30 @@ async def verify_agy_post_error_retry_state_machine() -> None:
                 )
         else:
             raise AssertionError("Expected expired background wait to raise `RuntimeError`.")
+
+        # Verify `has_active_foreground_work()` & `interrupt_completed_turn()` never send `esc`
+        # during an active `"working"` post-submission invocation, and settle in memory once `idle`.
+        runtime.reset_step_completion()
+        runtime.status_ready = True
+        runtime.mcp_ready = True
+        runtime.terminal_id = "term-test-1"
+        runtime.workflow_turn_active = True
+        await runtime.on_turn_event(
+            JsonPayloadRequest({"hookEventName": "PreInvocation"})  # type: ignore[arg-type]
+        )
+        runtime.apply_status_snapshot({"agent_state": "working", "pending_input_count": 0})
+        runtime.notify_step_completed()
+        if not runtime.has_active_foreground_work():
+            raise AssertionError("Expected `has_active_foreground_work()` during active `working` turn.")
+        await runtime.interrupt_completed_turn()
+        if runtime.completed_step_cancelled or not runtime.workflow_turn_active:
+            raise AssertionError("`interrupt_completed_turn()` cancelled an active `working` turn.")
+        runtime.active_turn = False
+        runtime.pre_invocation_seen = False
+        runtime.agent_state = "idle"
+        await runtime.interrupt_completed_turn()
+        if runtime.workflow_turn_active or runtime.completed_step_cancelled:
+            raise AssertionError("`interrupt_completed_turn()` did not settle idle completed turn in memory.")
 
         # Verify `remove_workflow_storage` cleans `.db`/`.db-wal`/`.pb`, `brain/<uuid>`,
         # `member-*.seed-id`, `checkpoint.json` `retired_records`, `conversation_summaries.db`,
@@ -1544,6 +1576,49 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                 f"Expected 3-GPU item #5 + 1-GPU item #2 to saturate all 4 GPUs, got leases={team.experiment_leases}"
             )
 
+        # Out-of-band reactive background wakeup (`active_step_calls is None`) must allow both
+        # `track_experiment` and `submit_experiment_report`, and skip redundant `check_experiments` polls.
+        from fore_rsi.rsi_workflows.default.agents.experimenter.tools import (
+            submit_experiment_report,
+            track_experiment,
+        )
+
+        if exp2.active_step_calls is not None:
+            raise AssertionError("Expected `exp2.active_step_calls` to be `None` between steps.")
+        tracked_oob = await track_experiment(
+            exploration_id="2",
+            state="running",
+            note="Reactive background check on gpu1",
+            check_after_seconds=300.0,
+            experimenter=exp2,
+        )
+        if tracked_oob.get("state") != "running" or await exp2.check_experiments(("2",)) is not None:
+            raise AssertionError("Out-of-step `track_experiment` or `check_experiments` skip failed.")
+        item2_dir = wf.exploration_pool.item_directory("2", "Cand-2")
+        write_private_text(item2_dir / "experiment_report.md", "Reactive wakeup finished item 2.\n")
+        write_private_text(
+            item2_dir / "experiment_report.json",
+            json.dumps(
+                {
+                    "exploration_id": "2",
+                    "experiment_commands": ["bash run_wrapper.sh"],
+                    "estimated_seconds": 120,
+                    "experiment_summary": "Completed via reactive wakeup",
+                    "resources_released": True,
+                    "measurements": [],
+                }
+            )
+            + "\n",
+        )
+        submitted_oob = await submit_experiment_report(exploration_id="2", experimenter=exp2)
+        if (
+            submitted_oob != {"exploration_id": "2"}
+            or "2" in team.running_experiments
+            or team.free_units() != ("gpu1",)
+            or await exp2.check_experiments(("2",)) is not None
+        ):
+            raise AssertionError("Out-of-step `submit_experiment_report` did not release gpu1 cleanly.")
+
 
 def verify_builtin_workflows_and_prompts() -> None:
     """Verify packaged `default` and `inference` workflows, knowledge base, and `StrictUndefined` prompts."""
@@ -2168,7 +2243,7 @@ def build_e2e_workflow_class() -> type:
             async with self.agent_scheduler.role_quota_update(roles):
                 pass
 
-            # Verify cross-harness saved-member recency ordering, legacy `.studied` migration, and checkpoint scan.
+            # Verify cross-harness saved-member recency ordering, legacy snapshot migration, and checkpoint scan.
             claude_rt = get_agent_runtime_class("claude")
             agy_rt = get_agent_runtime_class("antigravity")
             claude_session = claude_rt.member_file_path(
@@ -2209,20 +2284,12 @@ def build_e2e_workflow_class() -> type:
                 '"exploration_groups": [{"workgroup_name": "workgroup-2", "explorer_name": "explorer-2", "checker_name": "checker-2"}]}\n',
             )
             scanned = load_checkpoint(self.session_directory, "claude")
-            studied_marker = claude_rt.member_file_path(
-                self.session_directory, "workgroup-2", "explorer-2", ".studied"
-            )
-            checker_studied_marker = agy_rt.member_file_path(
-                self.session_directory, "workgroup-2", "checker-2", ".studied"
-            )
             if (
                 scanned.workgroup_sequence < 2
                 or scanned.agent_name_counters.get("explorer") != 2
                 or scanned.agent_name_counters.get("checker") != 2
                 or scanned.watchdog != ("watchdog", "watchdog-3", 0)
                 or scanned.explorer_fork_snapshots != {"claude": "snap-legacy"}
-                or not studied_marker.is_file()
-                or not checker_studied_marker.is_file()
             ):
                 raise AssertionError(f"Multi-harness checkpoint scan/migration failed: {scanned}")
 
@@ -2550,7 +2617,7 @@ def build_e2e_workflow_class() -> type:
             claude_session_file = checker_peer.agent_runtime.get_agent_file_path(".session")
             write_private_text(
                 claude_session_file,
-                json.dumps({"id": claude_uuid}) + "\n",
+                json.dumps({"id": claude_uuid, "native_profile": True}) + "\n",
             )
 
             exp_peer = TeamProbeAgent(
@@ -2853,6 +2920,350 @@ def build_e2e_workflow_class() -> type:
                     resume_while_stopping = await client.call_tool("resume_workflow", {})
                     if not resume_while_stopping.is_error or self.task.recorded_stop is None:
                         raise AssertionError("Expected `resume_workflow` during shutdown to preserve `TaskStop`.")
+
+                    # Exercise per-role `max_subagents` propagation, Claude/Codex live config restart,
+                    # loopback HTTP `/turn` `PreToolUse` enforcement, and parent + subagent usage accounting.
+                    import httpx2
+
+                    from fore_rsi.agent_runtimes.antigravity.runtime import (
+                        AntigravityAgentRuntime,
+                    )
+                    from fore_rsi.agent_runtimes.claude_code.runtime import (
+                        ClaudeCodeAgentRuntime,
+                    )
+                    from fore_rsi.agent_runtimes.codex.app_server import CodexAppServer
+                    from fore_rsi.agent_runtimes.codex.runtime import CodexAgentRuntime
+                    from fore_rsi.agent_runtimes.usage import collect_session_usage
+
+                    agy_live = e2e_agent.agent_runtime
+                    claude_live = checker_peer.agent_runtime
+                    codex_live = exp_peer.agent_runtime
+                    assert isinstance(agy_live, AntigravityAgentRuntime)
+                    assert isinstance(claude_live, ClaudeCodeAgentRuntime)
+                    assert isinstance(codex_live, CodexAgentRuntime)
+                    claude_live.active_input_stream = object()
+                    codex_live.app_server = CodexAppServer(
+                        on_activity=lambda _a: None, on_prompt_accepted=lambda: None
+                    )
+                    self.agent_scheduler.active_agents[e2e_agent] = (  # type: ignore[assignment]
+                        SampleExplorer,
+                        ("antigravity", "gemini-3.1-pro", "high"),
+                    )
+                    self.agent_scheduler.active_agents[checker_peer] = (  # type: ignore[assignment]
+                        SampleChecker,
+                        ("claude", "claude-opus-4-6", "high"),
+                    )
+                    self.agent_scheduler.active_agents[exp_peer] = (  # type: ignore[assignment]
+                        SampleExplorer,
+                        ("codex", "gpt-5.4", "high"),
+                    )
+                    try:
+                        async with self.agent_scheduler.role_quota_update(
+                            {
+                                "Explorer": [
+                                    AgentAllocation(
+                                        harness="agy",
+                                        model="gemini-3.1-pro",
+                                        effort="high",
+                                        quota=1,
+                                        max_subagents=2,
+                                    ),
+                                    AgentAllocation(
+                                        harness="codex",
+                                        model="gpt-5.4",
+                                        effort="high",
+                                        quota=1,
+                                        max_subagents=1,
+                                    ),
+                                ],
+                                "Checker": [
+                                    AgentAllocation(
+                                        harness="claude",
+                                        model="claude-opus-4-6",
+                                        effort="high",
+                                        quota=1,
+                                        max_subagents=0,
+                                    ),
+                                ],
+                            }
+                        ):
+                            pass
+                        nested_prompt = agy_live.effective_system_prompt(
+                            agy_live.effective_system_prompt("Explorer role.")
+                        )
+                        if (
+                            agy_live.agent_config.max_subagents != 2
+                            or (nested_prompt or "").count("Subagent policy:") != 1
+                            or not claude_live.config_restart_pending
+                            or await claude_live.is_healthy()
+                            or not codex_live.config_restart_pending
+                            or await codex_live.is_healthy()
+                        ):
+                            raise AssertionError(
+                                "`role_quota_update` did not schedule Claude/Codex config refresh on cap change."
+                            )
+                        claude_cmd = claude_live.build_launch_command(
+                            Path("/usr/bin/claude"),
+                            system_prompt=claude_live.effective_system_prompt("Checker role."),
+                        )
+                        if claude_live.config_restart_pending or not any(
+                            arg.startswith("--disallowedTools=") and "Task" in arg and "Agent" in arg
+                            for arg in claude_cmd
+                        ):
+                            raise AssertionError(
+                                f"Expected `max_subagents=0` rebuild to disallow Task,Agent: {claude_cmd}"
+                            )
+                        if codex_live.subagent_settings() != ["-c", "agents.max_threads=1"]:
+                            raise AssertionError(
+                                f"Unexpected Codex `max_subagents=1` flags: {codex_live.subagent_settings()}"
+                            )
+                        codex_live.agent_config.max_subagents = 0
+                        if "features.multi_agent=false" not in codex_live.subagent_settings():
+                            raise AssertionError(
+                                f"Unexpected Codex `max_subagents=0` flags: {codex_live.subagent_settings()}"
+                            )
+                    finally:
+                        for temp_member in (e2e_agent, checker_peer, exp_peer):
+                            self.agent_scheduler.active_agents.pop(temp_member, None)
+                        claude_live.active_input_stream = None
+                        codex_live.app_server = None
+
+                    agy_store = Path.home() / ".gemini" / "antigravity-cli"
+                    sub1_id = "33333333-4444-5555-6666-777777777777"
+                    sub2_id = "44444444-5555-6666-7777-888888888888"
+                    peer_agy_id = "55555555-6666-7777-8888-999999999999"
+                    parent_tp = (
+                        agy_store / "brain" / agy_uuid / ".system_generated" / "logs" / "transcript.jsonl"
+                    )
+                    peer_tp = (
+                        agy_store / "brain" / peer_agy_id / ".system_generated" / "logs" / "transcript.jsonl"
+                    )
+                    sub1_tp = (
+                        agy_store / "brain" / sub1_id / ".system_generated" / "logs" / "transcript.jsonl"
+                    )
+                    sub2_tp = (
+                        agy_store / "brain" / sub2_id / ".system_generated" / "logs" / "transcript.jsonl"
+                    )
+                    peer_agy_file = AntigravityAgentRuntime.member_file_path(
+                        self.session_directory, "workgroup-3", "explorer-3", ".id"
+                    )
+                    claude_member_stem = claude_live.get_agent_file_path("").stem
+                    claude_proj_dir = (
+                        self.session_directory
+                        / "runtime"
+                        / "harnesses"
+                        / "claude"
+                        / "projects"
+                        / "agents"
+                        / claude_member_stem
+                    )
+                    try:
+                        write_private_text(peer_agy_file, peer_agy_id + "\n")
+                        write_private_text(
+                            parent_tp,
+                            json.dumps(
+                                {
+                                    "step_index": 1,
+                                    "type": "PLANNER_RESPONSE",
+                                    "created_at": "2026-12-03T07:00:00Z",
+                                    "model": "gpt-5.4",
+                                    "input_tokens": 2000,
+                                    "output_tokens": 300,
+                                }
+                            )
+                            + "\n",
+                        )
+                        write_private_text(
+                            peer_tp,
+                            json.dumps(
+                                {
+                                    "step_index": 1,
+                                    "type": "PLANNER_RESPONSE",
+                                    "created_at": "2026-12-03T07:00:00Z",
+                                    "model": "gpt-5.4",
+                                    "input_tokens": 3000,
+                                    "output_tokens": 400,
+                                }
+                            )
+                            + "\n",
+                        )
+                        turn_url = (
+                            address_file.read_text(encoding="utf-8").strip().removesuffix("/mcp")
+                            + "/turn"
+                        )
+                        async with httpx2.AsyncClient(trust_env=False) as http_client:
+                            await http_client.post(turn_url, json={"hookEventName": "PreInvocation"})
+                            decisions = [
+                                (
+                                    await http_client.post(
+                                        turn_url,
+                                        json={
+                                            "hookEventName": "PreToolUse",
+                                            "toolCall": {"name": "invoke_subagent"},
+                                        },
+                                    )
+                                ).json()["decision"]
+                                for _ in range(3)
+                            ]
+                            if decisions != ["allow", "allow", "deny"]:
+                                raise AssertionError(f"Unexpected parallel subagent decisions: {decisions}")
+                            with parent_tp.open("a", encoding="utf-8") as handle:
+                                for sid in (sub1_id, sub2_id):
+                                    handle.write(
+                                        json.dumps(
+                                            {
+                                                "step_index": 2,
+                                                "type": "GENERIC",
+                                                "created_at": "2026-12-03T07:00:01Z",
+                                                "content": f'Created the following subagent:\n{{\n  "conversationId": "{sid}"\n}}',
+                                            }
+                                        )
+                                        + "\n"
+                                    )
+                                handle.write(
+                                    json.dumps(
+                                        {
+                                            "step_index": 3,
+                                            "type": "SYSTEM_MESSAGE",
+                                            "created_at": "2026-12-03T07:00:10Z",
+                                            "content": f"[Message] sender={sub1_id} priority=MESSAGE_PRIORITY_HIGH content=done",
+                                        }
+                                    )
+                                    + "\n"
+                                )
+                            after_wakeup = (
+                                await http_client.post(
+                                    turn_url,
+                                    json={
+                                        "hookEventName": "PreToolUse",
+                                        "toolCall": {"name": "invoke_subagent"},
+                                    },
+                                )
+                            ).json()["decision"]
+                            agy_live.agent_config.max_subagents = 0
+                            zero_cap = (
+                                await http_client.post(
+                                    turn_url,
+                                    json={
+                                        "hookEventName": "PreToolUse",
+                                        "toolCall": {"name": "invoke_subagent"},
+                                    },
+                                )
+                            ).json()["decision"]
+                            agy_live.agent_config.max_subagents = 1
+                            agy_live.reset_subagent_session_watermark()
+                            after_watermark = (
+                                await http_client.post(
+                                    turn_url,
+                                    json={
+                                        "hookEventName": "PreToolUse",
+                                        "toolCall": {"name": "invoke_subagent"},
+                                    },
+                                )
+                            ).json()["decision"]
+                            if (after_wakeup, zero_cap, after_watermark) != ("allow", "deny", "allow"):
+                                raise AssertionError(
+                                    "Unexpected post-wakeup / zero-cap / watermark subagent decisions."
+                                )
+
+                        for sub_tp_path, sub_in, sub_out in ((sub1_tp, 4000, 600), (sub2_tp, 5000, 700)):
+                            write_private_text(
+                                sub_tp_path,
+                                json.dumps(
+                                    {
+                                        "step_index": 1,
+                                        "type": "PLANNER_RESPONSE",
+                                        "created_at": "2026-12-03T07:00:02Z",
+                                        "model": "gpt-5.4",
+                                        "input_tokens": sub_in,
+                                        "output_tokens": sub_out,
+                                    }
+                                )
+                                + "\n",
+                            )
+                        claude_active_cid = claude_live.conversation_id or claude_uuid
+                        write_private_text(
+                            claude_proj_dir / f"{claude_active_cid}.jsonl",
+                            json.dumps(
+                                {
+                                    "type": "assistant",
+                                    "message": {
+                                        "id": "msg-parent-1",
+                                        "model": "claude-opus-4-6",
+                                        "usage": {"input_tokens": 1000, "output_tokens": 200},
+                                    },
+                                }
+                            )
+                            + "\n",
+                        )
+                        write_private_text(
+                            claude_proj_dir / claude_active_cid / "subagents" / "agent-sub1.jsonl",
+                            json.dumps(
+                                {
+                                    "type": "assistant",
+                                    "message": {
+                                        "id": "msg-sub-1",
+                                        "model": "claude-opus-4-6",
+                                        "usage": {"input_tokens": 3000, "output_tokens": 500},
+                                    },
+                                }
+                            )
+                            + "\n",
+                        )
+                        folded_usage = collect_session_usage(
+                            self.session_directory, role_names=self.agent_roles.keys()
+                        )
+                        tokens_by_member = {
+                            f"{m.agent}/{m.harness}": m.usage.total_tokens for m in folded_usage.members
+                        }
+                        if (
+                            tokens_by_member.get("explorer-1/agy") != (2300 + 4600 + 5700)
+                            or tokens_by_member.get("explorer-3/agy") != 3400
+                            or tokens_by_member.get("checker-1/claude") != (1200 + 3500)
+                        ):
+                            raise AssertionError(
+                                f"Expected parent + subagent tokens folded into members, got {tokens_by_member}"
+                            )
+                    finally:
+                        peer_agy_file.unlink(missing_ok=True)
+                        claude_live.get_agent_file_path(".instructions.md").unlink(missing_ok=True)
+                        shutil.rmtree(claude_proj_dir, ignore_errors=True)
+                        for cleanup_cid in (agy_uuid, peer_agy_id, sub1_id, sub2_id):
+                            shutil.rmtree(agy_store / "brain" / cleanup_cid, ignore_errors=True)
+
+                    # Attach a descendant `agy` subagent to `watchdog-3` (`...0003`) so `fore-rsi delete`
+                    # verifies descendant subagent cleanup end-to-end without affecting token totals.
+                    wd_parent_tp = (
+                        agy_store
+                        / "brain"
+                        / "00000000-0000-0000-0000-000000000003"
+                        / ".system_generated"
+                        / "logs"
+                        / "transcript.jsonl"
+                    )
+                    descendant_sub_id = "00000000-0000-0000-0000-000000000099"
+                    write_private_text(
+                        wd_parent_tp,
+                        json.dumps(
+                            {
+                                "step_index": 1,
+                                "type": "GENERIC",
+                                "content": f'Created the following subagent:\n{{\n  "conversationId": "{descendant_sub_id}"\n}}',
+                            }
+                        )
+                        + "\n",
+                    )
+                    write_private_text(agy_store / "conversations" / f"{descendant_sub_id}.pb", "pb")
+                    write_private_text(agy_store / "conversations" / f"{descendant_sub_id}.db", "db")
+                    write_private_text(
+                        agy_store
+                        / "brain"
+                        / descendant_sub_id
+                        / ".system_generated"
+                        / "logs"
+                        / "transcript.jsonl",
+                        "{}\n",
+                    )
             finally:
                 self.workgroups.workgroups_by_name.pop("workgroup-1", None)
                 self.workgroups.workgroups_by_name.pop("experiments", None)

@@ -24,7 +24,6 @@ from fore_rsi.agent_runtimes.tool_mcp import (
     create_tool_mcp,
 )
 from fore_rsi.config import AgentConfig, WorkflowConfig
-from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.terminal import (
     PaneLocation,
     ensure_terminal_pane,
@@ -207,7 +206,9 @@ class AgentRuntime(ABC):
 
             # Step 4: Build the replayable CLI command and claim the terminal pane under a
             # cancellation shield so `pane_id` and `terminal_id` are bound atomically.
-            command = self.build_launch_command(executable, system_prompt=self.system_prompt_text)
+            command = self.build_launch_command(
+                executable, system_prompt=self.effective_system_prompt()
+            )
             claim = asyncio.create_task(
                 self.launch_agent_pane(workspace_id, command, initial_state, is_entry)
             )
@@ -410,14 +411,6 @@ class AgentRuntime(ABC):
         """Return whether this `(workgroup_name, agent_name)` already owns a persisted conversation."""
         return self.has_saved_member(self.workflow_directory, self.workgroup_name, self.agent_name)
 
-    def has_completed_seed_study(self) -> bool:
-        """Return whether this member's conversation has already completed `study_framework`."""
-        return self.get_agent_file_path(".studied").is_file()
-
-    def mark_seed_study_completed(self) -> None:
-        """Record that this member's conversation completed `study_framework` (or forked from a studied seed)."""
-        write_private_text(self.get_agent_file_path(".studied"), "1\n")
-
     async def is_healthy(self) -> bool:
         """Return whether this member's terminal pane and control transport are still live."""
         try:
@@ -575,6 +568,32 @@ class AgentRuntime(ABC):
         than ephemeral ports or single-use fork flags.
         """
         ...
+
+    def effective_system_prompt(self, system_prompt: str | None = None) -> str | None:
+        """Return `system_prompt` (or `self.system_prompt_text`) with any `max_subagents` policy appended."""
+        base = system_prompt if system_prompt is not None else self.system_prompt_text
+        if base is not None and "\n\nSubagent policy: " in base:
+            base = base.split("\n\nSubagent policy: ", 1)[0]
+        elif base is not None and base.startswith("Subagent policy: "):
+            base = ""
+        limit = self.agent_config.max_subagents
+        if limit is None:
+            return base or None
+        if limit == 0:
+            policy = (
+                "Subagent policy: Do not invoke or spawn native CLI subagents (`max_subagents=0`); "
+                "carry out all research, coding, and verification directly in this session."
+            )
+        else:
+            policy = (
+                f"Subagent policy: You may delegate parallel research, coding, or verification subtasks "
+                f"to native CLI subagents when supported, running at most {limit} concurrent subagent(s) "
+                f"at a time (`max_subagents={limit}`)."
+            )
+        return f"{base.rstrip()}\n\n{policy}" if base and base.strip() else policy
+
+    def refresh_agent_config(self) -> None:
+        """Sync on-disk role/instruction files when `self.agent_config` is updated mid-session."""
 
     def launch_environment(self) -> Mapping[str, str]:
         """Return extra environment variables persisted on this member's terminal pane.
