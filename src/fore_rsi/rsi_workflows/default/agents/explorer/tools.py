@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 from fore_rsi.reporting import BASELINE_ID
 from fore_rsi.utils.paths import write_private_text
+from fore_rsi.utils.process import BACKGROUND_PROCESS_FLAGS
 from fore_rsi.workflow_runtimes.experiment_report import (
     MetricTarget,
     validate_local_evidence,
@@ -565,6 +566,7 @@ def reclaim_retired_workspaces(
                     capture_output=True,
                     timeout=10,
                     check=False,
+                    creationflags=BACKGROUND_PROCESS_FLAGS,
                 )
         if shared_cache is not None:
             shared_cache.prune_worktrees()
@@ -583,6 +585,7 @@ def archive_retired_git_diff(checkout: Path, patch_file: Path) -> None:
             errors="replace",
             timeout=10,
             check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         diff_proc = subprocess.run(
             ["git", "-C", str(checkout), "diff", "HEAD", "--no-ext-diff"],
@@ -593,6 +596,7 @@ def archive_retired_git_diff(checkout: Path, patch_file: Path) -> None:
             errors="replace",
             timeout=10,
             check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         sections: list[str] = []
         if status_proc.stdout.strip():

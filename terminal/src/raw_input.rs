@@ -426,7 +426,7 @@ impl RawInputByteFramer {
         self.host_escape_disambiguation_active = active;
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(unix)]
     pub(crate) fn set_local_pty(&mut self, local_pty: bool) {
         self.local_pty = local_pty;
     }

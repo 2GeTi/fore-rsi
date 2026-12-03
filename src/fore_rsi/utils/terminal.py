@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
 
 from fore_rsi.config import Config
+from fore_rsi.utils.process import BACKGROUND_PROCESS_FLAGS
 
 
 class PaneLocation(TypedDict):
@@ -34,9 +35,9 @@ async def run_terminal(
     """Execute a non-interactive ForeRSI terminal control command and verify exit status `0`.
 
     Called across `sessions`, `workflow_runtimes`, `agent_runtimes`, and `ui.tui` to manage
-    sessions, workspaces, panes, and agents. Kills and drains the child control process if the
-    awaiting task is cancelled, and raises `subprocess.CalledProcessError` (preserving captured
-    `stdout`/`stderr` text) on non-zero exit codes.
+    sessions, workspaces, panes, and agents without opening a transient console window on Windows
+    (interactive client attachment runs separately via `TuiRunner.run`). Kills and drains the child
+    on cancellation and raises `subprocess.CalledProcessError` on non-zero exit codes.
     """
     command = terminal_command(arguments, session)
     process = await asyncio.create_subprocess_exec(
@@ -45,6 +46,7 @@ async def run_terminal(
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE if capture_output else None,
         stderr=asyncio.subprocess.PIPE if capture_output else None,
+        creationflags=BACKGROUND_PROCESS_FLAGS,
     )
     try:
         stdout, stderr = await process.communicate()

@@ -151,6 +151,7 @@ def report_status() -> None:
                 capture_output=True,
                 timeout=4.0,
                 check=False,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             if completed.returncode == 0 and completed.stdout:
                 sys.stdout.buffer.write(completed.stdout)

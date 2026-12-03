@@ -10,6 +10,8 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import cast
 
+from fore_rsi.utils.process import BACKGROUND_PROCESS_FLAGS
+
 USER_REQUEST_OPEN = "<USER_REQUEST>"
 USER_REQUEST_CLOSE = "</USER_REQUEST>"
 MCP_TOOL_PREFIX_PATTERN = re.compile(
@@ -43,7 +45,10 @@ async def check_auth_method(
         "--process-per-session",
         env=clean_env,
         cwd=Path.cwd(),
-        transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
+        transport_kwargs={
+            "stderr": asyncio.subprocess.DEVNULL,
+            "creationflags": BACKGROUND_PROCESS_FLAGS,
+        },
     )
     try:
         async with asyncio.timeout(20), process as (connection, _):

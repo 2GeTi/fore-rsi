@@ -26,6 +26,7 @@ from fore_rsi.agent_runtimes.usage import (
 )
 from fore_rsi.config import AgentConfig, WorkflowConfig
 from fore_rsi.utils.paths import resolve_project_path, write_private_text
+from fore_rsi.utils.process import BACKGROUND_PROCESS_FLAGS
 from fore_rsi.workflow_runtimes.agent_scheduler import AgentScheduler
 from fore_rsi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
@@ -128,6 +129,7 @@ class SharedCache:
                     capture_output=True,
                     timeout=10,
                     check=False,
+                    creationflags=BACKGROUND_PROCESS_FLAGS,
                 )
 
 
