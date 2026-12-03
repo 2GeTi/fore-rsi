@@ -144,7 +144,7 @@ fore-rsi --session sglang-round2 \
   --task tasks/inference-optimization/sglang-throughput.md
 ```
 
-ForeRSI exposes each referenced session's `report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, and `shared/` directories read-only to the new team while keeping the original sessions untouched. During baseline initialization, `workgroup-1`'s `Explorer` and `Checker` evaluate whether a referenced session's `mature` `#0` baseline and frontier branches were measured under task constraints and evaluation protocols compatible with the new run: when compatible, they selectively adopt `#0` plus curated `mature` frontier nodes (cloning independent checkouts, projecting parent links onto selected ancestors, and importing applicable `knowledge_base/` entries) directly into the new pool without re-running baseline benchmarks; when constraints changed, they establish a fresh `#0` baseline while keeping all referenced files readable for cherry-picking code, harnesses, and findings.
+ForeRSI exposes each referenced session's `report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, and `shared/` directories read-only to the new team while keeping the original sessions untouched. During baseline initialization, `workgroup-1`'s `Explorer` and `Checker` evaluate whether a referenced session's `mature` `#0` baseline and frontier branches were measured under task constraints and evaluation protocols compatible with the new run: when compatible, they selectively adopt `#0` plus curated `mature` frontier nodes (cloning independent checkouts, projecting parent links onto selected ancestors, copying reusable `shared/` profile and runbook docs so cold study is skipped, and importing applicable `knowledge_base/` entries) directly into the new pool without re-running baseline benchmarks; when constraints changed, they establish a fresh `#0` baseline while keeping all referenced files readable for cherry-picking code, harnesses, and findings.
 
 ### Run experiments yourself (external operator mode)
 
@@ -153,12 +153,11 @@ If benchmarks must run on an external system or under manual operator control, t
 When an exploration item is approved for measurement, its status changes to `queued_for_experiment` and its `record.md` lists the candidate's `Working directory`, experiment request, and `External report file` path (`<output-dir>/<session>/explorations/<id>-<name>/experiment_report.json`).
 
 1. Run the requested evaluation, stop any test services, and verify hardware cleanup.
-2. Write `experiment_report.json` at the path shown in `record.md` with `resources_released` set to `true`:
+2. Write the detailed narrative notes to `experiment_report.md` beside `experiment_report.json`, and write structured metrics to `experiment_report.json` with `resources_released` set to `true` (inline `"report"` in `experiment_report.json` is also accepted):
 
 ```json
 {
   "exploration_id": "1",
-  "report": "Measured candidate #1 at C1 and C16 on A100-SXM4-80GB. Service exited cleanly and GPU memory returned to 0 MiB.",
   "experiment_summary": "C16 throughput +14.2% vs #0",
   "resources_released": true,
   "measurements": [

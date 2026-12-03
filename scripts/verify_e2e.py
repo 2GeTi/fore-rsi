@@ -256,6 +256,18 @@ async def verify_end_to_end(
             else:
                 raise AssertionError(f"Expected `plan_reference_adoption` to reject {bad_ids!r}.")
 
+        write_private_text(
+            session_dir / "shared" / "target_profile.md",
+            "# Target Profile\n- Decode memory-bound on A100.\n",
+        )
+        write_private_text(
+            session_dir / "shared" / "experiment_runbook.md",
+            "# Experiment Runbook\n- Reuse warm server via `/flush_cache`.\n",
+        )
+        write_private_text(
+            session_dir / "shared" / "profiles" / "steady_state.md",
+            "# Steady State\n- Decode 68%, Prefill 24%.\n",
+        )
         adoption_plan = plan_reference_adoption(
             ReferenceAdoptionSubmission(
                 nodes=[
@@ -281,12 +293,25 @@ async def verify_end_to_end(
         adopted_items = ref_wf.exploration_pool.list()
         adopted_leaf = ref_wf.exploration_pool.get("1")
         adopted_leaf_ws = Path(adopted_leaf.code_workspace_path or "")
+        adopted_leaf_report_md = ref_wf.exploration_pool.item_file(
+            "1", "experiment_report.md", name=adopted_leaf.name
+        )
+        adopted_leaf_report_json = json.loads(
+            ref_wf.exploration_pool.item_file(
+                "1", "experiment_report.json", name=adopted_leaf.name
+            ).read_text(encoding="utf-8")
+        )
         if (
             committed != ["0", "1"]
             or len(adopted_items) != 2
             or adopted_leaf.parent_exploration_ids != ["0"]
             or adopted_leaf.experiment_duration_seconds is not None
             or not (adopted_leaf_ws / "frontier_opt.py").is_file()
+            or not adopted_leaf_report_md.is_file()
+            or "report" in adopted_leaf_report_json
+            or not ref_wf.has_target_profile()
+            or not ref_wf.has_experiment_runbook()
+            or not (ref_wf.shared_directory / "profiles" / "steady_state.md").is_file()
             or not ref_wf.knowledge_base.list_session("knowledge")
             or not ref_wf.knowledge_base.list_session("meta-knowledge")
         ):
@@ -564,7 +589,7 @@ async def verify_agy_post_error_retry_state_machine() -> None:
 
 
 async def verify_submit_and_failure_reporting() -> None:
-    """Verify `submit_exploration_item` paired-Checker lookup and unwrapped `stop_reason` reporting."""
+    """Verify `.md`-draft Explorer/Experimenter submissions, paired-Checker lookup, and `stop_reason`."""
     import fore_rsi
     from fore_rsi import WorkflowConfig
     from fore_rsi.config import AgentConfig
@@ -572,9 +597,16 @@ async def verify_submit_and_failure_reporting() -> None:
     from fore_rsi.rsi_workflows.default.agents.explorer.agent import ExplorerAgent
     from fore_rsi.rsi_workflows.default.agents.explorer.tools import (
         submit_exploration_item,
+        submit_exploration_update,
+        submit_next_action,
     )
     from fore_rsi.utils.paths import write_private_text
     from fore_rsi.workflow_runtimes.base_agent import ExpectedToolCalls, StepToolCalls
+    from fore_rsi.workflow_runtimes.experiment_report import (
+        ExperimentMetricResult,
+        ExperimentReportSubmission,
+        MetricTarget,
+    )
     from fore_rsi.workflow_runtimes.task import (
         AgentTeam,
         ExperimentResources,
@@ -618,36 +650,106 @@ async def verify_submit_and_failure_reporting() -> None:
         wg.agents[ck_agent.agent_name] = ck_agent
         baseline_checkout = wf.workspaces_directory / "0-baseline"
         write_private_text(baseline_checkout / "main.py", "print(1)\n")
-        draft_path = scratch / "baseline_submission.json"
+        record_draft_path = scratch / "baseline-record.md"
+        spec_draft_path = scratch / "baseline-spec.md"
         write_private_text(
-            draft_path,
-            json.dumps(
-                {
-                    "name": "Baseline",
-                    "description": "Unmodified reference",
-                    "parent_exploration_ids": [],
-                    "code_workspace_path": str(baseline_checkout),
-                    "experiment_spec": "Run baseline benchmark.",
-                    "record": "## Baseline\n\nClean checkout.",
-                }
-            ),
+            record_draft_path,
+            "## Baseline\n\nClean checkout with unescaped \"quotes\" and ```python\nprint('ok')\n```.",
         )
-        ex_agent.submission_path = draft_path
+        write_private_text(spec_draft_path, "Run baseline benchmark.")
+        ex_agent.record_draft_path = record_draft_path
+        ex_agent.spec_draft_path = spec_draft_path
         ex_agent.step_tool_calls = StepToolCalls(
             ExpectedToolCalls(step="prepare_baseline", tools=frozenset({"submit_exploration_item"})),
             attempt_number=1,
         )
-        submitted = await submit_exploration_item(explorer=ex_agent)
+        submitted = await submit_exploration_item(
+            name="Baseline",
+            description="Unmodified reference",
+            parent_exploration_ids=[],
+            code_workspace_path=str(baseline_checkout),
+            target_metrics=[
+                MetricTarget(
+                    condition="c16",
+                    metric="output_throughput",
+                    unit="tok/s",
+                    direction="higher",
+                )
+            ],
+            explorer=ex_agent,
+        )
         saved = wf.exploration_pool.get(submitted["exploration_id"])
         if (
             saved is None
             or saved.workgroup_name != "workgroup-1"
             or saved.explorer_name != "explorer-1"
             or saved.checker_name != "checker-1"
+            or saved.experiment_spec != "Run baseline benchmark."
+            or len(saved.target_metrics) != 1
         ):
             raise AssertionError(
-                f"Expected `submit_exploration_item` to record workgroup/explorer/checker, got {saved}"
+                f"Expected `submit_exploration_item` to record workgroup/explorer/checker/spec, got {saved}"
             )
+        write_private_text(record_draft_path, "Refined baseline request.")
+        write_private_text(spec_draft_path, "Measure c=16 output_throughput.")
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="exploration", tools=frozenset({"submit_exploration_update"})),
+            attempt_number=1,
+        )
+        await submit_exploration_update(
+            exploration_id="0",
+            has_experiment=True,
+            explorer=ex_agent,
+        )
+        report_md_path = wf.exploration_pool.item_file("0", "experiment_report.md", name="Baseline")
+        write_private_text(report_md_path, "## Baseline Run\n\nVerified 1000 tok/s with clean teardown.\n")
+        parsed_report = ExperimentReportSubmission(
+            exploration_id="0",
+            experiment_commands=["python main.py"],
+            estimated_seconds=15,
+            experiment_summary="1000 tok/s",
+            resources_released=True,
+            measurements=[
+                ExperimentMetricResult(
+                    condition="c16",
+                    metric="output_throughput",
+                    unit="tok/s",
+                    direction="higher",
+                    status="valid",
+                    value=1000.0,
+                    evidence="main.py",
+                )
+            ],
+        ).report_for("0", report_markdown_path=report_md_path)
+        wf.exploration_pool.update(
+            "0",
+            experiment_result=parsed_report.text,
+            experiment_summary=parsed_report.summary,
+            measurements=parsed_report.measurements,
+        )
+        write_private_text(record_draft_path, "### Diagnostics\n\nBaseline c16 anchored at 1000 tok/s.")
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        await submit_next_action(
+            exploration_id="0",
+            action="start_new_round",
+            analysis_summary="Baseline #0 verified at 1000 tok/s.",
+            adopted_conditions=["c16"],
+            publish=True,
+            explorer=ex_agent,
+        )
+        concluded = wf.exploration_pool.get("0")
+        record_body = wf.exploration_pool.exploration_record_path("0", name="Baseline").read_text(
+            encoding="utf-8"
+        )
+        if (
+            concluded.adopted_conditions != ["c16"]
+            or "unescaped \"quotes\"" not in record_body
+            or "Baseline c16 anchored at 1000 tok/s." not in record_body
+        ):
+            raise AssertionError(f"Expected `.md` draft flow to persist cleanly on #0, got {concluded}")
         ex_agent.last_unexpected_tool_error = "submit_exploration_item: AttributeError: boom"
         failure_desc = wf.describe_unhandled_failure(
             ExceptionGroup("subflows", [RuntimeError("explorer-1 did not register the baseline")])
@@ -1118,8 +1220,11 @@ def verify_builtin_workflows_and_prompts() -> None:
             validate_knowledge_markdown(entry.path.read_text(encoding="utf-8"), "knowledge")
         for entry in inference_meta:
             validate_knowledge_markdown(entry.path.read_text(encoding="utf-8"), "meta-knowledge")
-        if "target_profile.md" not in str(inference_wf.target_profile_path):
-            raise AssertionError("`InferenceWorkflow` did not bind `target_profile_path`.")
+        if (
+            "target_profile.md" not in str(default_wf.target_profile_path)
+            or "target_profile.md" not in str(inference_wf.target_profile_path)
+        ):
+            raise AssertionError("Built-in workflows did not bind `target_profile_path`.")
         if "target_profile.md" not in inference_wf.render_role_prompt(
             "explorer/system.j2",
             {
@@ -1147,7 +1252,8 @@ def verify_builtin_workflows_and_prompts() -> None:
                 "task_file": scratch / "task.md",
                 "workspaces_directory": wf.workspaces_directory,
                 "shared_cache": wf.shared_cache,
-                "submission_path": scratch / "draft.json",
+                "record_draft_path": scratch / "draft-record.md",
+                "spec_draft_path": scratch / "draft-spec.md",
                 "tool": "submit_exploration_item",
                 "comparison_catalog": [],
                 "feedback": None,
@@ -1208,10 +1314,6 @@ def verify_builtin_workflows_and_prompts() -> None:
                         "exploration_database": wf.exploration_pool.database_path,
                     },
                 ),
-                "checker/study_framework": wf.render_role_prompt(
-                    "checker/study_framework.j2",
-                    {"task_file": scratch / "task.md", "shared_cache": wf.shared_cache},
-                ),
                 "checker/check_direction": wf.render_role_prompt(
                     "checker/check_direction.j2", checker_ctx
                 ),
@@ -1244,6 +1346,7 @@ def verify_builtin_workflows_and_prompts() -> None:
                         "ancestor_ids": ["0"],
                         "exploration_record_path": scratch / "record.md",
                         "report_path": scratch / "experiment_report.json",
+                        "report_markdown_path": scratch / "experiment_report.md",
                         "resource_grant": "gpu0",
                         "batch_assignments": [],
                         "inventory": {"gpu0": "A100-80GB", "gpu1": "A100-80GB"},
@@ -1271,6 +1374,7 @@ def verify_builtin_workflows_and_prompts() -> None:
                         "ancestor_ids": ["0"],
                         "exploration_record_path": scratch / "record.md",
                         "report_path": scratch / "experiment_report.json",
+                        "report_markdown_path": scratch / "experiment_report.md",
                         "resource_grant": "gpu0",
                         "batch_assignments": [
                             {
@@ -1279,6 +1383,7 @@ def verify_builtin_workflows_and_prompts() -> None:
                                 "exploration_record_path": scratch / "record.md",
                                 "artifacts_directory": scratch / "artifacts",
                                 "report_path": scratch / "experiment_report.json",
+                                "report_markdown_path": scratch / "experiment_report.md",
                                 "resource_grant": "Leased gpu0",
                                 "leased_units": ["gpu0"],
                                 "resumed_interrupted": False,
@@ -1290,6 +1395,7 @@ def verify_builtin_workflows_and_prompts() -> None:
                                 "exploration_record_path": scratch / "record2.md",
                                 "artifacts_directory": scratch / "artifacts2",
                                 "report_path": scratch / "experiment_report2.json",
+                                "report_markdown_path": scratch / "experiment_report2.md",
                                 "resource_grant": "Leased gpu2",
                                 "leased_units": ["gpu2"],
                                 "resumed_interrupted": False,
@@ -1339,6 +1445,7 @@ def verify_builtin_workflows_and_prompts() -> None:
                                 "artifacts_directory": scratch / "artifacts",
                                 "exploration_record_path": scratch / "record.md",
                                 "report_path": scratch / "experiment_report.json",
+                                "report_markdown_path": scratch / "experiment_report.md",
                             }
                         ],
                         "other_active_runs": [],
@@ -1359,7 +1466,8 @@ def verify_builtin_workflows_and_prompts() -> None:
                         "task_file": scratch / "task.md",
                         "workspaces_directory": scratch / "workspaces",
                         "shared_cache": wf.shared_cache,
-                        "submission_path": scratch / "proposal.json",
+                        "record_draft_path": scratch / "proposal-record.md",
+                        "spec_draft_path": scratch / "proposal-spec.md",
                         "tool": "submit_exploration_item",
                         "can_adopt_references": True,
                         "adoption_tool": "submit_reference_adoption",
@@ -1372,10 +1480,6 @@ def verify_builtin_workflows_and_prompts() -> None:
                         "plan_summary": "- Proposed pool nodes to adopt: `#0`, `#1`",
                         "tool": "submit_reference_check",
                     },
-                ),
-                "watchdog/study_framework": wf.render_role_prompt(
-                    "watchdog/study_framework.j2",
-                    {"task_file": scratch / "task.md", "shared_cache": wf.shared_cache},
                 ),
                 "watchdog/review": wf.render_role_prompt(
                     "watchdog/review.j2",
@@ -1399,7 +1503,6 @@ def verify_builtin_workflows_and_prompts() -> None:
                 "explorer/study_framework",
                 "explorer/select_direction",
                 "checker/system",
-                "checker/study_framework",
                 "checker/check_direction",
                 "experimenter/system",
                 "experimenter/study_framework",
@@ -1409,9 +1512,14 @@ def verify_builtin_workflows_and_prompts() -> None:
                     raise AssertionError(
                         f"{wf.workflow_name} `{read_key}` did not point agent to knowledge_base `index.md`."
                     )
-            if wf is inference_wf and "target_profile.md" not in renders["checker/study_framework"]:
+            if (
+                "target_profile.md" not in renders["explorer/study_framework"]
+                or "target_profile.md" not in renders["checker/system"]
+                or "draft-record.md" not in renders["explorer/select_direction"]
+                or "experiment_report.md" not in renders["experimenter/run_experiment"]
+            ):
                 raise AssertionError(
-                    "`InferenceWorkflow` did not specialize `checker/study_framework.j2`."
+                    f"{wf.workflow_name} prompts did not expose `target_profile.md` or `.md` draft/report paths."
                 )
             for write_key in (
                 "explorer/system",
@@ -1807,6 +1915,7 @@ def build_e2e_workflow_class() -> type:
             )
             candidate_dir = pool.item_directory(candidate_id, "Fused QKV Rope")
             write_private_text(candidate_dir / "experiment_report.json", '{"exploration_id": "1"}\n')
+            write_private_text(candidate_dir / "experiment_report.md", "Attempt 1 narrative.\n")
             pool.update(
                 candidate_id,
                 status="exploring",
@@ -1825,11 +1934,13 @@ def build_e2e_workflow_class() -> type:
                 or retried.estimated_seconds is not None
                 or retried.experiment_result is not None
                 or not (candidate_dir / "experiment_report.attempt-1.json").is_file()
+                or not (candidate_dir / "experiment_report.attempt-1.md").is_file()
             ):
                 raise AssertionError("Candidate `prepare_experiment_retry` failed to archive attempt.")
 
             write_private_text(candidate_dir / "artifacts" / "micro.json", '{"latency_us": 28.4}\n')
             write_private_text(candidate_dir / "experiment_report.json", '{"exploration_id": "1"}\n')
+            write_private_text(candidate_dir / "experiment_report.md", "Stage 1 narrative.\n")
             pool.update(
                 candidate_id,
                 status="exploring",
@@ -1856,11 +1967,13 @@ def build_e2e_workflow_class() -> type:
                 or promoted_stage1.experiment_commands
                 or promoted_stage1.estimated_seconds is not None
                 or not (candidate_dir / "experiment_report.stage-1-42s.json").is_file()
+                or not (candidate_dir / "experiment_report.stage-1-42s.md").is_file()
             ):
                 raise AssertionError("`advance_experiment_stage` did not archive 42s exploratory stage.")
 
             # Stage 2 exploratory slice (`180s` estimate) -> archive a second stage before full run.
             write_private_text(candidate_dir / "experiment_report.json", '{"exploration_id": "1"}\n')
+            write_private_text(candidate_dir / "experiment_report.md", "Stage 2 narrative.\n")
             pool.update(
                 candidate_id,
                 status="exploring",
@@ -1874,6 +1987,7 @@ def build_e2e_workflow_class() -> type:
             if (
                 promoted.prior_stage_durations != [42, 180]
                 or not (candidate_dir / "experiment_report.stage-2-180s.json").is_file()
+                or not (candidate_dir / "experiment_report.stage-2-180s.md").is_file()
             ):
                 raise AssertionError("`advance_experiment_stage` did not support multi-stage progression.")
             pool.update(

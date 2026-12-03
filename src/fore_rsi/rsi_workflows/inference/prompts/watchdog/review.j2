@@ -3,8 +3,6 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 {% extends "default/watchdog/review.j2" %}
-{% block extra_review_sources %}- Model & engine specialization profile: `{{ target_profile_path }}`.
-{% endblock %}
 {% block review_dimensions %}1. Independent inference critique, Pareto regressions, & integrity:
    - Challenge cross-condition regressions and headroom: compare leading/merged trunks against every prior branch across all concurrencies (`C=1` interactivity/tail latency vs `C=N` peak throughput/TTFT). Call out whenever a merged trunk drops peak throughput or interactivity relative to an earlier branch instead of accepting an "overall winner" summary, and check measured performance against `{{ target_profile_path }}` hardware ceilings and steady-state profiles to identify large unaddressed bottleneck fractions.
    - Catch mechanism clustering & fragmentation: flag when multiple parallel workgroups pile onto one layer or mechanism with diminishing returns, retreat to `<2%` peripheral tweaks, or leave compatible `mature` gains unmerged on separate leaves; propose 1–3 independent high-ceiling mechanisms or diagnostic profiles the team is overlooking.

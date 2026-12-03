@@ -9,7 +9,8 @@ Explore item {{ exploration_item.exploration_id }}, **{{ exploration_item.name }
 Parents: {{ exploration_item.parent_exploration_ids | tojson }} | Ancestors: {{ ancestor_ids | tojson }}
 Writable workspace: `{{ exploration_item.code_workspace_path }}`
 Accepted record (read only): `{{ exploration_record_path }}`
-Session overview: `{{ overview_report_path }}` | Message space: `{{ shared_directory }}` | Pool records: `{{ pool_directory }}`
+Session overview: `{{ overview_report_path }}` | Target profile: `{{ target_profile_path }}` | Runbook: `{{ runbook_path }}`
+Message space: `{{ shared_directory }}` | Pool records: `{{ pool_directory }}`
 {% block extra_context_paths %}{% endblock %}{% if knowledge_base.active_session_index_path("knowledge") %}Session domain knowledge: `{{ knowledge_base.active_session_index_path("knowledge") }}`
 {% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}Session meta-knowledge: `{{ knowledge_base.active_session_index_path("meta-knowledge") }}`
 {% endif %}{% if exploration_item.prior_stage_durations %}Completed stage durations (s): {{ exploration_item.prior_stage_durations | tojson }}
@@ -31,19 +32,19 @@ Read the approved proposal, workflow notices, and parent records:
 {% endif %}
 
 {% if exploration_item.exploration_id != "0" %}
-{% block implementation_and_eval_guidance %}Carry out the investigation or implementation, consulting codebase internals, `knowledge_base` entries, and external literature when helpful. Run fast zero-resource local pre-flight checks (syntax, compilation, imports, unit/smoke validation, reusing `{{ shared_cache.build_dir.resolve() }}`) before requesting shared experiment hardware.
+{% block implementation_and_eval_guidance %}Carry out the investigation or implementation, consulting `{{ target_profile_path }}`, codebase internals, `knowledge_base` entries, and external literature on demand. Run fast zero-resource local pre-flight checks (syntax, compilation, imports, unit/smoke validation, reusing `{{ shared_cache.build_dir.resolve() }}`) before requesting shared experiment hardware.
 
 Design tiered `experiment_spec` plans—leaving `experiment_commands`, runtime estimation, device/port bindings, and warm reuse to the Experimenter:
 - Single-feature nodes: start with a fast standalone microbenchmark or single-condition slice (`status: "reference"`, leaving untested conditions unmeasured as `—`) with activation counters so implementation bugs are never misdiagnosed as bad ideas, iterating in place via `advance_experiment`. Once fast checks prove correctness and gain, you may finalize directly as `mature` (`publish: true`, `adopted_conditions: []`) for multi-parent synthesis.
 - Full multi-condition evaluations (`status: "valid"`): reserve for `#0`, multi-parent syntheses, major milestone trunks, or effects observable only under full load. Measure only this item whenever `#0` baselines are already recorded or running.{% endblock %}
 {% endif %}
 
-Write a JSON object in `{{ submission_path }}`:
-- `exploration_id`: `{{ exploration_item.exploration_id | tojson }}`.
-- `record`: Markdown covering changes made, local pre-flight checks, diagnostic counters, evidence, and evaluation tier (`reference` vs `valid`) with promotion/stop criteria.
-- `experiment_spec`: Markdown specifying evaluation goals, entry point/flags or helper script, target conditions, metrics/counters, and correctness invariants (`null` if no run is needed—do not hardcode ports, device IDs, container scripts, guessed durations, or local copies of multi-MB traces).
-- `required_units` (optional): concurrent units needed from `experiment_resources.units` (defaults to `{{ exploration_item.required_units }}`).
-- `target_metrics` (optional): updated `{"condition": ..., "metric": ..., "unit": ..., "direction": "higher" | "lower"}` targets for full task comparisons.
-- `parent_notes` (optional): reusable ancestor observations (`exploration_id`, `note`, `evidence`) inherited on Checker approval.
-
-Call `{{ tool }}` without arguments. If rejected, fix the file and resubmit.
+Submit your work in two lightweight steps (write Markdown directly to `.md` files, no JSON escaping):
+1. Write implementation notes directly to `{{ record_draft_path }}` covering changes made, local pre-flight checks, diagnostic counters, evidence, and evaluation tier (`reference` vs `valid`) with promotion/stop criteria.
+2. If an experiment run is needed, write the evaluation specification Markdown directly to `{{ spec_draft_path }}` specifying evaluation goals, entry point/flags or helper script, target conditions, metrics/counters, and correctness invariants (without hardcoding ports, device IDs, container scripts, guessed durations, or local copies of multi-MB traces). Leave `{{ spec_draft_path }}` unwritten if no experiment run is needed.
+3. Call `{{ tool }}` with:
+   - `exploration_id`: `{{ exploration_item.exploration_id | tojson }}`.
+   - `has_experiment`: `true` if `{{ spec_draft_path }}` was written for measurement, or `false` when no experiment run is needed.
+   - `required_units` (optional): concurrent units needed from `experiment_resources.units` (defaults to `{{ exploration_item.required_units }}`).
+   - `target_metrics` (optional): updated `[{"condition": ..., "metric": ..., "unit": ..., "direction": "higher" | "lower"}, ...]` targets for full task comparisons.
+   - `parent_notes` (optional): reusable ancestor observations (`[{"exploration_id": ..., "note": ..., "evidence": ...}]`) inherited on Checker approval.

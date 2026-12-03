@@ -3,8 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 {% extends "default/explorer/exploration.j2" %}
-{% block extra_context_paths %}Model & engine profile: `{{ target_profile_path }}`
-Chip, cluster & warm-eval runbook: `{{ runbook_path }}`
+{% block extra_context_paths %}Inference compiler/weight cache: `{{ inference_cache_dir }}`
 {% endblock %}
 {% block implementation_and_eval_guidance %}Engineer clean bespoke inference code locked to the target `(Model, Chip, Cluster State)` without fragile monkey-patches or workload shortcuts: keep custom ops and multi-stream / cross-stage execution CUDA-Graph compatible (static buffers, zero `.item()` / `.cpu()` / dynamic syncs in captured regions), preserve checkpoint loading and `/flush_cache`, include lightweight activation counters where helpful for attribution, strip debug syncs before timing, and run zero-GPU local pre-flight checks (`py_compile`, imports, shape & memory math, reusing `{{ inference_cache_dir }}`) before requesting GPUs.
 

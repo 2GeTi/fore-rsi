@@ -3,11 +3,11 @@
 
 """Structured experiment report models and local evidence citation verification.
 
-Experimenters and external operators write `experiment_report.json` in an item's pool
-directory (`ExperimentReportSubmission`). `ExperimentSubflow` converts and validates it
-into an `ExperimentReport` before persisting `ExperimentMetricResult` rows into
-`ExplorationPool`, where `write_task_report` and `WorkProgressApp` compare candidates
-against baseline `#0` and ancestor explorations.
+Experimenters and external operators write structured metrics to `experiment_report.json`
+(`ExperimentReportSubmission`) and detailed narrative notes to `experiment_report.md` in an
+item's pool directory. `ExperimentSubflow` converts and validates them into an `ExperimentReport`
+before persisting `ExperimentMetricResult` rows into `ExplorationPool`, where `write_task_report`
+and `WorkProgressApp` compare candidates against baseline `#0` and ancestor explorations.
 """
 
 import re
@@ -28,6 +28,7 @@ from pydantic import (
 from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
 
 EXPERIMENT_REPORT_FILENAME = "experiment_report.json"
+EXPERIMENT_REPORT_MARKDOWN_FILENAME = "experiment_report.md"
 
 
 class MetricTarget(BaseModel):
@@ -172,7 +173,7 @@ class ExperimentReport:
 
 
 class ExperimentReportSubmission(BaseModel):
-    """JSON schema for `experiment_report.json` written by an Experimenter or external operator."""
+    """JSON schema for `experiment_report.json` paired with `experiment_report.md`."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -185,17 +186,39 @@ class ExperimentReportSubmission(BaseModel):
         default=None,
         description="Pre-run wall-clock estimate in seconds determined by the Experimenter.",
     )
-    report: RequiredText
+    report: RequiredText | None = Field(
+        default=None,
+        description=(
+            "Optional inline Markdown report; omit when writing detailed Markdown directly to "
+            "`experiment_report.md` alongside `experiment_report.json`."
+        ),
+    )
     experiment_summary: SingleLineText
     resources_released: bool
     measurements: list[ExperimentMetricResult]
 
-    def report_for(self, exploration_id: str) -> ExperimentReport:
-        """Convert this JSON submission into an `ExperimentReport` after verifying `exploration_id` matches."""
+    def report_for(
+        self,
+        exploration_id: str,
+        *,
+        report_markdown_path: Path | None = None,
+    ) -> ExperimentReport:
+        """Convert this JSON submission (plus companion `experiment_report.md`) into an `ExperimentReport`."""
         if self.exploration_id != exploration_id:
             raise ValueError(f"This file must describe exploration {exploration_id!r}, not {self.exploration_id!r}.")
+        report_text = self.report
+        if report_text is None and report_markdown_path is not None and report_markdown_path.is_file():
+            raw_md = report_markdown_path.read_text(encoding="utf-8").strip()
+            if not raw_md:
+                raise ValueError(f"{report_markdown_path.name} must not be empty.")
+            report_text = raw_md
+        if report_text is None:
+            raise ValueError(
+                f"Write the Markdown report to {EXPERIMENT_REPORT_MARKDOWN_FILENAME} "
+                f"(or supply 'report' in {EXPERIMENT_REPORT_FILENAME})."
+            )
         return ExperimentReport(
-            self.report,
+            report_text,
             self.experiment_summary,
             self.resources_released,
             self.measurements,
