@@ -17,6 +17,8 @@ from typing import NotRequired, Self, TypedDict
 from uuid import uuid4
 
 import httpx2
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import Response
 
 from fore_rsi.agent_runtimes.authentication import (
     CANCELLED_SIGN_IN,
@@ -81,6 +83,7 @@ class PiAgentRuntime(AgentRuntime):
         self.ipc_endpoint: IpcEndpoint | None = None
         self.pending_settled_seq: int | None = None
         self.session_id: str | None = None
+        self.tool_mcp.custom_route("/model", methods=["POST"])(self.on_model_event)
         self.session_directory = self.get_agent_file_path("").resolve()
         self.binding_file = self.session_directory / "fork.json"
         self.branch: dict[str, str] | None = (
@@ -477,6 +480,17 @@ class PiAgentRuntime(AgentRuntime):
         """Return whether this Pi member already materialized `session.jsonl` or `fork.json`."""
         directory = cls.member_file_path(workflow_directory, workgroup_name, agent_name)
         return (directory / "fork.json").is_file() or (directory / "session.jsonl").is_file()
+
+    async def on_model_event(self, request: Request) -> Response:
+        """Accept a model selection from this member's Pi extension over its private endpoint."""
+        try:
+            selection = await request.json()
+        except (ClientDisconnect, ValueError):
+            return Response(status_code=400)
+        if not isinstance(selection, dict):
+            return Response(status_code=400)
+        self.record_model_selection(selection.get("model"), selection.get("effort"))
+        return Response(status_code=204)
 
     async def is_healthy(self) -> bool:
         """Return whether both the Pi pane and its private `ipc.ts` `/state` listener are live."""

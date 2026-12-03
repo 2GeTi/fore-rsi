@@ -113,6 +113,10 @@ def report_status() -> None:
         "tool_confirmation_pending": bool(state.get("tool_confirmation_pending", False)),
         "pending_input_count": int(state.get("pending_input_count", 0) or 0),
     }
+    model = state.get("model")
+    if isinstance(model, dict):
+        snapshot["model"] = model.get("id")
+        snapshot["effort"] = model.get("effort")
     if total_usd is not None:
         snapshot["cost_usd"] = total_usd
 

@@ -1208,6 +1208,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.agent_state = new_state
         self.pending_input_count = int(snapshot.get("pending_input_count", 0) or 0)
         self.tool_confirmation_pending = bool(snapshot.get("tool_confirmation_pending", False))
+        self.record_model_selection(snapshot.get("model"), snapshot.get("effort"))
 
         cost_val = snapshot.get("cost_usd")
         if isinstance(cost_val, int | float) and cost_val >= 0:
