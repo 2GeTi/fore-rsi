@@ -335,9 +335,10 @@ async def start_interactive_host(
             # Windows venv python.exe redirects to a child interpreter that publishes its own PID.
             try:
                 published = psutil.Process(published_pid)
-                if (
-                    published.create_time() != data.get(created_at_key)
-                    or host.pid not in (parent.pid for parent in published.parents())
+                if published.create_time() != data.get(created_at_key) or not any(
+                    parent.pid == host.pid
+                    and (expected_created_at is None or parent.create_time() == expected_created_at)
+                    for parent in published.parents()
                 ):
                     return False
             except psutil.Error:

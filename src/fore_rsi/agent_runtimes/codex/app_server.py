@@ -217,9 +217,15 @@ class CodexAppServer:
         sqlite_home = (
             native.get("sqlite_home") or os.environ.get("CODEX_SQLITE_HOME") or self.codex_home
         )
+        raw_path = result["thread"].get("path")
+        rollout_path = (
+            Path(raw_path)
+            if isinstance(raw_path, str) and raw_path
+            else self.codex_home / "sessions" / f"rollout-{allocated_id}.jsonl"
+        )
         return CodexThread(
             allocated_id,
-            Path(result["thread"]["path"]),
+            rollout_path,
             self.codex_home,
             Path(sqlite_home).absolute(),
             native.get("log_dir"),

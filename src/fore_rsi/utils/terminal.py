@@ -40,12 +40,14 @@ async def run_terminal(
     on cancellation and raises `subprocess.CalledProcessError` on non-zero exit codes.
     """
     command = terminal_command(arguments, session)
+    stdout_stream = asyncio.subprocess.PIPE if capture_output else asyncio.subprocess.DEVNULL
+    stderr_stream = asyncio.subprocess.PIPE if capture_output else asyncio.subprocess.DEVNULL
     process = await asyncio.create_subprocess_exec(
         *command,
         env=env,
         stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE if capture_output else None,
-        stderr=asyncio.subprocess.PIPE if capture_output else None,
+        stdout=stdout_stream,
+        stderr=stderr_stream,
         creationflags=BACKGROUND_PROCESS_FLAGS,
     )
     try:
