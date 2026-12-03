@@ -420,7 +420,9 @@ class ExplorationGraph(ScrollView):
             )
             muted = status == "retired"
             glyph = STATUS_GLYPHS.get(status, "◦") if status is not None else "◦"
-            status_label = format_status_with_duration(self.app.tr(subtitle), item, status)
+            status_label = format_status_with_duration(
+                self.app.tr(subtitle), item, status, reused_label=self.app.tr("Reused")
+            )
             lineage_tag, lineage_style = self.lineage_badge(
                 key, item, status_label=status_label, glyph=glyph
             )
@@ -1244,8 +1246,10 @@ def format_status_with_duration(
     status_label: str,
     item: ExplorationItem | None,
     status: DisplayStatus | None,
+    *,
+    reused_label: str = "",
 ) -> str:
-    """Append total node experiment duration (`· 23m` or `· ~5m`) onto `status_label` when recorded."""
+    """Append node experiment duration (`· 23m`) or reference-reuse marker onto `status_label`."""
     if item is None:
         return status_label
     completed = sum(s for s in item.prior_stage_durations if s > 0) + (
@@ -1255,6 +1259,8 @@ def format_status_with_duration(
         return f"{status_label} · {format_compact_duration(completed)}"
     if status == "experimenting" and item.estimated_seconds:
         return f"{status_label} · ~{format_compact_duration(item.estimated_seconds)}"
+    if item.reused_from and reused_label:
+        return f"{status_label} · {reused_label}"
     return status_label
 
 

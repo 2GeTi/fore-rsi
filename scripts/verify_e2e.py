@@ -309,6 +309,7 @@ async def verify_end_to_end(
             committed != ["0", "1"]
             or len(adopted_items) != 2
             or adopted_leaf.parent_exploration_ids != ["0"]
+            or adopted_leaf.reused_from != f"{session_name} #{leaf_id}"
             or adopted_leaf.experiment_duration_seconds is not None
             or not (adopted_leaf_ws / "frontier_opt.py").is_file()
             or not adopted_leaf_report_md.is_file()
@@ -320,9 +321,19 @@ async def verify_end_to_end(
             or not ref_wf.knowledge_base.list_session("meta-knowledge")
         ):
             raise AssertionError(f"Reference adoption did not materialize expected state: {adopted_items!r}")
+        from fore_rsi.ui.tui.work_progress.exploration_graph import (
+            format_status_with_duration,
+        )
+
+        if format_status_with_duration("Mature", adopted_leaf, "mature", reused_label="Reused") != "Mature · Reused":
+            raise AssertionError("Expected reused status label on adopted reference card.")
         ref_report = write_task_report(ref_wf.exploration_pool, ref_task_sub.goal)
-        if "Coalesced Frontier" not in ref_report.read_text(encoding="utf-8"):
-            raise AssertionError("Adopted frontier node missing from generated `report.md`.")
+        ref_report_text = ref_report.read_text(encoding="utf-8")
+        if (
+            "Coalesced Frontier" not in ref_report_text
+            or ref_report_text.count(f"Reused {session_name} #{leaf_id}") != 1
+        ):
+            raise AssertionError("Adopted frontier node or single reused marker missing from `report.md`.")
 
         ref_runner.write_session_record(WorkflowState.STOPPED, None)
         ref_record_path = WorkflowRunner.session_record_path(output_dir, ref_session_name)

@@ -67,7 +67,7 @@
 {% endif -%}
 | --- | --- | --- | --- | --- | --- | --- |
 {% for item in explorations -%}
-| {{ report_link('#' ~ item.id, item.progress_url) }} | {{ markdown_cell(item.parents) }} | {{ report_link(item.name, item.record_url) }}{% if item.is_baseline %} ({{ '基线' if is_zh else 'baseline' }}){% endif %} | {{ item.status }}{% if item.branch_stop_reason %} · {{ '已停止' if is_zh else 'Stopped' }}{% endif %} | {{ markdown_cell(item.experiment) }} | {{ markdown_cell(item.analysis or '—') }} | {{ markdown_cell(item.adopted_conditions | join(', ') or '—') }} |
+| {{ report_link('#' ~ item.id, item.progress_url) }} | {{ markdown_cell(item.parents) }} | {{ report_link(item.name, item.record_url) }}{% if item.is_baseline %} ({{ '基线' if is_zh else 'baseline' }}){% endif %} | {{ item.status }}{% if item.reused_from %} · {{ ('复用 ' if is_zh else 'Reused ') ~ markdown_cell(item.reused_from) }}{% endif %}{% if item.branch_stop_reason %} · {{ '已停止' if is_zh else 'Stopped' }}{% endif %} | {{ markdown_cell(item.experiment) }} | {{ markdown_cell(item.analysis or '—') }} | {{ markdown_cell(item.adopted_conditions | join(', ') or '—') }} |
 {% endfor -%}
 {% set stopped = explorations | selectattr('branch_stop_reason') | list %}
 {% if stopped %}

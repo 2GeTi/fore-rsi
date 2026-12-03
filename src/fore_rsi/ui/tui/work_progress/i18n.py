@@ -232,6 +232,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Check that jobs stopped and resources were released.": "请核实作业是否结束、资源是否释放。",
     "No experiment result yet": "暂无实验数据",
     "External reference": "外部引用",
+    "Reused": "复用",
+    "Reused {source}": "复用 {source}",
     "Resume": "恢复运行",
     "Resuming workflow…": "正在恢复工作流…",
     "Terminating task…": "正在终止任务…",

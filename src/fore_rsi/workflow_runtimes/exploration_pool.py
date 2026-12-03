@@ -59,6 +59,7 @@ SQLITE_BUSY_TIMEOUT_SECONDS = 30.0
 UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     name=:name, description=:description, status=:status,
     branch_stop_reason=:branch_stop_reason, cleanup_pending=:cleanup_pending,
+    reused_from=:reused_from,
     task_revision_number=:task_revision_number, parent_exploration_ids=:parent_exploration_ids,
     code_workspace_path=:code_workspace_path, experiment_spec=:experiment_spec,
     experiment_commands=:experiment_commands, estimated_seconds=:estimated_seconds,
@@ -168,6 +169,10 @@ class ExplorationItem(ExplorationSubmission):
         description="Why the workflow stopped this branch early, independent of the item's status.",
     )
     cleanup_pending: bool = False
+    reused_from: SingleLineText | None = Field(
+        default=None,
+        description="Source `<session> #<id>` when adopted from a `--reference` session.",
+    )
     experiment_commands: list[RequiredText] = Field(
         default_factory=list,
         description="Concrete shell commands constructed and executed by the Experimenter.",
@@ -304,13 +309,13 @@ class ExplorationPool:
             database.execute(
                 """INSERT INTO explorations
                    (exploration_id, task_revision_number, name, description, status, branch_stop_reason,
-                    cleanup_pending, parent_exploration_ids, code_workspace_path, experiment_spec,
+                    cleanup_pending, reused_from, parent_exploration_ids, code_workspace_path, experiment_spec,
                     experiment_commands, estimated_seconds, prior_stage_durations,
                     experiment_duration_seconds, required_units, target_metrics, experiment_result,
                     experiment_summary, measurements, analysis_summary, adopted_conditions,
                     workgroup_name, explorer_name, checker_name, experimenter_name)
                    VALUES (:exploration_id, :task_revision_number, :name, :description, :status, :branch_stop_reason,
-                           :cleanup_pending, :parent_exploration_ids, :code_workspace_path, :experiment_spec,
+                           :cleanup_pending, :reused_from, :parent_exploration_ids, :code_workspace_path, :experiment_spec,
                            :experiment_commands, :estimated_seconds, :prior_stage_durations,
                            :experiment_duration_seconds, :required_units, :target_metrics, :experiment_result,
                            :experiment_summary, :measurements, :analysis_summary, :adopted_conditions,
@@ -870,6 +875,7 @@ class ExplorationPool:
             progress_columns = {
                 "branch_stop_reason": "TEXT",
                 "cleanup_pending": "INTEGER NOT NULL DEFAULT 0",
+                "reused_from": "TEXT",
                 "experiment_commands": "TEXT NOT NULL DEFAULT '[]'",
                 "estimated_seconds": "INTEGER",
                 "prior_stage_durations": "TEXT NOT NULL DEFAULT '[]'",
@@ -1007,10 +1013,11 @@ def progress_markdown(item: ExplorationItem) -> str:
         f"- Experiment duration: {', '.join(timing_details)}\n" if timing_details else ""
     )
     summary = f"- Experiment: {item.experiment_summary}\n" if item.experiment_summary else ""
+    reused = f"- Reused from: `{item.reused_from}`\n" if item.reused_from else ""
     status = "blocked" if item.cleanup_pending else item.status
     header = (
         f"# Exploration {item.exploration_id}: {item.name}\n\n{item.description}\n\n"
-        f"- Status: `{status}`\n"
+        f"- Status: `{status}`\n{reused}"
         f"- Parents: {parents}\n- Recorded checkout: {checkout}\n{timing_line}{summary}\n"
         f"[Detailed exploration record]({EXPLORATION_RECORD_FILENAME})\n"
     )
@@ -1061,6 +1068,7 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "status": item.status,
         "branch_stop_reason": item.branch_stop_reason,
         "cleanup_pending": item.cleanup_pending,
+        "reused_from": item.reused_from,
         "parent_exploration_ids": json.dumps(
             item.parent_exploration_ids, ensure_ascii=False
         ),

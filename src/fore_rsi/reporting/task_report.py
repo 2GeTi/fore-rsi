@@ -102,6 +102,7 @@ def write_task_report(
                 "name": item.name,
                 "record_url": quote((location / item.exploration_record_path).as_posix()),
                 "status": format_report_status(item.status, is_zh=is_zh),
+                "reused_from": item.reused_from,
                 "branch_stop_reason": item.branch_stop_reason,
                 "cleanup_pending": item.cleanup_pending,
                 "experiment": experiment_outcome(item, is_zh=is_zh),

@@ -422,6 +422,7 @@ def commit_reference_adoption(
                 name=src_item.name,
                 description=src_item.description,
                 status="mature",
+                reused_from=f"{node.reference.name} #{node.source_id}",
                 parent_exploration_ids=node.remapped_parents,
                 code_workspace_path=str(dest_ws),
                 experiment_spec=src_item.experiment_spec,
