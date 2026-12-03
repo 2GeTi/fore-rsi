@@ -2314,6 +2314,7 @@ def build_e2e_workflow_class() -> type:
             if catalog_sources.get("stress-c32") != "#0 (reference)":
                 raise AssertionError(f"Expected `#0 (reference)` fallback in catalog, got: {catalog_sources}")
             from fore_rsi.rsi_workflows.default.agents.explorer.tools import (
+                archive_retired_workspace,
                 reclaim_retired_workspaces,
             )
 
@@ -2372,6 +2373,17 @@ def build_e2e_workflow_class() -> type:
                 check=True,
             )
             write_private_text(retired_checkout / "impl.py", "x = 2\n")
+            write_private_text(retired_checkout / ".gitignore", "*.ignored\n")
+            write_private_text(retired_checkout / "scratch.ignored", "skip me\n")
+            write_private_text(
+                retired_checkout / "kernels" / "fused_qkv.cu",
+                "__global__ void fused_qkv() {}\n",
+            )
+            (retired_checkout / "scripts").mkdir(parents=True, exist_ok=True)
+            (retired_checkout / "scripts" / "tune_no_nl.py").write_text(
+                "TILE_M = 64", encoding="utf-8"
+            )
+            (retired_checkout / "weights.bin").write_bytes(b"\x00\x01\x02\x03")
             pool.update(sibling_id, code_workspace_path=str(mature_checkout))
             merged_id = pool.add(
                 ExplorationItem(
@@ -2424,6 +2436,57 @@ def build_e2e_workflow_class() -> type:
             ):
                 raise AssertionError(
                     f"Expected retired workspace reclamation to archive workspace.patch and delete {retired_checkout}."
+                )
+            patch_text = archived_patch.read_text(encoding="utf-8")
+            if (
+                "kernels/fused_qkv.cu" not in patch_text
+                or "+__global__ void fused_qkv() {}" not in patch_text
+                or "+TILE_M = 64" not in patch_text
+                or "scratch.ignored" in patch_text
+                or "diff --git a/weights.bin" in patch_text
+            ):
+                raise AssertionError(
+                    f"Archived workspace.patch missed untracked kernel or leaked ignored/binary content:\n{patch_text}"
+                )
+            replay_checkout = self.session_directory / "runtime" / "patch-replay"
+            await asyncio.to_thread(
+                subprocess.run,
+                ["git", "-C", str(cached_repo), "worktree", "add", "-q", "--detach", str(replay_checkout)],
+                check=True,
+            )
+            try:
+                await asyncio.to_thread(
+                    subprocess.run,
+                    ["git", "-C", str(replay_checkout), "apply", str(archived_patch)],
+                    check=True,
+                )
+                if (
+                    (replay_checkout / "impl.py").read_text(encoding="utf-8") != "x = 2\n"
+                    or (replay_checkout / "kernels" / "fused_qkv.cu").read_text(encoding="utf-8")
+                    != "__global__ void fused_qkv() {}\n"
+                    or (replay_checkout / "scripts" / "tune_no_nl.py").read_text(encoding="utf-8")
+                    != "TILE_M = 64"
+                ):
+                    raise AssertionError("`git apply` of archived `workspace.patch` did not restore files.")
+            finally:
+                shutil.rmtree(replay_checkout, ignore_errors=True)
+                await asyncio.to_thread(
+                    subprocess.run,
+                    ["git", "-C", str(cached_repo), "worktree", "prune"],
+                    check=True,
+                )
+
+            plain_helper_ws = self.session_directory / "runtime" / "plain-retired-ws"
+            write_private_text(plain_helper_ws / "bench_helper.py", "print('bench')\n")
+            write_private_text(plain_helper_ws / "__pycache__" / "cached.txt", "skip\n")
+            plain_patch = self.session_directory / "runtime" / "plain-workspace.patch"
+            archive_retired_workspace(plain_helper_ws, plain_patch)
+            plain_patch_text = plain_patch.read_text(encoding="utf-8")
+            shutil.rmtree(plain_helper_ws, ignore_errors=True)
+            plain_patch.unlink(missing_ok=True)
+            if "+print('bench')" not in plain_patch_text or "__pycache__" in plain_patch_text:
+                raise AssertionError(
+                    f"Expected non-git retired workspace archive to capture helper script cleanly:\n{plain_patch_text}"
                 )
 
             watchdog = WatchdogReports(self.session_directory)
