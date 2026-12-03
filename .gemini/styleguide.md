@@ -3,9 +3,9 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# ForeRSI Pull Request Review Instructions
+# ForeRSI Code Review Style Guide
 
-Consult [AGENTS.md](../AGENTS.md), [docs/code-style.md](../docs/code-style.md), and [docs/ci-cd.md](../docs/ci-cd.md) as the canonical engineering standards for ForeRSI. Skip vendored upstream crates under `terminal/vendor/`. Focus reviews on architectural boundaries, redundancy, code ordering, naming, prompt clarity, and bilingual documentation consistency rather than stylistic nitpicks already enforced by Ruff and `rustfmt`.
+Consult [AGENTS.md](../AGENTS.md), [docs/code-style.md](../docs/code-style.md), and [docs/ci-cd.md](../docs/ci-cd.md) as the canonical engineering standards for ForeRSI. Skip vendored upstream crates under `terminal/vendor/`. Focus review comments on architecture, ownership boundaries, redundancy, code ordering, naming, prompt clarity, and bilingual documentation consistency rather than formatting details already enforced by Ruff and `rustfmt`.
 
 ## Architecture, Ownership, and Redundancy
 
@@ -13,6 +13,7 @@ Consult [AGENTS.md](../AGENTS.md), [docs/code-style.md](../docs/code-style.md), 
 - Keep `workflow_runtimes/` workflow-neutral (no domain-specific prompts or policies), `agent_runtimes/` thin over native CLIs, `ui/tui/` read-only over session stores, and `terminal/vendor/` free of ForeRSI-specific business logic.
 - Give each state transition, subprocess, lock, and config parser a single owner. Flag duplicated logic, thin forwarding wrappers with a single caller, dead helpers, unused constants or translation strings, and superseded code paths left behind after refactors.
 - Validate inputs at the owning boundary (`cli/validation.py`, Pydantic models, or MCP handlers raising `ToolError`) without masking broken invariants via broad `except` blocks or silent fallback defaults.
+- On Windows, background console executables spawned from the detached workflow host (`fore-rsi-terminal`, `git`, agent CLIs, status hooks) must pass `BACKGROUND_PROCESS_FLAGS` (`CREATE_NO_WINDOW`) to avoid flashing transient console windows.
 
 ## Core-Logic-First Ordering and Naming
 
