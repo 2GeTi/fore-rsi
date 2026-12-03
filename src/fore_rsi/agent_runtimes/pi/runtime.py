@@ -300,6 +300,12 @@ class PiAgentRuntime(AgentRuntime):
             launch_arguments.extend(["--append-system-prompt", str(instructions)])
         return [*launcher, str(executable), *self.tool_mcp_args(), *launch_arguments]
 
+    def refresh_agent_config(self) -> None:
+        """Rewrite `.instructions.md` when `max_subagents` changes on a live/parked Pi member."""
+        instructions = self.get_agent_file_path(".instructions.md")
+        if instructions.is_file() and (prompt := self.effective_system_prompt()) is not None:
+            write_private_text(instructions, prompt)
+
     def launch_environment(self) -> dict[str, str]:
         """Expose `PI_CODING_AGENT_DIR` and allow interactive trust prompts only on the entry pane."""
         environment = {"FORE_RSI_PI_INTERACTIVE_ENTRY": "1" if self.is_entry_pane else "0"}

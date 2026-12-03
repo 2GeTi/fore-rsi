@@ -54,6 +54,13 @@ class AgentAllocation(BaseModel):
     model: RequiredText
     effort: ReasoningEffort
     quota: NonNegativeInt | Literal["unlimited"]
+    max_subagents: NonNegativeInt | None = Field(
+        default=None,
+        description=(
+            "Optional maximum number of native CLI subagents each member of this allocation may run "
+            "concurrently (0 disables subagents; omit or use null when no subagent cap was requested)."
+        ),
+    )
 
 
 @dataclass(eq=False)
@@ -93,6 +100,7 @@ class AgentScheduler:
         self.quotas: dict[type[BaseAgent], dict[ModelSettings, Quota]] = {
             role: {(self.default_harness, None, None): 1} for role in self.role_classes.values()
         }
+        self.subagent_limits: dict[Slot, int | None] = {}
         self.exhausted_models: set[tuple[CanonicalHarness, str | None]] = set()
         self.quota_changed = asyncio.Event()
         self.on_capacity_change: Callable[[], None] | None = None
@@ -201,11 +209,17 @@ class AgentScheduler:
                     await self.scheduler_condition.wait()
                 _, settings = selected
                 slot_harness, model, effort = settings
+                slot_max_subagents = (
+                    agent_config.max_subagents
+                    if agent_config is not None and agent_config.max_subagents is not None
+                    else self.subagent_limits.get((agent_class, settings))
+                )
                 config = replace(
                     agent_config or workflow.default_agent_config,
                     harness=slot_harness,
                     model=model,
                     effort=effort,
+                    max_subagents=slot_max_subagents,
                 )
                 role_prefix = agent_class.role_name.lower()
                 role_saved = workgroup.saved_agent_names.get(agent_class.role_name)
@@ -372,10 +386,14 @@ class AgentScheduler:
                 )
 
         updated: dict[type[BaseAgent], dict[ModelSettings, Quota]] = {}
+        updated_subagents: dict[Slot, int | None] = {}
         refreshed_models: set[tuple[CanonicalHarness, str | None]] = set()
         for name, role in self.role_classes.items():
             if name not in role_allocations and role in self.entry_roles:
                 updated[role] = dict(self.quotas[role])
+                for slot_key, sub_cap in self.subagent_limits.items():
+                    if slot_key[0] is role:
+                        updated_subagents[slot_key] = sub_cap
                 continue
             merged_role: dict[ModelSettings, Quota] = {}
             for allocation in role_allocations.get(name, ()):
@@ -391,13 +409,28 @@ class AgentScheduler:
                     merged_role[key] = "unlimited"
                 else:
                     merged_role[key] = prior + allocation.quota
+                if allocation.max_subagents is not None:
+                    existing_cap = updated_subagents.get((role, key))
+                    updated_subagents[role, key] = (
+                        max(existing_cap, allocation.max_subagents)
+                        if existing_cap is not None
+                        else allocation.max_subagents
+                    )
             updated[role] = merged_role or {(self.default_harness, None, None): 1}
 
         async with self.scheduler_condition:
             yield
             prior_exhausted = set(self.exhausted_models)
             self.exhausted_models -= refreshed_models
-            if self.quotas != updated or self.exhausted_models != prior_exhausted:
+            subagents_changed = self.subagent_limits != updated_subagents
+            self.subagent_limits = updated_subagents
+            for member, slot in (*self.active_agents.items(), *self.dormant_agents.items()):
+                if slot[0] not in self.entry_roles or slot[0].role_name in role_allocations:
+                    new_cap = updated_subagents.get(slot)
+                    if member.agent_runtime.agent_config.max_subagents != new_cap:
+                        member.agent_runtime.agent_config.max_subagents = new_cap
+                        member.agent_runtime.refresh_agent_config()
+            if self.quotas != updated or self.exhausted_models != prior_exhausted or subagents_changed:
                 self.quota_changed.set()
                 self.quota_changed = asyncio.Event()
                 self.scheduler_condition.notify_all()
@@ -450,6 +483,13 @@ class AgentScheduler:
                             role_quotas[fallback] = "unlimited"
                         else:
                             role_quotas[fallback] = prior + limit
+                        if (
+                            (role, fallback) not in self.subagent_limits
+                            and (role, settings) in self.subagent_limits
+                        ):
+                            self.subagent_limits[role, fallback] = self.subagent_limits[
+                                role, settings
+                            ]
                         quotas_mutated = True
 
             if quotas_mutated:

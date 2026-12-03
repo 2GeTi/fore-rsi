@@ -105,6 +105,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.active_turn: str | None = None
         self.workflow_turn: str | None = None
         self.failure: str | None = None
+        self.launched_max_subagents: int | None = agent_config.max_subagents
+        self.config_restart_pending = False
 
     @property
     def connected(self) -> bool:
@@ -261,12 +263,17 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         )
         self.profile_environment.update(context_env)
 
+        disallowed_tools = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion"]
+        if self.agent_config.max_subagents == 0:
+            disallowed_tools.extend(["Task", "Agent"])
+        self.launched_max_subagents = self.agent_config.max_subagents
+        self.config_restart_pending = False
         options = [
             *session_arguments,
             "--permission-mode",
             "dontAsk",
             # Plan mode and interactive question forms exit `dontAsk` and stall unattended turns.
-            "--disallowedTools=EnterPlanMode,ExitPlanMode,AskUserQuestion",
+            f"--disallowedTools={','.join(disallowed_tools)}",
             "--name",
             self.session_display_name,
             "--plugin-dir",
@@ -284,6 +291,14 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if instructions.is_file():
             self.profile_environment["FORE_RSI_ROLE_FILE"] = str(instructions)
         return [str(executable), *self.tool_mcp_args(), *options]
+
+    def refresh_agent_config(self) -> None:
+        """Rewrite `.instructions.md` and schedule a resume restart if `max_subagents=0` toggled."""
+        instructions = self.get_agent_file_path(".instructions.md")
+        if instructions.is_file() and (prompt := self.effective_system_prompt()) is not None:
+            write_private_text(instructions, prompt)
+        if (self.launched_max_subagents == 0) != (self.agent_config.max_subagents == 0):
+            self.config_restart_pending = True
 
     def launch_environment(self) -> dict[str, str]:
         """Return pane environment variables configuring MCP routing and model-aware compaction."""
@@ -400,7 +415,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         return cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".session").is_file()
 
     async def is_healthy(self) -> bool:
-        """Return whether both the terminal pane and the `turn_events` `/inputs` stream are live."""
+        """Return whether the pane and `/inputs` stream are live and no CLI flag restart is pending."""
+        if self.config_restart_pending and self.active_turn is None and not self.awaiting_start:
+            return False
         return self.connected and await super().is_healthy()
 
     def native_session_id(self) -> str | None:
@@ -442,10 +459,21 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     get_claude_project_link(profile, conversation), project_directory
                 )
             if "transcript_link" in binding:
+                from uuid import UUID
+
+                link_path = Path(binding["transcript_link"])
                 remove_project_link(
-                    Path(binding["transcript_link"]),
+                    link_path,
                     project_directory / f"{conversation}.jsonl",
                 )
+                try:
+                    valid_uuid = str(UUID(conversation))
+                except ValueError:
+                    valid_uuid = ""
+                if valid_uuid:
+                    subagent_root = link_path.parent / valid_uuid
+                    if subagent_root.is_dir() and not subagent_root.is_symlink():
+                        shutil.rmtree(subagent_root, ignore_errors=True)
 
     # -------------------------------------------------------------------------
     # Custom HTTP routes (`/inputs`, `/turn`) and MCP / auth helpers
