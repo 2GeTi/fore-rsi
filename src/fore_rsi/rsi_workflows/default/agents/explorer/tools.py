@@ -851,7 +851,7 @@ def archive_retired_workspace(checkout: Path, patch_file: Path) -> None:
             combined = encoded[:limit].decode("utf-8", errors="ignore").rstrip("\n") + truncation_marker
         elif truncated_early:
             combined = combined.rstrip("\n") + truncation_marker
-        write_private_text(patch_file, combined)
+        write_private_text(patch_file, combined, newline="\n")
 
 
 def split_git_diff_blocks(tracked_diff: str) -> list[str]:
