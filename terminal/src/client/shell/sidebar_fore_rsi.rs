@@ -1637,7 +1637,7 @@ fn render_fore_rsi_footer(
     }
 }
 
-/// Render the pinned workflow lifecycle badge (`● Running`, `⏸ Paused`, `■ Stopped`, etc.)
+/// Render the pinned workflow lifecycle row (`● Status: Running` / `● 当前状态：运行中`, etc.)
 /// directly above the left-sidebar control bar.
 fn render_fore_rsi_workflow_status(
     buffer: &mut Buffer,
@@ -1697,15 +1697,51 @@ fn render_fore_rsi_workflow_status(
         ),
         _ => ("·", status, config.palette.subtext0),
     };
-    let text = format!("{glyph} {label}");
-    let pad = u16::from(area.width > display_width(&text).saturating_add(1));
+    let prefix = if is_zh { "当前状态：" } else { "Status: " };
+    let full_width = display_width(glyph)
+        .saturating_add(1)
+        .saturating_add(display_width(prefix))
+        .saturating_add(display_width(label));
+    let status_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+    if area.width >= full_width {
+        let pad = u16::from(area.width > full_width);
+        let right = area.right();
+        let glyph_prefix = format!("{glyph} ");
+        let prefix_x = put_segment(
+            buffer,
+            area.x.saturating_add(pad),
+            area.y,
+            right,
+            &glyph_prefix,
+            status_style,
+        );
+        let label_x = put_segment(
+            buffer,
+            prefix_x,
+            area.y,
+            right,
+            prefix,
+            Style::default().fg(config.palette.subtext0),
+        );
+        put_text(
+            buffer,
+            label_x,
+            area.y,
+            right.saturating_sub(label_x),
+            label,
+            status_style,
+        );
+        return;
+    }
+    let compact = format!("{glyph} {label}");
+    let pad = u16::from(area.width > display_width(&compact));
     put_text(
         buffer,
         area.x.saturating_add(pad),
         area.y,
         area.width.saturating_sub(pad),
-        &text,
-        Style::default().fg(color).add_modifier(Modifier::BOLD),
+        &compact,
+        status_style,
     );
 }
 

@@ -205,7 +205,7 @@ class ExperimentSubflow:
                     watcher.cancel()
         finally:
             self.exploration_pool.set_experiment_blocker(None, set())
-            if self.workflow.shutting_down and not self.workflow.task.should_stop:
+            if self.workflow.is_resumable_shutdown:
                 had_deferred = bool(self.deferred_by)
                 self.clear_all_deferrals()
                 had_running = bool(self.running_experiments)
@@ -887,6 +887,7 @@ class ExperimentSubflow:
                 +-- unsettled / error / cancel  --> resumable on fast shutdown, else `cleanup_pending`
         """
         failure_reason: str | None = None
+        member.turn_settled_ids.clear()
         try:
             if not self.can_start_measurements:
                 for item_id in exploration_item_ids:
@@ -932,7 +933,7 @@ class ExperimentSubflow:
                     and item_id not in self.running_experiments
                     and item_id not in self.awaiting_cleanup
                 ):
-                    if self.workflow.shutting_down and not self.workflow.task.should_stop:
+                    if self.workflow.is_resumable_shutdown:
                         self.record_fast_shutdown_interruption(item_id, owner=member)
                     else:
                         self.interrupted_runs.pop(item_id, None)
@@ -950,6 +951,7 @@ class ExperimentSubflow:
     ) -> None:
         """Run a status-check turn on `member` for due or exited background experiments."""
         failure_reason: str | None = None
+        member.turn_settled_ids.clear()
         try:
             if not self.workflow.task.should_stop:
                 failure_reason = await member.check_experiments(due_ids)
@@ -967,7 +969,7 @@ class ExperimentSubflow:
             for item_id in due_ids:
                 run = self.running_experiments.get(item_id)
                 if run is not None and run.owner is member and item_id not in member.turn_settled_ids:
-                    if self.workflow.shutting_down and not self.workflow.task.should_stop:
+                    if self.workflow.is_resumable_shutdown:
                         self.record_fast_shutdown_interruption(item_id, run)
                     else:
                         self.finish_measurement(
