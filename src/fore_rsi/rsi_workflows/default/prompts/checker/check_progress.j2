@@ -8,9 +8,9 @@ Before this node finalizes and this persistent workgroup moves on to its next no
 {{ exploration_item }}
 Completed experiment rounds on this node: `{{ in_node_rounds | default(0) }}`
 
-Explorer's conclusion: {{ conclusion }}
 Requested publication: `publish={{ publish | tojson }}`.
-Check the evidence in `{{ exploration_record_path }}` against the starting point, `{{ shared_directory }}`, and earlier work{% if knowledge_base.active_session_index_path("knowledge") %} (`{{ knowledge_base.active_session_index_path("knowledge") }}`){% endif %}. For measurement claims, read `progress.md` beside that record and verify each cited value against its `status` (`valid` vs `reference`) and tested configuration:
+
+Form your own assessment of the source diff, evaluation setup, and artifacts linked from `{{ exploration_record_path }}`. Compare with the starting point, `{{ shared_directory }}`, and earlier work{% if knowledge_base.active_session_index_path("knowledge") %} (`{{ knowledge_base.active_session_index_path("knowledge") }}`){% endif %}. For measurement claims, read {% if experiment_report_path is defined and experiment_report_path %}`{{ experiment_report_path }}` and {% endif %}`progress.md` beside the record. Verify each cited value, tested configuration, and measurement status.
 - Guard against premature node finalization AND misdiagnosing implementation bugs as "direction saturation" (`approved=false`, `made_progress=false`):
   - On baseline `#0`: if `#0` failed to launch or OOMed due to default runtime/cache/memory flags while valid CLI/runtime flags on the unmodified codebase can establish a runnable baseline, reject finalization (`approved=false`) and instruct the Explorer to stay on `#0` (`retry_experiment`) until baseline metrics are measured.
   - On candidate nodes: if the Explorer is abandoning a sound mechanism after a fixable implementation defect, an untriggered fast path, or a diagnosable secondary bottleneck that masked an early prototype's gain—or falsely claiming the direction is "saturated" when diagnostics and theoretical headroom show otherwise—reject finalization (`approved=false`) and instruct the Explorer either to iterate in place (`retry_experiment` / `advance_experiment`) or to correct the attribution so an incomplete prototype is never recorded as a falsified direction.
@@ -20,4 +20,6 @@ Check the evidence in `{{ exploration_record_path }}` against the starting point
 {% if stop_conditions %}
 Whole-task stop conditions (confirmable only when `approved=true` and backed by `valid` measurements when experiments are used): {{ stop_conditions | tojson }}
 {% endif %}
-Call `{{ tool }}` with `approved`, `made_progress`, `reason`, and optional `task_stop`.
+Explorer's conclusion to verify: {{ conclusion }}
+
+Call `{{ tool }}` with `approved`, `made_progress`, `reason`, and optional `task_stop`. Cite the evidence supporting the decision or identify what remains unverified.

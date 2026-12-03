@@ -66,13 +66,16 @@ flowchart TD
     ExpReport --> Pool["ExplorationPool 更新 SQLite、progress.md 与 record.md"]
     Pool --> Report["DefaultWorkflow 刷新 report.md 与 report_assets/"]
     Pool --> Conclude
-    Conclude --> NextStep{"节点内继续循环 vs Checker 结项把关"}
+    Conclude --> NextStep{"Explorer 分析并自检"}
     NextStep -->|"节点内继续循环 (retry / advance_experiment)"| Implement
     NextStep -->|"Checker 驳回过早结项"| Conclude
+    NextStep -->|"自检后退役诊断节点"| Propose
     NextStep -->|"准予结项，进入下一节点"| Propose
     NextStep -->|"分支结束"| Done["释放工作组槽位或补充新分支"]
     Start --> Watchdog["Watchdog 定期按需查阅对话记录、共享文档与探索池"]
 ```
+
+Explorer 使用后端中适用的技能自检方向提案、实现和结论。如果诊断节点没有实质性新发现，也没有需要继续修复的问题，Explorer 可以显式申请常规退役。工作组开启新一轮且节点符合条件时，工作流会在 `record.md` 记录 Explorer 自检，将节点标为退役，并计为一轮无新增进展。基线与参考节点迁入、方向提案、实现与评测计划、正式实测、成果发布、多父节点合并、分支结束和全任务停止决策仍由 Checker 独立复核。可能因连续无进展而触发换方向的结项也需要独立复核。
 
 内置工作流按四个协同阶段运行：
 

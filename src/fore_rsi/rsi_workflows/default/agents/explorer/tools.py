@@ -407,6 +407,7 @@ async def submit_next_action(
     analysis_summary: RequiredText,
     adopted_conditions: list[SingleLineText],
     publish: bool,
+    routine_retirement: bool = False,
     *,
     explorer: "ExplorerAgent",
 ) -> dict[str, str]:
@@ -415,7 +416,8 @@ async def submit_next_action(
     Optionally write detailed quantitative diagnostics directly to your assigned `conclusion` `.md`
     file before calling this tool; pass a 1-2 sentence plain-language `analysis_summary`,
     `adopted_conditions` (`valid`-measured conditions only, or `[]`), `publish` (`true` or `false`),
-    and `action`.
+    and `action`. Set `routine_retirement` only after self-checking a diagnostic-only
+    retirement with no new finding or fixable blocker. The subflow decides whether it needs review.
     """
     explorer.require_tool_submission(submit_next_action.__name__)
     item_id = explorer.current_exploration_item_id
@@ -428,8 +430,15 @@ async def submit_next_action(
     try:
         if exploration_id != item_id:
             raise ValueError(f"Submission must target active exploration {item_id!r}, not {exploration_id!r}.")
+        if routine_retirement and (
+            item_id == BASELINE_ID or action != "start_new_round" or publish or adopted_conditions
+        ):
+            raise ValueError(
+                "routine_retirement requires a non-baseline item, start_new_round, publish=false, "
+                "and no adopted conditions."
+            )
         conclusion_record = read_markdown_draft(
-            explorer.record_draft_path, required=False, label="conclusion record"
+            explorer.record_draft_path, required=routine_retirement, label="conclusion record"
         )
         if action in ("retry_experiment", "advance_experiment"):
             if item_id == BASELINE_ID and action == "advance_experiment":
@@ -476,7 +485,7 @@ async def submit_next_action(
         )
     except (OSError, ValidationError, ValueError) as error:
         raise ToolError(str(error)) from error
-    explorer.next_action = action, analysis_summary, publish
+    explorer.next_action = action, analysis_summary, publish, routine_retirement
     return {"action": action}
 
 

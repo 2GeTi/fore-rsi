@@ -19,6 +19,7 @@ from fore_rsi.agent_runtimes.tool_mcp import (
 from fore_rsi.config import AgentConfig
 from fore_rsi.utils.prompt_renderer import merge_prompts
 from fore_rsi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
+from fore_rsi.workflow_runtimes.experiment_report import EXPERIMENT_REPORT_FILENAME
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import (
@@ -244,15 +245,17 @@ class CheckerAgent(BaseAgent):
         prior_retries = len(tuple(item_dir.glob("experiment_report.attempt-*.json")))
         in_node_rounds = len(exploration_item.prior_stage_durations) + prior_retries
         name = tool.__name__
+        report_path = item_dir / EXPERIMENT_REPORT_FILENAME
         context.update(
             exploration_item=exploration_item.model_dump_json(include={
                 "exploration_id", "name", "description", "parent_exploration_ids", "code_workspace_path",
                 "experiment_spec", "experiment_commands", "estimated_seconds", "prior_stage_durations",
-                "experiment_duration_seconds", "required_units", "target_metrics", "experiment_summary",
+                "experiment_duration_seconds", "required_units", "target_metrics",
             }, exclude_none=True),
             exploration_record_path=exploration_pool.exploration_record_path(
                 exploration_item_id, name=exploration_item.name,
             ),
+            experiment_report_path=report_path if report_path.is_file() else None,
             in_node_rounds=in_node_rounds,
             stop_conditions=revision.task_submission.constraints.stop_conditions,
             tool=name,

@@ -66,7 +66,7 @@ class ExplorerAgent(BaseAgent):
         self.record_draft_path: Path | None = None
         self.spec_draft_path: Path | None = None
         self.submitted_parent_entries: dict[str, str] = {}
-        self.next_action: tuple[NextAction, str, bool] | None = None
+        self.next_action: tuple[NextAction, str, bool, bool] | None = None
         self.staged_reference_adoption: ReferenceAdoptionPlan | None = None
         tools: list[AgentTool] = [
             submit_exploration_item,
@@ -210,8 +210,8 @@ class ExplorerAgent(BaseAgent):
 
     async def conclude_exploration(
         self, exploration_item_id: str, feedback: str | None
-    ) -> tuple[NextAction, str, bool] | None:
-        """Analyze `exploration_item_id`'s evidence and submit `(action, analysis_summary, publish)`.
+    ) -> tuple[NextAction, str, bool, bool] | None:
+        """Submit `(action, analysis_summary, publish, routine_retirement)` after analyzing the item.
 
         Called by `ExplorationSubflow.conclude_item`. Re-binds `current_exploration_item_id`
         explicitly because a group resuming after a quota pause may have recreated its Explorer.
