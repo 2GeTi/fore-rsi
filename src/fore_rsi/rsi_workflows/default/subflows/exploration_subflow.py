@@ -1747,8 +1747,21 @@ class ExplorationSubflow:
                             "review_continuation",
                         ):
                             cp.stage = "conclude"
-                    elif cp.stage not in ("conclude", "review_continuation"):
-                        cp.stage = "implement"
+                    else:
+                        stage_advanced_after_checkpoint = (
+                            cp.completed_stages is not None
+                            and len(item.prior_stage_durations) > cp.completed_stages
+                        )
+                        if stage_advanced_after_checkpoint or cp.stage not in (
+                            "conclude",
+                            "review_continuation",
+                        ):
+                            cp.stage = "implement"
+                            if stage_advanced_after_checkpoint:
+                                cp.direction_feedback = None
+                                cp.continuation_conclusion = None
+                                cp.continuation_publish = False
+                    cp.completed_stages = len(item.prior_stage_durations)
             reconciled_groups.append(cp)
 
         existing_wg_names = {cp.workgroup_name for cp in reconciled_groups}
@@ -1872,6 +1885,15 @@ class ExplorationSubflow:
             self.group_states[group] = cp
         cp.stage = stage
         cp.item_id = item_id
+        completed_stages: int | None = None
+        if item_id is not None:
+            try:
+                completed_stages = len(
+                    self.workflow.exploration_pool.get(item_id).prior_stage_durations
+                )
+            except FileNotFoundError:
+                completed_stages = None
+        cp.completed_stages = completed_stages
         cp.awaiting_implementation_review = awaiting_implementation_review
         cp.suggested_direction = suggested_direction
         cp.required_parent_exploration_id = required_parent_exploration_id

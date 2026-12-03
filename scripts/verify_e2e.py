@@ -811,6 +811,13 @@ async def verify_submit_and_failure_reporting() -> None:
         submit_exploration_update,
         submit_next_action,
     )
+    from fore_rsi.rsi_workflows.default.checkpoint import (
+        DefaultWorkflowCheckpoint,
+        ExplorationGroupCheckpoint,
+    )
+    from fore_rsi.rsi_workflows.default.subflows.exploration_subflow import (
+        ExplorationSubflow,
+    )
     from fore_rsi.utils.paths import write_private_text
     from fore_rsi.workflow_runtimes.base_agent import ExpectedToolCalls, StepToolCalls
     from fore_rsi.workflow_runtimes.experiment_report import (
@@ -1040,7 +1047,31 @@ async def verify_submit_and_failure_reporting() -> None:
             publish=False,
             explorer=ex_agent,
         )
+        stale_conclude_cp = DefaultWorkflowCheckpoint(
+            exploration_groups=[
+                ExplorationGroupCheckpoint(
+                    workgroup_name="workgroup-1",
+                    explorer_name="explorer-1",
+                    checker_name="checker-1",
+                    stage="conclude",
+                    item_id=cand_id,
+                    completed_stages=0,
+                )
+            ]
+        )
+        subflow_before = ExplorationSubflow(wf, "w1")
+        subflow_before.restore_from_checkpoint(stale_conclude_cp)
+        if not subflow_before.exploration_items_ready_for_analysis:
+            raise AssertionError("Expected unadvanced conclude checkpoint to stay at `conclude`.")
         advanced = wf.exploration_pool.advance_experiment_stage(cand_id)
+        subflow_after = ExplorationSubflow(wf, "w1")
+        subflow_after.restore_from_checkpoint(stale_conclude_cp)
+        restored_cp = next(iter(subflow_after.resumed_rounds.values()), None)
+        if restored_cp is None or restored_cp.stage != "implement":
+            raise AssertionError(
+                "Expected stale conclude checkpoint after `advance_experiment_stage` to reconcile to `implement`."
+            )
+        wf.workgroups.workgroups_by_name["workgroup-1"] = wg
         rendered_stage2_explore = wf.render_role_prompt(
             "explorer/exploration.j2",
             {
