@@ -108,6 +108,8 @@ impl AppPolicy {
 pub struct App {
     pub state: AppState,
     pub(crate) pixel_mouse_available: bool,
+    pub(crate) attached_clients: usize,
+    pub(crate) viewed_pane_ids: Vec<String>,
     pub(crate) terminal_runtimes: crate::terminal::TerminalRuntimeRegistry,
     pub event_tx: mpsc::Sender<AppEvent>,
     pub(crate) event_rx: mpsc::Receiver<AppEvent>,
@@ -652,6 +654,8 @@ impl App {
             last_api_notification_at: None,
             state,
             pixel_mouse_available: false,
+            attached_clients: 0,
+            viewed_pane_ids: Vec::new(),
             terminal_runtimes: restored_terminal_runtimes,
             event_tx,
             event_rx,

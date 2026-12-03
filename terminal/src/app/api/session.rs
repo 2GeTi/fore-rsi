@@ -67,6 +67,8 @@ impl App {
             focused_workspace_id,
             focused_tab_id,
             focused_pane_id,
+            attached_clients: self.attached_clients,
+            viewed_pane_ids: self.viewed_pane_ids.clone(),
             workspaces,
             tabs,
             panes,

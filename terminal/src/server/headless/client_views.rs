@@ -465,6 +465,77 @@ impl HeadlessServer {
         }
     }
 
+    pub(super) fn sync_viewed_pane_state(&mut self) {
+        let prior_clients = self.app.attached_clients;
+        let mut viewed = std::collections::BTreeSet::new();
+        let mut first_focus: Option<ShellFocusTarget> = None;
+        let client_ids: Vec<u64> = self
+            .clients
+            .iter()
+            .filter(|(_, client)| client.is_active_shell_client() && client.writer.is_some())
+            .map(|(&id, _)| id)
+            .collect();
+        self.app.attached_clients = client_ids.len();
+        for client_id in client_ids {
+            if first_focus.is_none() {
+                first_focus = self.shell_focus_target(client_id);
+            }
+            let Some(target) = self.shell_target_for_client(client_id) else {
+                continue;
+            };
+            let Some(tab) = self
+                .app
+                .state
+                .workspaces
+                .get(target.workspace_index)
+                .and_then(|ws| ws.tabs.get(target.tab_index))
+            else {
+                continue;
+            };
+            let pane_ids = if tab.zoomed {
+                vec![tab.layout.focused()]
+            } else {
+                tab.layout.pane_ids()
+            };
+            for pane_id in pane_ids {
+                if let Some(public_id) = self.app.public_pane_id(target.workspace_index, pane_id) {
+                    viewed.insert(public_id);
+                }
+            }
+        }
+        let next_viewed: Vec<String> = viewed.into_iter().collect();
+        let viewed_shrank = next_viewed.len() < self.app.viewed_pane_ids.len()
+            || self
+                .app
+                .viewed_pane_ids
+                .iter()
+                .any(|prev| !next_viewed.contains(prev));
+        self.app.viewed_pane_ids = next_viewed;
+        if prior_clients == 0 && self.app.attached_clients > 0 {
+            if let Some(target) = first_focus {
+                self.app
+                    .emit_focus_api_events(target.workspace_index, target.pane_id);
+            }
+        } else if (prior_clients > 0 && self.app.attached_clients == 0)
+            || (prior_clients > self.app.attached_clients && viewed_shrank)
+        {
+            if let Some((ws_idx, pane_id)) = first_focus
+                .map(|target| (target.workspace_index, target.pane_id))
+                .or_else(|| {
+                    self.app.state.active.and_then(|idx| {
+                        self.app
+                            .state
+                            .workspaces
+                            .get(idx)
+                            .and_then(|ws| ws.focused_pane_id().map(|pane_id| (idx, pane_id)))
+                    })
+                })
+            {
+                self.app.emit_focus_api_events(ws_idx, pane_id);
+            }
+        }
+    }
+
     pub(super) fn finish_shell_location_reconciliation(
         &mut self,
         focus_before: Vec<(u64, Option<ShellFocusTarget>)>,
@@ -474,6 +545,7 @@ impl HeadlessServer {
             self.shell_location_focus_transitions(focus_before, focused_tabs_before);
         self.app.accept_current_focus_without_events();
         self.send_shell_focus_transitions(&lost, &gained);
+        self.sync_viewed_pane_state();
     }
 
     pub(super) fn send_shell_navigation_focus_events(
@@ -952,6 +1024,7 @@ impl HeadlessServer {
                     .emit_focus_api_events(target.workspace_index, target.pane_id);
             }
         }
+        self.sync_viewed_pane_state();
         let geometry_changed = method_claims_geometry
             && if reconcile {
                 self.reapply_controlled_shell_tab_geometry(false)

@@ -300,6 +300,53 @@ class PiAgentRuntime(AgentRuntime):
             launch_arguments.extend(["--append-system-prompt", str(instructions)])
         return [*launcher, str(executable), *self.tool_mcp_args(), *launch_arguments]
 
+    def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
+        """Persist `.instructions.md` and member session directory before mounting a dormant pane."""
+        self.harness_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.session_directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if system_prompt is not None:
+            write_private_text(self.get_agent_file_path(".instructions.md"), system_prompt)
+
+    async def reset_conversation(self) -> bool:
+        """Archive the active Pi `session.jsonl` so the next turn opens a clean conversation."""
+        async with self.lifecycle, self.message_lock:
+            if not self.dormant:
+                await self.suspend_to_dormant_pane()
+            archived = False
+            candidates = [self.session_directory / "session.jsonl"]
+            if self.binding_file.is_file():
+                try:
+                    fork_meta = json.loads(self.binding_file.read_text(encoding="utf-8"))
+                    if isinstance(fork_meta, dict):
+                        if isinstance(raw_seed := fork_meta.get("seed"), str) and raw_seed.strip():
+                            seeds_file = self.session_directory / "archived-seeds.txt"
+                            existing = (
+                                {
+                                    line.strip()
+                                    for line in seeds_file.read_text(encoding="utf-8").splitlines()
+                                    if line.strip()
+                                }
+                                if seeds_file.is_file()
+                                else set()
+                            )
+                            existing.add(raw_seed.strip())
+                            write_private_text(seeds_file, "\n".join(sorted(existing)) + "\n")
+                        if isinstance(rel := fork_meta.get("record_file"), str) and rel:
+                            candidates.append(self.session_directory / rel)
+                except (OSError, ValueError):
+                    pass
+                self.binding_file.unlink(missing_ok=True)
+            self.branch = None
+            self.session_id = None
+            for record in candidates:
+                if record.is_file():
+                    archive_path = self.session_directory / f"archive-{uuid4().hex}.jsonl"
+                    record.replace(archive_path)
+                    archived = True
+            if self.workspace_id is not None:
+                await self.suspend_to_dormant_pane()
+            return archived
+
     def refresh_agent_config(self) -> None:
         """Rewrite `.instructions.md` when `max_subagents` changes on a live/parked Pi member."""
         instructions = self.get_agent_file_path(".instructions.md")
@@ -353,7 +400,10 @@ class PiAgentRuntime(AgentRuntime):
         """
         if mode not in {"queue", "steer"}:
             raise ValueError(f"Unsupported Pi message delivery mode: {mode!r}")
+        if self.dormant and mode == "steer":
+            raise RuntimeError("Pi member has no active workflow turn to steer.")
         if mode == "queue":
+            await self.ensure_turn_ready()
             self.last_prompt_accepted = False
         async with self.message_lock:
             if mode == "steer" and self.pending_settled_seq is None:

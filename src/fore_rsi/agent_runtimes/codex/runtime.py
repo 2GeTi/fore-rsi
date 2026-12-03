@@ -31,6 +31,8 @@ from fore_rsi.agent_runtimes.base_runtime import (
 from fore_rsi.agent_runtimes.codex.app_server import CodexAppServer, CodexAppServerError
 from fore_rsi.agent_runtimes.codex.threads import (
     CodexThread,
+    archive_member_thread,
+    member_record_files,
     member_thread_id,
     open_thread_index,
 )
@@ -367,26 +369,45 @@ class CodexAgentRuntime(AgentRuntime):
             CodexAppServer.TOKEN_ENV: self.app_server.token,
         }
 
+    async def open_headless_turn(self) -> bool:
+        """Start `CodexAppServer` directly without spawning a `codex --remote` PTY client."""
+        if self.app_server is None:
+            await self.open_conversation()
+        return True
+
+    async def reset_conversation(self) -> bool:
+        """Archive the active Codex thread and reset so the next turn starts a fresh thread."""
+        async with self.lifecycle, self.message_lock:
+            if not self.dormant:
+                await self.suspend_to_dormant_pane()
+            archived = archive_member_thread(
+                self.workflow_directory, self.get_agent_file_path(".id")
+            )
+            self.thread = None
+            self.saved_thread_id = None
+            if self.workspace_id is not None:
+                await self.suspend_to_dormant_pane()
+            return archived
+
     async def send_message(
         self,
         message: str,
         mode: MessageDeliveryMode = "queue",
     ) -> None:
-        """Register and submit a `"queue"` or `"steer"` message over `self.app_server`.
-
-        Called by `BaseAgent.send_message`. Registers the pending `client_id` before awaiting
-        `self.message_lock` so concurrent `wait_for_settle()` callers cannot return prematurely
-        if an earlier turn finishes while this message waits for the lock.
-        """
+        """Register and submit a `"queue"` or `"steer"` message over `self.app_server`."""
         if mode not in {"queue", "steer"}:
             raise ValueError(f"Unsupported Codex message delivery mode: {mode!r}")
+        if self.dormant and mode == "steer":
+            raise RuntimeError("Codex member has no active workflow turn to steer.")
+        if mode == "queue":
+            await self.ensure_turn_ready()
         server = self.app_server
         if server is None:
             raise RuntimeError("Start the Codex member before sending a message.")
         if mode == "queue":
             self.last_prompt_accepted = False
         async with server.register_input() as client_id, self.message_lock:
-            if await self.get_agent() is None:
+            if not self.headless_active and await self.get_agent() is None:
                 raise RuntimeError("The Codex member is no longer running.")
             await server.submit_message(client_id, message, mode)
 
@@ -433,7 +454,9 @@ class CodexAgentRuntime(AgentRuntime):
             return False
 
     async def is_healthy(self) -> bool:
-        """Return whether `CodexAppServer`'s WebSocket and pane are live with up-to-date instructions."""
+        """Return whether `CodexAppServer`'s WebSocket and pane (or dormant state) are healthy."""
+        if self.dormant:
+            return await super().is_healthy()
         if (
             self.config_restart_pending
             and self.app_server is not None
@@ -441,6 +464,8 @@ class CodexAgentRuntime(AgentRuntime):
             and not self.app_server.in_flight_items
         ):
             return False
+        if self.headless_active:
+            return self.app_server is not None and self.app_server.connection is not None
         return (
             self.app_server is not None
             and self.app_server.connection is not None
@@ -466,24 +491,29 @@ class CodexAgentRuntime(AgentRuntime):
         return resolved
 
     def conversation_files(self) -> tuple[Path, ...]:
-        """Return rollout files belonging exclusively to this member's pinned `CodexThread`."""
-        return self.thread.record_files() if self.thread is not None else ()
+        """Return rollout files belonging exclusively to this member's Codex thread(s)."""
+        if self.thread is not None:
+            return self.thread.record_files()
+        try:
+            return member_record_files(self.workflow_directory, self.get_agent_file_path(".id"))
+        except (OSError, sqlite3.Error, ValueError):
+            return ()
 
     @classmethod
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
-        """Delete native Codex threads owned by `workflow_directory` in reverse creation order.
-
-        Called by `WorkflowRunner.delete_workflow_session` on `fore-rsi delete`. Deleting newest
-        rows (`ORDER BY rowid DESC`) first ensures child forks release references before their
-        parent seeds are deleted. If `codex` is no longer installed locally, clears the SQLite
-        index entries without downloading the CLI.
-        """
+        """Delete native Codex threads owned by `workflow_directory` in reverse creation order."""
         with open_thread_index() as index:
-            records = index.execute(
+            active_records = index.execute(
                 "SELECT codex_home, sqlite_home, log_dir, thread_id FROM codex_threads "
                 "WHERE workflow = ? ORDER BY rowid DESC",
                 (str(workflow_directory),),
             ).fetchall()
+            history_records = index.execute(
+                "SELECT codex_home, sqlite_home, log_dir, thread_id FROM codex_thread_history "
+                "WHERE workflow = ? ORDER BY rowid DESC",
+                (str(workflow_directory),),
+            ).fetchall()
+        records = [*active_records, *history_records]
         if not records:
             return
         executable = cls.find_executable()
@@ -491,6 +521,10 @@ class CodexAgentRuntime(AgentRuntime):
             with open_thread_index() as index:
                 index.execute(
                     "DELETE FROM codex_threads WHERE workflow = ?",
+                    (str(workflow_directory),),
+                )
+                index.execute(
+                    "DELETE FROM codex_thread_history WHERE workflow = ?",
                     (str(workflow_directory),),
                 )
             return
@@ -505,12 +539,14 @@ class CodexAgentRuntime(AgentRuntime):
                     try:
                         await server.request("thread/delete", {"threadId": thread_id})
                     except CodexAppServerError as error:
-                        # A prior interrupted delete may have removed the thread before committing SQLite.
                         if str(error) != f"thread not found: {thread_id}":
                             raise
                     with open_thread_index() as index:
                         index.execute(
                             "DELETE FROM codex_threads WHERE thread_id = ?", (thread_id,)
+                        )
+                        index.execute(
+                            "DELETE FROM codex_thread_history WHERE thread_id = ?", (thread_id,)
                         )
             finally:
                 await server.close()

@@ -610,8 +610,46 @@ class AntigravityAgentRuntime(AgentRuntime):
                     f"{combined or error}"
                 ) from error
 
+    def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
+        """Materialize `.agents/` rules/hooks and read any saved `.id` UUID before dormant mount."""
+        if self.id_file.is_file():
+            with suppress(OSError, ValueError):
+                self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
+        self.prepare_member_customizations(system_prompt=self.system_prompt_text)
+
+    async def reset_conversation(self) -> bool:
+        """Archive the active `.id` into `.history-ids` so the next turn opens a clean session."""
+        async with self.lifecycle, self.message_lock:
+            current_id = self.native_session_id()
+            if not self.dormant:
+                await self.suspend_to_dormant_pane()
+            archived = False
+            if current_id is not None:
+                history_file = self.get_agent_file_path(".history-ids")
+                existing_lines: list[str] = []
+                if history_file.is_file():
+                    with suppress(OSError):
+                        existing_lines = [
+                            line.strip()
+                            for line in history_file.read_text(encoding="utf-8").splitlines()
+                            if line.strip()
+                        ]
+                if current_id not in existing_lines:
+                    existing_lines.append(current_id)
+                    write_private_text(history_file, "\n".join(existing_lines) + "\n")
+                archived = True
+            self.id_file.unlink(missing_ok=True)
+            self.status_file.unlink(missing_ok=True)
+            self.conversation_id = None
+            self.expected_launch_id = None
+            self.reset_subagent_session_watermark()
+            if self.workspace_id is not None:
+                await self.suspend_to_dormant_pane()
+            return archived
+
     async def wait_for_operator_turn(self) -> None:
         """Wait for any running manual operator turn to settle before arming workflow step tools."""
+        await super().wait_for_operator_turn()
         async with self.changed:
             while not self.closed and not self.workflow_turn_active and (
                 self.active_turn
@@ -629,7 +667,10 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Enqueue `message` for `"queue"` (idle-only) or `"steer"` (mid-turn) native delivery."""
         if mode not in ("queue", "steer") or not message.strip():
             raise ValueError("Expected a nonempty queue or steer message.")
+        if self.dormant and mode == "steer":
+            raise RuntimeError("Antigravity member has no active workflow turn to steer.")
         if mode == "queue":
+            await self.ensure_turn_ready()
             self.last_prompt_accepted = False
         async with self.changed:
             if (
@@ -842,7 +883,9 @@ class AntigravityAgentRuntime(AgentRuntime):
         return cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".id").is_file()
 
     async def is_healthy(self) -> bool:
-        """Return whether the native `agy` terminal pane is live and reported ready."""
+        """Return whether the native `agy` terminal pane (or dormant state) is healthy."""
+        if self.dormant:
+            return await super().is_healthy()
         return self.status_ready and self.mcp_ready and await super().is_healthy()
 
     def native_session_id(self) -> str | None:
@@ -890,6 +933,11 @@ class AntigravityAgentRuntime(AgentRuntime):
                 session_ids.add(str(UUID(record.read_text(encoding="utf-8").strip())))
             except (OSError, ValueError):
                 continue
+        for history_record in agy_directory.glob("member-*.history-ids"):
+            with suppress(OSError):
+                for raw_line in history_record.read_text(encoding="utf-8").splitlines():
+                    with suppress(ValueError):
+                        session_ids.add(str(UUID(raw_line.strip())))
 
         checkpoint_path = (
             workflow_directory

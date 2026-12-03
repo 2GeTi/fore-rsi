@@ -336,6 +336,51 @@ impl Workspace {
         ))
     }
 
+    /// Construct a workspace whose first tab starts in zero-PTY dormant mode.
+    pub(crate) fn new_dormant(
+        initial_cwd: PathBuf,
+        dormant_text: Option<String>,
+        events: mpsc::Sender<AppEvent>,
+        render_notify: Arc<Notify>,
+        render_dirty: Arc<RenderSignal>,
+    ) -> (Self, TerminalState) {
+        let id = generate_workspace_id();
+        let (tab, terminal) = Tab::new_dormant(
+            1,
+            initial_cwd.clone(),
+            dormant_text,
+            events,
+            render_notify,
+            render_dirty,
+        );
+        let mut public_pane_numbers = HashMap::new();
+        public_pane_numbers.insert(tab.root_pane, 1);
+        (
+            Self {
+                id,
+                custom_name: None,
+                identity_cwd: initial_cwd.clone(),
+                cached_identity_cwd: initial_cwd.clone(),
+                cached_auto_label: fallback_label_from_cwd(&initial_cwd),
+                cached_git_status_key: initial_cwd,
+                cached_git_branch: None,
+                cached_git_ahead_behind: None,
+                cached_git_space: None,
+                worktree_space: None,
+                metadata_tokens: crate::metadata_tokens::MetadataTokens::default(),
+                metadata_token_sequences: HashMap::new(),
+                public_pane_numbers,
+                next_public_pane_number: 2,
+                next_public_tab_number: 2,
+                tabs: vec![tab],
+                active_tab: 0,
+                #[cfg(test)]
+                test_runtimes: HashMap::new(),
+            },
+            terminal,
+        )
+    }
+
     pub fn active_tab(&self) -> Option<&Tab> {
         self.tabs.get(self.active_tab)
     }
@@ -479,6 +524,34 @@ impl Workspace {
         self.register_new_pane_with_number(tab.root_pane, pane_number);
         self.tabs.push(tab);
         Ok((self.tabs.len() - 1, terminal, runtime))
+    }
+
+    /// Append a zero-PTY dormant tab without focusing it or spawning a child process.
+    pub fn create_dormant_tab(
+        &mut self,
+        cwd: PathBuf,
+        dormant_text: Option<String>,
+    ) -> (usize, TerminalState) {
+        let number = self.next_public_tab_number;
+        self.next_public_tab_number += 1;
+        let pane_number = self.next_public_pane_number;
+        let active = self
+            .active_tab()
+            .expect("workspace must always have at least one tab");
+        let events = active.events.clone();
+        let render_notify = active.render_notify.clone();
+        let render_dirty = active.render_dirty.clone();
+        let (tab, terminal) = Tab::new_dormant(
+            number,
+            cwd,
+            dormant_text,
+            events,
+            render_notify,
+            render_dirty,
+        );
+        self.register_new_pane_with_number(tab.root_pane, pane_number);
+        self.tabs.push(tab);
+        (self.tabs.len() - 1, terminal)
     }
 
     pub fn close_tab(&mut self, idx: usize) -> bool {

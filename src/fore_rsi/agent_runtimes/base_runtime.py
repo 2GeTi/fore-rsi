@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 from loguru import logger
 
+from fore_rsi.agent_runtimes.pane_activation import get_pane_activation_manager
 from fore_rsi.agent_runtimes.tool_mcp import (
     AgentTool,
     ToolMcpHost,
@@ -26,6 +27,7 @@ from fore_rsi.agent_runtimes.tool_mcp import (
 from fore_rsi.config import AgentConfig, WorkflowConfig
 from fore_rsi.utils.terminal import (
     PaneLocation,
+    call_terminal_rpc,
     ensure_terminal_pane,
     report_terminal_metadata,
     run_terminal,
@@ -64,6 +66,7 @@ class AgentRuntime(ABC):
     """
 
     harness_name: ClassVar[str]
+    supports_conversation_reset: ClassVar[bool] = True
     TERMINAL_READY_TIMEOUT_MS: ClassVar[int] = 90_000
 
     def __init__(
@@ -105,6 +108,10 @@ class AgentRuntime(ABC):
         self.failed_pane_id: str | None = None
         self.last_prompt_accepted = True
         self.closed = False
+        self.dormant = False
+        self.headless_active = False
+        self.turn_in_progress = False
+        self.current_pane_state = "ready"
         self.step_completed = False
         self.step_completed_at: float | None = None
         self.last_stream_activity_at = 0.0
@@ -170,10 +177,11 @@ class AgentRuntime(ABC):
                 --> wait_for_terminal_ready --> wait_for_dispatch_ready --> READY
                     (on any BaseException --> rollback_failed_start --> re-raise)
         """
-        if self.terminal_id is not None:
+        if self.terminal_id is not None and not self.dormant:
             raise RuntimeError("This runtime already controls a terminal.")
         self.workspace_id = workspace_id
         self.is_entry_pane = is_entry
+        self.current_pane_state = initial_state
         if system_prompt is not None:
             self.system_prompt_text = system_prompt
         if isinstance(fork_source, RuntimeForkSource):
@@ -184,11 +192,32 @@ class AgentRuntime(ABC):
         elif fork_source is not None:
             if type(fork_source) is not type(self):
                 raise TypeError("A conversation can only be forked by the same harness.")
-            if fork_source.lifecycle.locked() or fork_source.terminal_id is not None:
+            if (
+                fork_source.lifecycle.locked()
+                or (fork_source.terminal_id is not None and not fork_source.dormant)
+            ):
                 raise RuntimeError("A fork source must be an immutable snapshot or a closed session.")
 
-        # Step 1: Remove any pane left by an aborted startup and resolve the CLI binary.
+        # Step 1: Remove any pane left by an aborted startup and publish loopback MCP tools.
         await self.remove_failed_pane()
+        if not is_entry and not focus_pane and fork_source is None:
+            try:
+                await self.tool_mcp_host.publish(
+                    self.tool_mcp,
+                    address_file=self.get_agent_file_path(".mcp-url"),
+                )
+                self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
+                pane = await self.mount_dormant_pane(workspace_id, initial_state=initial_state)
+                self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
+                self.dormant = True
+                self.headless_active = False
+                self.failed_pane_id = None
+                get_pane_activation_manager(self.terminal_session_name).register(self)
+                return
+            except BaseException:
+                await self.rollback_failed_start()
+                raise
+
         executable = await self.ensure_installed()
 
         try:
@@ -224,19 +253,151 @@ class AgentRuntime(ABC):
             # Step 5: Focus the entry pane before waiting so workspace-trust or hook-review
             # dialogs are immediately visible to the human operator.
             if focus_pane if focus_pane is not None else is_entry:
-                await run_terminal(
-                    ["agent", "focus", pane["terminal_id"]],
+                rpc_focused = await call_terminal_rpc(
                     self.terminal_session_name,
-                    capture_output=True,
+                    "agent.focus",
+                    {"target": pane["terminal_id"]},
                 )
+                if rpc_focused is None:
+                    await run_terminal(
+                        ["agent", "focus", pane["terminal_id"]],
+                        self.terminal_session_name,
+                        capture_output=True,
+                    )
 
             # Step 6: Wait for both the native CLI pane and the workflow input channel.
             agent = await self.wait_for_terminal_ready(pane, is_entry=is_entry)
             await self.wait_for_dispatch_ready(agent)
+            self.dormant = False
+            self.headless_active = False
             self.failed_pane_id = None
+            get_pane_activation_manager(self.terminal_session_name).register(self)
         except BaseException:
             await self.rollback_failed_start()
             raise
+
+    def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
+        """Persist lightweight member ID/instruction files before mounting a zero-PTY dormant pane."""
+
+    async def open_headless_turn(self) -> bool:
+        """Start a PTY-less background turn backend if supported by this harness, returning `True`."""
+        return False
+
+    def has_live_pane_process(self) -> bool:
+        """Return whether an interactive PTY/CLI process is currently attached to `self.pane_id`."""
+        return self.terminal_id is not None and not self.dormant and not self.headless_active
+
+    async def ensure_turn_ready(self) -> None:
+        """Wake a dormant member and hold a turn-process permit before dispatching a workflow prompt."""
+        manager = get_pane_activation_manager(self.terminal_session_name)
+        async with self.lifecycle:
+            if self.closed:
+                raise RuntimeError("This runtime was closed and cannot execute a turn.")
+            self.turn_in_progress = True
+            try:
+                if not self.dormant:
+                    if not self.is_entry_pane and self.has_live_pane_process():
+                        await manager.acquire_turn_permit(self)
+                    return
+                if self.workspace_id is None:
+                    raise RuntimeError("Start the runtime before dispatching a workflow turn.")
+                if not manager.is_pane_viewed(self.pane_id) and await self.open_headless_turn():
+                    self.dormant = False
+                    self.headless_active = True
+                    return
+                if not self.is_entry_pane:
+                    await manager.acquire_turn_permit(self)
+                try:
+                    await self.attach_live_pane_runtime()
+                except BaseException:
+                    manager.release_turn_permit(self)
+                    raise
+            except BaseException:
+                self.turn_in_progress = False
+                raise
+
+    async def attach_live_pane_runtime(self) -> None:
+        """Attach the native interactive CLI in place onto `self.pane_key` while holding `lifecycle`."""
+        if self.workspace_id is None:
+            raise RuntimeError("Workspace identity is missing for pane activation.")
+        executable = await self.ensure_installed()
+        if not self.headless_active:
+            await self.open_conversation()
+        command = self.build_launch_command(
+            executable, system_prompt=self.effective_system_prompt()
+        )
+        pane = await self.launch_agent_pane(
+            self.workspace_id,
+            command,
+            self.current_pane_state,
+            self.is_entry_pane,
+        )
+        agent = await self.wait_for_terminal_ready(pane, is_entry=self.is_entry_pane)
+        if not self.headless_active:
+            await self.wait_for_dispatch_ready(agent)
+        self.dormant = False
+        self.headless_active = False
+        self.failed_pane_id = None
+        get_pane_activation_manager(self.terminal_session_name).register(self)
+
+    async def activate_for_viewer(self) -> None:
+        """Materialize the interactive CLI in place when an attached operator focuses this pane."""
+        if self.closed or self.workspace_id is None or self.has_live_pane_process():
+            return
+        async with self.lifecycle:
+            if self.closed or self.workspace_id is None or self.has_live_pane_process():
+                return
+            await self.attach_live_pane_runtime()
+
+    async def suspend_if_idle(self) -> None:
+        """Stop the live CLI/server and revert `self.pane_id` to a zero-PTY dormant transcript view."""
+        if (
+            self.closed
+            or self.is_entry_pane
+            or self.dormant
+            or self.turn_in_progress
+            or self.workspace_id is None
+            or self.lifecycle.locked()
+            or self.message_lock.locked()
+        ):
+            return
+        manager = get_pane_activation_manager(self.terminal_session_name)
+        if manager.is_pane_viewed(self.pane_id):
+            return
+        async with self.lifecycle, self.message_lock:
+            if (
+                self.closed
+                or self.is_entry_pane
+                or self.dormant
+                or self.turn_in_progress
+                or self.workspace_id is None
+                or self.current_pane_state not in {"sleeping", "paused", "retired", "failed"}
+                or manager.is_pane_viewed(self.pane_id)
+            ):
+                return
+            await self.suspend_to_dormant_pane()
+
+    async def suspend_to_dormant_pane(self) -> None:
+        """Suspend this member in place to zero-PTY dormant mode while holding `lifecycle`."""
+        manager = get_pane_activation_manager(self.terminal_session_name)
+        try:
+            if self.workspace_id is not None:
+                pane = await self.mount_dormant_pane(
+                    self.workspace_id, initial_state=self.current_pane_state
+                )
+                self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
+                self.dormant = True
+                self.headless_active = False
+                await self.stop_agent_runtime(fast=True)
+                manager.register(self)
+            elif not self.dormant:
+                await self.stop_agent_runtime(fast=True)
+        finally:
+            manager.release_turn_permit(self)
+
+    async def reset_conversation(self) -> bool:
+        """Archive the active native conversation so the next turn starts from clean zero context."""
+        return False
 
     async def wait_for_operator_turn(self) -> None:
         """Wait for any human-submitted turn to settle before arming the next workflow step.
@@ -244,6 +405,8 @@ class AgentRuntime(ABC):
         Called by `BaseAgent.send_message` prior to mutating `step_tool_calls`. Overridden by
         backends (such as Antigravity) where operator turns share the same runtime process.
         """
+        if self.current_pane_state not in {"retired", "failed"}:
+            await self.ensure_turn_ready()
 
     @abstractmethod
     async def send_message(
@@ -359,10 +522,12 @@ class AgentRuntime(ABC):
         operator turn inside `self.lifecycle`, then holds `self.message_lock` so no workflow
         dispatch or teardown races `capture_fork_snapshot()`.
         """
+        await self.ensure_turn_ready()
         async with self.lifecycle:
             if self.terminal_id is None:
                 raise RuntimeError("Cannot snapshot a runtime that is not running.")
-            await self.wait_for_operator_turn()
+            if not self.dormant and not self.headless_active:
+                await self.wait_for_operator_turn()
             async with self.message_lock:
                 return await self.capture_fork_snapshot()
 
@@ -413,6 +578,10 @@ class AgentRuntime(ABC):
 
     async def is_healthy(self) -> bool:
         """Return whether this member's terminal pane and control transport are still live."""
+        if self.closed:
+            return False
+        if self.dormant:
+            return self.pane_id is not None
         try:
             return await self.get_agent() is not None
         except (OSError, subprocess.CalledProcessError, ValueError):
@@ -459,12 +628,15 @@ class AgentRuntime(ABC):
         return False
 
     async def publish_agent_state_to_pane(self, state: str) -> None:
-        """Publish `state` to the terminal sidebar badge without failing the active workflow turn.
+        """Publish `state` to the terminal sidebar badge and schedule idle hibernation if unviewed.
 
         Called by `BaseAgent.set_state`. Serialized by `self.pane_state_lock` so rapid transitions
         (`running` -> `sleeping` -> `retired`) arrive at the terminal server in exact order.
         """
         async with self.pane_state_lock:
+            self.current_pane_state = state
+            if state in {"sleeping", "paused", "retired", "failed"}:
+                self.turn_in_progress = False
             if self.pane_id is None:
                 return
             try:
@@ -482,6 +654,8 @@ class AgentRuntime(ABC):
                     self.pane_id,
                     error,
                 )
+        if state in {"sleeping", "paused", "retired", "failed"} and not self.is_entry_pane:
+            get_pane_activation_manager(self.terminal_session_name).notify_member_idle(self)
 
     def native_session_id(self) -> str | None:
         """Return this member's native CLI conversation, thread, or session identifier if bound."""
@@ -688,6 +862,43 @@ class AgentRuntime(ABC):
             self.workflow_directory, self.workgroup_name, self.agent_name, suffix
         )
 
+    async def mount_dormant_pane(
+        self,
+        workspace_id: str,
+        *,
+        initial_state: str,
+    ) -> PaneLocation:
+        """Create or update this member's zero-PTY dormant sidebar pane with its saved transcript."""
+        from fore_rsi.agent_runtimes.saved_transcript import (
+            format_dormant_member_transcript,
+            remove_preview_pane,
+            workgroup_order,
+        )
+
+        await remove_preview_pane(self.terminal_session_name, self.workgroup_name, self.agent_name)
+        pane_metadata = {
+            "fore_rsi_group": self.workgroup_name,
+            "fore_rsi_group_order": workgroup_order(self.workgroup_name),
+            "fore_rsi_member": self.agent_name,
+            AGENT_STATE_METADATA_KEY: initial_state,
+        }
+        rendered = format_dormant_member_transcript(
+            self.workflow_directory, self.workgroup_name, self.agent_name
+        )
+        pane = await ensure_terminal_pane(
+            self.terminal_session_name,
+            key=self.pane_key,
+            working_directory=Path.cwd(),
+            workspace_id=workspace_id,
+            label=f"{self.workgroup_name}/{self.agent_name}",
+            tokens=pane_metadata,
+            dormant=True,
+            dormant_text=rendered,
+        )
+        if pane.get("created"):
+            self.failed_pane_id = pane["terminal_id"]
+        return pane
+
     async def launch_agent_pane(
         self,
         workspace_id: str,
@@ -749,30 +960,38 @@ class AgentRuntime(ABC):
         command: Sequence[str],
         is_entry: bool,
     ) -> None:
-        """Spawn `command` inside `pane`, bind `pane_id`/`terminal_id`, and tag workspace entry.
-
-        Called by `launch_agent_pane`. When `is_entry=True`, publishes `fore_rsi_entry` on the
-        workspace so the foreground terminal focuses the Coordinator on attach.
-        """
+        """Spawn `command` inside `pane`, bind `pane_id`/`terminal_id`, and tag workspace entry."""
         target = pane["terminal_id"]
-        await run_terminal(
-            [
-                "agent",
-                "start",
-                target,
-                "--kind",
-                self.harness_name,
-                "--pane",
-                pane["pane_id"],
-                "--managed-executable",
-                command[0],
-                "--no-wait",
-                "--",
-                *command[1:],
-            ],
+        rpc_started = await call_terminal_rpc(
             self.terminal_session_name,
-            capture_output=True,
+            "agent.start",
+            {
+                "name": target,
+                "kind": self.harness_name,
+                "pane_id": pane["pane_id"],
+                "managed_executable": command[0],
+                "args": list(command[1:]),
+            },
         )
+        if rpc_started is None:
+            await run_terminal(
+                [
+                    "agent",
+                    "start",
+                    target,
+                    "--kind",
+                    self.harness_name,
+                    "--pane",
+                    pane["pane_id"],
+                    "--managed-executable",
+                    command[0],
+                    "--no-wait",
+                    "--",
+                    *command[1:],
+                ],
+                self.terminal_session_name,
+                capture_output=True,
+            )
         self.pane_id, self.terminal_id = pane["pane_id"], target
         if is_entry:
             await report_terminal_metadata(
@@ -788,19 +1007,26 @@ class AgentRuntime(ABC):
         *,
         is_entry: bool,
     ) -> dict[str, object]:
-        """Wait for the terminal server to confirm the native CLI in `pane` is interactive-ready.
-
-        Entry panes wait without a timeout so operators can review first-run workspace-trust or
-        hook prompts at their own pace; automated panes enforce `TERMINAL_READY_TIMEOUT_MS`.
-        """
+        """Wait for the terminal server to confirm the native CLI in `pane` is interactive-ready."""
         target = pane["terminal_id"]
-        timeout = [] if is_entry else ["--timeout", str(self.TERMINAL_READY_TIMEOUT_MS)]
-        result = await run_terminal(
-            ["agent", "wait", target, "--until-ready", *timeout],
+        wait_params: dict[str, object] = {"target": target, "until_ready": True}
+        if not is_entry:
+            wait_params["timeout_ms"] = self.TERMINAL_READY_TIMEOUT_MS
+        rpc_res = await call_terminal_rpc(
             self.terminal_session_name,
-            capture_output=True,
+            "agent.wait",
+            wait_params,
         )
-        agent = json.loads(result.stdout)["result"]["agent"]
+        if rpc_res is not None:
+            agent = rpc_res["agent"]  # type: ignore[assignment]
+        else:
+            timeout = [] if is_entry else ["--timeout", str(self.TERMINAL_READY_TIMEOUT_MS)]
+            result = await run_terminal(
+                ["agent", "wait", target, "--until-ready", *timeout],
+                self.terminal_session_name,
+                capture_output=True,
+            )
+            agent = json.loads(result.stdout)["result"]["agent"]
         if (agent["terminal_id"], agent.get("name"), agent.get("agent")) != (
             target,
             target,
@@ -810,51 +1036,82 @@ class AgentRuntime(ABC):
         return agent
 
     async def get_agent(self) -> dict | None:
-        """Return the live terminal agent descriptor if `self.terminal_id` still owns its pane."""
-        if self.terminal_id is None:
+        """Return the live terminal agent descriptor in O(1) if `self.terminal_id` owns its pane."""
+        if self.terminal_id is None or self.dormant or self.headless_active:
             return None
-        result = await run_terminal(
-            ["agent", "list"],
-            self.terminal_session_name,
-            capture_output=True,
-        )
-        for agent in json.loads(result.stdout)["result"]["agents"]:
+        try:
+            rpc_res = await call_terminal_rpc(
+                self.terminal_session_name,
+                "agent.get",
+                {"target": self.terminal_id},
+            )
+        except subprocess.CalledProcessError:
+            return None
+        if rpc_res is not None:
+            agent = rpc_res.get("agent")
             if (
-                agent["terminal_id"] == self.terminal_id == agent.get("name")
+                isinstance(agent, dict)
+                and agent.get("terminal_id") == self.terminal_id == agent.get("name")
                 and agent.get("agent") == self.harness_name
             ):
                 return agent
+            return None
+        try:
+            result = await run_terminal(
+                ["agent", "get", self.terminal_id, "--json"],
+                self.terminal_session_name,
+                capture_output=True,
+            )
+        except subprocess.CalledProcessError:
+            return None
+        agent = json.loads(result.stdout)["result"]["agent"]
+        if (
+            agent["terminal_id"] == self.terminal_id == agent.get("name")
+            and agent.get("agent") == self.harness_name
+        ):
+            return agent
         return None
 
     async def remove_failed_pane(self) -> None:
         """Remove a newly created terminal pane left behind by an incomplete `open_runtime()` attempt."""
         if self.failed_pane_id is not None:
-            await run_terminal(
-                ["pane", "remove", "--key", self.pane_key, "--terminal-id", self.failed_pane_id],
+            rpc_removed = await call_terminal_rpc(
                 self.terminal_session_name,
-                capture_output=True,
+                "pane.remove",
+                {"key": self.pane_key, "terminal_id": self.failed_pane_id},
             )
+            if rpc_removed is None:
+                await run_terminal(
+                    ["pane", "remove", "--key", self.pane_key, "--terminal-id", self.failed_pane_id],
+                    self.terminal_session_name,
+                    capture_output=True,
+                )
             self.failed_pane_id = None
 
     async def release_runtime(self, *, fast: bool) -> None:
-        """Stop the native CLI, remove its closed pane, and unpublish this member's MCP route.
-
-        Called by `close()` and `reconnect()` while they hold `self.lifecycle` and
-        `self.message_lock`. Always removes the stopped CLI pane so exited members never linger
-        in the workspace sidebar.
-        """
+        """Stop the native CLI, remove its closed pane, and unpublish this member's MCP route."""
+        get_pane_activation_manager(self.terminal_session_name).unregister(self)
         target = self.terminal_id
         try:
             await self.remove_failed_pane()
-            await self.stop_agent_runtime(fast=fast)
+            if not self.dormant:
+                await self.stop_agent_runtime(fast=fast)
             if target is not None:
                 with suppress(OSError, subprocess.CalledProcessError):
-                    await run_terminal(
-                        ["pane", "remove", "--key", self.pane_key, "--terminal-id", target],
+                    rpc_removed = await call_terminal_rpc(
                         self.terminal_session_name,
-                        capture_output=True,
+                        "pane.remove",
+                        {"key": self.pane_key, "terminal_id": target},
                     )
+                    if rpc_removed is None:
+                        await run_terminal(
+                            ["pane", "remove", "--key", self.pane_key, "--terminal-id", target],
+                            self.terminal_session_name,
+                            capture_output=True,
+                        )
             self.pane_id = self.terminal_id = None
+            self.dormant = False
+            self.headless_active = False
         finally:
             await self.tool_mcp_host.unpublish(self.tool_mcp)
 
@@ -879,6 +1136,7 @@ class AgentRuntime(ABC):
                 cleanup_error,
             )
         finally:
+            get_pane_activation_manager(self.terminal_session_name).release_turn_permit(self)
             self.pane_id = self.terminal_id = None
 
 

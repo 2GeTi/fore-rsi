@@ -46,6 +46,7 @@ impl App {
         };
 
         // The key belongs to the terminal, so moving its pane does not change ownership.
+        let mut found: Option<(usize, PaneId, crate::terminal::TerminalId)> = None;
         for (ws_idx, workspace) in self.state.workspaces.iter().enumerate() {
             for tab in &workspace.tabs {
                 for (pane_id, pane) in &tab.panes {
@@ -53,27 +54,101 @@ impl App {
                     else {
                         continue;
                     };
-                    if terminal.managed_key.as_deref() != Some(params.key.as_str()) {
-                        continue;
+                    if terminal.managed_key.as_deref() == Some(params.key.as_str()) {
+                        found = Some((ws_idx, *pane_id, terminal.id.clone()));
+                        break;
                     }
-                    if let Some(error) = terminal.restore_error.as_deref() {
-                        return encode_error(id, "pane_unavailable", error);
-                    }
-                    if self.terminal_runtimes.get(&terminal.id).is_none()
-                        && terminal.pending_agent_resume_plan.is_none()
-                    {
-                        return encode_error(
-                            id,
-                            "pane_unavailable",
-                            "managed pane has no execution runtime",
-                        );
-                    }
-                    let pane = self
-                        .pane_info(ws_idx, *pane_id)
-                        .expect("managed pane should have metadata");
-                    return encode_success(id, ResponseResult::PaneInfo { pane });
+                }
+                if found.is_some() {
+                    break;
                 }
             }
+            if found.is_some() {
+                break;
+            }
+        }
+
+        if let Some((ws_idx, pane_id, terminal_id)) = found {
+            if let Some(error) = self
+                .state
+                .terminals
+                .get(&terminal_id)
+                .and_then(|terminal| terminal.restore_error.as_deref())
+            {
+                return encode_error(id, "pane_unavailable", error);
+            }
+            let has_runtime = self.terminal_runtimes.get(&terminal_id).is_some();
+            if params.dormant {
+                if has_runtime {
+                    *self
+                        .pending_worktree_remove_runtime_exits
+                        .entry(pane_id)
+                        .or_default() += 1;
+                    self.shutdown_terminal_runtime(terminal_id.clone());
+                }
+                if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
+                    if has_runtime || !terminal.dormant {
+                        terminal.suspend_for_dormant(params.dormant_text);
+                    } else if params.dormant_text.is_some() {
+                        terminal.dormant_text = params.dormant_text;
+                        terminal.revision = terminal.revision.saturating_add(1);
+                    }
+                    if let Some(label) = params.label {
+                        terminal.set_manual_label(label.clone());
+                        if let Some(tab_idx) =
+                            self.state.workspaces[ws_idx].find_tab_index_for_pane(pane_id)
+                        {
+                            self.state.workspaces[ws_idx].tabs[tab_idx].set_custom_name(label);
+                        }
+                    }
+                }
+                self.emit_pane_updated(ws_idx, pane_id);
+                self.render_dirty.request_generic();
+                self.render_notify.notify_one();
+                let pane = self
+                    .pane_info(ws_idx, pane_id)
+                    .expect("managed pane should have metadata");
+                return encode_success(id, ResponseResult::PaneInfo { pane });
+            }
+
+            let is_dormant = self
+                .state
+                .terminals
+                .get(&terminal_id)
+                .is_some_and(|terminal| terminal.dormant);
+            if !has_runtime && is_dormant {
+                if let Err(error) = self.attach_runtime_to_dormant_pane(
+                    ws_idx,
+                    pane_id,
+                    &terminal_id,
+                    &params,
+                    extra_env,
+                ) {
+                    return encode_error(id, "pane_ensure_failed", error.to_string());
+                }
+                let pane = self
+                    .pane_info(ws_idx, pane_id)
+                    .expect("activated managed pane should have metadata");
+                return encode_success(id, ResponseResult::PaneInfo { pane });
+            }
+
+            if !has_runtime
+                && self
+                    .state
+                    .terminals
+                    .get(&terminal_id)
+                    .is_some_and(|terminal| terminal.pending_agent_resume_plan.is_none())
+            {
+                return encode_error(
+                    id,
+                    "pane_unavailable",
+                    "managed pane has no execution runtime",
+                );
+            }
+            let pane = self
+                .pane_info(ws_idx, pane_id)
+                .expect("managed pane should have metadata");
+            return encode_success(id, ResponseResult::PaneInfo { pane });
         }
 
         let workspace = if let Some(workspace_id) = &params.workspace_id {
@@ -99,40 +174,59 @@ impl App {
         }
     }
 
-    /// Start the requested process in the first tab of a new workspace or append a tab without focusing it.
+    /// Start the requested process (or zero-PTY dormant view) in a new workspace or background tab.
     fn open_managed_pane(
         &mut self,
         workspace: Option<usize>,
         params: PaneEnsureParams,
         extra_env: Vec<(String, String)>,
     ) -> std::io::Result<PaneInfo> {
-        let cwd = params.cwd.into();
-        let argv = (!params.argv.is_empty()).then_some(params.argv.as_slice());
-        let (ws_idx, tab_idx) = if let Some(ws_idx) = workspace {
-            let (rows, cols) = self.state.new_pane_size(crate::ui::NewPanePlacement::Alone);
-            let appearance = self.pane_host_terminal_appearance();
-            let shell =
-                crate::pane::PaneShellConfig::new(&self.state.default_shell, self.state.shell_mode);
-            let (tab_idx, terminal, runtime) = self.state.workspaces[ws_idx]
-                .create_tab_with_runtime(
-                    rows,
-                    cols,
-                    cwd,
-                    self.state.pane_scrollback_limit_bytes,
-                    self.state.host_terminal_theme,
-                    appearance,
-                    shell,
-                    argv,
-                    extra_env,
-                )?;
-            self.terminal_runtimes.insert(terminal.id.clone(), runtime);
-            self.state.terminals.insert(terminal.id.clone(), terminal);
-            let pane_id = self.state.workspaces[ws_idx].tabs[tab_idx].root_pane;
-            self.state.remove_alias_shadowed_by_new_pane(pane_id);
-            self.schedule_session_save();
-            (ws_idx, tab_idx)
+        let cwd: std::path::PathBuf = params.cwd.into();
+        let (ws_idx, tab_idx) = if params.dormant {
+            if let Some(ws_idx) = workspace {
+                let (tab_idx, terminal) =
+                    self.state.workspaces[ws_idx].create_dormant_tab(cwd, params.dormant_text);
+                self.state.terminals.insert(terminal.id.clone(), terminal);
+                let pane_id = self.state.workspaces[ws_idx].tabs[tab_idx].root_pane;
+                self.state.remove_alias_shadowed_by_new_pane(pane_id);
+                self.schedule_session_save();
+                (ws_idx, tab_idx)
+            } else {
+                (
+                    self.create_dormant_workspace(cwd, true, params.dormant_text),
+                    0,
+                )
+            }
         } else {
-            (self.create_workspace(cwd, true, argv, extra_env)?, 0)
+            let argv = (!params.argv.is_empty()).then_some(params.argv.as_slice());
+            if let Some(ws_idx) = workspace {
+                let (rows, cols) = self.state.new_pane_size(crate::ui::NewPanePlacement::Alone);
+                let appearance = self.pane_host_terminal_appearance();
+                let shell = crate::pane::PaneShellConfig::new(
+                    &self.state.default_shell,
+                    self.state.shell_mode,
+                );
+                let (tab_idx, terminal, runtime) = self.state.workspaces[ws_idx]
+                    .create_tab_with_runtime(
+                        rows,
+                        cols,
+                        cwd,
+                        self.state.pane_scrollback_limit_bytes,
+                        self.state.host_terminal_theme,
+                        appearance,
+                        shell,
+                        argv,
+                        extra_env,
+                    )?;
+                self.terminal_runtimes.insert(terminal.id.clone(), runtime);
+                self.state.terminals.insert(terminal.id.clone(), terminal);
+                let pane_id = self.state.workspaces[ws_idx].tabs[tab_idx].root_pane;
+                self.state.remove_alias_shadowed_by_new_pane(pane_id);
+                self.schedule_session_save();
+                (ws_idx, tab_idx)
+            } else {
+                (self.create_workspace(cwd, true, argv, extra_env)?, 0)
+            }
         };
 
         let tab = &mut self.state.workspaces[ws_idx].tabs[tab_idx];
@@ -158,6 +252,101 @@ impl App {
             .expect("new managed pane should have metadata"))
     }
 
+    fn attach_runtime_to_dormant_pane(
+        &mut self,
+        ws_idx: usize,
+        pane_id: PaneId,
+        terminal_id: &crate::terminal::TerminalId,
+        params: &PaneEnsureParams,
+        extra_env: Vec<(String, String)>,
+    ) -> std::io::Result<()> {
+        let cwd: std::path::PathBuf = params.cwd.clone().into();
+        let (rows, cols) = self.state.new_pane_size(crate::ui::NewPanePlacement::Alone);
+        let launch_env = self
+            .pane_launch_env(ws_idx, pane_id, extra_env)
+            .ok_or_else(|| std::io::Error::other("dormant pane identity is unavailable"))?;
+        let appearance = self.pane_host_terminal_appearance();
+        let runtime = if !params.argv.is_empty() {
+            crate::terminal::TerminalRuntime::spawn_argv_command(
+                pane_id,
+                rows,
+                cols,
+                cwd.clone(),
+                params.argv.as_slice(),
+                &launch_env,
+                crate::pane::AgentDetection::Enabled,
+                self.state.pane_scrollback_limit_bytes,
+                self.state.host_terminal_theme,
+                appearance,
+                self.event_tx.clone(),
+                self.render_notify.clone(),
+                self.render_dirty.clone(),
+            )?
+        } else {
+            crate::terminal::TerminalRuntime::spawn(
+                pane_id,
+                rows,
+                cols,
+                cwd.clone(),
+                self.state.pane_scrollback_limit_bytes,
+                self.state.host_terminal_theme,
+                appearance,
+                crate::pane::PaneShellConfig::new(&self.state.default_shell, self.state.shell_mode),
+                &launch_env,
+                self.event_tx.clone(),
+                self.render_notify.clone(),
+                self.render_dirty.clone(),
+            )?
+        };
+        self.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
+            terminal.dormant = false;
+            terminal.dormant_text = None;
+            terminal.cwd = cwd;
+            if !params.argv.is_empty() {
+                terminal.launch_argv = Some(params.argv.clone());
+                terminal.launched_with_argv = true;
+            } else {
+                terminal.launch_argv = None;
+                terminal.launched_with_argv = false;
+            }
+            if let Some(label) = params.label.as_ref() {
+                terminal.set_manual_label(label.clone());
+                if let Some(tab_idx) =
+                    self.state.workspaces[ws_idx].find_tab_index_for_pane(pane_id)
+                {
+                    self.state.workspaces[ws_idx].tabs[tab_idx].set_custom_name(label.clone());
+                }
+            }
+            terminal.revision = terminal.revision.saturating_add(1);
+        }
+        self.schedule_session_save();
+        self.emit_pane_updated(ws_idx, pane_id);
+        self.render_dirty.request_generic();
+        self.render_notify.notify_one();
+        Ok(())
+    }
+}
+
+fn strip_ansi_codes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+impl App {
     pub(super) fn handle_pane_split(&mut self, id: String, params: PaneSplitParams) -> String {
         let target = if let Some(target_pane_id) = params.target_pane_id.as_deref() {
             self.parse_pane_id(target_pane_id)
@@ -1643,15 +1832,38 @@ impl App {
         let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
-        let Some((pane, workspace_id)) = self.lookup_runtime(ws_idx, pane_id) else {
-            return pane_not_found(id, &params.pane_id);
-        };
         let Some(tab_idx) = self
             .state
             .workspaces
             .get(ws_idx)
             .and_then(|ws| ws.find_tab_index_for_pane(pane_id))
         else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let Some((pane, workspace_id)) = self.lookup_runtime(ws_idx, pane_id) else {
+            if let Some(terminal) = self.pane_terminal(ws_idx, pane_id).filter(|t| t.dormant) {
+                let raw = terminal.dormant_text.as_deref().unwrap_or("");
+                let text = if params.strip_ansi {
+                    strip_ansi_codes(raw)
+                } else {
+                    raw.to_string()
+                };
+                return encode_success(
+                    id,
+                    ResponseResult::PaneRead {
+                        read: PaneReadResult {
+                            pane_id: public_pane_id,
+                            workspace_id: self.public_workspace_id(ws_idx),
+                            tab_id: self.public_tab_id(ws_idx, tab_idx).unwrap(),
+                            source: params.source,
+                            format: params.format,
+                            text,
+                            revision: terminal.revision,
+                            truncated: false,
+                        },
+                    },
+                );
+            }
             return pane_not_found(id, &params.pane_id);
         };
         let snapshot = crate::app::api_helpers::read_terminal_snapshot(

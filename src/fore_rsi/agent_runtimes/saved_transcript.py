@@ -17,12 +17,21 @@ from collections.abc import Collection
 from collections.abc import Set as AbstractSet
 from pathlib import Path
 
-from fore_rsi.agent_runtimes import find_saved_member_harnesses, get_agent_runtime_class
+from fore_rsi.agent_runtimes import (
+    HARNESS_STORAGE_DIRS,
+    find_saved_member_harnesses,
+    get_agent_runtime_class,
+)
 from fore_rsi.config import Config, WorkflowConfig
 from fore_rsi.sessions.manager import get_workflow_session_directory
-from fore_rsi.utils.terminal import ensure_terminal_pane, run_terminal
+from fore_rsi.utils.terminal import (
+    call_terminal_rpc,
+    ensure_terminal_pane,
+    run_terminal,
+)
 
 __all__ = [
+    "format_dormant_member_transcript",
     "mount_saved_member_panes",
     "preview_pane_key",
     "remove_preview_pane",
@@ -65,7 +74,6 @@ async def mount_saved_member_panes(
         members,
         key=lambda pair: (int(workgroup_order(pair[0])), pair[0], agent_sort_key(pair[1])),
     )
-    entry = [str(archive)] if archive is not None else ["-m", "fore_rsi.ui.tui.work_progress.work_progress_runner"]
     cwd = archive.parent if archive is not None else Path(tempfile.gettempdir())
 
     async def mount_member(workgroup_name: str, agent_name: str) -> None:
@@ -76,25 +84,27 @@ async def mount_saved_member_panes(
         }
         if paused_members is not None and (workgroup_name, agent_name) in paused_members:
             tokens["fore_rsi_state"] = "paused"
-        await ensure_terminal_pane(
+        rendered = format_dormant_member_transcript(
+            session_directory, workgroup_name, agent_name
+        )
+        pkey = preview_pane_key(workgroup_name, agent_name)
+        pane = await ensure_terminal_pane(
             terminal_session_name,
-            key=preview_pane_key(workgroup_name, agent_name),
+            key=pkey,
             working_directory=cwd,
             workspace_id=workspace_id,
             label=f"{workgroup_name}/{agent_name}",
             tokens=tokens,
-            command=[
-                sys.executable,
-                "-P",
-                *entry,
-                "--transcript",
-                terminal_session_name,
-                workgroup_name,
-                agent_name,
-            ],
+            dormant=True,
+            dormant_text=rendered,
         )
+        PREVIEW_TERMINAL_IDS.setdefault(terminal_session_name, {})[pkey] = pane["terminal_id"]
 
     await asyncio.gather(*(mount_member(wg, ag) for wg, ag in ordered))
+
+
+PREVIEW_TERMINAL_IDS: dict[str, dict[str, str]] = {}
+PREVIEW_SCANNED_SESSIONS: set[str] = set()
 
 
 async def remove_preview_pane(
@@ -102,30 +112,60 @@ async def remove_preview_pane(
     workgroup_name: str,
     agent_name: str,
 ) -> None:
-    """Remove any read-only standby preview pane for `(workgroup_name, agent_name)` before live launch."""
+    """Remove any read-only standby preview pane for `(workgroup_name, agent_name)` in O(1)."""
     target_key = preview_pane_key(workgroup_name, agent_name)
-    try:
-        listing = await run_terminal(["pane", "list"], terminal_session_name, capture_output=True)
-        panes = json.loads(listing.stdout)["result"]["panes"]
-    except (OSError, subprocess.CalledProcessError, KeyError, ValueError):
-        return
-    for pane in panes:
-        if pane.get("managed_key") == target_key:
-            try:
-                await run_terminal(
-                    [
-                        "pane",
-                        "remove",
-                        "--key",
-                        target_key,
-                        "--terminal-id",
-                        str(pane["terminal_id"]),
-                    ],
-                    terminal_session_name,
-                    capture_output=True,
+    known = PREVIEW_TERMINAL_IDS.get(terminal_session_name)
+    if known is None and terminal_session_name not in PREVIEW_SCANNED_SESSIONS:
+        PREVIEW_SCANNED_SESSIONS.add(terminal_session_name)
+        known = PREVIEW_TERMINAL_IDS.setdefault(terminal_session_name, {})
+        try:
+            rpc_res = await call_terminal_rpc(terminal_session_name, "pane.list", {})
+            if rpc_res is not None:
+                panes = rpc_res.get("panes", ())
+            else:
+                listing = await run_terminal(
+                    ["pane", "list"], terminal_session_name, capture_output=True
                 )
-            except (OSError, subprocess.CalledProcessError):
-                pass
+                panes = json.loads(listing.stdout)["result"]["panes"]
+            for pane in panes:
+                mkey = pane.get("managed_key")
+                tid = pane.get("terminal_id")
+                if isinstance(mkey, str) and mkey.startswith(f"{PREVIEW_KEY_PREFIX}-") and tid:
+                    known[mkey] = str(tid)
+        except (OSError, subprocess.CalledProcessError, KeyError, ValueError):
+            return
+    if not known:
+        return
+    terminal_id = known.pop(target_key, None)
+    if terminal_id is None:
+        return
+    try:
+        rpc_removed = await call_terminal_rpc(
+            terminal_session_name,
+            "pane.remove",
+            {"key": target_key, "terminal_id": terminal_id},
+        )
+        if rpc_removed is None:
+            await run_terminal(
+                ["pane", "remove", "--key", target_key, "--terminal-id", terminal_id],
+                terminal_session_name,
+                capture_output=True,
+            )
+    except (OSError, subprocess.CalledProcessError):
+        pass
+
+
+def format_dormant_member_transcript(
+    session_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
+) -> str:
+    """Build the ANSI-styled header and saved transcript body rendered in a dormant pane."""
+    header = f"\x1b[1;36m{workgroup_name}/{agent_name}\x1b[0m"
+    body = render_saved_member_transcript(session_directory, workgroup_name, agent_name).strip()
+    if body:
+        return f"{header}\n\n{body}\n"
+    return f"{header}\n\n\x1b[2m(No saved transcript)\x1b[0m\n"
 
 
 def run_saved_transcript_pane(
@@ -136,13 +176,9 @@ def run_saved_transcript_pane(
     """Render `(workgroup_name, agent_name)`'s saved transcript to stdout and wait until closed."""
     os.chdir(tempfile.gettempdir())
     session_directory = get_workflow_session_directory(session_name)
-    header = f"\x1b[1;36m{workgroup_name}/{agent_name}\x1b[0m"
-    body = render_saved_member_transcript(session_directory, workgroup_name, agent_name).strip()
-    sys.stdout.write(header + "\n\n")
-    if body:
-        sys.stdout.write(body + "\n")
-    else:
-        sys.stdout.write("\x1b[2m(No saved transcript)\x1b[0m\n")
+    sys.stdout.write(
+        format_dormant_member_transcript(session_directory, workgroup_name, agent_name)
+    )
     sys.stdout.flush()
     asyncio.run(wait_until_terminated())
 
@@ -153,7 +189,15 @@ def render_saved_member_transcript(
     agent_name: str,
 ) -> str:
     """Format the most recent saved conversation transcript for `(workgroup_name, agent_name)`."""
-    harnesses = find_saved_member_harnesses(session_directory, workgroup_name, agent_name)
+    harnesses = list(find_saved_member_harnesses(session_directory, workgroup_name, agent_name))
+    harnesses_root = (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.HARNESSES_DIR_NAME
+    )
+    if harnesses_root.is_dir():
+        for harness_key, storage_dir in HARNESS_STORAGE_DIRS.items():
+            if harness_key not in harnesses and (harnesses_root / storage_dir).is_dir():
+                harnesses.append(harness_key)
+
     for harness in harnesses:
         runtime_cls = get_agent_runtime_class(harness)
         if runtime_cls.harness_name == "agy":
@@ -164,8 +208,19 @@ def render_saved_member_transcript(
             id_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".id"
             )
+            candidate_ids: list[str] = []
             if id_path.is_file():
-                conversation_id = id_path.read_text(encoding="utf-8").strip()
+                cid = id_path.read_text(encoding="utf-8").strip()
+                if cid:
+                    candidate_ids.append(cid)
+            history_path = runtime_cls.member_file_path(
+                session_directory, workgroup_name, agent_name, ".history-ids"
+            )
+            if history_path.is_file():
+                for line in reversed(history_path.read_text(encoding="utf-8").splitlines()):
+                    if line.strip():
+                        candidate_ids.append(line.strip())
+            for conversation_id in candidate_ids:
                 if text := format_native_transcript(conversation_id):
                     return text
         elif runtime_cls.harness_name == "pi":
@@ -181,26 +236,49 @@ def render_saved_member_transcript(
                     pass
             if record.is_file() and (text := format_jsonl_messages(record)):
                 return text
+            if member_dir.is_dir():
+                archives = sorted(
+                    member_dir.glob("archive-*.jsonl"),
+                    key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
+                    reverse=True,
+                )
+                for archive_file in archives:
+                    if text := format_jsonl_messages(archive_file):
+                        return text
         elif runtime_cls.harness_name == "claude":
             session_file = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".session"
             )
+            conv_ids: list[str] = []
             if session_file.is_file():
                 try:
                     conv_id = json.loads(session_file.read_text(encoding="utf-8")).get("id")
+                    if isinstance(conv_id, str) and conv_id:
+                        conv_ids.append(conv_id)
                 except (OSError, ValueError):
-                    conv_id = None
-                if isinstance(conv_id, str) and conv_id:
-                    for candidate in session_file.parent.rglob(f"{conv_id}.jsonl"):
-                        if text := format_jsonl_messages(candidate):
-                            return text
+                    pass
+            history_file = runtime_cls.member_file_path(
+                session_directory, workgroup_name, agent_name, ".history-sessions"
+            )
+            if history_file.is_file():
+                for raw_line in reversed(history_file.read_text(encoding="utf-8").splitlines()):
+                    try:
+                        hist_id = json.loads(raw_line).get("id")
+                        if isinstance(hist_id, str) and hist_id:
+                            conv_ids.append(hist_id)
+                    except (OSError, ValueError):
+                        continue
+            for conv_id in conv_ids:
+                for candidate in session_file.parent.rglob(f"{conv_id}.jsonl"):
+                    if text := format_jsonl_messages(candidate):
+                        return text
         elif runtime_cls.harness_name == "codex":
             from fore_rsi.agent_runtimes.codex.threads import member_record_files
 
             id_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".id"
             )
-            for rollout in member_record_files(session_directory, id_path):
+            for rollout in reversed(member_record_files(session_directory, id_path)):
                 if text := format_jsonl_messages(rollout):
                     return text
 
@@ -225,15 +303,17 @@ def render_saved_member_transcript(
 
 
 def workgroup_order(workgroup_name: str) -> str:
-    """Return a zero-free numeric sort token ordering `global`, `watchdog`, `experiments`, and `workgroup-N`."""
+    """Return a zero-free numeric sort token ordering `global`, `watchdog`, `checkers`, `experiments`, and `workgroup-N`."""
     if workgroup_name == WorkflowConfig.GLOBAL_WORKGROUP_NAME:
         return "0"
     if workgroup_name == "watchdog":
         return "1"
-    if workgroup_name == "experiments":
+    if workgroup_name == "checkers":
         return "2"
+    if workgroup_name == "experiments":
+        return "3"
     if match := re.fullmatch(r"workgroup-(\d+)", workgroup_name):
-        return str(2 + int(match[1]))
+        return str(3 + int(match[1]))
     return "999999"
 
 
