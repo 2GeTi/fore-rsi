@@ -85,7 +85,7 @@ class AntigravityAgentRuntime(AgentRuntime):
     harness_name = "agy"
     START_ACK_TIMEOUT_SECONDS = 60.0
     DISPATCH_READY_TIMEOUT_SECONDS = 60.0
-    BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS = 600.0
+    BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS = 1800.0
     fork_locks: ClassVar[dict[str, asyncio.Lock]] = {}
 
     def __init__(
@@ -626,16 +626,27 @@ class AntigravityAgentRuntime(AgentRuntime):
                     and not self.steers
                     and self.pending_input_count == 0
                 ):
-                    timed_out = (
-                        self.background_wait_deadline is not None
-                        and time.monotonic() >= self.background_wait_deadline
-                    )
-                    if self.step_completed or self.completed_step_cancelled or timed_out:
+                    if self.step_completed or self.completed_step_cancelled:
                         self.awaiting_background_tasks = False
                         self.background_wait_deadline = None
                         self.workflow_turn_active = False
                         self.completed_step_cancelled = False
                         self.changed.notify_all()
+                    elif (
+                        self.background_wait_deadline is not None
+                        and time.monotonic() >= self.background_wait_deadline
+                    ):
+                        self.awaiting_background_tasks = False
+                        self.background_wait_deadline = None
+                        self.workflow_turn_active = False
+                        self.completed_step_cancelled = False
+                        self.status_ready = False
+                        self.mcp_ready = False
+                        self.changed.notify_all()
+                        raise RuntimeError(
+                            "Antigravity background task did not wake the workflow turn within "
+                            f"{self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS:.0f}s."
+                        )
                 if (
                     not self.steers
                     and not self.queue
@@ -847,8 +858,10 @@ class AntigravityAgentRuntime(AgentRuntime):
                     if not self.steers:
                         continue
                     prompt_text = sanitize_composer_prompt(self.steers.popleft())
-                    if not self.workflow_turn_active:
+                    if not self.workflow_turn_active or not self.active_turn:
                         self.workflow_turn_active = True
+                        self.awaiting_background_tasks = False
+                        self.background_wait_deadline = None
                         self.awaiting_turn_start = True
                         self.awaiting_start_deadline = (
                             time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
@@ -864,6 +877,9 @@ class AntigravityAgentRuntime(AgentRuntime):
                     async with self.changed:
                         self.failure = f"Failed to steer Antigravity turn: {error}"
                         self.awaiting_turn_start = False
+                        self.awaiting_start_deadline = None
+                        self.awaiting_background_tasks = False
+                        self.background_wait_deadline = None
                         self.workflow_turn_active = False
                         self.changed.notify_all()
                 continue

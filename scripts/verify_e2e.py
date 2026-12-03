@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from importlib.metadata import distribution
 from pathlib import Path
 from typing import ClassVar
@@ -644,6 +645,33 @@ async def verify_agy_post_error_retry_state_machine() -> None:
             )
         )
         await asyncio.wait_for(settle_task, timeout=2.0)
+
+        # Verify an uncompleted background wait that exceeds its deadline raises a turn fault
+        # (marking readiness false for `reconnect()`) rather than silently releasing the turn.
+        runtime.reset_step_completion()
+        runtime.status_ready = True
+        runtime.mcp_ready = True
+        runtime.workflow_turn_active = True
+        await runtime.on_turn_event(
+            JsonPayloadRequest({"hookEventName": "PreInvocation"})  # type: ignore[arg-type]
+        )
+        await runtime.on_turn_event(
+            JsonPayloadRequest(  # type: ignore[arg-type]
+                {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": False}
+            )
+        )
+        runtime.background_wait_deadline = time.monotonic() - 1.0
+        try:
+            await runtime.wait_for_settle()
+        except RuntimeError as exc:
+            if "background task did not wake" not in str(exc):
+                raise AssertionError(f"Unexpected background timeout error: {exc!r}") from exc
+            if runtime.status_ready or runtime.mcp_ready or runtime.workflow_turn_active:
+                raise AssertionError(
+                    "Expired background wait must clear readiness so `reconnect()` restarts the pane."
+                )
+        else:
+            raise AssertionError("Expected expired background wait to raise `RuntimeError`.")
 
 
 async def verify_submit_and_failure_reporting() -> None:
