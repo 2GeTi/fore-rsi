@@ -523,7 +523,7 @@ class ExplorationSubflow:
                 self.retire_pending_direction(
                     cp.item_id, "No decision was submitted before attempts ran out.",
                 )
-                return NoViableDirectionFound(self.current_search_state())
+                return self.next_unconstrained_round()
             approved, feedback = review
             if not approved:
                 assignment = NewExplorationRound(
@@ -633,7 +633,7 @@ class ExplorationSubflow:
                     self.retire_pending_direction(
                         exploration_item_id, "No decision was submitted before attempts ran out.",
                     )
-                    return NoViableDirectionFound(self.current_search_state())
+                    return self.next_unconstrained_round()
                 approved, feedback = review
                 if approved:
                     return exploration_item_id
@@ -643,7 +643,11 @@ class ExplorationSubflow:
                         branch_stop_reason=f"Direction proposal limit ({limit}) reached: {feedback}",
                     )
                     self.rounds_without_progress.pop(group, None)
-                    return NoViableDirectionFound(self.current_search_state())
+                    return (
+                        NoViableDirectionFound(self.current_search_state())
+                        if was_unconstrained
+                        else self.next_unconstrained_round()
+                    )
         except BaseException:
             if explorer.current_exploration_item_id is not None and self.workflow.task.should_stop:
                 self.retire_pending_direction(
@@ -700,7 +704,7 @@ class ExplorationSubflow:
                         exploration_item_id,
                         "Explorer did not submit the implementation for review.",
                     )
-                    return NoViableDirectionFound(self.current_search_state())
+                    return self.next_unconstrained_round()
             if workflow.task.should_stop:
                 return "task_stopped"
             self.record_group_stage(
@@ -717,7 +721,7 @@ class ExplorationSubflow:
                     exploration_item_id,
                     "Checker did not submit the implementation review.",
                 )
-                return NoViableDirectionFound(self.current_search_state())
+                return self.next_unconstrained_round()
             feedback = review["reason"]
             approved = review["result"] == "approve"
             item = exploration_pool.update(
@@ -817,7 +821,7 @@ class ExplorationSubflow:
                 self.finalize_aborted_item(
                     group, exploration_item_id, "Explorer did not submit a conclusion."
                 )
-                return NoViableDirectionFound(self.current_search_state())
+                return self.next_unconstrained_round()
             if self.workflow.task.should_stop:
                 return "task_stopped"
             action, conclusion, publish = decision
@@ -871,7 +875,7 @@ class ExplorationSubflow:
                 self.finalize_aborted_item(
                     group, exploration_item_id, "Checker did not submit the finish review."
                 )
-                return NoViableDirectionFound(self.current_search_state())
+                return self.next_unconstrained_round()
             feedback = review["reason"]
             verdict = "approved" if review["approved"] else "rejected"
             pool.append_record(exploration_item_id, f"\n**Finish {verdict}:** {feedback}\n")
@@ -920,7 +924,7 @@ class ExplorationSubflow:
             self.finalize_aborted_item(
                 group, exploration_item_id, "Checker did not submit the progress review."
             )
-            return NoViableDirectionFound(self.current_search_state())
+            return self.next_unconstrained_round()
         reason = progress["reason"]
         pool = self.workflow.exploration_pool
         if not progress["approved"]:
@@ -1007,7 +1011,7 @@ class ExplorationSubflow:
                 self.finalize_aborted_item(
                     group, BASELINE_ID, "Explorer did not submit a baseline conclusion."
                 )
-                return NoViableDirectionFound(self.current_search_state())
+                return self.next_unconstrained_round()
             if self.workflow.task.should_stop:
                 self.mark_baseline_settled()
                 return "task_stopped"
@@ -1062,7 +1066,7 @@ class ExplorationSubflow:
                 self.finalize_aborted_item(
                     group, BASELINE_ID, "Checker did not submit the baseline finish review."
                 )
-                return NoViableDirectionFound(self.current_search_state())
+                return self.next_unconstrained_round()
             feedback = review["reason"]
             verdict = "approved" if review["approved"] else "rejected"
             pool.append_record(BASELINE_ID, f"\n**Finish {verdict}:** {feedback}\n")
@@ -1100,7 +1104,7 @@ class ExplorationSubflow:
             self.finalize_aborted_item(
                 group, BASELINE_ID, "Checker did not submit the baseline progress review."
             )
-            return NoViableDirectionFound(self.current_search_state())
+            return self.next_unconstrained_round()
         reason = progress["reason"]
         pool = self.workflow.exploration_pool
         if not progress["approved"]:

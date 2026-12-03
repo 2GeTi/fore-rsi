@@ -44,7 +44,7 @@ Workspace strategy:
 
 Submit your proposal in two lightweight steps (no JSON-escaped Markdown):
 1. Write the detailed technical proposal directly as plain Markdown to `{{ record_draft_path }}` with {% block proposal_record_template %}`record` covering parent baseline & bottleneck share, quantitative ceiling/feasibility analysis, concrete mechanism & correctness invariants, and smallest decisive evaluation plan—starting with a fast targeted check and leaving unrelated conditions unmeasured{% endblock %}.
-2. Call `{{ tool }}(name=..., description=..., parent_exploration_ids=[...], code_workspace_path=...)`:
+2. Re-check `{{ overview_report_path }}` so sibling items registered while you drafted are not duplicated, then call `{{ tool }}(name=..., description=..., parent_exploration_ids=[...], code_workspace_path=...)`:
    - `name`: concise technical mechanism title within 28 display cells (`<= 14` Chinese or `<= 28` English characters), avoiding vague slogans (`统一主干合流`, `终极合流`).
    - `description`: 3 short plain-language bullets for `Work progress -> Proposal` stating (1) the bottleneck, (2) the intuitive approach, and (3) how it will be tested—keeping file paths, symbols, and flag dumps in `{{ record_draft_path }}`.
    - `parent_exploration_ids` and `code_workspace_path` (`null` or absolute path).

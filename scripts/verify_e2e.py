@@ -602,6 +602,49 @@ async def verify_agy_post_error_retry_state_machine() -> None:
         runtime.queue.clear()
         await runtime.wait_for_settle()
 
+        # Verify `Stop(fullyIdle=False)` holds the workflow turn open across `idle` status frames
+        # until the background task wakes `PreInvocation` and completes the required step tool.
+        class JsonPayloadRequest:
+            def __init__(self, body: dict[str, object]) -> None:
+                self.body = body
+
+            async def json(self) -> dict[str, object]:
+                return self.body
+
+        runtime.reset_step_completion()
+        runtime.workflow_turn_active = True
+        runtime.awaiting_turn_start = True
+        await runtime.on_turn_event(
+            JsonPayloadRequest({"hookEventName": "PreInvocation"})  # type: ignore[arg-type]
+        )
+        runtime.apply_status_snapshot({"agent_state": "working", "pending_input_count": 0})
+        await runtime.on_turn_event(
+            JsonPayloadRequest(  # type: ignore[arg-type]
+                {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": False}
+            )
+        )
+        runtime.apply_status_snapshot({"agent_state": "idle", "pending_input_count": 0})
+        if not runtime.workflow_turn_active or not runtime.awaiting_background_tasks:
+            raise AssertionError(
+                "Expected `Stop(fullyIdle=False)` with unsubmitted step tools to wait for wakeup."
+            )
+        settle_task = asyncio.create_task(runtime.wait_for_settle())
+        await asyncio.sleep(0.05)
+        if settle_task.done():
+            raise AssertionError("`wait_for_settle()` settled prematurely while background task ran.")
+        await runtime.on_turn_event(
+            JsonPayloadRequest({"hookEventName": "PreInvocation"})  # type: ignore[arg-type]
+        )
+        if runtime.awaiting_background_tasks or not runtime.active_turn:
+            raise AssertionError("`PreInvocation` wakeup did not clear `awaiting_background_tasks`.")
+        runtime.notify_step_completed()
+        await runtime.on_turn_event(
+            JsonPayloadRequest(  # type: ignore[arg-type]
+                {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": False}
+            )
+        )
+        await asyncio.wait_for(settle_task, timeout=2.0)
+
 
 async def verify_submit_and_failure_reporting() -> None:
     """Verify `.md`-draft Explorer/Experimenter submissions, paired-Checker lookup, and `stop_reason`."""
