@@ -51,10 +51,14 @@ from . import (
 )
 from .progress_charts import ChartSessionMeta, render_progress_charts
 
-__all__ = ["write_task_report"]
+__all__ = ["FRONTIER_BRIEF_FILENAME", "write_frontier_brief", "write_task_report"]
 
 REPORT_TEMPLATE = Path(__file__).with_name("templates") / "task_report.md.j2"
 REPORT_ASSETS_DIRECTORY = Path("report_assets")
+FRONTIER_BRIEF_FILENAME = "frontier_brief.md"
+MAX_FRONTIER_MATURE_ITEMS = 16
+MAX_FRONTIER_ACTIVE_ITEMS = 32
+MAX_FRONTIER_RECENT_SETTLED = 12
 
 
 def write_task_report(
@@ -210,6 +214,155 @@ def write_task_report(
                 ):
                     existing.unlink(missing_ok=True)
     return report_path
+
+
+def write_frontier_brief(
+    pool: ExplorationPool,
+    goal: str,
+) -> Path:
+    """Write a bounded O(1)-size `<session>/shared/frontier_brief.md` summary without Matplotlib.
+
+    Gives parallel Explorers and Checkers immediate visibility into canonical baselines, the active
+    `mature` Pareto frontier, live in-flight sibling branches, and the most recent falsified
+    attempts—preventing context-window explosion when `report.md` grows past hundreds or thousands
+    of historical nodes.
+    """
+    directory = pool.directory.parent
+    shared_dir = directory / "shared"
+    shared_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    brief_path = shared_dir / FRONTIER_BRIEF_FILENAME
+
+    items = pool.list()
+    counts = Counter(item.status for item in items)
+    catalog = pool.comparison_catalog()
+    baseline_index, groups = group_measurements(items)
+    comparable = comparable_groups(items, groups)
+    baselines_by_key = {
+        key: comparison_baseline(obs, baseline_index) for key, obs in comparable.items()
+    }
+
+    best_gain_by_id: dict[str, float] = {}
+    headline_by_id: dict[str, list[str]] = {}
+    for key, obs_list in sorted(comparable.items()):
+        condition, metric, unit, _ = key
+        base = baselines_by_key.get(key)
+        for obs in obs_list:
+            if obs.measurement.status != "valid" or obs.measurement.value is None:
+                continue
+            gain = None if obs.exploration_id == BASELINE_ID else improvement_percent(obs.measurement, base)
+            gain_str = f" ({format_improvement_percent(gain)})" if gain is not None else ""
+            headline_by_id.setdefault(obs.exploration_id, []).append(
+                f"{condition}/{metric}={obs.measurement.value} {unit}{gain_str}".strip()
+            )
+            if gain is not None:
+                prev = best_gain_by_id.get(obs.exploration_id)
+                if prev is None or gain > prev:
+                    best_gain_by_id[obs.exploration_id] = gain
+
+    lines: list[str] = [
+        "# Session Frontier Brief",
+        "",
+        f"Goal: {goal.strip()}",
+        (
+            f"Pool summary: {len(items)} total "
+            f"({counts['mature']} mature, "
+            f"{counts['pending_confirmation'] + counts['approved'] + counts['exploring'] + counts['queued_for_experiment'] + counts['experimenting']} active, "
+            f"{counts['retired']} retired, {counts['rejected']} rejected)"
+        ),
+        "",
+    ]
+
+    if catalog:
+        lines.append("## Canonical Comparison Baselines")
+        lines.append("")
+        for entry in catalog:
+            bval = entry.get("baseline_value")
+            bsrc = entry.get("baseline_source")
+            base_note = f"{bval} {entry['unit']} from {bsrc}".strip() if bval is not None else "pending #0"
+            lines.append(
+                f"- `{entry['condition']} / {entry['metric']}` ({entry['unit']}, {entry['direction']} is better): {base_note}"
+            )
+        lines.append("")
+
+    mature_items = [item for item in items if item.status == "mature" and item.exploration_id is not None]
+    if mature_items:
+        baseline_nodes = [item for item in mature_items if item.exploration_id == BASELINE_ID]
+        non_baseline = [item for item in mature_items if item.exploration_id != BASELINE_ID]
+        ranked_mature = sorted(
+            non_baseline,
+            key=lambda it: (
+                best_gain_by_id.get(it.exploration_id or "", float("-inf")),
+                int(it.exploration_id) if (it.exploration_id or "").isdecimal() else -1,
+            ),
+            reverse=True,
+        )[: max(0, MAX_FRONTIER_MATURE_ITEMS - len(baseline_nodes))]
+        selected_mature = [*baseline_nodes, *ranked_mature]
+        lines.append(f"## Mature Frontier (showing {len(selected_mature)} of {len(mature_items)})")
+        lines.append("")
+        for item in selected_mature:
+            eid = item.exploration_id or ""
+            parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or "root"
+            rel_progress = pool.item_directory(eid, item.name).relative_to(directory) / PROGRESS_FILENAME
+            metrics_text = "; ".join(headline_by_id.get(eid, ())[:3]) or (
+                item.experiment_summary or item.analysis_summary or "unmeasured milestone"
+            )
+            lines.append(
+                f"- `#{eid}` {item.name} (parents: {parents}) — {one_line_excerpt(metrics_text, 180)} "
+                f"[{rel_progress.as_posix()}]"
+            )
+        lines.append("")
+
+    active_statuses = {
+        "pending_confirmation",
+        "approved",
+        "exploring",
+        "queued_for_experiment",
+        "experimenting",
+    }
+    active_items = [item for item in items if item.status in active_statuses]
+    if active_items:
+        lines.append("## Live In-Flight Branches")
+        lines.append("")
+        for item in active_items[-MAX_FRONTIER_ACTIVE_ITEMS:]:
+            eid = item.exploration_id or ""
+            parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or "root"
+            owner = item.workgroup_name or "unassigned"
+            lines.append(
+                f"- `#{eid}` {item.name} (`{item.status}`, {owner}, parents: {parents}) — "
+                f"{one_line_excerpt(item.description, 140)}"
+            )
+        lines.append("")
+
+    settled_items = [
+        item for item in items if item.status in ("retired", "rejected") and item.exploration_id is not None
+    ]
+    if settled_items:
+        recent_settled = settled_items[-MAX_FRONTIER_RECENT_SETTLED:]
+        lines.append(
+            f"## Recent Retired / Rejected Attempts (latest {len(recent_settled)} of {len(settled_items)})"
+        )
+        lines.append("")
+        for item in reversed(recent_settled):
+            eid = item.exploration_id or ""
+            parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or "root"
+            note = (
+                item.experiment_summary
+                or item.analysis_summary
+                or item.branch_stop_reason
+                or item.description
+            )
+            lines.append(
+                f"- `#{eid}` {item.name} (`{item.status}`, parents: {parents}) — {one_line_excerpt(note, 160)}"
+            )
+        if len(settled_items) > len(recent_settled):
+            lines.append(
+                f"- ({len(settled_items) - len(recent_settled)} older settled nodes omitted; "
+                "use `query_explorations` or `report.md` to inspect earlier branches.)"
+            )
+        lines.append("")
+
+    write_private_text(brief_path, "\n".join(lines).rstrip() + "\n")
+    return brief_path
 
 
 def render_comparisons(
@@ -552,3 +705,11 @@ def format_knowledge_report_entries(
 def escape_markdown_cell(text: str) -> str:
     """Collapse whitespace and backslash-escape Markdown table/link punctuation in `text`."""
     return re.sub(r"([\\`*_\[\]<>|])", r"\\\1", " ".join(text.split()))
+
+
+def one_line_excerpt(text: str, max_chars: int) -> str:
+    """Collapse multi-line text into a single concise line capped at `max_chars`."""
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= max_chars:
+        return collapsed
+    return collapsed[: max(1, max_chars - 1)].rstrip() + "…"

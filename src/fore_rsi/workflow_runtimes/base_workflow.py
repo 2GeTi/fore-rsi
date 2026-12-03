@@ -6,6 +6,7 @@
 import asyncio
 import json
 import subprocess
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -17,12 +18,14 @@ from loguru import logger
 
 from fore_rsi.agent_runtimes.tool_mcp import ToolMcpHost
 from fore_rsi.agent_runtimes.usage import (
+    MemberUsage,
     SessionUsageSummary,
     TokenUsage,
+    build_session_usage_summary,
     collect_session_usage,
+    collect_single_member_usage,
     read_saved_session_usage,
     save_session_usage,
-    sort_usage_map,
 )
 from fore_rsi.config import AgentConfig, WorkflowConfig
 from fore_rsi.utils.paths import resolve_project_path, write_private_text
@@ -203,6 +206,12 @@ class BaseWorkflow(ABC):
         self.node_usage_loaded = False
         self.by_node_usage: dict[str, TokenUsage] = {}
         self.member_usage_watermarks: dict[str, TokenUsage] = {}
+        self.cached_member_usages: dict[tuple[str, str, str], MemberUsage] = {}
+        self.cached_usage_summary: SessionUsageSummary | None = None
+        self.pending_usage_summary: SessionUsageSummary | None = None
+        self.pending_usage_handle: asyncio.TimerHandle | None = None
+        self.last_usage_written_at: float = 0.0
+        self.last_published_states_entry: tuple[tuple[int, int] | None, str] | None = None
 
     def bind_cache_directory(self, cache_directory: Path) -> None:
         """Bind `self.cache_directory` and `self.shared_cache` to `cache_directory`."""
@@ -220,7 +229,7 @@ class BaseWorkflow(ABC):
         items: Sequence["ExplorationItem"] | None = None,
     ) -> SessionUsageSummary:
         """Collect deduplicated LLM token usage, USD cost, and runtime metrics for this session."""
-        return collect_session_usage(
+        summary = collect_session_usage(
             self.session_directory,
             role_names=self.agent_roles.keys(),
             active_seconds=active_seconds,
@@ -228,6 +237,11 @@ class BaseWorkflow(ABC):
             by_node=self.by_node_usage if self.node_usage_loaded else None,
             member_watermarks=self.member_usage_watermarks if self.node_usage_loaded else None,
         )
+        self.cached_member_usages = {
+            (m.workgroup, m.agent, m.harness): m for m in summary.members
+        }
+        self.cached_usage_summary = summary
+        return summary
 
     def ensure_node_usage_loaded(self) -> None:
         """Seed in-memory per-node usage and member watermarks from saved `runtime/usage.json` once."""
@@ -238,15 +252,14 @@ class BaseWorkflow(ABC):
         if saved is not None:
             self.by_node_usage = dict(saved.by_node)
             self.member_usage_watermarks = dict(saved.member_watermarks)
+            self.cached_member_usages = {
+                (m.workgroup, m.agent, m.harness): m for m in saved.members
+            }
+            self.cached_usage_summary = saved
         if self.resume:
             # Snapshot any pre-existing member transcripts lacking a watermark before the first
             # resumed turn executes, preventing pre-upgrade or pre-crash spend from bleeding onto new nodes.
-            live_baseline = collect_session_usage(
-                self.session_directory,
-                role_names=self.agent_roles.keys(),
-                by_node=self.by_node_usage,
-                member_watermarks=self.member_usage_watermarks,
-            )
+            live_baseline = self.collect_usage()
             for member in live_baseline.members:
                 wm_key = f"{member.workgroup}/{member.agent}/{member.harness}"
                 if wm_key not in self.member_usage_watermarks:
@@ -260,52 +273,103 @@ class BaseWorkflow(ABC):
     ) -> None:
         """Attribute a member's newly consumed tokens/cost since its last turn watermark to `node_ids`.
 
-        Called from `BaseAgent` at the end of every settled or interrupted workflow turn so all
-        harnesses (`pi`, `codex`, `claude`, `agy`) maintain exact, double-count-free per-node
-        accounting in `runtime/usage.json`.
+        Called from `BaseAgent` at the end of every settled or interrupted workflow turn. Reads
+        only the finishing member's transcript(s) in O(1) (`collect_single_member_usage`) and
+        coalesces burst `runtime/usage.json` writes so large agent fleets avoid O(N^2) disk scans.
         """
         from fore_rsi.agent_runtimes import canonical_harness_name
 
         with suppress(OSError, ValueError):
             self.ensure_node_usage_loaded()
+            if self.cached_usage_summary is None and not self.cached_member_usages:
+                self.collect_usage()
             canonical = canonical_harness_name(agent.agent_runtime.agent_config.harness)
             short_harness = {"antigravity": "agy", "claude_code": "claude"}.get(canonical, canonical)
             wg_name = agent.workgroup.workgroup_name
             agent_name = agent.agent_name
-            summary = self.collect_usage()
-            matched = next(
-                (
-                    member
-                    for member in summary.members
-                    if member.workgroup == wg_name
-                    and member.agent == agent_name
-                    and member.harness == short_harness
-                ),
-                None,
+            member_key = (wg_name, agent_name, short_harness)
+
+            live_member = collect_single_member_usage(
+                self.session_directory,
+                workgroup=wg_name,
+                agent=agent_name,
+                harness=short_harness,
+                role_names=self.agent_roles.keys(),
+            )
+            prior_member = self.cached_member_usages.get(member_key)
+            matched = (
+                live_member
+                if live_member is not None
+                and (
+                    prior_member is None
+                    or live_member.usage.total_tokens >= prior_member.usage.total_tokens
+                )
+                else prior_member
             )
             if matched is None:
-                self.on_usage_updated(summary)
+                if self.cached_usage_summary is not None:
+                    self.on_usage_updated(self.cached_usage_summary)
                 return
+
+            self.cached_member_usages[member_key] = matched
             wm_key = f"{matched.workgroup}/{matched.agent}/{matched.harness}"
             previous = self.member_usage_watermarks.get(wm_key, TokenUsage())
             delta = matched.usage.subtract(previous)
             if delta.total_tokens <= 0 and delta.cost_usd <= 0.0:
                 if wm_key not in self.member_usage_watermarks:
                     self.member_usage_watermarks[wm_key] = matched.usage
-                self.on_usage_updated(summary)
+                updated_idle = build_session_usage_summary(
+                    tuple(self.cached_member_usages.values()),
+                    by_node=self.by_node_usage,
+                    member_watermarks=self.member_usage_watermarks,
+                    active_seconds=(
+                        self.cached_usage_summary.active_seconds
+                        if self.cached_usage_summary is not None
+                        else None
+                    ),
+                    experiment_seconds=(
+                        self.cached_usage_summary.experiment_seconds
+                        if self.cached_usage_summary is not None
+                        else 0
+                    ),
+                    experiment_unit_seconds=(
+                        self.cached_usage_summary.experiment_unit_seconds
+                        if self.cached_usage_summary is not None
+                        else 0
+                    ),
+                )
+                self.cached_usage_summary = updated_idle
+                self.on_usage_updated(updated_idle)
                 return
+
             self.member_usage_watermarks[wm_key] = matched.usage
             clean_ids = tuple(dict.fromkeys(nid for nid in node_ids if nid))
             if clean_ids:
                 for node_id, share in zip(clean_ids, delta.split(len(clean_ids))):
                     self.by_node_usage[node_id] = self.by_node_usage.get(node_id, TokenUsage()).add(share)
-            updated = replace(
-                summary,
-                by_node=sort_usage_map(self.by_node_usage),
-                member_watermarks=dict(self.member_usage_watermarks),
+            updated = build_session_usage_summary(
+                tuple(self.cached_member_usages.values()),
+                by_node=self.by_node_usage,
+                member_watermarks=self.member_usage_watermarks,
+                active_seconds=(
+                    self.cached_usage_summary.active_seconds
+                    if self.cached_usage_summary is not None
+                    else None
+                ),
+                experiment_seconds=(
+                    self.cached_usage_summary.experiment_seconds
+                    if self.cached_usage_summary is not None
+                    else 0
+                ),
+                experiment_unit_seconds=(
+                    self.cached_usage_summary.experiment_unit_seconds
+                    if self.cached_usage_summary is not None
+                    else 0
+                ),
             )
+            self.cached_usage_summary = updated
             if not updated.is_empty:
-                save_session_usage(self.session_directory, updated)
+                self.persist_usage_coalesced(updated)
             self.on_usage_updated(updated)
 
     def list_team_members(
@@ -394,17 +458,62 @@ class BaseWorkflow(ABC):
                             if entry.get("state") != "failed":
                                 entry["state"] = "paused"
                             entry["step"] = None
-                    write_private_text(
-                        states_file,
-                        json.dumps({"members": raw_members}, ensure_ascii=False) + "\n",
-                    )
+                    paused_payload = json.dumps({"members": raw_members}, ensure_ascii=False) + "\n"
+                    write_private_text(states_file, paused_payload)
+                    st = states_file.stat()
+                    self.last_published_states_entry = ((st.st_mtime_ns, st.st_size), paused_payload)
+            return
+
+        payload = json.dumps({"members": members}, ensure_ascii=False) + "\n"
+        try:
+            cur_st = states_file.stat()
+            cur_sig: tuple[int, int] | None = (cur_st.st_mtime_ns, cur_st.st_size)
+        except OSError:
+            cur_sig = None
+        if (
+            not paused_all
+            and self.last_published_states_entry is not None
+            and cur_sig is not None
+            and self.last_published_states_entry == (cur_sig, payload)
+        ):
             return
         with suppress(OSError):
             self.runtime_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            write_private_text(
-                states_file,
-                json.dumps({"members": members}, ensure_ascii=False) + "\n",
-            )
+            write_private_text(states_file, payload)
+            new_st = states_file.stat()
+            self.last_published_states_entry = ((new_st.st_mtime_ns, new_st.st_size), payload)
+
+    def persist_usage_coalesced(self, summary: SessionUsageSummary) -> None:
+        """Write `runtime/usage.json` immediately on idle or coalesce rapid multi-agent bursts."""
+        if self.storage_abandoned or summary.is_empty:
+            return
+        self.pending_usage_summary = summary
+        now = time.monotonic()
+        if (now - self.last_usage_written_at) < 0.15:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                if self.pending_usage_handle is None:
+                    self.pending_usage_handle = loop.call_later(
+                        0.15, self.flush_pending_usage
+                    )
+                return
+        self.flush_pending_usage()
+
+    def flush_pending_usage(self) -> None:
+        """Write any pending coalesced `SessionUsageSummary` snapshot to `runtime/usage.json`."""
+        if self.pending_usage_handle is not None:
+            self.pending_usage_handle.cancel()
+            self.pending_usage_handle = None
+        summary = self.pending_usage_summary
+        self.pending_usage_summary = None
+        if summary is None or self.storage_abandoned or summary.is_empty:
+            return
+        with suppress(OSError):
+            save_session_usage(self.session_directory, summary)
+            self.last_usage_written_at = time.monotonic()
 
     def flush_usage(
         self,
@@ -413,11 +522,16 @@ class BaseWorkflow(ABC):
         items: Sequence["ExplorationItem"] | None = None,
     ) -> SessionUsageSummary:
         """Collect session usage and persist `<session>/runtime/usage.json` when non-empty."""
+        if self.pending_usage_handle is not None:
+            self.pending_usage_handle.cancel()
+            self.pending_usage_handle = None
+        self.pending_usage_summary = None
         if self.storage_abandoned:
             return SessionUsageSummary()
         summary = self.collect_usage(active_seconds=active_seconds, items=items)
         if not summary.is_empty:
             save_session_usage(self.session_directory, summary)
+            self.last_usage_written_at = time.monotonic()
         return summary
 
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
@@ -455,6 +569,7 @@ class BaseWorkflow(ABC):
             raise
         finally:
             self.shutting_down = True
+            self.flush_pending_usage()
             final_paused = failed or outcome == WorkflowState.STOPPED or bool(self.stop_reason)
             if final_paused:
                 self.publish_agent_states(paused_all=True)

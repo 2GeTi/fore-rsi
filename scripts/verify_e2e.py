@@ -88,6 +88,7 @@ async def verify_end_to_end(
     await verify_agy_post_error_retry_state_machine()
     await verify_submit_and_failure_reporting()
     await verify_multi_gpu_experimenter_dispatch()
+    verify_scalable_pool_usage_and_reporting()
 
     # Verify custom 2-arg `BaseWorkflow.__init__(self, config, session_directory)` compatibility.
     class LegacyTwoArgWorkflow(BaseWorkflow):
@@ -2218,6 +2219,196 @@ def verify_builtin_workflows_and_prompts() -> None:
                     raise AssertionError(
                         f"{wf.workflow_name} `{write_key}` did not instruct agent to call `record_knowledge_entry`."
                     )
+
+
+def verify_scalable_pool_usage_and_reporting() -> None:
+    """Verify SQLite WAL + RAM cache coherence, multi-transcript usage, chart caching, and frontier briefs."""
+    from fore_rsi.agent_runtimes.usage import (
+        SUPPORTS_ARCHIVED_MEMBER_USAGE,
+        collect_session_usage,
+        collect_single_member_usage,
+        encode_member_stem,
+    )
+    from fore_rsi.reporting import comparison_baseline, group_measurements
+    from fore_rsi.reporting.progress_charts import (
+        CHART_PNG_CACHE,
+        render_progress_charts,
+    )
+    from fore_rsi.reporting.task_report import write_frontier_brief
+    from fore_rsi.utils.paths import write_private_text
+    from fore_rsi.workflow_runtimes import (
+        ExperimentMetricResult,
+        ExplorationItem,
+        ExplorationPool,
+    )
+
+    if not SUPPORTS_ARCHIVED_MEMBER_USAGE:
+        raise AssertionError("Expected `SUPPORTS_ARCHIVED_MEMBER_USAGE = True`.")
+
+    with tempfile.TemporaryDirectory(prefix="frsi-scale-pool-") as tmp:
+        sess = (Path(tmp) / "scale-session").resolve()
+        pool_a = ExplorationPool(sess)
+        with pool_a.connection() as conn:
+            journal = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            if journal != "wal":
+                raise AssertionError(f"Expected SQLite WAL mode on ExplorationPool, got {journal!r}")
+
+        pool_a.add(
+            ExplorationItem(
+                name="Baseline",
+                description="Reference decoding setup",
+                status="mature",
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=1000.0,
+                        evidence="base.json",
+                    )
+                ],
+            ),
+            task_revision_number=1,
+        )
+        # Prime `pool_a` RAM snapshot cache, then mutate via an independent `pool_b` writer.
+        if len(pool_a.list()) != 1:
+            raise AssertionError("Expected 1 item in pool_a.")
+        pool_b = ExplorationPool(sess)
+        for idx in range(1, 18):
+            is_mature = idx in (1, 2)
+            pool_b.add(
+                ExplorationItem(
+                    name=f"Node {idx}",
+                    description=f"Hypothesis {idx} targeting KV paging" if idx % 2 else f"Hypothesis {idx}",
+                    parent_exploration_ids=["0"],
+                    status="mature" if is_mature else "retired",
+                    experiment_summary=f"{1000 + idx * 50} tok/s" if is_mature else "Regressed p99",
+                    measurements=(
+                        [
+                            ExperimentMetricResult(
+                                condition="c16",
+                                metric="throughput",
+                                unit="tok/s",
+                                direction="higher",
+                                status="valid",
+                                value=float(1000 + idx * 100),
+                                evidence="cand.json",
+                            )
+                        ]
+                        if is_mature
+                        else []
+                    ),
+                ),
+                task_revision_number=1,
+            )
+        # `pool_a` must detect `pool_b`'s WAL commits and serve filtered queries coherently.
+        total_kv, kv_page = pool_a.query_items(
+            statuses=["retired"], parent_id="0", query="kv paging", limit=3, offset=1
+        )
+        if len(pool_a.list()) != 18 or total_kv != 8 or len(kv_page) != 3:
+            raise AssertionError(
+                f"Expected coherent WAL snapshot & query_items pagination, got total={total_kv}, page={len(kv_page)}"
+            )
+
+        brief = write_frontier_brief(pool_a, "Maximize c16 throughput.")
+        brief_text = brief.read_text(encoding="utf-8")
+        if (
+            brief != sess / "shared" / "frontier_brief.md"
+            or "`#2` Node 2" not in brief_text
+            or "older settled nodes omitted" not in brief_text
+        ):
+            raise AssertionError(f"Unexpected `frontier_brief.md` content:\n{brief_text}")
+
+        # Verify chart PNG LRU cache hits without corrupting dimensions.
+        items = pool_a.list()
+        base_idx, grouped = group_measurements(items)
+        obs = grouped[("c16", "throughput", "tok/s", "higher")]
+        base_val = comparison_baseline(obs, base_idx)
+        chart_dir = sess / "chart_check"
+        chart_dir.mkdir(parents=True, exist_ok=True)
+        render_progress_charts(
+            chart_dir, "c16-tput", "c16 · throughput (tok/s)", "higher", obs, base_idx, base_val
+        )
+        cache_len_after_first = len(CHART_PNG_CACHE)
+        second_dir = sess / "chart_check_2"
+        second_dir.mkdir(parents=True, exist_ok=True)
+        m_name, s_name = render_progress_charts(
+            second_dir, "c16-tput", "c16 · throughput (tok/s)", "higher", obs, base_idx, base_val
+        )
+        if (
+            cache_len_after_first < 2
+            or (second_dir / m_name).read_bytes() != (chart_dir / m_name).read_bytes()
+            or (second_dir / s_name).read_bytes() != (chart_dir / s_name).read_bytes()
+        ):
+            raise AssertionError("Expected identical cached chart PNGs on repeated render.")
+
+        # Verify multi-transcript monotonic usage across `reset_conversation()` rotations.
+        harnesses = sess / "runtime" / "harnesses"
+        pi_member = harnesses / "pi" / encode_member_stem("checkers", "checker-1")
+        write_private_text(
+            pi_member / "archive-1.jsonl",
+            json.dumps(
+                {
+                    "id": "e1",
+                    "message": {
+                        "role": "assistant",
+                        "model": "gpt-5.4",
+                        "usage": {"input": 2000, "output": 500},
+                    },
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            pi_member / "session.jsonl",
+            json.dumps(
+                {
+                    "id": "e1",
+                    "message": {
+                        "role": "assistant",
+                        "model": "gpt-5.4",
+                        "usage": {"input": 3000, "output": 700},
+                    },
+                }
+            )
+            + "\n",
+        )
+        claude_stem = encode_member_stem("checkers", "checker-2")
+        claude_proj = harnesses / "claude" / "projects" / "agents" / claude_stem
+        for idx, tok_in in enumerate((1500, 2500), start=1):
+            write_private_text(
+                claude_proj / f"00000000-0000-0000-0000-00000000020{idx}.jsonl",
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "id": f"m-{idx}",
+                            "model": "claude-opus-4-6",
+                            "usage": {"input_tokens": tok_in, "output_tokens": 100},
+                        },
+                    }
+                )
+                + "\n",
+            )
+        pi_single = collect_single_member_usage(
+            sess, workgroup="checkers", agent="checker-1", harness="pi"
+        )
+        claude_single = collect_single_member_usage(
+            sess, workgroup="checkers", agent="checker-2", harness="claude"
+        )
+        full_usage = collect_session_usage(sess)
+        if (
+            pi_single is None
+            or pi_single.usage.total_tokens != (2500 + 3700)
+            or claude_single is None
+            or claude_single.usage.total_tokens != (1600 + 2600)
+            or full_usage.total.total_tokens != (6200 + 4200)
+        ):
+            raise AssertionError(
+                f"Expected multi-transcript monotonic usage across resets, got pi={pi_single}, claude={claude_single}, total={full_usage.total}"
+            )
 
 
 def build_e2e_workflow_class() -> type:
