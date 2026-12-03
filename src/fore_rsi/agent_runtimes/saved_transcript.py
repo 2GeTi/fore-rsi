@@ -34,24 +34,6 @@ __all__ = [
 PREVIEW_KEY_PREFIX = "preview"
 
 
-def workgroup_order(workgroup_name: str) -> str:
-    """Return a zero-free numeric sort token ordering `global`, `watchdog`, `experiments`, and `workgroup-N`."""
-    if workgroup_name == WorkflowConfig.GLOBAL_WORKGROUP_NAME:
-        return "0"
-    if workgroup_name == "watchdog":
-        return "1"
-    if workgroup_name == "experiments":
-        return "2"
-    if match := re.fullmatch(r"workgroup-(\d+)", workgroup_name):
-        return str(2 + int(match[1]))
-    return "999999"
-
-
-def preview_pane_key(workgroup_name: str, agent_name: str) -> str:
-    """Return the managed pane key used for a member's read-only standby/archived preview pane."""
-    return f"{PREVIEW_KEY_PREFIX}-{workgroup_name}-{agent_name}"
-
-
 async def mount_saved_member_panes(
     terminal_session_name: str,
     session_directory: Path,
@@ -240,6 +222,24 @@ def render_saved_member_transcript(
         except (OSError, ValueError):
             pass
     return ""
+
+
+def workgroup_order(workgroup_name: str) -> str:
+    """Return a zero-free numeric sort token ordering `global`, `watchdog`, `experiments`, and `workgroup-N`."""
+    if workgroup_name == WorkflowConfig.GLOBAL_WORKGROUP_NAME:
+        return "0"
+    if workgroup_name == "watchdog":
+        return "1"
+    if workgroup_name == "experiments":
+        return "2"
+    if match := re.fullmatch(r"workgroup-(\d+)", workgroup_name):
+        return str(2 + int(match[1]))
+    return "999999"
+
+
+def preview_pane_key(workgroup_name: str, agent_name: str) -> str:
+    """Return the managed pane key used for a member's read-only standby/archived preview pane."""
+    return f"{PREVIEW_KEY_PREFIX}-{workgroup_name}-{agent_name}"
 
 
 def discover_saved_members(session_directory: Path) -> set[tuple[str, str]]:

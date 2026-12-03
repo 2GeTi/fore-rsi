@@ -96,6 +96,11 @@ class CodexAppServer:
 
         Called by `CodexAgentRuntime.start_app_server()`, `is_authenticated()`, and
         `remove_workflow_storage()`.
+
+        Handshake flow:
+            spawn `codex app-server --listen ws://127.0.0.1:0 --ws-auth capability-token`
+                --> read bound port from stderr --> connect Bearer WebSocket --> start `read_messages`
+                --> RPC `initialize` --> notify `initialized` (or `close()` on any startup failure)
         """
         self.process = await asyncio.create_subprocess_exec(
             str(executable),
@@ -163,6 +168,12 @@ class CodexAppServer:
         Called by `CodexAgentRuntime.bind_conversation()` (`bind_active=True`) before attaching the
         TUI pane, and by `CodexAgentRuntime.capture_fork_snapshot()` (`bind_active=False`) when
         forking an immutable server-side snapshot thread without rebinding `self.thread_id`.
+
+        Thread allocation flow:
+            `config/read` --> resolve active model & context/compaction overrides
+                +-- `thread_id` present --> `thread/resume(excludeTurns=True)`
+                +-- `seed_id` present   --> guard uncompressed rollout --> `thread/fork(excludeTurns=True)`
+                +-- fresh member        --> `thread/start(historyMode="paginated")`
         """
         cwd = str(Path.cwd())
         native = (await self.request("config/read", {"cwd": cwd}))["config"]
@@ -407,7 +418,13 @@ class CodexAppServer:
                 self.settled.notify_all()
 
     async def record_event(self, method: str, parameters: dict[str, Any]) -> None:
-        """Correlate `item/started` user messages with `turnId` and settle completed/failed turns."""
+        """Correlate `item/started` user messages with `turnId` and settle completed/failed turns.
+
+        Event correlation flow:
+            `item/started` (`userMessage`)  --> bind `pending_inputs[client_id] = turnId`
+            `item/started` / `completed`    --> track `in_flight_items` & stream activity
+            `turn/completed`                --> pop matching `pending_inputs`, latch error if failed, notify `settled`
+        """
         if parameters.get("threadId") != self.thread_id:
             return
         if method == "item/started":

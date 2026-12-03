@@ -24,7 +24,6 @@ from fore_rsi.agent_runtimes.tool_mcp import (
     create_tool_mcp,
 )
 from fore_rsi.config import AgentConfig, WorkflowConfig
-from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.terminal import (
     PaneLocation,
     ensure_terminal_pane,
@@ -411,14 +410,6 @@ class AgentRuntime(ABC):
     def has_saved_conversation(self) -> bool:
         """Return whether this `(workgroup_name, agent_name)` already owns a persisted conversation."""
         return self.has_saved_member(self.workflow_directory, self.workgroup_name, self.agent_name)
-
-    def has_completed_seed_study(self) -> bool:
-        """Return whether this member's conversation has already completed `study_framework`."""
-        return self.get_agent_file_path(".studied").is_file()
-
-    def mark_seed_study_completed(self) -> None:
-        """Record that this member's conversation completed `study_framework` (or forked from a studied seed)."""
-        write_private_text(self.get_agent_file_path(".studied"), "1\n")
 
     async def is_healthy(self) -> bool:
         """Return whether this member's terminal pane and control transport are still live."""

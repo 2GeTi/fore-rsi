@@ -3,6 +3,8 @@
 
 """Terminal lineage DAG and Watchdog chain canvas with parent-aligned orthogonal routing."""
 
+from __future__ import annotations
+
 import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
@@ -116,73 +118,6 @@ BOX_LINE_GLYPHS: dict[int, str] = {
     LINE_LEFT | LINE_RIGHT | LINE_UP: "┴",
     LINE_LEFT | LINE_RIGHT | LINE_UP | LINE_DOWN: "┼",
 }
-
-
-@dataclass(frozen=True, slots=True)
-class BakedCometBox:
-    """Pre-baked border comet and spinner frames for O(1) per-tick card rendering."""
-
-    width: int
-    height: int
-    static_rows: tuple[Text, ...] = ()
-    half_perimeter: int = 1
-    top_frames: tuple[Text, ...] = ()
-    bottom_frames: tuple[Text, ...] = ()
-    left_sides: tuple[tuple[tuple[str, str], ...], ...] = ()
-    right_sides: tuple[tuple[tuple[str, str], ...], ...] = ()
-    interior_frames: tuple[tuple[Text, ...], ...] = ()
-
-    def frame(self, anim_tick: int | None) -> tuple[Text, ...]:
-        """Return the `height` box lines for `anim_tick` in O(1) without string width calculation."""
-        if anim_tick is None or not self.top_frames:
-            return self.static_rows
-        b_idx = anim_tick % self.half_perimeter
-        s_idx = anim_tick % len(self.interior_frames)
-        rows: list[Text] = [self.top_frames[b_idx]]
-        for left_cell, right_cell, inner in zip(
-            self.left_sides[b_idx],
-            self.right_sides[b_idx],
-            self.interior_frames[s_idx],
-            strict=False,
-        ):
-            rows.append(Text.assemble(left_cell, inner, right_cell))
-        rows.append(self.bottom_frames[b_idx])
-        return tuple(rows)
-
-
-class CanvasSurfaceProxy:
-    """Compatibility helper returning the joined `Text` canvas for headless assertions."""
-
-    def __init__(self, owner: "ExplorationGraph | object") -> None:
-        self.owner = owner
-
-    def render(self) -> Text:
-        rows: list[Text] = getattr(self.owner, "canvas_rows", [])
-        return Text("\n", no_wrap=True).join(rows) if rows else Text(no_wrap=True)
-
-
-@dataclass(slots=True)
-class RenderedCard:
-    """Cached geometry, semantic styles, pre-baked frames, and animation state for one card."""
-
-    node: GraphNode | None
-    x: int
-    y: int
-    height: int
-    selected: bool
-    color: str
-    muted: bool
-    id_prefix: str
-    title: str
-    status_label: str
-    status_glyph: str
-    lineage_tag: str
-    lineage_style: str
-    body_rows: tuple[tuple[str, str], ...]
-    working: bool
-    width: int = BOX_WIDTH
-    baked: BakedCometBox | None = field(default=None, repr=False)
-    painted_tick: int | None = None
 
 
 class ExplorationGraph(ScrollView):
@@ -1079,6 +1014,75 @@ class ExplorationGraph(ScrollView):
 # -----------------------------------------------------------------------------
 # Node card rendering, border-comet animation, parent-aligned layout, and edges
 # -----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class BakedCometBox:
+    """Pre-baked border comet and spinner frames for O(1) per-tick card rendering."""
+
+    width: int
+    height: int
+    static_rows: tuple[Text, ...] = ()
+    half_perimeter: int = 1
+    top_frames: tuple[Text, ...] = ()
+    bottom_frames: tuple[Text, ...] = ()
+    left_sides: tuple[tuple[tuple[str, str], ...], ...] = ()
+    right_sides: tuple[tuple[tuple[str, str], ...], ...] = ()
+    interior_frames: tuple[tuple[Text, ...], ...] = ()
+
+    def frame(self, anim_tick: int | None) -> tuple[Text, ...]:
+        """Return the `height` box lines for `anim_tick` in O(1) without string width calculation."""
+        if anim_tick is None or not self.top_frames:
+            return self.static_rows
+        b_idx = anim_tick % self.half_perimeter
+        s_idx = anim_tick % len(self.interior_frames)
+        rows: list[Text] = [self.top_frames[b_idx]]
+        for left_cell, right_cell, inner in zip(
+            self.left_sides[b_idx],
+            self.right_sides[b_idx],
+            self.interior_frames[s_idx],
+            strict=False,
+        ):
+            rows.append(Text.assemble(left_cell, inner, right_cell))
+        rows.append(self.bottom_frames[b_idx])
+        return tuple(rows)
+
+
+@dataclass(slots=True)
+class RenderedCard:
+    """Cached geometry, semantic styles, pre-baked frames, and animation state for one card."""
+
+    node: GraphNode | None
+    x: int
+    y: int
+    height: int
+    selected: bool
+    color: str
+    muted: bool
+    id_prefix: str
+    title: str
+    status_label: str
+    status_glyph: str
+    lineage_tag: str
+    lineage_style: str
+    body_rows: tuple[tuple[str, str], ...]
+    working: bool
+    width: int = BOX_WIDTH
+    baked: BakedCometBox | None = field(default=None, repr=False)
+    painted_tick: int | None = None
+
+
+class CanvasSurfaceProxy:
+    """Compatibility helper returning the joined `Text` canvas for headless assertions."""
+
+    def __init__(self, owner: ExplorationGraph | object) -> None:
+        """Bind `owner` so `.render()` exposes its current `canvas_rows` as a single `Text`."""
+        self.owner = owner
+
+    def render(self) -> Text:
+        """Join `owner.canvas_rows` with newlines without soft-wrapping."""
+        rows: list[Text] = getattr(self.owner, "canvas_rows", [])
+        return Text("\n", no_wrap=True).join(rows) if rows else Text(no_wrap=True)
 
 
 def nodes_equal(left: GraphNode | None, right: GraphNode | None) -> bool:

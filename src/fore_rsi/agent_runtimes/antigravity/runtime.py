@@ -468,7 +468,16 @@ class AntigravityAgentRuntime(AgentRuntime):
         return environment
 
     async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:
-        """Wait for `agy` `idle` readiness and warm up its workspace MCP server via `/mcp`."""
+        """Wait for `agy` `idle` readiness and warm up its workspace MCP server via `/mcp`.
+
+        Called by `BaseRuntime.start()` and `reconnect()` before `send_message()` accepts prompts.
+
+        Readiness flow:
+            poll `status_file` / `/status` until `agent_state == "idle"`
+                --> `has_listed_tools`?
+                    +-- Yes --> mark `mcp_ready`
+                    +-- No  --> submit `/mcp` (`--require-idle`) --> wait `tools/list` --> `esc` --> `mcp_ready`
+        """
         status_deadline = (
             None
             if self.is_entry_pane
@@ -637,7 +646,14 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.changed.notify_all()
 
     async def wait_for_settle(self) -> None:
-        """Wait until all queued/steered workflow prompts have started and settled cleanly."""
+        """Wait until all queued/steered workflow prompts have started and settled cleanly.
+
+        Settle state machine:
+            `failure` or `closed`                      --> raise `RuntimeError`
+            `awaiting_background_tasks` & `step_completed` --> clear wait & `workflow_turn_active`
+            `awaiting_background_tasks` >= 1800s       --> clear readiness & raise timeout `RuntimeError`
+            queues empty & `!workflow_turn_active` & `!active_turn` & `idle` --> return
+        """
         while True:
             self.sync_status_from_disk()
             async with self.changed:
@@ -726,19 +742,36 @@ class AntigravityAgentRuntime(AgentRuntime):
                     pass
 
     def has_active_foreground_work(self) -> bool:
-        """Return whether native `agy` is currently executing a foreground tool call."""
-        return self.agent_state == "tool_use"
+        """Return whether native `agy` is running an active invocation or foreground tool call."""
+        self.sync_status_from_disk()
+        return (
+            self.active_turn
+            or self.pending_input_count > 0
+            or self.agent_state in {"working", "tool_use", "reviewing"}
+        )
 
     async def interrupt_completed_turn(self) -> None:
-        """Send `esc` to settle an idle lingering post-submission `agy` turn in place."""
+        """Settle a completed `agy` turn once native execution is idle without cancelling active work."""
+        self.sync_status_from_disk()
         async with self.changed:
             if (
                 self.terminal_id is None
                 or not self.workflow_turn_active
                 or self.awaiting_turn_start
                 or self.steers
-                or self.agent_state == "tool_use"
+                or self.active_turn
+                or self.pending_input_count > 0
+                or self.agent_state in {"working", "tool_use", "reviewing"}
             ):
+                return
+            if self.agent_state in SETTLED_COMPOSER_STATES:
+                self.awaiting_background_tasks = False
+                self.background_wait_deadline = None
+                self.background_wait_started_wall = 0.0
+                self.background_wait_started_mono = 0.0
+                self.workflow_turn_active = False
+                self.completed_step_cancelled = False
+                self.changed.notify_all()
                 return
             self.completed_step_cancelled = True
             target = self.terminal_id
@@ -930,7 +963,14 @@ class AntigravityAgentRuntime(AgentRuntime):
     # -------------------------------------------------------------------------
 
     async def dispatch_prompts(self) -> None:
-        """Deliver queued and mid-turn steering prompts to native `agy` via `fore-rsi-terminal`."""
+        """Deliver queued and mid-turn steering prompts to native `agy` via `fore-rsi-terminal`.
+
+        Dispatch loop:
+            wait for `status_ready` & `mcp_ready` & (`steers` or idle `queue`)
+                +-- `in_turn_steer` --> `agent prompt <target> <steer>` mid-turn
+                +-- operator draft in composer --> sleep 0.4s & re-check without clobbering
+                +-- idle `queue` --> arm `workflow_turn_active` & `awaiting_turn_start` --> `agent prompt`
+        """
         while not self.closed:
             async with self.changed:
                 await self.changed.wait_for(
@@ -1211,7 +1251,16 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.workflow_turn_active = False
 
     async def on_turn_event(self, request: Request) -> Response:
-        """Process `PreInvocation`, `PreToolUse`, and `Stop` hook payloads (`POST /turn`)."""
+        """Process `PreInvocation`, `PreToolUse`, and `Stop` hook payloads (`POST /turn`).
+
+        Hook event transitions:
+            `PreInvocation` --> `active_turn = True`, clear `awaiting_turn_start` & `awaiting_background_tasks`
+            `PreToolUse`    --> deny interactive question tools during unattended turns, allow all else
+            `Stop`          --> `active_turn = False`
+                                +-- rejected reason --> latch `self.failure` & clear `workflow_turn_active`
+                                +-- `!fullyIdle` & `!step_completed` --> arm `awaiting_background_tasks`
+                                +-- settled / `step_completed` --> `workflow_turn_active = False`
+        """
         payload = await request.json()
         if not isinstance(payload, dict):
             return JSONResponse({})

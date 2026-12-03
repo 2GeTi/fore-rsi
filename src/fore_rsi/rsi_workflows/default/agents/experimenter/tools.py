@@ -11,6 +11,7 @@ reminders live in `ExperimentSubflow`.
 
 from typing import TYPE_CHECKING, Literal
 
+from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import PositiveInt
 
@@ -99,11 +100,14 @@ async def track_experiment(
     without starvation before re-dispatching.
 
     Keep `note` a concise single-line summary of host, `CUDA_VISIBLE_DEVICES`/devices, ports, and
-    log identifiers so peer Experimenters see your live physical placement at a glance.
+    log identifiers so peer Experimenters see your live physical placement at a glance. May also
+    be called during reactive background-task wakeups between scheduled check turns.
     """
-    experimenter.require_tool_submission(track_experiment.__name__, allow_multiple=True)
+    in_step = experimenter.active_step_calls is not None
+    if in_step:
+        experimenter.require_tool_submission(track_experiment.__name__, allow_multiple=True)
     try:
-        return experimenter.workflow.experiments.track_member_experiment(
+        result = experimenter.workflow.experiments.track_member_experiment(
             experimenter,
             exploration_id,
             state,
@@ -117,6 +121,14 @@ async def track_experiment(
         )
     except ValueError as error:
         raise ToolError(str(error)) from error
+    if not in_step:
+        logger.info(
+            "{} tracked experiment {} out of step (state={})",
+            experimenter.get_full_name(),
+            exploration_id,
+            state,
+        )
+    return result
 
 
 async def list_experiments(*, experimenter: "ExperimenterAgent") -> dict[str, object]:
@@ -134,11 +146,20 @@ async def submit_experiment_report(
     `resources_released`, `measurements`) to `<item>/experiment_report.json` before calling.
     When `resources_released` is `true`, the units leased for `exploration_id` return automatically
     to the shared free pool. Pass `exploration_id` explicitly whenever multiple experiments are
-    assigned to you; it may be omitted only when you hold a single unsettled experiment.
+    assigned to you; it may be omitted only when you hold a single unsettled experiment. May also
+    be called immediately on reactive background-task completion without waiting for a check poll.
     """
-    experimenter.require_tool_submission(submit_experiment_report.__name__, allow_multiple=True)
+    in_step = experimenter.active_step_calls is not None
+    if in_step:
+        experimenter.require_tool_submission(submit_experiment_report.__name__, allow_multiple=True)
     try:
         item_id = experimenter.workflow.experiments.record_member_report(experimenter, exploration_id)
     except (OSError, ValueError) as error:
         raise ToolError(str(error)) from error
+    if not in_step:
+        logger.info(
+            "{} submitted experiment report for item {} out of step",
+            experimenter.get_full_name(),
+            item_id,
+        )
     return {"exploration_id": item_id}

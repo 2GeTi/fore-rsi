@@ -12,6 +12,12 @@ from typing import cast
 
 from fore_rsi.utils.process import BACKGROUND_PROCESS_FLAGS
 
+__all__ = [
+    "check_auth_method",
+    "extract_user_request",
+    "format_tool_label",
+]
+
 USER_REQUEST_OPEN = "<USER_REQUEST>"
 USER_REQUEST_CLOSE = "</USER_REQUEST>"
 MCP_TOOL_PREFIX_PATTERN = re.compile(
@@ -29,6 +35,10 @@ async def check_auth_method(
 
     Called by `AntigravityAgentRuntime.ensure_authenticated()` and `can_open_standby()` for
     `AGY_ADC_AUTH=true` (`agent-platform`) and `GEMINI_API_KEY` (`gemini-api-key`) modes.
+
+    Auth probe flow:
+        strip `ANTIGRAVITY_*` env --> spawn `agy acp --stdio --process-per-session`
+            --> `connection.initialize` --> `connection.authenticate(method_id)` --> True | False
     """
     from acp import PROTOCOL_VERSION, Client, RequestError, schema, spawn_agent_process
 
@@ -64,13 +74,6 @@ async def check_auth_method(
         return False
 
 
-class AuthProbeClient:
-    """No-op ACP `Client` receiver used strictly during `check_auth_method` handshakes."""
-
-    async def session_update(self, *_args: object, **_kwargs: object) -> None:
-        """Ignore telemetry notifications during auth probes."""
-
-
 def extract_user_request(content: str) -> str:
     """Extract the inner prompt from `<USER_REQUEST>...</USER_REQUEST>`, or strip `content`."""
     start = content.find(USER_REQUEST_OPEN)
@@ -95,3 +98,10 @@ def format_tool_label(raw_name: str, *, mcp_server_name: str | None = None) -> s
             if cleaned.startswith(prefix):
                 return cleaned.removeprefix(prefix)
     return MCP_TOOL_PREFIX_PATTERN.sub("", cleaned)
+
+
+class AuthProbeClient:
+    """No-op ACP `Client` receiver used strictly during `check_auth_method` handshakes."""
+
+    async def session_update(self, *_args: object, **_kwargs: object) -> None:
+        """Ignore telemetry notifications during auth probes."""

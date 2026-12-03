@@ -29,6 +29,7 @@ from typing import Literal
 from mcp.server.mcpserver.exceptions import ToolError
 
 from fore_rsi.utils.paths import write_private_text
+from fore_rsi.utils.text import contains_cjk
 from fore_rsi.workflow_runtimes.types import RequiredText
 
 __all__ = [
@@ -804,8 +805,3 @@ def is_unfilled_placeholder(text: str) -> bool:
 def compact_char_count(text: str) -> int:
     """Count non-whitespace characters in `text`."""
     return len("".join(text.split()))
-
-
-def contains_cjk(text: str) -> bool:
-    """Return whether `text` contains any CJK Unified Ideograph characters."""
-    return any("\u4e00" <= char <= "\u9fff" for char in text)

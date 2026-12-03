@@ -113,7 +113,6 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                     workflow.shutting_down = True
                 raise
             watchdog = group.member(WatchdogAgent)
-            watchdog.needs_seed_study = False
             if workflow.checkpoint.watchdog is not None:
                 watchdog.review_number = max(
                     watchdog.review_number, workflow.checkpoint.watchdog[2]

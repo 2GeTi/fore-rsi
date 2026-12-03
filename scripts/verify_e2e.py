@@ -750,6 +750,30 @@ async def verify_agy_post_error_retry_state_machine() -> None:
         else:
             raise AssertionError("Expected expired background wait to raise `RuntimeError`.")
 
+        # Verify `has_active_foreground_work()` & `interrupt_completed_turn()` never send `esc`
+        # during an active `"working"` post-submission invocation, and settle in memory once `idle`.
+        runtime.reset_step_completion()
+        runtime.status_ready = True
+        runtime.mcp_ready = True
+        runtime.terminal_id = "term-test-1"
+        runtime.workflow_turn_active = True
+        await runtime.on_turn_event(
+            JsonPayloadRequest({"hookEventName": "PreInvocation"})  # type: ignore[arg-type]
+        )
+        runtime.apply_status_snapshot({"agent_state": "working", "pending_input_count": 0})
+        runtime.notify_step_completed()
+        if not runtime.has_active_foreground_work():
+            raise AssertionError("Expected `has_active_foreground_work()` during active `working` turn.")
+        await runtime.interrupt_completed_turn()
+        if runtime.completed_step_cancelled or not runtime.workflow_turn_active:
+            raise AssertionError("`interrupt_completed_turn()` cancelled an active `working` turn.")
+        runtime.active_turn = False
+        runtime.pre_invocation_seen = False
+        runtime.agent_state = "idle"
+        await runtime.interrupt_completed_turn()
+        if runtime.workflow_turn_active or runtime.completed_step_cancelled:
+            raise AssertionError("`interrupt_completed_turn()` did not settle idle completed turn in memory.")
+
         # Verify `remove_workflow_storage` cleans `.db`/`.db-wal`/`.pb`, `brain/<uuid>`,
         # `member-*.seed-id`, `checkpoint.json` `retired_records`, `conversation_summaries.db`,
         # and `mcp/frsi_*` while leaving unrelated conversations untouched.
@@ -1552,6 +1576,49 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                 f"Expected 3-GPU item #5 + 1-GPU item #2 to saturate all 4 GPUs, got leases={team.experiment_leases}"
             )
 
+        # Out-of-band reactive background wakeup (`active_step_calls is None`) must allow both
+        # `track_experiment` and `submit_experiment_report`, and skip redundant `check_experiments` polls.
+        from fore_rsi.rsi_workflows.default.agents.experimenter.tools import (
+            submit_experiment_report,
+            track_experiment,
+        )
+
+        if exp2.active_step_calls is not None:
+            raise AssertionError("Expected `exp2.active_step_calls` to be `None` between steps.")
+        tracked_oob = await track_experiment(
+            exploration_id="2",
+            state="running",
+            note="Reactive background check on gpu1",
+            check_after_seconds=300.0,
+            experimenter=exp2,
+        )
+        if tracked_oob.get("state") != "running" or await exp2.check_experiments(("2",)) is not None:
+            raise AssertionError("Out-of-step `track_experiment` or `check_experiments` skip failed.")
+        item2_dir = wf.exploration_pool.item_directory("2", "Cand-2")
+        write_private_text(item2_dir / "experiment_report.md", "Reactive wakeup finished item 2.\n")
+        write_private_text(
+            item2_dir / "experiment_report.json",
+            json.dumps(
+                {
+                    "exploration_id": "2",
+                    "experiment_commands": ["bash run_wrapper.sh"],
+                    "estimated_seconds": 120,
+                    "experiment_summary": "Completed via reactive wakeup",
+                    "resources_released": True,
+                    "measurements": [],
+                }
+            )
+            + "\n",
+        )
+        submitted_oob = await submit_experiment_report(exploration_id="2", experimenter=exp2)
+        if (
+            submitted_oob != {"exploration_id": "2"}
+            or "2" in team.running_experiments
+            or team.free_units() != ("gpu1",)
+            or await exp2.check_experiments(("2",)) is not None
+        ):
+            raise AssertionError("Out-of-step `submit_experiment_report` did not release gpu1 cleanly.")
+
 
 def verify_builtin_workflows_and_prompts() -> None:
     """Verify packaged `default` and `inference` workflows, knowledge base, and `StrictUndefined` prompts."""
@@ -2157,7 +2224,7 @@ def build_e2e_workflow_class() -> type:
             async with self.agent_scheduler.role_quota_update(roles):
                 pass
 
-            # Verify cross-harness saved-member recency ordering, legacy `.studied` migration, and checkpoint scan.
+            # Verify cross-harness saved-member recency ordering, legacy snapshot migration, and checkpoint scan.
             claude_rt = get_agent_runtime_class("claude")
             agy_rt = get_agent_runtime_class("antigravity")
             claude_session = claude_rt.member_file_path(
@@ -2198,20 +2265,12 @@ def build_e2e_workflow_class() -> type:
                 '"exploration_groups": [{"workgroup_name": "workgroup-2", "explorer_name": "explorer-2", "checker_name": "checker-2"}]}\n',
             )
             scanned = load_checkpoint(self.session_directory, "claude")
-            studied_marker = claude_rt.member_file_path(
-                self.session_directory, "workgroup-2", "explorer-2", ".studied"
-            )
-            checker_studied_marker = agy_rt.member_file_path(
-                self.session_directory, "workgroup-2", "checker-2", ".studied"
-            )
             if (
                 scanned.workgroup_sequence < 2
                 or scanned.agent_name_counters.get("explorer") != 2
                 or scanned.agent_name_counters.get("checker") != 2
                 or scanned.watchdog != ("watchdog", "watchdog-3", 0)
                 or scanned.explorer_fork_snapshots != {"claude": "snap-legacy"}
-                or not studied_marker.is_file()
-                or not checker_studied_marker.is_file()
             ):
                 raise AssertionError(f"Multi-harness checkpoint scan/migration failed: {scanned}")
 

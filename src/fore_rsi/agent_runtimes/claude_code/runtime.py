@@ -487,6 +487,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         a newly attached stream, holds ordinary `"queue"` messages until `self.active_turn is None`
         (so manual foreground turns finish uninterrupted), and calls `disconnect(stream_token)` on
         exit.
+
+        Stream delivery flow:
+            `GET /inputs` --> bind `stream_token` (409 if already attached)
+                --> wait for `!awaiting_start` & (`complete_step_requested` | `steers` | idle `queue`)
+                --> emit NDJSON `{mode, text}` --> on EOF/cancel: `disconnect(stream_token)`
         """
         if self.active_input_stream is not None:
             return Response(status_code=409)
