@@ -23,10 +23,6 @@ ForeRSI 的自动化测试、持续集成（CI）与持续交付（CD）坚持�
 uv run --no-sync python scripts/verify_e2e.py
 ```
 
-若要在同一终端工作区内验证原生 Codex 的启动、空会话持久化、快照分叉与恢复，可添加
-`--codex /absolute/path/to/codex`（Windows 上可使用 `codex.exe` 或 `codex.cmd`）。该可选检查使用隔离的 Codex
-目录、状态数据库和仅指向本机回环地址的模型提供方，不提交模型对话轮次。
-
 脚本在导入 `fore_rsi` 前自动重入短路径临时沙盒（隔离 `HOME`、`XDG_*`、`APPDATA`、`LOCALAPPDATA`），不触碰宿主机已有会话与索引，随后一次跑完四步完整闭环：
 
 1. CLI 与包元数据校验：核对 `fore-rsi --version`、冲突参数退出状态码（`2`）、`DefaultWorkflow` 加载，以及全部 `AGENT_ENTRY_POINTS` 运行时适配类导入。
