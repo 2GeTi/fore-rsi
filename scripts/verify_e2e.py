@@ -836,6 +836,149 @@ async def verify_submit_and_failure_reporting() -> None:
             or "Baseline c16 anchored at 1000 tok/s." not in record_body
         ):
             raise AssertionError(f"Expected `.md` draft flow to persist cleanly on #0, got {concluded}")
+        wf.exploration_pool.update("0", status="mature")
+
+        # Verify unmeasured multi-stage `advance_experiment` progression on a single candidate node.
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        assert wf.task.current_task is not None
+        ex_agent.current_exploration_item_id = None
+        write_private_text(record_draft_path, "## Proposal\n\nTwo-stage scheduler architecture.")
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="select_direction", tools=frozenset({"submit_exploration_item"})),
+            attempt_number=1,
+        )
+        cand = await submit_exploration_item(
+            name="Staged Scheduler",
+            description="- Bottleneck: dispatch\n- Idea: two-stage refactor\n- Test: slice then full",
+            parent_exploration_ids=["0"],
+            code_workspace_path=None,
+            explorer=ex_agent,
+        )
+        cand_id = cand["exploration_id"]
+        cand_ws = Path(cand["code_workspace_path"])
+        cand_ws.mkdir(parents=True, exist_ok=True)
+        (cand_ws / "scheduler.py").write_text("STAGE = 1\n", encoding="utf-8")
+        wf.exploration_pool.update(cand_id, status="exploring")
+        ex_agent.current_exploration_item_id = cand_id
+        write_private_text(record_draft_path, "Completed Stage 1 scaffold; syntax & unit checks green.")
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="exploration", tools=frozenset({"submit_exploration_update"})),
+            attempt_number=1,
+        )
+        await submit_exploration_update(
+            exploration_id=cand_id,
+            has_experiment=False,
+            explorer=ex_agent,
+        )
+        rendered_conclude = wf.render_role_prompt(
+            "explorer/conclude_exploration.j2",
+            {
+                "task_file": wf.task.current_task.revision_file_path,
+                "feedback": None,
+                "exploration_item": wf.exploration_pool.get(cand_id),
+                "exploration_record_path": wf.exploration_pool.exploration_record_path(
+                    cand_id, name="Staged Scheduler"
+                ),
+                "comparison_catalog": wf.exploration_pool.comparison_catalog(),
+                "record_draft_path": record_draft_path,
+                "tool": "submit_next_action",
+            },
+        )
+        if '"advance_experiment"' not in rendered_conclude or '"retry_experiment"' in rendered_conclude:
+            raise AssertionError("Expected unmeasured conclude prompt to expose `advance_experiment` only.")
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        try:
+            await submit_next_action(
+                exploration_id=cand_id,
+                action="retry_experiment",
+                analysis_summary="Should reject retry without report.",
+                adopted_conditions=[],
+                publish=False,
+                explorer=ex_agent,
+            )
+            raise AssertionError("Expected `retry_experiment` without report to raise ToolError.")
+        except ToolError:
+            pass
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        await submit_next_action(
+            exploration_id=cand_id,
+            action="advance_experiment",
+            analysis_summary="Stage 1 scaffold ready; advance to Stage 2 benchmark.",
+            adopted_conditions=[],
+            publish=False,
+            explorer=ex_agent,
+        )
+        advanced = wf.exploration_pool.advance_experiment_stage(cand_id)
+        rendered_stage2_explore = wf.render_role_prompt(
+            "explorer/exploration.j2",
+            {
+                "task_file": wf.task.current_task.revision_file_path,
+                "feedback": None,
+                "exploration_item": advanced,
+                "exploration_record_path": wf.exploration_pool.exploration_record_path(
+                    cand_id, name="Staged Scheduler"
+                ),
+                "ancestor_ids": ["0"],
+                "shared_cache": wf.shared_cache,
+                "comparison_catalog": wf.exploration_pool.comparison_catalog(),
+                "record_draft_path": record_draft_path,
+                "spec_draft_path": spec_draft_path,
+                "tool": "submit_exploration_update",
+            },
+        )
+        if (
+            "Continue iteration on this node after 1 stage(s)" not in rendered_stage2_explore
+            or "Checker requested changes" in rendered_stage2_explore
+        ):
+            raise AssertionError("Expected Stage 2 `exploration.j2` to render stage-continuation guidance.")
+        ex_agent.current_exploration_item_id = "0"
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        try:
+            await submit_next_action(
+                exploration_id="0",
+                action="advance_experiment",
+                analysis_summary="Baseline #0 must reject advance_experiment.",
+                adopted_conditions=[],
+                publish=False,
+                explorer=ex_agent,
+            )
+            raise AssertionError("Expected baseline #0 to reject `advance_experiment`.")
+        except ToolError:
+            pass
+        ex_agent.current_exploration_item_id = cand_id
+        write_private_text(record_draft_path, "Stage 2 wired into hot path.")
+        write_private_text(spec_draft_path, "Run 30s c16 reference slice.")
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="exploration", tools=frozenset({"submit_exploration_update"})),
+            attempt_number=1,
+        )
+        await submit_exploration_update(
+            exploration_id=cand_id,
+            has_experiment=True,
+            explorer=ex_agent,
+        )
+        cand_record = wf.exploration_pool.exploration_record_path(
+            cand_id, name="Staged Scheduler"
+        ).read_text(encoding="utf-8")
+        if (
+            advanced.prior_stage_durations != [0]
+            or advanced.status != "exploring"
+            or "**Archived stage 1 (unmeasured milestone) summary:** Stage 1 scaffold ready"
+            not in cand_record
+            or "## Stage 2 submission" not in cand_record
+        ):
+            raise AssertionError(f"Unexpected unmeasured multi-stage progression state: {advanced}")
+        wf.exploration_pool.update(cand_id, status="retired")
         ex_agent.last_unexpected_tool_error = "submit_exploration_item: AttributeError: boom"
         failure_desc = wf.describe_unhandled_failure(
             ExceptionGroup("subflows", [RuntimeError("explorer-1 did not register the baseline")])

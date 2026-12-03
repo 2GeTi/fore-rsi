@@ -107,10 +107,14 @@ async def submit_exploration_check(
 ) -> dict[str, bool]:
     """Review the completed work and the Explorer's decision to request or omit a measurement.
 
-    Use approve when the work meets the proposal and the evidence supports running the next step.
-    Approval dispatches the submitted experiment_spec, if any; otherwise the item goes straight to its conclusion.
+    Use approve when the work advances the proposal—whether running an experiment_spec, completing an
+    unmeasured architectural/refactoring milestone, or iterating across multi-stage engineering on the
+    same node. Approval dispatches the submitted experiment_spec, if any; otherwise the item goes to
+    conclusion (from which it can finalize or advance to another stage via advance_experiment).
     Use continue_exploration for a fixable implementation or pre-flight gap on this step, naming the change needed in reason.
-    Use conclude_item to stop further in-node `explore -> experiment` looping when additional runs on this same node are repetitive, stalled, or unjustified—sending the item directly to finalization so the workgroup can conclude this node from existing evidence and move on.
+    Use conclude_item strictly to break a genuine dead loop when repeated attempts spin on an already-falsified
+    mechanism, blind-tune noise without causal basis, or repeat an unfixable blocker—sending the item directly
+    to finalization so the workgroup can conclude from existing evidence and move on.
     Use retire_workgroup when no further work by this workgroup is justified at all. Its reason becomes
     the item's conclusion in the task report; set made_progress if the item delivered something new,
     and optionally confirm a declared whole-task stop condition via task_stop.
@@ -137,11 +141,14 @@ async def submit_progress_check(
 
     Set `approved=False` (`made_progress=False`) if the Explorer is abandoning or closing this node
     prematurely—for example finalizing baseline `#0` over a fixable launch/memory/cache configuration
-    issue without establishing a runnable baseline, or closing a promising candidate before running
-    a clearly warranted in-node fix or validation stage—and explain what to iterate in `reason`.
-    When `approved=True`, cite a usable implementation, new evidence, or an eliminated hypothesis for
-    `made_progress=True` (or `False` if it merely repeats earlier work), and include `task_stop` only
-    when `valid` evidence meets an exact whole-task stop condition.
+    issue without establishing a runnable baseline, or dropping a sound prototype after a fixable
+    implementation defect or secondary bottleneck that warrants in-node continuation—and explain what
+    to iterate in `reason`.
+    When `approved=True`, set `made_progress=True` for a verified `mature` implementation (including a
+    clean zero-metric-delta architectural foundation or structural refactor ready for child branches),
+    new diagnostic evidence, or a rigorously attributed negative bound; set `made_progress=False` when
+    repeating earlier work without new insight, and include `task_stop` only when `valid` evidence meets
+    an exact whole-task stop condition.
     """
     checker.require_tool_submission(submit_progress_check.__name__)
     if not approved and task_stop is not None:
