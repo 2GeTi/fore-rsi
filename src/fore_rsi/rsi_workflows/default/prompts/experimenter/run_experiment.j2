@@ -10,7 +10,7 @@ Measure item {{ exploration_item.exploration_id }} ({{ exploration_item.name }})
 {% endif %}
 
 Task: `{{ task_file }}`
-Session overview: `{{ overview_report_path }}` | Message space: `{{ shared_directory }}` | Pool records: `{{ pool_directory }}`
+Session overview: `{{ overview_report_path }}` | Target profile: `{{ target_profile_path }}` | Message space: `{{ shared_directory }}` | Pool records: `{{ pool_directory }}`
 Shared experiment runbook: `{{ runbook_path }}` | Shared cache: `{{ shared_cache.root.resolve() }}`
 {% block extra_run_context %}{% endblock %}{% if knowledge_base.active_session_index_path("knowledge") %}Session domain knowledge: `{{ knowledge_base.active_session_index_path("knowledge") }}`
 {% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}Session meta-knowledge: `{{ knowledge_base.active_session_index_path("meta-knowledge") }}`
@@ -27,7 +27,7 @@ Assigned batch ({{ batch_assignments | length }} items — settle EVERY item in 
 
 ### Item {{ entry.exploration_item.exploration_id }} ({{ entry.exploration_item.name }})
 - Workspace: `{{ entry.exploration_item.code_workspace_path }}` | Artifacts: `{{ entry.artifacts_directory }}`
-- Record: `{{ entry.exploration_record_path }}` | Report path: `{{ entry.report_path }}`
+- Record: `{{ entry.exploration_record_path }}` | Report Markdown: `{{ entry.report_markdown_path }}` | Report JSON: `{{ entry.report_path }}`
 - Direct parents: {{ entry.exploration_item.parent_exploration_ids | tojson }} | Ancestors: {{ entry.ancestor_ids | tojson }}
 {% if entry.exploration_item.prior_stage_durations %}- Prior stage durations (s): {{ entry.exploration_item.prior_stage_durations | tojson }}
 {% endif %}- Required units: {{ entry.exploration_item.required_units }} | Leased units: {{ entry.leased_units | tojson }} ({{ entry.resource_grant }})
@@ -37,7 +37,7 @@ Assigned batch ({{ batch_assignments | length }} items — settle EVERY item in 
 {% endfor %}
 {% else %}
 Workspace: `{{ exploration_item.code_workspace_path }}` | Artifacts: `{{ artifacts_directory }}`
-Record: `{{ exploration_record_path }}` | Report path: `{{ report_path }}`
+Record: `{{ exploration_record_path }}` | Report Markdown: `{{ report_markdown_path }}` | Report JSON: `{{ report_path }}`
 Direct parents: {{ exploration_item.parent_exploration_ids | tojson }} | Ancestors: {{ ancestor_ids | tojson }}
 {% if exploration_item.prior_stage_durations %}Prior stage durations (s): {{ exploration_item.prior_stage_durations | tojson }}
 {% endif %}Required units: {{ exploration_item.required_units }} | Leased units: {{ leased_units | tojson }} ({{ resource_grant }})
@@ -50,12 +50,12 @@ Experiment request:
 {{ exploration_item.experiment_spec }}
 {% endif %}
 
-Read the task, `{{ runbook_path }}` (if present), and each item's exploration record (reusing existing `experiment_report.json` / `artifacts/` under `{{ pool_directory }}` instead of re-running unchanged baselines or controls). Keep each candidate's `code_workspace_path` strictly unmodified.
+Read the task, `{{ runbook_path }}` (if present), and each item's exploration record (reusing existing `experiment_report.md` / `experiment_report.json` / `artifacts/` under `{{ pool_directory }}` instead of re-running unchanged baselines or controls). Keep each candidate's `code_workspace_path` strictly unmodified.
 
 Resource leasing & multi-unit coordination:
 - Need additional free units from `Shared free pool`? Claim them directly with `set_experiment_resources(resource_ids=[...], reason=..., exploration_id=...)`.
 - Need multiple units currently occupied by active runs? Check `peer_active_experiments` and call `{{ track_tool }}(exploration_id=..., state="waiting_for_capacity", required_units=..., note=...)` before starting commands so pre-leased units return to the pool and coalesce cleanly without starvation.
-- Exceeds `Resource inventory` altogether? Submit `experiment_report.json` documenting the capacity blocker (`measurements: []`, `resources_released: true`).
+- Exceeds `Resource inventory` altogether? Write the capacity blocker to `Report Markdown` + `Report JSON` (`measurements: []`, `resources_released: true`) and call `{{ tool }}(exploration_id=...)`.
 
 Execution & evaluation rules:
 - Estimate wall-clock runtime (`estimated_seconds`, covering setup/load, warmup, and timed windows) BEFORE starting any job. Screen unverified risky changes cheaply (`status: "reference"`) before long benchmarks, and launch required full evaluations (`status: "valid"`) in background wrappers rather than bouncing requests back for duration alone.
@@ -66,8 +66,9 @@ Execution & evaluation rules:
 Settle each assigned item in this turn (call `list_experiments` anytime):
 1. Capacity occupied: call `{{ track_tool }}(exploration_id=..., state="waiting_for_capacity", required_units=..., note=...)`.
 2. Non-trivial background run: wrap startup, `/health` polling, warmup, benchmark, and `trap cleanup EXIT` inside an isolated background script (keeping a lightweight local SSH/wrapper process for remote runs), verify startup (1–3s), and immediately call `{{ track_tool }}(exploration_id=..., state="running", experiment_commands=[...], estimated_seconds=..., note="host=... devices=... port=...", pid=WRAPPER_PID)`—omitting `check_after_seconds` when `pid` is set so OS exit wakes you within `2s` without polling churn. Advertise spare headroom via `set_experiment_capacity(accept_additional=true|false, reason=...)`.
-3. Quick (`<= ~30s`) or finished run: stop item-specific processes, clean transient scratch staging, verify leased resources are clear, write `experiment_report.json` at `Report path`, and call `{{ tool }}(exploration_id=...)`:
-   - `exploration_id`, `experiment_commands` (`[]` only if no commands ran), `estimated_seconds` (`null` if none ran), `experiment_summary` (one-line label), `resources_released` (`true` only once leased resources are clean), `measurements` (`condition`, `metric`, `unit`, `direction`, `status`, `value`, `evidence`), and optional `parents` (`exploration_id`, `value`, `evidence`).
-   - `report`: Markdown with measured revision, raw evidence, and a concise Turnaround & Efficiency Note comparing setup/warmup/measurement phases against `estimated_seconds`. Update `{{ runbook_path }}` (or `{{ shared_directory }}/`) with reusable speedups; `Watchdog` curates `{{ knowledge_base.directory }}`, though you may optionally call `record_knowledge_entry` for portable measurement findings.
+3. Quick (`<= ~30s`) or finished run: stop item-specific processes, clean transient scratch staging, verify leased resources are clear, write long Markdown directly to `.md` (never stuffing multi-line Markdown inside JSON), and call `{{ tool }}(exploration_id=...)`:
+   - Write `Report Markdown` (`experiment_report.md`) directly as plain Markdown covering the measured revision, raw evidence, and a concise Turnaround & Efficiency Note comparing setup/warmup/measurement phases against `estimated_seconds`.
+   - Write `Report JSON` (`experiment_report.json`) with structured fields only (omitting `report`): `exploration_id`, `experiment_commands` (`[]` only if no commands ran), `estimated_seconds` (`null` if none ran), `experiment_summary` (one-line label), `resources_released` (`true` only once leased resources are clean), `measurements` (`condition`, `metric`, `unit`, `direction`, `status`, `value`, `evidence`), and optional `parents` (`exploration_id`, `value`, `evidence`).
+   - Update `{{ runbook_path }}` (or `{{ shared_directory }}/`) with reusable speedups; `Watchdog` curates `{{ knowledge_base.directory }}`, though you may optionally call `record_knowledge_entry` for portable measurement findings.
 
 Settle every assigned item before ending your turn; if `{{ tool }}` rejects a report file, fix and resubmit without rerunning measurements.

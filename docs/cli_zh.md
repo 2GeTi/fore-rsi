@@ -50,7 +50,7 @@ fore-rsi --session sglang-round2 \
 
 ### `resume`
 
-基于已保存的任务版本、累计活跃计时、分叉种子与工作组检查点恢复已有会话：
+基于已保存的任务版本、累计活跃计时、共享文档与工作组检查点恢复已有会话：
 
 ```bash
 # 恢复默认会话或指定命名会话
@@ -184,9 +184,13 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话复用缓存（`--c
 │   └── <id>-<name>/
 │       ├── progress.md
 │       ├── record.md
+│       ├── experiment_report.md
 │       ├── experiment_report.json
 │       ├── workspace.patch
 │       └── artifacts/
+├── shared/
+│   ├── target_profile.md
+│   └── experiment_runbook.md
 ├── workspaces/
 │   └── <id>-<name>/
 ├── watchdog/
@@ -209,7 +213,6 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话复用缓存（`--c
     │   └── stop.json
     ├── workflow/
     │   ├── checkpoint.json
-    │   ├── experiment_runbook.md
     │   └── drafts/
     └── harnesses/
         └── <harness>/
@@ -220,7 +223,8 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话复用缓存（`--c
 | `report.md` | `default` 工作流实时更新的任务汇总报告，包含探索总表、基线 `#0` 对比与趋势图嵌入 |
 | `report_assets/` | `default` 工作流自动生成的采纳里程碑图与搜索历史图（PNG） |
 | `explorations/lineage.sqlite3` | `default` 工作流存储探索谱系图、指标测量记录与实时团队调度状态的 SQLite 数据库 |
-| `explorations/<id>-<name>/` | 单个探索节点的目录，包含 `progress.md`、`record.md`、`experiment_report.json`、评测产物目录 `artifacts/` 及回收退役工作区时归档的 `workspace.patch` |
+| `explorations/<id>-<name>/` | 单个探索节点的目录，包含 `progress.md`、`record.md`、`experiment_report.md`、`experiment_report.json`、评测产物目录 `artifacts/` 及回收退役工作区时归档的 `workspace.patch` |
+| `shared/` | 跨工作组共享消息空间，沉淀可复用的 `target_profile.md`、`experiment_runbook.md`、稳态剖析 `profiles/` 及共享微基准脚本 `benchmarks/` |
 | `workspaces/<id>-<name>/` | `default` 工作流中与探索节点编号一一对应的候选代码目录与 Git worktree |
 | `watchdog/` | `published.json` 报告顺序索引及历次 Watchdog 巡查生成的 `<watchdog>-review-<n>.md` 报告文件 |
 | `knowledge_base/` | 会话内提炼沉淀的 `knowledge/`（已实证的领域机理与证伪结论）与 `meta-knowledge/`（Watchdog 及团队提炼的研究与协作元知识），与工作流内置基线保持同构的五段式 Markdown 结构 |
@@ -228,7 +232,7 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话复用缓存（`--c
 | `runtime/workflow.log` | 后台工作流宿主进程的默认 Python 诊断日志文件 |
 | `runtime/usage.json` | 去重后的模型 Token 用量、按成员/角色/模型拆分的估算美元成本、活跃运行时长与实验算力汇总 |
 | `runtime/task/` | 按版本顺序发布的只读任务声明 `revision_<N>.json`、累计活跃计时 `elapsed.json` 与停止锁 `stop.json` |
-| `runtime/workflow/` | 工作流内部断点文件 `checkpoint.json`、实验效率手册 `experiment_runbook.md`、`target_profile.md`（`inference` 工作流）及 MCP 临时提交草稿 `drafts/` |
+| `runtime/workflow/` | 工作流内部断点文件 `checkpoint.json` 及步骤级 `.md` 临时草稿目录 `drafts/` |
 | `runtime/harnesses/<harness>/` | 各成员原生 CLI 会话绑定标识、本地 IPC 地址、角色提示词文件及学习标记 |
 
 ### 共享可复用缓存（`<cache-dir>/`）

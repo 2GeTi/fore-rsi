@@ -45,6 +45,7 @@ from fore_rsi.reporting import (
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
+    EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     ExperimentMetricResult,
     MetricTarget,
 )
@@ -498,14 +499,22 @@ class ExplorationPool:
 
             directory = self.item_directory(exploration_id, updated.name)
             report_file = directory / EXPERIMENT_REPORT_FILENAME
-            if report_file.exists():
+            report_md = directory / EXPERIMENT_REPORT_MARKDOWN_FILENAME
+            if report_file.exists() or report_md.exists():
                 attempt = 1
                 while (
-                    archived := directory / f"experiment_report.attempt-{attempt}.json"
-                ).exists():
+                    (directory / f"experiment_report.attempt-{attempt}.json").exists()
+                    or (directory / f"experiment_report.attempt-{attempt}.md").exists()
+                ):
                     attempt += 1
-                report_file.rename(archived)
-                undo.callback(archived.rename, report_file)
+                if report_file.exists():
+                    archived = directory / f"experiment_report.attempt-{attempt}.json"
+                    report_file.rename(archived)
+                    undo.callback(archived.rename, report_file)
+                if report_md.exists():
+                    archived_md = directory / f"experiment_report.attempt-{attempt}.md"
+                    report_md.rename(archived_md)
+                    undo.callback(archived_md.rename, report_md)
 
             progress = directory / PROGRESS_FILENAME
             before, after = progress_markdown(item), progress_markdown(updated)
@@ -573,18 +582,30 @@ class ExplorationPool:
 
             directory = self.item_directory(exploration_id, updated.name)
             report_file = directory / EXPERIMENT_REPORT_FILENAME
+            report_md = directory / EXPERIMENT_REPORT_MARKDOWN_FILENAME
             archived_name: str | None = None
-            if report_file.exists():
+            if report_file.exists() or report_md.exists():
                 tag = f"{stage_seconds}s" if stage_seconds > 0 else "exploratory"
                 stem = f"experiment_report.stage-{stage_number}-{tag}"
-                archived = directory / f"{stem}.json"
+                archived_stem = stem
                 suffix = 2
-                while archived.exists():
-                    archived = directory / f"{stem}-{suffix}.json"
+                while (
+                    (directory / f"{archived_stem}.json").exists()
+                    or (directory / f"{archived_stem}.md").exists()
+                ):
+                    archived_stem = f"{stem}-{suffix}"
                     suffix += 1
-                report_file.rename(archived)
-                undo.callback(archived.rename, report_file)
-                archived_name = archived.name
+                if report_file.exists():
+                    archived = directory / f"{archived_stem}.json"
+                    report_file.rename(archived)
+                    undo.callback(archived.rename, report_file)
+                    archived_name = archived.name
+                if report_md.exists():
+                    archived_md = directory / f"{archived_stem}.md"
+                    report_md.rename(archived_md)
+                    undo.callback(archived_md.rename, report_md)
+                    if archived_name is None:
+                        archived_name = archived_md.name
 
             archive_summary = item.experiment_summary or "Completed exploratory stage"
             duration_note = f" ({format_seconds(stage_seconds)})" if stage_seconds > 0 else ""

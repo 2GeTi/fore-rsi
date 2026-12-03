@@ -4,14 +4,16 @@
 """Selective migration of baseline `#0`, `mature` frontier nodes, and knowledge from `--reference` sessions.
 
 When a session starts with `--reference <session> [...]` and an empty `ExplorationPool`,
-`ExplorationSubflow` lets `workgroup-1`'s seed `Explorer` propose which `mature` nodes (and
+`ExplorationSubflow` lets `workgroup-1`'s `Explorer` propose which `mature` nodes (and
 optional session `knowledge_base/` entries) from compatible reference sessions should be
 adopted directly into the new pool, verified by `Checker` before any node is committed:
 
-    Explorer writes `reference-adoption.json` & calls `submit_reference_adoption`
+    Explorer calls `submit_reference_adoption(nodes=[...], knowledge_sessions=[...], rationale=...)`
         --> `plan_reference_adoption()` validates `#0` root, `mature` checkouts, & projected DAG
         --> Checker inspects compatibility & frontier selection (`submit_reference_check`)
             +-- approved & non-empty `nodes` --> `commit_reference_adoption()` clones checkouts,
+            |                                    reuses `shared/` study docs (`target_profile.md`,
+            |                                    `experiment_runbook.md`, profiles/benchmarks),
             |                                    remaps IDs/parents/measurements, & settles `#0`
             +-- approved & `nodes == []`     --> import any approved `knowledge_sessions` &
                                                  fall back to fresh `prepare_baseline` (`#0`)
@@ -34,6 +36,7 @@ from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.process import BACKGROUND_PROCESS_FLAGS
 from fore_rsi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
+    EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     ExperimentMetricResult,
     ExperimentReportSubmission,
     ParentMetricValue,
@@ -41,11 +44,15 @@ from fore_rsi.workflow_runtimes.experiment_report import (
 from fore_rsi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
-    read_submission,
 )
 from fore_rsi.workflow_runtimes.knowledge_base import (
     KNOWLEDGE_KINDS,
     KnowledgeBase,
+)
+from fore_rsi.workflow_runtimes.shared_docs import (
+    MAX_SHARED_PREVIEW_BYTES,
+    TEXT_EXTENSIONS,
+    SharedDocs,
 )
 from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
 
@@ -60,9 +67,9 @@ __all__ = [
     "ReferenceAdoptionSubmission",
     "ReferenceNodeSelection",
     "commit_reference_adoption",
+    "copy_reference_shared_docs",
     "format_adoption_plan_for_review",
     "plan_reference_adoption",
-    "read_reference_adoption_draft",
 ]
 
 MAX_COPIED_ARTIFACT_BYTES = 64 * 1024 * 1024
@@ -441,21 +448,26 @@ def commit_reference_adoption(
             )
             copy_item_artifacts(node.source_item_dir, target_dir)
             if src_item.experiment_result is not None:
+                write_private_text(
+                    target_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+                    src_item.experiment_result.rstrip() + "\n",
+                )
                 report_payload = ExperimentReportSubmission(
                     exploration_id=assigned_id,
                     experiment_commands=src_item.experiment_commands,
                     estimated_seconds=None,
-                    report=src_item.experiment_result,
                     experiment_summary=src_item.experiment_summary or "Adopted from reference session",
                     resources_released=True,
                     measurements=remapped_measurements,
                 )
                 write_private_text(
                     target_dir / EXPERIMENT_REPORT_FILENAME,
-                    report_payload.model_dump_json(indent=2) + "\n",
+                    report_payload.model_dump_json(indent=2, exclude_none=True) + "\n",
                 )
             created_ids.append(assigned_id)
         rollback.pop_all()
+
+    copy_reference_shared_docs(plan.nodes[0].reference.directory, workflow.shared_directory)
 
     logger.info(
         "Adopted {} mature node(s) ({}) from reference session '{}'.",
@@ -698,6 +710,48 @@ def import_reference_knowledge(reference_dir: Path, dest_kb: KnowledgeBase) -> i
     return imported
 
 
-def read_reference_adoption_draft(path: Path) -> ReferenceAdoptionSubmission:
-    """Read and validate `reference-adoption.json` from `path`."""
-    return read_submission(path, ReferenceAdoptionSubmission)
+def copy_reference_shared_docs(reference_dir: Path, dest_shared_dir: Path) -> int:
+    """Copy reusable `<reference>/shared/` documents into `dest_shared_dir` without overwriting existing files."""
+    src_docs = SharedDocs(reference_dir)
+    dest_root = dest_shared_dir.resolve()
+    copied = 0
+
+    if src_docs.directory.is_dir() and not src_docs.directory.is_symlink():
+        src_root = src_docs.directory.resolve()
+        for candidate in sorted(src_root.rglob("*")):
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            resolved = candidate.resolve()
+            if not resolved.is_relative_to(src_root):
+                continue
+            rel = resolved.relative_to(src_root)
+            if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+                continue
+            if resolved.suffix.lower() not in TEXT_EXTENSIONS:
+                continue
+            target = (dest_root / rel).resolve()
+            if not target.is_relative_to(dest_root) or target.exists():
+                continue
+            with suppress(OSError):
+                size = resolved.stat().st_size
+                if 0 < size <= MAX_SHARED_PREVIEW_BYTES:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(resolved, target)
+                    copied += 1
+
+    for legacy_name in ("target_profile.md", "experiment_runbook.md"):
+        target = (dest_root / legacy_name).resolve()
+        legacy = (src_docs.legacy_workflow_dir / legacy_name).resolve()
+        if (
+            not target.exists()
+            and legacy.is_relative_to(src_docs.legacy_workflow_dir.resolve())
+            and legacy.is_file()
+            and not legacy.is_symlink()
+        ):
+            with suppress(OSError):
+                size = legacy.stat().st_size
+                if 0 < size <= MAX_SHARED_PREVIEW_BYTES:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(legacy, target)
+                    copied += 1
+    return copied

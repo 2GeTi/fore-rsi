@@ -127,8 +127,11 @@ async def list_experiments(*, experimenter: "ExperimenterAgent") -> dict[str, ob
 async def submit_experiment_report(
     exploration_id: RequiredText | None = None, *, experimenter: "ExperimenterAgent",
 ) -> dict[str, str]:
-    """Read, validate, and publish `<item>/experiment_report.json` for `exploration_id`.
+    """Read, validate, and publish `<item>/experiment_report.md` + `<item>/experiment_report.json`.
 
+    Write the detailed Markdown narrative to `<item>/experiment_report.md` and structured fields
+    (`exploration_id`, `experiment_commands`, `estimated_seconds`, `experiment_summary`,
+    `resources_released`, `measurements`) to `<item>/experiment_report.json` before calling.
     When `resources_released` is `true`, the units leased for `exploration_id` return automatically
     to the shared free pool. Pass `exploration_id` explicitly whenever multiple experiments are
     assigned to you; it may be omitted only when you hold a single unsettled experiment.

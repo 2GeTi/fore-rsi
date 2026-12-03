@@ -32,17 +32,17 @@ class InferenceWorkflow(DefaultWorkflow):
     Specialization architecture:
         Coordinator  --> lock fixed model/dtype, chip & deployment budget, and live cluster/workload
                          targets into versioned `TaskSubmission`s
-        Explorer-1   --> inspect model `config.json` & engine hot paths --> write `target_profile.md`
-        Checker-1    --> independently audit model shapes, hot paths, & feasibility/correctness invariants
-        Experimenter --> inspect live chip SKU, interconnect (`topo`), NUMA, & load; warm shared
-                         host compiler/kernel caches (`inference_cache_directory`) --> write `experiment_runbook.md`
-        Workgroups   --> consult `knowledge_base` + `target_profile.md` + `experiment_runbook.md`
+        Explorer-1   --> reuse `shared/target_profile.md` from `--reference` when compatible, or
+                         inspect model `config.json` & engine hot paths once --> `target_profile.md`
+        Experimenter --> reuse `shared/experiment_runbook.md` when compatible, or inspect live chip
+                         SKU, interconnect (`topo`), NUMA, & caches once --> `experiment_runbook.md`
+        Workgroups   --> start from zero-context conversations, consult `knowledge_base` +
+                         `target_profile.md` + `experiment_runbook.md` on demand
                          --> screen kernels/slices fast (`reference`) --> verify warm-server parity (`valid`)
                          --> synthesize orthogonal `mature` wins into one customized inference codebase
     """
 
     workflow_name = "inference"
-    TARGET_PROFILE_FILENAME: ClassVar[str] = "target_profile.md"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, DEFAULT_PROMPTS_DIR)
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (
         KNOWLEDGE_BASE_DIR,
@@ -56,11 +56,8 @@ class InferenceWorkflow(DefaultWorkflow):
         *,
         cache_directory: Path | None = None,
     ) -> None:
-        """Bind inference `knowledge_base`, session target profile, and persistent kernel cache root."""
+        """Bind inference `knowledge_base`, shared profile/runbook docs, and persistent kernel cache."""
         super().__init__(config, session_directory, cache_directory=cache_directory)
-        self.target_profile_path = self.shared_docs.resolve_or_migrate_doc(
-            self.TARGET_PROFILE_FILENAME
-        )
         self.inference_cache_directory = self.shared_cache.workflow_dir(
             self.workflow_name
         ).resolve()
@@ -69,6 +66,5 @@ class InferenceWorkflow(DefaultWorkflow):
         """Expose session `target_profile.md` and persistent inference compiler cache paths."""
         return {
             **super().extra_prompt_context(),
-            "target_profile_path": self.target_profile_path,
             "inference_cache_dir": self.inference_cache_directory,
         }

@@ -51,24 +51,6 @@ class WatchdogAgent(BaseAgent):
             workflow.render_role_prompt("watchdog/system.j2"),
         ])
 
-    async def study_framework(self, task_file: Path) -> None:
-        """Study the task, knowledge base, codebase, and evaluation harness from Watchdog's oversight perspective.
-
-        Called once per Watchdog session by `run_watchdog_subflow` when `self.needs_seed_study`
-        is `True` (persisted via `mark_seed_study_completed()` so resumed sessions skip repeating it).
-        """
-        prompt = merge_prompts([
-            self.workflow.render_role_prompt("common/user.j2"),
-            self.workflow.render_role_prompt(
-                "watchdog/study_framework.j2",
-                {
-                    "task_file": task_file,
-                    "shared_cache": self.workflow.shared_cache,
-                },
-            ),
-        ])
-        await self.run_unstructured_turn(prompt, step="study_framework")
-
     async def review_progress(
         self,
         revision: TaskRevision,

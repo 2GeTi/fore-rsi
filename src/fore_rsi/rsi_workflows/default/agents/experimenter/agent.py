@@ -3,11 +3,13 @@
 
 """Experimenter role designing, estimating, and executing measurements under shared-pool leases.
 
-The first resident `ExperimenterAgent` per backend audits the task's evaluation pipeline, prepares
-shared native host environments/caches and an efficiency runbook up front, and captures a
-`ForkSnapshot` for teammates; resident Experimenters estimate runtime (`estimated_seconds`) before
-running, construct concrete `experiment_commands` on their leased units while keeping candidate
-checkouts untouched, reuse warm state to minimize turnaround time, and publish `experiment_report.json`.
+When `shared/experiment_runbook.md` does not yet exist on disk, the first resident
+`ExperimenterAgent` audits the task's evaluation pipeline and prepares shared native host
+environments/caches and `experiment_runbook.md` once; resident Experimenters start from clean
+zero-context conversations, consult `experiment_runbook.md` on demand, estimate runtime
+(`estimated_seconds`) before running, construct concrete `experiment_commands` on their leased
+units while keeping candidate checkouts untouched, reuse warm state, and publish
+`experiment_report.md` + `experiment_report.json`.
 """
 
 from collections.abc import Sequence
@@ -23,6 +25,7 @@ from fore_rsi.workflow_runtimes.base_agent import (
 )
 from fore_rsi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
+    EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     ExperimentReport,
 )
 from fore_rsi.workflow_runtimes.knowledge_base import record_knowledge_entry
@@ -44,7 +47,7 @@ class ExperimenterAgent(BaseAgent):
     """Execute assigned measurements under dynamic per-experiment leases and report outcomes.
 
     Session lifecycle managed by `ExperimentSubflow`:
-        [first Experimenter]    `study_framework` --> `snapshot_fork_source` --> joins resident pool
+        [runbook absent]        `study_framework` (`shared/experiment_runbook.md`) --> joins resident pool
         [resident Experimenter] [loop: `run_experiments` | `check_experiments`]
     """
 
@@ -96,9 +99,10 @@ class ExperimenterAgent(BaseAgent):
         return self.current_usage_node_ids
 
     async def study_framework(self, task_file: Path) -> None:
-        """Audit the evaluation setup, prepare shared host caches/environments, and plan fast reuse.
+        """Audit the evaluation setup, prepare shared host caches/environments, and write `experiment_runbook.md`.
 
-        Called once on the first resident Experimenter per backend by `ExperimentSubflow.start_experimenter`.
+        Called once by `ExperimentSubflow.start_experimenter` only when `shared/experiment_runbook.md`
+        does not yet exist on disk.
         """
         prompt = self.workflow.render_role_prompt("experimenter/study_framework.j2", {
             "task_file": task_file,
@@ -106,6 +110,12 @@ class ExperimenterAgent(BaseAgent):
             "shared_cache": self.workflow.shared_cache,
         })
         await self.run_unstructured_turn(prompt, step="study_framework")
+        if not self.workflow.has_experiment_runbook() and not self.workflow.task.should_stop:
+            await self.run_unstructured_turn(
+                f"Write the distilled shared experiment runbook directly to `{self.workflow.runbook_path}` "
+                "now so resident Experimenters can consult it on demand.",
+                step="study_framework",
+            )
 
     async def run_experiment(self, exploration_item_id: str, resource_grant: str) -> str | None:
         """Start, defer, or complete a single assigned item (`run_experiments` single-item entry)."""
@@ -143,6 +153,9 @@ class ExperimenterAgent(BaseAgent):
             report_path = exploration_pool.item_file(
                 exploration_item_id, EXPERIMENT_REPORT_FILENAME, name=exploration_item.name,
             )
+            report_markdown_path = exploration_pool.item_file(
+                exploration_item_id, EXPERIMENT_REPORT_MARKDOWN_FILENAME, name=exploration_item.name,
+            )
             ancestors = sorted(
                 exploration_pool.ancestor_ids(exploration_item_id),
                 key=lambda key: (0, int(key)) if key.isdecimal() else (1, key),
@@ -160,6 +173,7 @@ class ExperimenterAgent(BaseAgent):
                 ),
                 "artifacts_directory": artifacts_directory,
                 "report_path": report_path,
+                "report_markdown_path": report_markdown_path,
                 "resource_grant": resource_grant,
                 "leased_units": list(team.experiment_leases.get(exploration_item_id, ())),
                 "resumed_interrupted": interrupted_run is not None,
@@ -178,6 +192,7 @@ class ExperimenterAgent(BaseAgent):
             "ancestor_ids": primary["ancestor_ids"],
             "exploration_record_path": primary["exploration_record_path"],
             "report_path": primary["report_path"],
+            "report_markdown_path": primary["report_markdown_path"],
             "resource_grant": primary["resource_grant"],
             "leased_units": primary["leased_units"],
             "resumed_interrupted": primary["resumed_interrupted"],
@@ -216,7 +231,7 @@ class ExperimenterAgent(BaseAgent):
                 f"`{track_tool}(exploration_id=..., state='running', experiment_commands=[...], estimated_seconds=..., note=..., pid=...)`; "
                 f"if not started and active team runs occupy the needed capacity, defer it with "
                 f"`{track_tool}(exploration_id=..., state='waiting_for_capacity', required_units=..., note=...)`; "
-                f"otherwise write its `experiment_report.json` from existing artifacts only and call "
+                f"otherwise write its `experiment_report.md` and `experiment_report.json` from existing artifacts only and call "
                 f"`{report_tool}(exploration_id=...)`. Set resources_released only if reuse is confirmed safe."
             )
 
@@ -305,7 +320,7 @@ class ExperimenterAgent(BaseAgent):
                 first_turn = False
                 retry_prompt = (
                     f"Account for due experiment(s) {remaining} without starting duplicate jobs: "
-                    f"for each item, either write its `experiment_report.json` after verifying cleanup and call "
+                    f"for each item, either write its `experiment_report.md` and `experiment_report.json` after verifying cleanup and call "
                     f"`{report_tool}(exploration_id=...)`, or refresh its live progress and next reminder with "
                     f"`{track_tool}(exploration_id=..., state='running', note=..., pid=..., check_after_seconds=...)`."
                 )
@@ -336,7 +351,7 @@ class ExperimenterAgent(BaseAgent):
                         break
                 current_prompt = (
                     f"Account for the remaining due experiment(s) {remaining} without starting duplicate jobs: "
-                    f"for each item, either write its `experiment_report.json` after verifying cleanup and call "
+                    f"for each item, either write its `experiment_report.md` and `experiment_report.json` after verifying cleanup and call "
                     f"`{report_tool}(exploration_id=...)`, or refresh its live progress and next reminder with "
                     f"`{track_tool}(exploration_id=..., state='running', note=..., pid=..., check_after_seconds=...)`."
                 )

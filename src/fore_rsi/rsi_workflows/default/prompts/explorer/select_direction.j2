@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Propose the highest-leverage next direction for `{{ task_file }}`. Parallel workgroups propose concurrently without blocking one another, so ground your proposal in existing evidence: consult `{{ overview_report_path }}`, the message space under `{{ shared_directory }}`, per-node `record.md` / `experiment_report.json` / `artifacts/` under `{{ pool_directory }}`, built-in and session `knowledge_base` entries{% if reference_sessions %}, the attached reference session(s) (from which you may directly copy or adapt verified code, harnesses, and knowledge entries into this session){% endif %}, and targeted code inspection or external literature searches. Propose a concrete mechanism or investigation that does not duplicate an identical active or completed node; parallel workgroups may explore distinct sub-directions, alternative algorithms, or overlapping modules on the same dominant bottleneck rather than retreating to low-ceiling (`<2-3%`) peripheral paths.
+Propose the highest-leverage next direction for `{{ task_file }}`. Parallel workgroups propose concurrently without blocking one another, so ground your proposal in existing evidence on demand: consult `{{ overview_report_path }}`, `{{ target_profile_path }}` and `{{ runbook_path }}` (when present under `{{ shared_directory }}`), per-node `record.md` / `experiment_report.md` / `experiment_report.json` / `artifacts/` under `{{ pool_directory }}`, built-in and session `knowledge_base` entries{% if reference_sessions %}, the attached reference session(s) (from which you may directly copy or adapt verified code, harnesses, and knowledge entries into this session){% endif %}, and targeted code inspection or external literature searches. Propose a concrete mechanism or investigation that does not duplicate an identical active or completed node; parallel workgroups may explore distinct sub-directions, alternative algorithms, or overlapping modules on the same dominant bottleneck rather than retreating to low-ceiling (`<2-3%`) peripheral paths.
 
 {% block direction_strategy %}Choose the form that creates the most leverage right now:
 - Empirical investigation or fast diagnostic experiment: attribute steady-state bottlenecks, profile stage shares, test a built-in engine capability, or isolate whether a prior branch hit an implementation flaw vs a fundamental mechanism limit.
@@ -37,14 +37,16 @@ Checker feedback on previous proposal: {{ feedback }}
 Address this objection directly.
 {% endif %}
 Workspace strategy:
-- Set `code_workspace_path` to `null` so ForeRSI allocates `{{ workspaces_directory }}/<id>-<name>` (or pass an unused path under `{{ workspaces_directory }}`). Never edit `"0"` or any `mature` checkout in place.
+- Pass `code_workspace_path=null` so ForeRSI allocates `{{ workspaces_directory }}/<id>-<name>` (or pass an unused path under `{{ workspaces_directory }}`). Never edit `"0"` or any `mature` checkout in place.
 {% if exploration_item is defined and exploration_item.status == 'retired' %}
-- Reuse the retired parent's `code_workspace_path` in place only if no other child has inherited it; otherwise use `null`.
+- Reuse the retired parent's `code_workspace_path` in place only if no other child has inherited it; otherwise pass `null`.
 {% endif %}
 
-Write a JSON object in `{{ submission_path }}` with:
-- `name`: concise technical mechanism title within 28 display cells (`<= 14` Chinese or `<= 28` English characters), avoiding vague slogans (`统一主干合流`, `终极合流`).
-- `description`: 3 short plain-language bullets for `Work progress -> Proposal` stating (1) the bottleneck, (2) the intuitive approach, and (3) how it will be tested—keeping file paths, symbols, and flag dumps in `record`.
-- `parent_exploration_ids`, `code_workspace_path` (`null` or absolute path), and {% block proposal_record_template %}`record` (detailed technical Markdown covering parent baseline & bottleneck share, quantitative ceiling/feasibility analysis, concrete mechanism & correctness invariants, and smallest decisive evaluation plan—starting with a fast targeted check and leaving unrelated conditions unmeasured){% endblock %}.
+Submit your proposal in two lightweight steps (no JSON-escaped Markdown):
+1. Write the detailed technical proposal directly as plain Markdown to `{{ record_draft_path }}` with {% block proposal_record_template %}`record` covering parent baseline & bottleneck share, quantitative ceiling/feasibility analysis, concrete mechanism & correctness invariants, and smallest decisive evaluation plan—starting with a fast targeted check and leaving unrelated conditions unmeasured{% endblock %}.
+2. Call `{{ tool }}(name=..., description=..., parent_exploration_ids=[...], code_workspace_path=...)`:
+   - `name`: concise technical mechanism title within 28 display cells (`<= 14` Chinese or `<= 28` English characters), avoiding vague slogans (`统一主干合流`, `终极合流`).
+   - `description`: 3 short plain-language bullets for `Work progress -> Proposal` stating (1) the bottleneck, (2) the intuitive approach, and (3) how it will be tested—keeping file paths, symbols, and flag dumps in `{{ record_draft_path }}`.
+   - `parent_exploration_ids` and `code_workspace_path` (`null` or absolute path).
 
-Call `{{ tool }}` without arguments. Wait for Checker approval before populating or editing workspace files.
+Wait for Checker approval before populating or editing workspace files.

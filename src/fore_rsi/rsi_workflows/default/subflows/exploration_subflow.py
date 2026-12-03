@@ -3,12 +3,13 @@
 
 """Schedule persistent Explorer/Checker workgroups across baseline `#0`, direction review, and conclusion.
 
-`ExplorationSubflow` runs baseline `#0` setup and static Checker review in `workgroup-1`,
-captures progressive `ForkSnapshot`s so peer `Workgroup`s (`workgroup-2..K`) fork immediately
-without waiting for `#0`'s baseline run, keeps interactive panes open across the entire session,
-reuses each `Workgroup` across multiple nodes and directions, parks idle/over-quota workgroups
-in place without closing their panes, and wakes existing workgroups first when new frontier
-evidence or quota arrives.
+`ExplorationSubflow` runs baseline `#0` setup (or `--reference` frontier adoption) and static
+Checker review in `workgroup-1`, persists reusable target architecture notes to
+`shared/target_profile.md` once when absent, opens peer `Workgroup`s (`workgroup-2..K`) from
+clean zero-context conversations so sibling pairs consult `shared/` and `knowledge_base/` on
+demand without dragging seed chat transcripts, reuses each `Workgroup` across multiple nodes
+and directions, parks idle/over-quota workgroups in place without closing their panes, and
+wakes existing workgroups first when new frontier evidence or quota arrives.
 """
 
 import asyncio
@@ -21,15 +22,12 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from loguru import logger
 
 from fore_rsi.agent_runtimes import canonical_harness_name
-from fore_rsi.agent_runtimes.base_runtime import RuntimeForkSource
 from fore_rsi.reporting import BASELINE_ID
 from fore_rsi.workflow_runtimes.agent_scheduler import Quota
 from fore_rsi.workflow_runtimes.base_agent import (
     AgentQuotaExhaustedError,
     AgentState,
     AgentTransientTurnError,
-    BaseAgent,
-    ForkSnapshot,
     extract_quota_errors,
     first_recoverable_fault,
 )
@@ -93,16 +91,18 @@ type ExplorationStepResult = (
 
 
 class ExplorationSubflow:
-    """Own baseline `Explorer`/`Checker` snapshots, persistent resident workgroups, and round queues.
+    """Own baseline `#0` initialization, persistent resident workgroups, and round queues.
 
     Workgroup lifecycle:
-        [workgroup-1 baseline] `study_framework` (`Explorer` + `Checker` in parallel)
-                                   --> `prepare_baseline` (`#0`) --> static Checker review
-            +-- commands non-empty --> Snapshot v1 (peers `workgroup-2..K` fork immediately)
-                                       --> head-queue `#0` (pane stays open in `SLEEPING`)
-                                       --> `conclude_baseline_item` (retry broken command OR Snapshot v2 & mature)
-                                       --> continue in `workgroup-1` into `explore_new_round`
-            +-- commands empty     --> `#0` mature & Snapshot v1 --> continue into `explore_new_round`
+        [workgroup-1 baseline]
+            +-- `--reference` attached --> `initialize_empty_pool` (adopt `#0..#K` & `shared/` docs,
+            |                              or fall back to `study_framework` + fresh `#0`)
+            +-- cold start             --> `ensure_target_profile` (`shared/target_profile.md`)
+                                           --> `prepare_baseline` (`#0`) --> static Checker review
+            +-- commands non-empty     --> head-queue `#0` (pane stays open in `SLEEPING`), open
+            |                              clean zero-context `workgroup-2..K` immediately
+            |                              --> `conclude_baseline_item` --> continue in `workgroup-1`
+            +-- commands empty         --> `#0` mature --> continue into `explore_new_round`
         [persistent `workgroup-1..K` rounds]
             `explore_new_round` (concurrent direction proposal & Checker review --> implement & review item)
             +-- experiment queued  --> keep `workgroup-k` panes open in `SLEEPING` until `ExperimentSubflow`
@@ -122,17 +122,12 @@ class ExplorationSubflow:
         self.workflow = workflow
         self.workspace_id = workspace_id
         self.tasks = asyncio.TaskGroup()
-        self.explorer_fork_sources: dict[str, ForkSnapshot] = {}
-        self.checker_fork_sources: dict[str, ForkSnapshot] = {}
-        self.exploration_fork_sources: dict[type[BaseAgent], dict[str, ForkSnapshot]] = {
-            ExplorerAgent: self.explorer_fork_sources,
-            CheckerAgent: self.checker_fork_sources,
-        }
-        self.explorer_seed_locks: dict[str, asyncio.Lock] = {}
-        self.checker_seed_locks: dict[str, asyncio.Lock] = {}
+        self.baseline_initialized = False
         self.baseline_group: Workgroup | None = None
         self.baseline_settled = False
         self.baseline_attempts = 0
+        self.target_profile_attempted = False
+        self.target_profile_lock = asyncio.Lock()
 
         # Persistent workgroup roster (`workgroup-1..K`) and per-workgroup step queues.
         self.managed_groups: list[Workgroup] = []
@@ -161,16 +156,18 @@ class ExplorationSubflow:
     async def run(self) -> None:
         """Prepare baseline `#0` and run the persistent workgroup pool until all branches settle."""
         if self.workflow.task.should_stop:
+            self.workflow.initial_reference_resolved.set()
             return
         try:
-            if not self.explorer_fork_sources:
-                await self.initialize_explorers()
-                if not self.explorer_fork_sources:
+            if not self.baseline_initialized:
+                try:
+                    await self.initialize_explorers()
+                finally:
+                    self.workflow.initial_reference_resolved.set()
+                if not self.baseline_initialized:
                     return
-                for group in self.managed_groups:
-                    if group.fork_source is None:
-                        group.fork_source = self.exploration_fork_sources
             else:
+                self.workflow.initial_reference_resolved.set()
                 await self.wait_for_team_quota()
             scheduler = self.workflow.agent_scheduler
             async with self.tasks:
@@ -194,16 +191,18 @@ class ExplorationSubflow:
             raise
 
     async def initialize_explorers(self) -> None:
-        """Prepare `#0` in `workgroup-1`, run static Checker review, snapshot v1, and dispatch `#0`.
+        """Prepare `#0` (or adopt `--reference` frontier) in `workgroup-1` and dispatch `#0`.
 
         Baseline initialization flow:
-            create/resume `workgroup-1` (`Explorer` + `Checker`, occupying 1 normal quota slot)
-                --> parallel `study_framework` (`Explorer` + `Checker`)
-                --> `prepare_baseline` (`#0`) --> `review_baseline_setup`
-                --> capture Snapshot v1 (`explorer_fork_sources` + `checker_fork_sources`)
+            create/resume `workgroup-1` (`Explorer` + `Checker` with zero-context conversations)
+                +-- `pool.is_empty()` & `reference_sessions` --> `initialize_empty_pool`
+                |                                                (adopt `#0..#K` & `shared/` docs,
+                |                                                 or `ensure_target_profile` + `#0`)
+                +-- otherwise                                --> `ensure_target_profile` + `#0`
+                --> [if `#0` unreviewed] `review_baseline_setup`
                     +-- `#0.experiment_spec` non-null --> head-queue `#0` (`waiting_for_experiment`,
                     |                                     keep `workgroup-1` panes open in `SLEEPING`)
-                    |                                     & open slots `2..K` to fork immediately
+                    |                                     & open slots `2..K` immediately
                     +-- `#0.experiment_spec` null     --> mark `#0` `mature`, `baseline_settled=True`,
                                                           & transition `workgroup-1` to `select_direction`
         """
@@ -213,24 +212,19 @@ class ExplorationSubflow:
             try:
                 if self.baseline_group is not None:
                     baseline_group = self.baseline_group
-                    if not await self.ensure_group_members(
-                        baseline_group, seed_new_members=False
-                    ):
+                    if not await self.ensure_group_members(baseline_group):
                         return
                 elif (
                     (saved_wg := self.workflow.checkpoint.baseline_workgroup)
                     and saved_wg in self.workflow.workgroups.workgroups_by_name
                 ):
                     baseline_group = self.workflow.workgroups.workgroups_by_name[saved_wg]
-                    if not await self.ensure_group_members(
-                        baseline_group, seed_new_members=False
-                    ):
+                    if not await self.ensure_group_members(baseline_group):
                         return
                 else:
                     baseline_group = await self.workflow.workgroups.create(
                         workspace_id=self.workspace_id,
                         agents=self.workflow.exploration_roles,
-                        fork_source=self.exploration_fork_sources,
                     )
                     if not self.baseline_settled:
                         self.baseline_group = baseline_group
@@ -245,29 +239,26 @@ class ExplorationSubflow:
                     self.record_group_stage(baseline_group, "select_direction")
 
                 explorer = baseline_group.member(ExplorerAgent)
-                checker = baseline_group.member(CheckerAgent)
                 pool = self.workflow.exploration_pool
-                need_explorer_study = (
-                    explorer.needs_seed_study
-                    or not explorer.agent_runtime.has_saved_conversation()
-                )
-                need_checker_study = (
-                    checker.needs_seed_study
-                    or not checker.agent_runtime.has_saved_conversation()
-                )
-                if need_explorer_study or need_checker_study:
-                    async with asyncio.TaskGroup() as study_tasks:
-                        if need_explorer_study:
-                            study_tasks.create_task(self.run_seed_study(explorer))
-                        if need_checker_study:
-                            study_tasks.create_task(self.run_seed_study(checker))
-                    if self.workflow.task.should_stop:
-                        return
-                if pool.is_empty():
+                if pool.is_empty() and self.workflow.reference_sessions:
                     self.resumed_rounds.pop(baseline_group, None)
                     await self.initialize_empty_pool(baseline_group)
+                    self.workflow.initial_reference_resolved.set()
                     if self.workflow.task.should_stop:
                         return
+                    await self.ensure_target_profile(explorer)
+                    if self.workflow.task.should_stop:
+                        return
+                else:
+                    self.workflow.initial_reference_resolved.set()
+                    await self.ensure_target_profile(explorer)
+                    if self.workflow.task.should_stop:
+                        return
+                    if pool.is_empty():
+                        self.resumed_rounds.pop(baseline_group, None)
+                        await self.initialize_empty_pool(baseline_group)
+                        if self.workflow.task.should_stop:
+                            return
 
                 baseline_item = pool.get(BASELINE_ID)
                 if baseline_item.status == "exploring" and baseline_item.experiment_result is None:
@@ -286,7 +277,6 @@ class ExplorationSubflow:
                     ):
                         return
                     baseline_item = pool.get(BASELINE_ID)
-                    await self.snapshot_workgroup_roles(baseline_group)
                     if baseline_item.experiment_spec:
                         self.record_group_stage(
                             baseline_group, "await_experiment", item_id=BASELINE_ID
@@ -305,9 +295,9 @@ class ExplorationSubflow:
                         pool.update(BASELINE_ID, status="mature")
                         self.mark_baseline_settled()
                         await self.activate_initial_workgroup(baseline_group)
+                    self.baseline_initialized = True
                     self.workflow.save_checkpoint()
                 else:
-                    await self.snapshot_workgroup_roles(baseline_group)
                     if baseline_item.status in ("mature", "retired"):
                         self.mark_baseline_settled()
                     group_is_tracked = (
@@ -319,6 +309,7 @@ class ExplorationSubflow:
                     )
                     if not group_is_tracked:
                         await self.activate_initial_workgroup(baseline_group)
+                    self.baseline_initialized = True
                     self.workflow.save_checkpoint()
                 break
             except BaseException as error:
@@ -388,6 +379,9 @@ class ExplorationSubflow:
                 if created_ids:
                     await self.workflow.ensure_fresh_report()
                     return
+                await self.ensure_target_profile(explorer)
+                if self.workflow.task.should_stop:
+                    return
                 await explorer.prepare_baseline(allow_reference_adoption=False)
                 return
             feedback = reason
@@ -398,7 +392,9 @@ class ExplorationSubflow:
             feedback,
         )
         if not self.workflow.task.should_stop and pool.is_empty():
-            await explorer.prepare_baseline(allow_reference_adoption=False, feedback=feedback)
+            await self.ensure_target_profile(explorer)
+            if not self.workflow.task.should_stop:
+                await explorer.prepare_baseline(allow_reference_adoption=False, feedback=feedback)
 
     async def review_baseline_setup(
         self,
@@ -731,7 +727,6 @@ class ExplorationSubflow:
             )
             if approved:
                 if exploration_item_id == BASELINE_ID:
-                    await self.snapshot_workgroup_roles(group)
                     self.broadcast_baseline_notice(
                         f"[Baseline #{BASELINE_ID} evaluation update] Baseline #{BASELINE_ID} revised its "
                         "experiment_spec after an execution issue; check exploration #0's record "
@@ -1073,7 +1068,7 @@ class ExplorationSubflow:
             pool.append_record(BASELINE_ID, f"\n**Finish {verdict}:** {feedback}\n")
             if review["approved"]:
                 pool.update(BASELINE_ID, status="mature")
-                await self.settle_baseline_and_snapshot(group)
+                self.settle_baseline(group)
                 self.finish_review_attempts.pop(group, None)
                 if checker.apply_task_stop() or self.workflow.task.should_stop:
                     return "task_stopped"
@@ -1098,7 +1093,7 @@ class ExplorationSubflow:
         conclusion: str,
         next_round: NewExplorationRound,
     ) -> RoundDecision | tuple[Literal["rejected"], str]:
-        """Verify `#0`'s baseline readiness with Checker, publish Snapshot v2, and enter candidate rounds."""
+        """Verify `#0`'s baseline readiness with Checker, settle `#0`, and enter candidate rounds."""
         checker = group.member(CheckerAgent)
         progress = await checker.review_progress(BASELINE_ID, conclusion)
         if progress is None:
@@ -1118,7 +1113,7 @@ class ExplorationSubflow:
         label = "Progress" if made_progress else "No new progress"
         pool.append_record(BASELINE_ID, f"\n**{label}:** {reason}\n")
         pool.update(BASELINE_ID, status="mature")
-        await self.settle_baseline_and_snapshot(group)
+        self.settle_baseline(group)
         if checker.apply_task_stop() or self.workflow.task.should_stop:
             return "task_stopped"
         if self.requested_directions and next_round.suggested_direction is None:
@@ -1128,9 +1123,8 @@ class ExplorationSubflow:
             )
         return next_round
 
-    async def settle_baseline_and_snapshot(self, group: Workgroup) -> None:
-        """Capture Snapshot v2 after `#0` concludes, notify active peers, and release parked conclusions."""
-        await self.snapshot_workgroup_roles(group)
+    def settle_baseline(self, group: Workgroup) -> None:
+        """Mark `#0` settled, notify active peers, and release parked conclusions."""
         self.mark_baseline_settled()
 
         baseline_item = self.workflow.exploration_pool.get(BASELINE_ID)
@@ -1268,7 +1262,6 @@ class ExplorationSubflow:
             else:
                 group = await self.workflow.workgroups.create(
                     workspace_id=self.workspace_id,
-                    fork_source=self.exploration_fork_sources,
                 )
                 self.managed_groups.append(group)
             suggestion = (
@@ -1670,7 +1663,7 @@ class ExplorationSubflow:
         )
 
     def restore_from_checkpoint(self, checkpoint: DefaultWorkflowCheckpoint) -> None:
-        """Restore `Explorer`/`Checker` fork snapshots, persistent `Workgroup`s, and pool items on resume."""
+        """Restore persistent `Workgroup`s, baseline settlement state, and pool items on resume."""
         self.requested_directions = deque(checkpoint.requested_directions)
         self.baseline_settled = checkpoint.baseline_settled
         self.baseline_attempts = checkpoint.baseline_attempts
@@ -1681,29 +1674,11 @@ class ExplorationSubflow:
             if item.exploration_id is not None
         }
         if BASELINE_ID in items_by_id:
-            self.baseline_settled = items_by_id[BASELINE_ID].status in ("mature", "retired")
-            for harness_name, identifier in checkpoint.explorer_fork_snapshots.items():
-                snapshot = ForkSnapshot(
-                    role=ExplorerAgent,
-                    runtime_source=RuntimeForkSource(
-                        harness_name,
-                        self.workflow.session_directory,
-                        identifier,
-                    ),
-                )
-                if snapshot.is_available():
-                    self.explorer_fork_sources[harness_name] = snapshot
-            for harness_name, identifier in checkpoint.checker_fork_snapshots.items():
-                snapshot = ForkSnapshot(
-                    role=CheckerAgent,
-                    runtime_source=RuntimeForkSource(
-                        harness_name,
-                        self.workflow.session_directory,
-                        identifier,
-                    ),
-                )
-                if snapshot.is_available():
-                    self.checker_fork_sources[harness_name] = snapshot
+            baseline_item = items_by_id[BASELINE_ID]
+            self.baseline_settled = baseline_item.status in ("mature", "retired")
+            self.baseline_initialized = not (
+                baseline_item.status == "exploring" and baseline_item.experiment_result is None
+            )
 
         claimed_items: set[str] = set()
         reconciled_groups: list[ExplorationGroupCheckpoint] = []
@@ -1796,7 +1771,6 @@ class ExplorationSubflow:
                 saved_names[CheckerAgent.role_name] = cp.checker_name
             group = Workgroup(
                 cp.workgroup_name,
-                fork_source=self.exploration_fork_sources,
                 saved_agent_names=saved_names,
             )
             self.workflow.workgroups.workgroups_by_name[cp.workgroup_name] = group
@@ -1893,38 +1867,22 @@ class ExplorationSubflow:
             or self.paused_group_retry_at
         )
 
-    def record_explorer_snapshot(self, snapshot: ForkSnapshot) -> None:
-        """Store `snapshot` under its runtime `harness_name` for matching peer Explorers."""
-        self.explorer_fork_sources[snapshot.runtime_source.harness_name] = snapshot
-
-    def record_checker_snapshot(self, snapshot: ForkSnapshot) -> None:
-        """Store `snapshot` under its runtime `harness_name` for matching peer Checkers."""
-        self.checker_fork_sources[snapshot.runtime_source.harness_name] = snapshot
-
-    async def snapshot_workgroup_roles(self, group: Workgroup) -> None:
-        """Capture per-harness `ForkSnapshot`s from `group`'s settled `Explorer` and `Checker`."""
-        explorer = group.member(ExplorerAgent)
-        checker = group.member(CheckerAgent)
-        explorer_snap, checker_snap = await asyncio.gather(
-            explorer.snapshot_fork_source(),
-            checker.snapshot_fork_source(),
-        )
-        self.record_explorer_snapshot(explorer_snap)
-        self.record_checker_snapshot(checker_snap)
-
-    async def run_seed_study(self, member: ExplorerAgent | CheckerAgent) -> None:
-        """Run `study_framework` on `member` when unstudied and persist its `.studied` marker."""
-        if self.workflow.task.should_stop:
+    async def ensure_target_profile(self, explorer: ExplorerAgent) -> None:
+        """Generate `shared/target_profile.md` once when absent, skipping immediately if already persisted."""
+        if self.workflow.task.should_stop or self.workflow.has_target_profile() or self.target_profile_attempted:
+            explorer.needs_seed_study = False
             return
-        if member.needs_seed_study or not member.agent_runtime.has_saved_conversation():
-            await member.study_framework(self.workflow.task.current_revision_file)
-            member.agent_runtime.mark_seed_study_completed()
-            member.needs_seed_study = False
+        async with self.target_profile_lock:
+            if self.workflow.task.should_stop or self.workflow.has_target_profile() or self.target_profile_attempted:
+                explorer.needs_seed_study = False
+                return
+            await explorer.study_framework(self.workflow.task.current_revision_file)
+            self.target_profile_attempted = True
+            explorer.agent_runtime.mark_seed_study_completed()
+            explorer.needs_seed_study = False
 
-    async def ensure_group_members(
-        self, group: Workgroup, *, seed_new_members: bool = True,
-    ) -> bool:
-        """Reactivate dormant members or start missing `Explorer`/`Checker` sessions for `group`."""
+    async def ensure_group_members(self, group: Workgroup) -> bool:
+        """Reactivate dormant members or start clean zero-context `Explorer`/`Checker` sessions for `group`."""
         if self.workflow.task.should_stop:
             return False
         if group.agents:
@@ -1945,45 +1903,9 @@ class ExplorationSubflow:
                 workspace_id=self.workspace_id,
             )
             self.workflow.save_checkpoint()
-        if seed_new_members:
-            explorer = group.member(ExplorerAgent)
-            checker = group.member(CheckerAgent)
-            need_explorer = (
-                explorer.needs_seed_study
-                or explorer.agent_runtime.harness_name not in self.explorer_fork_sources
-            )
-            need_checker = (
-                checker.needs_seed_study
-                or checker.agent_runtime.harness_name not in self.checker_fork_sources
-            )
-            if need_explorer or need_checker:
-                async with asyncio.TaskGroup() as seed_tasks:
-                    if need_explorer:
-                        seed_tasks.create_task(self.seed_unforked_member(explorer))
-                    if need_checker:
-                        seed_tasks.create_task(self.seed_unforked_member(checker))
+        if self.baseline_initialized and not self.workflow.has_target_profile():
+            await self.ensure_target_profile(group.member(ExplorerAgent))
         return not self.workflow.task.should_stop
-
-    async def seed_unforked_member(self, member: ExplorerAgent | CheckerAgent) -> None:
-        """Run `study_framework` (when unstudied) and capture a per-harness `ForkSnapshot` for `member`'s role."""
-        harness_name = member.agent_runtime.harness_name
-        if isinstance(member, ExplorerAgent):
-            sources = self.explorer_fork_sources
-            locks = self.explorer_seed_locks
-        else:
-            sources = self.checker_fork_sources
-            locks = self.checker_seed_locks
-        if self.workflow.task.should_stop:
-            return
-        await self.run_seed_study(member)
-        if self.workflow.task.should_stop:
-            return
-        if harness_name not in sources:
-            lock = locks.setdefault(harness_name, asyncio.Lock())
-            async with lock:
-                if harness_name not in sources:
-                    sources[harness_name] = await member.snapshot_fork_source()
-                    self.workflow.save_checkpoint()
 
     def active_continuation_parent_ids(self) -> set[str]:
         """Return `required_parent_exploration_id`s held by active, queued, resumed, or paused rounds."""

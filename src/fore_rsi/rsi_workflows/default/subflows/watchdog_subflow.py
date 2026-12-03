@@ -32,8 +32,8 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
     Supervised as a background task by `DefaultWorkflow.run_workflow`.
 
     Scheduling and review flow:
-        [Watchdog enabled] --> start/reactivate `watchdog` workgroup --> [unstudied] `watchdog.study_framework`
-            --> wait until `last_review_at + interval`
+        [Watchdog enabled] --> start/reactivate zero-context `watchdog` workgroup
+            --> wait until `last_review_at + interval` (or early anomaly wake)
             +-- review due       --> `watchdog.review_progress(revision)` --> reset `last_review_at`
             +-- task updated     --> keep session & schedule if still eligible; else park dormant at boundary
             +-- role disabled    --> park `watchdog` members (`RETIRED`, pane kept open) --> wait on `workflow.task.changed`
@@ -113,49 +113,11 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                     workflow.shutting_down = True
                 raise
             watchdog = group.member(WatchdogAgent)
+            watchdog.needs_seed_study = False
             if workflow.checkpoint.watchdog is not None:
                 watchdog.review_number = max(
                     watchdog.review_number, workflow.checkpoint.watchdog[2]
                 )
-            workflow.save_checkpoint()
-            continue
-
-        watchdog = group.member(WatchdogAgent)
-        if watchdog.needs_seed_study:
-            try:
-                await watchdog.study_framework(revision.revision_file_path.resolve())
-            except AgentTransientTurnError as error:
-                logger.warning("Watchdog framework study interrupted by transient error: {}", error)
-                await group.discard_failed_members()
-                continue
-            except BaseException as error:
-                if not isinstance(error, asyncio.CancelledError) and (
-                    quota_errors := extract_quota_errors(error)
-                ):
-                    for item in quota_errors:
-                        if item.agent is not None:
-                            await scheduler.report_quota_exhausted(item.agent)
-                    group.saved_agent_names.pop(WatchdogAgent.role_name, None)
-                    await group.close_members()
-                    workflow.save_checkpoint()
-                    if scheduler.has_healthy_role_quota(WatchdogAgent):
-                        logger.warning(
-                            "Watchdog quota exhausted during framework study; failing over to remaining healthy model slot: {}",
-                            quota_errors[0],
-                        )
-                        continue
-                    if scheduler.has_healthy_quota(workflow.exploration_roles):
-                        logger.warning(
-                            "Watchdog paused after model quota exhaustion while exploration team continues: {}",
-                            quota_errors[0],
-                        )
-                        await task_changed.wait()
-                        last_review_at = loop.time()
-                        continue
-                    workflow.shutting_down = True
-                raise
-            watchdog.agent_runtime.mark_seed_study_completed()
-            watchdog.needs_seed_study = False
             workflow.save_checkpoint()
             continue
 

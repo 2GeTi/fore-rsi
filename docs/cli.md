@@ -50,7 +50,7 @@ fore-rsi --session sglang-round2 \
 
 ### `resume`
 
-Resume an existing workflow session from its saved task revisions, active elapsed timer, fork seeds, and workgroup checkpoints:
+Resume an existing workflow session from its saved task revisions, active elapsed timer, shared documents, and workgroup checkpoints:
 
 ```bash
 # Resume the default session or a named session
@@ -184,9 +184,13 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
 │   └── <id>-<name>/
 │       ├── progress.md
 │       ├── record.md
+│       ├── experiment_report.md
 │       ├── experiment_report.json
 │       ├── workspace.patch
 │       └── artifacts/
+├── shared/
+│   ├── target_profile.md
+│   └── experiment_runbook.md
 ├── workspaces/
 │   └── <id>-<name>/
 ├── watchdog/
@@ -209,7 +213,6 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
     │   └── stop.json
     ├── workflow/
     │   ├── checkpoint.json
-    │   ├── experiment_runbook.md
     │   └── drafts/
     └── harnesses/
         └── <harness>/
@@ -220,7 +223,8 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
 | `report.md` | Live task report with exploration table, baseline `#0` comparisons, and chart embeds (`default` workflow) |
 | `report_assets/` | Generated PNG milestone and search charts (`default` workflow) |
 | `explorations/lineage.sqlite3` | SQLite database backing the exploration lineage graph, measurements, and live scheduling status (`default` workflow) |
-| `explorations/<id>-<name>/` | Per-exploration directory containing `progress.md`, `record.md`, `experiment_report.json`, per-item `artifacts/`, and `workspace.patch` when a retired workspace is reclaimed |
+| `explorations/<id>-<name>/` | Per-exploration directory containing `progress.md`, `record.md`, `experiment_report.md`, `experiment_report.json`, per-item `artifacts/`, and `workspace.patch` when a retired workspace is reclaimed |
+| `shared/` | Cross-workgroup message space holding reusable `target_profile.md`, `experiment_runbook.md`, steady-state `profiles/`, and shared `benchmarks/` |
 | `workspaces/<id>-<name>/` | Isolated candidate checkouts and linked Git worktrees matching exploration IDs (`default` workflow) |
 | `watchdog/` | `published.json` index and Watchdog Markdown review files (`<watchdog>-review-<n>.md`) |
 | `knowledge_base/` | Optional session-distilled `knowledge/` (verified domain mechanisms and falsified hypotheses) and `meta-knowledge/` (Watchdog and team process lessons), sharing the same 5-section Markdown layout as built-in workflow baselines |
@@ -228,7 +232,7 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
 | `runtime/workflow.log` | Default Python diagnostic log for the detached workflow host |
 | `runtime/usage.json` | Deduplicated LLM token counts, estimated USD cost by member/role/model, active runtime, and experiment compute summary |
 | `runtime/task/` | Immutable `revision_<N>.json` declarations, `elapsed.json` active timer, and optional `stop.json` latch |
-| `runtime/workflow/` | Workflow-owned internal checkpoints (`checkpoint.json`), shared `experiment_runbook.md`, optional `target_profile.md` (`inference` workflow), and transient MCP submission `drafts/` |
+| `runtime/workflow/` | Workflow-owned internal checkpoints (`checkpoint.json`) and transient `.md` submission `drafts/` |
 | `runtime/harnesses/<harness>/` | Per-member native CLI session bindings, IPC endpoints, role prompt files, and study markers |
 
 ### Shared reusable cache (`<cache-dir>/`)

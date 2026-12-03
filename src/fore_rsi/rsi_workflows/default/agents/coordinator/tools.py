@@ -175,13 +175,14 @@ async def request_exploration_direction(direction: RequiredText, *, workflow: "D
 async def relay_experiment_result(exploration_id: RequiredText, *, workflow: "DefaultWorkflow") -> dict[str, str]:
     """Read the operator's experiment report from the item identified by exploration_id.
 
-    Write the JSON file at the report path in the item's exploration record. Include exploration_id,
-    report (Markdown), experiment_summary (one line), resources_released (true after operator confirmation),
-    and measurements (each condition, metric, unit, direction higher/lower, status valid/reference/failed,
-    value or null, evidence, and optional parents with exploration_id, value and evidence for measured
-    ancestor configurations such as baseline #0 or direct parents; use status='reference' or 'failed' on
-    'micro'/'probe' screening stages and reserve status='valid' for 'full' evaluations). Use [] if there
-    are no quantitative measurements or identifiable metric attempts.
+    Write the detailed Markdown narrative directly to `experiment_report.md` beside `experiment_report.json`,
+    and write the structured JSON file at the report path in the item's exploration record with
+    `exploration_id`, `experiment_summary` (one line), `resources_released` (true after operator
+    confirmation), and `measurements` (each `condition`, `metric`, `unit`, `direction` higher/lower,
+    `status` valid/reference/failed, `value` or null, `evidence`, and optional `parents` with
+    `exploration_id`, `value` and `evidence` for measured ancestor configurations; use
+    `status='reference'` or `'failed'` on screening stages and reserve `status='valid'` for full
+    evaluations). Use `[]` if there are no quantitative measurements or identifiable metric attempts.
     """
     # Validates `<item>/experiment_report.json` and resolves the waiting Explorer's Future.
     try:

@@ -3,12 +3,13 @@
 
 """Coordinate the Experimenter team, shared resource pool leases, and measurement execution.
 
-When the task enables `Experimenter` allocations, `ExperimentSubflow` starts the first
-resident `Experimenter` to study deployment and evaluation workflows, captures per-harness
-`ForkSnapshot`s for teammates up to the configured quota, manages `experiment_resources.units`
-as a shared free pool with dynamic per-experiment leases, and dispatches approved experiments
-with baseline `#0` priority and multi-unit anti-starvation coalescing. When `Experimenter` is
-omitted, items wait in `external_experiments` for operator reports relayed via the Coordinator.
+When the task enables `Experimenter` allocations, `ExperimentSubflow` reuses an existing
+`shared/experiment_runbook.md` (or prepares one once on the first resident `Experimenter`),
+starts resident `Experimenter`s from clean zero-context conversations up to the configured
+quota, manages `experiment_resources.units` as a shared free pool with dynamic per-experiment
+leases, and dispatches approved experiments with baseline `#0` priority and multi-unit
+anti-starvation coalescing. When `Experimenter` is omitted, items wait in `external_experiments`
+for operator reports relayed via the Coordinator.
 """
 
 import asyncio
@@ -24,18 +25,17 @@ import psutil
 from loguru import logger
 
 from fore_rsi.agent_runtimes import canonical_harness_name
-from fore_rsi.agent_runtimes.base_runtime import RuntimeForkSource
 from fore_rsi.reporting import BASELINE_ID
 from fore_rsi.workflow_runtimes.base_agent import (
     AgentQuotaExhaustedError,
     AgentState,
     AgentTransientTurnError,
-    ForkSnapshot,
     extract_quota_errors,
     first_recoverable_fault,
 )
 from fore_rsi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
+    EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     ExperimentReport,
     ExperimentReportSubmission,
 )
@@ -98,8 +98,8 @@ class ExperimentSubflow:
     Subflow lifecycle:
         [first task / quota or resource revision]
             --> drain active measurements & turns --> `prepare_experiment_team`
-                --> first Experimenter per backend `study_framework` & `snapshot_fork_source`
-                --> `resize_team` --> `adopt_interrupted_runs`
+                --> await `initial_reference_resolved` --> `resize_team` (seed `experiment_runbook.md`
+                    once when absent; start zero-context resident Experimenters) --> `adopt_interrupted_runs`
         [idle Experimenter between turns]
             --> Priority 1: `check_member_experiments` (PID exited or `next_check_at` elapsed)
             --> Priority 2: capacity-aware `measure_exploration_items` (`#0` first, anti-starvation FIFO)
@@ -118,7 +118,6 @@ class ExperimentSubflow:
         self.pending_team_revision: TaskRevision | None = None
         self.consecutive_team_failures = 0
         self.consecutive_experiment_failures = 0
-        self.experimenter_fork_sources: dict[str, ForkSnapshot] = {}
         self.starting_group: asyncio.Task[object] | None = None
         self.resource_units: dict[str, str] = {}
         self.members: list[ExperimenterAgent] = []
@@ -143,6 +142,7 @@ class ExperimentSubflow:
         self.interrupted_runs: dict[str, InterruptedRunCheckpoint] = {}
         self.saved_experimenter_groups: deque[ExperimenterGroupCheckpoint] = deque()
         self.resume_team_deferred = False
+        self.runbook_study_attempted = False
 
     async def run(self) -> None:
         """Coordinate team sizing, background-run reminders, and shared-pool dispatch until stop.
@@ -244,6 +244,10 @@ class ExperimentSubflow:
             else 0
         )
         team_size = len(self.resource_units) if quota == "unlimited" else quota
+        if team_size > 0 and not self.workflow.initial_reference_resolved.is_set():
+            await self.workflow.initial_reference_resolved.wait()
+            if self.workflow.task.should_stop or self.pending_team_revision is not revision:
+                return
         try:
             await self.resize_team(revision, team_size)
             if self.workflow.task.should_stop or self.pending_team_revision is not revision:
@@ -1540,7 +1544,7 @@ class ExperimentSubflow:
     # ------------------------------------------------------------------
 
     def restore_from_checkpoint(self, checkpoint: DefaultWorkflowCheckpoint) -> None:
-        """Restore `experimenter_fork_sources`, prioritized resident group names, and `interrupted_runs`."""
+        """Restore prioritized resident Experimenter group names and `interrupted_runs`."""
         if self.workflow.task.current_task is not None:
             self.resource_units = derive_resource_units(
                 self.workflow.task.current_task.task_submission
@@ -1562,17 +1566,6 @@ class ExperimentSubflow:
             else 1,
         )
         self.saved_experimenter_groups = deque(ordered_groups)
-        for harness_name, identifier in checkpoint.experimenter_fork_snapshots.items():
-            snapshot = ForkSnapshot(
-                role=ExperimenterAgent,
-                runtime_source=RuntimeForkSource(
-                    harness_name,
-                    self.workflow.session_directory,
-                    identifier,
-                ),
-            )
-            if snapshot.is_available():
-                self.experimenter_fork_sources[harness_name] = snapshot
 
     def requeue_saved_experiment(self, exploration_item_id: str) -> asyncio.Future[str]:
         """Re-enqueue or settle a `queued_for_experiment` or `experimenting` item on session resume.
@@ -2141,6 +2134,11 @@ class ExperimentSubflow:
                 "report_path": str(
                     self.exploration_pool.item_file(item_id, EXPERIMENT_REPORT_FILENAME, name=item.name)
                 ),
+                "report_markdown_path": str(
+                    self.exploration_pool.item_file(
+                        item_id, EXPERIMENT_REPORT_MARKDOWN_FILENAME, name=item.name
+                    )
+                ),
             })
         return entries
 
@@ -2315,12 +2313,15 @@ class ExperimentSubflow:
         return assignments
 
     def read_experiment_report(self, exploration_item_id: str) -> ExperimentReport:
-        """Read and validate `experiment_report.json` and its cited evidence for `exploration_item_id`."""
+        """Read and validate `experiment_report.json` (+ `experiment_report.md`) and cited evidence."""
         item = self.exploration_pool.get(exploration_item_id)
         path = self.exploration_pool.item_file(
             exploration_item_id, EXPERIMENT_REPORT_FILENAME, name=item.name,
         )
-        report = read_submission(path, ExperimentReportSubmission).report_for(exploration_item_id)
+        report = read_submission(path, ExperimentReportSubmission).report_for(
+            exploration_item_id,
+            report_markdown_path=path.with_name(EXPERIMENT_REPORT_MARKDOWN_FILENAME),
+        )
         local_roots = [self.workflow.session_directory]
         if item.code_workspace_path:
             local_roots.append(Path(item.code_workspace_path))
@@ -2344,7 +2345,7 @@ class ExperimentSubflow:
         """Return or register the shared `Workgroup` hosting `Experimenter` members."""
         if workgroup_name in self.workflow.workgroups:
             return self.workflow.workgroups[workgroup_name]
-        group = Workgroup(workgroup_name, fork_source=self.experimenter_fork_sources)
+        group = Workgroup(workgroup_name)
         self.workflow.workgroups.workgroups_by_name[workgroup_name] = group
         return group
 
@@ -2396,7 +2397,6 @@ class ExperimentSubflow:
             member = await self.workflow.agent_scheduler.create_agent(
                 agent_class=ExperimenterAgent,
                 workgroup=group,
-                fork_source=self.experimenter_fork_sources,
                 workflow=self.workflow,
                 workspace_id=self.workspace_id,
                 is_entry_agent=False,
@@ -2404,24 +2404,16 @@ class ExperimentSubflow:
             )
             if member.agent_runtime.has_saved_conversation():
                 persisted_member_name = member.agent_name
-            harness_name = member.agent_runtime.harness_name
-            if member.needs_seed_study or harness_name not in self.experimenter_fork_sources:
+            if not self.workflow.has_experiment_runbook() and not self.runbook_study_attempted:
                 try:
-                    if member.needs_seed_study:
-                        if self.workflow.task.should_stop:
-                            await group.discard_member(member)
-                            return None
-                        await member.study_framework(self.workflow.task.current_revision_file)
-                        member.agent_runtime.mark_seed_study_completed()
-                        member.needs_seed_study = False
                     if self.workflow.task.should_stop:
                         await group.discard_member(member)
                         return None
-                    if harness_name not in self.experimenter_fork_sources:
-                        self.experimenter_fork_sources[harness_name] = (
-                            await member.snapshot_fork_source()
-                        )
-                        self.workflow.save_checkpoint()
+                    await member.study_framework(self.workflow.task.current_revision_file)
+                    self.runbook_study_attempted = True
+                    member.agent_runtime.mark_seed_study_completed()
+                    member.needs_seed_study = False
+                    self.workflow.save_checkpoint()
                 except BaseException as error:
                     if extract_quota_errors(error):
                         nonlocal failed_by_quota
@@ -2430,6 +2422,8 @@ class ExperimentSubflow:
                             group.saved_agent_names.pop(ExperimenterAgent.role_name, None)
                     await group.discard_member(member)
                     raise
+            else:
+                member.needs_seed_study = False
             return member
 
         launch = self.starting_group = asyncio.create_task(create_and_seed())

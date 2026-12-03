@@ -144,7 +144,7 @@ fore-rsi --session sglang-round2 \
   --task tasks/inference-optimization/sglang-throughput_zh.md
 ```
 
-ForeRSI 会把每个被引用会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/` 目录以只读方式暴露给新团队，同时完全不改动原会话。开局阶段，`workgroup-1` 的 `Explorer` 与 `Checker` 会核对历史会话与当前任务的约束及评测协议是否一致：若完全兼容，可直接精选其中的 `#0` 基线与核心 `mature` 前沿节点（克隆独立代码工作树、自动投影父节点谱系，并按需导入 `knowledge_base/` 条目）迁入新探索池作为起点，免去重跑基线与成熟分支的开销；若约束或评测口径已变，则新建 `#0` 基线，同时保留原会话全部资料供团队只读查阅、移植代码与复用经验。
+ForeRSI 会把每个被引用会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/` 目录以只读方式暴露给新团队，同时完全不改动原会话。开局阶段，`workgroup-1` 的 `Explorer` 与 `Checker` 会核对历史会话与当前任务的约束及评测协议是否一致：若完全兼容，可直接精选其中的 `#0` 基线与核心 `mature` 前沿节点（克隆独立代码工作树、自动投影父节点谱系、同步复用 `shared/` 下的目标画像与实验手册从而免去冷调研，并按需导入 `knowledge_base/` 条目）迁入新探索池作为起点，免去重跑基线与成熟分支的开销；若约束或评测口径已变，则新建 `#0` 基线，同时保留原会话全部资料供团队只读查阅、移植代码与复用经验。
 
 ### 由外部操作员手动执行实验
 
@@ -153,12 +153,11 @@ ForeRSI 会把每个被引用会话的 `report.md`、`explorations/`、`workspac
 当候选方案通过审核进入 `queued_for_experiment` 状态时，其 `record.md` 会写明候选工作目录（`Working directory`）、实验需求说明以及外部报告文件路径（`<output-dir>/<session>/explorations/<id>-<name>/experiment_report.json`）。
 
 1. 按记录中的需求完成评测，停止测试服务并确认硬件资源已释放。
-2. 将结果写入指定的 `experiment_report.json`，并将 `resources_released` 设为 `true`：
+2. 将详细实验说明直接写入同目录下的 `experiment_report.md`，并将结构化指标写入 `experiment_report.json`（`resources_released` 设为 `true`，也兼容直接在 JSON 内联 `"report"` 字段）：
 
 ```json
 {
   "exploration_id": "1",
-  "report": "已在单张 A100-SXM4-80GB 上完成候选 #1 的 C1 与 C16 测试，服务已正常退出且显存归零。",
   "experiment_summary": "C16 吞吐较 #0 提升 +14.2%",
   "resources_released": true,
   "measurements": [

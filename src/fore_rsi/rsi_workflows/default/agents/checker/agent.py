@@ -3,13 +3,11 @@
 
 """Checker role reviewing direction proposals, implementations, progress claims, and task stops.
 
-Each Explorer workgroup has its own dedicated `CheckerAgent` so reviews inspect concrete
-code, artifacts, and `record.md` entries independently of the Explorer's conversation.
-The seed `CheckerAgent` per backend studies the task, knowledge base, and target codebase
-up front and captures a `ForkSnapshot` inherited by sibling workgroups.
+Each Explorer workgroup has its own dedicated `CheckerAgent` starting from a clean zero-context
+conversation and consulting `shared/target_profile.md`, `shared/experiment_runbook.md`,
+`knowledge_base/`, concrete source diffs, `record.md`, and `artifacts/` on demand.
 """
 
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -44,12 +42,12 @@ if TYPE_CHECKING:
 class CheckerAgent(BaseAgent):
     """Independent workgroup reviewer for Explorer proposals, implementations, and conclusions.
 
-    Seed study and review stages driven by `ExplorationSubflow`:
-        [seed per harness]   `study_framework` --> [baseline `#0` review] --> `snapshot_fork_source`
-        `review_direction`   --> `submit_direction_check`   (approve/reject proposed direction)
-        `review_exploration` --> `submit_exploration_check` (approve/rework/retire implementation)
-        `review_progress`    --> `submit_progress_check`    (verify new finding before next round)
-        `review_finish`      --> `submit_finish_check`      (approve/reject workgroup completion)
+    Review stages driven by `ExplorationSubflow`:
+        `review_reference_adoption` --> `submit_reference_check`   (approve/reject `--reference` plan)
+        `review_direction`          --> `submit_direction_check`   (approve/reject proposed direction)
+        `review_exploration`        --> `submit_exploration_check` (approve/rework/retire implementation)
+        `review_progress`           --> `submit_progress_check`    (verify new finding before next round)
+        `review_finish`             --> `submit_finish_check`      (approve/reject workgroup completion)
 
     Two-phase task-stop protocol:
         MCP tool receives `task_stop` --> `submit_task_stop()` validates & logs evidence on item
@@ -94,30 +92,12 @@ class CheckerAgent(BaseAgent):
         ])
 
     # ------------------------------------------------------------------
-    # Seed initialization and ExplorationSubflow review entry points
+    # ExplorationSubflow review entry points
     # ------------------------------------------------------------------
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Attribute Checker review turns to the exploration node currently under review."""
         return (self.current_review[1],) if self.current_review is not None else ()
-
-    async def study_framework(self, task_file: Path) -> None:
-        """Study the task constraints, knowledge base, and target codebase before reviewing items.
-
-        Called once per backend on the seed Checker by `ExplorationSubflow` before capturing
-        a `ForkSnapshot` for sibling exploration workgroups.
-        """
-        prompt = merge_prompts([
-            self.workflow.render_role_prompt("common/user.j2"),
-            self.workflow.render_role_prompt(
-                "checker/study_framework.j2",
-                {
-                    "task_file": task_file,
-                    "shared_cache": self.workflow.shared_cache,
-                },
-            ),
-        ])
-        await self.run_unstructured_turn(prompt, step="study_framework")
 
     async def review_direction(self, exploration_item_id: str) -> tuple[bool, str] | None:
         """Review `exploration_item_id`'s pending proposal and return `(approved, reason)` or `None`.

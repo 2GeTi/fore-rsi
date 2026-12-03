@@ -3,9 +3,11 @@
 
 """Explorer role driving baseline preparation, direction proposals, implementation, and conclusions.
 
-The initial `workgroup-1` `ExplorerAgent` studies the framework, registers baseline `#0`,
-captures a `ForkSnapshot` for parallel sibling workgroups, and concludes `#0`'s baseline
-measurement before continuing into normal candidate rounds in its own pane.
+When `shared/target_profile.md` is not yet on disk, `workgroup-1`'s `ExplorerAgent` distills a
+reusable target profile once before registering baseline `#0` (or adopting `--reference` nodes);
+all exploration workgroups start from clean zero-context conversations, consult `shared/` and
+`knowledge_base/` on demand, write long Markdown notes directly to `.md` draft files, and submit
+lightweight structured metadata via MCP tool parameters.
 """
 
 from pathlib import Path
@@ -38,10 +40,10 @@ if TYPE_CHECKING:
 class ExplorerAgent(BaseAgent):
     """Own one Explorer conversation; `ExplorationPool` and `ExplorationSubflow` own durable items.
 
-    Step progression across baseline and forked sessions:
-        [workgroup-1]   `study_framework` --> `prepare_baseline` (`#0`) --> `snapshot_fork_source`
-                            --> [optional `#0` measurement & `conclude_exploration`] --> candidate rounds
-        [forked groups] `propose_direction` --> `explore_item` --> [experiment] --> `conclude_exploration`
+    Step progression across persistent zero-context workgroups:
+        [workgroup-1] `study_framework` (when `target_profile.md` absent) --> `prepare_baseline` (`#0`)
+                          --> [optional `#0` measurement & `conclude_exploration`] --> candidate rounds
+        [workgroup-k] `propose_direction` --> `explore_item` --> [experiment] --> `conclude_exploration`
     """
 
     role_name = "Explorer"
@@ -54,14 +56,15 @@ class ExplorerAgent(BaseAgent):
         *,
         workflow: "DefaultWorkflow",
     ) -> None:
-        """Bind Explorer MCP tools to `self` so forked members never mutate the seed's state."""
+        """Bind Explorer MCP tools to `self` and configure workgroup-scoped system instructions."""
         self.workflow = workflow
         self.workspaces_directory = workflow.workspaces_directory
         self.drafts_directory = workflow.workflow_runtime_directory / "drafts"
         self.current_exploration_item_id: str | None = None
         self.required_parent_exploration_id: str | None = None
         self.reported_no_viable_direction = False
-        self.submission_path: Path | None = None
+        self.record_draft_path: Path | None = None
+        self.spec_draft_path: Path | None = None
         self.submitted_parent_entries: dict[str, str] = {}
         self.next_action: tuple[NextAction, str, bool] | None = None
         self.staged_reference_adoption: ReferenceAdoptionPlan | None = None
@@ -97,7 +100,7 @@ class ExplorerAgent(BaseAgent):
         )
 
     # ------------------------------------------------------------------
-    # Seed initialization and per-round exploration steps
+    # Target-profile bootstrap and per-round exploration steps
     # ------------------------------------------------------------------
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
@@ -105,9 +108,10 @@ class ExplorerAgent(BaseAgent):
         return (self.current_exploration_item_id,) if self.current_exploration_item_id is not None else ()
 
     async def study_framework(self, task_file: Path) -> None:
-        """Study the task requirements and repository architecture in the seed conversation before forking.
+        """Distill task invariants, repository architecture, and hot paths into `shared/target_profile.md`.
 
-        Called once on the seed Explorer by `ExplorationSubflow.initialize_explorers`.
+        Called once by `ExplorationSubflow.ensure_target_profile` only when `target_profile.md`
+        does not yet exist on disk.
         """
         prompt = merge_prompts(
             [
@@ -122,6 +126,12 @@ class ExplorerAgent(BaseAgent):
             ]
         )
         await self.run_unstructured_turn(prompt, step="study_framework")
+        if not self.workflow.has_target_profile() and not self.workflow.task.should_stop:
+            await self.run_unstructured_turn(
+                f"Write the distilled codebase and target profile directly to `{self.workflow.target_profile_path}` "
+                "now so all workgroups can consult it on demand.",
+                step="study_framework",
+            )
 
     async def prepare_baseline(
         self,
@@ -131,16 +141,19 @@ class ExplorerAgent(BaseAgent):
     ) -> None:
         """Prepare the starting `#0` checkout or stage compatible `--reference` nodes for review.
 
-        Called on the seed Explorer by `ExplorationSubflow.initialize_empty_pool`.
+        Called on `workgroup-1`'s Explorer by `ExplorationSubflow.initialize_empty_pool`.
         """
         self.workspaces_directory.mkdir(parents=True, exist_ok=True)
         self.staged_reference_adoption = None
         can_adopt = allow_reference_adoption and bool(self.workflow.reference_sessions)
         alternatives = (submit_reference_adoption,) if can_adopt else ()
+        prefix = f"{self.workgroup.workgroup_name}-{self.agent_name}"
         if not await self.request_step(
             "prepare_baseline",
             submit_exploration_item,
             *alternatives,
+            record_draft_path=self.drafts_directory / f"{prefix}-record.md",
+            spec_draft_path=self.drafts_directory / f"{prefix}-spec.md",
             can_adopt_references=can_adopt,
             adoption_tool=submit_reference_adoption.__name__,
             feedback=feedback,
@@ -152,38 +165,47 @@ class ExplorerAgent(BaseAgent):
     ) -> str | None:
         """Propose a candidate direction and return its registered item ID, or `None` if none remains.
 
-        Called under `direction_selection_lock` by `ExplorationSubflow.select_direction`:
+        Called concurrently across workgroups by `ExplorationSubflow.select_direction`:
             prompt `select_direction.j2`
-                +-- calls `submit_exploration_item`      --> returns `current_exploration_item_id`
-                +-- calls `report_no_viable_direction`   --> returns `None`
-                +-- attempts exhausted without tool call --> returns `None`
+                +-- writes `<wg>-<agent>-record.md` & calls `submit_exploration_item` --> item ID
+                +-- calls `report_no_viable_direction`                                --> `None`
+                +-- attempts exhausted without tool call                              --> `None`
         """
         self.current_exploration_item_id = None
         self.required_parent_exploration_id = required_parent_exploration_id
         self.reported_no_viable_direction = False
+        prefix = f"{self.workgroup.workgroup_name}-{self.agent_name}"
         if await self.request_step(
-            "select_direction", submit_exploration_item, report_no_viable_direction,
-            exploration_item_id=required_parent_exploration_id, feedback=feedback,
+            "select_direction",
+            submit_exploration_item,
+            report_no_viable_direction,
+            record_draft_path=self.drafts_directory / f"{prefix}-record.md",
+            exploration_item_id=required_parent_exploration_id,
+            feedback=feedback,
         ):
             return self.current_exploration_item_id
         return None
 
     async def explore_item(self, exploration_item_id: str, feedback: str | None) -> bool:
-        """Implement or revise `exploration_item_id` and submit its update draft for review.
+        """Implement or revise `exploration_item_id` and submit its `.md` notes + metadata for review.
 
         Called by `ExplorationSubflow.implement_and_review_item`; populates
         `self.submitted_parent_entries` for deferred parent attribution upon Checker approval.
         """
         self.current_exploration_item_id = exploration_item_id
         self.submitted_parent_entries = {}
-        path = self.drafts_directory / f"item-{exploration_item_id}-update.json"
         ancestors = sorted(
             self.workflow.exploration_pool.ancestor_ids(exploration_item_id),
             key=lambda key: (0, int(key)) if key.isdecimal() else (1, key),
         )
         return await self.request_step(
-            "exploration", submit_exploration_update, submission_path=path,
-            feedback=feedback, exploration_item_id=exploration_item_id, ancestor_ids=ancestors,
+            "exploration",
+            submit_exploration_update,
+            record_draft_path=self.drafts_directory / f"item-{exploration_item_id}-record.md",
+            spec_draft_path=self.drafts_directory / f"item-{exploration_item_id}-spec.md",
+            feedback=feedback,
+            exploration_item_id=exploration_item_id,
+            ancestor_ids=ancestors,
         )
 
     async def conclude_exploration(
@@ -196,16 +218,18 @@ class ExplorerAgent(BaseAgent):
         """
         self.current_exploration_item_id = exploration_item_id
         self.next_action = None
-        path = self.drafts_directory / f"item-{exploration_item_id}-conclusion.json"
         if await self.request_step(
-            "conclude_exploration", submit_next_action, submission_path=path,
-            exploration_item_id=exploration_item_id, feedback=feedback,
+            "conclude_exploration",
+            submit_next_action,
+            record_draft_path=self.drafts_directory / f"item-{exploration_item_id}-conclusion.md",
+            exploration_item_id=exploration_item_id,
+            feedback=feedback,
         ):
             return self.next_action
         return None
 
     # ------------------------------------------------------------------
-    # Shared JSON-draft + MCP submission step runner
+    # Shared Markdown-draft + MCP submission step runner
     # ------------------------------------------------------------------
 
     async def request_step(
@@ -213,26 +237,26 @@ class ExplorerAgent(BaseAgent):
         step: str,
         tool: AgentTool,
         *alternatives: AgentTool,
+        record_draft_path: Path,
+        spec_draft_path: Path | None = None,
         exploration_item_id: str | None = None,
-        submission_path: Path | None = None,
         **context: object,
     ) -> bool:
-        """Prepare `submission_path` under `runtime/workflow/drafts/`, render prompt, and await submission.
+        """Prepare `.md` draft paths under `runtime/workflow/drafts/`, render prompt, and await MCP call.
 
         Step execution flow:
-            clear stale `submission_path` --> render prompt with task, cache, pool item & draft path
-                --> `request_submission` (keeps draft file intact across validation retries)
-                --> unlink consumed draft on success & clear `self.submission_path` on exit
+            clear stale `.md` draft(s) --> render prompt with task, cache, pool item & `.md` paths
+                --> `request_submission` (keeps `.md` draft files intact across validation retries)
+                --> unlink consumed `.md` draft(s) on success & clear draft pointers on exit
         """
         name = tool.__name__
-        if submission_path is None:
-            submission_path = (
-                self.drafts_directory
-                / f"{self.workgroup.workgroup_name}-{self.agent_name}-proposal.json"
-            )
-        submission_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        submission_path = submission_path.resolve()
-        submission_path.unlink(missing_ok=True)
+        self.drafts_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        record_draft_path = record_draft_path.resolve()
+        record_draft_path.unlink(missing_ok=True)
+        if spec_draft_path is not None:
+            spec_draft_path = spec_draft_path.resolve()
+            spec_draft_path.unlink(missing_ok=True)
+
         await self.workflow.ensure_fresh_report()
         exploration_pool = self.workflow.exploration_pool
         context.update(
@@ -240,7 +264,8 @@ class ExplorerAgent(BaseAgent):
             workspaces_directory=self.workspaces_directory,
             shared_cache=self.workflow.shared_cache,
             tool=name,
-            submission_path=submission_path,
+            record_draft_path=record_draft_path,
+            spec_draft_path=spec_draft_path,
             comparison_catalog=exploration_pool.comparison_catalog(),
         )
         if exploration_item_id is not None:
@@ -254,19 +279,25 @@ class ExplorerAgent(BaseAgent):
         prompt = self.workflow.render_role_prompt(f"explorer/{step}.j2", context)
         choices = [name, *(alternative.__name__ for alternative in alternatives)]
         expected = ExpectedToolCalls(step=step, tools=frozenset(choices), require_all=False)
-        self.submission_path = submission_path
+        self.record_draft_path = record_draft_path
+        self.spec_draft_path = spec_draft_path
         submitted = False
         if not alternatives:
-            retry_note = f"Write or correct `{submission_path}` for the same step and call `{name}` again."
+            retry_note = (
+                f"Ensure `{record_draft_path}`"
+                + (f" (and `{spec_draft_path}` if needed)" if spec_draft_path is not None else "")
+                + f" is written and call `{name}` with valid arguments."
+            )
         elif step == "select_direction":
             retry_note = (
-                f"Write or correct `{submission_path}` for the same step and call `{name}` again. "
-                f"If no viable direction remains, call `{choices[1]}` instead."
+                f"Ensure `{record_draft_path}` is written and call `{name}` with valid arguments, "
+                f"or call `{choices[1]}` if no viable direction remains."
             )
         else:
             choice_list = ", ".join(f"`{choice}`" for choice in choices)
             retry_note = (
-                f"Write or correct `{submission_path}` for the chosen option and call one of: {choice_list}."
+                f"Ensure the required Markdown draft file is written (when registering `#0`) "
+                f"and call one of: {choice_list}."
             )
         try:
             submitted = await self.request_submission(
@@ -276,6 +307,9 @@ class ExplorerAgent(BaseAgent):
             )
             return submitted
         finally:
-            self.submission_path = None
+            self.record_draft_path = None
+            self.spec_draft_path = None
             if submitted:
-                submission_path.unlink(missing_ok=True)
+                record_draft_path.unlink(missing_ok=True)
+                if spec_draft_path is not None:
+                    spec_draft_path.unlink(missing_ok=True)

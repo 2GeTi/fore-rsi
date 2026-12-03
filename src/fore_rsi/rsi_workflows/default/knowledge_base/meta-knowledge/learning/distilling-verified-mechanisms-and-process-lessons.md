@@ -18,7 +18,7 @@ Conversely, treating a knowledge base as an unfiltered diary destroys its value 
 Effective knowledge curation rests on two separations:
 
 1. Separate domain `knowledge` from process `meta-knowledge`. Domain `knowledge` explains how the target system, model, algorithm, or phenomenon behaves—what works, what fails, why, and under what conditions (primarily distilled by Explorers and Experimenters). Process `meta-knowledge` explains how the team should investigate, design experiments, verify claims, and coordinate effectively (primarily distilled by the Watchdog from cross-branch patterns, and by researchers when an experimental method proves decisive).
-2. Separate raw session traces from portable topic entries. Per-item `record.md` files, `watchdog/<member>-review-<n>.md` snapshots, and `runtime/workflow/experiment_runbook.md` own chronological execution details and local host bindings. `<session>/knowledge_base/` owns self-contained, topic-indexed articles written clearly enough that a human or future workflow unfamiliar with the session transcript can understand the motivation, causal reasoning, method, and boundaries on first read.
+2. Separate raw session traces from portable topic entries. Per-item `record.md` files, `watchdog/<member>-review-<n>.md` snapshots, and `shared/experiment_runbook.md` own chronological execution details and local host bindings. `<session>/knowledge_base/` owns self-contained, topic-indexed articles written clearly enough that a human or future workflow unfamiliar with the session transcript can understand the motivation, causal reasoning, method, and boundaries on first read.
 
 ## Practice
 

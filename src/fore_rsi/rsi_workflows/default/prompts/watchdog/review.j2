@@ -10,6 +10,7 @@ Early anomaly wake reason(s) — investigate these first:
 {% endfor %}{% endif %}
 Use the records relevant to the question:
 - Session overview report: `{{ overview_report_path }}` (all nodes, parent lineages, statuses, outcomes, knowledge links, and side-by-side measurements).
+- Shared target profile & runbook: `{{ target_profile_path }}`, `{{ runbook_path }}` (under `{{ shared_directory }}`).
 - Exploration graph: `{{ pool.database_path.resolve() }}` (open SQLite read-only).
 - Exploration items: `{{ pool.directory.resolve() }}`. Each item's `progress.md` gives its current status; `record.md` holds its detailed notes, wall-clock experiment durations, and measurements.
 - Live experiment queue and running durations: {{ experiment_runtime | tojson }}

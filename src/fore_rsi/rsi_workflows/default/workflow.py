@@ -11,7 +11,7 @@ and keeps `<session>/report.md` synchronized with live and terminal pool updates
 import asyncio
 import json
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from time import monotonic
 from typing import ClassVar, Literal
@@ -36,7 +36,7 @@ from fore_rsi.workflow_runtimes.base_agent import (
     BaseAgent,
     first_recoverable_fault,
 )
-from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
+from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow, ReferenceSession
 from fore_rsi.workflow_runtimes.exploration_pool import ExplorationPool
 from fore_rsi.workflow_runtimes.knowledge_base import KnowledgeBase
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
@@ -77,6 +77,8 @@ class DefaultWorkflow(BaseWorkflow):
     workflow_name = "default"
     supports_standby = True
     WORKSPACES_DIR_NAME: ClassVar[str] = "workspaces"
+    TARGET_PROFILE_FILENAME: ClassVar[str] = "target_profile.md"
+    RUNBOOK_FILENAME: ClassVar[str] = "experiment_runbook.md"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
 
@@ -99,13 +101,19 @@ class DefaultWorkflow(BaseWorkflow):
         self.overview_report_path = (self.session_directory / "report.md").resolve()
         self.shared_docs = SharedDocs(self.session_directory)
         self.shared_directory = self.shared_docs.directory.resolve()
-        self.runbook_path = self.shared_docs.resolve_or_migrate_doc("experiment_runbook.md")
+        self.target_profile_path = self.shared_docs.resolve_or_migrate_doc(
+            self.TARGET_PROFILE_FILENAME
+        )
+        self.runbook_path = self.shared_docs.resolve_or_migrate_doc(self.RUNBOOK_FILENAME)
         self.task = Task(self.session_directory, auto_start_clock=False)
         self.exploration_pool = ExplorationPool(self.session_directory)
         self.knowledge_base = KnowledgeBase(
             self.session_directory,
             builtin_roots=self.knowledge_base_dirs,
         )
+        self.initial_reference_resolved = asyncio.Event()
+        if not self.reference_sessions or not self.exploration_pool.is_empty():
+            self.initial_reference_resolved.set()
         self.checkpoint = DefaultWorkflowCheckpoint()
         self.subflows_restored = True
         self.active_event = asyncio.Event()
@@ -319,8 +327,34 @@ class DefaultWorkflow(BaseWorkflow):
                 paused.add((group.workgroup_name, group.checker_name))
         return paused
 
+    def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
+        """Bind read-only `--reference` sessions and gate Experimenter seed study until adoption resolves."""
+        super().bind_reference_sessions(reference_sessions)
+        if self.reference_sessions and self.exploration_pool.is_empty():
+            self.initial_reference_resolved.clear()
+        else:
+            self.initial_reference_resolved.set()
+
+    def has_target_profile(self) -> bool:
+        """Return whether a non-empty `shared/target_profile.md` already exists on disk."""
+        try:
+            return self.target_profile_path.is_file() and self.target_profile_path.stat().st_size > 0
+        except OSError:
+            return False
+
+    def has_experiment_runbook(self) -> bool:
+        """Return whether a non-empty `shared/experiment_runbook.md` already exists on disk."""
+        try:
+            return self.runbook_path.is_file() and self.runbook_path.stat().st_size > 0
+        except OSError:
+            return False
+
     def ensure_subflows_restored(self) -> None:
         """Restore subflow queues and group checkpoints once before mutating resumed subflows."""
+        if self.reference_sessions and self.exploration_pool.is_empty():
+            self.initial_reference_resolved.clear()
+        else:
+            self.initial_reference_resolved.set()
         if self.subflows_restored:
             return
         self.subflows_restored = True
@@ -328,7 +362,7 @@ class DefaultWorkflow(BaseWorkflow):
             self.experiments.restore_from_checkpoint(self.checkpoint)
             self.exploration.restore_from_checkpoint(self.checkpoint)
             if (
-                self.experiments.experimenter_fork_sources
+                self.has_experiment_runbook()
                 and not (
                     self.experiments.team_experiments.keys()
                     - self.experiments.awaiting_cleanup
@@ -598,27 +632,6 @@ class DefaultWorkflow(BaseWorkflow):
         self.task.flush_elapsed()
         if not hasattr(self, "exploration") or not hasattr(self, "experiments"):
             return
-        explorer_snapshots = {
-            **self.checkpoint.explorer_fork_snapshots,
-            **{
-                harness_name: snap.runtime_source.identifier
-                for harness_name, snap in self.exploration.explorer_fork_sources.items()
-            },
-        }
-        checker_snapshots = {
-            **self.checkpoint.checker_fork_snapshots,
-            **{
-                harness_name: snap.runtime_source.identifier
-                for harness_name, snap in self.exploration.checker_fork_sources.items()
-            },
-        }
-        experimenter_snapshots = {
-            **self.checkpoint.experimenter_fork_snapshots,
-            **{
-                harness_name: snap.runtime_source.identifier
-                for harness_name, snap in self.experiments.experimenter_fork_sources.items()
-            },
-        }
         watchdog_entry = self.checkpoint.watchdog
         if (wd_group := self.workgroups.workgroups_by_name.get("watchdog")) is not None:
             wd_name = wd_group.saved_agent_names.get(WatchdogAgent.role_name)
@@ -675,9 +688,11 @@ class DefaultWorkflow(BaseWorkflow):
             coordinator_name=self.workgroups.global_workgroup.saved_agent_names.get(
                 CoordinatorAgent.role_name, self.checkpoint.coordinator_name
             ),
-            explorer_fork_snapshots=dict(sorted(explorer_snapshots.items())),
-            checker_fork_snapshots=dict(sorted(checker_snapshots.items())),
-            experimenter_fork_snapshots=dict(sorted(experimenter_snapshots.items())),
+            explorer_fork_snapshots=dict(sorted(self.checkpoint.explorer_fork_snapshots.items())),
+            checker_fork_snapshots=dict(sorted(self.checkpoint.checker_fork_snapshots.items())),
+            experimenter_fork_snapshots=dict(
+                sorted(self.checkpoint.experimenter_fork_snapshots.items())
+            ),
             baseline_workgroup=(
                 self.exploration.baseline_group.workgroup_name
                 if self.exploration.baseline_group is not None
@@ -800,6 +815,7 @@ class DefaultWorkflow(BaseWorkflow):
             "overview_report_path": self.overview_report_path,
             "pool_directory": self.exploration_pool.directory.resolve(),
             "shared_directory": self.shared_directory,
+            "target_profile_path": self.target_profile_path,
             "runbook_path": self.runbook_path,
             "knowledge_base": self.knowledge_base,
             "reference_sessions": self.reference_sessions,
