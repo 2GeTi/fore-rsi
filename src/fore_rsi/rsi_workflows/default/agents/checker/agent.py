@@ -117,23 +117,24 @@ class CheckerAgent(BaseAgent):
         return self.exploration_check if submitted else None
 
     async def review_progress(
-        self, exploration_item_id: str, conclusion: str,
+        self, exploration_item_id: str, conclusion: str, *, publish: bool,
     ) -> ProgressCheck | None:
         """Verify whether `exploration_item_id` may finalize (`approved`) and contributed `made_progress`."""
         submitted = await self.request_review(
-            "check_progress", submit_progress_check, exploration_item_id, conclusion=conclusion,
+            "check_progress", submit_progress_check, exploration_item_id, conclusion=conclusion, publish=publish,
         )
         return self.progress_check if submitted else None
 
     async def review_finish(
-        self, exploration_item_id: str, reason: str, *, attempts_left: int,
+        self, exploration_item_id: str, reason: str, *, attempts_left: int, publish: bool,
     ) -> FinishCheck | None:
         """Review an Explorer's request to finish its branch within `attempts_left` remaining turns.
 
         Called by `ExplorationSubflow.conclude_item`.
         """
         submitted = await self.request_review(
-            "check_finish", submit_finish_check, exploration_item_id, reason=reason, attempts_left=attempts_left,
+            "check_finish", submit_finish_check, exploration_item_id,
+            reason=reason, attempts_left=attempts_left, publish=publish,
         )
         return self.finish_check if submitted else None
 

@@ -904,7 +904,7 @@ class ExplorationSubflow:
 
             remaining = limit - self.finish_review_attempts[group]
             review = await checker.review_finish(
-                exploration_item_id, conclusion, attempts_left=remaining,
+                exploration_item_id, conclusion, attempts_left=remaining, publish=publish,
             )
             if review is None:
                 self.finalize_aborted_item(
@@ -955,7 +955,7 @@ class ExplorationSubflow:
                                                                 to a fresh unconstrained frontier round
         """
         checker = group.member(CheckerAgent)
-        progress = await checker.review_progress(exploration_item_id, conclusion)
+        progress = await checker.review_progress(exploration_item_id, conclusion, publish=publish)
         if progress is None:
             self.finalize_aborted_item(
                 group, exploration_item_id, "Checker did not submit the progress review."
@@ -1102,7 +1102,7 @@ class ExplorationSubflow:
 
             remaining = limit - self.finish_review_attempts[group]
             review = await checker.review_finish(
-                BASELINE_ID, conclusion, attempts_left=remaining
+                BASELINE_ID, conclusion, attempts_left=remaining, publish=True,
             )
             if review is None:
                 self.finalize_aborted_item(
@@ -1142,7 +1142,7 @@ class ExplorationSubflow:
     ) -> RoundDecision | tuple[Literal["rejected"], str]:
         """Verify `#0`'s baseline readiness with Checker, settle `#0`, and enter candidate rounds."""
         checker = group.member(CheckerAgent)
-        progress = await checker.review_progress(BASELINE_ID, conclusion)
+        progress = await checker.review_progress(BASELINE_ID, conclusion, publish=True)
         if progress is None:
             self.finalize_aborted_item(
                 group, BASELINE_ID, "Checker did not submit the baseline progress review."

@@ -29,20 +29,21 @@ def resolve_project_path(path: Path) -> Path:
     return (project_root / path).resolve()
 
 
-def write_private_text(path: Path, text: str) -> None:
+def write_private_text(path: Path, text: str, *, newline: str | None = None) -> None:
     """Atomically write UTF-8 `text` to `path` inside a `0700` parent directory.
 
     Used across `agent_runtimes` (`.mcp-url`, `.session`, `fork.json`, `.instructions.md`),
     `workflow_runtimes` (`workflow.json`, task/pool/Watchdog files), `reporting` (`report.md`),
     and `config` (`ui-language`). Stages a sibling `NamedTemporaryFile` in `path.parent` before
     calling `Path.replace` so concurrent readers never observe truncated JSON or capability URLs,
-    and unlinks any leftover staging file on failure.
+    and unlinks any leftover staging file on failure. Pass `newline="\n"` for formats that require
+    LF on every platform.
     """
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:
         with NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, delete_on_close=False
+            mode="w", encoding="utf-8", newline=newline, dir=path.parent, delete_on_close=False
         ) as temporary:
             temporary_path = Path(temporary.name)
             temporary.write(text)
