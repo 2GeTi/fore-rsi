@@ -777,9 +777,11 @@ def archive_retired_workspace(checkout: Path, patch_file: Path) -> None:
                         continue
                     untracked_rel_paths.append(candidate.relative_to(checkout_root).as_posix())
 
+        truncation_marker = "\n# [truncated]\n"
+        reserved_bytes = (1 if status_header else 0) + len(truncation_marker.encode("utf-8"))
         truncated_early = False
         for rel_str in untracked_rel_paths:
-            if budget_bytes >= MAX_ARCHIVED_DIFF_BYTES:
+            if budget_bytes + reserved_bytes >= MAX_ARCHIVED_DIFF_BYTES:
                 truncated_early = True
                 break
             parts = rel_str.split("/")
@@ -797,6 +799,7 @@ def archive_retired_workspace(checkout: Path, patch_file: Path) -> None:
             try:
                 st = cur.stat()
                 if st.st_size > MAX_ARCHIVED_DIFF_BYTES:
+                    truncated_early = True
                     continue
                 raw = cur.read_bytes()
             except OSError:
@@ -809,8 +812,12 @@ def archive_retired_workspace(checkout: Path, patch_file: Path) -> None:
                 continue
             executable = os.name != "nt" and bool(st.st_mode & 0o111)
             patch_entry = format_untracked_file_diff(rel_str, text, executable=executable)
+            entry_bytes = len(patch_entry.encode("utf-8"))
+            if budget_bytes + entry_bytes + reserved_bytes > MAX_ARCHIVED_DIFF_BYTES:
+                truncated_early = True
+                continue
             diff_blocks.append(patch_entry)
-            budget_bytes += len(patch_entry.encode("utf-8"))
+            budget_bytes += entry_bytes
 
         if status_header and diff_blocks:
             combined = f"{status_header}\n{''.join(diff_blocks)}"
@@ -823,12 +830,10 @@ def archive_retired_workspace(checkout: Path, patch_file: Path) -> None:
 
         encoded = combined.encode("utf-8")
         if len(encoded) > MAX_ARCHIVED_DIFF_BYTES:
-            combined = (
-                encoded[:MAX_ARCHIVED_DIFF_BYTES].decode("utf-8", errors="ignore").rstrip("\n")
-                + "\n# [truncated]\n"
-            )
+            limit = MAX_ARCHIVED_DIFF_BYTES - len(truncation_marker.encode("utf-8"))
+            combined = encoded[:limit].decode("utf-8", errors="ignore").rstrip("\n") + truncation_marker
         elif truncated_early:
-            combined = combined.rstrip("\n") + "\n# [truncated]\n"
+            combined = combined.rstrip("\n") + truncation_marker
         write_private_text(patch_file, combined)
 
 
