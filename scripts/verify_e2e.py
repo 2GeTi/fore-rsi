@@ -15,15 +15,21 @@ import asyncio
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import closing, suppress
 from importlib.metadata import distribution
 from pathlib import Path
 from typing import ClassVar
+from uuid import uuid4
+
+import psutil
 
 SANDBOX_SENTINEL = "FORE_RSI_E2E_SANDBOX"
+SANDBOX_ID_ENV = "FORE_RSI_E2E_SANDBOX_ID"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -404,11 +410,74 @@ async def verify_end_to_end(
         ).stdout
         if str(session_dir) in wt_list:
             raise AssertionError(f"`fore-rsi delete` did not prune cached repo worktrees:\n{wt_list}")
+
+        # Verify orphaned `WorkflowRunner` hosts self-stop without resurrecting deleted directories.
+        from fore_rsi.workflow_runtimes.task import Task
+
+        abandon_entered = asyncio.Event()
+
+        class AbandonCheckWorkflow(BaseWorkflow):
+            workflow_name = "abandon-check"
+
+            def __init__(self, config: WorkflowConfig, session_directory: Path) -> None:
+                super().__init__(config, session_directory)
+                self.task = Task(self.session_directory)
+
+            async def run_workflow(self, workspace_id: str) -> WorkflowState | None:
+                self.task.publish_task(ref_task_sub)
+                abandon_entered.set()
+                await asyncio.sleep(30.0)
+                return WorkflowState.COMPLETED
+
+            async def close_workflow(self) -> None:
+                self.task.close_submissions()
+
+        abandon_name = "abandon-session"
+        abandon_dir = WorkflowRunner.session_directory(output_dir, abandon_name)
+        abandon_runner = WorkflowRunner(
+            AbandonCheckWorkflow,
+            WorkflowConfig(workflow_name="abandon-check"),
+            abandon_name,
+            output_dir,
+            cache_dir=cache_dir,
+        )
+        abandon_task = asyncio.create_task(abandon_runner.run(""))
+        await asyncio.wait_for(abandon_entered.wait(), timeout=5.0)
+        shutil.rmtree(abandon_dir)
+        await asyncio.wait_for(abandon_task, timeout=5.0)
+        if abandon_dir.exists() or not abandon_runner.workflow.storage_abandoned:
+            raise AssertionError(
+                "Expected orphaned `WorkflowRunner` to exit without recreating its deleted session directory."
+            )
+
+        # Verify detached `fore-rsi-terminal` servers self-exit without recreating `session.json`
+        # if their session socket directory is unlinked externally.
+        orphan_term_name = "orphan-sock-check"
+        await run_terminal(["server", "start"], orphan_term_name, capture_output=True)
+        orphan_state_dir = user_state_dir() / "sessions" / orphan_term_name
+        if not (orphan_state_dir / "herdr.sock").exists():
+            raise AssertionError("Expected `orphan-sock-check` socket before unlinking.")
+        shutil.rmtree(orphan_state_dir)
+        deadline = time.monotonic() + 5.0
+        while find_sandbox_processes(os.environ.get(SANDBOX_ID_ENV, ""), needle="fore-rsi-terminal"):
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    "Detached `fore-rsi-terminal server` did not self-exit after its socket directory was removed."
+                )
+            await asyncio.sleep(0.15)
+        if orphan_state_dir.exists():
+            raise AssertionError(
+                "Unlinked `fore-rsi-terminal` server recreated its deleted session directory on shutdown."
+            )
     finally:
         if session_dir.exists() or session_name in read_session_bindings():
             await asyncio.to_thread(
                 run_cli, ["delete", "--session", session_name, "--output-dir", str(output_dir)]
             )
+        with suppress(Exception):
+            await run_terminal(["session", "stop", "--", session_name], capture_output=True)
+        with suppress(Exception):
+            await run_terminal(["session", "delete", "--", session_name], capture_output=True)
 
 
 def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
@@ -672,6 +741,62 @@ async def verify_agy_post_error_retry_state_machine() -> None:
                 )
         else:
             raise AssertionError("Expected expired background wait to raise `RuntimeError`.")
+
+        # Verify `remove_workflow_storage` cleans `.db`/`.db-wal`/`.pb`, `brain/<uuid>`,
+        # `member-*.seed-id`, `checkpoint.json` `retired_records`, `conversation_summaries.db`,
+        # and `mcp/frsi_*` while leaving unrelated conversations untouched.
+        from fore_rsi.utils.paths import write_private_text
+
+        member_cid = str(uuid4())
+        seed_cid = str(uuid4())
+        retired_cid = str(uuid4())
+        keep_cid = str(uuid4())
+        write_private_text(runtime.id_file, member_cid + "\n")
+        write_private_text(runtime.id_file.with_suffix(".seed-id"), seed_cid + "\n")
+        write_private_text(runtime.harness_directory / "mcp-name", "frsi_testcleanup\n")
+        agy_store = Path.home() / ".gemini" / "antigravity-cli"
+        conv_dir = agy_store / "conversations"
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        (agy_store / "mcp" / "frsi_testcleanup").mkdir(parents=True, exist_ok=True)
+        for cid in (member_cid, seed_cid, retired_cid, keep_cid):
+            write_private_text(conv_dir / f"{cid}.db", "sqlite-stub")
+            write_private_text(conv_dir / f"{cid}.db-wal", "wal-stub")
+            write_private_text(
+                agy_store / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl",
+                "{}\n",
+            )
+        retired_transcript = (
+            agy_store / "brain" / retired_cid / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        write_private_text(
+            Path(tmp) / "runtime" / "workflow" / "checkpoint.json",
+            json.dumps({"retired_records": {"workgroup-1/explorer-1": [str(retired_transcript)]}}),
+        )
+        with closing(sqlite3.connect(agy_store / "conversation_summaries.db")) as conn, conn:
+            conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY)")
+            conn.execute("CREATE TABLE conversations_fts (conversation_id TEXT)")
+            conn.execute("CREATE TABLE conversation_parents (conversation_id TEXT, parent_id TEXT)")
+            for cid in (member_cid, seed_cid, retired_cid, keep_cid):
+                conn.execute("INSERT INTO conversation_summaries VALUES (?)", (cid,))
+                conn.execute("INSERT INTO conversations_fts VALUES (?)", (cid,))
+            conn.execute("INSERT INTO conversation_parents VALUES (?, ?)", (member_cid, seed_cid))
+
+        await AntigravityAgentRuntime.remove_workflow_storage(Path(tmp))
+        for removed_cid in (member_cid, seed_cid, retired_cid):
+            if (
+                (conv_dir / f"{removed_cid}.db").exists()
+                or (conv_dir / f"{removed_cid}.db-wal").exists()
+                or (agy_store / "brain" / removed_cid).exists()
+            ):
+                raise AssertionError(f"`remove_workflow_storage` leaked files for {removed_cid}.")
+        if (agy_store / "mcp" / "frsi_testcleanup").exists():
+            raise AssertionError("`remove_workflow_storage` leaked `mcp/frsi_testcleanup`.")
+        if not (conv_dir / f"{keep_cid}.db").is_file() or not (agy_store / "brain" / keep_cid).is_dir():
+            raise AssertionError("`remove_workflow_storage` touched an unrelated conversation.")
+        with closing(sqlite3.connect(agy_store / "conversation_summaries.db")) as conn:
+            remaining = [r[0] for r in conn.execute("SELECT conversation_id FROM conversation_summaries")]
+            if remaining != [keep_cid]:
+                raise AssertionError(f"Unexpected remaining conversation summaries: {remaining!r}")
 
 
 async def verify_submit_and_failure_reporting() -> None:
@@ -3379,6 +3504,7 @@ def run_in_isolated_sandbox(raw_args: list[str]) -> int:
     real_home = Path.home()
     with tempfile.TemporaryDirectory(prefix="frsi-", dir=short_root) as tmp:
         sandbox = Path(tmp).resolve()
+        sandbox_id = f"{sandbox.name}-{os.getpid()}"
         home, cfg, state, data, work, mpl = (sandbox / name for name in ("h", "c", "s", "d", "w", "m"))
         for directory in (home, cfg, state, data, work, mpl):
             directory.mkdir(parents=True, exist_ok=True)
@@ -3388,6 +3514,7 @@ def run_in_isolated_sandbox(raw_args: list[str]) -> int:
         env = {
             **os.environ,
             SANDBOX_SENTINEL: "1",
+            SANDBOX_ID_ENV: sandbox_id,
             "HOME": str(home),
             "USERPROFILE": str(home),
             "XDG_CONFIG_HOME": str(cfg),
@@ -3398,12 +3525,70 @@ def run_in_isolated_sandbox(raw_args: list[str]) -> int:
             "MPLBACKEND": "Agg",
             "MPLCONFIGDIR": str(mpl),
         }
-        return subprocess.run(
-            [sys.executable, "-P", str(Path(__file__).resolve()), *raw_args],
-            cwd=work,
-            env=env,
-            check=False,
-        ).returncode
+        try:
+            returncode = subprocess.run(
+                [sys.executable, "-P", str(Path(__file__).resolve()), *raw_args],
+                cwd=work,
+                env=env,
+                check=False,
+            ).returncode
+            if returncode == 0:
+                deadline = time.monotonic() + 3.0
+                leaked = find_sandbox_processes(sandbox_id)
+                while leaked and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                    leaked = find_sandbox_processes(sandbox_id)
+                if leaked:
+                    details = ", ".join(f"{p.pid}:{p.name()}" for p in leaked)
+                    print(
+                        f"ForeRSI E2E verification leaked background process(es): {details}",
+                        file=sys.stderr,
+                    )
+                    return 1
+            return returncode
+        finally:
+            terminate_sandbox_processes(sandbox_id)
+
+
+def find_sandbox_processes(sandbox_id: str, *, needle: str | None = None) -> list[psutil.Process]:
+    """Return live non-zombie processes tagged with `SANDBOX_ID_ENV == sandbox_id`."""
+    if not sandbox_id:
+        return []
+    self_pid = os.getpid()
+    matched: list[psutil.Process] = []
+    for proc in psutil.process_iter(["pid", "name", "status"]):
+        if proc.pid == self_pid:
+            continue
+        try:
+            if proc.info.get("status") in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                continue
+            proc_env = proc.environ()
+            if proc_env.get(SANDBOX_ID_ENV) != sandbox_id:
+                continue
+            if needle is not None:
+                cmdline = " ".join(proc.cmdline())
+                if needle not in (proc.info.get("name") or "") and needle not in cmdline:
+                    continue
+            matched.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return matched
+
+
+def terminate_sandbox_processes(sandbox_id: str) -> None:
+    """Terminate and reap any leftover processes spawned inside `sandbox_id`."""
+    survivors = find_sandbox_processes(sandbox_id)
+    if not survivors:
+        return
+    for proc in survivors:
+        with suppress(psutil.Error):
+            proc.terminate()
+    _, alive = psutil.wait_procs(survivors, timeout=2.0)
+    for proc in alive:
+        with suppress(psutil.Error):
+            proc.kill()
+    if alive:
+        psutil.wait_procs(alive, timeout=1.0)
 
 
 def run_cli(arguments: list[str]) -> subprocess.CompletedProcess[str]:

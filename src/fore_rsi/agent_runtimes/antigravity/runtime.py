@@ -8,11 +8,13 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
 from collections import deque
 from collections.abc import Sequence
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import ClassVar, Self
 from uuid import UUID, uuid4
@@ -34,7 +36,7 @@ from fore_rsi.agent_runtimes.base_runtime import (
 )
 from fore_rsi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
 from fore_rsi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
-from fore_rsi.config import AgentConfig
+from fore_rsi.config import AgentConfig, WorkflowConfig
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.terminal import run_terminal
 
@@ -793,25 +795,82 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     @classmethod
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
-        """Delete `.pb` conversation blobs, `brain/<uuid>` trees, and `frsi_*` MCP caches."""
+        """Delete `.db`/`.pb` conversation stores, `brain/<uuid>` trees, summaries, and `frsi_*` MCP caches."""
         agy_directory = cls.harness_dir(workflow_directory)
         native_root = Path.home() / ".gemini"
-        for record in (*agy_directory.glob("member-*.id"), *agy_directory.glob("snapshot-*.id")):
+        session_ids: set[str] = set()
+        for record in (
+            *agy_directory.glob("member-*.id"),
+            *agy_directory.glob("member-*.seed-id"),
+            *agy_directory.glob("snapshot-*.id"),
+        ):
             try:
-                session_id = str(UUID(record.read_text(encoding="utf-8").strip()))
+                session_ids.add(str(UUID(record.read_text(encoding="utf-8").strip())))
             except (OSError, ValueError):
                 continue
-            for store in ("antigravity-cli", "antigravity"):
-                store_root = native_root / store
-                (store_root / "conversations" / f"{session_id}.pb").unlink(missing_ok=True)
+
+        checkpoint_path = (
+            workflow_directory
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            / "checkpoint.json"
+        )
+        if checkpoint_path.is_file():
+            with suppress(OSError, ValueError):
+                raw_ckpt = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+                retired = raw_ckpt.get("retired_records") if isinstance(raw_ckpt, dict) else None
+                if isinstance(retired, dict):
+                    for paths in retired.values():
+                        if not isinstance(paths, list):
+                            continue
+                        for raw_path in paths:
+                            if not isinstance(raw_path, str):
+                                continue
+                            parts = Path(raw_path).parts
+                            if "brain" in parts:
+                                idx = parts.index("brain")
+                                if idx + 1 < len(parts):
+                                    with suppress(ValueError):
+                                        session_ids.add(str(UUID(parts[idx + 1])))
+
+        for store in ("antigravity-cli", "antigravity"):
+            store_root = native_root / store
+            conv_root = store_root / "conversations"
+            for session_id in session_ids:
+                for suffix in (".pb", ".db", ".db-wal", ".db-shm"):
+                    (conv_root / f"{session_id}{suffix}").unlink(missing_ok=True)
                 shutil.rmtree(store_root / "brain" / session_id, ignore_errors=True)
+            summaries_db = store_root / "conversation_summaries.db"
+            if session_ids and summaries_db.is_file():
+                with suppress(sqlite3.Error, OSError), closing(
+                    sqlite3.connect(summaries_db, timeout=2.0)
+                ) as conn, conn:
+                    placeholders = ",".join("?" for _ in session_ids)
+                    params = tuple(session_ids)
+                    for table in ("conversation_summaries", "conversations_fts"):
+                        with suppress(sqlite3.Error):
+                            conn.execute(
+                                f"DELETE FROM {table} WHERE conversation_id IN ({placeholders})",
+                                params,
+                            )
+                    with suppress(sqlite3.Error):
+                        conn.execute(
+                            f"DELETE FROM conversation_parents WHERE conversation_id IN ({placeholders}) "
+                            f"OR parent_id IN ({placeholders})",
+                            params + params,
+                        )
+
         name_file = agy_directory / "mcp-name"
         if name_file.is_file():
             try:
                 mcp_name = name_file.read_text(encoding="utf-8").strip()
             except OSError:
                 mcp_name = ""
-            if mcp_name.startswith("frsi_") and "/" not in mcp_name and "\\" not in mcp_name:
+            if (
+                mcp_name.startswith(("frsi_", "fore_rsi_"))
+                and "/" not in mcp_name
+                and "\\" not in mcp_name
+            ):
                 for store in ("antigravity-cli", "antigravity"):
                     shutil.rmtree(native_root / store / "mcp" / mcp_name, ignore_errors=True)
 
