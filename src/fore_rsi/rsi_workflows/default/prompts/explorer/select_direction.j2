@@ -26,7 +26,7 @@ Session budget status: {{ budget_status | tojson }} — size validation stages s
 {% endif %}{% if active_items is defined and active_items %}
 Active sibling branches (do not duplicate an identical mechanism on the same parent): {{ active_items | tojson }}
 {% endif %}{% if selecting_peers is defined and selecting_peers %}
-Concurrent direction selection: your workgroup (`{{ workgroup_name }}`) is selecting alongside {{ selecting_peers | tojson }}. Send a one-line direction intent via `send_message` (`list_team_members` if needed) once you pick your target so simultaneous proposals diversify across synthesis and orthogonal bottlenecks instead of colliding.
+Concurrent direction selection: your workgroup (`{{ workgroup_name }}`) is selecting alongside {{ selecting_peers | tojson }}. Check or note one-line direction intents under `{{ shared_directory }}` (and use native peer messaging via `list_team_members` when your CLI provides it) so simultaneous proposals diversify across synthesis and orthogonal bottlenecks instead of colliding.
 {% endif %}
 {% set session_kb = knowledge_base.active_session_index_path("knowledge") %}
 {% set session_meta = knowledge_base.active_session_index_path("meta-knowledge") %}
