@@ -22,6 +22,7 @@ from websockets.exceptions import WebSocketException
 from fore_rsi.agent_runtimes.codex.threads import CodexThread
 from fore_rsi.agent_runtimes.context_window import resolve_model_context_window
 from fore_rsi.config import AgentConfig
+from fore_rsi.utils.process import BACKGROUND_PROCESS_FLAGS
 
 
 class CodexAppServerError(RuntimeError):
@@ -110,6 +111,7 @@ class CodexAppServer:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         # Port 0 lets the OS assign a free port atomically; read the bound port from stderr, then
         # drain remaining stderr lines asynchronously into debug logs.

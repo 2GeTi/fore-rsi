@@ -10,6 +10,8 @@ import sys
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 
+from fore_rsi.utils.process import BACKGROUND_PROCESS_FLAGS
+
 CANCELLED_SIGN_IN = "fore-rsi: Sign-in was not completed; session was not started."
 
 
@@ -32,6 +34,7 @@ async def run_auth_probe(
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        creationflags=BACKGROUND_PROCESS_FLAGS,
     )
     try:
         async with asyncio.timeout(timeout_seconds):
