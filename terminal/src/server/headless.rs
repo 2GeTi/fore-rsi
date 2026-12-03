@@ -88,6 +88,7 @@ mod surface_interest;
 // Yield to scheduled work and rendering between batches; select! below
 // immediately wakes for any messages left in either external queue.
 const EXTERNAL_EVENT_DRAIN_LIMIT: usize = 64;
+const SOCKET_OWNERSHIP_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 pub use bootstrap::run_server;
 use lifecycle::wait_for_live_handoff_response_write;
@@ -430,6 +431,7 @@ impl HeadlessServer {
         let mut needs_render = true;
         let mut needs_full_render = true;
         let mut needs_graphics_render = false;
+        let mut last_socket_ownership_check = Instant::now();
 
         loop {
             crate::render_prof::event("loop.tick");
@@ -447,6 +449,20 @@ impl HeadlessServer {
             if self.host_shutdown_requested() {
                 self.initiate_shutdown();
                 continue;
+            }
+
+            // Exit without recreating `session.json` if the session directory or socket was removed.
+            if !self.handoff_in_progress
+                && (self.app.session_save_deadline.is_some()
+                    || last_socket_ownership_check.elapsed() >= SOCKET_OWNERSHIP_CHECK_INTERVAL)
+            {
+                last_socket_ownership_check = Instant::now();
+                if !self.owns_public_sockets() {
+                    self.app.policy.persist_session = false;
+                    self.server_stop.request(ShutdownReason::SocketRemoved);
+                    self.initiate_shutdown();
+                    continue;
+                }
             }
 
             // Check if we should start shutting down.

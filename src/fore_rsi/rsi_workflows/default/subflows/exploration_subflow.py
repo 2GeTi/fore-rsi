@@ -145,6 +145,7 @@ class ExplorationSubflow:
 
         # Per-workgroup review counters reset cleanly when finalizing a node or pivoting lineages.
         self.finish_review_attempts: Counter[Workgroup] = Counter()
+        self.consecutive_aborted_rounds: Counter[Workgroup] = Counter()
         self.consecutive_no_direction_count = 0
         self.rounds_without_progress: Counter[Workgroup] = Counter()
 
@@ -523,7 +524,7 @@ class ExplorationSubflow:
                 self.retire_pending_direction(
                     cp.item_id, "No decision was submitted before attempts ran out.",
                 )
-                return NoViableDirectionFound(self.current_search_state())
+                return self.round_after_aborted_item(group)
             approved, feedback = review
             if not approved:
                 assignment = NewExplorationRound(
@@ -633,7 +634,7 @@ class ExplorationSubflow:
                     self.retire_pending_direction(
                         exploration_item_id, "No decision was submitted before attempts ran out.",
                     )
-                    return NoViableDirectionFound(self.current_search_state())
+                    return self.round_after_aborted_item(group)
                 approved, feedback = review
                 if approved:
                     return exploration_item_id
@@ -643,7 +644,11 @@ class ExplorationSubflow:
                         branch_stop_reason=f"Direction proposal limit ({limit}) reached: {feedback}",
                     )
                     self.rounds_without_progress.pop(group, None)
-                    return NoViableDirectionFound(self.current_search_state())
+                    return (
+                        NoViableDirectionFound(self.current_search_state())
+                        if was_unconstrained
+                        else self.next_unconstrained_round()
+                    )
         except BaseException:
             if explorer.current_exploration_item_id is not None and self.workflow.task.should_stop:
                 self.retire_pending_direction(
@@ -700,7 +705,7 @@ class ExplorationSubflow:
                         exploration_item_id,
                         "Explorer did not submit the implementation for review.",
                     )
-                    return NoViableDirectionFound(self.current_search_state())
+                    return self.round_after_aborted_item(group)
             if workflow.task.should_stop:
                 return "task_stopped"
             self.record_group_stage(
@@ -717,7 +722,7 @@ class ExplorationSubflow:
                     exploration_item_id,
                     "Checker did not submit the implementation review.",
                 )
-                return NoViableDirectionFound(self.current_search_state())
+                return self.round_after_aborted_item(group)
             feedback = review["reason"]
             approved = review["result"] == "approve"
             item = exploration_pool.update(
@@ -757,6 +762,7 @@ class ExplorationSubflow:
                 if exploration_item_id == BASELINE_ID:
                     self.mark_baseline_settled()
                 self.finish_review_attempts.pop(group, None)
+                self.consecutive_aborted_rounds.pop(group, None)
                 self.rounds_without_progress.pop(group, None)
                 if checker.apply_task_stop() or workflow.task.should_stop:
                     return "task_stopped"
@@ -767,7 +773,7 @@ class ExplorationSubflow:
             exploration_item_id,
             f"Implementation still needs rework after {limit} reviews: {feedback}",
         )
-        return self.next_unconstrained_round()
+        return self.round_after_aborted_item(group)
 
     async def conclude_item(
         self,
@@ -817,7 +823,7 @@ class ExplorationSubflow:
                 self.finalize_aborted_item(
                     group, exploration_item_id, "Explorer did not submit a conclusion."
                 )
-                return NoViableDirectionFound(self.current_search_state())
+                return self.round_after_aborted_item(group)
             if self.workflow.task.should_stop:
                 return "task_stopped"
             action, conclusion, publish = decision
@@ -832,14 +838,15 @@ class ExplorationSubflow:
                 self.finish_review_attempts.pop(group, None)
                 if action == "advance_experiment":
                     pool.advance_experiment_stage(exploration_item_id)
+                next_feedback = None if action == "advance_experiment" else conclusion
                 self.record_group_stage(
                     group,
                     "implement",
                     item_id=exploration_item_id,
-                    direction_feedback=conclusion,
+                    direction_feedback=next_feedback,
                 )
                 return await self.implement_and_review_item(
-                    group, exploration_item_id, initial_feedback=conclusion
+                    group, exploration_item_id, initial_feedback=next_feedback
                 )
             if action != "finish":
                 required_parent = exploration_item_id if action == "continue_exploration" else None
@@ -871,13 +878,14 @@ class ExplorationSubflow:
                 self.finalize_aborted_item(
                     group, exploration_item_id, "Checker did not submit the finish review."
                 )
-                return NoViableDirectionFound(self.current_search_state())
+                return self.round_after_aborted_item(group)
             feedback = review["reason"]
             verdict = "approved" if review["approved"] else "rejected"
             pool.append_record(exploration_item_id, f"\n**Finish {verdict}:** {feedback}\n")
             if review["approved"]:
                 pool.update(exploration_item_id, status="mature" if publish else "retired")
                 self.finish_review_attempts.pop(group, None)
+                self.consecutive_aborted_rounds.pop(group, None)
                 self.rounds_without_progress.pop(group, None)
                 if checker.apply_task_stop() or self.workflow.task.should_stop:
                     return "task_stopped"
@@ -893,7 +901,7 @@ class ExplorationSubflow:
             exploration_item_id,
             f"Finish review limit ({limit}) reached: {feedback}",
         )
-        return self.next_unconstrained_round()
+        return self.round_after_aborted_item(group)
 
     async def review_continuation(
         self,
@@ -920,7 +928,7 @@ class ExplorationSubflow:
             self.finalize_aborted_item(
                 group, exploration_item_id, "Checker did not submit the progress review."
             )
-            return NoViableDirectionFound(self.current_search_state())
+            return self.round_after_aborted_item(group)
         reason = progress["reason"]
         pool = self.workflow.exploration_pool
         if not progress["approved"]:
@@ -929,6 +937,7 @@ class ExplorationSubflow:
                 f"\n**Node finalization rejected — continue current node:** {reason}\n",
             )
             return ("rejected", reason)
+        self.consecutive_aborted_rounds.pop(group, None)
         made_progress = progress["made_progress"]
         label = "Progress" if made_progress else "No new progress"
         pool.append_record(exploration_item_id, f"\n**{label}:** {reason}\n")
@@ -1007,12 +1016,12 @@ class ExplorationSubflow:
                 self.finalize_aborted_item(
                     group, BASELINE_ID, "Explorer did not submit a baseline conclusion."
                 )
-                return NoViableDirectionFound(self.current_search_state())
+                return self.round_after_aborted_item(group)
             if self.workflow.task.should_stop:
                 self.mark_baseline_settled()
                 return "task_stopped"
             action, conclusion, _publish = decision
-            if action in ("retry_experiment", "advance_experiment"):
+            if action == "retry_experiment":
                 if not allow_in_node_loop:
                     self.finish_review_attempts[group] += 1
                     feedback = (
@@ -1021,8 +1030,6 @@ class ExplorationSubflow:
                     )
                     continue
                 self.finish_review_attempts.pop(group, None)
-                if action == "advance_experiment":
-                    pool.advance_experiment_stage(BASELINE_ID)
                 self.baseline_attempts += 1
                 self.record_group_stage(
                     group,
@@ -1062,7 +1069,7 @@ class ExplorationSubflow:
                 self.finalize_aborted_item(
                     group, BASELINE_ID, "Checker did not submit the baseline finish review."
                 )
-                return NoViableDirectionFound(self.current_search_state())
+                return self.round_after_aborted_item(group)
             feedback = review["reason"]
             verdict = "approved" if review["approved"] else "rejected"
             pool.append_record(BASELINE_ID, f"\n**Finish {verdict}:** {feedback}\n")
@@ -1070,6 +1077,7 @@ class ExplorationSubflow:
                 pool.update(BASELINE_ID, status="mature")
                 self.settle_baseline(group)
                 self.finish_review_attempts.pop(group, None)
+                self.consecutive_aborted_rounds.pop(group, None)
                 if checker.apply_task_stop() or self.workflow.task.should_stop:
                     return "task_stopped"
                 return NoViableDirectionFound(self.current_search_state())
@@ -1085,7 +1093,7 @@ class ExplorationSubflow:
             BASELINE_ID,
             f"Baseline conclusion review limit ({limit}) reached: {feedback}",
         )
-        return self.next_unconstrained_round()
+        return self.round_after_aborted_item(group)
 
     async def finalize_baseline_continuation(
         self,
@@ -1100,7 +1108,7 @@ class ExplorationSubflow:
             self.finalize_aborted_item(
                 group, BASELINE_ID, "Checker did not submit the baseline progress review."
             )
-            return NoViableDirectionFound(self.current_search_state())
+            return self.round_after_aborted_item(group)
         reason = progress["reason"]
         pool = self.workflow.exploration_pool
         if not progress["approved"]:
@@ -1109,6 +1117,7 @@ class ExplorationSubflow:
                 f"\n**Baseline finalization rejected — continue #0:** {reason}\n",
             )
             return ("rejected", reason)
+        self.consecutive_aborted_rounds.pop(group, None)
         made_progress = progress["made_progress"]
         label = "Progress" if made_progress else "No new progress"
         pool.append_record(BASELINE_ID, f"\n**{label}:** {reason}\n")
@@ -1452,6 +1461,7 @@ class ExplorationSubflow:
             match result:
                 case asyncio.Future() as experiment_completion:
                     self.group_transient_recoveries.pop(group, None)
+                    self.consecutive_aborted_rounds.pop(group, None)
                     self.waiting_for_experiment[experiment_completion] = group
                 case NewExplorationRound() as next_round:
                     self.group_transient_recoveries.pop(group, None)
@@ -1471,6 +1481,7 @@ class ExplorationSubflow:
                         self.mark_baseline_settled()
                     self.continuing_direction_groups.discard(group)
                     self.finish_review_attempts.pop(group, None)
+                    self.consecutive_aborted_rounds.pop(group, None)
                     self.rounds_without_progress.pop(group, None)
                     if self.requested_directions:
                         suggestion = self.requested_directions.popleft()
@@ -1496,6 +1507,7 @@ class ExplorationSubflow:
                         self.mark_baseline_settled()
                     self.continuing_direction_groups.discard(group)
                     self.finish_review_attempts.pop(group, None)
+                    self.consecutive_aborted_rounds.pop(group, None)
                     self.rounds_without_progress.pop(group, None)
                     self.workflow.save_checkpoint()
                 case StepTransientFailure(error=error):
@@ -1585,6 +1597,20 @@ class ExplorationSubflow:
             self.requested_directions.popleft() if self.requested_directions else None
         )
         return NewExplorationRound(suggested_direction=suggestion)
+
+    def round_after_aborted_item(self, group: Workgroup) -> RoundDecision:
+        """Continue onto a fresh frontier round after an isolated node abort, parking repeated abort loops."""
+        self.consecutive_aborted_rounds[group] += 1
+        limit = max(2, self.workflow.config.max_attempts)
+        if self.consecutive_aborted_rounds[group] >= limit:
+            self.consecutive_aborted_rounds.pop(group, None)
+            logger.warning(
+                "{} aborted {} consecutive nodes without completing a round; parking until frontier state changes.",
+                group.workgroup_name,
+                limit,
+            )
+            return NoViableDirectionFound(self.current_search_state())
+        return self.next_unconstrained_round()
 
     def enqueue_direction_round(
         self,
@@ -1677,7 +1703,10 @@ class ExplorationSubflow:
             baseline_item = items_by_id[BASELINE_ID]
             self.baseline_settled = baseline_item.status in ("mature", "retired")
             self.baseline_initialized = not (
-                baseline_item.status == "exploring" and baseline_item.experiment_result is None
+                baseline_item.status == "exploring"
+                and baseline_item.experiment_result is None
+                and self.baseline_attempts == 0
+                and not baseline_item.prior_stage_durations
             )
 
         claimed_items: set[str] = set()
@@ -1719,7 +1748,20 @@ class ExplorationSubflow:
                         ):
                             cp.stage = "conclude"
                     else:
-                        cp.stage = "implement"
+                        stage_advanced_after_checkpoint = (
+                            cp.completed_stages is not None
+                            and len(item.prior_stage_durations) > cp.completed_stages
+                        )
+                        if stage_advanced_after_checkpoint or cp.stage not in (
+                            "conclude",
+                            "review_continuation",
+                        ):
+                            cp.stage = "implement"
+                            if stage_advanced_after_checkpoint:
+                                cp.direction_feedback = None
+                                cp.continuation_conclusion = None
+                                cp.continuation_publish = False
+                    cp.completed_stages = len(item.prior_stage_durations)
             reconciled_groups.append(cp)
 
         existing_wg_names = {cp.workgroup_name for cp in reconciled_groups}
@@ -1843,6 +1885,15 @@ class ExplorationSubflow:
             self.group_states[group] = cp
         cp.stage = stage
         cp.item_id = item_id
+        completed_stages: int | None = None
+        if item_id is not None:
+            try:
+                completed_stages = len(
+                    self.workflow.exploration_pool.get(item_id).prior_stage_durations
+                )
+            except FileNotFoundError:
+                completed_stages = None
+        cp.completed_stages = completed_stages
         cp.awaiting_implementation_review = awaiting_implementation_review
         cp.suggested_direction = suggested_direction
         cp.required_parent_exploration_id = required_parent_exploration_id

@@ -897,7 +897,7 @@ class ProgressDetails(Vertical):
                 )
             elif status in ("approved", "exploring") and item.prior_stage_durations and not has_body:
                 status_text = self.app.tr("Stage {stage} · implementing").format(
-                    stage=len(item.prior_stage_durations)
+                    stage=len(item.prior_stage_durations) + 1
                 )
             meta_parts.append(status_text)
 
@@ -1390,7 +1390,9 @@ class ProgressDetails(Vertical):
         header.append(f"   {glyph} {self.app.tr(status_label_en)}", style=status_style)
 
         subtitle_parts: list[str] = []
-        if item.workgroup_name or item.explorer_name:
+        if item.reused_from:
+            subtitle_parts.append(self.app.tr("Reused {source}").format(source=item.reused_from))
+        elif item.workgroup_name or item.explorer_name:
             wg_label = self.localize_workgroup(item.workgroup_name) if item.workgroup_name else ""
             members = " / ".join(m for m in (item.explorer_name, item.checker_name) if m)
             if wg_label and members:

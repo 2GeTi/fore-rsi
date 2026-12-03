@@ -12,6 +12,7 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
+from uuid import UUID
 
 from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
@@ -402,11 +403,26 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         """Return whether both the terminal pane and the `turn_events` `/inputs` stream are live."""
         return self.connected and await super().is_healthy()
 
+    def native_session_id(self) -> str | None:
+        """Return this member's Claude Code session UUID (live or persisted in `.session`)."""
+        if self.conversation_id is None:
+            record = self.get_agent_file_path(".session")
+            if record.is_file():
+                try:
+                    parsed = json.loads(record.read_bytes())
+                    raw = parsed.get("id") if isinstance(parsed, dict) else None
+                    if isinstance(raw, str) and raw.strip():
+                        self.conversation_id = str(UUID(raw.strip()))
+                except (OSError, ValueError, TypeError):
+                    pass
+        return self.conversation_id
+
     def conversation_files(self) -> tuple[Path, ...]:
         """Return this member's workflow-owned `<conversation_id>.jsonl` transcript if present."""
-        if self.conversation_id is None:
+        conv_id = self.native_session_id()
+        if conv_id is None:
             return ()
-        path = session_directory(self.get_agent_file_path("")) / f"{self.conversation_id}.jsonl"
+        path = session_directory(self.get_agent_file_path("")) / f"{conv_id}.jsonl"
         return (path.resolve(),) if path.is_file() else ()
 
     @classmethod

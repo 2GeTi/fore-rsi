@@ -15,14 +15,21 @@ import asyncio
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import closing, suppress
 from importlib.metadata import distribution
 from pathlib import Path
 from typing import ClassVar
+from uuid import uuid4
+
+import psutil
 
 SANDBOX_SENTINEL = "FORE_RSI_E2E_SANDBOX"
+SANDBOX_ID_ENV = "FORE_RSI_E2E_SANDBOX_ID"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -309,6 +316,7 @@ async def verify_end_to_end(
             committed != ["0", "1"]
             or len(adopted_items) != 2
             or adopted_leaf.parent_exploration_ids != ["0"]
+            or adopted_leaf.reused_from != f"{session_name} #{leaf_id}"
             or adopted_leaf.experiment_duration_seconds is not None
             or not (adopted_leaf_ws / "frontier_opt.py").is_file()
             or not adopted_leaf_report_md.is_file()
@@ -320,9 +328,19 @@ async def verify_end_to_end(
             or not ref_wf.knowledge_base.list_session("meta-knowledge")
         ):
             raise AssertionError(f"Reference adoption did not materialize expected state: {adopted_items!r}")
+        from fore_rsi.ui.tui.work_progress.exploration_graph import (
+            format_status_with_duration,
+        )
+
+        if format_status_with_duration("Mature", adopted_leaf, "mature", reused_label="Reused") != "Mature · Reused":
+            raise AssertionError("Expected reused status label on adopted reference card.")
         ref_report = write_task_report(ref_wf.exploration_pool, ref_task_sub.goal)
-        if "Coalesced Frontier" not in ref_report.read_text(encoding="utf-8"):
-            raise AssertionError("Adopted frontier node missing from generated `report.md`.")
+        ref_report_text = ref_report.read_text(encoding="utf-8")
+        if (
+            "Coalesced Frontier" not in ref_report_text
+            or ref_report_text.count(f"Reused {session_name} #{leaf_id}") != 1
+        ):
+            raise AssertionError("Adopted frontier node or single reused marker missing from `report.md`.")
 
         ref_runner.write_session_record(WorkflowState.STOPPED, None)
         ref_record_path = WorkflowRunner.session_record_path(output_dir, ref_session_name)
@@ -392,11 +410,74 @@ async def verify_end_to_end(
         ).stdout
         if str(session_dir) in wt_list:
             raise AssertionError(f"`fore-rsi delete` did not prune cached repo worktrees:\n{wt_list}")
+
+        # Verify orphaned `WorkflowRunner` hosts self-stop without resurrecting deleted directories.
+        from fore_rsi.workflow_runtimes.task import Task
+
+        abandon_entered = asyncio.Event()
+
+        class AbandonCheckWorkflow(BaseWorkflow):
+            workflow_name = "abandon-check"
+
+            def __init__(self, config: WorkflowConfig, session_directory: Path) -> None:
+                super().__init__(config, session_directory)
+                self.task = Task(self.session_directory)
+
+            async def run_workflow(self, workspace_id: str) -> WorkflowState | None:
+                self.task.publish_task(ref_task_sub)
+                abandon_entered.set()
+                await asyncio.sleep(30.0)
+                return WorkflowState.COMPLETED
+
+            async def close_workflow(self) -> None:
+                self.task.close_submissions()
+
+        abandon_name = "abandon-session"
+        abandon_dir = WorkflowRunner.session_directory(output_dir, abandon_name)
+        abandon_runner = WorkflowRunner(
+            AbandonCheckWorkflow,
+            WorkflowConfig(workflow_name="abandon-check"),
+            abandon_name,
+            output_dir,
+            cache_dir=cache_dir,
+        )
+        abandon_task = asyncio.create_task(abandon_runner.run(""))
+        await asyncio.wait_for(abandon_entered.wait(), timeout=5.0)
+        shutil.rmtree(abandon_dir)
+        await asyncio.wait_for(abandon_task, timeout=5.0)
+        if abandon_dir.exists() or not abandon_runner.workflow.storage_abandoned:
+            raise AssertionError(
+                "Expected orphaned `WorkflowRunner` to exit without recreating its deleted session directory."
+            )
+
+        # Verify detached `fore-rsi-terminal` servers self-exit without recreating `session.json`
+        # if their session socket directory is unlinked externally.
+        orphan_term_name = "orphan-sock-check"
+        await run_terminal(["server", "start"], orphan_term_name, capture_output=True)
+        orphan_state_dir = user_state_dir() / "sessions" / orphan_term_name
+        if not (orphan_state_dir / "herdr.sock").exists():
+            raise AssertionError("Expected `orphan-sock-check` socket before unlinking.")
+        shutil.rmtree(orphan_state_dir)
+        deadline = time.monotonic() + 5.0
+        while find_sandbox_processes(os.environ.get(SANDBOX_ID_ENV, ""), needle="fore-rsi-terminal"):
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    "Detached `fore-rsi-terminal server` did not self-exit after its socket directory was removed."
+                )
+            await asyncio.sleep(0.15)
+        if orphan_state_dir.exists():
+            raise AssertionError(
+                "Unlinked `fore-rsi-terminal` server recreated its deleted session directory on shutdown."
+            )
     finally:
         if session_dir.exists() or session_name in read_session_bindings():
             await asyncio.to_thread(
                 run_cli, ["delete", "--session", session_name, "--output-dir", str(output_dir)]
             )
+        with suppress(Exception):
+            await run_terminal(["session", "stop", "--", session_name], capture_output=True)
+        with suppress(Exception):
+            await run_terminal(["session", "delete", "--", session_name], capture_output=True)
 
 
 def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
@@ -591,6 +672,132 @@ async def verify_agy_post_error_retry_state_machine() -> None:
         runtime.queue.clear()
         await runtime.wait_for_settle()
 
+        # Verify `Stop(fullyIdle=False)` holds the workflow turn open across `idle` status frames
+        # until the background task wakes `PreInvocation` and completes the required step tool.
+        class JsonPayloadRequest:
+            def __init__(self, body: dict[str, object]) -> None:
+                self.body = body
+
+            async def json(self) -> dict[str, object]:
+                return self.body
+
+        runtime.reset_step_completion()
+        runtime.workflow_turn_active = True
+        runtime.awaiting_turn_start = True
+        await runtime.on_turn_event(
+            JsonPayloadRequest({"hookEventName": "PreInvocation"})  # type: ignore[arg-type]
+        )
+        runtime.apply_status_snapshot({"agent_state": "working", "pending_input_count": 0})
+        await runtime.on_turn_event(
+            JsonPayloadRequest(  # type: ignore[arg-type]
+                {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": False}
+            )
+        )
+        runtime.apply_status_snapshot({"agent_state": "idle", "pending_input_count": 0})
+        if not runtime.workflow_turn_active or not runtime.awaiting_background_tasks:
+            raise AssertionError(
+                "Expected `Stop(fullyIdle=False)` with unsubmitted step tools to wait for wakeup."
+            )
+        settle_task = asyncio.create_task(runtime.wait_for_settle())
+        await asyncio.sleep(0.05)
+        if settle_task.done():
+            raise AssertionError("`wait_for_settle()` settled prematurely while background task ran.")
+        await runtime.on_turn_event(
+            JsonPayloadRequest({"hookEventName": "PreInvocation"})  # type: ignore[arg-type]
+        )
+        if runtime.awaiting_background_tasks or not runtime.active_turn:
+            raise AssertionError("`PreInvocation` wakeup did not clear `awaiting_background_tasks`.")
+        runtime.notify_step_completed()
+        await runtime.on_turn_event(
+            JsonPayloadRequest(  # type: ignore[arg-type]
+                {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": False}
+            )
+        )
+        await asyncio.wait_for(settle_task, timeout=2.0)
+
+        # Verify an uncompleted background wait that exceeds its deadline raises a turn fault
+        # (marking readiness false for `reconnect()`) rather than silently releasing the turn.
+        runtime.reset_step_completion()
+        runtime.status_ready = True
+        runtime.mcp_ready = True
+        runtime.workflow_turn_active = True
+        await runtime.on_turn_event(
+            JsonPayloadRequest({"hookEventName": "PreInvocation"})  # type: ignore[arg-type]
+        )
+        await runtime.on_turn_event(
+            JsonPayloadRequest(  # type: ignore[arg-type]
+                {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": False}
+            )
+        )
+        runtime.background_wait_deadline = time.monotonic() - 1.0
+        try:
+            await runtime.wait_for_settle()
+        except RuntimeError as exc:
+            if "background task did not wake" not in str(exc):
+                raise AssertionError(f"Unexpected background timeout error: {exc!r}") from exc
+            if runtime.status_ready or runtime.mcp_ready or runtime.workflow_turn_active:
+                raise AssertionError(
+                    "Expired background wait must clear readiness so `reconnect()` restarts the pane."
+                )
+        else:
+            raise AssertionError("Expected expired background wait to raise `RuntimeError`.")
+
+        # Verify `remove_workflow_storage` cleans `.db`/`.db-wal`/`.pb`, `brain/<uuid>`,
+        # `member-*.seed-id`, `checkpoint.json` `retired_records`, `conversation_summaries.db`,
+        # and `mcp/frsi_*` while leaving unrelated conversations untouched.
+        from fore_rsi.utils.paths import write_private_text
+
+        member_cid = str(uuid4())
+        seed_cid = str(uuid4())
+        retired_cid = str(uuid4())
+        keep_cid = str(uuid4())
+        write_private_text(runtime.id_file, member_cid + "\n")
+        write_private_text(runtime.id_file.with_suffix(".seed-id"), seed_cid + "\n")
+        write_private_text(runtime.harness_directory / "mcp-name", "frsi_testcleanup\n")
+        agy_store = Path.home() / ".gemini" / "antigravity-cli"
+        conv_dir = agy_store / "conversations"
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        (agy_store / "mcp" / "frsi_testcleanup").mkdir(parents=True, exist_ok=True)
+        for cid in (member_cid, seed_cid, retired_cid, keep_cid):
+            write_private_text(conv_dir / f"{cid}.db", "sqlite-stub")
+            write_private_text(conv_dir / f"{cid}.db-wal", "wal-stub")
+            write_private_text(
+                agy_store / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl",
+                "{}\n",
+            )
+        retired_transcript = (
+            agy_store / "brain" / retired_cid / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        write_private_text(
+            Path(tmp) / "runtime" / "workflow" / "checkpoint.json",
+            json.dumps({"retired_records": {"workgroup-1/explorer-1": [str(retired_transcript)]}}),
+        )
+        with closing(sqlite3.connect(agy_store / "conversation_summaries.db")) as conn, conn:
+            conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY)")
+            conn.execute("CREATE TABLE conversations_fts (conversation_id TEXT)")
+            conn.execute("CREATE TABLE conversation_parents (conversation_id TEXT, parent_id TEXT)")
+            for cid in (member_cid, seed_cid, retired_cid, keep_cid):
+                conn.execute("INSERT INTO conversation_summaries VALUES (?)", (cid,))
+                conn.execute("INSERT INTO conversations_fts VALUES (?)", (cid,))
+            conn.execute("INSERT INTO conversation_parents VALUES (?, ?)", (member_cid, seed_cid))
+
+        await AntigravityAgentRuntime.remove_workflow_storage(Path(tmp))
+        for removed_cid in (member_cid, seed_cid, retired_cid):
+            if (
+                (conv_dir / f"{removed_cid}.db").exists()
+                or (conv_dir / f"{removed_cid}.db-wal").exists()
+                or (agy_store / "brain" / removed_cid).exists()
+            ):
+                raise AssertionError(f"`remove_workflow_storage` leaked files for {removed_cid}.")
+        if (agy_store / "mcp" / "frsi_testcleanup").exists():
+            raise AssertionError("`remove_workflow_storage` leaked `mcp/frsi_testcleanup`.")
+        if not (conv_dir / f"{keep_cid}.db").is_file() or not (agy_store / "brain" / keep_cid).is_dir():
+            raise AssertionError("`remove_workflow_storage` touched an unrelated conversation.")
+        with closing(sqlite3.connect(agy_store / "conversation_summaries.db")) as conn:
+            remaining = [r[0] for r in conn.execute("SELECT conversation_id FROM conversation_summaries")]
+            if remaining != [keep_cid]:
+                raise AssertionError(f"Unexpected remaining conversation summaries: {remaining!r}")
+
 
 async def verify_submit_and_failure_reporting() -> None:
     """Verify `.md`-draft Explorer/Experimenter submissions, paired-Checker lookup, and `stop_reason`."""
@@ -603,6 +810,13 @@ async def verify_submit_and_failure_reporting() -> None:
         submit_exploration_item,
         submit_exploration_update,
         submit_next_action,
+    )
+    from fore_rsi.rsi_workflows.default.checkpoint import (
+        DefaultWorkflowCheckpoint,
+        ExplorationGroupCheckpoint,
+    )
+    from fore_rsi.rsi_workflows.default.subflows.exploration_subflow import (
+        ExplorationSubflow,
     )
     from fore_rsi.utils.paths import write_private_text
     from fore_rsi.workflow_runtimes.base_agent import ExpectedToolCalls, StepToolCalls
@@ -754,6 +968,173 @@ async def verify_submit_and_failure_reporting() -> None:
             or "Baseline c16 anchored at 1000 tok/s." not in record_body
         ):
             raise AssertionError(f"Expected `.md` draft flow to persist cleanly on #0, got {concluded}")
+        wf.exploration_pool.update("0", status="mature")
+
+        # Verify unmeasured multi-stage `advance_experiment` progression on a single candidate node.
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        assert wf.task.current_task is not None
+        ex_agent.current_exploration_item_id = None
+        write_private_text(record_draft_path, "## Proposal\n\nTwo-stage scheduler architecture.")
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="select_direction", tools=frozenset({"submit_exploration_item"})),
+            attempt_number=1,
+        )
+        cand = await submit_exploration_item(
+            name="Staged Scheduler",
+            description="- Bottleneck: dispatch\n- Idea: two-stage refactor\n- Test: slice then full",
+            parent_exploration_ids=["0"],
+            code_workspace_path=None,
+            explorer=ex_agent,
+        )
+        cand_id = cand["exploration_id"]
+        cand_ws = Path(cand["code_workspace_path"])
+        cand_ws.mkdir(parents=True, exist_ok=True)
+        (cand_ws / "scheduler.py").write_text("STAGE = 1\n", encoding="utf-8")
+        wf.exploration_pool.update(cand_id, status="exploring")
+        ex_agent.current_exploration_item_id = cand_id
+        write_private_text(record_draft_path, "Completed Stage 1 scaffold; syntax & unit checks green.")
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="exploration", tools=frozenset({"submit_exploration_update"})),
+            attempt_number=1,
+        )
+        await submit_exploration_update(
+            exploration_id=cand_id,
+            has_experiment=False,
+            explorer=ex_agent,
+        )
+        rendered_conclude = wf.render_role_prompt(
+            "explorer/conclude_exploration.j2",
+            {
+                "task_file": wf.task.current_task.revision_file_path,
+                "feedback": None,
+                "exploration_item": wf.exploration_pool.get(cand_id),
+                "exploration_record_path": wf.exploration_pool.exploration_record_path(
+                    cand_id, name="Staged Scheduler"
+                ),
+                "comparison_catalog": wf.exploration_pool.comparison_catalog(),
+                "record_draft_path": record_draft_path,
+                "tool": "submit_next_action",
+            },
+        )
+        if '"advance_experiment"' not in rendered_conclude or '"retry_experiment"' in rendered_conclude:
+            raise AssertionError("Expected unmeasured conclude prompt to expose `advance_experiment` only.")
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        try:
+            await submit_next_action(
+                exploration_id=cand_id,
+                action="retry_experiment",
+                analysis_summary="Should reject retry without report.",
+                adopted_conditions=[],
+                publish=False,
+                explorer=ex_agent,
+            )
+            raise AssertionError("Expected `retry_experiment` without report to raise ToolError.")
+        except ToolError:
+            pass
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        await submit_next_action(
+            exploration_id=cand_id,
+            action="advance_experiment",
+            analysis_summary="Stage 1 scaffold ready; advance to Stage 2 benchmark.",
+            adopted_conditions=[],
+            publish=False,
+            explorer=ex_agent,
+        )
+        stale_conclude_cp = DefaultWorkflowCheckpoint(
+            exploration_groups=[
+                ExplorationGroupCheckpoint(
+                    workgroup_name="workgroup-1",
+                    explorer_name="explorer-1",
+                    checker_name="checker-1",
+                    stage="conclude",
+                    item_id=cand_id,
+                    completed_stages=0,
+                )
+            ]
+        )
+        subflow_before = ExplorationSubflow(wf, "w1")
+        subflow_before.restore_from_checkpoint(stale_conclude_cp)
+        if not subflow_before.exploration_items_ready_for_analysis:
+            raise AssertionError("Expected unadvanced conclude checkpoint to stay at `conclude`.")
+        advanced = wf.exploration_pool.advance_experiment_stage(cand_id)
+        subflow_after = ExplorationSubflow(wf, "w1")
+        subflow_after.restore_from_checkpoint(stale_conclude_cp)
+        restored_cp = next(iter(subflow_after.resumed_rounds.values()), None)
+        if restored_cp is None or restored_cp.stage != "implement":
+            raise AssertionError(
+                "Expected stale conclude checkpoint after `advance_experiment_stage` to reconcile to `implement`."
+            )
+        wf.workgroups.workgroups_by_name["workgroup-1"] = wg
+        rendered_stage2_explore = wf.render_role_prompt(
+            "explorer/exploration.j2",
+            {
+                "task_file": wf.task.current_task.revision_file_path,
+                "feedback": None,
+                "exploration_item": advanced,
+                "exploration_record_path": wf.exploration_pool.exploration_record_path(
+                    cand_id, name="Staged Scheduler"
+                ),
+                "ancestor_ids": ["0"],
+                "shared_cache": wf.shared_cache,
+                "comparison_catalog": wf.exploration_pool.comparison_catalog(),
+                "record_draft_path": record_draft_path,
+                "spec_draft_path": spec_draft_path,
+                "tool": "submit_exploration_update",
+            },
+        )
+        if (
+            "Continue iteration on this node after 1 stage(s)" not in rendered_stage2_explore
+            or "Checker requested changes" in rendered_stage2_explore
+        ):
+            raise AssertionError("Expected Stage 2 `exploration.j2` to render stage-continuation guidance.")
+        ex_agent.current_exploration_item_id = "0"
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        try:
+            await submit_next_action(
+                exploration_id="0",
+                action="advance_experiment",
+                analysis_summary="Baseline #0 must reject advance_experiment.",
+                adopted_conditions=[],
+                publish=False,
+                explorer=ex_agent,
+            )
+            raise AssertionError("Expected baseline #0 to reject `advance_experiment`.")
+        except ToolError:
+            pass
+        ex_agent.current_exploration_item_id = cand_id
+        write_private_text(record_draft_path, "Stage 2 wired into hot path.")
+        write_private_text(spec_draft_path, "Run 30s c16 reference slice.")
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="exploration", tools=frozenset({"submit_exploration_update"})),
+            attempt_number=1,
+        )
+        await submit_exploration_update(
+            exploration_id=cand_id,
+            has_experiment=True,
+            explorer=ex_agent,
+        )
+        cand_record = wf.exploration_pool.exploration_record_path(
+            cand_id, name="Staged Scheduler"
+        ).read_text(encoding="utf-8")
+        if (
+            advanced.prior_stage_durations != [0]
+            or advanced.status != "exploring"
+            or "**Archived stage 1 (unmeasured milestone) summary:** Stage 1 scaffold ready"
+            not in cand_record
+            or "## Stage 2 submission" not in cand_record
+        ):
+            raise AssertionError(f"Unexpected unmeasured multi-stage progression state: {advanced}")
+        wf.exploration_pool.update(cand_id, status="retired")
         ex_agent.last_unexpected_tool_error = "submit_exploration_item: AttributeError: boom"
         failure_desc = wf.describe_unhandled_failure(
             ExceptionGroup("subflows", [RuntimeError("explorer-1 did not register the baseline")])
@@ -1577,7 +1958,6 @@ def build_e2e_workflow_class() -> type:
         find_saved_member_harnesses,
         get_agent_runtime_class,
     )
-    from fore_rsi.agent_runtimes.tool_mcp import create_tool_mcp
     from fore_rsi.reporting.task_report import write_task_report
     from fore_rsi.rsi_workflows.default.agents.coordinator.tools import (
         resume_workflow,
@@ -2099,16 +2479,134 @@ def build_e2e_workflow_class() -> type:
             )
 
             knowledge_base = KnowledgeBase(self.session_directory)
-            mcp_server = create_tool_mcp(
-                (
+            from fore_rsi.agent_runtimes.codex.threads import CodexThread
+            from fore_rsi.workflow_runtimes.base_agent import AgentState, BaseAgent
+            from fore_rsi.workflow_runtimes.workgroup import Workgroup
+
+            class TeamProbeAgent(BaseAgent):
+                role_name = "Explorer"
+
+                def __init__(
+                    self,
+                    agent_name: str,
+                    workgroup: Workgroup,
+                    agent_config: AgentConfig,
+                    *,
+                    workflow: BaseWorkflow,
+                    role_override: str = "Explorer",
+                    node_ids: tuple[str, ...] = (),
+                    extra_tools: tuple[object, ...] = (),
+                ) -> None:
+                    self.role_name = role_override  # type: ignore[misc]
+                    self.bound_node_ids = node_ids
+                    super().__init__(
+                        agent_name,
+                        workgroup,
+                        agent_config,
+                        workflow=workflow,
+                        tools=extra_tools,  # type: ignore[arg-type]
+                    )
+
+                def active_usage_node_ids(self) -> tuple[str, ...]:
+                    return self.bound_node_ids
+
+            wg1 = await self.workgroups.create(
+                workspace_id=workspace_id, workgroup_name="workgroup-1"
+            )
+            wg_exp = await self.workgroups.create(
+                workspace_id=workspace_id, workgroup_name="experiments"
+            )
+            agy_uuid = "11111111-2222-3333-4444-555555555555"
+            claude_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            codex_uuid = "01960000-0000-7000-8000-000000000001"
+            e2e_agent = TeamProbeAgent(
+                "explorer-1",
+                wg1,
+                AgentConfig(harness="agy", model="gemini-3.1-pro"),
+                workflow=self,
+                node_ids=(candidate_id,),
+                extra_tools=(
                     register_agent_tool(
                         record_candidate_report, pool=pool, baseline_evidence=str(baseline_file)
                     ),
                     register_agent_tool(record_knowledge_entry, knowledge_base=knowledge_base),
                     register_agent_tool(stop_workflow, workflow=self),
                     register_agent_tool(resume_workflow, workflow=self),
-                )
+                ),
             )
+            e2e_agent.state = AgentState.RUNNING
+            e2e_agent.active_step_name = "exploration"
+            agy_id_file = e2e_agent.agent_runtime.get_agent_file_path(".id")
+            write_private_text(agy_id_file, agy_uuid + "\n")
+
+            checker_peer = TeamProbeAgent(
+                "checker-1",
+                wg1,
+                AgentConfig(harness="claude", model="claude-opus-4-6"),
+                workflow=self,
+                role_override="Checker",
+            )
+            checker_peer.state = AgentState.SLEEPING
+            claude_session_file = checker_peer.agent_runtime.get_agent_file_path(".session")
+            write_private_text(
+                claude_session_file,
+                json.dumps({"id": claude_uuid}) + "\n",
+            )
+
+            exp_peer = TeamProbeAgent(
+                "experimenter-1",
+                wg_exp,
+                AgentConfig(harness="codex", model="gpt-5.4"),
+                workflow=self,
+                role_override="Experimenter",
+                node_ids=(sibling_id,),
+            )
+            exp_peer.state = AgentState.RUNNING
+            exp_peer.active_step_name = "run_experiment"
+            exp_peer.agent_runtime.thread = CodexThread(  # type: ignore[attr-defined]
+                id=codex_uuid,
+                rollout=self.runtime_directory / "rollout.jsonl",
+                home=self.runtime_directory,
+                sqlite_home=self.runtime_directory,
+                log_dir=None,
+            )
+
+            retired_peer = TeamProbeAgent(
+                "explorer-2",
+                wg1,
+                AgentConfig(harness="pi", model="gpt-5.4"),
+                workflow=self,
+            )
+            retired_peer.state = AgentState.RETIRED
+            pi_session_file = retired_peer.agent_runtime.get_agent_file_path("") / "session.jsonl"
+            write_private_text(pi_session_file, '{"type":"session","id":"pi-1"}\n')
+
+            wg1.agents.update(
+                {
+                    "explorer-1": e2e_agent,
+                    "checker-1": checker_peer,
+                    "explorer-2": retired_peer,
+                }
+            )
+            wg_exp.agents["experimenter-1"] = exp_peer
+            states_path = self.runtime_directory / "agent_states.json"
+            prior_states_text = states_path.read_text(encoding="utf-8")
+            self.publish_agent_states()
+            saved_states = json.loads(states_path.read_text(encoding="utf-8"))["members"]
+            write_private_text(states_path, prior_states_text)
+            state_ids = {
+                f"{row['workgroup']}/{row['agent']}": (row.get("harness"), row.get("native_session_id"))
+                for row in saved_states
+            }
+            if (
+                state_ids.get("workgroup-1/explorer-1") != ("agy", agy_uuid)
+                or state_ids.get("workgroup-1/checker-1") != ("claude", claude_uuid)
+                or state_ids.get("experiments/experimenter-1") != ("codex", codex_uuid)
+                or state_ids.get("workgroup-1/explorer-2") != ("pi", "pi-1")
+            ):
+                raise AssertionError(f"Unexpected `agent_states.json` session IDs: {state_ids}")
+
+            mcp_server = e2e_agent.agent_runtime.tool_mcp
             address_file = self.runtime_directory / "e2e-agent.mcp-url"
             await self.tool_mcp_host.publish(mcp_server, address_file=address_file)
             try:
@@ -2126,8 +2624,50 @@ def build_e2e_workflow_class() -> type:
                         raise AssertionError("`has_listed_tools` fired before `tools/list`.")
                     listed = await client.list_tools()
                     await self.tool_mcp_host.wait_for_tools_listed(mcp_server, timeout=1.0)
-                    if "record_candidate_report" not in {tool.name for tool in listed.tools}:
-                        raise AssertionError("`tools/list` did not expose expected workflow tools.")
+                    exposed_names = {tool.name for tool in listed.tools}
+                    if not {"record_candidate_report", "list_team_members"}.issubset(exposed_names):
+                        raise AssertionError(f"`tools/list` missing expected tools: {exposed_names}")
+                    team_active = await client.call_tool("list_team_members", {})
+                    team_filtered = await client.call_tool(
+                        "list_team_members", {"node_id": sibling_id, "limit": 1}
+                    )
+                    team_paged = await client.call_tool("list_team_members", {"limit": 2})
+                    team_all = await client.call_tool("list_team_members", {"include_retired": True})
+                    if (
+                        team_active.is_error
+                        or team_filtered.is_error
+                        or team_paged.is_error
+                        or team_all.is_error
+                    ):
+                        raise AssertionError("`list_team_members` MCP call failed.")
+                    active_payload = json.loads(team_active.content[0].text)  # type: ignore[union-attr]
+                    filtered_payload = json.loads(team_filtered.content[0].text)  # type: ignore[union-attr]
+                    paged_payload = json.loads(team_paged.content[0].text)  # type: ignore[union-attr]
+                    active_rows = active_payload["members"]
+                    all_rows = json.loads(team_all.content[0].text)["members"]  # type: ignore[union-attr]
+                    by_member = {row["member"]: row for row in active_rows}
+                    all_by_member = {row["member"]: row for row in all_rows}
+                    if (
+                        len(active_rows) != 3
+                        or active_payload["total_matching"] != 3
+                        or active_payload["truncated"] is not False
+                        or len(all_rows) != 4
+                        or [r["member"] for r in filtered_payload["members"]] != ["experiments/experimenter-1"]
+                        or paged_payload["total_matching"] != 3
+                        or paged_payload["truncated"] is not True
+                        or len(paged_payload["members"]) != 2
+                        or by_member["workgroup-1/explorer-1"]["is_self"] is not True
+                        or by_member["workgroup-1/explorer-1"]["active_node_ids"] != [candidate_id]
+                        or by_member["workgroup-1/explorer-1"]["native_session_id"] != agy_uuid
+                        or by_member["workgroup-1/checker-1"]["is_self"] is not False
+                        or by_member["workgroup-1/checker-1"]["native_session_id"] != claude_uuid
+                        or by_member["experiments/experimenter-1"]["active_step"] != "run_experiment"
+                        or by_member["experiments/experimenter-1"]["native_session_id"] != codex_uuid
+                        or all_by_member["workgroup-1/explorer-2"]["native_session_id"] != "pi-1"
+                        or all_by_member["workgroup-1/explorer-2"]["transcript_path"]
+                        != str(pi_session_file.resolve())
+                    ):
+                        raise AssertionError(f"Unexpected `list_team_members` payload: {active_rows}")
                     candidate_dir = pool.item_directory(candidate_id, "Fused QKV Rope")
                     write_private_text(
                         candidate_dir / "artifacts" / "metrics.json",
@@ -2314,6 +2854,11 @@ def build_e2e_workflow_class() -> type:
                     if not resume_while_stopping.is_error or self.task.recorded_stop is None:
                         raise AssertionError("Expected `resume_workflow` during shutdown to preserve `TaskStop`.")
             finally:
+                self.workgroups.workgroups_by_name.pop("workgroup-1", None)
+                self.workgroups.workgroups_by_name.pop("experiments", None)
+                agy_id_file.unlink(missing_ok=True)
+                claude_session_file.unlink(missing_ok=True)
+                shutil.rmtree(pi_session_file.parent, ignore_errors=True)
                 await self.tool_mcp_host.unpublish(mcp_server)
 
             catalog_sources = {
@@ -2322,6 +2867,7 @@ def build_e2e_workflow_class() -> type:
             if catalog_sources.get("stress-c32") != "#0 (reference)":
                 raise AssertionError(f"Expected `#0 (reference)` fallback in catalog, got: {catalog_sources}")
             from fore_rsi.rsi_workflows.default.agents.explorer.tools import (
+                archive_retired_workspace,
                 reclaim_retired_workspaces,
             )
 
@@ -2380,6 +2926,17 @@ def build_e2e_workflow_class() -> type:
                 check=True,
             )
             write_private_text(retired_checkout / "impl.py", "x = 2\n")
+            write_private_text(retired_checkout / ".gitignore", "*.ignored\n")
+            write_private_text(retired_checkout / "scratch.ignored", "skip me\n")
+            write_private_text(
+                retired_checkout / "kernels" / "fused_qkv.cu",
+                "__global__ void fused_qkv() {}\n",
+            )
+            (retired_checkout / "scripts").mkdir(parents=True, exist_ok=True)
+            (retired_checkout / "scripts" / "tune_no_nl.py").write_text(
+                "TILE_M = 64", encoding="utf-8"
+            )
+            (retired_checkout / "weights.bin").write_bytes(b"\x00\x01\x02\x03")
             pool.update(sibling_id, code_workspace_path=str(mature_checkout))
             merged_id = pool.add(
                 ExplorationItem(
@@ -2432,6 +2989,57 @@ def build_e2e_workflow_class() -> type:
             ):
                 raise AssertionError(
                     f"Expected retired workspace reclamation to archive workspace.patch and delete {retired_checkout}."
+                )
+            patch_text = archived_patch.read_text(encoding="utf-8")
+            if (
+                "kernels/fused_qkv.cu" not in patch_text
+                or "+__global__ void fused_qkv() {}" not in patch_text
+                or "+TILE_M = 64" not in patch_text
+                or "scratch.ignored" in patch_text
+                or "diff --git a/weights.bin" in patch_text
+            ):
+                raise AssertionError(
+                    f"Archived workspace.patch missed untracked kernel or leaked ignored/binary content:\n{patch_text}"
+                )
+            replay_checkout = self.session_directory / "runtime" / "patch-replay"
+            await asyncio.to_thread(
+                subprocess.run,
+                ["git", "-C", str(cached_repo), "worktree", "add", "-q", "--detach", str(replay_checkout)],
+                check=True,
+            )
+            try:
+                await asyncio.to_thread(
+                    subprocess.run,
+                    ["git", "-C", str(replay_checkout), "apply", str(archived_patch)],
+                    check=True,
+                )
+                if (
+                    (replay_checkout / "impl.py").read_text(encoding="utf-8") != "x = 2\n"
+                    or (replay_checkout / "kernels" / "fused_qkv.cu").read_text(encoding="utf-8")
+                    != "__global__ void fused_qkv() {}\n"
+                    or (replay_checkout / "scripts" / "tune_no_nl.py").read_text(encoding="utf-8")
+                    != "TILE_M = 64"
+                ):
+                    raise AssertionError("`git apply` of archived `workspace.patch` did not restore files.")
+            finally:
+                shutil.rmtree(replay_checkout, ignore_errors=True)
+                await asyncio.to_thread(
+                    subprocess.run,
+                    ["git", "-C", str(cached_repo), "worktree", "prune"],
+                    check=True,
+                )
+
+            plain_helper_ws = self.session_directory / "runtime" / "plain-retired-ws"
+            write_private_text(plain_helper_ws / "bench_helper.py", "print('bench')\n")
+            write_private_text(plain_helper_ws / "__pycache__" / "cached.txt", "skip\n")
+            plain_patch = self.session_directory / "runtime" / "plain-workspace.patch"
+            archive_retired_workspace(plain_helper_ws, plain_patch)
+            plain_patch_text = plain_patch.read_text(encoding="utf-8")
+            shutil.rmtree(plain_helper_ws, ignore_errors=True)
+            plain_patch.unlink(missing_ok=True)
+            if "+print('bench')" not in plain_patch_text or "__pycache__" in plain_patch_text:
+                raise AssertionError(
+                    f"Expected non-git retired workspace archive to capture helper script cleanly:\n{plain_patch_text}"
                 )
 
             watchdog = WatchdogReports(self.session_directory)
@@ -3110,6 +3718,7 @@ def run_in_isolated_sandbox(raw_args: list[str]) -> int:
     real_home = Path.home()
     with tempfile.TemporaryDirectory(prefix="frsi-", dir=short_root) as tmp:
         sandbox = Path(tmp).resolve()
+        sandbox_id = f"{sandbox.name}-{os.getpid()}"
         home, cfg, state, data, work, mpl = (sandbox / name for name in ("h", "c", "s", "d", "w", "m"))
         for directory in (home, cfg, state, data, work, mpl):
             directory.mkdir(parents=True, exist_ok=True)
@@ -3119,6 +3728,7 @@ def run_in_isolated_sandbox(raw_args: list[str]) -> int:
         env = {
             **os.environ,
             SANDBOX_SENTINEL: "1",
+            SANDBOX_ID_ENV: sandbox_id,
             "HOME": str(home),
             "USERPROFILE": str(home),
             "XDG_CONFIG_HOME": str(cfg),
@@ -3129,12 +3739,70 @@ def run_in_isolated_sandbox(raw_args: list[str]) -> int:
             "MPLBACKEND": "Agg",
             "MPLCONFIGDIR": str(mpl),
         }
-        return subprocess.run(
-            [sys.executable, "-P", str(Path(__file__).resolve()), *raw_args],
-            cwd=work,
-            env=env,
-            check=False,
-        ).returncode
+        try:
+            returncode = subprocess.run(
+                [sys.executable, "-P", str(Path(__file__).resolve()), *raw_args],
+                cwd=work,
+                env=env,
+                check=False,
+            ).returncode
+            if returncode == 0:
+                deadline = time.monotonic() + 3.0
+                leaked = find_sandbox_processes(sandbox_id)
+                while leaked and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                    leaked = find_sandbox_processes(sandbox_id)
+                if leaked:
+                    details = ", ".join(f"{p.pid}:{p.name()}" for p in leaked)
+                    print(
+                        f"ForeRSI E2E verification leaked background process(es): {details}",
+                        file=sys.stderr,
+                    )
+                    return 1
+            return returncode
+        finally:
+            terminate_sandbox_processes(sandbox_id)
+
+
+def find_sandbox_processes(sandbox_id: str, *, needle: str | None = None) -> list[psutil.Process]:
+    """Return live non-zombie processes tagged with `SANDBOX_ID_ENV == sandbox_id`."""
+    if not sandbox_id:
+        return []
+    self_pid = os.getpid()
+    matched: list[psutil.Process] = []
+    for proc in psutil.process_iter(["pid", "name", "status"]):
+        if proc.pid == self_pid:
+            continue
+        try:
+            if proc.info.get("status") in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                continue
+            proc_env = proc.environ()
+            if proc_env.get(SANDBOX_ID_ENV) != sandbox_id:
+                continue
+            if needle is not None:
+                cmdline = " ".join(proc.cmdline())
+                if needle not in (proc.info.get("name") or "") and needle not in cmdline:
+                    continue
+            matched.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return matched
+
+
+def terminate_sandbox_processes(sandbox_id: str) -> None:
+    """Terminate and reap any leftover processes spawned inside `sandbox_id`."""
+    survivors = find_sandbox_processes(sandbox_id)
+    if not survivors:
+        return
+    for proc in survivors:
+        with suppress(psutil.Error):
+            proc.terminate()
+    _, alive = psutil.wait_procs(survivors, timeout=2.0)
+    for proc in alive:
+        with suppress(psutil.Error):
+            proc.kill()
+    if alive:
+        psutil.wait_procs(alive, timeout=1.0)
 
 
 def run_cli(arguments: list[str]) -> subprocess.CompletedProcess[str]:

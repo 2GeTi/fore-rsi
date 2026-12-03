@@ -91,8 +91,14 @@ async def delete_session(name: str, output_dir: Path) -> None:
     bound_output_dir = read_session_bindings().get(name)
     if bound_output_dir is not None:
         output_dir = bound_output_dir
+    session_dir = WorkflowRunner.session_directory(output_dir, name)
     workflow_state = await stop_workflow_and_terminal(name, output_dir, session)
-    if session is None and workflow_state is None and bound_output_dir is None:
+    if (
+        session is None
+        and workflow_state is None
+        and bound_output_dir is None
+        and not session_dir.exists()
+    ):
         raise ValueError(f"Session {name!r} was not found.")
     if session is not None:
         await run_terminal(["session", "delete", "--", name], capture_output=True)

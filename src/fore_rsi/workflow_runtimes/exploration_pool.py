@@ -59,6 +59,7 @@ SQLITE_BUSY_TIMEOUT_SECONDS = 30.0
 UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     name=:name, description=:description, status=:status,
     branch_stop_reason=:branch_stop_reason, cleanup_pending=:cleanup_pending,
+    reused_from=:reused_from,
     task_revision_number=:task_revision_number, parent_exploration_ids=:parent_exploration_ids,
     code_workspace_path=:code_workspace_path, experiment_spec=:experiment_spec,
     experiment_commands=:experiment_commands, estimated_seconds=:estimated_seconds,
@@ -168,6 +169,10 @@ class ExplorationItem(ExplorationSubmission):
         description="Why the workflow stopped this branch early, independent of the item's status.",
     )
     cleanup_pending: bool = False
+    reused_from: SingleLineText | None = Field(
+        default=None,
+        description="Source `<session> #<id>` when adopted from a `--reference` session.",
+    )
     experiment_commands: list[RequiredText] = Field(
         default_factory=list,
         description="Concrete shell commands constructed and executed by the Experimenter.",
@@ -304,13 +309,13 @@ class ExplorationPool:
             database.execute(
                 """INSERT INTO explorations
                    (exploration_id, task_revision_number, name, description, status, branch_stop_reason,
-                    cleanup_pending, parent_exploration_ids, code_workspace_path, experiment_spec,
+                    cleanup_pending, reused_from, parent_exploration_ids, code_workspace_path, experiment_spec,
                     experiment_commands, estimated_seconds, prior_stage_durations,
                     experiment_duration_seconds, required_units, target_metrics, experiment_result,
                     experiment_summary, measurements, analysis_summary, adopted_conditions,
                     workgroup_name, explorer_name, checker_name, experimenter_name)
                    VALUES (:exploration_id, :task_revision_number, :name, :description, :status, :branch_stop_reason,
-                           :cleanup_pending, :parent_exploration_ids, :code_workspace_path, :experiment_spec,
+                           :cleanup_pending, :reused_from, :parent_exploration_ids, :code_workspace_path, :experiment_spec,
                            :experiment_commands, :estimated_seconds, :prior_stage_durations,
                            :experiment_duration_seconds, :required_units, :target_metrics, :experiment_result,
                            :experiment_summary, :measurements, :analysis_summary, :adopted_conditions,
@@ -528,17 +533,18 @@ class ExplorationPool:
         return updated
 
     def advance_experiment_stage(self, exploration_id: str) -> ExplorationItem:
-        """Archive a completed stage report and reopen `exploration_id` for another in-node iteration.
+        """Archive a completed stage and reopen `exploration_id` for another in-node iteration.
 
-        Called by `ExplorationSubflow` when `action == "advance_experiment"` so an item can iterate
-        through multiple `explore -> experiment` cycles in place (from fast checks to parameter/code
-        refinements and full task evaluation) on the same lineage node without spawning extra nodes.
+        Called by `ExplorationSubflow` when `action == "advance_experiment"` so a single lineage
+        node can iterate across multiple `explore -> experiment` stages in place—spanning unmeasured
+        architectural/refactoring milestones (`experiment_result is None`), fast screening slices,
+        diagnostic refinements, and full task evaluations without spawning extra nodes.
 
         Write flow (atomic across SQLite and item files):
-            BEGIN IMMEDIATE --> verify `not cleanup_pending`, unfinalized, & completed stage report
-                --> append completed stage duration to `prior_stage_durations` & reset active report fields
-                --> rename `experiment_report.json` to `experiment_report.stage-<k>-<seconds>s.json`
-                --> rewrite `progress.md` & append stage archive note to `record.md`
+            BEGIN IMMEDIATE --> verify `not cleanup_pending` & unfinalized
+                --> append stage duration (`0` when unmeasured) to `prior_stage_durations` & reset active report fields
+                --> rename `experiment_report.{json,md}` (when present) to `experiment_report.stage-<k>-<tag>.{json,md}`
+                --> append stage summary note to `record.md` & rewrite `progress.md`
                 --> COMMIT --> fire `on_update`
         """
         with self.write_transaction() as (database, undo):
@@ -551,15 +557,16 @@ class ExplorationPool:
                 raise ValueError(
                     f"Cannot advance finalized exploration {exploration_id!r} (status={item.status!r})."
                 )
-            if item.experiment_result is None:
-                raise ValueError(
-                    f"Exploration {exploration_id!r} has no completed stage report to archive before advancing."
-                )
 
+            had_experiment = item.experiment_result is not None
             stage_seconds = (
-                item.experiment_duration_seconds
-                if item.experiment_duration_seconds is not None
-                else (item.estimated_seconds or 0)
+                (
+                    item.experiment_duration_seconds
+                    if item.experiment_duration_seconds is not None
+                    else (item.estimated_seconds or 0)
+                )
+                if had_experiment
+                else 0
             )
             stage_number = len(item.prior_stage_durations) + 1
             changes: dict[str, object] = {
@@ -607,8 +614,16 @@ class ExplorationPool:
                     if archived_name is None:
                         archived_name = archived_md.name
 
-            archive_summary = item.experiment_summary or "Completed exploratory stage"
-            duration_note = f" ({format_seconds(stage_seconds)})" if stage_seconds > 0 else ""
+            if had_experiment:
+                archive_summary = (
+                    item.experiment_summary or item.analysis_summary or "Completed exploratory stage"
+                )
+                duration_note = f" ({format_seconds(stage_seconds)})" if stage_seconds > 0 else ""
+            else:
+                archive_summary = (
+                    item.analysis_summary or "Completed unmeasured implementation stage"
+                )
+                duration_note = " (unmeasured milestone)"
             archive_lines = [
                 f"\n**Archived stage {stage_number}{duration_note} summary:** {archive_summary}"
             ]
@@ -870,6 +885,7 @@ class ExplorationPool:
             progress_columns = {
                 "branch_stop_reason": "TEXT",
                 "cleanup_pending": "INTEGER NOT NULL DEFAULT 0",
+                "reused_from": "TEXT",
                 "experiment_commands": "TEXT NOT NULL DEFAULT '[]'",
                 "estimated_seconds": "INTEGER",
                 "prior_stage_durations": "TEXT NOT NULL DEFAULT '[]'",
@@ -1007,10 +1023,11 @@ def progress_markdown(item: ExplorationItem) -> str:
         f"- Experiment duration: {', '.join(timing_details)}\n" if timing_details else ""
     )
     summary = f"- Experiment: {item.experiment_summary}\n" if item.experiment_summary else ""
+    reused = f"- Reused from: `{item.reused_from}`\n" if item.reused_from else ""
     status = "blocked" if item.cleanup_pending else item.status
     header = (
         f"# Exploration {item.exploration_id}: {item.name}\n\n{item.description}\n\n"
-        f"- Status: `{status}`\n"
+        f"- Status: `{status}`\n{reused}"
         f"- Parents: {parents}\n- Recorded checkout: {checkout}\n{timing_line}{summary}\n"
         f"[Detailed exploration record]({EXPLORATION_RECORD_FILENAME})\n"
     )
@@ -1061,6 +1078,7 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "status": item.status,
         "branch_stop_reason": item.branch_stop_reason,
         "cleanup_pending": item.cleanup_pending,
+        "reused_from": item.reused_from,
         "parent_exploration_ids": json.dumps(
             item.parent_exploration_ids, ensure_ascii=False
         ),

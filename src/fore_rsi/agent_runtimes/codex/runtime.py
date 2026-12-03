@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import platform
+import sqlite3
 from collections.abc import Sequence
 from itertools import groupby
 from operator import itemgetter
@@ -94,6 +95,7 @@ class CodexAgentRuntime(AgentRuntime):
         )
         self.app_server: CodexAppServer | None = None
         self.thread: CodexThread | None = None
+        self.saved_thread_id: str | None = None
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation and interactive authentication
@@ -407,6 +409,24 @@ class CodexAgentRuntime(AgentRuntime):
             and self.app_server.connection is not None
             and await super().is_healthy()
         )
+
+    def native_session_id(self) -> str | None:
+        """Return this member's Codex `thread_id` (live on `self.thread` or persisted in `.id`)."""
+        if self.thread is not None:
+            self.saved_thread_id = self.thread.id
+            return self.thread.id
+        if self.saved_thread_id is not None:
+            return self.saved_thread_id
+        record = self.get_agent_file_path(".id")
+        if not record.is_file():
+            return None
+        try:
+            resolved = member_thread_id(self.workflow_directory, record)
+        except (OSError, ValueError, sqlite3.Error):
+            return None
+        if resolved is not None:
+            self.saved_thread_id = resolved
+        return resolved
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return rollout files belonging exclusively to this member's pinned `CodexThread`."""

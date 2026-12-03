@@ -9,6 +9,7 @@ prose and code blocks never require JSON string escaping. MCP tool docstrings ar
 directly to the Explorer LLM; filesystem reservation and rollback invariants are documented below.
 """
 
+import os
 import shutil
 import subprocess
 from collections.abc import Collection
@@ -56,6 +57,20 @@ type NextAction = Literal[
 
 MAX_MARKDOWN_DRAFT_BYTES = 1024 * 1024
 MAX_ARCHIVED_DIFF_BYTES = 512 * 1024
+SKIPPED_ARCHIVE_DIRS = frozenset(
+    {
+        ".git",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".venv",
+        "venv",
+        "node_modules",
+        "build",
+        "dist",
+    }
+)
 
 
 class ParentNote(BaseModel):
@@ -351,7 +366,7 @@ async def submit_exploration_update(
             elif exploration_item.prior_stage_durations and has_experiment:
                 heading = f"Stage {stage_number} submission"
             elif exploration_item.prior_stage_durations and not has_experiment:
-                heading = f"Stage {stage_number} conclusion submission (no additional experiment)"
+                heading = f"Stage {stage_number} submission (no experiment)"
             else:
                 heading = "Exploration submission"
 
@@ -417,9 +432,15 @@ async def submit_next_action(
             explorer.record_draft_path, required=False, label="conclusion record"
         )
         if action in ("retry_experiment", "advance_experiment"):
-            if item.experiment_result is None:
+            if item_id == BASELINE_ID and action == "advance_experiment":
                 raise ValueError(
-                    f"Cannot use {action!r} when no experiment report has been recorded on this item."
+                    "Baseline item '0' cannot use 'advance_experiment'; use 'retry_experiment' to revise "
+                    "baseline setup or finalize '#0' with publish=true."
+                )
+            if action == "retry_experiment" and item.experiment_result is None:
+                raise ValueError(
+                    "Cannot use 'retry_experiment' when no experiment report has been recorded on this item; "
+                    "use 'advance_experiment' to continue to the next stage in place."
                 )
             if adopted_conditions:
                 raise ValueError(
@@ -634,8 +655,8 @@ def reclaim_retired_workspaces(
 
         item_dir = pool.item_directory(item.exploration_id, item.name)
         patch_file = item_dir / "workspace.patch"
-        if item_dir.is_dir() and not patch_file.exists() and (resolved / ".git").exists():
-            archive_retired_git_diff(resolved, patch_file)
+        if item_dir.is_dir() and not patch_file.exists():
+            archive_retired_workspace(resolved, patch_file)
         if (resolved / ".git").is_file():
             pruned_git = True
         shutil.rmtree(resolved, ignore_errors=True)
@@ -658,46 +679,235 @@ def reclaim_retired_workspaces(
     return reclaimed
 
 
-def archive_retired_git_diff(checkout: Path, patch_file: Path) -> None:
-    """Save `git status --short` and `git diff HEAD` from `checkout` into `patch_file` before removal."""
+def archive_retired_workspace(checkout: Path, patch_file: Path) -> None:
+    """Archive tracked diffs and untracked UTF-8 source files from `checkout` into `patch_file`.
+
+    Called by `reclaim_retired_workspaces` right before `shutil.rmtree` deletes an unreferenced
+    `retired` checkout so standalone kernels, helper scripts, and edits remain recoverable.
+
+    Archive flow:
+        `checkout/.git` exists --> `git status --short -uall` + `git diff HEAD`
+                                   + `git ls-files --others --exclude-standard -z`
+        plain helper directory --> walk non-symlink files (skipping cache/build dirs)
+            --> format UTF-8 new-file unified diffs within `MAX_ARCHIVED_DIFF_BYTES`
+            --> write `patch_file` (truncating cleanly if total exceeds `MAX_ARCHIVED_DIFF_BYTES`)
+    """
     with suppress(OSError, subprocess.SubprocessError):
-        status_proc = subprocess.run(
-            ["git", "-C", str(checkout), "status", "--short"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
-        diff_proc = subprocess.run(
-            ["git", "-C", str(checkout), "diff", "HEAD", "--no-ext-diff"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
-        sections: list[str] = []
-        if status_proc.stdout.strip():
-            sections.append(f"# git status --short\n{status_proc.stdout.rstrip()}\n")
-        if diff_proc.stdout.strip():
-            sections.append(diff_proc.stdout.rstrip() + "\n")
-        if not sections:
+        checkout_root = checkout.resolve()
+        status_header = ""
+        diff_blocks: list[str] = []
+        budget_bytes = 0
+        untracked_rel_paths: list[str] = []
+
+        if (checkout_root / ".git").exists():
+            status_proc = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "core.quotepath=false",
+                    "-C",
+                    str(checkout_root),
+                    "status",
+                    "--short",
+                    "--untracked-files=all",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+            diff_proc = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "core.quotepath=false",
+                    "-C",
+                    str(checkout_root),
+                    "diff",
+                    "HEAD",
+                    "--no-ext-diff",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+            ls_proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(checkout_root),
+                    "ls-files",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=10,
+                check=False,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+            if status_proc.stdout.strip():
+                status_header = f"# git status --short\n{status_proc.stdout.rstrip()}\n"
+                budget_bytes += len(status_header.encode("utf-8"))
+            if diff_proc.stdout.strip():
+                tracked_diff = diff_proc.stdout.rstrip() + "\n"
+                diff_blocks.append(tracked_diff)
+                budget_bytes += len(tracked_diff.encode("utf-8"))
+            if ls_proc.returncode == 0 and ls_proc.stdout:
+                for raw_entry in ls_proc.stdout.split(b"\x00"):
+                    if not raw_entry:
+                        continue
+                    with suppress(UnicodeDecodeError):
+                        untracked_rel_paths.append(raw_entry.decode("utf-8"))
+        else:
+            for dirpath, dirnames, filenames in os.walk(checkout_root, followlinks=False):
+                current_dir = Path(dirpath)
+                dirnames[:] = sorted(
+                    name
+                    for name in dirnames
+                    if name not in SKIPPED_ARCHIVE_DIRS and not (current_dir / name).is_symlink()
+                )
+                for filename in sorted(filenames):
+                    candidate = current_dir / filename
+                    if candidate.is_symlink():
+                        continue
+                    untracked_rel_paths.append(candidate.relative_to(checkout_root).as_posix())
+
+        truncation_marker = "\n# [truncated]\n"
+        reserved_bytes = (1 if status_header else 0) + len(truncation_marker.encode("utf-8"))
+        truncated_early = False
+        if tracked_blocks := list(diff_blocks):
+            diff_blocks.clear()
+            budget_bytes = len(status_header.encode("utf-8")) if status_header else 0
+            for full_tracked in tracked_blocks:
+                for file_patch in split_git_diff_blocks(full_tracked):
+                    entry_bytes = len(file_patch.encode("utf-8"))
+                    if budget_bytes + entry_bytes + reserved_bytes > MAX_ARCHIVED_DIFF_BYTES:
+                        truncated_early = True
+                        continue
+                    diff_blocks.append(file_patch)
+                    budget_bytes += entry_bytes
+        for rel_str in untracked_rel_paths:
+            if budget_bytes + reserved_bytes >= MAX_ARCHIVED_DIFF_BYTES:
+                truncated_early = True
+                break
+            parts = rel_str.split("/")
+            if not rel_str or any(part in ("", ".", "..") for part in parts):
+                continue
+            cur = checkout_root
+            has_symlink = False
+            for part in parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    has_symlink = True
+                    break
+            if has_symlink or not cur.is_file():
+                continue
+            try:
+                st = cur.stat()
+                if st.st_size > MAX_ARCHIVED_DIFF_BYTES:
+                    truncated_early = True
+                    continue
+                raw = cur.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw:
+                continue
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            executable = os.name != "nt" and bool(st.st_mode & 0o111)
+            patch_entry = format_untracked_file_diff(rel_str, text, executable=executable)
+            entry_bytes = len(patch_entry.encode("utf-8"))
+            if budget_bytes + entry_bytes + reserved_bytes > MAX_ARCHIVED_DIFF_BYTES:
+                truncated_early = True
+                continue
+            diff_blocks.append(patch_entry)
+            budget_bytes += entry_bytes
+
+        if status_header and diff_blocks:
+            combined = f"{status_header}\n{''.join(diff_blocks)}"
+        elif diff_blocks:
+            combined = "".join(diff_blocks)
+        elif status_header:
+            combined = status_header
+        else:
             return
-        combined = "\n".join(sections)
+
         encoded = combined.encode("utf-8")
         if len(encoded) > MAX_ARCHIVED_DIFF_BYTES:
-            combined = (
-                encoded[:MAX_ARCHIVED_DIFF_BYTES].decode("utf-8", errors="ignore")
-                + "\n# [truncated]\n"
-            )
+            limit = MAX_ARCHIVED_DIFF_BYTES - len(truncation_marker.encode("utf-8"))
+            combined = encoded[:limit].decode("utf-8", errors="ignore").rstrip("\n") + truncation_marker
+        elif truncated_early:
+            combined = combined.rstrip("\n") + truncation_marker
         write_private_text(patch_file, combined)
+
+
+def split_git_diff_blocks(tracked_diff: str) -> list[str]:
+    """Split `git diff HEAD` output into complete per-file unified diff blocks."""
+    if not tracked_diff:
+        return []
+    blocks: list[str] = []
+    start = 0
+    marker = "\ndiff --git "
+    while (pos := tracked_diff.find(marker, start)) != -1:
+        blocks.append(tracked_diff[start : pos + 1])
+        start = pos + 1
+    blocks.append(tracked_diff[start:])
+    return blocks
+
+
+def format_untracked_file_diff(rel_posix: str, text: str, *, executable: bool = False) -> str:
+    """Format a `git apply`-compatible unified new-file diff for `rel_posix`."""
+    mode = "100755" if executable else "100644"
+    a_path = format_git_patch_path("a", rel_posix)
+    b_path = format_git_patch_path("b", rel_posix)
+    header = f"diff --git {a_path} {b_path}\nnew file mode {mode}\n"
+    if not text:
+        return header
+    has_trailing_newline = text.endswith("\n")
+    lines = text[:-1].split("\n") if has_trailing_newline else text.split("\n")
+    count_spec = "1" if len(lines) == 1 else f"1,{len(lines)}"
+    body = "".join(f"+{line}\n" for line in lines)
+    if not has_trailing_newline:
+        body += "\\ No newline at end of file\n"
+    return f"{header}--- /dev/null\n+++ {b_path}\n@@ -0,0 +{count_spec} @@\n{body}"
+
+
+def format_git_patch_path(prefix: str, rel_posix: str) -> str:
+    """Format `<prefix>/<rel_posix>` for unified diff headers, C-quoting control/quote characters."""
+    full_path = f"{prefix}/{rel_posix}"
+    if not any(ord(ch) < 32 or ord(ch) == 127 or ch in {'"', "\\"} for ch in full_path):
+        return full_path
+    special = {
+        "\\": "\\\\",
+        '"': '\\"',
+        "\a": "\\a",
+        "\b": "\\b",
+        "\f": "\\f",
+        "\n": "\\n",
+        "\r": "\\r",
+        "\t": "\\t",
+        "\v": "\\v",
+    }
+    escaped = "".join(
+        special[ch]
+        if ch in special
+        else (f"\\{ord(ch):03o}" if ord(ch) < 32 or ord(ch) == 127 else ch)
+        for ch in full_path
+    )
+    return f'"{escaped}"'
 
 
 def validate_required_units(task_submission: object, required_units: int) -> None:
