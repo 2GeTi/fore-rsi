@@ -897,7 +897,7 @@ class ProgressDetails(Vertical):
                 )
             elif status in ("approved", "exploring") and item.prior_stage_durations and not has_body:
                 status_text = self.app.tr("Stage {stage} · implementing").format(
-                    stage=len(item.prior_stage_durations)
+                    stage=len(item.prior_stage_durations) + 1
                 )
             meta_parts.append(status_text)
 

@@ -811,18 +811,23 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Return whether the native `agy` terminal pane is live and reported ready."""
         return self.status_ready and self.mcp_ready and await super().is_healthy()
 
-    def conversation_files(self) -> tuple[Path, ...]:
-        """Return native `transcript.jsonl` files for this member's bound `conversation_id`."""
+    def native_session_id(self) -> str | None:
+        """Return this member's Antigravity `conversation_id` UUID (live or persisted in `.id`)."""
         if self.conversation_id is None and self.id_file.is_file():
             try:
                 self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
             except (OSError, ValueError):
                 pass
-        if self.conversation_id is None:
+        return self.conversation_id
+
+    def conversation_files(self) -> tuple[Path, ...]:
+        """Return native `transcript.jsonl` files for this member's bound `conversation_id`."""
+        conv_id = self.native_session_id()
+        if conv_id is None:
             return ()
         native_root = Path.home() / ".gemini"
         roots = [
-            (native_root / store / "brain" / self.conversation_id).resolve()
+            (native_root / store / "brain" / conv_id).resolve()
             for store in ("antigravity-cli", "antigravity")
         ]
         records: list[Path] = []

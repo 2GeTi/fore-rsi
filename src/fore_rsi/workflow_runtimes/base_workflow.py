@@ -308,6 +308,52 @@ class BaseWorkflow(ABC):
                 save_session_usage(self.session_directory, updated)
             self.on_usage_updated(updated)
 
+    def list_team_members(
+        self,
+        *,
+        caller: BaseAgent | None = None,
+        role: str | None = None,
+        workgroup: str | None = None,
+        node_id: str | None = None,
+        include_retired: bool = False,
+    ) -> list[dict[str, object]]:
+        """Return live team member identities, active steps/nodes, harnesses, and native session IDs."""
+        role_filter = role.strip().lower() if role and role.strip() else None
+        wg_filter = workgroup.strip() if workgroup and workgroup.strip() else None
+        node_filter = node_id.strip() if node_id and node_id.strip() else None
+        members: list[dict[str, object]] = []
+        for wg in self.workgroups.values():
+            if wg_filter is not None and wg.workgroup_name != wg_filter:
+                continue
+            for agent in wg.agents.values():
+                if not include_retired and agent.state == AgentState.RETIRED:
+                    continue
+                if role_filter is not None and agent.role_name.lower() != role_filter:
+                    continue
+                active_nodes = list(agent.active_usage_node_ids())
+                if node_filter is not None and node_filter not in active_nodes:
+                    continue
+                runtime = agent.agent_runtime
+                cfg = runtime.agent_config
+                files = runtime.conversation_files()
+                entry: dict[str, object] = {
+                    "member": f"{wg.workgroup_name}/{agent.agent_name}",
+                    "workgroup": wg.workgroup_name,
+                    "agent": agent.agent_name,
+                    "role": agent.role_name,
+                    "harness": runtime.harness_name,
+                    "model": cfg.model,
+                    "state": agent.state.value,
+                    "active_step": agent.active_step_name,
+                    "active_node_ids": active_nodes,
+                    "native_session_id": runtime.native_session_id(),
+                    "transcript_path": str(files[0]) if files else None,
+                }
+                if caller is not None:
+                    entry["is_self"] = agent is caller
+                members.append(entry)
+        return members
+
     def publish_agent_states(self, *, paused_all: bool = False) -> None:
         """Persist `<session>/runtime/agent_states.json` for real-time `Agent team` visualization."""
         if self.standby or self.storage_abandoned or (self.shutting_down and not paused_all):
@@ -316,7 +362,8 @@ class BaseWorkflow(ABC):
         members: list[dict[str, object]] = []
         for wg in self.workgroups.values():
             for agent in wg.agents.values():
-                cfg = agent.agent_runtime.agent_config
+                runtime = agent.agent_runtime
+                cfg = runtime.agent_config
                 state_val = (
                     "paused"
                     if (paused_all and agent.state.value != "failed")
@@ -327,10 +374,12 @@ class BaseWorkflow(ABC):
                         "workgroup": wg.workgroup_name,
                         "agent": agent.agent_name,
                         "role": agent.role_name,
+                        "harness": runtime.harness_name,
                         "state": state_val,
                         "step": None if paused_all else agent.active_step_name,
                         "model": cfg.model,
                         "effort": cfg.effort,
+                        "native_session_id": runtime.native_session_id(),
                     }
                 )
         if paused_all and not members:

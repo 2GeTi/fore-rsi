@@ -533,17 +533,18 @@ class ExplorationPool:
         return updated
 
     def advance_experiment_stage(self, exploration_id: str) -> ExplorationItem:
-        """Archive a completed stage report and reopen `exploration_id` for another in-node iteration.
+        """Archive a completed stage and reopen `exploration_id` for another in-node iteration.
 
-        Called by `ExplorationSubflow` when `action == "advance_experiment"` so an item can iterate
-        through multiple `explore -> experiment` cycles in place (from fast checks to parameter/code
-        refinements and full task evaluation) on the same lineage node without spawning extra nodes.
+        Called by `ExplorationSubflow` when `action == "advance_experiment"` so a single lineage
+        node can iterate across multiple `explore -> experiment` stages in place—spanning unmeasured
+        architectural/refactoring milestones (`experiment_result is None`), fast screening slices,
+        diagnostic refinements, and full task evaluations without spawning extra nodes.
 
         Write flow (atomic across SQLite and item files):
-            BEGIN IMMEDIATE --> verify `not cleanup_pending`, unfinalized, & completed stage report
-                --> append completed stage duration to `prior_stage_durations` & reset active report fields
-                --> rename `experiment_report.json` to `experiment_report.stage-<k>-<seconds>s.json`
-                --> rewrite `progress.md` & append stage archive note to `record.md`
+            BEGIN IMMEDIATE --> verify `not cleanup_pending` & unfinalized
+                --> append stage duration (`0` when unmeasured) to `prior_stage_durations` & reset active report fields
+                --> rename `experiment_report.{json,md}` (when present) to `experiment_report.stage-<k>-<tag>.{json,md}`
+                --> append stage summary note to `record.md` & rewrite `progress.md`
                 --> COMMIT --> fire `on_update`
         """
         with self.write_transaction() as (database, undo):
@@ -556,15 +557,16 @@ class ExplorationPool:
                 raise ValueError(
                     f"Cannot advance finalized exploration {exploration_id!r} (status={item.status!r})."
                 )
-            if item.experiment_result is None:
-                raise ValueError(
-                    f"Exploration {exploration_id!r} has no completed stage report to archive before advancing."
-                )
 
+            had_experiment = item.experiment_result is not None
             stage_seconds = (
-                item.experiment_duration_seconds
-                if item.experiment_duration_seconds is not None
-                else (item.estimated_seconds or 0)
+                (
+                    item.experiment_duration_seconds
+                    if item.experiment_duration_seconds is not None
+                    else (item.estimated_seconds or 0)
+                )
+                if had_experiment
+                else 0
             )
             stage_number = len(item.prior_stage_durations) + 1
             changes: dict[str, object] = {
@@ -612,8 +614,16 @@ class ExplorationPool:
                     if archived_name is None:
                         archived_name = archived_md.name
 
-            archive_summary = item.experiment_summary or "Completed exploratory stage"
-            duration_note = f" ({format_seconds(stage_seconds)})" if stage_seconds > 0 else ""
+            if had_experiment:
+                archive_summary = (
+                    item.experiment_summary or item.analysis_summary or "Completed exploratory stage"
+                )
+                duration_note = f" ({format_seconds(stage_seconds)})" if stage_seconds > 0 else ""
+            else:
+                archive_summary = (
+                    item.analysis_summary or "Completed unmeasured implementation stage"
+                )
+                duration_note = " (unmeasured milestone)"
             archive_lines = [
                 f"\n**Archived stage {stage_number}{duration_note} summary:** {archive_summary}"
             ]

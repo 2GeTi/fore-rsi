@@ -289,6 +289,7 @@ class AgentScheduler:
             )
             if effective_fork is not None:
                 agent.agent_runtime.mark_seed_study_completed()
+            workflow.publish_agent_states()
         except BaseException as error:
             workgroup.agents.pop(agent_name, None)
             try:

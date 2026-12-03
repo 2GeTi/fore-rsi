@@ -27,6 +27,7 @@ from fore_rsi.agent_runtimes import (
     get_agent_runtime_class,
 )
 from fore_rsi.agent_runtimes.base_runtime import MessageDeliveryMode, RuntimeForkSource
+from fore_rsi.agent_runtimes.tool_mcp import register_agent_tool
 from fore_rsi.config import AgentConfig
 
 if TYPE_CHECKING:
@@ -259,13 +260,16 @@ class BaseAgent:
         self.inbox: list[InboxMessage] = []
         self.last_dispatched_inbox: list[InboxMessage] = []
         self.step_tool_calls: StepToolCalls | None = None
+        bound_tools = list(tools)
+        if not any(tool.__name__ == list_team_members.__name__ for tool in bound_tools):
+            bound_tools.append(register_agent_tool(list_team_members, caller=self))
         self.agent_runtime = create_agent_runtime(
             agent_config,
             workflow_directory=workflow.session_directory,
             workgroup_name=workgroup.workgroup_name,
             agent_name=agent_name,
             tool_mcp_host=workflow.tool_mcp_host,
-            tools=[*(self.observe_tool_submission(tool) for tool in tools)],
+            tools=[*(self.observe_tool_submission(tool) for tool in bound_tools)],
         )
 
     # ------------------------------------------------------------------
@@ -952,3 +956,32 @@ def build_step_retry_prompt(
         f"{error_prefix}Do not repeat file reads, shell commands, or side effects already completed "
         f"in your previous turn; complete step `{expected.step}` now by calling {tool_clause}."
     )
+
+
+async def list_team_members(
+    role: str | None = None,
+    workgroup: str | None = None,
+    node_id: str | None = None,
+    include_retired: bool = False,
+    limit: int = 50,
+    *,
+    caller: BaseAgent,
+) -> dict[str, object]:
+    """List live team members, their roles, active steps/nodes, CLI harnesses, and native session IDs.
+
+    Filter large teams with `role`, `workgroup`, or `node_id` (capped at `limit`, up to 500);
+    use `native_session_id` with native CLI peer messaging when supported, or `include_retired=true` for parked members.
+    """
+    matched = caller.base_workflow.list_team_members(
+        caller=caller,
+        role=role,
+        workgroup=workgroup,
+        node_id=node_id,
+        include_retired=include_retired,
+    )
+    cap = max(1, min(limit, 500))
+    return {
+        "total_matching": len(matched),
+        "truncated": len(matched) > cap,
+        "members": matched[:cap],
+    }
