@@ -3,19 +3,18 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-The Explorer asks to finish this workgroup for the following reason:
+Independently assess whether this workgroup should finish.
 
-{{ reason }}
-
-Current item:
 {{ exploration_item }}
 
 Requested publication: `publish={{ publish | tojson }}`.
 
-Verify the conclusion against the evidence linked from `{{ exploration_record_path }}`{% if knowledge_base.active_session_index_path("knowledge") %} and session knowledge (`{{ knowledge_base.active_session_index_path("knowledge") }}`){% endif %}. For performance claims, read `progress.md` beside the record and check that the cited measurements and comparisons match the stated configurations and `status` (`reference` exploratory results cannot claim final task-level gains without `valid` evaluation). Source evidence or a conclusive exploratory check can rule out a direction without a full evaluation. If more work is warranted, identify what the Explorer still needs to resolve.
+Start with the source, configuration, and artifacts linked from `{{ exploration_record_path }}`{% if knowledge_base.active_session_index_path("knowledge") %} and session knowledge (`{{ knowledge_base.active_session_index_path("knowledge") }}`){% endif %}. For performance claims, read {% if experiment_report_path is defined and experiment_report_path %}`{{ experiment_report_path }}` and {% endif %}`progress.md` beside the record. Verify that the measurements and comparisons match the tested configurations and validity. Final task-level gains require `valid` evaluation. Source evidence or a conclusive exploratory check can rule out a direction without a full evaluation. Identify any work that remains warranted.
 
 For a synthesis with `publish=true`, verify the approved objective, retained gains, hard limits, and allowed regressions against comparable `#0`, base, and parent results (full `valid` evaluation when experiments apply, agreed task checks otherwise). Reject the finish request if the evidence does not meet those criteria.
 {% if stop_conditions %}
 Whole-task stop conditions (confirmable only from `valid` measurements when experiments are used): {{ stop_conditions | tojson }}
 {% endif %}
-Submit your decision with `{{ tool }}(approved=..., reason=..., made_progress=...)` (`approved` and `reason` are both required). Cite what was delivered, learned or ruled out; a reason to stop is not by itself a new result.
+Explorer's reason to verify: {{ reason }}
+
+Submit your decision with `{{ tool }}(approved=..., reason=..., made_progress=...)` (`approved` and `reason` are both required). Cite the evidence for what was delivered, learned, or ruled out.

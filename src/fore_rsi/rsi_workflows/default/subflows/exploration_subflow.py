@@ -850,6 +850,7 @@ class ExplorationSubflow:
         while self.finish_review_attempts[group] < limit:
             if self.workflow.task.should_stop:
                 return "task_stopped"
+            revision = self.workflow.task.current_task
             decision = await explorer.conclude_exploration(exploration_item_id, feedback)
             if decision is None:
                 self.finalize_aborted_item(
@@ -858,7 +859,7 @@ class ExplorationSubflow:
                 return self.round_after_aborted_item(group)
             if self.workflow.task.should_stop:
                 return "task_stopped"
-            action, conclusion, publish = decision
+            action, conclusion, publish, routine_retirement = decision
             if action in ("retry_experiment", "advance_experiment"):
                 if not allow_in_node_loop:
                     self.finish_review_attempts[group] += 1
@@ -882,17 +883,15 @@ class ExplorationSubflow:
                 )
             if action != "finish":
                 required_parent = exploration_item_id if action == "continue_exploration" else None
-                self.record_group_stage(
-                    group,
-                    "review_continuation",
-                    item_id=exploration_item_id,
-                    required_parent_exploration_id=required_parent,
-                    continuation_conclusion=conclusion,
-                    continuation_publish=publish,
-                )
                 next_round = NewExplorationRound(required_parent_exploration_id=required_parent)
                 outcome = await self.review_continuation(
                     group, exploration_item_id, conclusion, publish, next_round,
+                    routine_retirement=(
+                        routine_retirement
+                        and action == "start_new_round"
+                        and feedback is None
+                        and revision is self.workflow.task.current_task
+                    ),
                 )
                 if isinstance(outcome, tuple) and outcome[0] == "rejected":
                     self.finish_review_attempts[group] += 1
@@ -942,54 +941,74 @@ class ExplorationSubflow:
         conclusion: str,
         publish: bool,
         next_round: NewExplorationRound,
+        *,
+        routine_retirement: bool = False,
     ) -> RoundDecision | tuple[Literal["rejected"], str]:
-        """Verify node-exit readiness and progress with the Checker before opening another round.
+        """Finalize a self-checked retirement or collect the Checker's independent decision.
 
         Progress & completion review:
+            Explorer self-check --> record routine retirement as no progress
             Checker `review_progress`
                 +-- `approved` False      --> keep node open, return `("rejected", reason)` for in-node iteration
-                +-- `made_progress` True  --> reset stall streak --> `next_round`
-                +-- `made_progress` False --> increment `rounds_without_progress`
-                    +-- below `max_rounds_without_progress` --> `next_round`
-                    +-- limit reached                       --> finalize stalled branch & pivot `group`
-                                                                to a fresh unconstrained frontier round
+                +-- `approved` True       --> accept Checker's `made_progress`
+            Accepted conclusion --> update stall streak and retire or publish item
+                +-- pending task stop         --> stop workflow
+                +-- stall limit reached       --> pivot to fresh unconstrained frontier round
+                +-- otherwise                --> `next_round`
         """
-        checker = group.member(CheckerAgent)
-        progress = await checker.review_progress(exploration_item_id, conclusion, publish=publish)
-        if progress is None:
-            self.finalize_aborted_item(
-                group, exploration_item_id, "Checker did not submit the progress review."
-            )
-            return self.round_after_aborted_item(group)
-        reason = progress["reason"]
         pool = self.workflow.exploration_pool
-        if not progress["approved"]:
-            pool.append_record(
-                exploration_item_id,
-                f"\n**Node finalization rejected — continue current node:** {reason}\n",
-            )
-            return ("rejected", reason)
-        self.consecutive_aborted_rounds.pop(group, None)
-        made_progress = progress["made_progress"]
-        label = "Progress" if made_progress else "No new progress"
-        pool.append_record(exploration_item_id, f"\n**{label}:** {reason}\n")
-
-        stop_reason: str | None = None
-        if made_progress:
-            self.rounds_without_progress.pop(group, None)
+        checker = None
+        if (
+            routine_retirement
+            and not publish
+            and next_round.required_parent_exploration_id is None
+            and self.can_retire_after_self_check(group, exploration_item_id)
+        ):
+            reason = conclusion
+            made_progress = False
+            label = "Routine retirement after Explorer self-check"
         else:
-            self.rounds_without_progress[group] += 1
-            streak = self.rounds_without_progress[group]
-            if streak >= self.workflow.config.max_rounds_without_progress:
-                stop_reason = f"{streak} consecutive rounds without progress: {reason}"
-                self.rounds_without_progress.pop(group, None)
+            checker = group.member(CheckerAgent)
+            self.record_group_stage(
+                group,
+                "review_continuation",
+                item_id=exploration_item_id,
+                required_parent_exploration_id=next_round.required_parent_exploration_id,
+                continuation_conclusion=conclusion,
+                continuation_publish=publish,
+            )
+            progress = await checker.review_progress(exploration_item_id, conclusion, publish=publish)
+            if progress is None:
+                self.finalize_aborted_item(
+                    group, exploration_item_id, "Checker did not submit the progress review."
+                )
+                return self.round_after_aborted_item(group)
+            reason = progress["reason"]
+            if not progress["approved"]:
+                pool.append_record(
+                    exploration_item_id,
+                    f"\n**Node finalization rejected — continue current node:** {reason}\n",
+                )
+                return ("rejected", reason)
+            made_progress = progress["made_progress"]
+            label = "Progress" if made_progress else "No new progress"
+        stop_reason: str | None = None
+        streak = 0 if made_progress else self.rounds_without_progress[group] + 1
+        if streak >= self.workflow.config.max_rounds_without_progress:
+            stop_reason = f"{streak} consecutive rounds without progress: {reason}"
 
         pool.update(
             exploration_item_id,
+            record_entry=f"\n**{label}:** {reason}\n",
             status="mature" if publish else "retired",
             branch_stop_reason=stop_reason,
         )
-        if checker.apply_task_stop() or self.workflow.task.should_stop:
+        self.consecutive_aborted_rounds.pop(group, None)
+        if made_progress or stop_reason:
+            self.rounds_without_progress.pop(group, None)
+        else:
+            self.rounds_without_progress[group] = streak
+        if (checker is not None and checker.apply_task_stop()) or self.workflow.task.should_stop:
             return "task_stopped"
         if stop_reason:
             return self.next_unconstrained_round()
@@ -1003,6 +1022,30 @@ class ExplorationSubflow:
             )
             self.workflow.save_checkpoint()
         return next_round
+
+    def can_retire_after_self_check(self, group: Workgroup, exploration_item_id: str) -> bool:
+        """Gate a routine retirement request on workflow state and recorded evidence.
+
+        Called by `review_continuation`. Review retries, synthesis, formal measurements,
+        archived experiments, and rounds that may trigger a stall pivot need a Checker.
+        """
+        if (
+            exploration_item_id == BASELINE_ID
+            or self.finish_review_attempts[group]
+            or self.rounds_without_progress[group] + 1 >= self.workflow.config.max_rounds_without_progress
+        ):
+            return False
+        pool = self.workflow.exploration_pool
+        item = pool.get(exploration_item_id)
+        if (
+            len(item.parent_exploration_ids) > 1
+            or item.adopted_conditions
+            or item.prior_stage_durations
+            or any(measurement.status == "valid" for measurement in item.measurements)
+        ):
+            return False
+        item_dir = pool.item_directory(exploration_item_id, item.name)
+        return not any(item_dir.glob("experiment_report.attempt-*.json"))
 
     async def conclude_baseline_item(
         self,
@@ -1059,7 +1102,7 @@ class ExplorationSubflow:
             if self.workflow.task.should_stop:
                 self.mark_baseline_settled()
                 return "task_stopped"
-            action, conclusion, _publish = decision
+            action, conclusion, _publish, _routine_retirement = decision
             if action == "retry_experiment":
                 if not allow_in_node_loop:
                     self.finish_review_attempts[group] += 1

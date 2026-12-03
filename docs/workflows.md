@@ -66,13 +66,16 @@ flowchart TD
     ExpReport --> Pool["ExplorationPool updates SQLite, progress.md, and record.md"]
     Pool --> Report["DefaultWorkflow refreshes report.md and report_assets/"]
     Pool --> Conclude
-    Conclude --> NextStep{"In-node loop vs Checker-reviewed node exit"}
+    Conclude --> NextStep{"Explorer analyzes and self-checks"}
     NextStep -->|"In-node loop (retry / advance_experiment)"| Implement
     NextStep -->|"Exit rejected by Checker (premature)"| Conclude
+    NextStep -->|"Routine retirement after self-check"| Propose
     NextStep -->|"Next round"| Propose
     NextStep -->|"Branch finished"| Done["Release workgroup slot or refill"]
     Start --> Watchdog["Watchdog periodically audits transcripts, shared docs, and pool on demand"]
 ```
+
+Explorers use applicable skills from their harness to check proposals, implementation, and conclusions. An Explorer can explicitly request routine retirement for a diagnostic item with no substantive finding or follow-up fix. If the workgroup is starting a fresh round and the item is eligible, the workflow records the Explorer's self-check in `record.md`, retires the item, and counts the round as no new progress. The Checker still independently reviews baseline and reference adoption, direction proposals, implementation and evaluation plans, formal measurements, publication, multi-parent synthesis, and finish or whole-task stop decisions. A continuation that could trigger a stall pivot also requires independent review.
 
 The default workflow executes in four coordinated stages:
 

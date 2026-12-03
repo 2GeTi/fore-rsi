@@ -1250,6 +1250,7 @@ async def verify_submit_and_failure_reporting() -> None:
         )
         from fore_rsi.rsi_workflows.default.subflows.exploration_subflow import (
             ExplorationSubflow,
+            NewExplorationRound,
         )
         from fore_rsi.workflow_runtimes.agent_scheduler import AgentAllocation
         from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -1374,10 +1375,52 @@ async def verify_submit_and_failure_reporting() -> None:
         if tok_latched is None or tok_latched.cause != "budget" or "520K / 500K tokens" not in tok_latched.reason:
             raise AssertionError(f"Expected `token_budget` to latch `budget` TaskStop, got {tok_latched!r}")
 
-        # Verify budget exhaustion preserves in-flight worktrees/status until explicit `Terminate`.
         wf.exploration = ExplorationSubflow(wf, "w1")
         wf.experiments = ExperimentSubflow(wf, "w1")
-        inflight_ws = wf.workspaces_directory / "1-Inflight"
+
+        # Finalize a diagnostic through the real submission and review paths with no native agent turn.
+        diagnostic_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Diagnostic",
+                description="Duplicate finding with no further work",
+                parent_exploration_ids=["0"],
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        assert diagnostic_id is not None
+        ex_agent.current_exploration_item_id = diagnostic_id
+        write_private_text(record_draft_path, "Compared the diagnosis against the baseline record.")
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        await submit_next_action(
+            exploration_id=diagnostic_id,
+            action="start_new_round",
+            analysis_summary="The diagnostic reproduced a known result.",
+            adopted_conditions=[],
+            publish=False,
+            routine_retirement=True,
+            explorer=ex_agent,
+        )
+        assert ex_agent.next_action is not None
+        _, conclusion, publish, routine_retirement = ex_agent.next_action
+        next_round = await wf.exploration.review_continuation(
+            wg, diagnostic_id, conclusion, publish, NewExplorationRound(),
+            routine_retirement=routine_retirement,
+        )
+        diagnostic_record = wf.exploration_pool.exploration_record_path(diagnostic_id).read_text(encoding="utf-8")
+        if (
+            next_round != NewExplorationRound()
+            or wf.exploration_pool.get(diagnostic_id).status != "retired"
+            or wf.exploration.rounds_without_progress[wg] != 1
+            or "Routine retirement after Explorer self-check" not in diagnostic_record
+        ):
+            raise AssertionError("A routine diagnostic should retire as no progress after Explorer self-check.")
+
+        # Verify budget exhaustion preserves in-flight worktrees/status until explicit `Terminate`.
+        inflight_ws = wf.workspaces_directory / "2-Inflight"
         write_private_text(inflight_ws / "kernel.py", "x = 2\n")
         cand_id = wf.exploration_pool.add(
             ExplorationItem(
