@@ -126,6 +126,8 @@ class ExplorationSubflow:
         self.baseline_group: Workgroup | None = None
         self.baseline_settled = False
         self.baseline_attempts = 0
+        self.target_profile_attempted = False
+        self.target_profile_lock = asyncio.Lock()
 
         # Persistent workgroup roster (`workgroup-1..K`) and per-workgroup step queues.
         self.managed_groups: list[Workgroup] = []
@@ -1867,14 +1869,17 @@ class ExplorationSubflow:
 
     async def ensure_target_profile(self, explorer: ExplorerAgent) -> None:
         """Generate `shared/target_profile.md` once when absent, skipping immediately if already persisted."""
-        if self.workflow.task.should_stop:
-            return
-        if self.workflow.has_target_profile() or not explorer.needs_seed_study:
+        if self.workflow.task.should_stop or self.workflow.has_target_profile() or self.target_profile_attempted:
             explorer.needs_seed_study = False
             return
-        await explorer.study_framework(self.workflow.task.current_revision_file)
-        explorer.agent_runtime.mark_seed_study_completed()
-        explorer.needs_seed_study = False
+        async with self.target_profile_lock:
+            if self.workflow.task.should_stop or self.workflow.has_target_profile() or self.target_profile_attempted:
+                explorer.needs_seed_study = False
+                return
+            await explorer.study_framework(self.workflow.task.current_revision_file)
+            self.target_profile_attempted = True
+            explorer.agent_runtime.mark_seed_study_completed()
+            explorer.needs_seed_study = False
 
     async def ensure_group_members(self, group: Workgroup) -> bool:
         """Reactivate dormant members or start clean zero-context `Explorer`/`Checker` sessions for `group`."""
@@ -1898,6 +1903,8 @@ class ExplorationSubflow:
                 workspace_id=self.workspace_id,
             )
             self.workflow.save_checkpoint()
+        if self.baseline_initialized and not self.workflow.has_target_profile():
+            await self.ensure_target_profile(group.member(ExplorerAgent))
         return not self.workflow.task.should_stop
 
     def active_continuation_parent_ids(self) -> set[str]:

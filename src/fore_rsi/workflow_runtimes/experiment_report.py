@@ -29,6 +29,7 @@ from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
 
 EXPERIMENT_REPORT_FILENAME = "experiment_report.json"
 EXPERIMENT_REPORT_MARKDOWN_FILENAME = "experiment_report.md"
+MAX_EXPERIMENT_REPORT_MARKDOWN_BYTES = 1024 * 1024
 
 
 class MetricTarget(BaseModel):
@@ -207,11 +208,20 @@ class ExperimentReportSubmission(BaseModel):
         if self.exploration_id != exploration_id:
             raise ValueError(f"This file must describe exploration {exploration_id!r}, not {self.exploration_id!r}.")
         report_text = self.report
-        if report_text is None and report_markdown_path is not None and report_markdown_path.is_file():
-            raw_md = report_markdown_path.read_text(encoding="utf-8").strip()
-            if not raw_md:
-                raise ValueError(f"{report_markdown_path.name} must not be empty.")
-            report_text = raw_md
+        if report_text is None and report_markdown_path is not None:
+            if report_markdown_path.is_symlink():
+                raise ValueError(f"Expected a regular file, not a symlink: {report_markdown_path}")
+            if report_markdown_path.is_file():
+                size = report_markdown_path.stat().st_size
+                if size > MAX_EXPERIMENT_REPORT_MARKDOWN_BYTES:
+                    raise ValueError(
+                        f"{report_markdown_path.name} ({size} bytes) exceeds the 1 MiB limit; "
+                        "keep raw logs in artifacts/ or remote storage."
+                    )
+                raw_md = report_markdown_path.read_text(encoding="utf-8").strip()
+                if not raw_md:
+                    raise ValueError(f"{report_markdown_path.name} must not be empty.")
+                report_text = raw_md
         if report_text is None:
             raise ValueError(
                 f"Write the Markdown report to {EXPERIMENT_REPORT_MARKDOWN_FILENAME} "

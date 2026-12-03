@@ -142,6 +142,7 @@ class ExperimentSubflow:
         self.interrupted_runs: dict[str, InterruptedRunCheckpoint] = {}
         self.saved_experimenter_groups: deque[ExperimenterGroupCheckpoint] = deque()
         self.resume_team_deferred = False
+        self.runbook_study_attempted = False
 
     async def run(self) -> None:
         """Coordinate team sizing, background-run reminders, and shared-pool dispatch until stop.
@@ -2403,12 +2404,13 @@ class ExperimentSubflow:
             )
             if member.agent_runtime.has_saved_conversation():
                 persisted_member_name = member.agent_name
-            if not self.workflow.has_experiment_runbook() and member.needs_seed_study:
+            if not self.workflow.has_experiment_runbook() and not self.runbook_study_attempted:
                 try:
                     if self.workflow.task.should_stop:
                         await group.discard_member(member)
                         return None
                     await member.study_framework(self.workflow.task.current_revision_file)
+                    self.runbook_study_attempted = True
                     member.agent_runtime.mark_seed_study_completed()
                     member.needs_seed_study = False
                     self.workflow.save_checkpoint()
