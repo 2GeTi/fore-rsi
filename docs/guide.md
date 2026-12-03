@@ -14,7 +14,7 @@ You can describe a task interactively in the Coordinator pane or pass a Markdown
 | Fixed constraints | Invariants every candidate must preserve, such as model weights, numerical precision, API behavior, or deployment resource caps |
 | Experiment resources | Total hardware or cluster capacity, independently assignable device slots or concurrency permits, and cleanup verification rules |
 | Evaluation setup | Reference commands, datasets, random seeds, warmup settings, and quality checks for baseline `#0` and full candidate acceptance, plus any fast exploratory checks (such as standalone scripts or single-condition slices; Experimenters prepare shared native host environments, read-only assets, and persistent caches once up front and reuse them across branches) |
-| Team and schedule | Role quotas (`Explorer`, `Checker`, `Experimenter`, and `Watchdog`—enabled by default every 1 hour unless customized or disabled), optional per-role backends (`harness`), models, and reasoning effort, review cadence, time, token, or USD cost budgets, and task-wide stop conditions |
+| Team and schedule | Role quotas (`Explorer`, `Checker`, `Experimenter`, and `Watchdog`—enabled by default every 1 hour unless customized or disabled), optional per-role backends (`harness`), models, reasoning effort, and concurrent subagent caps (`max_subagents`), review cadence, time, token, or USD cost budgets, and task-wide stop conditions |
 
 ### Minimal task template
 
@@ -94,9 +94,9 @@ Tell the Coordinator in plain language whenever goals, allowed changes, or evalu
 
 ### Scale the team, mix backends or models, or enable Watchdog reviews
 
-Ask the Coordinator to change role quotas, assign specific backends (`pi`, `codex`, `claude`, `agy`), models, and reasoning effort per role, or adjust Watchdog cadence. For example:
+Ask the Coordinator to change role quotas, assign specific backends (`pi`, `codex`, `claude`, `agy`), models, reasoning effort, or concurrent native subagent caps (`max_subagents`, including `0` to disable subagents) per role, or adjust Watchdog cadence. For example:
 
-> Use 2 Explorers on claude opus and 2 Explorers on codex gpt-5.4 with high effort, 4 Checkers on codex gpt-5.4, 2 Experimenters on pi sharing 4 GPUs, and 1 Watchdog reviewing progress every 20 minutes.
+> Use 2 Explorers on claude opus with at most 3 subagents each and 2 Explorers on codex gpt-5.4 with high effort, 4 Checkers on codex gpt-5.4, 2 Experimenters on pi sharing 4 GPUs, and 1 Watchdog reviewing progress every 20 minutes.
 
 When Experimenter quotas or experiment resource pools change, ForeRSI pauses new measurement dispatches, waits for active benchmarks to drain, updates the shared resource pool, and resizes the Experimenter team before starting queued runs.
 

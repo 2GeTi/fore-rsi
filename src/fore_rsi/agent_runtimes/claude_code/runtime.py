@@ -260,12 +260,15 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         )
         self.profile_environment.update(context_env)
 
+        disallowed_tools = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion"]
+        if self.agent_config.max_subagents == 0:
+            disallowed_tools.extend(["Task", "Agent"])
         options = [
             *session_arguments,
             "--permission-mode",
             "dontAsk",
             # Plan mode and interactive question forms exit `dontAsk` and stall unattended turns.
-            "--disallowedTools=EnterPlanMode,ExitPlanMode,AskUserQuestion",
+            f"--disallowedTools={','.join(disallowed_tools)}",
             "--name",
             self.session_display_name,
             "--plugin-dir",
@@ -283,6 +286,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if instructions.is_file():
             self.profile_environment["FORE_RSI_ROLE_FILE"] = str(instructions)
         return [str(executable), *self.tool_mcp_args(), *options]
+
+    def refresh_agent_config(self) -> None:
+        """Rewrite `.instructions.md` when `max_subagents` changes on a live/parked Claude member."""
+        instructions = self.get_agent_file_path(".instructions.md")
+        if instructions.is_file() and (prompt := self.effective_system_prompt()) is not None:
+            write_private_text(instructions, prompt)
 
     def launch_environment(self) -> dict[str, str]:
         """Return pane environment variables configuring MCP routing and model-aware compaction."""
@@ -426,10 +435,21 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     get_claude_project_link(profile, conversation), project_directory
                 )
             if "transcript_link" in binding:
+                from uuid import UUID
+
+                link_path = Path(binding["transcript_link"])
                 remove_project_link(
-                    Path(binding["transcript_link"]),
+                    link_path,
                     project_directory / f"{conversation}.jsonl",
                 )
+                try:
+                    valid_uuid = str(UUID(conversation))
+                except ValueError:
+                    valid_uuid = ""
+                if valid_uuid:
+                    subagent_root = link_path.parent / valid_uuid
+                    if subagent_root.is_dir() and not subagent_root.is_symlink():
+                        shutil.rmtree(subagent_root, ignore_errors=True)
 
     # -------------------------------------------------------------------------
     # Custom HTTP routes (`/inputs`, `/turn`) and MCP / auth helpers

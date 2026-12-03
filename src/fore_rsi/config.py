@@ -61,6 +61,7 @@ class AgentConfig:
     harness: str = "pi"
     model: str | None = None
     effort: ReasoningEffort | None = None
+    max_subagents: int | None = None
 
 
 @dataclass

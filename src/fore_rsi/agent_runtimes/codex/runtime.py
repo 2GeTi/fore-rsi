@@ -233,8 +233,8 @@ class CodexAgentRuntime(AgentRuntime):
             on_prompt_accepted=self.mark_prompt_accepted,
         )
         settings = [*self.NON_INTERACTIVE_SETTINGS, *self.tool_mcp_args()]
-        if self.system_prompt_text is not None:
-            settings.extend(["-c", f"developer_instructions={json.dumps(self.system_prompt_text)}"])
+        if (effective_prompt := self.effective_system_prompt()) is not None:
+            settings.extend(["-c", f"developer_instructions={json.dumps(effective_prompt)}"])
         await server.start(await self.ensure_installed(), settings)
         return server
 

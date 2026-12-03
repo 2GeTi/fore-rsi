@@ -1202,6 +1202,259 @@ async def verify_submit_and_failure_reporting() -> None:
         ):
             raise AssertionError(f"Explicit `Terminate` did not finalize budget-stopped session: {final_stop!r}")
 
+        # Verify per-role `max_subagents` scheduling/enforcement and `agy` + `claude` subagent usage accounting.
+        from fore_rsi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
+        from fore_rsi.agent_runtimes.claude_code.runtime import ClaudeCodeAgentRuntime
+        from fore_rsi.agent_runtimes.usage import collect_session_usage
+
+        class SubagentPayloadRequest:
+            def __init__(self, body: dict[str, object]) -> None:
+                self.body = body
+
+            async def json(self) -> dict[str, object]:
+                return self.body
+
+        sub_session = scratch / "subagent-session"
+        sub_wf = fore_rsi.DefaultWorkflow(
+            WorkflowConfig(workflow_name="default"),
+            sub_session,
+            cache_directory=scratch / "cache",
+        )
+        sub_explorer = ExplorerAgent(
+            "explorer-1",
+            sub_wf.workgroups.global_workgroup,
+            AgentConfig(harness="agy", model="gpt-5.4", effort="high"),
+            workflow=sub_wf,
+        )
+        sub_slot = (ExplorerAgent, ("antigravity", "gpt-5.4", "high"))
+        sub_wf.agent_scheduler.active_agents[sub_explorer] = sub_slot  # type: ignore[assignment]
+        async with sub_wf.agent_scheduler.role_quota_update(
+            {
+                "Explorer": [
+                    AgentAllocation(
+                        harness="agy",
+                        model="gpt-5.4",
+                        effort="high",
+                        quota=2,
+                        max_subagents=2,
+                    )
+                ],
+                "Checker": [
+                    AgentAllocation(
+                        harness="claude",
+                        model="opus",
+                        effort="high",
+                        quota=1,
+                        max_subagents=0,
+                    )
+                ],
+            }
+        ):
+            pass
+        if (
+            sub_explorer.agent_runtime.agent_config.max_subagents != 2
+            or "max_subagents=2" not in (sub_explorer.agent_runtime.effective_system_prompt("Role") or "")
+        ):
+            raise AssertionError("`role_quota_update` did not propagate `max_subagents=2` to active member.")
+
+        claude_zero_rt = ClaudeCodeAgentRuntime(
+            AgentConfig(harness="claude", model="opus", effort="high", max_subagents=0),
+            sub_session,
+            workgroup_name="workgroup-1",
+            agent_name="checker-1",
+            tool_mcp_host=sub_wf.tool_mcp_host,
+        )
+        claude_cmd = claude_zero_rt.build_launch_command(
+            Path("/usr/bin/claude"),
+            system_prompt=claude_zero_rt.effective_system_prompt("Checker role."),
+        )
+        if not any(
+            arg.startswith("--disallowedTools=") and "Task" in arg and "Agent" in arg
+            for arg in claude_cmd
+        ):
+            raise AssertionError(f"Expected `max_subagents=0` to disallow Task,Agent in Claude CLI: {claude_cmd}")
+        claude_conv_id = claude_zero_rt.conversation_id
+        assert claude_conv_id is not None
+        claude_member_stem = claude_zero_rt.get_agent_file_path("").stem
+        claude_proj_dir = (
+            sub_session / "runtime" / "harnesses" / "claude" / "projects" / "agents" / claude_member_stem
+        )
+        write_private_text(
+            claude_proj_dir / f"{claude_conv_id}.jsonl",
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg-parent-1",
+                        "model": "claude-opus-4-6",
+                        "usage": {"input_tokens": 1000, "output_tokens": 200},
+                    },
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            claude_proj_dir / claude_conv_id / "subagents" / "agent-sub1.jsonl",
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg-sub-1",
+                        "model": "claude-opus-4-6",
+                        "usage": {"input_tokens": 3000, "output_tokens": 500},
+                    },
+                }
+            )
+            + "\n",
+        )
+
+        agy_rt = sub_explorer.agent_runtime
+        assert isinstance(agy_rt, AntigravityAgentRuntime)
+        nested_prompt = agy_rt.effective_system_prompt(agy_rt.effective_system_prompt("Explorer role."))
+        if nested_prompt.count("Subagent policy:") != 1:
+            raise AssertionError(f"Expected idempotent `Subagent policy:` suffix, got: {nested_prompt!r}")
+        parent_agy_id = "22222222-3333-4444-5555-666666666666"
+        peer_agy_id = "55555555-6666-7777-8888-999999999999"
+        sub1_id = "33333333-4444-5555-6666-777777777777"
+        sub2_id = "44444444-5555-6666-7777-888888888888"
+        agy_rt.conversation_id = parent_agy_id
+        write_private_text(agy_rt.id_file, parent_agy_id + "\n")
+        peer_id_file = AntigravityAgentRuntime.member_file_path(
+            sub_session, "workgroup-2", "explorer-2", ".id"
+        )
+        write_private_text(peer_id_file, peer_agy_id + "\n")
+        agy_store = Path.home() / ".gemini" / "antigravity-cli"
+        parent_tp = agy_store / "brain" / parent_agy_id / ".system_generated" / "logs" / "transcript.jsonl"
+        peer_tp = agy_store / "brain" / peer_agy_id / ".system_generated" / "logs" / "transcript.jsonl"
+        sub1_tp = agy_store / "brain" / sub1_id / ".system_generated" / "logs" / "transcript.jsonl"
+        sub2_tp = agy_store / "brain" / sub2_id / ".system_generated" / "logs" / "transcript.jsonl"
+        write_private_text(agy_store / "conversations" / f"{sub1_id}.pb", "pb1")
+        write_private_text(agy_store / "conversations" / f"{sub2_id}.pb", "pb2")
+        write_private_text(
+            parent_tp,
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-03T07:00:00Z",
+                    "model": "gpt-5.4",
+                    "input_tokens": 2000,
+                    "output_tokens": 300,
+                }
+            )
+            + "\n",
+        )
+        # Second zero-context `agy` member sharing `step_index=1` and `created_at` must not collide.
+        write_private_text(
+            peer_tp,
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-03T07:00:00Z",
+                    "model": "gpt-5.4",
+                    "input_tokens": 3000,
+                    "output_tokens": 400,
+                }
+            )
+            + "\n",
+        )
+
+        # Enforce `max_subagents=2` across parallel `PreToolUse` calls in the same step, then reopen after wakeup.
+        await agy_rt.on_turn_event(SubagentPayloadRequest({"hookEventName": "PreInvocation"}))  # type: ignore[arg-type]
+        r1 = await agy_rt.on_turn_event(
+            SubagentPayloadRequest({"hookEventName": "PreToolUse", "toolCall": {"name": "invoke_subagent"}})  # type: ignore[arg-type]
+        )
+        r2 = await agy_rt.on_turn_event(
+            SubagentPayloadRequest({"hookEventName": "PreToolUse", "toolCall": {"name": "invoke_subagent"}})  # type: ignore[arg-type]
+        )
+        r3 = await agy_rt.on_turn_event(
+            SubagentPayloadRequest({"hookEventName": "PreToolUse", "toolCall": {"name": "invoke_subagent"}})  # type: ignore[arg-type]
+        )
+        if (
+            json.loads(r1.body)["decision"] != "allow"
+            or json.loads(r2.body)["decision"] != "allow"
+            or json.loads(r3.body)["decision"] != "deny"
+        ):
+            raise AssertionError("Expected 2 allowed parallel subagents and 3rd denied under `max_subagents=2`.")
+
+        with parent_tp.open("a", encoding="utf-8") as handle:
+            for sid in (sub1_id, sub2_id):
+                handle.write(
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "type": "GENERIC",
+                            "created_at": "2026-12-03T07:00:01Z",
+                            "content": f'Created the following subagent:\n{{\n  "conversationId": "{sid}"\n}}',
+                        }
+                    )
+                    + "\n"
+                )
+            handle.write(
+                json.dumps(
+                    {
+                        "step_index": 3,
+                        "type": "SYSTEM_MESSAGE",
+                        "created_at": "2026-12-03T07:00:10Z",
+                        "content": f"[Message] sender={sub1_id} priority=MESSAGE_PRIORITY_HIGH content=done",
+                    }
+                )
+                + "\n"
+            )
+        r4 = await agy_rt.on_turn_event(
+            SubagentPayloadRequest({"hookEventName": "PreToolUse", "toolCall": {"name": "invoke_subagent"}})  # type: ignore[arg-type]
+        )
+        agy_rt.agent_config.max_subagents = 0
+        r5 = await agy_rt.on_turn_event(
+            SubagentPayloadRequest({"hookEventName": "PreToolUse", "toolCall": {"name": "invoke_subagent"}})  # type: ignore[arg-type]
+        )
+        if json.loads(r4.body)["decision"] != "allow" or json.loads(r5.body)["decision"] != "deny":
+            raise AssertionError("Subagent completion wakeup or `max_subagents=0` override failed.")
+
+        # Session restart watermark must clear unrevived pre-restart subagent slots (`sub2_id`).
+        agy_rt.agent_config.max_subagents = 1
+        agy_rt.reset_subagent_session_watermark()
+        r6 = await agy_rt.on_turn_event(
+            SubagentPayloadRequest({"hookEventName": "PreToolUse", "toolCall": {"name": "invoke_subagent"}})  # type: ignore[arg-type]
+        )
+        if json.loads(r6.body)["decision"] != "allow":
+            raise AssertionError("Expected `reset_subagent_session_watermark` to clear pre-restart subagent slots.")
+
+        # Both parallel subagents share `step_index=1` & `created_at` and must both count toward usage.
+        for sub_tp_path, sub_in, sub_out in ((sub1_tp, 4000, 600), (sub2_tp, 5000, 700)):
+            write_private_text(
+                sub_tp_path,
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-03T07:00:02Z",
+                        "model": "gpt-5.4",
+                        "input_tokens": sub_in,
+                        "output_tokens": sub_out,
+                    }
+                )
+                + "\n",
+            )
+        sub_usage = collect_session_usage(sub_session, role_names=sub_wf.agent_roles.keys())
+        usage_by_agent = {f"{m.agent}/{m.harness}": m.usage.total_tokens for m in sub_usage.members}
+        if (
+            usage_by_agent.get("explorer-1/agy") != (2300 + 4600 + 5700)
+            or usage_by_agent.get("explorer-2/agy") != 3400
+            or usage_by_agent.get("checker-1/claude") != (1200 + 3500)
+        ):
+            raise AssertionError(f"Expected parent + subagent tokens folded into members, got {usage_by_agent}")
+        await AntigravityAgentRuntime.remove_workflow_storage(sub_session)
+        if (
+            sub1_tp.exists()
+            or sub2_tp.exists()
+            or peer_tp.exists()
+            or (agy_store / "conversations" / f"{sub1_id}.pb").exists()
+        ):
+            raise AssertionError("`remove_workflow_storage` did not clean up descendant `agy` subagents.")
+        sub_wf.agent_scheduler.active_agents.clear()
+
 
 async def verify_multi_gpu_experimenter_dispatch() -> None:
     """Verify 2 Experimenters saturate 4 GPUs in one batch, avoid 60s PID churn, and coalesce 3-GPU runs."""
