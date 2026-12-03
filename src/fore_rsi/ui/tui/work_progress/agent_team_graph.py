@@ -381,7 +381,7 @@ class AgentTeamGraph(ScrollView):
         shared_model: str,
         watchdog_reviews: int,
     ) -> TeamPlacedCard:
-        """Build the Coordinator or Watchdog card with a model row when needed."""
+        """Build a four-row Coordinator or Watchdog card with its model in the border."""
         eff_state = effective_member_state(member.state, live=live, completed=completed)
         working = live and eff_state in ("running", "queued")
         color = (
@@ -395,8 +395,10 @@ class AgentTeamGraph(ScrollView):
         )
         muted = eff_state in ("paused", "sleeping") and not working
         group_badge = self.localize_group_badge(member.workgroup)
-        model_rows = member_model_rows(member, shared_model, width)
-        height = TEAM_CARD_HEIGHT + len(model_rows)
+        member_model = format_member_model(member)
+        model_badge = Text(member_model if member_model != shared_model else "", no_wrap=True)
+        # Reserve the corners, badge spacing, and two cells for a clipped group label.
+        model_badge.truncate(width - 7, overflow="ellipsis")
 
         name_line = padded_box_line(
             Text(member.agent, style="dim" if muted else "bold", no_wrap=True),
@@ -420,20 +422,22 @@ class AgentTeamGraph(ScrollView):
                 Text(f"{glyph} {status_text}", style=status_style, no_wrap=True),
                 width=width,
             )
-            return [name_line, s_row, *model_rows]
+            return [name_line, s_row]
 
         baked = bake_comet_box(
             width=width,
-            height=height,
+            height=TEAM_CARD_HEIGHT,
             color=color,
             selected=False,
             muted=muted,
             working=working,
             interior_builder=build_interior,
             header_left=group_badge,
+            header_right=model_badge.plain,
+            header_right_style="dim",
         )
         return TeamPlacedCard(
-            x=x, y=y, width=width, height=height, working=working, baked=baked
+            x=x, y=y, width=width, height=TEAM_CARD_HEIGHT, working=working, baked=baked
         )
 
     def build_workgroup_card(
@@ -1082,8 +1086,8 @@ def effective_member_state(raw_state: str, *, live: bool, completed: bool) -> st
 
 
 def resolve_uniform_model_tag(members: Sequence[AgentMemberSnapshot]) -> str:
-    """Return a common model tag only when all members share the same displayed setting."""
-    tags = {format_member_model(member) for member in members}
+    """Return `model · effort` when all configured members share one setting, else `""`."""
+    tags = {tag for m in members if (tag := format_member_model(m))}
     return next(iter(tags)) if len(tags) == 1 else ""
 
 

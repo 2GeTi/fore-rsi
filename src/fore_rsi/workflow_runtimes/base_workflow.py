@@ -334,7 +334,7 @@ class BaseWorkflow(ABC):
                 if node_filter is not None and node_filter not in active_nodes:
                     continue
                 runtime = agent.agent_runtime
-                model, _ = runtime.model_selection()
+                cfg = runtime.agent_config
                 files = runtime.conversation_files()
                 entry: dict[str, object] = {
                     "member": f"{wg.workgroup_name}/{agent.agent_name}",
@@ -342,7 +342,7 @@ class BaseWorkflow(ABC):
                     "agent": agent.agent_name,
                     "role": agent.role_name,
                     "harness": runtime.harness_name,
-                    "model": model,
+                    "model": cfg.model,
                     "state": agent.state.value,
                     "active_step": agent.active_step_name,
                     "active_node_ids": active_nodes,

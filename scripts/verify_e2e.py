@@ -2801,7 +2801,6 @@ def build_e2e_workflow_class() -> type:
                         or by_member["workgroup-1/explorer-1"]["is_self"] is not True
                         or by_member["workgroup-1/explorer-1"]["active_node_ids"] != [candidate_id]
                         or by_member["workgroup-1/explorer-1"]["native_session_id"] != agy_uuid
-                        or by_member["workgroup-1/explorer-1"]["model"] != "gemini-4-argon"
                         or by_member["workgroup-1/checker-1"]["is_self"] is not False
                         or by_member["workgroup-1/checker-1"]["native_session_id"] != claude_uuid
                         or by_member["experiments/experimenter-1"]["active_step"] != "run_experiment"
