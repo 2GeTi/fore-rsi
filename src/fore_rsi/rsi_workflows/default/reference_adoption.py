@@ -31,6 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from fore_rsi.reporting import BASELINE_ID, compute_ancestors_map
 from fore_rsi.utils.paths import write_private_text
+from fore_rsi.utils.process import BACKGROUND_PROCESS_FLAGS
 from fore_rsi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     ExperimentMetricResult,
@@ -512,6 +513,7 @@ def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
             encoding="utf-8",
             timeout=15,
             check=True,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         lines = [line.strip() for line in rev_proc.stdout.splitlines() if line.strip()]
         if len(lines) < 2:
@@ -524,6 +526,7 @@ def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
             capture_output=True,
             timeout=60,
             check=True,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         status_proc = subprocess.run(
             ["git", "-C", str(src), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
@@ -531,6 +534,7 @@ def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
             capture_output=True,
             timeout=30,
             check=True,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
     except (OSError, subprocess.SubprocessError):
         remove_cloned_workspace(dest, src)
@@ -545,14 +549,13 @@ def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
             continue
         xy = entry[:2].decode("ascii", errors="replace")
         rel_str = entry[3:].decode("utf-8", errors="surrogateescape")
-        if "R" in xy or "C" in xy:
-            # In `-z` porcelain v1, renames/copies emit `XY new_path\0orig_path\0`.
-            if idx < len(tokens):
-                orig_str = tokens[idx].decode("utf-8", errors="surrogateescape")
-                idx += 1
-                orig_target = (dest / orig_str).resolve()
-                if orig_target.is_relative_to(dest) and orig_target.is_file():
-                    orig_target.unlink(missing_ok=True)
+        # In `-z` porcelain v1, renames/copies emit `XY new_path\0orig_path\0`.
+        if ("R" in xy or "C" in xy) and idx < len(tokens):
+            orig_str = tokens[idx].decode("utf-8", errors="surrogateescape")
+            idx += 1
+            orig_target = (dest / orig_str).resolve()
+            if orig_target.is_relative_to(dest) and orig_target.is_file():
+                orig_target.unlink(missing_ok=True)
         src_file = (src / rel_str).resolve()
         dest_file = (dest / rel_str).resolve()
         if not dest_file.is_relative_to(dest):
@@ -577,6 +580,7 @@ def remove_cloned_workspace(dest_workspace: Path, source_workspace: Path) -> Non
             encoding="utf-8",
             timeout=10,
             check=True,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         if raw := proc.stdout.strip():
             common_dir = (source_workspace / raw).resolve()
@@ -589,6 +593,7 @@ def remove_cloned_workspace(dest_workspace: Path, source_workspace: Path) -> Non
                 capture_output=True,
                 timeout=10,
                 check=False,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
             )
 
 

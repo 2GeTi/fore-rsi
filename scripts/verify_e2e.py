@@ -406,6 +406,11 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         raise AssertionError("Expected exit status 2 when `--reference` points to `--session` itself.")
 
     from fore_rsi.cli.parser import parse_args
+    from fore_rsi.utils.process import BACKGROUND_PROCESS_FLAGS
+
+    expected_bg_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    if BACKGROUND_PROCESS_FLAGS != expected_bg_flags:
+        raise AssertionError(f"Unexpected BACKGROUND_PROCESS_FLAGS: {BACKGROUND_PROCESS_FLAGS!r}")
 
     parsed_multi = parse_args(["--session", "exp-v2", "--reference", "s1", "s2"])
     parsed_repeat = parse_args(["--session", "exp-v2", "--reference", "s1", "--reference", "s2"])

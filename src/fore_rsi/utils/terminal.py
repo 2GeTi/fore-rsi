@@ -35,9 +35,9 @@ async def run_terminal(
     """Execute a non-interactive ForeRSI terminal control command and verify exit status `0`.
 
     Called across `sessions`, `workflow_runtimes`, `agent_runtimes`, and `ui.tui` to manage
-    sessions, workspaces, panes, and agents. Captured commands run without a console on Windows.
-    Commands that pass diagnostics through inherit the foreground console. Kills and drains the
-    child on cancellation and raises `subprocess.CalledProcessError` on non-zero exit codes.
+    sessions, workspaces, panes, and agents without opening a transient console window on Windows
+    (interactive client attachment runs separately via `TuiRunner.run`). Kills and drains the child
+    on cancellation and raises `subprocess.CalledProcessError` on non-zero exit codes.
     """
     command = terminal_command(arguments, session)
     process = await asyncio.create_subprocess_exec(
@@ -46,7 +46,7 @@ async def run_terminal(
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE if capture_output else None,
         stderr=asyncio.subprocess.PIPE if capture_output else None,
-        creationflags=BACKGROUND_PROCESS_FLAGS if capture_output else 0,
+        creationflags=BACKGROUND_PROCESS_FLAGS,
     )
     try:
         stdout, stderr = await process.communicate()
