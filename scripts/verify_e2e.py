@@ -1871,6 +1871,7 @@ def build_e2e_workflow_class() -> type:
 
                     write_private_text(
                         kb_entry_file,
+                        "<!--\nSPDX-License-Identifier: Apache-2.0\n-->\n\n"
                         "# Fusing QKV Projection and RoPE Cuts HBM Round-Trips Below 64 Registers\n\n"
                         "Fusing QKV projection with rotary position embedding eliminates an intermediate HBM "
                         "write-read pass during 256K-context decoding, delivering a verified +25% output "
@@ -2240,7 +2241,9 @@ def build_e2e_workflow_class() -> type:
 
             write_private_text(
                 self.session_directory / "shared" / "target_profile.md",
-                "# Target Model & Roofline Profile\n\nPeak BF16 312 TFLOPS, HBM 1935 GB/s, ridge point 161 FLOP/Byte.\n",
+                "# Target Model & Roofline Profile\n\n"
+                "## Hardware limits\n\n"
+                "Peak BF16 312 TFLOPS, HBM 1935 GB/s, ridge point 161 FLOP/Byte.\n",
             )
             write_private_text(
                 self.session_directory / "shared" / "profiles" / "decode-roofline.md",
@@ -2316,7 +2319,7 @@ def build_e2e_workflow_class() -> type:
 
 async def verify_outputs_and_tui(session_dir: Path) -> None:
     """Verify `report.md`, PNG progress charts, and headless `WorkProgressApp` operator-stop rendering."""
-    from textual.widgets import Static, Tabs
+    from textual.widgets import Button, Static, Tabs
 
     from fore_rsi.ui.tui.work_progress.agent_team_graph import AgentTeamGraph
     from fore_rsi.ui.tui.work_progress.app import WorkProgressApp
@@ -2382,7 +2385,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         await pilot.pause()
         status_banner = str(app.query_one("#session-status", Static).render())
         cost_banner = str(app.query_one("#session-cost", Static).render())
-        canvas_text = str(app.query_one(ExplorationGraph).canvas_surface.render())
+        graph = app.query_one(ExplorationGraph)
+        canvas_text = str(graph.canvas_surface.render())
         if (
             "Stopped by user" in status_banner
             or app.query("#session-actions")
@@ -2420,6 +2424,67 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             raise AssertionError(f"Expected 1 Watchdog report in TUI, got {app.report_paths}")
         if app.details.tab != "overview-tab" or app.query("#detail-name") or app.query("#detail-parents"):
             raise AssertionError("Expected static left-aligned `#detail-tabs` bar opened on `overview-tab`.")
+
+        selected = app.selected
+        original_width, original_height = graph.canvas_width, graph.canvas_height
+        zoom_out = app.query_one("#graph-zoom-out", Button)
+        zoom_in = app.query_one("#graph-zoom-in", Button)
+        zoom_reset = app.query_one("#graph-zoom-reset", Button)
+        await pilot.click(zoom_out)
+        await pilot.pause()
+        if str(zoom_reset.label) != "75%" or "(+25%)" not in str(graph.canvas_surface.render()):
+            raise AssertionError("Expected 75% zoom to preserve fitted headline metric percentages.")
+        await pilot.press("minus")
+        await pilot.pause()
+        if (
+            str(zoom_reset.label) != "50%"
+            or not zoom_out.disabled
+            or graph.canvas_width >= original_width
+            or graph.canvas_height >= original_height
+            or "►" not in str(graph.canvas_surface.render())
+        ):
+            raise AssertionError("Expected a compact lineage graph with links at the lower zoom limit.")
+
+        from fore_rsi.agent_runtimes.codex.app_server import CodexAppServer
+
+        codex_srv = CodexAppServer()
+        codex_srv.thread_id = "th-1"
+        codex_srv.pending_inputs["c-1"] = "turn-wf"
+        mcp_req = {
+            "threadId": "th-1",
+            "serverName": "fore_rsi",
+            "_meta": {"codex_approval_kind": "mcp_tool_call"},
+        }
+        if (
+            codex_srv.unattended_reply("mcpServer/elicitation/request", {**mcp_req, "turnId": "turn-wf"})
+            != {"action": "accept", "content": {}, "_meta": None}
+            or codex_srv.unattended_reply("mcpServer/elicitation/request", {**mcp_req, "turnId": "turn-manual"})
+            is not None
+            or codex_srv.unattended_reply(
+                "mcpServer/elicitation/request",
+                {"threadId": "th-1", "turnId": "turn-wf", "serverName": "other"},
+            )
+            != {"action": "decline", "content": None, "_meta": None}
+        ):
+            raise AssertionError("Unexpected `CodexAppServer.unattended_reply` MCP approval routing.")
+
+        await pilot.click(zoom_reset)
+        await pilot.press("plus", "equals_sign")
+        await pilot.pause()
+        if (
+            str(zoom_reset.label) != "150%"
+            or not zoom_in.disabled
+            or graph.canvas_width <= original_width
+            or graph.canvas_height <= original_height
+            or app.selected != selected
+        ):
+            raise AssertionError("Expected zoom-in to retain the selected node and enlarge the graph.")
+
+        await pilot.press("0")
+        await pilot.pause()
+        if str(zoom_reset.label) != "100%" or str(graph.canvas_surface.render()) != canvas_text:
+            raise AssertionError("Expected reset to restore the default lineage layout.")
+
         import io
 
         from rich.console import Console
@@ -2529,6 +2594,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         app.query_one("#detail-tabs", Tabs).active = "shared-tab"
         await pilot.pause()
         await app.action_toggle_shared_entry("shared/target_profile.md")
+        await app.action_toggle_shared_entry("shared/benchmarks/bench_qkv.py")
         await pilot.pause()
         shared_console = Console(file=io.StringIO(), width=120, record=True)
         shared_console.print(app.details.render_shared_view())
@@ -2538,15 +2604,19 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "Message space (1)" not in shared_text
             or "profiles (1)" not in shared_text
             or "benchmarks (1)" not in shared_text
+            or shared_text.count("Target Model & Roofline Profile") != 1
+            or "Hardware limits" not in shared_text
             or "ridge point 161 FLOP/Byte" not in shared_text
+            or "print('ok')" not in shared_text
         ):
-            raise AssertionError(f"Expected expandable `Message space` tab content in TUI, got:\n{shared_text}")
+            raise AssertionError(f"Expected expanded messages with one document title, got:\n{shared_text}")
 
         app.query_one("#detail-tabs", Tabs).active = "knowledge-tab"
         await pilot.pause()
         await app.action_toggle_knowledge_entry(
             "knowledge/kernel-design/fused-qkv-rope-register-bound.md"
         )
+        await app.action_toggle_knowledge_entry("meta-knowledge/evaluation/warm-server-cache-flush.md")
         await pilot.pause()
         kb_console = Console(file=io.StringIO(), width=120, record=True)
         kb_console.print(app.details.render_knowledge_view())
@@ -2555,10 +2625,14 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             app.details.tab != "knowledge-tab"
             or "Domain knowledge (1)" not in kb_text
             or "Meta-knowledge (1)" not in kb_text
+            or any(
+                kb_text.count(entry.title) != 1
+                for entry in (*app.knowledge_entries, *app.meta_knowledge_entries)
+            )
             or "apply_rope_in_registers" not in kb_text
-            or "跨并发顺序评测时复用常驻热服务" not in kb_text
+            or "原理与判断" not in kb_text
         ):
-            raise AssertionError(f"Expected expandable `Knowledge` tab content in TUI, got:\n{kb_text}")
+            raise AssertionError(f"Expected expanded `Knowledge` content with one title per entry, got:\n{kb_text}")
 
         graphs_h_before = app.query_one("#graphs").region.height
         await pilot.click("#team-graph-tab")

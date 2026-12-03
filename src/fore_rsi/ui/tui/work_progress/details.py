@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Lower detail pane for `Overview`, `Cost & usage`, `Task knowledge`, node details, and `Watchdog`."""
+"""Lower detail pane for session overview, usage, messages, knowledge, and graph node details."""
 
 from __future__ import annotations
 
@@ -46,6 +46,7 @@ from fore_rsi.reporting import (
     relative_improvement_percent,
 )
 from fore_rsi.workflow_runtimes.exploration_pool import format_seconds
+from fore_rsi.workflow_runtimes.knowledge_base import HTML_COMMENT_RE
 
 from .exploration_graph import STATUS_GLYPHS
 from .i18n import (
@@ -1270,11 +1271,8 @@ class ProgressDetails(Vertical):
                     )
                 )
                 if expanded:
-                    cached = self.file_cache.get(entry.path)
-                    body: RenderableType = (
-                        cached[3]
-                        if cached is not None and cached[3] is not None
-                        else Text(entry.summary, style="dim")
+                    body = self.render_disclosed_document(
+                        entry.path, fallback=entry.summary, title=entry.title
                     )
                     parts.append(
                         DisclosureBody(MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH))
@@ -1328,11 +1326,10 @@ class ProgressDetails(Vertical):
                     )
                 )
                 if expanded:
-                    cached = self.file_cache.get(entry.path)
-                    body: RenderableType = (
-                        cached[3]
-                        if cached is not None and cached[3] is not None
-                        else Text(self.app.tr("Loading report…"), style="dim")
+                    body = self.render_disclosed_document(
+                        entry.path,
+                        fallback=self.app.tr("Loading report…"),
+                        title=entry.title if entry.is_markdown else None,
                     )
                     max_w = PROSE_MAX_WIDTH if entry.is_markdown else TABLE_MAX_WIDTH
                     parts.append(DisclosureBody(MaxWidthBlock(body, max_width=max_w)))
@@ -1346,6 +1343,26 @@ class ProgressDetails(Vertical):
                         )
                     )
         return Group(*parts)
+
+    def render_disclosed_document(
+        self, path: Path, *, fallback: str, title: str | None
+    ) -> RenderableType:
+        """Render a cached preview, omitting a leading Markdown heading that repeats the title."""
+        cached = self.file_cache.get(path)
+        if cached is None or cached[3] is None:
+            return Text(fallback, style="dim")
+        if title is None:
+            return cached[3]
+
+        source = cached[2].lstrip("\ufeff").lstrip()
+        while comment := HTML_COMMENT_RE.match(source):
+            source = source[comment.end():].lstrip()
+        heading, _, body = source.partition("\n")
+        prefix = re.match(r"#{1,6}[ \t]+", heading)
+        if prefix and HTML_COMMENT_RE.sub("", heading[prefix.end():]).strip() == title:
+            stripped_body = body.strip()
+            return self.cached_markdown(stripped_body) if stripped_body else Text(fallback, style="dim")
+        return cached[3]
 
     # ------------------------------------------------------------------
     # Exploration node views: `Proposal` and `Experiments`

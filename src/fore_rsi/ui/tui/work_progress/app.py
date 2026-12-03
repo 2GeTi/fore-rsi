@@ -220,15 +220,19 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     #toggle-details,
     #toggle-details:hover,
     #toggle-details.-active,
-    #toggle-details:focus {
+    #toggle-details:focus,
+    #graph-zoom > Button,
+    #graph-zoom > Button:disabled {
         height: 1;
         border: none !important;
         background: $background !important;
         tint: transparent;
         text-style: none;
     }
-    #toggle-details { width: 3; min-width: 3; padding: 0; color: $text-muted; }
-    #toggle-details:hover { color: #2f6fed; }
+    #graph-zoom { width: auto; height: 1; padding: 0 1; }
+    #toggle-details, #graph-zoom > Button { width: 3; min-width: 3; padding: 0; color: $text-muted; }
+    #graph-zoom > #graph-zoom-reset { width: 6; min-width: 6; }
+    #toggle-details:hover, #graph-zoom > Button:hover { color: #2f6fed; }
     #progress-panels { height: 1fr; }
     #graphs { height: 1fr; padding: 0 2; }
     #graph-bar { height: 2; }
@@ -355,6 +359,15 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 yield team_graph
             with Horizontal(id="panel-divider"):
                 yield ProgressDivider()
+                with Horizontal(id="graph-zoom"):
+                    for btn_label, btn_id, btn_action in (
+                        ("−", "graph-zoom-out", "app.zoom_graph(-1)"),
+                        ("100%", "graph-zoom-reset", "app.zoom_graph(0)"),
+                        ("+", "graph-zoom-in", "app.zoom_graph(1)"),
+                    ):
+                        zoom_btn = Button(btn_label, id=btn_id, action=btn_action)
+                        zoom_btn.can_focus = False
+                        yield zoom_btn
                 toggle_btn = Button("─▼─", id="toggle-details")
                 toggle_btn.can_focus = False
                 yield toggle_btn
@@ -766,6 +779,29 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 empty.update(self.empty_message())
         self.graph.sync_animation_timer()
         self.team_graph.sync_animation_timer()
+        self.sync_graph_zoom_controls()
+
+    def action_zoom_graph(self, step: int) -> None:
+        """Rescale the lineage graph and retain the selected node."""
+        if not self.graph.display:
+            return
+        self.graph.focus()
+        if self.graph.change_zoom(step):
+            self.redraw()
+            self.graph.call_after_refresh(self.graph.reveal_selection)
+
+    def sync_graph_zoom_controls(self) -> None:
+        """Show the current scale and disable controls at the limits of the zoom range."""
+        self.query_one("#graph-zoom").display = self.graph.display
+        zoom_out = self.query_one("#graph-zoom-out", Button)
+        zoom_reset = self.query_one("#graph-zoom-reset", Button)
+        zoom_in = self.query_one("#graph-zoom-in", Button)
+        zoom_out.disabled = self.graph.zoom_percent == self.graph.ZOOM_LEVELS[0]
+        zoom_in.disabled = self.graph.zoom_percent == self.graph.ZOOM_LEVELS[-1]
+        zoom_reset.label = f"{self.graph.zoom_percent}%"
+        zoom_out.tooltip = self.tr("Zoom out (-)")
+        zoom_reset.tooltip = self.tr("Reset zoom (0)")
+        zoom_in.tooltip = self.tr("Zoom in (+)")
 
     @on(Tabs.TabActivated, "#graph-tabs")
     def on_graph_tab_activated(self, event: Tabs.TabActivated) -> None:

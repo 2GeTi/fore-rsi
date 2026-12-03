@@ -47,7 +47,8 @@ class CodexAppServer:
             +-- "steer" --> `turn/start` (steers active turn or starts idle turn immediately)
         read_messages()
             +-- `turn/completed` / non-retrying `error` --> clear matching `pending_inputs`, wake `settled`
-            +-- interactive approval/elicitation on workflow `turnId` --> decline via `unattended_reply()`
+            +-- ForeRSI MCP tool approval --> let the attached Codex pane respond
+            +-- other unattended requests --> decline via `unattended_reply()`
     """
 
     TOKEN_ENV = "FORE_RSI_CODEX_REMOTE_TOKEN"
@@ -450,22 +451,37 @@ class CodexAppServer:
                 self.settled.notify_all()
 
     def unattended_reply(self, method: str, parameters: dict[str, Any]) -> dict[str, Any] | None:
-        """Dismiss questionnaire/elicitation widgets on this thread and decline unattended approvals.
+        """Auto-resolve unattended workflow prompts while leaving manual pane approvals interactive.
 
         Server-initiated requests are broadcast to all subscribers (both ForeRSI and the attached
-        TUI), and the first reply wins. Questionnaire and MCP elicitation forms are dismissed across
-        the entire session thread so `Question 1/N` overlays never block workflow or Coordinator
-        panes; command and file approvals remain interactive on manual TUI turns.
+        TUI), and the first reply wins. Dismiss questionnaires and arbitrary external MCP forms
+        across the thread. For ForeRSI's own loopback MCP tools (`serverName == "fore_rsi"`,
+        `codex_approval_kind == "mcp_tool_call"`), auto-accept during unattended workflow turns
+        (`turnId` in `pending_inputs`) so background members never block on user confirmation, while
+        returning `None` on manual TUI turns so the attached Codex pane handles confirmations.
+        Command and file approvals likewise remain interactive on manual TUI turns.
         """
         if parameters.get("threadId") != self.thread_id:
             return None
+        turn_id = parameters.get("turnId")
+        is_workflow_turn = turn_id is not None and turn_id in self.pending_inputs.values()
         match method:
             case "item/tool/requestUserInput":
                 return {"answers": {}}
             case "mcpServer/elicitation/request":
+                metadata = parameters.get("_meta")
+                if (
+                    parameters.get("serverName") == "fore_rsi"
+                    and isinstance(metadata, dict)
+                    and metadata.get("codex_approval_kind") == "mcp_tool_call"
+                ):
+                    return (
+                        {"action": "accept", "content": {}, "_meta": None}
+                        if is_workflow_turn
+                        else None
+                    )
                 return {"action": "decline", "content": None, "_meta": None}
-        turn_id = parameters.get("turnId")
-        if turn_id is None or turn_id not in self.pending_inputs.values():
+        if not is_workflow_turn:
             return None
         match method:
             case "item/commandExecution/requestApproval" | "item/fileChange/requestApproval":
