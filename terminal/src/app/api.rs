@@ -247,6 +247,20 @@ impl App {
                         return worktree_restore_updates;
                     }
                 }
+                if self
+                    .find_pane(*pane_id)
+                    .and_then(|(ws_idx, _)| self.state.terminal_id_for_pane(ws_idx, *pane_id))
+                    .is_some_and(|tid| {
+                        self.terminal_runtimes.get(&tid).is_none()
+                            && self
+                                .state
+                                .terminals
+                                .get(&tid)
+                                .is_some_and(|terminal| terminal.dormant)
+                    })
+                {
+                    return worktree_restore_updates;
+                }
                 let previous_toast = self.state.toast.clone();
                 if let Some(update) = self
                     .state

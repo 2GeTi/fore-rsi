@@ -197,6 +197,40 @@ impl Tab {
         ))
     }
 
+    /// Construct a zero-PTY dormant tab holding `TerminalState` without spawning a child process.
+    pub fn new_dormant(
+        number: usize,
+        initial_cwd: PathBuf,
+        dormant_text: Option<String>,
+        events: mpsc::Sender<AppEvent>,
+        render_notify: Arc<Notify>,
+        render_dirty: Arc<RenderSignal>,
+    ) -> (Self, TerminalState) {
+        let (layout, root_id) = TileLayout::new();
+        let terminal_id = TerminalId::alloc();
+        let mut terminal = TerminalState::new(terminal_id.clone(), initial_cwd);
+        terminal.dormant = true;
+        terminal.dormant_text = dormant_text;
+        let mut panes = HashMap::new();
+        panes.insert(root_id, PaneState::new(terminal_id));
+        (
+            Self {
+                custom_name: None,
+                number,
+                root_pane: root_id,
+                layout,
+                panes,
+                #[cfg(test)]
+                runtimes: HashMap::new(),
+                zoomed: false,
+                events,
+                render_notify,
+                render_dirty,
+            },
+            terminal,
+        )
+    }
+
     pub fn is_auto_named(&self) -> bool {
         self.custom_name.is_none()
     }

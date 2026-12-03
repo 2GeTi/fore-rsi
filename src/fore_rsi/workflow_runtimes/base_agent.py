@@ -271,6 +271,7 @@ class BaseAgent:
             tool_mcp_host=workflow.tool_mcp_host,
             tools=[*(self.observe_tool_submission(tool) for tool in bound_tools)],
         )
+        self.agent_runtime.on_model_selection_changed = workflow.publish_agent_states
 
     # ------------------------------------------------------------------
     # Core workflow turn execution and step-tool submission loop

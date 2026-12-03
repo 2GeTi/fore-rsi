@@ -93,29 +93,75 @@ def member_thread_id(workflow: Path, record: Path) -> str | None:
     return registered
 
 
-def member_record_files(workflow: Path, record: Path) -> tuple[Path, ...]:
-    """Return saved rollout files for `(workflow, record)` from the SQLite ownership index."""
-    if not record.is_file():
-        return ()
+def archive_member_thread(workflow: Path, record: Path) -> bool:
+    """Move `(workflow, record.name)` from `codex_threads` into `codex_thread_history` on reset."""
     with open_thread_index() as index:
         row = index.execute(
             "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
             "WHERE workflow = ? AND member = ?",
             (str(workflow), record.name),
         ).fetchone()
-    if row is None:
-        return ()
-    thread_id, codex_home, sqlite_home, log_dir = row
-    if record.read_text(encoding="utf-8").strip() != thread_id:
-        return ()
-    home = Path(codex_home)
-    return CodexThread(
-        id=thread_id,
-        rollout=home / "sessions" / f"rollout-{thread_id}.jsonl",
-        home=home,
-        sqlite_home=Path(sqlite_home),
-        log_dir=log_dir,
-    ).record_files()
+        if row is None:
+            record.unlink(missing_ok=True)
+            return False
+        thread_id, codex_home, sqlite_home, log_dir = row
+        index.execute(
+            "INSERT OR IGNORE INTO codex_thread_history "
+            "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (str(workflow), record.name, thread_id, codex_home, sqlite_home, log_dir),
+        )
+        index.execute(
+            "DELETE FROM codex_threads WHERE workflow = ? AND member = ?",
+            (str(workflow), record.name),
+        )
+    record.unlink(missing_ok=True)
+    return True
+
+
+def member_record_files(workflow: Path, record: Path) -> tuple[Path, ...]:
+    """Return all historical and active rollout files for `(workflow, record)`."""
+    with open_thread_index() as index:
+        history_rows = index.execute(
+            "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_thread_history "
+            "WHERE workflow = ? AND member = ? ORDER BY rowid ASC",
+            (str(workflow), record.name),
+        ).fetchall()
+        active_row = (
+            index.execute(
+                "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
+                "WHERE workflow = ? AND member = ?",
+                (str(workflow), record.name),
+            ).fetchone()
+            if record.is_file()
+            else None
+        )
+    files: list[Path] = []
+    for thread_id, codex_home, sqlite_home, log_dir in history_rows:
+        home = Path(codex_home)
+        for path in CodexThread(
+            id=thread_id,
+            rollout=home / "sessions" / f"rollout-{thread_id}.jsonl",
+            home=home,
+            sqlite_home=Path(sqlite_home),
+            log_dir=log_dir,
+        ).record_files():
+            if path not in files:
+                files.append(path)
+    if active_row is not None:
+        thread_id, codex_home, sqlite_home, log_dir = active_row
+        if record.is_file() and record.read_text(encoding="utf-8").strip() == thread_id:
+            home = Path(codex_home)
+            for path in CodexThread(
+                id=thread_id,
+                rollout=home / "sessions" / f"rollout-{thread_id}.jsonl",
+                home=home,
+                sqlite_home=Path(sqlite_home),
+                log_dir=log_dir,
+            ).record_files():
+                if path not in files:
+                    files.append(path)
+    return tuple(files)
 
 
 @contextmanager
@@ -132,5 +178,10 @@ def open_thread_index() -> Iterator[sqlite3.Connection]:
             "workflow TEXT NOT NULL, member TEXT NOT NULL, thread_id TEXT UNIQUE NOT NULL, "
             "codex_home TEXT NOT NULL, sqlite_home TEXT NOT NULL, log_dir TEXT, "
             "PRIMARY KEY (workflow, member))"
+        )
+        index.execute(
+            "CREATE TABLE IF NOT EXISTS codex_thread_history ("
+            "workflow TEXT NOT NULL, member TEXT NOT NULL, thread_id TEXT UNIQUE NOT NULL, "
+            "codex_home TEXT NOT NULL, sqlite_home TEXT NOT NULL, log_dir TEXT)"
         )
         yield index

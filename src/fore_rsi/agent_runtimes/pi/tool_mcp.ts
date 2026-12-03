@@ -2,13 +2,43 @@
 // SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 import { readFileSync } from "node:fs";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 /** Register the workflow's member endpoint before Pi discovers direct tools for its first prompt. */
 export default function registerToolMcp(pi: ExtensionAPI): void {
   const flag = "fore-rsi-mcp-file";
+  let modelUrl: URL | undefined;
+  let reportedSelection: string | undefined;
+  let pendingReport = Promise.resolve();
+  const reportSelection = (_event: unknown, context: ExtensionContext) => {
+    const url = modelUrl;
+    if (!url || !context.model) return;
+    const selection = JSON.stringify({
+      model: context.model.id,
+      effort: pi.getThinkingLevel(),
+    });
+    // Model and thinking-level events can overlap when the native picker applies both.
+    pendingReport = pendingReport.then(async () => {
+      if (selection === reportedSelection) return;
+      try {
+        const response = await fetch(url, {
+          method: "POST",
+          body: selection,
+          headers: { "Content-Type": "application/json" },
+          signal: AbortSignal.timeout(1000),
+        });
+        if (response.ok) reportedSelection = selection;
+      } catch {
+        // The pane can outlive its workflow host.
+      }
+    });
+    return pendingReport;
+  };
+
   pi.registerFlag(flag, { type: "string", description: "File containing this member's ForeRSI tool endpoint" });
-  pi.on("session_start", () => {
+  pi.on("session_start", async (event, context) => {
+    modelUrl = undefined;
+    reportedSelection = undefined;
     const addressFile = pi.getFlag(flag);
     if (typeof addressFile !== "string") return;
 
@@ -27,5 +57,12 @@ export default function registerToolMcp(pi: ExtensionAPI): void {
       throw new Error("ForeRSI tools require a local workflow host.");
     }
     pi.registerMcpServer("fore_rsi", { url: url.href, exposure: "direct" });
+    if (context.mode === "tui") {
+      modelUrl = new URL("model", url);
+      await reportSelection(event, context);
+    }
   });
+  pi.on("model_select", reportSelection);
+  pi.on("thinking_level_select", reportSelection);
+  pi.on("before_agent_start", reportSelection);
 }

@@ -1,28 +1,185 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Bundled native terminal binary discovery and asynchronous control-command helpers."""
+"""Bundled native terminal binary discovery and persistent asynchronous RPC helpers."""
+
+from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections import deque
+from collections.abc import AsyncIterator, Mapping, Sequence
 from functools import cache
 from importlib.metadata import distribution
+from itertools import count
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
 
-from fore_rsi.config import Config
+from fore_rsi.config import Config, user_state_dir
 from fore_rsi.utils.process import BACKGROUND_PROCESS_FLAGS
+
+__all__ = [
+    "PaneLocation",
+    "call_terminal_rpc",
+    "close_terminal_rpc_session",
+    "ensure_terminal_pane",
+    "report_terminal_metadata",
+    "run_terminal",
+    "subscribe_terminal_events",
+    "terminal_command",
+    "terminal_executable",
+]
+
+MAX_IDLE_RPC_CONNECTIONS = 8
+REQUEST_SEQUENCE = count(1)
 
 
 class PaneLocation(TypedDict):
-    """Pane, workspace, and terminal identifiers returned by `pane ensure` JSON responses."""
+    """Pane, workspace, and terminal identifiers returned by `pane.ensure` JSON responses."""
 
     pane_id: str
     workspace_id: str
     terminal_id: str
     created: NotRequired[bool]
+
+
+class TerminalRpcConnection:
+    """One persistent newline-delimited JSON-RPC connection to a session's `herdr.sock`."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.reader = reader
+        self.writer = writer
+
+    async def request(
+        self,
+        method: str,
+        params: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
+        """Send one JSON-RPC request line and return its `result` dictionary."""
+        req_id = f"r{next(REQUEST_SEQUENCE)}"
+        payload = json.dumps(
+            {"id": req_id, "method": method, "params": dict(params or {})},
+            separators=(",", ":"),
+        )
+        self.writer.write(payload.encode("utf-8") + b"\n")
+        await self.writer.drain()
+        raw_line = await self.reader.readline()
+        if not raw_line:
+            raise ConnectionResetError("Terminal control socket closed before replying.")
+        parsed = json.loads(raw_line)
+        if "error" in parsed:
+            err = parsed["error"]
+            message = err.get("message", "") if isinstance(err, dict) else str(err)
+            raise subprocess.CalledProcessError(
+                1,
+                [Config.TERMINAL_EXECUTABLE_NAME, method],
+                output=raw_line.decode("utf-8", errors="replace"),
+                stderr=str(message),
+            )
+        result = parsed.get("result")
+        return result if isinstance(result, dict) else {}
+
+    async def close(self) -> None:
+        """Close the underlying socket stream without raising on already-closed peers."""
+        try:
+            self.writer.close()
+            await self.writer.wait_closed()
+        except OSError:
+            pass
+
+
+RPC_POOLS: dict[tuple[int, str], deque[TerminalRpcConnection]] = {}
+
+
+async def call_terminal_rpc(
+    session: str,
+    method: str,
+    params: Mapping[str, object] | None = None,
+) -> dict[str, object] | None:
+    """Invoke `method` over a pooled persistent Unix-domain socket, or return `None` if unavailable.
+
+    Eliminates per-call `fore-rsi-terminal` subprocess forks on POSIX hosts across high-frequency
+    `pane.ensure`, `pane.report_metadata`, `agent.get`, `agent.start`, `agent.wait`, and
+    `session.snapshot` operations while preserving CLI fallback on Windows or unstarted sockets.
+
+    RPC flow:
+        pop idle `TerminalRpcConnection` (or open `herdr.sock` + `ping(keepalive=True)`)
+            --> send JSON line --> parse response (`CalledProcessError` on application error)
+            --> return healthy connection to pool (up to `MAX_IDLE_RPC_CONNECTIONS`)
+    """
+    if os.name == "nt":
+        return None
+    socket_path = terminal_socket_path(session)
+    if len(str(socket_path)) >= 100 or not socket_path.exists():
+        return None
+
+    pool_key = (id(asyncio.get_running_loop()), session)
+    pool = RPC_POOLS.setdefault(pool_key, deque())
+    for _ in range(2):
+        conn = pool.popleft() if pool else None
+        reused = conn is not None
+        if conn is None:
+            try:
+                conn = await open_keepalive_rpc_connection(socket_path)
+            except (OSError, ValueError, subprocess.CalledProcessError):
+                return None
+        try:
+            result = await conn.request(method, params)
+        except subprocess.CalledProcessError:
+            if len(pool) < MAX_IDLE_RPC_CONNECTIONS and not conn.reader.at_eof():
+                pool.append(conn)
+            else:
+                await conn.close()
+            raise
+        except (OSError, ValueError):
+            await conn.close()
+            if reused:
+                continue
+            return None
+        if len(pool) < MAX_IDLE_RPC_CONNECTIONS and not conn.reader.at_eof():
+            pool.append(conn)
+        else:
+            await conn.close()
+        return result
+    return None
+
+
+async def subscribe_terminal_events(
+    session: str,
+    subscriptions: Sequence[Mapping[str, object]],
+) -> AsyncIterator[dict[str, object]]:
+    """Stream real-time `SubscriptionEventEnvelope` dicts from `herdr.sock` `events.subscribe`."""
+    if os.name == "nt":
+        return
+    socket_path = terminal_socket_path(session)
+    if len(str(socket_path)) >= 100 or not socket_path.exists():
+        return
+    reader, writer = await asyncio.open_unix_connection(str(socket_path), limit=2 * 1024 * 1024)
+    conn = TerminalRpcConnection(reader, writer)
+    try:
+        await conn.request(
+            "events.subscribe",
+            {"subscriptions": [dict(entry) for entry in subscriptions]},
+        )
+        while True:
+            raw_line = await reader.readline()
+            if not raw_line:
+                break
+            parsed = json.loads(raw_line)
+            if isinstance(parsed, dict) and "event" in parsed:
+                yield parsed
+    finally:
+        await conn.close()
+
+
+async def close_terminal_rpc_session(session: str) -> None:
+    """Close and evict any pooled persistent RPC sockets cached for `session`."""
+    loop_id = id(asyncio.get_running_loop())
+    pool = RPC_POOLS.pop((loop_id, session), None)
+    if pool:
+        await asyncio.gather(*(conn.close() for conn in pool), return_exceptions=True)
 
 
 async def run_terminal(
@@ -39,6 +196,14 @@ async def run_terminal(
     (interactive client attachment runs separately via `TuiRunner.run`). Kills and drains the child
     on cancellation and raises `subprocess.CalledProcessError` on non-zero exit codes.
     """
+    if session is not None and arguments[:2] in (["session", "stop"], ["session", "delete"]):
+        await close_terminal_rpc_session(session)
+    elif session is None and len(arguments) >= 3 and arguments[:2] in (
+        ["session", "stop"],
+        ["session", "delete"],
+    ):
+        await close_terminal_rpc_session(arguments[-1])
+
     command = terminal_command(arguments, session)
     stdout_stream = asyncio.subprocess.PIPE if capture_output else asyncio.subprocess.DEVNULL
     stderr_stream = asyncio.subprocess.PIPE if capture_output else asyncio.subprocess.DEVNULL
@@ -79,32 +244,61 @@ async def ensure_terminal_pane(
     command: Sequence[str] = (),
     tokens: Mapping[str, str] | None = None,
     environment: Mapping[str, str] | None = None,
+    dormant: bool = False,
+    dormant_text: str | None = None,
 ) -> PaneLocation:
-    """Create or reuse the terminal pane identified by `key` and publish optional `tokens`.
+    """Create, reuse, activate, or suspend the terminal pane identified by `key`.
 
-    Called by `AgentRuntime.get_pane()` and `work_progress_runner.ensure_work_progress_pane()`.
-    Sorts `environment` keys deterministically and attaches sidebar metadata `tokens` once the
-    pane exists.
+    Called by `AgentRuntime`, `saved_transcript.mount_saved_member_panes`, and
+    `work_progress_runner.ensure_work_progress_pane`. Uses persistent Unix-socket JSON-RPC on POSIX
+    when `herdr.sock` is live (including large `dormant_text` payloads without OS `ARG_MAX` limits)
+    and falls back to CLI invocation otherwise.
     """
-    arguments = [
-        "pane",
-        "ensure",
-        "--key",
-        key,
-        "--cwd",
-        str(working_directory),
-        "--label",
-        label,
-    ]
+    rpc_params: dict[str, object] = {
+        "key": key,
+        "cwd": str(working_directory),
+        "label": label,
+    }
     if workspace_id is not None:
-        arguments.extend(["--workspace", workspace_id])
+        rpc_params["workspace_id"] = workspace_id
     if environment:
-        for name, value in sorted(environment.items()):
-            arguments.extend(["--env", f"{name}={value}"])
+        rpc_params["env"] = {name: value for name, value in sorted(environment.items())}
     if command:
-        arguments.extend(["--", *command])
-    result = await run_terminal(arguments, terminal_session_name, capture_output=True)
-    pane: PaneLocation = json.loads(result.stdout)["result"]["pane"]
+        rpc_params["argv"] = list(command)
+    if dormant:
+        rpc_params["dormant"] = True
+    if dormant_text is not None:
+        rpc_params["dormant_text"] = dormant_text
+
+    rpc_result = await call_terminal_rpc(terminal_session_name, "pane.ensure", rpc_params)
+    if rpc_result is not None:
+        pane: PaneLocation = rpc_result["pane"]  # type: ignore[assignment]
+    else:
+        arguments = [
+            "pane",
+            "ensure",
+            "--key",
+            key,
+            "--cwd",
+            str(working_directory),
+            "--label",
+            label,
+        ]
+        if workspace_id is not None:
+            arguments.extend(["--workspace", workspace_id])
+        if dormant:
+            arguments.append("--dormant")
+        if dormant_text is not None:
+            # Clamp CLI argv fallback well below Windows CreateProcess 32 KiB command-line cap.
+            clipped = dormant_text[-16_384:] if len(dormant_text) > 16_384 else dormant_text
+            arguments.extend(["--dormant-text", clipped])
+        if environment:
+            for name, value in sorted(environment.items()):
+                arguments.extend(["--env", f"{name}={value}"])
+        if command:
+            arguments.extend(["--", *command])
+        result = await run_terminal(arguments, terminal_session_name, capture_output=True)
+        pane = json.loads(result.stdout)["result"]["pane"]
     if tokens:
         await report_terminal_metadata(terminal_session_name, "pane", pane["pane_id"], tokens)
     return pane
@@ -116,16 +310,42 @@ async def report_terminal_metadata(
     resource_id: str,
     tokens: Mapping[str, str],
 ) -> None:
-    """Attach `fore-rsi`-scoped `key=value` metadata tokens to a terminal `pane` or `workspace`.
-
-    Called by `ensure_terminal_pane()` and `AgentRuntime` (`publish_agent_state_to_pane`,
-    `start_agent_in_pane`) to update sidebar grouping, entry focus, and badge states without
-    modifying the terminal server's native agent-readiness state.
-    """
+    """Attach `fore-rsi`-scoped `key=value` metadata tokens to a terminal `pane` or `workspace`."""
+    id_field = "pane_id" if resource == "pane" else "workspace_id"
+    rpc_result = await call_terminal_rpc(
+        session,
+        f"{resource}.report_metadata",
+        {
+            id_field: resource_id,
+            "source": "fore-rsi",
+            "tokens": dict(tokens),
+        },
+    )
+    if rpc_result is not None:
+        return
     arguments = [resource, "report-metadata", resource_id, "--source", "fore-rsi"]
     for key, value in tokens.items():
         arguments.extend(["--token", f"{key}={value}"])
     await run_terminal(arguments, session, capture_output=True)
+
+
+def terminal_socket_path(session: str) -> Path:
+    """Return the local JSON control socket path (`herdr.sock`) for `session`."""
+    return user_state_dir() / "sessions" / session / "herdr.sock"
+
+
+async def open_keepalive_rpc_connection(socket_path: Path) -> TerminalRpcConnection:
+    """Open `socket_path` and negotiate persistent multi-request keepalive framing via `ping`."""
+    reader, writer = await asyncio.open_unix_connection(str(socket_path), limit=2 * 1024 * 1024)
+    conn = TerminalRpcConnection(reader, writer)
+    try:
+        pong = await conn.request("ping", {"keepalive": True})
+        if pong.get("type") != "pong":
+            raise ValueError(f"Unexpected terminal ping response: {pong!r}")
+    except BaseException:
+        await conn.close()
+        raise
+    return conn
 
 
 def terminal_command(arguments: list[str], session: str | None = None) -> list[str]:

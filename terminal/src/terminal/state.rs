@@ -166,6 +166,8 @@ pub struct TerminalState {
     agent_process_acquisition_pending: bool,
     pub pending_agent_resume_plan: Option<crate::agent_resume::AgentResumePlan>,
     pub restore_error: Option<String>,
+    pub dormant: bool,
+    pub dormant_text: Option<String>,
 }
 
 impl TerminalState {
@@ -208,6 +210,8 @@ impl TerminalState {
             agent_process_acquisition_pending: false,
             pending_agent_resume_plan: None,
             restore_error: None,
+            dormant: false,
+            dormant_text: None,
         }
     }
 
@@ -2350,6 +2354,37 @@ impl TerminalState {
         self.agent_process_acquisition_pending = false;
         self.pending_agent_resume_plan = None;
         self.clear_agent_name();
+    }
+
+    /// Detach live process/agent state while preserving sidebar tokens, key, and dormant transcript.
+    pub fn suspend_for_dormant(&mut self, text: Option<String>) {
+        let saved_session = self.persisted_agent_session.clone();
+        self.detected_agent = None;
+        self.fallback_state = AgentState::Unknown;
+        self.fallback_visible_blocker = false;
+        self.fallback_observed_at = None;
+        self.hook_authority = None;
+        self.agent_metadata.clear();
+        self.metadata_report_agents.clear();
+        self.suppressed_full_lifecycle_hook_reports.clear();
+        self.stale_full_lifecycle_hook_sessions.clear();
+        self.state = AgentState::Unknown;
+        self.last_agent_state_change_seq = None;
+        self.last_agent_completion_seq = None;
+        self.launch_argv = None;
+        self.launched_with_argv = false;
+        self.respawn_shell_on_exit = false;
+        self.recent_agent_process_exit = None;
+        self.agent_process_acquisition_pending = false;
+        self.pending_agent_resume_plan = None;
+        self.restore_error = None;
+        self.clear_agent_name();
+        self.persisted_agent_session = saved_session;
+        self.dormant = true;
+        if text.is_some() {
+            self.dormant_text = text;
+        }
+        self.revision = self.revision.saturating_add(1);
     }
 
     pub fn is_agent_terminal(&self) -> bool {

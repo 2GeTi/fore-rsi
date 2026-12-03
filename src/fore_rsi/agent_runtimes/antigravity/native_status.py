@@ -113,6 +113,10 @@ def report_status() -> None:
         "tool_confirmation_pending": bool(state.get("tool_confirmation_pending", False)),
         "pending_input_count": int(state.get("pending_input_count", 0) or 0),
     }
+    model = state.get("model")
+    if isinstance(model, dict):
+        snapshot["model"] = model.get("id")
+        snapshot["effort"] = model.get("effort")
     if total_usd is not None:
         snapshot["cost_usd"] = total_usd
 
@@ -161,6 +165,7 @@ def report_status() -> None:
 
 
 STATUS_HEARTBEAT_INTERVAL_SECONDS = 1.5
+SETTLED_SILENCE_AFTER_SECONDS = 3.5
 
 
 def read_existing_json(path: Path) -> dict[str, object] | None:
@@ -175,14 +180,18 @@ def read_existing_json(path: Path) -> dict[str, object] | None:
 
 
 def should_post_status(status_path: Path | None, snapshot_changed: bool) -> bool:
-    """Post immediately on state/cost transitions, or every `1.5s` for steady-state heartbeats."""
+    """Post immediately on transitions and once after settling, then go silent while unchanged."""
     if status_path is None:
         return True
     stamp_path = status_path.with_name(f"{status_path.name}.post")
     now = time.time()
     if not snapshot_changed:
         try:
-            if (now - stamp_path.stat().st_mtime) < STATUS_HEARTBEAT_INTERVAL_SECONDS:
+            last_post = stamp_path.stat().st_mtime
+            last_change = status_path.stat().st_mtime
+            if (now - last_post) < STATUS_HEARTBEAT_INTERVAL_SECONDS:
+                return False
+            if (last_post - last_change) >= SETTLED_SILENCE_AFTER_SECONDS:
                 return False
         except OSError:
             pass

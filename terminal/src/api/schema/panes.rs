@@ -34,6 +34,12 @@ crate::cli::projection::cli_params! {
         pub argv: Vec<String> => Field::new(Vec::new()).input(binding::managed_command()),
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         pub env: HashMap<String, String> => Field::new(HashMap::new()).input(binding::environment()),
+        /// Reconcile this managed pane in zero-PTY dormant mode without spawning a child process.
+        #[serde(default, skip_serializing_if = "super::is_false")]
+        pub dormant: bool => Field::new(false).input(binding::boolean("dormant", true)),
+        /// Optional static or ANSI-formatted transcript rendered while the pane is dormant.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub dormant_text: Option<String> => Field::new(None).input(binding::optional_text("dormant-text", "TEXT")),
     }
 }
 

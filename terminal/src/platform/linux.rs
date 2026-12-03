@@ -241,7 +241,33 @@ fn copy_config_xattrs(source: RawFd, destination: RawFd) -> std::io::Result<()> 
     Ok(())
 }
 
-pub fn raise_server_nofile_limit() {}
+const SERVER_NOFILE_LIMIT_TARGET: libc::rlim_t = 65536;
+
+pub fn raise_server_nofile_limit() {
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
+        let err = std::io::Error::last_os_error();
+        tracing::warn!(err = %err, "failed to query server file descriptor limit");
+        return;
+    }
+    let mut limit = unsafe { limit.assume_init() };
+    let target = if limit.rlim_max == libc::RLIM_INFINITY {
+        SERVER_NOFILE_LIMIT_TARGET
+    } else {
+        SERVER_NOFILE_LIMIT_TARGET.min(limit.rlim_max)
+    };
+    if limit.rlim_cur >= target {
+        return;
+    }
+    let previous = limit.rlim_cur;
+    limit.rlim_cur = target;
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+        let err = std::io::Error::last_os_error();
+        tracing::warn!(err = %err, "failed to raise server file descriptor limit");
+    } else {
+        tracing::info!(previous, target, "raised server file descriptor soft limit");
+    }
+}
 
 pub(crate) fn should_draw_host_cursor_by_default() -> bool {
     running_inside_wsl()
