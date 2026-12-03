@@ -18,7 +18,13 @@ from typing import TYPE_CHECKING, cast
 import psutil
 from loguru import logger
 
-from fore_rsi.config import AgentConfig, Config, ReasoningEffort, WorkflowConfig
+from fore_rsi.config import (
+    AgentConfig,
+    Config,
+    ReasoningEffort,
+    WorkflowConfig,
+    user_state_dir,
+)
 from fore_rsi.utils.paths import resolve_project_path, write_private_text
 from fore_rsi.workflow_runtimes.base_workflow import ReferenceSession
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
@@ -154,28 +160,33 @@ class WorkflowRunner:
             async with self.workflow.tool_mcp_host.serve():
                 if on_started is not None:
                     on_started()
-                if os.name == "nt":
-                    outcome = await self.run_until_windows_stop(workspace_id, stop_request)
-                else:
-                    outcome = await self.workflow.run(workspace_id)
+                outcome = await self.run_supervised_workflow(workspace_id, process, stop_request)
         except BaseException as error:
-            # Invariant: a host that never left standby ran no team work, so the saved outcome
-            # (for example `completed`) stays authoritative even if the standby host failed.
-            if self.workflow.standby and self.prior_state is not None:
-                self.write_session_record(self.prior_state, None)
-            elif isinstance(error, asyncio.CancelledError):
-                self.write_session_record(WorkflowState.STOPPED, process)
-            else:
-                self.write_session_record(WorkflowState.FAILED, process)
+            # Invariant: never recreate `runtime/workflow.json` if the session directory was deleted
+            # or superseded by another host while this process was shutting down.
+            if not self.workflow.storage_abandoned and self.record_path.is_file():
+                if self.workflow.standby and self.prior_state is not None:
+                    self.write_session_record(self.prior_state, None)
+                elif isinstance(error, asyncio.CancelledError):
+                    self.write_session_record(WorkflowState.STOPPED, process)
+                else:
+                    self.write_session_record(WorkflowState.FAILED, process)
             raise
         else:
+            can_persist = not self.workflow.storage_abandoned and self.record_path.is_file()
             if self.workflow.standby and self.prior_state is not None:
-                self.write_session_record(self.prior_state, None)
+                if can_persist:
+                    self.write_session_record(self.prior_state, None)
                 return self.prior_state
-            self.write_session_record(outcome, process)
+            if can_persist:
+                self.write_session_record(outcome, process)
             return outcome
         finally:
-            if not self.workflow.standby:
+            if (
+                not self.workflow.standby
+                and not self.workflow.storage_abandoned
+                and self.record_path.is_file()
+            ):
                 with suppress(OSError, ValueError):
                     self.workflow.flush_usage()
             self.host_process = None
@@ -409,26 +420,31 @@ class WorkflowRunner:
 
         standby_pid = record.get("standby_pid")
         standby_created_at = record.get("standby_created_at")
-        has_standby = state != WorkflowState.RUNNING and WorkflowRunner.has_valid_process_identity(
-            standby_pid, standby_created_at
-        )
+        has_standby = WorkflowRunner.has_valid_process_identity(standby_pid, standby_created_at)
         if state != WorkflowState.RUNNING and not has_standby:
             return state
 
-        raw_pid = standby_pid if has_standby else record.get("pid")
-        raw_created_at = standby_created_at if has_standby else record.get("process_created_at")
-        if not WorkflowRunner.has_valid_process_identity(raw_pid, raw_created_at):
+        targets: list[tuple[int, float]] = []
+        for raw_pid, raw_created_at in (
+            (record.get("pid"), record.get("process_created_at")),
+            (standby_pid, standby_created_at),
+        ):
+            if WorkflowRunner.has_valid_process_identity(raw_pid, raw_created_at):
+                pair = (cast(int, raw_pid), cast(float, raw_created_at))
+                if pair not in targets:
+                    targets.append(pair)
+        if state == WorkflowState.RUNNING and not targets:
             raise ValueError(f"Workflow session {session_name!r} has no valid host identity.")
-        pid = cast(int, raw_pid)
-        created_at = cast(float, raw_created_at)
 
-        try:
-            process = WorkflowRunner.matching_workflow_process(pid, created_at)
-        except psutil.AccessDenied as error:
-            raise RuntimeError(
-                f"Cannot inspect workflow host process {pid} for session {session_name!r}."
-            ) from error
-        if process is not None:
+        for pid, created_at in targets:
+            try:
+                process = WorkflowRunner.matching_workflow_process(pid, created_at)
+            except psutil.AccessDenied as error:
+                raise RuntimeError(
+                    f"Cannot inspect workflow host process {pid} for session {session_name!r}."
+                ) from error
+            if process is None:
+                continue
             if pid == os.getpid():
                 raise RuntimeError("Cancel the local runner task instead of stopping its own host.")
             if os.name == "nt":
@@ -491,12 +507,18 @@ class WorkflowRunner:
             final_record.get("pid"),
             final_record.get("process_created_at"),
         )
-        if final_state == WorkflowState.INTERRUPTED:
-            final_record["state"] = WorkflowState.STOPPED
-            for field_name in ("pid", "process_created_at", "standby_pid", "standby_created_at"):
+        stale_standby = (
+            "standby_pid" in final_record or "standby_created_at" in final_record
+        )
+        if final_state == WorkflowState.INTERRUPTED or stale_standby:
+            if final_state == WorkflowState.INTERRUPTED:
+                final_record["state"] = WorkflowState.STOPPED
+                final_state = WorkflowState.STOPPED
+                for field_name in ("pid", "process_created_at"):
+                    final_record.pop(field_name, None)
+            for field_name in ("standby_pid", "standby_created_at"):
                 final_record.pop(field_name, None)
             write_private_text(record_path, json.dumps(final_record, indent=2) + "\n")
-            final_state = WorkflowState.STOPPED
         return final_state
 
     @staticmethod
@@ -504,28 +526,33 @@ class WorkflowRunner:
         """Stop `session_name`, release external harness threads, and remove `<output_dir>/<session_name>`.
 
         Deletion flow:
-            stop_workflow_session() (missing -> return)
-                --> remove_workflow_storage() on every recorded harness adapter
+            stop_workflow_session()
+                --> remove_workflow_storage() on recorded and discovered harness adapters
                 --> shutil.rmtree(<output_dir>/<session_name>)
                 --> prune stale git worktree entries in `<cache_dir>/repos/` (preserving shared caches)
         """
-        if await WorkflowRunner.stop_workflow_session(session_name, output_dir) is None:
-            return
+        await WorkflowRunner.stop_workflow_session(session_name, output_dir)
         session_dir = WorkflowRunner.session_directory(output_dir, session_name)
         record_path = WorkflowRunner.session_record_path(output_dir, session_name)
-        record = json.loads(record_path.read_text(encoding="utf-8"))
-        recorded_harness = record.get("harness", AgentConfig.harness)
-        if not isinstance(recorded_harness, str):
-            raise TypeError(f"Workflow session {session_name!r} has an invalid harness.")
-        saved_cache_dir = record.get("cache_dir")
+        recorded_harness: object = None
+        saved_cache_dir: object = None
+        if record_path.is_file():
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            recorded_harness = record.get("harness", AgentConfig.harness)
+            if not isinstance(recorded_harness, str):
+                raise TypeError(f"Workflow session {session_name!r} has an invalid harness.")
+            saved_cache_dir = record.get("cache_dir")
+
         from fore_rsi.agent_runtimes import (
             HARNESS_STORAGE_DIRS,
             get_agent_runtime_class,
         )
         from fore_rsi.workflow_runtimes.base_workflow import SharedCache
 
+        runtime_classes = {get_agent_runtime_class("codex")}
+        if isinstance(recorded_harness, str):
+            runtime_classes.add(get_agent_runtime_class(recorded_harness))
         harnesses_root = WorkflowRunner.harnesses_directory(session_dir)
-        runtime_classes = {get_agent_runtime_class(recorded_harness)}
         if harnesses_root.is_dir():
             for harness_key, storage_dir in HARNESS_STORAGE_DIRS.items():
                 if (harnesses_root / storage_dir).is_dir():
@@ -536,8 +563,12 @@ class WorkflowRunner:
             shutil.rmtree(session_dir)
         except FileNotFoundError:
             pass
-        if isinstance(saved_cache_dir, str) and saved_cache_dir:
-            SharedCache(Path(saved_cache_dir).expanduser().resolve()).prune_worktrees()
+        cache_root = (
+            Path(saved_cache_dir).expanduser().resolve()
+            if isinstance(saved_cache_dir, str) and saved_cache_dir
+            else resolve_project_path(Path("./cache"))
+        )
+        SharedCache(cache_root).prune_worktrees()
 
     # ------------------------------------------------------------------
     # Canonical session directory and process identity helpers
@@ -594,23 +625,75 @@ class WorkflowRunner:
             / WorkflowConfig.STOP_REQUEST_NAME
         )
 
-    async def run_until_windows_stop(self, workspace_id: str, stop_request: Path) -> WorkflowState:
-        """Run `self.workflow.run` on Windows while watching `stop_request` for cooperative shutdown."""
+    async def run_supervised_workflow(
+        self,
+        workspace_id: str,
+        process: psutil.Process,
+        stop_request: Path,
+    ) -> WorkflowState:
+        """Run `self.workflow.run` while monitoring cooperative stops, record ownership, and terminal liveness."""
+        terminal_socket = user_state_dir() / "sessions" / self.session_name / "herdr.sock"
+        had_terminal_socket = bool(workspace_id) and terminal_socket.exists()
+        host_pid = process.pid
+
         async with asyncio.TaskGroup() as tasks:
             workflow = tasks.create_task(self.workflow.run(workspace_id))
 
-            async def watch_stop_request() -> None:
-                while not stop_request.exists():
+            async def watch_host_lifecycle() -> None:
+                ownership_deadline = monotonic() + 2.0
+                while True:
                     await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
-                if not workflow.cancelling():
-                    workflow.cancel()
+                    if os.name == "nt" and stop_request.exists():
+                        if not workflow.cancelling():
+                            workflow.cancel()
+                        return
+                    now = monotonic()
+                    if now < ownership_deadline:
+                        continue
+                    ownership_deadline = now + 2.0
+                    if not self.owns_session_record(host_pid):
+                        logger.warning(
+                            "Session record {} disappeared or was superseded; stopping orphaned host {}.",
+                            self.record_path,
+                            host_pid,
+                        )
+                        self.workflow.storage_abandoned = True
+                        self.workflow.shutting_down = True
+                        if not workflow.cancelling():
+                            workflow.cancel()
+                        return
+                    if had_terminal_socket and not terminal_socket.exists():
+                        logger.warning(
+                            "Terminal socket {} disappeared; stopping workflow host {} for session {!r}.",
+                            terminal_socket,
+                            host_pid,
+                            self.session_name,
+                        )
+                        self.workflow.shutting_down = True
+                        if not workflow.cancelling():
+                            workflow.cancel()
+                        return
 
-            watcher = tasks.create_task(watch_stop_request())
+            watcher = tasks.create_task(watch_host_lifecycle())
             try:
                 await asyncio.wait((workflow,))
             finally:
                 watcher.cancel()
         return WorkflowState.STOPPED if workflow.cancelled() else workflow.result()
+
+    def owns_session_record(self, host_pid: int) -> bool:
+        """Return False if `self.record_path` was deleted or replaced by a different host PID."""
+        if not self.record_path.is_file():
+            return False
+        try:
+            data = json.loads(self.record_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return False
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return True
+        if not isinstance(data, dict):
+            return False
+        return data.get("pid") == host_pid or data.get("standby_pid") == host_pid
 
     @staticmethod
     def has_valid_process_identity(pid: object, process_created_at: object) -> bool:

@@ -11,6 +11,7 @@ pub(crate) enum ShutdownReason {
     Signal(ServerQuitSignal),
     ApiStop { caller: Option<String> },
     HostShutdown,
+    SocketRemoved,
     Unknown,
 }
 
@@ -23,6 +24,7 @@ impl std::fmt::Display for ShutdownReason {
             } => write!(f, "server.stop request from {caller}"),
             Self::ApiStop { caller: None } => f.write_str("server.stop request"),
             Self::HostShutdown => f.write_str("host shutdown"),
+            Self::SocketRemoved => f.write_str("public socket removed or replaced"),
             Self::Unknown => f.write_str("unknown"),
         }
     }
