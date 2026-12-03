@@ -198,6 +198,7 @@ class BaseWorkflow(ABC):
         self.prior_state: WorkflowState | None = None
         self.on_resumed: Callable[[], None] | None = None
         self.shutting_down = False
+        self.storage_abandoned = False
         self.stop_reason: str | None = None
         self.node_usage_loaded = False
         self.by_node_usage: dict[str, TokenUsage] = {}
@@ -309,7 +310,7 @@ class BaseWorkflow(ABC):
 
     def publish_agent_states(self, *, paused_all: bool = False) -> None:
         """Persist `<session>/runtime/agent_states.json` for real-time `Agent team` visualization."""
-        if self.standby or (self.shutting_down and not paused_all):
+        if self.standby or self.storage_abandoned or (self.shutting_down and not paused_all):
             return
         states_file = self.runtime_directory / "agent_states.json"
         members: list[dict[str, object]] = []
@@ -363,6 +364,8 @@ class BaseWorkflow(ABC):
         items: Sequence["ExplorationItem"] | None = None,
     ) -> SessionUsageSummary:
         """Collect session usage and persist `<session>/runtime/usage.json` when non-empty."""
+        if self.storage_abandoned:
+            return SessionUsageSummary()
         summary = self.collect_usage(active_seconds=active_seconds, items=items)
         if not summary.is_empty:
             save_session_usage(self.session_directory, summary)
@@ -416,7 +419,7 @@ class BaseWorkflow(ABC):
                         raise result
                     if isinstance(result, BaseException):
                         logger.warning("Workgroup member cleanup failed during shutdown: {}", result)
-            if not self.standby:
+            if not self.standby and not self.storage_abandoned:
                 await self.mount_post_run_transcript_panes(workspace_id, paused=final_paused)
         return outcome or WorkflowState.COMPLETED
 
