@@ -459,24 +459,31 @@ async def verify_end_to_end(
             )
 
         # Verify detached `fore-rsi-terminal` servers self-exit without recreating `session.json`
-        # if their session socket directory is unlinked externally.
+        # if their session socket (or socket directory on Unix) is unlinked externally.
         orphan_term_name = "orphan-sock-check"
         await run_terminal(["server", "start"], orphan_term_name, capture_output=True)
         orphan_state_dir = user_state_dir() / "sessions" / orphan_term_name
-        if not (orphan_state_dir / "herdr.sock").exists():
+        orphan_sock = orphan_state_dir / "herdr.sock"
+        if not orphan_sock.exists():
             raise AssertionError("Expected `orphan-sock-check` socket before unlinking.")
-        shutil.rmtree(orphan_state_dir)
+        if os.name == "nt":
+            orphan_sock.unlink()
+        else:
+            shutil.rmtree(orphan_state_dir)
         deadline = time.monotonic() + 5.0
         while find_sandbox_processes(os.environ.get(SANDBOX_ID_ENV, ""), needle="fore-rsi-terminal"):
             if time.monotonic() >= deadline:
                 raise AssertionError(
-                    "Detached `fore-rsi-terminal server` did not self-exit after its socket directory was removed."
+                    "Detached `fore-rsi-terminal server` did not self-exit after its socket was removed."
                 )
             await asyncio.sleep(0.15)
-        if orphan_state_dir.exists():
+        if (orphan_state_dir / "session.json").exists() or (
+            os.name != "nt" and orphan_state_dir.exists()
+        ):
             raise AssertionError(
-                "Unlinked `fore-rsi-terminal` server recreated its deleted session directory on shutdown."
+                "Unlinked `fore-rsi-terminal` server recreated its deleted session state on shutdown."
             )
+        shutil.rmtree(orphan_state_dir, ignore_errors=True)
     finally:
         if session_dir.exists() or session_name in read_session_bindings():
             await asyncio.to_thread(

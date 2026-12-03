@@ -1008,6 +1008,7 @@ class ExplorationSubflow:
             self.rounds_without_progress.pop(group, None)
         else:
             self.rounds_without_progress[group] = streak
+        self.workflow.save_checkpoint()
         if (checker is not None and checker.apply_task_stop()) or self.workflow.task.should_stop:
             return "task_stopped"
         if stop_reason:
