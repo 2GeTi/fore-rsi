@@ -2710,7 +2710,6 @@ def build_e2e_workflow_class() -> type:
             prior_states_text = states_path.read_text(encoding="utf-8")
             self.publish_agent_states()
             saved_states = json.loads(states_path.read_text(encoding="utf-8"))["members"]
-            write_private_text(states_path, prior_states_text)
             state_ids = {
                 f"{row['workgroup']}/{row['agent']}": (row.get("harness"), row.get("native_session_id"))
                 for row in saved_states
@@ -2725,8 +2724,34 @@ def build_e2e_workflow_class() -> type:
 
             mcp_server = e2e_agent.agent_runtime.tool_mcp
             address_file = self.runtime_directory / "e2e-agent.mcp-url"
-            await self.tool_mcp_host.publish(mcp_server, address_file=address_file)
+            mcp_url = await self.tool_mcp_host.publish(mcp_server, address_file=address_file)
             try:
+                import httpx2
+
+                try:
+                    async with httpx2.AsyncClient(trust_env=False) as http_client:
+                        response = await http_client.post(
+                            mcp_url.removesuffix("/mcp") + "/status",
+                            json={
+                                "conversation_id": agy_uuid,
+                                "agent_state": "idle",
+                                "model": "gemini-4-argon",
+                                "effort": "medium",
+                            },
+                        )
+                        response.raise_for_status()
+                    models = {
+                        row["agent"]: (row["model"], row["effort"])
+                        for row in json.loads(states_path.read_text(encoding="utf-8"))["members"]
+                    }
+                    if (
+                        models["explorer-1"] != ("gemini-4-argon", "medium")
+                        or models["checker-1"] != ("claude-opus-4-6", None)
+                        or e2e_agent.agent_runtime.agent_config.model != "gemini-3.1-pro"
+                    ):
+                        raise AssertionError(f"Native model selection changed the wrong member or allocation: {models}")
+                finally:
+                    write_private_text(states_path, prior_states_text)
                 stdio_script = terminal_executable().parent / "tool_stdio.py"
                 params = StdioServerParameters(
                     command=sys.executable,
@@ -2776,6 +2801,7 @@ def build_e2e_workflow_class() -> type:
                         or by_member["workgroup-1/explorer-1"]["is_self"] is not True
                         or by_member["workgroup-1/explorer-1"]["active_node_ids"] != [candidate_id]
                         or by_member["workgroup-1/explorer-1"]["native_session_id"] != agy_uuid
+                        or by_member["workgroup-1/explorer-1"]["model"] != "gemini-4-argon"
                         or by_member["workgroup-1/checker-1"]["is_self"] is not False
                         or by_member["workgroup-1/checker-1"]["native_session_id"] != claude_uuid
                         or by_member["experiments/experimenter-1"]["active_step"] != "run_experiment"
@@ -3727,6 +3753,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
     from fore_rsi.ui.tui.work_progress.agent_team_graph import AgentTeamGraph
     from fore_rsi.ui.tui.work_progress.app import WorkProgressApp
     from fore_rsi.ui.tui.work_progress.exploration_graph import ExplorationGraph
+    from fore_rsi.utils.paths import write_private_text
 
     top_level_names = {entry.name for entry in session_dir.iterdir()}
     expected_top_level = {
@@ -4060,6 +4087,21 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "Finished" in team_canvas_text
         ):
             raise AssertionError(f"Expected 3-zone `Agent team` tab without `Finished` or divider jump, got:\n{team_canvas_text}")
+        prior_states_text = app.agent_states_path.read_text(encoding="utf-8")
+        states = json.loads(prior_states_text)
+        explorer = next(row for row in states["members"] if row["agent"] == "explorer-1")
+        explorer.update(model="gpt-5.4-mini", effort="low")
+        try:
+            write_private_text(app.agent_states_path, json.dumps(states))
+            await app.refresh_items()
+            async with app.refresh_lock:
+                team_canvas_text = str(app.team_graph.canvas_surface.render())
+            if "gpt-5.4-mini · low" not in team_canvas_text or "gemini-4-neon · xhigh" not in team_canvas_text:
+                raise AssertionError(f"Agent team did not refresh the Explorer's model:\n{team_canvas_text}")
+        finally:
+            write_private_text(app.agent_states_path, prior_states_text)
+        await app.refresh_items()
+        await pilot.pause()
         from fore_rsi.ui.tui.work_progress.agent_team_graph import (
             AgentMemberSnapshot,
             AgentTeamSnapshot,

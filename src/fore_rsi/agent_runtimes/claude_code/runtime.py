@@ -541,7 +541,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         return StreamingResponse(inputs(), media_type="application/x-ndjson")
 
     async def on_turn_event(self, request: Request) -> Response:
-        """Process `session`, `start`, `complete`, and `failed` notifications from `turn_events`.
+        """Process native session, model, and turn notifications from the Claude mod.
 
         Mounted at `POST /turn` on `self.tool_mcp`. Distinguishes automated workflow turns
         (`event["workflow"] == True`) from manual operator turns typed directly into the TUI, so
@@ -550,8 +550,15 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         event = await request.json()
         if event["session_id"] != self.conversation_id:
             return Response(status_code=409)
+        kind = event.get("event")
+        if kind == "model":
+            model = event.get("model")
+            previous_model, effort = self.model_selection()
+            if self.live_model_selection is not None and model != previous_model:
+                effort = None
+            self.record_model_selection(model, effort)
+            return Response(status_code=200)
         async with self.changed:
-            kind = event.get("event")
             if kind == "session":
                 bind_session_transcript(self.get_agent_file_path(""), Path(event["transcript"]))
             elif kind == "start":

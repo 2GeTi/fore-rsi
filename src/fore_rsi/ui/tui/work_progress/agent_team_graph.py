@@ -190,6 +190,9 @@ class AgentTeamGraph(ScrollView):
         ordered_wg_names = sorted(workgroups, key=member_number_key)
 
         shared_model = resolve_uniform_model_tag(snapshot.members)
+        ctrl_title = Text(self.app.tr("Control & oversight"))
+        if ctrl_title.cell_len + Text(shared_model).cell_len + 3 > CTRL_WIDTH + 2:
+            shared_model = ""
         cards_top_y = TEAM_PAD_Y + HEADER_ROWS
 
         # Zone 0: Control & oversight (`coordinator` + `watchdog-N`).
@@ -237,6 +240,7 @@ class AgentTeamGraph(ScrollView):
                 live=live,
                 completed=completed,
                 queued_ids=snapshot.queued_experiment_ids,
+                shared_model=shared_model,
             )
             self.place_card(wg_card)
             if wg_item_id is not None:
@@ -332,9 +336,7 @@ class AgentTeamGraph(ScrollView):
         ctrl_title = self.app.tr("Control & oversight")
         ctrl_cell = Text(ctrl_title, style="bold dim", no_wrap=True)
         if shared_model:
-            avail = CTRL_WIDTH + 2 - ctrl_cell.cell_len
-            if avail >= len(shared_model) + 3:
-                ctrl_cell.append(f" · {shared_model}", style="dim")
+            ctrl_cell.append(f" · {shared_model}", style="dim")
         ctrl_cell.truncate(WG_X - CTRL_X - 1, overflow="ellipsis", pad=True)
         row.append_text(ctrl_cell)
         row.append(" ")
@@ -379,7 +381,7 @@ class AgentTeamGraph(ScrollView):
         shared_model: str,
         watchdog_reviews: int,
     ) -> TeamPlacedCard:
-        """Build a 4-row `coordinator` or `watchdog` card in Zone 0."""
+        """Build the Coordinator or Watchdog card with a model row when needed."""
         eff_state = effective_member_state(member.state, live=live, completed=completed)
         working = live and eff_state in ("running", "queued")
         color = (
@@ -393,8 +395,8 @@ class AgentTeamGraph(ScrollView):
         )
         muted = eff_state in ("paused", "sleeping") and not working
         group_badge = self.localize_group_badge(member.workgroup)
-        member_model = format_member_model(member)
-        right_tag = member_model if (member_model and member_model != shared_model) else ""
+        model_rows = member_model_rows(member, shared_model, width)
+        height = TEAM_CARD_HEIGHT + len(model_rows)
 
         name_line = padded_box_line(
             Text(member.agent, style="dim" if muted else "bold", no_wrap=True),
@@ -418,22 +420,20 @@ class AgentTeamGraph(ScrollView):
                 Text(f"{glyph} {status_text}", style=status_style, no_wrap=True),
                 width=width,
             )
-            return [name_line, s_row]
+            return [name_line, s_row, *model_rows]
 
         baked = bake_comet_box(
             width=width,
-            height=TEAM_CARD_HEIGHT,
+            height=height,
             color=color,
             selected=False,
             muted=muted,
             working=working,
             interior_builder=build_interior,
             header_left=group_badge,
-            header_right=right_tag,
-            header_right_style="dim",
         )
         return TeamPlacedCard(
-            x=x, y=y, width=width, height=TEAM_CARD_HEIGHT, working=working, baked=baked
+            x=x, y=y, width=width, height=height, working=working, baked=baked
         )
 
     def build_workgroup_card(
@@ -448,8 +448,9 @@ class AgentTeamGraph(ScrollView):
         live: bool,
         completed: bool,
         queued_ids: tuple[str, ...],
+        shared_model: str,
     ) -> tuple[TeamPlacedCard, str | None]:
-        """Build a unified 4-row `workgroup-k` card pairing `explorer-k` and `checker-k`."""
+        """Build the paired Explorer and Checker card with each member's own model row."""
         ex_state = (
             effective_member_state(explorer.state, live=live, completed=completed)
             if explorer is not None
@@ -503,6 +504,9 @@ class AgentTeamGraph(ScrollView):
         )
         ex_name = explorer.agent if explorer is not None else "explorer"
         ck_name = checker.agent if checker is not None else "checker"
+        ex_model_rows = member_model_rows(explorer, shared_model, width)
+        ck_model_rows = member_model_rows(checker, shared_model, width)
+        height = TEAM_CARD_HEIGHT + len(ex_model_rows) + len(ck_model_rows)
 
         def build_interior(spinner: str | None) -> list[Text]:
             ex_glyph = spinner if (spinner is not None and ex_working) else ("✕" if ex_state == "failed" else "○")
@@ -525,11 +529,11 @@ class AgentTeamGraph(ScrollView):
                 muted=muted or not ck_working,
                 width=width,
             )
-            return [r1, r2]
+            return [r1, *ex_model_rows, r2, *ck_model_rows]
 
         baked = bake_comet_box(
             width=width,
-            height=TEAM_CARD_HEIGHT,
+            height=height,
             color=color,
             selected=False,
             muted=muted,
@@ -541,7 +545,7 @@ class AgentTeamGraph(ScrollView):
         )
         return (
             TeamPlacedCard(
-                x=x, y=y, width=width, height=TEAM_CARD_HEIGHT, working=working, baked=baked
+                x=x, y=y, width=width, height=height, working=working, baked=baked
             ),
             item_id if awaiting_exp else None,
         )
@@ -557,7 +561,7 @@ class AgentTeamGraph(ScrollView):
         completed: bool,
         shared_model: str,
     ) -> TeamPlacedCard:
-        """Build a 4-row `experimenter-m` card in Zone 2 showing GPU lease and active `#ID` run."""
+        """Build an Experimenter card showing its model, compute leases, and active runs."""
         eff_state = effective_member_state(member.state, live=live, completed=completed)
         active_ids = member.item_ids or ((member.item_id,) if member.item_id is not None else ())
         turn_active = live and eff_state in ("running", "queued")
@@ -576,10 +580,8 @@ class AgentTeamGraph(ScrollView):
         group_badge = self.localize_group_badge(member.workgroup)
         item_badge = " ".join(f"#{eid}" for eid in active_ids)
         units_str = ", ".join(member.leased_units)
-        if not units_str:
-            m_model = format_member_model(member)
-            if m_model and m_model != shared_model:
-                units_str = m_model
+        model_rows = member_model_rows(member, shared_model, width)
+        height = TEAM_CARD_HEIGHT + len(model_rows)
 
         top_line = format_left_right_box_line(
             left=Text(member.agent, style="dim" if muted else "bold", no_wrap=True),
@@ -600,11 +602,11 @@ class AgentTeamGraph(ScrollView):
                 Text(f"{glyph} {status_text}", style=status_style, no_wrap=True),
                 width=width,
             )
-            return [top_line, s_row]
+            return [top_line, s_row, *model_rows]
 
         baked = bake_comet_box(
             width=width,
-            height=TEAM_CARD_HEIGHT,
+            height=height,
             color=color,
             selected=False,
             muted=muted,
@@ -615,7 +617,7 @@ class AgentTeamGraph(ScrollView):
             header_right_style=f"bold {COLOR_SKY}",
         )
         return TeamPlacedCard(
-            x=x, y=y, width=width, height=TEAM_CARD_HEIGHT, working=working, baked=baked
+            x=x, y=y, width=width, height=height, working=working, baked=baked
         )
 
     def paint_pending_slots_box(self, x: int, y: int, width: int, count: int) -> None:
@@ -1080,9 +1082,19 @@ def effective_member_state(raw_state: str, *, live: bool, completed: bool) -> st
 
 
 def resolve_uniform_model_tag(members: Sequence[AgentMemberSnapshot]) -> str:
-    """Return `model · effort` when all configured members share one setting, else `""`."""
-    tags = {tag for m in members if (tag := format_member_model(m))}
+    """Return a common model tag only when all members share the same displayed setting."""
+    tags = {format_member_model(member) for member in members}
     return next(iter(tags)) if len(tags) == 1 else ""
+
+
+def member_model_rows(
+    member: AgentMemberSnapshot | None, shared_model: str, width: int
+) -> list[Text]:
+    """Provide the member's model row when the zone header does not display it."""
+    tag = format_member_model(member) if member is not None else ""
+    if tag and tag != shared_model:
+        return [padded_box_line(Text(f"  {tag}", style="dim"), width=width)]
+    return []
 
 
 def format_member_model(member: AgentMemberSnapshot) -> str:

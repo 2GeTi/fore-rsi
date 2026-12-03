@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -91,6 +91,8 @@ class AgentRuntime(ABC):
         self.workflow_directory = workflow_directory
         self.terminal_id: str | None = None
         self.agent_config = agent_config
+        self.live_model_selection: tuple[str, str | None] | None = None
+        self.on_model_selection_changed: Callable[[], None] | None = None
         self.tool_mcp_host = tool_mcp_host
         self.tools = tuple(tools)
         self.tool_mcp = create_tool_mcp(self.tools)
@@ -486,6 +488,21 @@ class AgentRuntime(ABC):
     def native_session_id(self) -> str | None:
         """Return this member's native CLI conversation, thread, or session identifier if bound."""
         return None
+
+    def model_selection(self) -> tuple[str | None, str | None]:
+        """Return the native pane's reported model and effort, falling back to launch settings."""
+        return self.live_model_selection or (self.agent_config.model, self.agent_config.effort)
+
+    def record_model_selection(self, model: object, effort: object = None) -> None:
+        """Publish a changed native selection without modifying the scheduler's allocation."""
+        if not isinstance(model, str) or not model.strip():
+            return
+        reported_effort = effort.strip() if isinstance(effort, str) else ""
+        selection = (model.strip(), reported_effort or None)
+        if selection != self.live_model_selection:
+            self.live_model_selection = selection
+            if self.on_model_selection_changed is not None:
+                self.on_model_selection_changed()
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return resolved on-disk transcript files owned by this member, or `()` if unavailable.

@@ -60,11 +60,13 @@ class CodexAppServer:
         *,
         on_activity: Callable[[bool], None] | None = None,
         on_prompt_accepted: Callable[[], None] | None = None,
+        on_model_selection: Callable[[object, object], None] | None = None,
     ) -> None:
         """Allocate a fresh capability token and empty RPC/turn tracking tables."""
         self.codex_home: Path
         self.on_activity = on_activity
         self.on_prompt_accepted = on_prompt_accepted
+        self.on_model_selection = on_model_selection
         self.token = token_urlsafe(32)
         self.url: str | None = None
         self.process: asyncio.subprocess.Process | None = None
@@ -225,6 +227,8 @@ class CodexAppServer:
         allocated_id = result["thread"]["id"]
         if bind_active:
             self.thread_id = allocated_id
+            if self.on_model_selection is not None:
+                self.on_model_selection(result.get("model"), result.get("reasoningEffort"))
         sqlite_home = (
             native.get("sqlite_home") or os.environ.get("CODEX_SQLITE_HOME") or self.codex_home
         )
@@ -426,6 +430,11 @@ class CodexAppServer:
             `turn/completed`                --> pop matching `pending_inputs`, latch error if failed, notify `settled`
         """
         if parameters.get("threadId") != self.thread_id:
+            return
+        if method == "thread/settings/updated":
+            settings = parameters.get("threadSettings")
+            if self.on_model_selection is not None and isinstance(settings, dict):
+                self.on_model_selection(settings.get("model"), settings.get("effort"))
             return
         if method == "item/started":
             item = parameters["item"]

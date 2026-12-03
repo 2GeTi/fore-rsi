@@ -334,7 +334,7 @@ class BaseWorkflow(ABC):
                 if node_filter is not None and node_filter not in active_nodes:
                     continue
                 runtime = agent.agent_runtime
-                cfg = runtime.agent_config
+                model, _ = runtime.model_selection()
                 files = runtime.conversation_files()
                 entry: dict[str, object] = {
                     "member": f"{wg.workgroup_name}/{agent.agent_name}",
@@ -342,7 +342,7 @@ class BaseWorkflow(ABC):
                     "agent": agent.agent_name,
                     "role": agent.role_name,
                     "harness": runtime.harness_name,
-                    "model": cfg.model,
+                    "model": model,
                     "state": agent.state.value,
                     "active_step": agent.active_step_name,
                     "active_node_ids": active_nodes,
@@ -363,7 +363,7 @@ class BaseWorkflow(ABC):
         for wg in self.workgroups.values():
             for agent in wg.agents.values():
                 runtime = agent.agent_runtime
-                cfg = runtime.agent_config
+                model, effort = runtime.model_selection()
                 state_val = (
                     "paused"
                     if (paused_all and agent.state.value != "failed")
@@ -377,8 +377,8 @@ class BaseWorkflow(ABC):
                         "harness": runtime.harness_name,
                         "state": state_val,
                         "step": None if paused_all else agent.active_step_name,
-                        "model": cfg.model,
-                        "effort": cfg.effort,
+                        "model": model,
+                        "effort": effort,
                         "native_session_id": runtime.native_session_id(),
                     }
                 )

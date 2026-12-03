@@ -235,6 +235,7 @@ class CodexAgentRuntime(AgentRuntime):
         server = self.app_server = CodexAppServer(
             on_activity=lambda assistant: self.record_stream_activity(assistant_output=assistant),
             on_prompt_accepted=self.mark_prompt_accepted,
+            on_model_selection=self.record_model_selection,
         )
         settings = [
             *self.NON_INTERACTIVE_SETTINGS,
