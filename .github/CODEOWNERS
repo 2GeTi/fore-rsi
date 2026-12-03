@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#
+# Requests pull-request reviews from maintainers automatically so GitHub sends
+# native review-request notifications without requiring personal Watch settings.
+
+* @shiweijiezero @YehongXu1 @MaHaoLun @lightandfuture

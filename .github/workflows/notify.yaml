@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#
+# Assigns maintainers listed in .github/CODEOWNERS to newly opened issues so
+# GitHub sends native assignment notifications even when opened by external users.
+
+name: Issue notifications
+
+on:
+  issues:
+    types:
+      - opened
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  assign-maintainers:
+    name: Assign maintainers
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Assign maintainers from CODEOWNERS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.sha }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import subprocess
+
+          repo = os.environ["REPO"]
+          ref = os.environ["REF"]
+          issue_number = os.environ["ISSUE_NUMBER"]
+          issue_author = os.environ["ISSUE_AUTHOR"].lower()
+
+          raw = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/contents/.github/CODEOWNERS?ref={ref}"],
+              text=True,
+          )
+          codeowners = base64.b64decode(json.loads(raw)["content"]).decode("utf-8")
+
+          maintainers: list[str] = []
+          seen: set[str] = set()
+          for line in codeowners.splitlines():
+              stripped = line.split("#", 1)[0].strip()
+              if not stripped:
+                  continue
+              for token in stripped.split()[1:]:
+                  if not token.startswith("@") or "/" in token:
+                      continue
+                  handle = token[1:]
+                  key = handle.lower()
+                  if handle and key != issue_author and key not in seen:
+                      seen.add(key)
+                      maintainers.append(handle)
+
+          if not maintainers:
+              raise SystemExit(0)
+
+          subprocess.run(
+              [
+                  "gh",
+                  "api",
+                  f"repos/{repo}/issues/{issue_number}/assignees",
+                  "-X",
+                  "POST",
+                  "--input",
+                  "-",
+              ],
+              input=json.dumps({"assignees": maintainers[:10]}),
+              text=True,
+              check=True,
+          )
+          PY
