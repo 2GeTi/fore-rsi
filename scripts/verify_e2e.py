@@ -2431,6 +2431,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         zoom_in = app.query_one("#graph-zoom-in", Button)
         zoom_reset = app.query_one("#graph-zoom-reset", Button)
         await pilot.click(zoom_out)
+        await pilot.pause()
+        if str(zoom_reset.label) != "75%" or "(+25%)" not in str(graph.canvas_surface.render()):
+            raise AssertionError("Expected 75% zoom to preserve fitted headline metric percentages.")
         await pilot.press("minus")
         await pilot.pause()
         if (
@@ -2441,6 +2444,29 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "►" not in str(graph.canvas_surface.render())
         ):
             raise AssertionError("Expected a compact lineage graph with links at the lower zoom limit.")
+
+        from fore_rsi.agent_runtimes.codex.app_server import CodexAppServer
+
+        codex_srv = CodexAppServer()
+        codex_srv.thread_id = "th-1"
+        codex_srv.pending_inputs["c-1"] = "turn-wf"
+        mcp_req = {
+            "threadId": "th-1",
+            "serverName": "fore_rsi",
+            "_meta": {"codex_approval_kind": "mcp_tool_call"},
+        }
+        if (
+            codex_srv.unattended_reply("mcpServer/elicitation/request", {**mcp_req, "turnId": "turn-wf"})
+            != {"action": "accept", "content": {}, "_meta": None}
+            or codex_srv.unattended_reply("mcpServer/elicitation/request", {**mcp_req, "turnId": "turn-manual"})
+            is not None
+            or codex_srv.unattended_reply(
+                "mcpServer/elicitation/request",
+                {"threadId": "th-1", "turnId": "turn-wf", "serverName": "other"},
+            )
+            != {"action": "decline", "content": None, "_meta": None}
+        ):
+            raise AssertionError("Unexpected `CodexAppServer.unattended_reply` MCP approval routing.")
 
         await pilot.click(zoom_reset)
         await pilot.press("plus", "equals_sign")

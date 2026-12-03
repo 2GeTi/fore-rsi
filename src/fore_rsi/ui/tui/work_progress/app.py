@@ -360,9 +360,14 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             with Horizontal(id="panel-divider"):
                 yield ProgressDivider()
                 with Horizontal(id="graph-zoom"):
-                    yield Button("−", id="graph-zoom-out", action="app.zoom_graph(-1)")
-                    yield Button("100%", id="graph-zoom-reset", action="app.zoom_graph(0)")
-                    yield Button("+", id="graph-zoom-in", action="app.zoom_graph(1)")
+                    for btn_label, btn_id, btn_action in (
+                        ("−", "graph-zoom-out", "app.zoom_graph(-1)"),
+                        ("100%", "graph-zoom-reset", "app.zoom_graph(0)"),
+                        ("+", "graph-zoom-in", "app.zoom_graph(1)"),
+                    ):
+                        zoom_btn = Button(btn_label, id=btn_id, action=btn_action)
+                        zoom_btn.can_focus = False
+                        yield zoom_btn
                 toggle_btn = Button("─▼─", id="toggle-details")
                 toggle_btn.can_focus = False
                 yield toggle_btn

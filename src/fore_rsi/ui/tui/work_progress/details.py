@@ -1360,7 +1360,8 @@ class ProgressDetails(Vertical):
         heading, _, body = source.partition("\n")
         prefix = re.match(r"#{1,6}[ \t]+", heading)
         if prefix and HTML_COMMENT_RE.sub("", heading[prefix.end():]).strip() == title:
-            return self.cached_markdown(body.rstrip())
+            stripped_body = body.strip()
+            return self.cached_markdown(stripped_body) if stripped_body else Text(fallback, style="dim")
         return cached[3]
 
     # ------------------------------------------------------------------

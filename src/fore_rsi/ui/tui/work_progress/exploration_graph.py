@@ -273,7 +273,7 @@ class ExplorationGraph(ScrollView):
         card_height = max(4, round(CARD_HEIGHT * scale))
         watchdog_height = max(4, round(WATCHDOG_CARD_HEIGHT * scale))
         row_gap = max(1, round(ROW_GAP * scale))
-        body_row_limit = None if scale >= 1 else card_height - 4
+        body_row_limit = None if scale >= 1 else (1 if self.zoom_percent >= 75 else 0)
         by_id = {item.exploration_id: item for item in items}
         statuses: dict[str, DisplayStatus] = {
             key: self.app.display_status(item) for key, item in by_id.items()
@@ -879,6 +879,7 @@ class ExplorationGraph(ScrollView):
         multi_condition = self.has_multiple_conditions(item)
         language = self.app.language
         is_baseline = item.exploration_id == BASELINE_ID
+        inner_width = max(12, self.box_width - 4)
 
         if valid_measured:
             chosen = select_card_measurements(
@@ -901,6 +902,7 @@ class ExplorationGraph(ScrollView):
                         gain,
                         multi_condition=multi_condition,
                         language=language,
+                        inner_width=inner_width,
                     )
                     rows.append((text, style))
                 else:
@@ -911,6 +913,7 @@ class ExplorationGraph(ScrollView):
                                 total_count=1,
                                 multi_condition=multi_condition,
                                 language=language,
+                                inner_width=inner_width,
                             ),
                             COLOR_SKY,
                         )
@@ -932,6 +935,7 @@ class ExplorationGraph(ScrollView):
                         ref_label=ref_label,
                         multi_condition=multi_condition,
                         language=language,
+                        inner_width=inner_width,
                     ),
                     COLOR_SKY,
                 )
@@ -1443,10 +1447,10 @@ def format_metric_tag(
     return full_tag, short_metric
 
 
-def fit_card_candidates(candidates: Sequence[str]) -> str:
-    """Return the first candidate fitting within `INNER_WIDTH` cells without mid-unit truncation."""
+def fit_card_candidates(candidates: Sequence[str], *, inner_width: int = INNER_WIDTH) -> str:
+    """Return the first candidate fitting within `inner_width` cells without mid-unit truncation."""
     for candidate in candidates:
-        if Text(candidate, no_wrap=True).cell_len <= INNER_WIDTH:
+        if Text(candidate, no_wrap=True).cell_len <= inner_width:
             return candidate
     return candidates[-1]
 
@@ -1457,6 +1461,7 @@ def format_scored_metric_row(
     *,
     multi_condition: bool,
     language: UiLanguage,
+    inner_width: int = INNER_WIDTH,
 ) -> tuple[str, str]:
     """Build `<cond> <metric> <value unit> (<change>)` with value first and parenthesized change."""
     if gain > 0.05:
@@ -1486,7 +1491,8 @@ def format_scored_metric_row(
             f"{full_tag} {val_compact} {change}",
             f"{full_tag} {val_compact}{change}",
             f"{full_tag} {change}",
-        )
+        ),
+        inner_width=inner_width,
     )
     return text, style
 
@@ -1497,8 +1503,9 @@ def format_unscored_card_footer(
     total_count: int,
     multi_condition: bool,
     language: UiLanguage,
+    inner_width: int = INNER_WIDTH,
 ) -> str:
-    """Build a baseline or unscored valid footer (`C=16 输出吞吐 64.8 tok/s · 12项`) within `INNER_WIDTH`."""
+    """Build a baseline or unscored valid footer (`C=16 输出吞吐 64.8 tok/s · 12项`) within `inner_width`."""
     full_tag, short_metric = format_metric_tag(
         measurement, multi_condition=multi_condition, language=language
     )
@@ -1510,7 +1517,8 @@ def format_unscored_card_footer(
                 f"{full_tag} {val_full}",
                 f"{full_tag} {val_compact}",
                 f"{short_metric} {val_compact}",
-            )
+            ),
+            inner_width=inner_width,
         )
     more = f"· {total_count}项" if language == "zh" else f"(+{total_count - 1})"
     return fit_card_candidates(
@@ -1519,7 +1527,8 @@ def format_unscored_card_footer(
             f"{full_tag} {val_compact} {more}",
             f"{short_metric} {val_compact} {more}",
             f"{full_tag} {val_compact}",
-        )
+        ),
+        inner_width=inner_width,
     )
 
 
@@ -1529,8 +1538,9 @@ def format_reference_card_footer(
     ref_label: str,
     multi_condition: bool,
     language: UiLanguage,
+    inner_width: int = INNER_WIDTH,
 ) -> str:
-    """Build a reference-only footer (`C=16 输出吞吐 75.6 tok/s (参考)`) within `INNER_WIDTH`."""
+    """Build a reference-only footer (`C=16 输出吞吐 75.6 tok/s (参考)`) within `inner_width`."""
     full_tag, short_metric = format_metric_tag(
         measurement, multi_condition=multi_condition, language=language
     )
@@ -1542,7 +1552,8 @@ def format_reference_card_footer(
             f"{full_tag} {val_compact} {ref_label}",
             f"{short_metric} {val_compact} {ref_label}",
             f"{full_tag} {ref_label}",
-        )
+        ),
+        inner_width=inner_width,
     )
 
 
