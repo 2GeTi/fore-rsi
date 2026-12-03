@@ -6,6 +6,7 @@
 import asyncio
 import json
 import os
+import platform
 from collections.abc import Sequence
 from itertools import groupby
 from operator import itemgetter
@@ -52,8 +53,8 @@ class CodexAgentRuntime(AgentRuntime):
             +-- fork_source    --> fork_from(seed) --> open_conversation(seed_id=...)
             open_conversation:
                 --> launch `CodexAppServer` with `-c mcp_servers.fore_rsi.*` and developer instructions
-                --> server.open_member() --> register thread in SQLite index & set thread name
-                    (materializes rollout file)
+                --> server.open_member() --> register thread in SQLite index
+                --> name thread & persist empty history
             --> attach TUI pane (`codex --remote ... resume <thread_id>`)
         send_message(mode) --> register_input(client_id) --> `thread/queue/add` or `turn/start`
         wait_for_settle()  --> wait until `CodexAppServer` clears all `pending_inputs`
@@ -104,8 +105,10 @@ class CodexAgentRuntime(AgentRuntime):
 
         Called by `sessions.host`, `start_app_server()`, and `remove_workflow_storage()`.
         """
+        if executable := cls.find_executable():
+            return executable
         return await get_or_install_cli(
-            cls.harness_name,
+            "codex.exe" if os.name == "nt" else cls.harness_name,
             cls.default_bin_directory() / ("codex.exe" if os.name == "nt" else "codex"),
             (
                 "https://chatgpt.com/codex/install.ps1"
@@ -118,10 +121,7 @@ class CodexAgentRuntime(AgentRuntime):
     @classmethod
     async def can_open_standby(cls, *, model: str | None = None) -> bool:
         """Return non-interactively whether `codex` is installed and authenticated."""
-        executable = find_installed_cli(
-            cls.harness_name,
-            cls.default_bin_directory() / ("codex.exe" if os.name == "nt" else "codex"),
-        )
+        executable = cls.find_executable()
         if executable is None:
             return False
         try:
@@ -143,6 +143,33 @@ class CodexAgentRuntime(AgentRuntime):
                 / "bin"
             )
         return Path.home() / ".local" / "bin"
+
+    @classmethod
+    def find_executable(cls) -> Path | None:
+        """Resolve the native CLI for startup, standby checks, and native-thread cleanup.
+
+        Windows npm shims invoke cmd.exe, whose command-line limit truncates role prompts.
+        Prefer the selected npm package's bundled executable, then a native PATH/user install.
+        """
+        installed = cls.default_bin_directory() / ("codex.exe" if os.name == "nt" else "codex")
+        executable = find_installed_cli(cls.harness_name, installed)
+        if executable is None or os.name != "nt" or executable.suffix.lower() == ".exe":
+            return executable
+        architecture = "arm64" if platform.machine().lower() in {"arm64", "aarch64"} else "x64"
+        triple = "aarch64" if architecture == "arm64" else "x86_64"
+        npm_modules = executable.parent / "node_modules"
+        package = npm_modules / "@openai" / "codex"
+        for root in (package / "node_modules", npm_modules):
+            native = (
+                root / "@openai" / f"codex-win32-{architecture}" / "vendor"
+                / f"{triple}-pc-windows-msvc" / "bin" / "codex.exe"
+            )
+            if native.is_file():
+                return native
+        legacy = package / "vendor" / f"{triple}-pc-windows-msvc" / "codex" / "codex.exe"
+        if legacy.is_file():
+            return legacy
+        return find_installed_cli("codex.exe", installed)
 
     @classmethod
     async def ensure_authenticated(cls, executable: Path, *, model: str | None = None) -> None:
@@ -231,10 +258,7 @@ class CodexAgentRuntime(AgentRuntime):
             except Exception:
                 await server.request("thread/delete", {"threadId": snapshot_thread.id})
                 raise
-            await server.request(
-                "thread/name/set",
-                {"threadId": snapshot_thread.id, "name": f"{self.session_display_name}/snapshot"},
-            )
+            await server.prepare_thread(snapshot_thread, f"{self.session_display_name}/snapshot")
 
         task = asyncio.create_task(allocate_snapshot())
         try:
@@ -405,10 +429,7 @@ class CodexAgentRuntime(AgentRuntime):
             ).fetchall()
         if not records:
             return
-        executable = find_installed_cli(
-            cls.harness_name,
-            cls.default_bin_directory() / ("codex.exe" if os.name == "nt" else "codex"),
-        )
+        executable = cls.find_executable()
         if executable is None:
             with open_thread_index() as index:
                 index.execute(
@@ -447,11 +468,13 @@ class CodexAgentRuntime(AgentRuntime):
         existing: str | None,
         seed_id: str | None,
     ) -> None:
-        """Open the native thread, persist its ownership binding, and set its display name.
+        """Open and register the native thread, then persist it before attaching the TUI pane.
 
-        Setting the thread name via `thread/name/set` forces Codex to materialize an empty rollout
-        file immediately, which `codex --remote ... resume <thread_id>` requires on attach before
-        any user turn has been submitted.
+        Called under the startup cancellation shield by `open_conversation`. Registration precedes
+        history persistence so cleanup retains ownership if preparing an empty thread fails.
+
+        Binding flow:
+            open thread --> register ownership --> name and persist history --> attach-ready
         """
         thread = await server.open_member(
             thread_id=existing,
@@ -468,9 +491,7 @@ class CodexAgentRuntime(AgentRuntime):
         else:
             write_private_text(self.get_agent_file_path(".id"), f"{thread.id}\n")
         self.thread = thread
-        await server.request(
-            "thread/name/set", {"threadId": thread.id, "name": self.session_display_name}
-        )
+        await server.prepare_thread(thread, self.session_display_name)
 
     def tool_mcp_args(self) -> list[str]:
         """Build `-c mcp_servers.fore_rsi.*` overrides without modifying the user's `config.toml`."""
