@@ -32,6 +32,7 @@ from .tools import (
     submit_exploration_check,
     submit_finish_check,
     submit_progress_check,
+    submit_reference_check,
 )
 
 if TYPE_CHECKING:
@@ -71,17 +72,18 @@ class CheckerAgent(BaseAgent):
         self.finish_check: FinishCheck | None = None
         self.exploration_check: ExplorationCheck | None = None
         self.progress_check: ProgressCheck | None = None
+        self.reference_check: tuple[bool, str] | None = None
         self.current_review: tuple[TaskRevision, str] | None = None
         self.pending_task_stop: tuple[TaskRevision, TaskStopConfirmation] | None = None
-        tools = [
-            register_agent_tool(tool, checker=self)
-            for tool in (
-                submit_direction_check,
-                submit_exploration_check,
-                submit_progress_check,
-                submit_finish_check,
-            )
+        role_tools: list[AgentTool] = [
+            submit_direction_check,
+            submit_exploration_check,
+            submit_progress_check,
+            submit_finish_check,
         ]
+        if workflow.reference_sessions:
+            role_tools.append(submit_reference_check)
+        tools = [register_agent_tool(tool, checker=self) for tool in role_tools]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts([
             workflow.render_role_prompt("common/system.j2"),
@@ -154,6 +156,37 @@ class CheckerAgent(BaseAgent):
             "check_finish", submit_finish_check, exploration_item_id, reason=reason, attempts_left=attempts_left,
         )
         return self.finish_check if submitted else None
+
+    async def review_reference_adoption(
+        self, plan_summary: str,
+    ) -> tuple[bool, str] | None:
+        """Audit a staged `--reference` node/knowledge adoption plan against the active task.
+
+        Called by `ExplorationSubflow.initialize_empty_pool` before materializing imported nodes.
+        """
+        revision = self.workflow.task.current_task
+        assert revision is not None
+        tool_name = submit_reference_check.__name__
+        prompt = merge_prompts([
+            self.workflow.render_role_prompt("common/user.j2"),
+            f"Current task: {revision.revision_file_path.resolve()}",
+            self.workflow.render_role_prompt(
+                "checker/check_reference_adoption.j2",
+                {
+                    "plan_summary": plan_summary,
+                    "tool": tool_name,
+                },
+            ),
+        ])
+        self.reference_check = None
+        submitted = await self.request_submission(
+            prompt,
+            ExpectedToolCalls(step="check_reference_adoption", tools=frozenset({tool_name})),
+            retry_prompt=(
+                f"Continue the same review and submit your decision with `{tool_name}(approved=..., reason=...)`."
+            ),
+        )
+        return self.reference_check if submitted else None
 
     # ------------------------------------------------------------------
     # Whole-task stop staging and shared review turn runner

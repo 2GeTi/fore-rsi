@@ -142,7 +142,7 @@ fore-rsi delete --session sglang-throughput
 | --- | --- | --- |
 | `--workflow NAME \| MODULE:CLASS` | `default` | Built-in workflow name (`default` or `inference`), installed `fore_rsi.workflows` entry-point plugin, or Python `module:ClassName` import target resolved from the working directory or project root |
 | `--task PATH` | None | Markdown task file resolved relative to the current working directory and sent automatically to the entry agent at startup |
-| `--reference SESSION [SESSION ...]` | None | One or more existing prior session names exposed read-only (`report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, `shared/`) so the new team can inspect and select effective ideas, code changes, and evaluation setups without mutating earlier sessions. Accepts space-separated names (`--reference s1 s2`) or repeated `--reference` flags |
+| `--reference SESSION [SESSION ...]` | None | One or more existing prior session names exposed read-only (`report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, `shared/`) so the new team can selectively adopt compatible `mature` frontier nodes and `knowledge_base/` entries as its starting point or inspect code and findings without mutating earlier sessions. Accepts space-separated names (`--reference s1 s2`) or repeated `--reference` flags |
 | `--harness {pi,codex,claude,agy}` | `pi` | Default native agent CLI runtime for the entry agent and roles without an explicit `harness` allocation (`antigravity` is also accepted as an alias) |
 | `--model STR` | Backend default | Model identifier passed to the entry agent (such as the Coordinator in `default`) |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | Backend default | Reasoning effort level passed to the entry agent |

@@ -182,3 +182,23 @@ async def submit_finish_check(
         attempts_used=checker.step_tool_calls.attempt_number,
     )
     return {"submitted": True}
+
+
+async def submit_reference_check(
+    approved: bool,
+    reason: RequiredText,
+    *,
+    checker: "CheckerAgent",
+) -> dict[str, bool]:
+    """Approve or reject the Explorer's `--reference` node/knowledge adoption plan.
+
+    Approve only when every proposed pool node (`#0` and selected `mature` frontier branches) was
+    measured under task constraints, hardware limits, and evaluation protocols strictly compatible
+    with the current task, and the selected nodes form a concise starting frontier. Reject with a
+    concrete actionable reason if constraints changed or if the node selection needs adjustment.
+    """
+    checker.require_tool_submission(submit_reference_check.__name__)
+    if (stop_reason := checker.workflow.task.stop_reason) is not None:
+        raise ToolError(stop_reason)
+    checker.reference_check = approved, reason
+    return {"submitted": True}

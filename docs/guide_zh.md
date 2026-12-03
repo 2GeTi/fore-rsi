@@ -144,7 +144,7 @@ fore-rsi --session sglang-round2 \
   --task tasks/inference-optimization/sglang-throughput_zh.md
 ```
 
-ForeRSI 会把每个被引用会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/` 目录以只读方式暴露给新团队，同时完全不改动原会话。新会话保持独立的探索池与清爽上下文，团队可自主查阅参考并直接拷贝、打补丁或适配其中已验证的代码、评测脚本、消息空间文档与 `knowledge_base/` 条目继续推进。
+ForeRSI 会把每个被引用会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/` 目录以只读方式暴露给新团队，同时完全不改动原会话。开局阶段，`workgroup-1` 的 `Explorer` 与 `Checker` 会核对历史会话与当前任务的约束及评测协议是否一致：若完全兼容，可直接精选其中的 `#0` 基线与核心 `mature` 前沿节点（克隆独立代码工作树、自动投影父节点谱系，并按需导入 `knowledge_base/` 条目）迁入新探索池作为起点，免去重跑基线与成熟分支的开销；若约束或评测口径已变，则新建 `#0` 基线，同时保留原会话全部资料供团队只读查阅、移植代码与复用经验。
 
 ### 由外部操作员手动执行实验
 

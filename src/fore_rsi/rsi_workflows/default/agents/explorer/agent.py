@@ -27,9 +27,11 @@ from .tools import (
     submit_exploration_item,
     submit_exploration_update,
     submit_next_action,
+    submit_reference_adoption,
 )
 
 if TYPE_CHECKING:
+    from ...reference_adoption import ReferenceAdoptionPlan
     from ...workflow import DefaultWorkflow
 
 
@@ -62,12 +64,15 @@ class ExplorerAgent(BaseAgent):
         self.submission_path: Path | None = None
         self.submitted_parent_entries: dict[str, str] = {}
         self.next_action: tuple[NextAction, str, bool] | None = None
-        tools = (
+        self.staged_reference_adoption: ReferenceAdoptionPlan | None = None
+        tools: list[AgentTool] = [
             submit_exploration_item,
             report_no_viable_direction,
             submit_exploration_update,
             submit_next_action,
-        )
+        ]
+        if workflow.reference_sessions:
+            tools.append(submit_reference_adoption)
         super().__init__(
             agent_name,
             workgroup,
@@ -118,13 +123,28 @@ class ExplorerAgent(BaseAgent):
         )
         await self.run_unstructured_turn(prompt, step="study_framework")
 
-    async def prepare_baseline(self) -> None:
-        """Prepare the shared baseline checkout and register item `#0`.
+    async def prepare_baseline(
+        self,
+        *,
+        allow_reference_adoption: bool = True,
+        feedback: str | None = None,
+    ) -> None:
+        """Prepare the starting `#0` checkout or stage compatible `--reference` nodes for review.
 
-        Called once on the seed Explorer by `ExplorationSubflow.initialize_explorers`.
+        Called on the seed Explorer by `ExplorationSubflow.initialize_empty_pool`.
         """
         self.workspaces_directory.mkdir(parents=True, exist_ok=True)
-        if not await self.request_step("prepare_baseline", submit_exploration_item):
+        self.staged_reference_adoption = None
+        can_adopt = allow_reference_adoption and bool(self.workflow.reference_sessions)
+        alternatives = (submit_reference_adoption,) if can_adopt else ()
+        if not await self.request_step(
+            "prepare_baseline",
+            submit_exploration_item,
+            *alternatives,
+            can_adopt_references=can_adopt,
+            adoption_tool=submit_reference_adoption.__name__,
+            feedback=feedback,
+        ):
             raise RuntimeError(f"{self.agent_name} did not register the baseline.")
 
     async def propose_direction(
@@ -236,14 +256,23 @@ class ExplorerAgent(BaseAgent):
         expected = ExpectedToolCalls(step=step, tools=frozenset(choices), require_all=False)
         self.submission_path = submission_path
         submitted = False
+        if not alternatives:
+            retry_note = f"Write or correct `{submission_path}` for the same step and call `{name}` again."
+        elif step == "select_direction":
+            retry_note = (
+                f"Write or correct `{submission_path}` for the same step and call `{name}` again. "
+                f"If no viable direction remains, call `{choices[1]}` instead."
+            )
+        else:
+            choice_list = ", ".join(f"`{choice}`" for choice in choices)
+            retry_note = (
+                f"Write or correct `{submission_path}` for the chosen option and call one of: {choice_list}."
+            )
         try:
             submitted = await self.request_submission(
                 prompt,
                 expected,
-                retry_prompt=(
-                    f"Write or correct `{submission_path}` for the same step and call `{name}` again."
-                    + (f" If no viable direction remains, call `{choices[1]}` instead." if alternatives else "")
-                ),
+                retry_prompt=retry_note,
             )
             return submitted
         finally:

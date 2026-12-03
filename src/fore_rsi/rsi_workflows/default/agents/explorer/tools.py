@@ -34,6 +34,11 @@ from fore_rsi.workflow_runtimes.exploration_pool import (
 )
 from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
 
+from ...reference_adoption import (
+    plan_reference_adoption,
+    read_reference_adoption_draft,
+)
+
 if TYPE_CHECKING:
     from fore_rsi.workflow_runtimes.base_workflow import SharedCache
 
@@ -210,6 +215,34 @@ async def report_no_viable_direction(reason: RequiredText, *, explorer: "Explore
     explorer.reported_no_viable_direction = True
     logger.info("{} found no viable direction: {}", explorer.get_full_name(), reason)
     return {"submitted": True}
+
+
+async def submit_reference_adoption(*, explorer: "ExplorerAgent") -> dict[str, object]:
+    """Read your reference-adoption plan from the assigned file and stage selected mature nodes for Checker review."""
+    explorer.require_tool_submission(submit_reference_adoption.__name__)
+    if explorer.workflow.task.should_stop:
+        raise ToolError("The task has stopped; no reference adoption can be submitted.")
+    if not explorer.workflow.exploration_pool.is_empty():
+        raise ToolError("Reference nodes can only be adopted before baseline #0 is registered.")
+    assert explorer.submission_path is not None
+    try:
+        submission = read_reference_adoption_draft(explorer.submission_path)
+        plan = plan_reference_adoption(submission, workflow=explorer.workflow)
+    except ValueError as error:
+        raise ToolError(str(error)) from error
+    explorer.staged_reference_adoption = plan
+    return {
+        "staged_nodes": [
+            {
+                "reference_session": node.reference.name,
+                "source_id": node.source_id,
+                "new_id": node.new_id,
+                "projected_parents": node.remapped_parents,
+            }
+            for node in plan.nodes
+        ],
+        "knowledge_sessions": [ref.name for ref in plan.knowledge_sessions],
+    }
 
 
 async def submit_exploration_update(*, explorer: "ExplorerAgent") -> dict[str, str]:

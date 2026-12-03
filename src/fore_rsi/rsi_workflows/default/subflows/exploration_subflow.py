@@ -44,6 +44,10 @@ from ..checkpoint import (
     ExplorationGroupCheckpoint,
     WorkgroupStage,
 )
+from ..reference_adoption import (
+    commit_reference_adoption,
+    format_adoption_plan_for_review,
+)
 
 if TYPE_CHECKING:
     from ..workflow import DefaultWorkflow
@@ -261,7 +265,9 @@ class ExplorationSubflow:
                         return
                 if pool.is_empty():
                     self.resumed_rounds.pop(baseline_group, None)
-                    await explorer.prepare_baseline()
+                    await self.initialize_empty_pool(baseline_group)
+                    if self.workflow.task.should_stop:
+                        return
 
                 baseline_item = pool.get(BASELINE_ID)
                 if baseline_item.status == "exploring" and baseline_item.experiment_result is None:
@@ -331,6 +337,68 @@ class ExplorationSubflow:
         if self.workflow.task.should_stop:
             return
         await self.wait_for_team_quota()
+
+    async def initialize_empty_pool(self, group: Workgroup) -> None:
+        """Populate an empty `ExplorationPool` either via Checker-approved `--reference` adoption or fresh `#0`.
+
+        Initialization flow:
+            `explorer.prepare_baseline(allow_reference_adoption=bool(reference_sessions))`
+                +-- `submit_exploration_item`      --> `#0` registered (`status="exploring"`) --> return
+                +-- `submit_reference_adoption`    --> `checker.review_reference_adoption`
+                        +-- approved & `nodes`     --> `commit_reference_adoption()` (`#0..#K` `mature`)
+                        |                              --> `ensure_fresh_report()` --> return
+                        +-- approved & `nodes==()` --> import `knowledge_sessions` --> prepare fresh `#0`
+                        +-- rejected               --> retry with Checker feedback (up to `max_attempts`,
+                                                       then fall back to fresh `#0`)
+        """
+        explorer = group.member(ExplorerAgent)
+        checker = group.member(CheckerAgent)
+        pool = self.workflow.exploration_pool
+        if not self.workflow.reference_sessions:
+            await explorer.prepare_baseline(allow_reference_adoption=False)
+            return
+
+        feedback: str | None = None
+        limit = self.workflow.config.max_attempts
+        for _ in range(limit):
+            if self.workflow.task.should_stop:
+                return
+            await explorer.prepare_baseline(allow_reference_adoption=True, feedback=feedback)
+            if not pool.is_empty() or self.workflow.task.should_stop:
+                return
+            plan = explorer.staged_reference_adoption
+            assert plan is not None
+            verdict = await checker.review_reference_adoption(
+                format_adoption_plan_for_review(plan)
+            )
+            if verdict is None:
+                raise RuntimeError(
+                    f"{checker.agent_name} did not review the reference adoption plan."
+                )
+            approved, reason = verdict
+            if approved:
+                created_ids = commit_reference_adoption(
+                    plan,
+                    workflow=self.workflow,
+                    workgroup_name=group.workgroup_name,
+                    explorer_name=explorer.agent_name,
+                    checker_name=checker.agent_name,
+                    checker_reason=reason,
+                )
+                if created_ids:
+                    await self.workflow.ensure_fresh_report()
+                    return
+                await explorer.prepare_baseline(allow_reference_adoption=False)
+                return
+            feedback = reason
+
+        logger.warning(
+            "Reference adoption was not approved after {} attempt(s) ({}); falling back to fresh baseline #0.",
+            limit,
+            feedback,
+        )
+        if not self.workflow.task.should_stop and pool.is_empty():
+            await explorer.prepare_baseline(allow_reference_adoption=False, feedback=feedback)
 
     async def review_baseline_setup(
         self,

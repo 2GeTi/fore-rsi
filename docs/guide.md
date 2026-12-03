@@ -144,7 +144,7 @@ fore-rsi --session sglang-round2 \
   --task tasks/inference-optimization/sglang-throughput.md
 ```
 
-ForeRSI exposes each referenced session's `report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, and `shared/` directories read-only to the new team while keeping the original sessions untouched. Agents inspect those references on their own and can directly copy, cherry-pick, or adapt verified code, benchmark scripts, message-space notes, and `knowledge_base/` entries into the new session while leaving behind stale branches and long conversation history.
+ForeRSI exposes each referenced session's `report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, and `shared/` directories read-only to the new team while keeping the original sessions untouched. During baseline initialization, `workgroup-1`'s `Explorer` and `Checker` evaluate whether a referenced session's `mature` `#0` baseline and frontier branches were measured under task constraints and evaluation protocols compatible with the new run: when compatible, they selectively adopt `#0` plus curated `mature` frontier nodes (cloning independent checkouts, projecting parent links onto selected ancestors, and importing applicable `knowledge_base/` entries) directly into the new pool without re-running baseline benchmarks; when constraints changed, they establish a fresh `#0` baseline while keeping all referenced files readable for cherry-picking code, harnesses, and findings.
 
 ### Run experiments yourself (external operator mode)
 

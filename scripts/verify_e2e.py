@@ -157,11 +157,58 @@ async def verify_end_to_end(
 
         await verify_outputs_and_tui(session_dir)
 
-        # Verify `--reference` resolves prior session(s) read-only, persists across resume, and enters prompts.
+        # Verify `--reference` resolves prior session(s) read-only, persists across resume,
+        # enters prompts, and selectively adopts mature frontier nodes + knowledge into a new pool.
+        from fore_rsi.reporting.task_report import write_task_report
         from fore_rsi.rsi_workflows import load_workflow_class
+        from fore_rsi.rsi_workflows.default.reference_adoption import (
+            ReferenceAdoptionSubmission,
+            ReferenceNodeSelection,
+            commit_reference_adoption,
+            format_adoption_plan_for_review,
+            plan_reference_adoption,
+        )
+        from fore_rsi.workflow_runtimes.exploration_pool import (
+            ExplorationItem,
+            ExplorationPool,
+        )
+        from fore_rsi.workflow_runtimes.task import TaskSubmission
+
+        cached_repo = cache_dir.resolve() / "repos" / "demo-engine"
+        src_pool = ExplorationPool(session_dir)
+        base_wt = session_dir / "workspaces" / "0-Baseline"
+        leaf_wt = session_dir / "workspaces" / "4-Coalesced Frontier"
+        await asyncio.to_thread(
+            subprocess.run,
+            ["git", "-C", str(cached_repo), "worktree", "add", "-q", "--detach", str(base_wt)],
+            check=True,
+        )
+        await asyncio.to_thread(
+            subprocess.run,
+            ["git", "-C", str(cached_repo), "worktree", "add", "-q", "--detach", str(leaf_wt)],
+            check=True,
+        )
+        write_private_text(leaf_wt / "frontier_opt.py", "SPEEDUP = 2\n")
+        src_pool.update("0", code_workspace_path=str(base_wt))
+        leaf_id = src_pool.add(
+            ExplorationItem(
+                name="Coalesced Frontier",
+                description="Extend #2 with zero-copy frontier fastpath",
+                parent_exploration_ids=["2"],
+                code_workspace_path=str(leaf_wt),
+                experiment_duration_seconds=480,
+                status="mature",
+                adopted_conditions=["agentx-256k-c16"],
+                experiment_result="Verified 1350 tok/s.",
+                experiment_summary="1350 tok/s (+35%)",
+                measurements=src_pool.get("0").measurements[:1],
+            ),
+            task_revision_number=1,
+        )
 
         inference_cls = load_workflow_class("inference")
         ref_session_name = f"{session_name}-v2"
+        ref_session_dir = output_dir / ref_session_name
         ref_runner = WorkflowRunner(
             inference_cls,
             WorkflowConfig(workflow_name="inference", references=(session_name,)),
@@ -186,6 +233,68 @@ async def verify_end_to_end(
             or "freely copying, cherry-picking, or adapting verified code" not in ref_common_prompt
         ):
             raise AssertionError(f"`common/system.j2` did not expose read-only reference paths:\n{ref_common_prompt}")
+
+        ref_wf = ref_runner.workflow
+        ref_task_sub = TaskSubmission.model_validate_json(
+            (session_dir / "runtime" / "task" / "revision_1.json").read_text(encoding="utf-8")
+        )
+        ref_wf.task.publish_task(ref_task_sub)
+        for bad_ids in ([leaf_id], ["0", "3"]):
+            try:
+                plan_reference_adoption(
+                    ReferenceAdoptionSubmission(
+                        nodes=[
+                            ReferenceNodeSelection(session=session_name, exploration_id=eid)
+                            for eid in bad_ids
+                        ],
+                        rationale="invalid selection check",
+                    ),
+                    workflow=ref_wf,
+                )
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"Expected `plan_reference_adoption` to reject {bad_ids!r}.")
+
+        adoption_plan = plan_reference_adoption(
+            ReferenceAdoptionSubmission(
+                nodes=[
+                    ReferenceNodeSelection(session=session_name, exploration_id="0"),
+                    ReferenceNodeSelection(session=session_name, exploration_id=leaf_id),
+                ],
+                knowledge_sessions=[session_name],
+                rationale="Same target model, hardware, and evaluation protocol; adopt #0 and leaf #4.",
+            ),
+            workflow=ref_wf,
+        )
+        plan_text = format_adoption_plan_for_review(adoption_plan)
+        if f"#{leaf_id}` -> `#1`" not in plan_text:
+            raise AssertionError(f"Unexpected adoption review summary:\n{plan_text}")
+        committed = commit_reference_adoption(
+            adoption_plan,
+            workflow=ref_wf,
+            workgroup_name="workgroup-1",
+            explorer_name="explorer-1",
+            checker_name="checker-1",
+            checker_reason="Verified identical evaluation protocol and frontier selection.",
+        )
+        adopted_items = ref_wf.exploration_pool.list()
+        adopted_leaf = ref_wf.exploration_pool.get("1")
+        adopted_leaf_ws = Path(adopted_leaf.code_workspace_path or "")
+        if (
+            committed != ["0", "1"]
+            or len(adopted_items) != 2
+            or adopted_leaf.parent_exploration_ids != ["0"]
+            or adopted_leaf.experiment_duration_seconds is not None
+            or not (adopted_leaf_ws / "frontier_opt.py").is_file()
+            or not ref_wf.knowledge_base.list_session("knowledge")
+            or not ref_wf.knowledge_base.list_session("meta-knowledge")
+        ):
+            raise AssertionError(f"Reference adoption did not materialize expected state: {adopted_items!r}")
+        ref_report = write_task_report(ref_wf.exploration_pool, ref_task_sub.goal)
+        if "Coalesced Frontier" not in ref_report.read_text(encoding="utf-8"):
+            raise AssertionError("Adopted frontier node missing from generated `report.md`.")
+
         ref_runner.write_session_record(WorkflowState.STOPPED, None)
         ref_record_path = WorkflowRunner.session_record_path(output_dir, ref_session_name)
         ref_resumed = WorkflowRunner(
@@ -204,6 +313,11 @@ async def verify_end_to_end(
             {"--reference"},
         ):
             raise AssertionError("Expected conflicting `--reference` detection on existing session.")
+        ref_del_proc = await asyncio.to_thread(
+            run_cli, ["delete", "--session", ref_session_name, "--output-dir", str(output_dir)]
+        )
+        if ref_del_proc.returncode != 0 or ref_session_dir.exists():
+            raise AssertionError(f"`fore-rsi delete` failed on {ref_session_name}: {ref_del_proc.stderr}")
 
         list_proc = await asyncio.to_thread(run_cli, ["list", "--output-dir", str(output_dir)])
         if list_proc.returncode != 0 or session_name not in list_proc.stdout:
@@ -1234,6 +1348,26 @@ def verify_builtin_workflows_and_prompts() -> None:
                     },
                 ),
                 "watchdog/system": wf.render_role_prompt("watchdog/system.j2"),
+                "explorer/prepare_baseline_ref": wf.render_role_prompt(
+                    "explorer/prepare_baseline.j2",
+                    {
+                        "task_file": scratch / "task.md",
+                        "workspaces_directory": scratch / "workspaces",
+                        "shared_cache": wf.shared_cache,
+                        "submission_path": scratch / "proposal.json",
+                        "tool": "submit_exploration_item",
+                        "can_adopt_references": True,
+                        "adoption_tool": "submit_reference_adoption",
+                        "feedback": "Revise frontier subset.",
+                    },
+                ),
+                "checker/check_reference_adoption": wf.render_role_prompt(
+                    "checker/check_reference_adoption.j2",
+                    {
+                        "plan_summary": "- Proposed pool nodes to adopt: `#0`, `#1`",
+                        "tool": "submit_reference_check",
+                    },
+                ),
                 "watchdog/study_framework": wf.render_role_prompt(
                     "watchdog/study_framework.j2",
                     {"task_file": scratch / "task.md", "shared_cache": wf.shared_cache},
