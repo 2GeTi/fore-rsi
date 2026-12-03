@@ -23,6 +23,10 @@ Automated verification is owned by one repository script, [scripts/verify_e2e.py
 uv run --no-sync python scripts/verify_e2e.py
 ```
 
+To include native Codex startup, empty-thread persistence, snapshot forks, and resume in the same
+terminal workspace, pass `--codex /absolute/path/to/codex` (or `codex.exe` / `codex.cmd` on Windows). This optional
+check isolates the Codex home and database, using a loopback-only provider without submitting model turns.
+
 Before importing `fore_rsi`, the script re-executes inside a short-path disposable OS sandbox (`HOME`, `XDG_*`, `APPDATA`, `LOCALAPPDATA`) so host sessions, locks, and SQLite indices are never touched, then runs one complete lifecycle:
 
 1. CLI and package provenance: Verify `fore-rsi --version`, argument validation exit status (`2`), `DefaultWorkflow` resolution, and all registered `AGENT_ENTRY_POINTS` adapters.

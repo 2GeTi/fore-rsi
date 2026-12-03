@@ -43,6 +43,11 @@ def main(argv: list[str] | None = None) -> int:
         "--expect-version",
         help="Require `fore-rsi --version` to match this exact version string.",
     )
+    parser.add_argument(
+        "--codex",
+        type=Path,
+        help="Also verify native Codex empty-thread startup, resume, and forks without inference.",
+    )
     args = parser.parse_args(argv)
 
     if os.environ.get(SANDBOX_SENTINEL) != "1":
@@ -55,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
                 root / "outputs",
                 root / "cache",
                 expect_version=args.expect_version,
+                codex_executable=args.codex,
             )
         )
     except BaseException:
@@ -65,7 +71,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 async def verify_end_to_end(
-    output_dir: Path, cache_dir: Path, *, expect_version: str | None
+    output_dir: Path, cache_dir: Path, *, expect_version: str | None,
+    codex_executable: Path | None = None,
 ) -> None:
     """Exercise packaged CLI, terminal workspace, MCP bridge, SQLite pool, report, TUI, and cleanup."""
     from fore_rsi import BaseWorkflow, SharedCache, WorkflowConfig, WorkflowState
@@ -131,6 +138,9 @@ async def verify_end_to_end(
         panes = json.loads(panes_res.stdout)["result"]["panes"]
         if not any(dict(pane.get("tokens", ())).get("fore_rsi_view") == "progress" for pane in panes):
             raise AssertionError(f"Work progress pane missing in terminal workspace: {panes}")
+
+        if codex_executable is not None:
+            await verify_codex_lifecycle(session_dir, workspace_id, codex_executable)
 
         runner = WorkflowRunner(
             workflow_class,
@@ -368,6 +378,82 @@ async def verify_end_to_end(
             await asyncio.to_thread(
                 run_cli, ["delete", "--session", session_name, "--output-dir", str(output_dir)]
             )
+
+
+async def verify_codex_lifecycle(session_dir: Path, workspace_id: str, executable: Path) -> None:
+    """Verify real Codex members in the existing terminal workspace with a loopback-only provider.
+
+    Opted into by `--codex` inside the disposable sandbox; never submits a model turn.
+    Closes members and deletes their native threads before restoring the original executable path.
+
+    Lifecycle flow:
+        start empty member --> snapshot and fork --> close --> resume same ID --> close
+    """
+    from fore_rsi.agent_runtimes.codex.runtime import CodexAgentRuntime
+    from fore_rsi.agent_runtimes.tool_mcp import ToolMcpHost
+    from fore_rsi.config import AgentConfig
+    from fore_rsi.utils.paths import write_private_text
+    from fore_rsi.utils.terminal import run_terminal
+
+    executable = executable.resolve(strict=True)
+    original_path = os.environ.get("PATH", "")
+    codex_home = Path(os.environ["CODEX_HOME"])
+    write_private_text(
+        codex_home / "config.toml",
+        'model = "gpt-5.4"\nmodel_provider = "verification"\n'
+        '[model_providers.verification]\nname = "Offline verification"\n'
+        'base_url = "http://127.0.0.1:9/v1"\nwire_api = "responses"\n'
+        'requires_openai_auth = false\nsupports_websockets = false\n'
+        '[features]\napps = false\nplugins = false\nshell_snapshot = false\n',
+    )
+    os.environ["PATH"] = str(executable.parent) + os.pathsep + original_path
+    host = ToolMcpHost()
+    runtimes: list[CodexAgentRuntime] = []
+    snapshot = None
+    original_id = None
+    try:
+        async with host.serve(), asyncio.timeout(90):
+            for index, name in enumerate(("coordinator", "child", "coordinator")):
+                runtime = CodexAgentRuntime(
+                    AgentConfig(harness="codex", model="gpt-5.4"), session_dir,
+                    workgroup_name="codex-verification", agent_name=name, tool_mcp_host=host,
+                )
+                runtimes.append(runtime)
+                await runtime.start(
+                    workspace_id, initial_state="ready", focus_pane=False,
+                    fork_source=snapshot if index == 1 else None,
+                    system_prompt="Offline initialization verification context.\n" * 240,
+                )
+                thread = runtime.thread
+                if thread is None or not thread.record_files():
+                    raise AssertionError("Codex member has no durable empty-thread history.")
+                if not thread.sqlite_home.resolve().is_relative_to(codex_home.parent.parent):
+                    raise AssertionError("Codex state database escaped the verification sandbox.")
+                # Read from the live server only: a metadata entry alone is insufficient for resume.
+                history = await runtime.app_server.request(
+                    "thread/read", {"threadId": thread.id, "includeTurns": True}
+                )
+                if history["thread"]["turns"]:
+                    raise AssertionError("Codex startup verification must not create model turns.")
+                await run_terminal(
+                    ["pane", "wait-output", runtime.pane_id, "--match", "›", "--timeout", "30000"],
+                    session_dir.name, capture_output=True,
+                )
+                if index == 0:
+                    original_id = thread.id
+                    snapshot = await runtime.snapshot_fork_source()
+                elif name == "coordinator" and thread.id != original_id:
+                    raise AssertionError("Codex resume changed the saved member thread ID.")
+                elif name == "child" and thread.id == original_id:
+                    raise AssertionError("Codex fork reused the source member thread ID.")
+                await runtime.close(fast=True)
+    finally:
+        try:
+            for runtime in reversed(runtimes):
+                await runtime.close(fast=True)
+            await CodexAgentRuntime.remove_workflow_storage(session_dir)
+        finally:
+            os.environ["PATH"] = original_path
 
 
 def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
@@ -2989,6 +3075,8 @@ def run_in_isolated_sandbox(raw_args: list[str]) -> int:
             "XDG_DATA_HOME": str(data),
             "APPDATA": str(cfg),
             "LOCALAPPDATA": str(state),
+            "CODEX_HOME": str(home / ".codex"),
+            "CODEX_SQLITE_HOME": str(state / "codex"),
             "MPLBACKEND": "Agg",
             "MPLCONFIGDIR": str(mpl),
         }

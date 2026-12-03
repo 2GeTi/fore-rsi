@@ -290,6 +290,7 @@ async def start_interactive_host(
     Host handshake:
         spawn `python -P -m fore_rsi.sessions.host <mode> <workspace_id> ...`
             --> poll `runtime/workflow.json` until `(pid, created_at)` matches spawned child
+                (or its Windows virtual-environment redirector's descendant)
                 +-- CancelledError --> stop/terminate child and wait before re-raising
                 +-- child exited early without publishing --> raise RuntimeError pointing to `runtime/workflow.log`
                 +-- published --> spawn daemon reaper thread --> return
@@ -326,9 +327,22 @@ async def start_interactive_host(
             data = json.loads(record.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return False
-        if data.get(pid_key) != host.pid:
-            return False
-        if expected_created_at is not None and data.get(created_at_key) != expected_created_at:
+        published_pid = data.get(pid_key)
+        if published_pid == host.pid:
+            if expected_created_at is not None and data.get(created_at_key) != expected_created_at:
+                return False
+        elif os.name == "nt" and isinstance(published_pid, int) and published_pid > 0:
+            # Windows venv python.exe redirects to a child interpreter that publishes its own PID.
+            try:
+                published = psutil.Process(published_pid)
+                if (
+                    published.create_time() != data.get(created_at_key)
+                    or host.pid not in (parent.pid for parent in published.parents())
+                ):
+                    return False
+            except psutil.Error:
+                return False
+        else:
             return False
         return mode == "standby" or data.get("state") == WorkflowState.RUNNING.value
 

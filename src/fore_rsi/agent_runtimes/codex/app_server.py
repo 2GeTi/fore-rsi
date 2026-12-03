@@ -225,6 +225,24 @@ class CodexAppServer:
             native.get("log_dir"),
         )
 
+    async def prepare_thread(self, thread: CodexThread, name: str) -> None:
+        """Name an owned thread and persist empty history before TUI attachment or snapshot use.
+
+        Called after registration by `CodexAgentRuntime` for members and fork snapshots.
+        Paginated threads may have metadata without a rollout before their first user turn;
+        reading their turns flushes that history through Codex without starting inference.
+
+        Preparation flow:
+            set name --> rollout absent? read turns --> require persisted rollout --> ready
+        """
+        await self.request("thread/name/set", {"threadId": thread.id, "name": name})
+        if not thread.record_files():
+            await self.request("thread/read", {"threadId": thread.id, "includeTurns": True})
+            if not thread.record_files():
+                raise CodexAppServerError(
+                    f"Codex thread {thread.id} has no persisted rollout after reading its history."
+                )
+
     @asynccontextmanager
     async def register_input(self) -> AsyncIterator[str]:
         """Reserve a `clientUserMessageId` in `pending_inputs`, rolling it back if dispatch fails.
@@ -317,6 +335,8 @@ class CodexAppServer:
                     await terminate_process_tree(process, timeout=self.TERMINATE_TIMEOUT_SECONDS)
             finally:
                 if diagnostics is not None:
+                    # Descendant processes can retain stderr after the app-server exits on Windows.
+                    diagnostics.cancel()
                     await asyncio.gather(diagnostics, return_exceptions=True)
 
     # -------------------------------------------------------------------------
@@ -571,40 +591,32 @@ async def terminate_process_tree(
     """Terminate `process` gracefully, escalating to `SIGKILL` on its tree after `timeout`.
 
     Called by `CodexAppServer.close()`. Gives `codex app-server` `timeout` seconds to exit cleanly
-    after `terminate()`; if it hangs or teardown is cancelled, force-kills surviving child tool
-    processes and the server before reaping.
+    after `terminate()`. Captures descendants before their parent exits so tool/plugin children
+    are reaped even after normal server termination; escalates on timeout or cancellation.
     """
     if process.returncode is not None:
         await process.wait()
         return
+    children: list[psutil.Process] = []
+    with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+        children = psutil.Process(process.pid).children(recursive=True)
     with suppress(ProcessLookupError):
         process.terminate()
     try:
-        async with asyncio.timeout(timeout):
-            await process.wait()
-            return
-    except TimeoutError:
-        pass
-    except BaseException:
-        await kill_process_tree(process)
-        raise
-    await kill_process_tree(process)
-
-
-async def kill_process_tree(process: asyncio.subprocess.Process) -> None:
-    """Force-kill `process` and any surviving `psutil` descendants, then reap them."""
-    children: list[psutil.Process] = []
-    if process.returncode is None:
-        with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
-            children = psutil.Process(process.pid).children(recursive=True)
+        with suppress(TimeoutError):
+            async with asyncio.timeout(timeout):
+                await process.wait()
+    finally:
+        # Reap the captured tree even if the parent exits before its plugin/tool children.
         for child in children:
             with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
                 child.kill()
-        with suppress(ProcessLookupError):
-            process.kill()
-    await process.wait()
-    if children:
-        await asyncio.to_thread(psutil.wait_procs, children, timeout=1.0)
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+        await process.wait()
+        if children:
+            await asyncio.to_thread(psutil.wait_procs, children, timeout=1.0)
 
 
 def catalog_context_window(

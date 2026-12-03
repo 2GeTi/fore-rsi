@@ -65,7 +65,7 @@ class TuiRunner:
             run_terminal(
                 ["server", "start"],
                 self.session_name,
-                capture_output=True,
+                # A detached Windows server can inherit pipe handles; startup only needs its exit code.
                 env=sanitized_terminal_env(
                     extra={"FORE_RSI_SAVED_SESSION": self.session_name} if saved else None
                 ),
