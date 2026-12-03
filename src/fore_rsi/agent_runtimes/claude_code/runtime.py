@@ -11,6 +11,7 @@ import sys
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
+from contextlib import suppress
 from pathlib import Path
 from uuid import UUID
 
@@ -304,21 +305,35 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             write_private_text(self.get_agent_file_path(".instructions.md"), system_prompt)
 
     async def reset_conversation(self) -> bool:
-        """Unlink `.session` while keeping prior `<uuid>.jsonl` transcripts for monotonic usage."""
+        """Archive `.session` while keeping prior `<uuid>.jsonl` transcripts for monotonic usage."""
         async with self.lifecycle, self.message_lock:
             if not self.dormant:
-                await self.stop_agent_runtime(fast=True)
+                await self.suspend_to_dormant_pane()
             session_file = self.get_agent_file_path(".session")
             had_session = session_file.is_file()
+            if had_session:
+                with suppress(OSError, ValueError):
+                    parsed = json.loads(session_file.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict) and parsed.get("id"):
+                        history_file = self.get_agent_file_path(".history-sessions")
+                        existing = (
+                            [
+                                line.strip()
+                                for line in history_file.read_text(encoding="utf-8").splitlines()
+                                if line.strip()
+                            ]
+                            if history_file.is_file()
+                            else []
+                        )
+                        encoded = json.dumps(parsed, separators=(",", ":"))
+                        if encoded not in existing:
+                            existing.append(encoded)
+                            write_private_text(history_file, "\n".join(existing) + "\n")
             session_file.unlink(missing_ok=True)
             self.conversation_id = None
             if self.workspace_id is not None:
                 self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
-                pane = await self.mount_dormant_pane(
-                    self.workspace_id, initial_state=self.current_pane_state
-                )
-                self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
-                self.dormant = True
+                await self.suspend_to_dormant_pane()
             return had_session
 
     def refresh_agent_config(self) -> None:
@@ -483,8 +498,23 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         Called by `WorkflowRunner.delete_workflow_session` during `fore-rsi delete`.
         """
         claude_directory = cls.harness_dir(workflow_directory)
+        records_and_bindings: list[tuple[Path, dict[str, object]]] = []
         for record in claude_directory.glob("member-*.session"):
-            binding = json.loads(record.read_bytes())
+            with suppress(OSError, ValueError):
+                parsed = json.loads(record.read_bytes())
+                if isinstance(parsed, dict) and "id" in parsed:
+                    records_and_bindings.append((record, parsed))
+        for history_record in claude_directory.glob("member-*.history-sessions"):
+            anchor = history_record.with_suffix(".session")
+            with suppress(OSError):
+                for raw_line in history_record.read_text(encoding="utf-8").splitlines():
+                    if not raw_line.strip():
+                        continue
+                    with suppress(ValueError):
+                        parsed = json.loads(raw_line)
+                        if isinstance(parsed, dict) and "id" in parsed:
+                            records_and_bindings.append((anchor, parsed))
+        for record, binding in records_and_bindings:
             conversation = str(binding["id"])
             project_directory = session_directory(record)
             if "native_profile" not in binding:

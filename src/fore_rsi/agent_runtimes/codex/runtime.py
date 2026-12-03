@@ -379,19 +379,14 @@ class CodexAgentRuntime(AgentRuntime):
         """Archive the active Codex thread and reset so the next turn starts a fresh thread."""
         async with self.lifecycle, self.message_lock:
             if not self.dormant:
-                await self.stop_agent_runtime(fast=True)
+                await self.suspend_to_dormant_pane()
             archived = archive_member_thread(
                 self.workflow_directory, self.get_agent_file_path(".id")
             )
             self.thread = None
             self.saved_thread_id = None
             if self.workspace_id is not None:
-                pane = await self.mount_dormant_pane(
-                    self.workspace_id, initial_state=self.current_pane_state
-                )
-                self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
-                self.dormant = True
-                self.headless_active = False
+                await self.suspend_to_dormant_pane()
             return archived
 
     async def send_message(

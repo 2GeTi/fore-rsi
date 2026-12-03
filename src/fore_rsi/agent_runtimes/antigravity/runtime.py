@@ -620,10 +620,10 @@ class AntigravityAgentRuntime(AgentRuntime):
     async def reset_conversation(self) -> bool:
         """Archive the active `.id` into `.history-ids` so the next turn opens a clean session."""
         async with self.lifecycle, self.message_lock:
-            if not self.dormant:
-                await self.stop_agent_runtime(fast=True)
-            archived = False
             current_id = self.native_session_id()
+            if not self.dormant:
+                await self.suspend_to_dormant_pane()
+            archived = False
             if current_id is not None:
                 history_file = self.get_agent_file_path(".history-ids")
                 existing_lines: list[str] = []
@@ -644,11 +644,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.expected_launch_id = None
             self.reset_subagent_session_watermark()
             if self.workspace_id is not None:
-                pane = await self.mount_dormant_pane(
-                    self.workspace_id, initial_state=self.current_pane_state
-                )
-                self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
-                self.dormant = True
+                await self.suspend_to_dormant_pane()
             return archived
 
     async def wait_for_operator_turn(self) -> None:

@@ -503,11 +503,35 @@ impl HeadlessServer {
                 }
             }
         }
-        self.app.viewed_pane_ids = viewed.into_iter().collect();
+        let next_viewed: Vec<String> = viewed.into_iter().collect();
+        let viewed_shrank = next_viewed.len() < self.app.viewed_pane_ids.len()
+            || self
+                .app
+                .viewed_pane_ids
+                .iter()
+                .any(|prev| !next_viewed.contains(prev));
+        self.app.viewed_pane_ids = next_viewed;
         if prior_clients == 0 && self.app.attached_clients > 0 {
             if let Some(target) = first_focus {
                 self.app
                     .emit_focus_api_events(target.workspace_index, target.pane_id);
+            }
+        } else if (prior_clients > 0 && self.app.attached_clients == 0)
+            || (prior_clients > self.app.attached_clients && viewed_shrank)
+        {
+            if let Some((ws_idx, pane_id)) = first_focus
+                .map(|target| (target.workspace_index, target.pane_id))
+                .or_else(|| {
+                    self.app.state.active.and_then(|idx| {
+                        self.app
+                            .state
+                            .workspaces
+                            .get(idx)
+                            .and_then(|ws| ws.focused_pane_id().map(|pane_id| (idx, pane_id)))
+                    })
+                })
+            {
+                self.app.emit_focus_api_events(ws_idx, pane_id);
             }
         }
     }

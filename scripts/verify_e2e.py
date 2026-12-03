@@ -161,9 +161,8 @@ async def verify_end_to_end(
             raise AssertionError(
                 f"Expected stopped session to keep paused transcript panes in sidebar: {post_panes}"
             )
-        await verify_dormant_pane_and_persistent_ipc(session_name, workspace_id, output_dir)
-
         await verify_outputs_and_tui(session_dir)
+        await verify_dormant_pane_and_persistent_ipc(session_name, workspace_id, output_dir)
 
         # Verify `--reference` resolves prior session(s) read-only, persists across resume,
         # enters prompts, and selectively adopts mature frontier nodes + knowledge into a new pool.
@@ -572,6 +571,201 @@ async def verify_dormant_pane_and_persistent_ipc(
         session_name,
         capture_output=True,
     )
+
+    # Verify turn-permit retention across active turns, in-place `suspend_if_idle`, viewer-detach
+    # eviction, and monotonic usage + storage cleanup across `reset_conversation()`.
+    from fore_rsi.agent_runtimes.claude_code.runtime import ClaudeCodeAgentRuntime
+    from fore_rsi.agent_runtimes.pane_activation import get_pane_activation_manager
+    from fore_rsi.agent_runtimes.pi.runtime import PiAgentRuntime
+    from fore_rsi.agent_runtimes.tool_mcp import ToolMcpHost
+    from fore_rsi.agent_runtimes.usage import collect_session_usage
+    from fore_rsi.config import AgentConfig
+    from fore_rsi.utils.terminal import terminal_command
+
+    rt_session_dir = tmp_root / session_name
+    mcp_host = ToolMcpHost()
+    async with mcp_host.serve():
+        pi_rt = PiAgentRuntime(
+            AgentConfig(harness="pi", model="openai/gpt-5.4"),
+            rt_session_dir,
+            workgroup_name="workgroup-8",
+            agent_name="explorer-8",
+            tool_mcp_host=mcp_host,
+        )
+        claude_rt = ClaudeCodeAgentRuntime(
+            AgentConfig(harness="claude", model="claude-sonnet-4-6"),
+            rt_session_dir,
+            workgroup_name="workgroup-8",
+            agent_name="checker-8",
+            tool_mcp_host=mcp_host,
+        )
+        try:
+            await pi_rt.start(workspace_id, initial_state="sleeping", is_entry=False, system_prompt="Role")
+            if not pi_rt.dormant or pi_rt.pane_id is None or pi_rt.terminal_id is None:
+                raise AssertionError("Expected non-entry `PiAgentRuntime.start` to mount zero-PTY dormant pane.")
+            initial_pane_id, initial_terminal_id = pi_rt.pane_id, pi_rt.terminal_id
+
+            manager = get_pane_activation_manager(session_name)
+            live_sub_pane = await ensure_terminal_pane(
+                session_name,
+                key=pi_rt.pane_key,
+                working_directory=tmp_root,
+                workspace_id=workspace_id,
+                label="workgroup-8/explorer-8",
+                command=[sys.executable, "-c", "import time; time.sleep(30)"],
+                tokens={"fore_rsi_group": "workgroup-8", "fore_rsi_state": "running"},
+                dormant=False,
+            )
+            pi_rt.dormant = False
+            pi_rt.pane_id, pi_rt.terminal_id = live_sub_pane["pane_id"], live_sub_pane["terminal_id"]
+            await pi_rt.ensure_turn_ready()
+            if pi_rt not in manager.turn_permit_holders or len(manager.turn_permit_holders) != 1:
+                raise AssertionError("Expected `ensure_turn_ready` to retain turn-process permit until settle.")
+
+            if os.name != "nt":
+                import select
+
+                from ptyprocess import PtyProcessUnicode as PtyProcess
+
+                from fore_rsi.agent_runtimes.antigravity.native_fork import (
+                    close_fork_pty,
+                )
+                from fore_rsi.ui.tui.tui_runner import sanitized_terminal_env
+
+                client_pty = PtyProcess.spawn(
+                    terminal_command(["client", "--fore-rsi"], session_name),
+                    env={**sanitized_terminal_env(), "TERM": "xterm-256color"},
+                    dimensions=(30, 100),
+                )
+                try:
+                    attach_deadline = time.monotonic() + 5.0
+                    while time.monotonic() < attach_deadline:
+                        with suppress(OSError, EOFError):
+                            while client_pty.isalive():
+                                rlist, _, _ = select.select([client_pty.fileno()], [], [], 0)
+                                if not rlist:
+                                    break
+                                client_pty.read(65536)
+                        snap = await call_terminal_rpc(session_name, "session.snapshot")
+                        if snap and snap.get("snapshot", {}).get("attached_clients", 0) >= 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    await manager.refresh_snapshot_views()
+                    if manager.attached_clients < 1:
+                        raise AssertionError("Expected `attached_clients >= 1` while terminal client is attached.")
+                finally:
+                    close_fork_pty(client_pty)
+                detach_deadline = time.monotonic() + 5.0
+                while manager.attached_clients != 0 and time.monotonic() < detach_deadline:
+                    await asyncio.sleep(0.05)
+                if manager.attached_clients != 0:
+                    raise AssertionError("Expected viewer detach to notify `PaneActivationManager` (`attached_clients=0`).")
+
+            await pi_rt.publish_agent_state_to_pane("sleeping")
+            suspend_deadline = time.monotonic() + 5.0
+            while not pi_rt.dormant and time.monotonic() < suspend_deadline:
+                await asyncio.sleep(0.05)
+            if (
+                not pi_rt.dormant
+                or pi_rt.pane_id != initial_pane_id
+                or pi_rt.terminal_id != initial_terminal_id
+                or pi_rt in manager.turn_permit_holders
+                or manager.runtimes_by_pane.get(initial_pane_id) is not pi_rt
+            ):
+                raise AssertionError(
+                    "Expected post-turn `suspend_if_idle` to preserve `pane_id`/`terminal_id` and release permit."
+                )
+
+            # Verify `reset_conversation()` preserves monotonic usage and cleans archived Claude symlinks.
+            pi_rt.record_file.write_text(
+                json.dumps({"type": "session", "id": "pi-old-id"}) + "\n"
+                + json.dumps({
+                    "id": "e1",
+                    "message": {
+                        "role": "assistant",
+                        "model": "gpt-5.4",
+                        "provider": "openai",
+                        "usage": {"input": 1000, "output": 200, "cacheRead": 0, "cacheWrite": 0},
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            if not await pi_rt.reset_conversation():
+                raise AssertionError("Expected `PiAgentRuntime.reset_conversation` to archive `session.jsonl`.")
+            pi_rt.record_file.write_text(
+                json.dumps({"type": "session", "id": "pi-new-id"}) + "\n"
+                + json.dumps({
+                    "id": "e2",
+                    "message": {
+                        "role": "assistant",
+                        "model": "gpt-5.4",
+                        "provider": "openai",
+                        "usage": {"input": 400, "output": 100, "cacheRead": 0, "cacheWrite": 0},
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            await claude_rt.start(workspace_id, initial_state="sleeping", is_entry=False, system_prompt="Checker")
+            old_claude_id = claude_rt.native_session_id()
+            assert old_claude_id is not None
+            old_session_json = json.loads(claude_rt.get_agent_file_path(".session").read_text(encoding="utf-8"))
+            old_owned_jsonl = (
+                claude_rt.harness_directory
+                / "projects"
+                / "agents"
+                / claude_rt.get_agent_file_path("").name
+                / f"{old_claude_id}.jsonl"
+            )
+            old_owned_jsonl.parent.mkdir(parents=True, exist_ok=True)
+            old_owned_jsonl.write_text(
+                json.dumps({
+                    "message": {
+                        "id": "cm1",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "usage": {"input_tokens": 800, "output_tokens": 150},
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            ext_link_dir = tmp_root / "claude-ext-links"
+            ext_link_dir.mkdir(parents=True, exist_ok=True)
+            ext_link = ext_link_dir / f"{old_claude_id}.jsonl"
+            if os.name != "nt":
+                ext_link.symlink_to(old_owned_jsonl)
+                old_session_json["transcript_link"] = str(ext_link)
+                claude_rt.get_agent_file_path(".session").write_text(
+                    json.dumps(old_session_json), encoding="utf-8"
+                )
+            if not await claude_rt.reset_conversation():
+                raise AssertionError("Expected `ClaudeCodeAgentRuntime.reset_conversation` to archive `.session`.")
+            new_claude_id = claude_rt.native_session_id()
+            if not new_claude_id or new_claude_id == old_claude_id:
+                raise AssertionError("Expected fresh Claude UUID after `reset_conversation()`.")
+
+            summary = collect_session_usage(rt_session_dir)
+            by_member = {(m.workgroup, m.agent): m.usage.total_tokens for m in summary.members}
+            if by_member.get(("workgroup-8", "explorer-8")) != 1700 or by_member.get(("workgroup-8", "checker-8")) != 950:
+                raise AssertionError(f"Expected monotonic usage across archived conversations, got: {by_member}")
+            await ClaudeCodeAgentRuntime.remove_workflow_storage(rt_session_dir)
+            if os.name != "nt" and ext_link.is_symlink():
+                raise AssertionError("Expected `ClaudeCodeAgentRuntime.remove_workflow_storage` to unlink archived symlink.")
+        finally:
+            await pi_rt.close(fast=True)
+            await claude_rt.close(fast=True)
+            shutil.rmtree(pi_rt.session_directory, ignore_errors=True)
+            for cleanup_path in (
+                pi_rt.get_agent_file_path(".instructions.md"),
+                claude_rt.get_agent_file_path(".session"),
+                claude_rt.get_agent_file_path(".history-sessions"),
+                claude_rt.get_agent_file_path(".instructions.md"),
+                claude_rt.harness_directory / "projects" / "agents" / claude_rt.get_agent_file_path("").name,
+            ):
+                if cleanup_path.is_dir():
+                    shutil.rmtree(cleanup_path, ignore_errors=True)
+                else:
+                    cleanup_path.unlink(missing_ok=True)
 
 
 def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from contextlib import suppress
 from typing import TYPE_CHECKING
@@ -55,6 +56,7 @@ class PaneActivationManager:
         self.attached_clients: int = 0
         self.last_viewed_at: dict[str, float] = {}
         self.turn_process_semaphore = asyncio.Semaphore(MAX_CONCURRENT_RUNTIME_PROCESSES)
+        self.turn_permit_holders: set[AgentRuntime] = set()
         self.listener_task: asyncio.Task[None] | None = None
         self.background_tasks: set[asyncio.Task[None]] = set()
         self.closed = False
@@ -63,21 +65,42 @@ class PaneActivationManager:
         """Register `runtime`'s `pane_id` and start the session focus-event listener if needed."""
         if self.closed or runtime.pane_id is None:
             return
+        for stale_pane_id, owner in list(self.runtimes_by_pane.items()):
+            if owner is runtime and stale_pane_id != runtime.pane_id:
+                self.runtimes_by_pane.pop(stale_pane_id, None)
+                self.last_viewed_at.pop(stale_pane_id, None)
+                self.viewed_pane_ids.discard(stale_pane_id)
         self.runtimes_by_pane[runtime.pane_id] = runtime
         if self.listener_task is None or self.listener_task.done():
             self.listener_task = asyncio.create_task(self.watch_focus_events())
 
     def unregister(self, runtime: AgentRuntime) -> None:
-        """Remove `runtime` from focus tracking and stop the listener when no panes remain."""
+        """Remove `runtime` from focus tracking, release any turn permit, and stop idle listeners."""
+        self.release_turn_permit(runtime)
+        for pane_id, owner in list(self.runtimes_by_pane.items()):
+            if owner is runtime:
+                self.runtimes_by_pane.pop(pane_id, None)
+                self.last_viewed_at.pop(pane_id, None)
+                self.viewed_pane_ids.discard(pane_id)
         if runtime.pane_id is not None:
-            existing = self.runtimes_by_pane.get(runtime.pane_id)
-            if existing is runtime:
-                self.runtimes_by_pane.pop(runtime.pane_id, None)
             self.last_viewed_at.pop(runtime.pane_id, None)
             self.viewed_pane_ids.discard(runtime.pane_id)
         if not self.runtimes_by_pane and self.listener_task is not None:
             self.listener_task.cancel()
             self.listener_task = None
+
+    async def acquire_turn_permit(self, runtime: AgentRuntime) -> None:
+        """Acquire one `turn_process_semaphore` slot held by `runtime` until its turn settles."""
+        if runtime in self.turn_permit_holders:
+            return
+        await self.turn_process_semaphore.acquire()
+        self.turn_permit_holders.add(runtime)
+
+    def release_turn_permit(self, runtime: AgentRuntime) -> None:
+        """Release `runtime`'s held `turn_process_semaphore` slot if present."""
+        if runtime in self.turn_permit_holders:
+            self.turn_permit_holders.discard(runtime)
+            self.turn_process_semaphore.release()
 
     def is_pane_viewed(self, pane_id: str | None) -> bool:
         """Return whether an attached interactive terminal client is currently viewing `pane_id`."""
@@ -88,11 +111,19 @@ class PaneActivationManager:
     def notify_member_idle(self, runtime: AgentRuntime) -> None:
         """Schedule post-turn hibernation or LRU eviction once `runtime` enters an idle state."""
         if self.closed or runtime.is_entry_pane or runtime.closed:
+            self.release_turn_permit(runtime)
             return
+        self.schedule_task(self.settle_idle_member(runtime))
+
+    async def settle_idle_member(self, runtime: AgentRuntime) -> None:
+        """Release or hand off turn permits and hibernate unviewed idle runtimes."""
+        if os.name == "nt":
+            await self.refresh_snapshot_views()
         if self.is_pane_viewed(runtime.pane_id):
-            self.schedule_task(self.evict_lru_interactive_panes())
+            self.release_turn_permit(runtime)
+            await self.evict_lru_interactive_panes()
             return
-        self.schedule_task(runtime.suspend_if_idle())
+        await runtime.suspend_if_idle()
 
     async def handle_pane_focused(self, pane_id: str) -> None:
         """Refresh client view state on `pane.focused` and wake a dormant member on operator focus."""
@@ -162,12 +193,21 @@ class PaneActivationManager:
                 ):
                     if self.closed or not self.runtimes_by_pane:
                         return
-                    event = envelope.get("event")
-                    event_type = event.get("type") if isinstance(event, dict) else None
-                    pane_id = str(envelope.get("pane_id") or "")
-                    if event_type == "pane.focused" and pane_id:
+                    raw_event = envelope.get("event")
+                    event_type = (
+                        raw_event.get("type")
+                        if isinstance(raw_event, dict)
+                        else (raw_event if isinstance(raw_event, str) else None)
+                    )
+                    data = envelope.get("data")
+                    pane_id = str(
+                        (data.get("pane_id") if isinstance(data, dict) else None)
+                        or envelope.get("pane_id")
+                        or ""
+                    )
+                    if event_type in ("pane_focused", "pane.focused") and pane_id:
                         await self.handle_pane_focused(pane_id)
-                    elif event_type == "pane.closed" and pane_id:
+                    elif event_type in ("pane_closed", "pane.closed") and pane_id:
                         self.viewed_pane_ids.discard(pane_id)
                         self.last_viewed_at.pop(pane_id, None)
             except asyncio.CancelledError:

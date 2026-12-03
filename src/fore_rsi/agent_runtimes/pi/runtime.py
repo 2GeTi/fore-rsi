@@ -311,29 +311,40 @@ class PiAgentRuntime(AgentRuntime):
         """Archive the active Pi `session.jsonl` so the next turn opens a clean conversation."""
         async with self.lifecycle, self.message_lock:
             if not self.dormant:
-                await self.stop_agent_runtime(fast=True)
+                await self.suspend_to_dormant_pane()
             archived = False
-            candidates = [self.record_file]
+            candidates = [self.session_directory / "session.jsonl"]
             if self.binding_file.is_file():
                 try:
-                    rel = json.loads(self.binding_file.read_text(encoding="utf-8")).get("record_file")
-                    if isinstance(rel, str) and rel:
-                        candidates.append(self.session_directory / rel)
+                    fork_meta = json.loads(self.binding_file.read_text(encoding="utf-8"))
+                    if isinstance(fork_meta, dict):
+                        if isinstance(raw_seed := fork_meta.get("seed"), str) and raw_seed.strip():
+                            seeds_file = self.session_directory / "archived-seeds.txt"
+                            existing = (
+                                {
+                                    line.strip()
+                                    for line in seeds_file.read_text(encoding="utf-8").splitlines()
+                                    if line.strip()
+                                }
+                                if seeds_file.is_file()
+                                else set()
+                            )
+                            existing.add(raw_seed.strip())
+                            write_private_text(seeds_file, "\n".join(sorted(existing)) + "\n")
+                        if isinstance(rel := fork_meta.get("record_file"), str) and rel:
+                            candidates.append(self.session_directory / rel)
                 except (OSError, ValueError):
                     pass
                 self.binding_file.unlink(missing_ok=True)
             self.branch = None
+            self.session_id = None
             for record in candidates:
                 if record.is_file():
                     archive_path = self.session_directory / f"archive-{uuid4().hex}.jsonl"
                     record.replace(archive_path)
                     archived = True
             if self.workspace_id is not None:
-                pane = await self.mount_dormant_pane(
-                    self.workspace_id, initial_state=self.current_pane_state
-                )
-                self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
-                self.dormant = True
+                await self.suspend_to_dormant_pane()
             return archived
 
     def refresh_agent_config(self) -> None:

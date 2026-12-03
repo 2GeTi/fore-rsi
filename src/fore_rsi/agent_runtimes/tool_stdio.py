@@ -31,32 +31,34 @@ class LoopbackHttpKeepAlive:
         if version:
             headers["MCP-Protocol-Version"] = version
 
-        for attempt in range(2):
-            conn = self.ensure_connection(address.port)
+        for _ in range(2):
+            conn, reused = self.ensure_connection(address.port)
             try:
                 conn.request("POST", address.path, message, headers)
                 response = conn.getresponse()
                 body = response.read()
-                if response.status not in (200, 202, 204):
-                    raise HTTPException(f"Workflow tools returned HTTP {response.status}.")
-                if response.will_close:
-                    self.close()
-                return body
             except (OSError, HTTPException):
                 self.close()
-                if attempt == 0:
+                if reused:
                     continue
                 raise
+            if response.will_close:
+                self.close()
+            if response.status not in (200, 202, 204):
+                self.close()
+                raise HTTPException(f"Workflow tools returned HTTP {response.status}.")
+            return body
         raise HTTPException("Workflow tools connection failed.")
 
-    def ensure_connection(self, port: int) -> HTTPConnection:
-        """Return an open `HTTPConnection` targeting `127.0.0.1:port`."""
+    def ensure_connection(self, port: int) -> tuple[HTTPConnection, bool]:
+        """Return `(connection, reused)` targeting `127.0.0.1:port`."""
         if self.connection is not None and self.port != port:
             self.close()
-        if self.connection is None:
-            self.connection = HTTPConnection("127.0.0.1", port)
-            self.port = port
-        return self.connection
+        if self.connection is not None:
+            return self.connection, True
+        self.connection = HTTPConnection("127.0.0.1", port)
+        self.port = port
+        return self.connection, False
 
     def close(self) -> None:
         """Close the active socket if open."""

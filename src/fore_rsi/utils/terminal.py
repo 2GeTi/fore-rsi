@@ -117,8 +117,9 @@ async def call_terminal_rpc(
 
     pool_key = (id(asyncio.get_running_loop()), session)
     pool = RPC_POOLS.setdefault(pool_key, deque())
-    for attempt in range(2):
+    for _ in range(2):
         conn = pool.popleft() if pool else None
+        reused = conn is not None
         if conn is None:
             try:
                 conn = await open_keepalive_rpc_connection(socket_path)
@@ -134,7 +135,7 @@ async def call_terminal_rpc(
             raise
         except (OSError, ValueError):
             await conn.close()
-            if attempt == 0:
+            if reused:
                 continue
             return None
         if len(pool) < MAX_IDLE_RPC_CONNECTIONS and not conn.reader.at_eof():

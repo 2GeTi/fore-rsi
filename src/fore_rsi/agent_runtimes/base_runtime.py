@@ -288,24 +288,33 @@ class AgentRuntime(ABC):
         return self.terminal_id is not None and not self.dormant and not self.headless_active
 
     async def ensure_turn_ready(self) -> None:
-        """Wake a dormant member before dispatching a queued workflow prompt."""
-        self.turn_in_progress = True
-        if not self.dormant:
-            return
+        """Wake a dormant member and hold a turn-process permit before dispatching a workflow prompt."""
         manager = get_pane_activation_manager(self.terminal_session_name)
         async with self.lifecycle:
             if self.closed:
                 raise RuntimeError("This runtime was closed and cannot execute a turn.")
-            if not self.dormant:
-                return
-            if self.workspace_id is None:
-                raise RuntimeError("Start the runtime before dispatching a workflow turn.")
-            if not manager.is_pane_viewed(self.pane_id) and await self.open_headless_turn():
-                self.dormant = False
-                self.headless_active = True
-                return
-            async with manager.turn_process_semaphore:
-                await self.attach_live_pane_runtime()
+            self.turn_in_progress = True
+            try:
+                if not self.dormant:
+                    if not self.is_entry_pane and self.has_live_pane_process():
+                        await manager.acquire_turn_permit(self)
+                    return
+                if self.workspace_id is None:
+                    raise RuntimeError("Start the runtime before dispatching a workflow turn.")
+                if not manager.is_pane_viewed(self.pane_id) and await self.open_headless_turn():
+                    self.dormant = False
+                    self.headless_active = True
+                    return
+                if not self.is_entry_pane:
+                    await manager.acquire_turn_permit(self)
+                try:
+                    await self.attach_live_pane_runtime()
+                except BaseException:
+                    manager.release_turn_permit(self)
+                    raise
+            except BaseException:
+                self.turn_in_progress = False
+                raise
 
     async def attach_live_pane_runtime(self) -> None:
         """Attach the native interactive CLI in place onto `self.pane_key` while holding `lifecycle`."""
@@ -362,17 +371,29 @@ class AgentRuntime(ABC):
                 or self.dormant
                 or self.turn_in_progress
                 or self.workspace_id is None
-                or self.current_pane_state not in {"sleeping", "paused", "retired"}
+                or self.current_pane_state not in {"sleeping", "paused", "retired", "failed"}
                 or manager.is_pane_viewed(self.pane_id)
             ):
                 return
-            await self.stop_agent_runtime(fast=True)
-            pane = await self.mount_dormant_pane(
-                self.workspace_id, initial_state=self.current_pane_state
-            )
-            self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
-            self.dormant = True
-            self.headless_active = False
+            await self.suspend_to_dormant_pane()
+
+    async def suspend_to_dormant_pane(self) -> None:
+        """Suspend this member in place to zero-PTY dormant mode while holding `lifecycle`."""
+        manager = get_pane_activation_manager(self.terminal_session_name)
+        try:
+            if self.workspace_id is not None:
+                pane = await self.mount_dormant_pane(
+                    self.workspace_id, initial_state=self.current_pane_state
+                )
+                self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
+                self.dormant = True
+                self.headless_active = False
+                await self.stop_agent_runtime(fast=True)
+                manager.register(self)
+            elif not self.dormant:
+                await self.stop_agent_runtime(fast=True)
+        finally:
+            manager.release_turn_permit(self)
 
     async def reset_conversation(self) -> bool:
         """Archive the active native conversation so the next turn starts from clean zero context."""
@@ -633,7 +654,7 @@ class AgentRuntime(ABC):
                     self.pane_id,
                     error,
                 )
-        if state in {"sleeping", "paused", "retired"} and not self.is_entry_pane:
+        if state in {"sleeping", "paused", "retired", "failed"} and not self.is_entry_pane:
             get_pane_activation_manager(self.terminal_session_name).notify_member_idle(self)
 
     def native_session_id(self) -> str | None:
@@ -1115,6 +1136,7 @@ class AgentRuntime(ABC):
                 cleanup_error,
             )
         finally:
+            get_pane_activation_manager(self.terminal_session_name).release_turn_permit(self)
             self.pane_id = self.terminal_id = None
 
 
