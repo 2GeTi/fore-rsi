@@ -501,6 +501,11 @@ class ExplorationSubflow:
         )
         if not await self.ensure_group_members(group):
             return "task_stopped"
+        if assignment.initial_feedback is None:
+            await asyncio.gather(
+                group.member(ExplorerAgent).reset_conversation_if_bloated(),
+                group.member(CheckerAgent).reset_conversation_if_bloated(),
+            )
         selected = await self.select_direction(group, assignment)
         if isinstance(selected, (NewExplorationRound, NoViableDirectionFound)):
             return selected

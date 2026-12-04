@@ -33,6 +33,6 @@ async def submit_watchdog_report(
         path = watchdog.reports.publish(Path(report_path), watchdog.review_path)
     except (OSError, ValueError) as error:
         raise ToolError(str(error)) from error
-    watchdog.workflow.report_requested.set()
+    watchdog.workflow.request_report_refresh()
     await watchdog.workflow.deliver_watchdog_nudges(watchdog, path, nudges)
     return {"report_path": str(path)}

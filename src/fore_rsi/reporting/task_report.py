@@ -120,8 +120,14 @@ def write_task_report(
                 "reused_from": item.reused_from,
                 "branch_stop_reason": item.branch_stop_reason,
                 "cleanup_pending": item.cleanup_pending,
-                "experiment": experiment_outcome(item, is_zh=is_zh, paused=paused),
-                "analysis": item.analysis_summary,
+                "experiment": one_line_excerpt(
+                    experiment_outcome(item, is_zh=is_zh, paused=paused), 200
+                ),
+                "analysis": (
+                    one_line_excerpt(item.analysis_summary, 220)
+                    if item.analysis_summary
+                    else None
+                ),
                 "adopted_conditions": item.adopted_conditions,
                 "is_baseline": exploration_id == BASELINE_ID,
             }
@@ -772,7 +778,6 @@ def format_knowledge_report_entries(
             {
                 "title": entry.title,
                 "category_title": entry.category_title,
-                "summary": entry.summary,
                 "url": rel_url,
             }
         )
@@ -789,4 +794,10 @@ def one_line_excerpt(text: str, max_chars: int) -> str:
     collapsed = " ".join(text.split())
     if len(collapsed) <= max_chars:
         return collapsed
-    return collapsed[: max(1, max_chars - 1)].rstrip() + "…"
+    cut = collapsed[: max(1, max_chars - 1)].rstrip()
+    for sep in ("；", "。", "，", "; ", ". ", ", ", " "):
+        idx = cut.rfind(sep)
+        if idx >= max_chars * 2 // 3:
+            cut = cut[: idx + (1 if sep in {"；", "。"} else 0)].rstrip(" ,;，；")
+            break
+    return f"{cut}…"

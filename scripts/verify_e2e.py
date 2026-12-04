@@ -677,7 +677,10 @@ async def verify_dormant_pane_and_persistent_ipc(
                     "Expected post-turn `suspend_if_idle` to preserve `pane_id`/`terminal_id` and release permit."
                 )
 
-            # Verify `reset_conversation()` preserves monotonic usage and cleans archived Claude symlinks.
+            # Verify `reset_conversation()` preserves monotonic usage, resets active prompt tokens,
+            # and cleans archived Claude symlinks.
+            from fore_rsi.agent_runtimes.usage import latest_member_prompt_tokens
+
             pi_rt.record_file.write_text(
                 json.dumps({"type": "session", "id": "pi-old-id"}) + "\n"
                 + json.dumps({
@@ -691,8 +694,12 @@ async def verify_dormant_pane_and_persistent_ipc(
                 }) + "\n",
                 encoding="utf-8",
             )
+            if latest_member_prompt_tokens(rt_session_dir, "workgroup-8", "explorer-8", "pi") != 1000:
+                raise AssertionError("Expected active Pi prompt token count of 1000 before reset.")
             if not await pi_rt.reset_conversation():
                 raise AssertionError("Expected `PiAgentRuntime.reset_conversation` to archive `session.jsonl`.")
+            if latest_member_prompt_tokens(rt_session_dir, "workgroup-8", "explorer-8", "pi") != 0:
+                raise AssertionError("Expected active Pi prompt token count to reset to 0.")
             pi_rt.record_file.write_text(
                 json.dumps({"type": "session", "id": "pi-new-id"}) + "\n"
                 + json.dumps({
@@ -739,8 +746,12 @@ async def verify_dormant_pane_and_persistent_ipc(
                 claude_rt.get_agent_file_path(".session").write_text(
                     json.dumps(old_session_json), encoding="utf-8"
                 )
+            if latest_member_prompt_tokens(rt_session_dir, "workgroup-8", "checker-8", "claude") != 800:
+                raise AssertionError("Expected active Claude prompt token count of 800 before reset.")
             if not await claude_rt.reset_conversation():
                 raise AssertionError("Expected `ClaudeCodeAgentRuntime.reset_conversation` to archive `.session`.")
+            if latest_member_prompt_tokens(rt_session_dir, "workgroup-8", "checker-8", "claude") != 0:
+                raise AssertionError("Expected active Claude prompt token count to reset to 0.")
             new_claude_id = claude_rt.native_session_id()
             if not new_claude_id or new_claude_id == old_claude_id:
                 raise AssertionError("Expected fresh Claude UUID after `reset_conversation()`.")
@@ -1896,6 +1907,11 @@ async def verify_submit_and_failure_reporting() -> None:
                 f"ir={list(wf.experiments.interrupted_runs)!r}, "
                 f"stop={wf.task.stop_decision!r}, out={wf.report_outcome!r}"
             )
+        wf.exploration_pool.update(rejected_cand_id, analysis_summary="冗长拒绝说明 " * 80)
+        wf.request_report_refresh()
+        await asyncio.gather(wf.ensure_fresh_report(), wf.ensure_fresh_report())
+        if wf.report_flushed_seq < wf.report_dirty_seq:
+            raise AssertionError("Expected `ensure_fresh_report` to flush dirty sequence.")
         zh_paused_report = write_task_report(
             wf.exploration_pool, "测试预算耗尽暂停展示", outcome=wf.report_outcome,
         ).read_text(encoding="utf-8")
@@ -1904,7 +1920,9 @@ async def verify_submit_and_failure_reporting() -> None:
             or "实验中（已暂停）" not in zh_paused_report
             or "已暂停（预计 10m）" not in zh_paused_report
             or "排队待测（已暂停）" not in zh_paused_report
-            or "已拒绝 | 未测量 |" not in zh_paused_report
+            or "已拒绝 | 未测量 | 冗长拒绝说明" not in zh_paused_report
+            or "…" not in zh_paused_report
+            or ("冗长拒绝说明 " * 60) in zh_paused_report
             or "评测运行中" in zh_paused_report
         ):
             raise AssertionError(f"Unexpected Chinese paused `report.md` statuses:\n{zh_paused_report}")

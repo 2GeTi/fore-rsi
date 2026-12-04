@@ -236,6 +236,7 @@ class BaseAgent:
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
     TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
     MAX_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 45.0
+    DEFAULT_CONVERSATION_RESET_TOKENS: ClassVar[int] = 90_000
 
     def __init__(
         self,
@@ -691,6 +692,47 @@ class BaseAgent:
             raise RuntimeError("Wait for the agent's turn to settle before snapshotting its conversation.")
         runtime_source = await self.agent_runtime.snapshot_fork_source()
         return ForkSnapshot(role=type(self), runtime_source=runtime_source)
+
+    def latest_prompt_tokens(self) -> int:
+        """Return the active native conversation's latest single-call prompt size in tokens, or `0`."""
+        from fore_rsi.agent_runtimes.usage import latest_member_prompt_tokens
+
+        return latest_member_prompt_tokens(
+            self.base_workflow.session_directory,
+            self.workgroup.workgroup_name,
+            self.agent_name,
+            self.agent_runtime.harness_name,
+        )
+
+    async def reset_conversation_if_bloated(
+        self,
+        *,
+        max_prompt_tokens: int = DEFAULT_CONVERSATION_RESET_TOKENS,
+    ) -> bool:
+        """Archive and reset this member's native conversation at a clean boundary when bloated.
+
+        Called between completed exploration rounds, drained experiment waves, and scheduled
+        Watchdog reviews so stale multi-hundred-thousand-token transcripts do not accumulate
+        across independent units of work while preserving `self.inbox` and cumulative usage.
+        """
+        if (
+            self.state in (AgentState.RETIRED, AgentState.FAILED)
+            or self.agent_runtime.is_entry_pane
+            or self.agent_runtime.closed
+        ):
+            return False
+        prompt_tokens = self.latest_prompt_tokens()
+        if prompt_tokens < max_prompt_tokens:
+            return False
+        reset = await self.agent_runtime.reset_conversation()
+        if reset:
+            logger.info(
+                "{} reset native conversation at clean boundary (prior prompt={} tokens)",
+                self.get_full_name(),
+                prompt_tokens,
+            )
+            self.base_workflow.publish_agent_states()
+        return reset
 
     async def park_in_place(self) -> None:
         """Retire the agent from active scheduling while keeping its terminal pane open.

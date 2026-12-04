@@ -191,7 +191,9 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                 workflow.shutting_down = True
             raise
         workflow.save_checkpoint()
-        if not ok:
+        if ok:
+            await watchdog.reset_conversation_if_bloated(max_prompt_tokens=1)
+        else:
             logger.warning(
                 "{} did not submit a report for task revision {}.",
                 watchdog.agent_name,
