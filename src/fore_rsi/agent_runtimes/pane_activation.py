@@ -19,30 +19,36 @@ if TYPE_CHECKING:
     from fore_rsi.agent_runtimes.base_runtime import AgentRuntime
 
 __all__ = [
+    "MAX_CONCURRENT_HEADLESS_TURNS",
     "MAX_CONCURRENT_RUNTIME_PROCESSES",
     "MAX_VIEWED_INTERACTIVE_PANES",
     "PaneActivationManager",
     "get_pane_activation_manager",
 ]
 
+
 MAX_VIEWED_INTERACTIVE_PANES = 8
-MAX_CONCURRENT_RUNTIME_PROCESSES = 32
+MAX_CONCURRENT_RUNTIME_PROCESSES = 64
+MAX_CONCURRENT_HEADLESS_TURNS = 128
 
 
 class PaneActivationManager:
     """Coordinate dormant sidebar panes, operator focus wakeups, and LRU interactive CLI eviction.
 
     Keeps non-entry idle members in zero-PTY dormant mode (`0` child processes, `0` FDs) while
-    preserving their sidebar entries and formatted transcripts. Subscribes to `fore-rsi-terminal`
-    `pane.focused` events so clicking any dormant member in the left sidebar immediately activates
-    its native `--resume` CLI in place and evicts unfocused idle panes beyond
+    preserving their sidebar entries and formatted transcripts. Unviewed background turns run via
+    PTY-less headless channels (`headless_turn_semaphore`) whenever supported by the harness,
+    reserving `turn_process_semaphore` exclusively for interactive PTY-backed runtimes. Subscribes
+    to `fore-rsi-terminal` `pane.focused` events so clicking any dormant member in the left sidebar
+    immediately activates its native `--resume` CLI in place and evicts unfocused idle panes beyond
     `MAX_VIEWED_INTERACTIVE_PANES`.
 
     Viewport lifecycle:
         member starts (`not is_entry`) --> mount zero-PTY dormant pane in sidebar
-            +-- workflow turn (`mode="queue"`) --> acquire `turn_process_semaphore` --> run turn
-            |                                  --> turn settles (`sleeping`/`retired`) & unviewed
-            |                                  --> suspend back to zero-PTY dormant transcript
+            +-- workflow turn (`!viewed`, headless) --> acquire `headless_turn_semaphore` (0 PTYs)
+            +-- workflow turn (`viewed` or PTY-only) --> acquire `turn_process_semaphore` (PTY)
+            |                                       --> turn settles (`sleeping`/`retired`) & unviewed
+            |                                       --> suspend back to zero-PTY dormant transcript
             +-- operator clicks sidebar row (`pane.focused`, `attached_clients > 0`)
                 --> instant dormant transcript render (<10 ms)
                 --> `activate_for_viewer()` attaches interactive CLI on existing `pane_id`
@@ -55,11 +61,32 @@ class PaneActivationManager:
         self.viewed_pane_ids: set[str] = set()
         self.attached_clients: int = 0
         self.last_viewed_at: dict[str, float] = {}
-        self.turn_process_semaphore = asyncio.Semaphore(MAX_CONCURRENT_RUNTIME_PROCESSES)
+        self.turn_process_semaphore = asyncio.Semaphore(
+            self.resolve_concurrency_limit(
+                "FORE_RSI_MAX_CONCURRENT_PTY_PANES", MAX_CONCURRENT_RUNTIME_PROCESSES
+            )
+        )
+        self.headless_turn_semaphore = asyncio.Semaphore(
+            self.resolve_concurrency_limit(
+                "FORE_RSI_MAX_CONCURRENT_HEADLESS_TURNS", MAX_CONCURRENT_HEADLESS_TURNS
+            )
+        )
         self.turn_permit_holders: set[AgentRuntime] = set()
+        self.headless_permit_holders: set[AgentRuntime] = set()
         self.listener_task: asyncio.Task[None] | None = None
         self.background_tasks: set[asyncio.Task[None]] = set()
         self.closed = False
+
+    @staticmethod
+    def resolve_concurrency_limit(var_name: str, default: int) -> int:
+        """Return a positive integer override from `os.environ[var_name]`, or `default`."""
+        raw = os.environ.get(var_name, "").strip()
+        if raw:
+            with suppress(ValueError):
+                parsed = int(raw)
+                if parsed >= 1:
+                    return parsed
+        return default
 
     def register(self, runtime: AgentRuntime) -> None:
         """Register `runtime`'s `pane_id` and start the session focus-event listener if needed."""
@@ -90,17 +117,30 @@ class PaneActivationManager:
             self.listener_task = None
 
     async def acquire_turn_permit(self, runtime: AgentRuntime) -> None:
-        """Acquire one `turn_process_semaphore` slot held by `runtime` until its turn settles."""
+        """Acquire one interactive PTY `turn_process_semaphore` slot held until the turn settles."""
         if runtime in self.turn_permit_holders:
             return
+        if runtime in self.headless_permit_holders:
+            self.headless_permit_holders.discard(runtime)
+            self.headless_turn_semaphore.release()
         await self.turn_process_semaphore.acquire()
         self.turn_permit_holders.add(runtime)
 
+    async def acquire_headless_turn_permit(self, runtime: AgentRuntime) -> None:
+        """Acquire one PTY-less `headless_turn_semaphore` slot held until the headless turn settles."""
+        if runtime in self.headless_permit_holders or runtime in self.turn_permit_holders:
+            return
+        await self.headless_turn_semaphore.acquire()
+        self.headless_permit_holders.add(runtime)
+
     def release_turn_permit(self, runtime: AgentRuntime) -> None:
-        """Release `runtime`'s held `turn_process_semaphore` slot if present."""
+        """Release `runtime`'s held PTY or headless turn permit slot if present."""
         if runtime in self.turn_permit_holders:
             self.turn_permit_holders.discard(runtime)
             self.turn_process_semaphore.release()
+        if runtime in self.headless_permit_holders:
+            self.headless_permit_holders.discard(runtime)
+            self.headless_turn_semaphore.release()
 
     def is_pane_viewed(self, pane_id: str | None) -> bool:
         """Return whether an attached interactive terminal client is currently viewing `pane_id`."""
@@ -121,6 +161,8 @@ class PaneActivationManager:
             await self.refresh_snapshot_views()
         if self.is_pane_viewed(runtime.pane_id):
             self.release_turn_permit(runtime)
+            if runtime.headless_active:
+                await runtime.activate_for_viewer()
             await self.evict_lru_interactive_panes()
             return
         await runtime.suspend_if_idle()

@@ -35,6 +35,7 @@ from fore_rsi.workflow_runtimes.exploration_pool import (
     ExplorationSubmission,
 )
 from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
+from fore_rsi.workflow_runtimes.workspace_provisioning import prune_git_worktrees
 
 from ...reference_adoption import (
     ReferenceAdoptionSubmission,
@@ -698,15 +699,7 @@ def reclaim_retired_workspaces(
 
     if pruned_git:
         if baseline_repo is not None:
-            with suppress(OSError, subprocess.SubprocessError):
-                subprocess.run(
-                    ["git", "-C", str(baseline_repo), "worktree", "prune"],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    timeout=10,
-                    check=False,
-                    creationflags=BACKGROUND_PROCESS_FLAGS,
-                )
+            prune_git_worktrees(baseline_repo)
         if shared_cache is not None:
             shared_cache.prune_worktrees()
     return reclaimed

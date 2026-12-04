@@ -139,7 +139,7 @@ export default function serveIpc(pi: ExtensionAPI): void {
   pi.on("ui_prompt_end", () => { inputRequired = undefined; });
 
   pi.on("session_start", async (_event, context) => {
-    if (context.mode !== "tui") return;
+    if (context.mode !== "tui" && context.mode !== "rpc") return;
     const configuredSocket = pi.getFlag(socketFlag);
     const configuredPort = pi.getFlag(portFlag);
     const configuredTokenFile = pi.getFlag(tokenFileFlag);

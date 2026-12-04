@@ -18,7 +18,10 @@ from urllib.parse import quote
 
 from loguru import logger
 
-from fore_rsi.agent_runtimes.ephemeral import EphemeralSubagentResult
+from fore_rsi.agent_runtimes.ephemeral import (
+    DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentResult,
+)
 from fore_rsi.agent_runtimes.pane_activation import get_pane_activation_manager
 from fore_rsi.agent_runtimes.tool_mcp import (
     AgentTool,
@@ -69,6 +72,7 @@ class AgentRuntime(ABC):
     harness_name: ClassVar[str]
     supports_conversation_reset: ClassVar[bool] = True
     supports_ephemeral_subagent: ClassVar[bool] = False
+    can_attach_pane_mid_turn: ClassVar[bool] = False
     TERMINAL_READY_TIMEOUT_MS: ClassVar[int] = 90_000
 
     def __init__(
@@ -287,12 +291,15 @@ class AgentRuntime(ABC):
         """Start a PTY-less background turn backend if supported by this harness, returning `True`."""
         return False
 
+    async def release_headless_for_pane_attach(self) -> None:
+        """Stop any single-writer headless process before attaching an interactive CLI pane."""
+
     def has_live_pane_process(self) -> bool:
         """Return whether an interactive PTY/CLI process is currently attached to `self.pane_id`."""
         return self.terminal_id is not None and not self.dormant and not self.headless_active
 
     async def ensure_turn_ready(self) -> None:
-        """Wake a dormant member and hold a turn-process permit before dispatching a workflow prompt."""
+        """Wake a dormant member and hold a headless or PTY permit before dispatching a prompt."""
         manager = get_pane_activation_manager(self.terminal_session_name)
         async with self.lifecycle:
             if self.closed:
@@ -300,15 +307,35 @@ class AgentRuntime(ABC):
             self.turn_in_progress = True
             try:
                 if not self.dormant:
+                    if self.headless_active:
+                        if manager.is_pane_viewed(self.pane_id):
+                            if not self.is_entry_pane:
+                                await manager.acquire_turn_permit(self)
+                            try:
+                                await self.attach_live_pane_runtime()
+                            except BaseException:
+                                manager.release_turn_permit(self)
+                                raise
+                        elif not self.is_entry_pane:
+                            await manager.acquire_headless_turn_permit(self)
+                        return
                     if not self.is_entry_pane and self.has_live_pane_process():
                         await manager.acquire_turn_permit(self)
                     return
                 if self.workspace_id is None:
                     raise RuntimeError("Start the runtime before dispatching a workflow turn.")
-                if not manager.is_pane_viewed(self.pane_id) and await self.open_headless_turn():
-                    self.dormant = False
-                    self.headless_active = True
-                    return
+                if not manager.is_pane_viewed(self.pane_id):
+                    if not self.is_entry_pane:
+                        await manager.acquire_headless_turn_permit(self)
+                    try:
+                        if await self.open_headless_turn():
+                            self.dormant = False
+                            self.headless_active = True
+                            return
+                    except BaseException:
+                        manager.release_turn_permit(self)
+                        raise
+                    manager.release_turn_permit(self)
                 if not self.is_entry_pane:
                     await manager.acquire_turn_permit(self)
                 try:
@@ -324,8 +351,11 @@ class AgentRuntime(ABC):
         """Attach the native interactive CLI in place onto `self.pane_key` while holding `lifecycle`."""
         if self.workspace_id is None:
             raise RuntimeError("Workspace identity is missing for pane activation.")
+        was_headless = self.headless_active
+        if was_headless:
+            await self.release_headless_for_pane_attach()
         executable = await self.ensure_installed()
-        if not self.headless_active:
+        if not (was_headless and self.can_attach_pane_mid_turn):
             await self.open_conversation()
         command = self.build_launch_command(
             executable, system_prompt=self.effective_system_prompt()
@@ -337,7 +367,7 @@ class AgentRuntime(ABC):
             self.is_entry_pane,
         )
         agent = await self.wait_for_terminal_ready(pane, is_entry=self.is_entry_pane)
-        if not self.headless_active:
+        if not (was_headless and self.can_attach_pane_mid_turn):
             await self.wait_for_dispatch_ready(agent)
         self.dormant = False
         self.headless_active = False
@@ -350,6 +380,13 @@ class AgentRuntime(ABC):
             return
         async with self.lifecycle:
             if self.closed or self.workspace_id is None or self.has_live_pane_process():
+                return
+            if self.headless_active and self.turn_in_progress and not self.can_attach_pane_mid_turn:
+                pane = await self.mount_dormant_pane(
+                    self.workspace_id, initial_state=self.current_pane_state
+                )
+                self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
+                get_pane_activation_manager(self.terminal_session_name).register(self)
                 return
             await self.attach_live_pane_runtime()
 
@@ -386,15 +423,25 @@ class AgentRuntime(ABC):
         manager = get_pane_activation_manager(self.terminal_session_name)
         try:
             if self.workspace_id is not None:
-                pane = await self.mount_dormant_pane(
-                    self.workspace_id, initial_state=self.current_pane_state
-                )
-                self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
-                self.dormant = True
-                self.headless_active = False
-                await self.stop_agent_runtime(fast=True)
+                if self.headless_active:
+                    self.headless_active = False
+                    await self.stop_agent_runtime(fast=True)
+                    pane = await self.mount_dormant_pane(
+                        self.workspace_id, initial_state=self.current_pane_state
+                    )
+                    self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
+                    self.dormant = True
+                else:
+                    pane = await self.mount_dormant_pane(
+                        self.workspace_id, initial_state=self.current_pane_state
+                    )
+                    self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
+                    self.dormant = True
+                    self.headless_active = False
+                    await self.stop_agent_runtime(fast=True)
                 manager.register(self)
             elif not self.dormant:
+                self.headless_active = False
                 await self.stop_agent_runtime(fast=True)
         finally:
             manager.release_turn_permit(self)
@@ -584,7 +631,7 @@ class AgentRuntime(ABC):
         """Return whether this member's terminal pane and control transport are still live."""
         if self.closed:
             return False
-        if self.dormant:
+        if self.dormant or self.headless_active:
             return self.pane_id is not None
         try:
             return await self.get_agent() is not None
@@ -664,6 +711,10 @@ class AgentRuntime(ABC):
     def native_session_id(self) -> str | None:
         """Return this member's native CLI conversation, thread, or session identifier if bound."""
         return None
+
+    def native_active_subagents(self) -> int:
+        """Return the number of native CLI subagents currently running inside this runtime."""
+        return 0
 
     def model_selection(self) -> tuple[str | None, str | None]:
         """Return the native pane's reported model and effort, falling back to launch settings."""
@@ -1168,6 +1219,7 @@ class AgentRuntime(ABC):
         model: str | None = None,
         effort: ReasoningEffort | None = None,
         read_only: bool = False,
+        timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     ) -> EphemeralSubagentResult:
         """Execute a one-shot headless non-interactive subagent turn without persisting sessions."""
         raise NotImplementedError(

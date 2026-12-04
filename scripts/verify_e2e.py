@@ -765,6 +765,184 @@ async def verify_dormant_pane_and_persistent_ipc(
             await ClaudeCodeAgentRuntime.remove_workflow_storage(rt_session_dir)
             if os.name != "nt" and ext_link.is_symlink():
                 raise AssertionError("Expected `ClaudeCodeAgentRuntime.remove_workflow_storage` to unlink archived symlink.")
+
+            # Verify PTY-less headless turns for `ClaudeCodeAgentRuntime` (40 concurrent turns > PTY cap)
+            # and `PiAgentRuntime` (`--mode rpc` IPC socket), plus post-turn dormant suspension.
+            headless_bin = tmp_root / "headless-shims"
+            headless_bin.mkdir(parents=True, exist_ok=True)
+            claude_hl_py = headless_bin / "claude_hl.py"
+            claude_hl_py.write_text(
+                "import json, os, sys, time\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['auth', 'status']:\n"
+                "    print(json.dumps({'loggedIn': True}))\n"
+                "    raise SystemExit(0)\n"
+                "prompt = sys.stdin.read().strip()\n"
+                "sid = None\n"
+                "for flag in ('--session-id', '--resume'):\n"
+                "    if flag in args:\n"
+                "        sid = args[args.index(flag) + 1]\n"
+                "        break\n"
+                "profile = Path(os.environ.get('CLAUDE_CONFIG_DIR') or (Path.home() / '.claude'))\n"
+                "proj = profile / 'projects' / 'headless-test'\n"
+                "proj.mkdir(parents=True, exist_ok=True)\n"
+                "if sid:\n"
+                "    tfile = proj / f'{sid}.jsonl'\n"
+                "    with tfile.open('a', encoding='utf-8') as fh:\n"
+                "        fh.write(json.dumps({'type': 'user', 'message': {'role': 'user', 'content': prompt}}) + '\\n')\n"
+                "        fh.write(json.dumps({'type': 'assistant', 'message': {'id': f'm-{time.time_ns()}', 'role': 'assistant', 'model': 'claude-sonnet-4-6', 'content': [{'type': 'text', 'text': f'Headless reply: {prompt}'}], 'usage': {'input_tokens': 50, 'output_tokens': 10}}}) + '\\n')\n"
+                "time.sleep(0.15)\n"
+                "print(json.dumps({'type': 'system', 'subtype': 'init', 'model': 'claude-sonnet-4-6', 'session_id': sid}), flush=True)\n"
+                "print(json.dumps({'type': 'assistant', 'message': {'model': 'claude-sonnet-4-6', 'content': [{'type': 'text', 'text': f'Headless reply: {prompt}'}]}}), flush=True)\n"
+                "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': f'Headless reply: {prompt}'}), flush=True)\n",
+                encoding="utf-8",
+            )
+            pi_hl_py = headless_bin / "pi_hl.py"
+            pi_hl_py.write_text(
+                "import asyncio, json, os, sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['auth', 'check']:\n"
+                "    print(json.dumps({'status': 'ready'}))\n"
+                "    raise SystemExit(0)\n"
+                "if '--list-models' in args:\n"
+                "    print('openai/gpt-5.4')\n"
+                "    raise SystemExit(0)\n"
+                "if '--mode' not in args or args[args.index('--mode') + 1] != 'rpc':\n"
+                "    raise SystemExit(2)\n"
+                "tok = Path(args[args.index('--fore-rsi-ipc-token-file') + 1]).read_text(encoding='utf-8').strip()\n"
+                "rec = Path(args[args.index('--session') + 1]).resolve()\n"
+                "rec.parent.mkdir(parents=True, exist_ok=True)\n"
+                "if not rec.is_file():\n"
+                "    rec.write_text(json.dumps({'type': 'session', 'id': 'pi-hl-sid'}) + '\\n', encoding='utf-8')\n"
+                "sock = args[args.index('--fore-rsi-ipc-socket') + 1] if '--fore-rsi-ipc-socket' in args else None\n"
+                "port = int(args[args.index('--fore-rsi-ipc-port') + 1]) if '--fore-rsi-ipc-port' in args else None\n"
+                "seq = 0\n"
+                "async def handle(reader, writer):\n"
+                "    global seq\n"
+                "    raw = await reader.readuntil(b'\\r\\n\\r\\n')\n"
+                "    hdr = raw.decode('utf-8', errors='replace')\n"
+                "    lines = hdr.splitlines()\n"
+                "    method, path, _ = lines[0].split(' ', 2)\n"
+                "    auth = ''\n"
+                "    clen = 0\n"
+                "    for ln in lines[1:]:\n"
+                "        low = ln.lower()\n"
+                "        if low.startswith('authorization:'):\n"
+                "            auth = ln.split(':', 1)[1].strip()\n"
+                "        elif low.startswith('content-length:'):\n"
+                "            clen = int(ln.split(':', 1)[1].strip())\n"
+                "    body = await reader.readexactly(clen) if clen else b''\n"
+                "    if auth != f'Bearer {tok}':\n"
+                "        writer.write(b'HTTP/1.1 403 Forbidden\\r\\nContent-Length: 0\\r\\n\\r\\n')\n"
+                "        await writer.drain()\n"
+                "        writer.close()\n"
+                "        return\n"
+                "    if method == 'GET' and path == '/state':\n"
+                "        payload = json.dumps({'record_file': str(rec), 'session_id': 'pi-hl-sid'}).encode()\n"
+                "        writer.write(b'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(payload)).encode() + b'\\r\\n\\r\\n' + payload)\n"
+                "    elif method == 'POST' and path == '/message':\n"
+                "        msg = json.loads(body)['message']\n"
+                "        after = seq\n"
+                "        with rec.open('a', encoding='utf-8') as fh:\n"
+                "            fh.write(json.dumps({'id': f'p-{seq}', 'message': {'role': 'assistant', 'model': 'gpt-5.4', 'provider': 'openai', 'content': f'Pi headless: {msg}', 'usage': {'input': 40, 'output': 10, 'cacheRead': 0, 'cacheWrite': 0}}}) + '\\n')\n"
+                "        seq += 1\n"
+                "        payload = json.dumps({'after': after}).encode()\n"
+                "        writer.write(b'HTTP/1.1 202 Accepted\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(payload)).encode() + b'\\r\\n\\r\\n' + payload)\n"
+                "    elif method == 'GET' and path.startswith('/settled'):\n"
+                "        payload = json.dumps({'settled_seq': seq, 'aborted': False}).encode()\n"
+                "        writer.write(b'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(payload)).encode() + b'\\r\\n\\r\\n' + payload)\n"
+                "    await writer.drain()\n"
+                "    writer.close()\n"
+                "async def main():\n"
+                "    srv = await (asyncio.start_unix_server(handle, path=sock) if sock else asyncio.start_server(handle, '127.0.0.1', port))\n"
+                "    async with srv:\n"
+                "        loop = asyncio.get_running_loop()\n"
+                "        await loop.run_in_executor(None, sys.stdin.read)\n"
+                "asyncio.run(main())\n",
+                encoding="utf-8",
+            )
+            if os.name == "nt":
+                claude_hl_exe = headless_bin / "claude.cmd"
+                claude_hl_exe.write_text(f'@"{sys.executable}" "{claude_hl_py}" %*\r\n', encoding="utf-8")
+                pi_hl_exe = headless_bin / "pi.cmd"
+                pi_hl_exe.write_text(f'@"{sys.executable}" "{pi_hl_py}" %*\r\n', encoding="utf-8")
+            else:
+                claude_hl_exe = headless_bin / "claude"
+                claude_hl_exe.write_text(f"#!{sys.executable}\n" + claude_hl_py.read_text(encoding="utf-8"), encoding="utf-8")
+                claude_hl_exe.chmod(0o755)
+                pi_hl_exe = headless_bin / "pi"
+                pi_hl_exe.write_text(f"#!{sys.executable}\n" + pi_hl_py.read_text(encoding="utf-8"), encoding="utf-8")
+                pi_hl_exe.chmod(0o755)
+
+            prev_claude_env = os.environ.get("FORE_RSI_CLAUDE_EXECUTABLE")
+            prev_path_env = os.environ.get("PATH", "")
+            orig_pty_sem = manager.turn_process_semaphore
+            # Tighten PTY semaphore to 2 permits to prove 36 concurrent headless turns never touch PTY permits.
+            manager.turn_process_semaphore = asyncio.Semaphore(2)
+            hl_claude_runtimes: list[ClaudeCodeAgentRuntime] = []
+            hl_pi_rt = PiAgentRuntime(
+                AgentConfig(harness="pi", model="openai/gpt-5.4"),
+                rt_session_dir,
+                workgroup_name="workgroup-hl-pi",
+                agent_name="explorer-hl-pi",
+                tool_mcp_host=mcp_host,
+            )
+            try:
+                os.environ["FORE_RSI_CLAUDE_EXECUTABLE"] = str(claude_hl_exe)
+                os.environ["PATH"] = f"{headless_bin}{os.pathsep}{prev_path_env}"
+
+                await hl_pi_rt.start(workspace_id, initial_state="sleeping", is_entry=False, system_prompt="PiHL")
+                await hl_pi_rt.send_message("Run headless Pi probe", mode="queue")
+                if (
+                    not hl_pi_rt.headless_active
+                    or hl_pi_rt in manager.turn_permit_holders
+                    or hl_pi_rt not in manager.headless_permit_holders
+                ):
+                    raise AssertionError("Expected `PiAgentRuntime` background turn to run headlessly without PTY permit.")
+                await hl_pi_rt.wait_for_settle()
+                await hl_pi_rt.publish_agent_state_to_pane("sleeping")
+                hl_pi_deadline = time.monotonic() + 5.0
+                while not hl_pi_rt.dormant and time.monotonic() < hl_pi_deadline:
+                    await asyncio.sleep(0.05)
+                if not hl_pi_rt.dormant or not hl_pi_rt.conversation_files():
+                    raise AssertionError("Expected headless `PiAgentRuntime` to persist `session.jsonl` and suspend dormant.")
+
+                for idx in range(36):
+                    rt_item = ClaudeCodeAgentRuntime(
+                        AgentConfig(harness="claude", model="claude-sonnet-4-6"),
+                        rt_session_dir,
+                        workgroup_name=f"wg-hl-{idx}",
+                        agent_name=f"explorer-hl-{idx}",
+                        tool_mcp_host=mcp_host,
+                    )
+                    await rt_item.start(workspace_id, initial_state="sleeping", is_entry=False, system_prompt="ClaudeHL")
+                    hl_claude_runtimes.append(rt_item)
+
+                async def run_one_hl_turn(idx: int, rt_item: ClaudeCodeAgentRuntime) -> None:
+                    await rt_item.send_message(f"Parallel headless prompt {idx}", mode="queue")
+                    if not rt_item.headless_active or rt_item in manager.turn_permit_holders:
+                        raise AssertionError("Headless Claude turn unexpectedly acquired a PTY turn permit.")
+                    await rt_item.wait_for_settle()
+                    if not rt_item.conversation_files():
+                        raise AssertionError(f"Headless Claude runtime {idx} did not bind `<uuid>.jsonl` transcript.")
+
+                await asyncio.wait_for(
+                    asyncio.gather(*(run_one_hl_turn(i, r) for i, r in enumerate(hl_claude_runtimes))),
+                    timeout=20.0,
+                )
+            finally:
+                manager.turn_process_semaphore = orig_pty_sem
+                if prev_claude_env is None:
+                    os.environ.pop("FORE_RSI_CLAUDE_EXECUTABLE", None)
+                else:
+                    os.environ["FORE_RSI_CLAUDE_EXECUTABLE"] = prev_claude_env
+                os.environ["PATH"] = prev_path_env
+                await hl_pi_rt.close(fast=True)
+                await asyncio.gather(*(r.close(fast=True) for r in hl_claude_runtimes), return_exceptions=True)
+                await ClaudeCodeAgentRuntime.remove_workflow_storage(rt_session_dir)
+                shutil.rmtree(hl_pi_rt.session_directory, ignore_errors=True)
         finally:
             await pi_rt.close(fast=True)
             await claude_rt.close(fast=True)
@@ -5119,7 +5297,7 @@ async def verify_checker_pool_and_subagents() -> None:
         bg_child_pid_file = root / "ephemeral_bg_child.pid"
         shim_py = bin_dir / "claude_shim.py"
         shim_py.write_text(
-            "import json, subprocess, sys\n"
+            "import json, subprocess, sys, time\n"
             "args = sys.argv[1:]\n"
             "if args[:2] == ['auth', 'status']:\n"
             "    print(json.dumps({'loggedIn': True}))\n"
@@ -5130,6 +5308,21 @@ async def verify_checker_pool_and_subagents() -> None:
             "model = 'claude-sonnet-4-6'\n"
             "if '--model' in args:\n"
             "    model = args[args.index('--model') + 1]\n"
+            "if 'SLEEP_HANG' in prompt:\n"
+            "    print(json.dumps({\n"
+            "        'type': 'result',\n"
+            "        'subtype': 'success',\n"
+            "        'result': 'Partial analysis before hang',\n"
+            "        'usage': {\n"
+            "            'input_tokens': 100,\n"
+            "            'cache_read_input_tokens': 0,\n"
+            "            'cache_creation_input_tokens': 0,\n"
+            "            'output_tokens': 50,\n"
+            "        },\n"
+            "        'modelUsage': {model: {'inputTokens': 100, 'outputTokens': 50}},\n"
+            "    }), flush=True)\n"
+            "    time.sleep(30)\n"
+            "    raise SystemExit(0)\n"
             "print(json.dumps({\n"
             "    'type': 'result',\n"
             "    'subtype': 'success',\n"
@@ -5184,7 +5377,9 @@ async def verify_checker_pool_and_subagents() -> None:
                     common_constraints={},
                     resources=Resource(
                         deployment_resources={},
-                        experiment_resources=ExperimentResources(units={}),
+                        experiment_resources=ExperimentResources(
+                            units={"gpu0": "A100", "gpu1": "A100"}
+                        ),
                     ),
                     stop_conditions=[],
                     time_budget=None,
@@ -5210,6 +5405,7 @@ async def verify_checker_pool_and_subagents() -> None:
         class HeadlessExplorer(ExplorerAgent):
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 super().__init__(*args, **kwargs)
+                self.explore_hook: Any = None
 
                 async def noop_start(*s_args: Any, **s_kwargs: Any) -> None:
                     return None
@@ -5219,6 +5415,13 @@ async def verify_checker_pool_and_subagents() -> None:
 
                 self.agent_runtime.start = noop_start  # type: ignore[method-assign]
                 self.agent_runtime.close = noop_close  # type: ignore[method-assign]
+
+            async def explore_item(
+                self, exploration_item_id: str, feedback: str | None = None
+            ) -> bool:
+                if self.explore_hook is not None:
+                    return bool(await self.explore_hook(exploration_item_id, feedback))
+                return await super().explore_item(exploration_item_id, feedback)
 
         class HeadlessChecker(CheckerAgent):
             def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -5441,6 +5644,87 @@ async def verify_checker_pool_and_subagents() -> None:
                             f"Ephemeral subagent leaked grandchild process pid={spawned_bg_pid}"
                         )
 
+                    # Verify `delegate_subagent(timeout_seconds=1)` live `active_subagents` state,
+                    # process-tree timeout cleanup, `[TIMED OUT]` audit log, and partial usage.
+                    bg_child_pid_file.unlink(missing_ok=True)
+                    timeout_task = asyncio.create_task(
+                        mcp_session.call_tool(
+                            "delegate_subagent",
+                            {
+                                "prompt": "SLEEP_HANG check timeout",
+                                "harness": "claude",
+                                "model": "claude-sonnet-4-6",
+                                "working_directory": str(root),
+                                "timeout_seconds": 1,
+                            },
+                        )
+                    )
+                    saw_live_subagent = False
+                    states_path = wf.runtime_directory / "agent_states.json"
+                    poll_deadline = time.monotonic() + 2.0
+                    while time.monotonic() < poll_deadline and not timeout_task.done():
+                        if states_path.is_file():
+                            live_states = json.loads(states_path.read_text(encoding="utf-8"))
+                            ex_row = next(
+                                (
+                                    row
+                                    for row in live_states.get("members", ())
+                                    if row.get("agent") == claude_ex.agent_name
+                                ),
+                                None,
+                            )
+                            if (
+                                isinstance(ex_row, dict)
+                                and ex_row.get("active_subagents") == 1
+                                and ex_row.get("max_subagents") == 5
+                            ):
+                                saw_live_subagent = True
+                                break
+                        await asyncio.sleep(0.03)
+                    to_started = time.monotonic()
+                    timeout_res = await timeout_task
+                    if (
+                        not saw_live_subagent
+                        or not timeout_res.is_error
+                        or "timed out after 1s" not in timeout_res.content[0].text
+                        or (time.monotonic() - to_started) > 10.0
+                    ):
+                        raise AssertionError(
+                            f"Expected live `active_subagents=1` and 1s timeout error, got "
+                            f"saw={saw_live_subagent}, res={timeout_res}"
+                        )
+                    post_states = json.loads(states_path.read_text(encoding="utf-8"))
+                    post_ex_row = next(
+                        row
+                        for row in post_states["members"]
+                        if row["agent"] == claude_ex.agent_name
+                    )
+                    if post_ex_row.get("active_subagents") != 0:
+                        raise AssertionError(
+                            f"Expected `active_subagents == 0` after timeout release, got {post_ex_row}"
+                        )
+                    timed_out_logs = [
+                        p
+                        for p in (wf.runtime_directory / "ephemeral_subagents").glob("*.md")
+                        if "[TIMED OUT after 1s]" in p.read_text(encoding="utf-8")
+                    ]
+                    if not timed_out_logs or "Partial analysis before hang" not in timed_out_logs[0].read_text(encoding="utf-8"):
+                        raise AssertionError("Expected `[TIMED OUT after 1s]` audit log with partial output.")
+                    hung_bg_pid = int(bg_child_pid_file.read_text(encoding="utf-8").strip())
+                    for _ in range(25):
+                        try:
+                            hung_proc = psutil.Process(hung_bg_pid)
+                            if (
+                                not hung_proc.is_running()
+                                or hung_proc.status() == psutil.STATUS_ZOMBIE
+                            ):
+                                break
+                        except psutil.NoSuchProcess:
+                            break
+                        await asyncio.sleep(0.02)
+                    else:
+                        raise AssertionError(f"Timed-out subagent leaked grandchild pid={hung_bg_pid}")
+
                     claude_ex.agent_runtime.agent_config.max_subagents = 0
                     disabled_res = await mcp_session.call_tool(
                         "delegate_subagent",
@@ -5460,9 +5744,9 @@ async def verify_checker_pool_and_subagents() -> None:
 
         usage = wf.collect_usage()
         if (
-            usage.total.total_tokens != 2300
-            or usage.by_role["Explorer"].total_tokens != 2300
-            or usage.by_node[id1].total_tokens != 2300
+            usage.total.total_tokens != 2450
+            or usage.by_role["Explorer"].total_tokens != 2450
+            or usage.by_node[id1].total_tokens != 2450
             or usage.total.cost_usd <= 0.0
         ):
             raise AssertionError(f"Ephemeral subagent usage/node attribution missing: {usage}")
@@ -5555,9 +5839,12 @@ async def verify_checker_pool_and_subagents() -> None:
                         "workgroup": "workgroup-1",
                         "agent": "explorer-1",
                         "role": "Explorer",
-                        "state": "sleeping",
+                        "state": "running",
+                        "step": "exploration",
                         "model": "claude-opus-4-6",
                         "effort": "high",
+                        "active_subagents": 2,
+                        "max_subagents": 5,
                     },
                 ]
             },
@@ -5585,6 +5872,7 @@ async def verify_checker_pool_and_subagents() -> None:
                 team_graph.canvas_width > 122
                 or "Review pool 1/2" not in en_text
                 or f"Reviewing #{id1} code & spec…" not in en_text
+                or "sub 2/5" not in en_text
                 or "Pending groups (×3)" not in en_text
                 or "checker  —" in en_text
             ):
@@ -5594,8 +5882,173 @@ async def verify_checker_pool_and_subagents() -> None:
             tui_app.apply_language("zh")
             team_graph.show_team(team_snap, live=True)
             zh_text = str(team_graph.canvas_surface.render())
-            if "审核池 1/2" not in zh_text:
-                raise AssertionError(f"Expected Chinese `审核池 1/2` in TUI, got:\n{zh_text}")
+            if "审核池 1/2" not in zh_text or "子代理 2/5" not in zh_text:
+                raise AssertionError(f"Expected Chinese `审核池 1/2` and `子代理 2/5` in TUI, got:\n{zh_text}")
+
+        # Verify 20-way concurrent locked Git worktree + dirty-overlay provisioning (including
+        # intra-repo symlinks), CoW directory cloning, automatic candidate checkout provisioning,
+        # and risk-tiered fast-probe gating on the existing `wf` session.
+        from fore_rsi.rsi_workflows.default.subflows.experiment_subflow import (
+            ExperimentSubflow,
+        )
+        from fore_rsi.workflow_runtimes.workspace_provisioning import (
+            provision_workspace_checkout,
+            remove_provisioned_workspace,
+        )
+
+        git_base = root / "git-source"
+
+        def init_git_source() -> None:
+            git_base.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "-C", str(git_base), "init", "-q"], check=True)
+            subprocess.run(
+                ["git", "-C", str(git_base), "config", "user.email", "test@example.com"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(git_base), "config", "user.name", "ForeRSI Test"], check=True
+            )
+            write_private_text(git_base / "engine.py", "VERSION = 1\n")
+            tracked = ["engine.py"]
+            if os.name != "nt":
+                write_private_text(git_base / "v1.py", "V = 1\n")
+                write_private_text(git_base / "v2.py", "V = 2\n")
+                (git_base / "active.py").symlink_to("v1.py")
+                tracked.extend(["v1.py", "v2.py", "active.py"])
+            subprocess.run(["git", "-C", str(git_base), "add", *tracked], check=True)
+            subprocess.run(["git", "-C", str(git_base), "commit", "-q", "-m", "init"], check=True)
+            write_private_text(git_base / "engine.py", "VERSION = 2\n")
+            write_private_text(git_base / "overlay_helper.py", "HELPER = True\n")
+            if os.name != "nt":
+                (git_base / "active.py").unlink()
+                (git_base / "active.py").symlink_to("v2.py")
+
+        await asyncio.to_thread(init_git_source)
+
+        wt_targets = [root / "concurrent-wt" / f"wt-{idx}" for idx in range(20)]
+        wt_results = await asyncio.gather(
+            *(asyncio.to_thread(provision_workspace_checkout, git_base, dst) for dst in wt_targets)
+        )
+        if not all(wt_results):
+            raise AssertionError(f"Concurrent 20-way `provision_workspace_checkout` failed: {wt_results}")
+        for dst in wt_targets:
+            if (
+                not (dst / ".git").is_file()
+                or (dst / "engine.py").read_text(encoding="utf-8") != "VERSION = 2\n"
+                or not (dst / "overlay_helper.py").is_file()
+            ):
+                raise AssertionError(f"Worktree overlay incomplete at {dst}")
+            if os.name != "nt" and (
+                not (dst / "active.py").is_symlink()
+                or os.readlink(dst / "active.py") != "v2.py"
+                or (dst / "v1.py").read_text(encoding="utf-8") != "V = 1\n"
+                or (git_base / "v1.py").read_text(encoding="utf-8") != "V = 1\n"
+            ):
+                raise AssertionError(f"Dirty symlink overlay corrupted target at {dst}")
+        await asyncio.gather(
+            *(asyncio.to_thread(remove_provisioned_workspace, dst, git_base) for dst in wt_targets)
+        )
+        wt_list = (
+            await asyncio.to_thread(
+                subprocess.run,
+                ["git", "-C", str(git_base), "worktree", "list", "--porcelain"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        ).stdout
+        if wt_list.count("worktree ") != 1:
+            raise AssertionError(f"Expected pruned worktree list to return to 1 entry, got:\n{wt_list}")
+
+        plain_src = root / "plain-source"
+        write_private_text(plain_src / "kernel.cu", "// cuda kernel\n")
+        write_private_text(plain_src / "__pycache__" / "skip.pyc", "skip")
+        plain_dst = root / "plain-cow-clone"
+        if (
+            not provision_workspace_checkout(plain_src, plain_dst)
+            or not (plain_dst / "kernel.cu").is_file()
+            or (plain_dst / "__pycache__").exists()
+        ):
+            raise AssertionError("Plain-directory CoW `provision_workspace_checkout` failed.")
+
+        # Exercise `ExplorationSubflow.implement_and_review_item` auto-provisioning + fast-probe
+        # bypass directly on `wf` (where `wf.checker_pool` holds an unstarted `HeadlessChecker`
+        # that would stamp `checker_name` and fail `review_exploration` if ever leased).
+        wf.experiments = ExperimentSubflow(wf, "w1")
+        base_ws = wf.workspaces_directory / "0-base"
+        provision_workspace_checkout(git_base, base_ws)
+        wf.exploration_pool.update("0", code_workspace_path=str(base_ws))
+        probe_ws = wf.workspaces_directory / "3-fast-probe"
+        probe_ws.mkdir(parents=True, exist_ok=True)
+        probe_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Fast Probe",
+                description="Single-unit 120s screen",
+                status="approved",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(probe_ws),
+            ),
+            task_revision_number=1,
+            record_entry="## Approved Direction\n",
+        )
+        assert probe_id is not None
+        claude_ex.agent_runtime.agent_config.max_subagents = 5
+
+        async def record_fast_probe(item_id: str, feedback: str | None) -> bool:
+            if not (probe_ws / "engine.py").is_file() or not (probe_ws / ".git").is_file():
+                raise AssertionError(
+                    "Expected `implement_and_review_item` to auto-provision candidate worktree before `explore_item`."
+                )
+            write_private_text(probe_ws / "engine.py", "VERSION = 3\n")
+            wf.exploration_pool.update(
+                item_id,
+                experiment_spec="Run 120s 1-GPU latency probe.",
+                required_units=1,
+                estimated_seconds=120,
+                record_entry="\n### Probe Implementation\nVerified syntax.\n",
+            )
+            return True
+
+        claude_ex.explore_hook = record_fast_probe
+        try:
+            step_res = await wf.exploration.implement_and_review_item(claude_ex.workgroup, probe_id)
+        finally:
+            claude_ex.explore_hook = None
+        fast_item = wf.exploration_pool.get(probe_id)
+        fast_rec = wf.exploration_pool.exploration_record_path(
+            probe_id, name="Fast Probe"
+        ).read_text(encoding="utf-8")
+        if (
+            not isinstance(step_res, asyncio.Future)
+            or fast_item.checker_name is not None
+            or fast_item.status != "queued_for_experiment"
+            or "Exploration preflight — fast-tracked" not in fast_rec
+        ):
+            raise AssertionError(
+                f"Expected fast-probe to bypass `CheckerPool`, got {fast_item}"
+            )
+
+        # High-cost / high-risk cases MUST NOT bypass `CheckerPool`.
+        if wf.exploration.can_bypass_implementation_review("0", had_checker_feedback=False):
+            raise AssertionError("Baseline #0 must never bypass Checker review.")
+        if wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=True):
+            raise AssertionError("Rework after Checker feedback must never bypass Checker review.")
+        wf.exploration_pool.update(probe_id, required_units=2)
+        if wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=False):
+            raise AssertionError("Multi-unit (`required_units=2`) run must never bypass Checker review.")
+        wf.exploration_pool.update(probe_id, required_units=1, estimated_seconds=900)
+        if wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=False):
+            raise AssertionError("Long benchmark (`estimated_seconds=900`) must never bypass Checker review.")
+        wf.exploration_pool.update(
+            probe_id, estimated_seconds=120, parent_exploration_ids=["0", id1]
+        )
+        if wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=False):
+            raise AssertionError("Multi-parent synthesis must never bypass Checker review.")
+        wf.exploration_pool.update(
+            probe_id, parent_exploration_ids=["0"], code_workspace_path=str(base_ws)
+        )
+        if wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=False):
+            raise AssertionError("Shared baseline `#0` checkout must never bypass Checker review.")
 
 
 async def self_lease_once(pool: object, explorer: object) -> str:

@@ -898,6 +898,13 @@ class AntigravityAgentRuntime(AgentRuntime):
                 pass
         return self.conversation_id
 
+    def native_active_subagents(self) -> int:
+        """Return the number of active native `agy` subagents tracked in `transcript.jsonl`."""
+        if self.closed or self.dormant:
+            return 0
+        _, active_on_disk, _ = self.inspect_subagent_state(include_child_mtime=False)
+        return active_on_disk + self.pending_step_spawns
+
     def conversation_files(self) -> tuple[Path, ...]:
         """Return native `transcript.jsonl` files for this member's bound `conversation_id`."""
         conv_id = self.native_session_id()
@@ -1342,6 +1349,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                     self.awaiting_start_deadline = None
                     self.last_prompt_accepted = True
                 self.changed.notify_all()
+                if self.on_model_selection_changed is not None:
+                    self.on_model_selection_changed()
                 return JSONResponse({})
 
             if event_name == "PreToolUse":
@@ -1389,6 +1398,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                             }
                         )
                     self.pending_step_spawns += 1
+                    if self.on_model_selection_changed is not None:
+                        self.on_model_selection_changed()
                     return JSONResponse({"decision": "allow"})
                 if self.workflow_turn_active and tool_name in {
                     "ask_question",
@@ -1456,6 +1467,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                         self.workflow_turn_active = False
                         self.completed_step_cancelled = False
                 self.changed.notify_all()
+                if self.on_model_selection_changed is not None:
+                    self.on_model_selection_changed()
                 return JSONResponse({})
 
         return JSONResponse({})

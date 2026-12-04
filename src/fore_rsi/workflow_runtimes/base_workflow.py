@@ -5,7 +5,6 @@
 
 import asyncio
 import json
-import subprocess
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
@@ -29,11 +28,14 @@ from fore_rsi.agent_runtimes.usage import (
 )
 from fore_rsi.config import AgentConfig, WorkflowConfig
 from fore_rsi.utils.paths import resolve_project_path, write_private_text
-from fore_rsi.utils.process import BACKGROUND_PROCESS_FLAGS
 from fore_rsi.workflow_runtimes.agent_scheduler import AgentScheduler
 from fore_rsi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
 from fore_rsi.workflow_runtimes.workgroup import Workgroup, Workgroups
+from fore_rsi.workflow_runtimes.workspace_provisioning import (
+    prune_git_common_dir,
+    prune_git_worktrees,
+)
 
 if TYPE_CHECKING:
     from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -123,17 +125,10 @@ class SharedCache:
         for entry in self.repos_dir.iterdir():
             if not entry.is_dir():
                 continue
-            if not ((entry / ".git").exists() or (entry / "HEAD").is_file()):
-                continue
-            with suppress(OSError, subprocess.SubprocessError):
-                subprocess.run(
-                    ["git", "-C", str(entry), "worktree", "prune"],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    timeout=10,
-                    check=False,
-                    creationflags=BACKGROUND_PROCESS_FLAGS,
-                )
+            if (entry / ".git").exists():
+                prune_git_worktrees(entry)
+            elif (entry / "HEAD").is_file():
+                prune_git_common_dir(entry)
 
 
 class BaseWorkflow(ABC):
@@ -496,6 +491,8 @@ class BaseWorkflow(ABC):
                     "state": agent.state.value,
                     "active_step": agent.active_step_name,
                     "active_node_ids": active_nodes,
+                    "active_subagents": agent.active_subagent_count(),
+                    "max_subagents": agent.effective_max_subagents(),
                     "native_session_id": runtime.native_session_id(),
                     "transcript_path": str(files[0]) if files else None,
                 }
@@ -535,6 +532,8 @@ class BaseWorkflow(ABC):
                         "item_id": active_nodes[0] if active_nodes else None,
                         "model": model,
                         "effort": effort,
+                        "active_subagents": 0 if paused_all else agent.active_subagent_count(),
+                        "max_subagents": agent.effective_max_subagents(),
                         "native_session_id": runtime.native_session_id(),
                     }
                 )
@@ -551,6 +550,7 @@ class BaseWorkflow(ABC):
                                 entry["state"] = "paused"
                             entry["step"] = None
                             entry["item_id"] = None
+                            entry["active_subagents"] = 0
                     paused_payload = json.dumps({"members": raw_members}, ensure_ascii=False) + "\n"
                     write_private_text(states_file, paused_payload)
                     st = states_file.stat()

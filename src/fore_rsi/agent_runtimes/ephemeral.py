@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Shared result model and process-tree runner for headless ephemeral CLI subagents."""
+"""Shared result model and process-tree runner for headless CLI turns and ephemeral subagents."""
 
 import asyncio
 import os
@@ -20,9 +20,15 @@ if TYPE_CHECKING:
     from .windows_job import WindowsProcessJob
 
 __all__ = [
+    "DEFAULT_EPHEMERAL_TIMEOUT_SECONDS",
     "EphemeralSubagentResult",
     "run_headless_cli",
+    "spawn_headless_tree",
+    "terminate_ephemeral_tree",
+    "wait_for_leader_exit",
 ]
+
+DEFAULT_EPHEMERAL_TIMEOUT_SECONDS = 900
 
 
 @dataclass(frozen=True)
@@ -37,6 +43,7 @@ class EphemeralSubagentResult:
     cache_write_tokens: int = 0
     output_tokens: int = 0
     provider_cost_usd: float | None = None
+    timed_out: bool = False
 
 
 async def run_headless_cli(
@@ -45,45 +52,52 @@ async def run_headless_cli(
     cwd: Path,
     stdin_text: str | None,
     env: Mapping[str, str] | None = None,
-) -> tuple[str, str, int]:
-    """Run a headless CLI for a harness adapter and return its captured output and exit code.
+    timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+) -> tuple[str, str, int, bool]:
+    """Run a headless CLI and return `(stdout, stderr, returncode, timed_out)`.
 
-    Start isolated process --> wait for leader exit --> terminate descendants --> drain output
-        +-- startup failure or cancellation --> release the process tree and pipe readers
+    Execution flow:
+        spawn_headless_tree --> write stdin_text (if given) --> wait_for_leader_exit (bounded)
+            +-- TimeoutError --> terminate_ephemeral_tree --> drain partial stdout/stderr --> timed_out=True
+            +-- normal exit  --> terminate_ephemeral_tree --> drain stdout/stderr         --> timed_out=False
+            +-- CancelledError / error --> terminate_ephemeral_tree & cancel pipe readers --> re-raise
     """
     with ExitStack() as resources:
-        job = None
-        creationflags = BACKGROUND_PROCESS_FLAGS
-        if os.name == "nt":
-            from .windows_job import CREATE_SUSPENDED, WindowsProcessJob
-
-            job = WindowsProcessJob()
-            resources.callback(job.close)
-            creationflags |= CREATE_SUSPENDED
-
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            cwd=str(cwd),
-            env=dict(env) if env is not None else None,
-            stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=(os.name != "nt"),
-            creationflags=creationflags,
+        process, job = await spawn_headless_tree(
+            command,
+            cwd=cwd,
+            env=env,
+            stdin_mode=(
+                asyncio.subprocess.PIPE
+                if stdin_text is not None
+                else asyncio.subprocess.DEVNULL
+            ),
+            stdout_mode=asyncio.subprocess.PIPE,
+            stderr_mode=asyncio.subprocess.PIPE,
         )
+        if job is not None:
+            resources.callback(job.close)
         assert process.stdout is not None and process.stderr is not None
         out_task = asyncio.create_task(process.stdout.read())
         err_task = asyncio.create_task(process.stderr.read())
+        timed_out = False
         try:
-            # Assign the suspended CLI before it can spawn a process that inherits the pipes.
-            if job is not None:
-                job.assign_and_resume(process.pid)
-            if stdin_text is not None and process.stdin is not None:
-                with suppress(BrokenPipeError, ConnectionResetError):
-                    process.stdin.write(stdin_text.encode("utf-8") + b"\n")
-                    await process.stdin.drain()
-                process.stdin.close()
-            await wait_for_leader_exit(process)
+            async def feed_and_wait() -> None:
+                if stdin_text is not None and process.stdin is not None:
+                    with suppress(BrokenPipeError, ConnectionResetError):
+                        process.stdin.write(stdin_text.encode("utf-8") + b"\n")
+                        await process.stdin.drain()
+                    process.stdin.close()
+                await wait_for_leader_exit(process)
+
+            try:
+                if timeout_seconds is not None and timeout_seconds > 0:
+                    async with asyncio.timeout(timeout_seconds):
+                        await feed_and_wait()
+                else:
+                    await feed_and_wait()
+            except TimeoutError:
+                timed_out = True
             await terminate_ephemeral_tree(process, job)
             out_bytes, err_bytes = await asyncio.gather(out_task, err_task)
             await process.wait()
@@ -99,8 +113,46 @@ async def run_headless_cli(
     return (
         out_bytes.decode("utf-8", errors="replace"),
         err_bytes.decode("utf-8", errors="replace"),
-        process.returncode or 0,
+        process.returncode if process.returncode is not None else (-9 if timed_out else 0),
+        timed_out,
     )
+
+
+async def spawn_headless_tree(
+    command: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+    stdin_mode: int | None = asyncio.subprocess.DEVNULL,
+    stdout_mode: int | None = asyncio.subprocess.PIPE,
+    stderr_mode: int | None = asyncio.subprocess.PIPE,
+) -> tuple[asyncio.subprocess.Process, "WindowsProcessJob | None"]:
+    """Start an isolated POSIX process-group or Windows Job Object CLI process without a PTY."""
+    job = None
+    creationflags = BACKGROUND_PROCESS_FLAGS
+    if os.name == "nt":
+        from . import windows_job
+
+        job = windows_job.WindowsProcessJob()
+        creationflags |= windows_job.CREATE_SUSPENDED
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=str(cwd),
+            env=dict(env) if env is not None else None,
+            stdin=stdin_mode,
+            stdout=stdout_mode,
+            stderr=stderr_mode,
+            start_new_session=(os.name != "nt"),
+            creationflags=creationflags,
+        )
+        if job is not None:
+            job.assign_and_resume(process.pid)
+        return process, job
+    except BaseException:
+        if job is not None:
+            job.close()
+        raise
 
 
 async def wait_for_leader_exit(process: asyncio.subprocess.Process) -> None:

@@ -8,9 +8,12 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import socket
 import sys
 from collections.abc import Sequence
+from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from typing import NotRequired, Self, TypedDict
@@ -31,7 +34,13 @@ from fore_rsi.agent_runtimes.base_runtime import (
     MessageDeliveryMode,
     RuntimeForkSource,
 )
-from fore_rsi.agent_runtimes.ephemeral import EphemeralSubagentResult, run_headless_cli
+from fore_rsi.agent_runtimes.ephemeral import (
+    DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentResult,
+    run_headless_cli,
+    spawn_headless_tree,
+    terminate_ephemeral_tree,
+)
 from fore_rsi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
 from fore_rsi.agent_runtimes.pricing import int_field
 from fore_rsi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
@@ -87,6 +96,8 @@ class PiAgentRuntime(AgentRuntime):
         self.ipc_endpoint: IpcEndpoint | None = None
         self.pending_settled_seq: int | None = None
         self.session_id: str | None = None
+        self.headless_process: asyncio.subprocess.Process | None = None
+        self.headless_job = None
         self.tool_mcp.custom_route("/model", methods=["POST"])(self.on_model_event)
         self.session_directory = self.get_agent_file_path("").resolve()
         self.binding_file = self.session_directory / "fork.json"
@@ -242,22 +253,20 @@ class PiAgentRuntime(AgentRuntime):
         executable: Path,
         *,
         system_prompt: str | None = None,
+        headless: bool = False,
     ) -> list[str]:
         """Build the replayable `pi` command wiring IPC, terminal state hooks, tools, and prompts.
 
-        Called by `AgentRuntime.open_runtime()`. Allocates a fresh `0700` Unix socket directory and
-        `0600` bearer-token file per start so secrets never appear in `argv` or `session.json`.
-        Fresh members bind directly to `session.jsonl`; forked members wrap `executable` in
-        `pi_fork.py` so the first launch runs `--fork` and any replay resumes the child session.
+        Called by `AgentRuntime.open_runtime()` (`headless=False`) and `open_headless_turn()`
+        (`headless=True`). Allocates a fresh `0700` Unix socket directory and `0600` bearer-token
+        file per start so secrets never appear in `argv` or `session.json`. Fresh members bind
+        directly to `session.jsonl`; forked members wrap `executable` in `pi_fork.py` so the first
+        launch runs `--fork` and any replay resumes the child session.
         """
         self.harness_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.cleanup_ipc_endpoint()
         endpoint = self.ipc_endpoint = self.create_ipc_endpoint()
-        # Pi deduplicates extensions by path; reuse the user's installed terminal hook if present.
-        hook = pi_agent_directory() / "extensions" / "herdr-agent-state.ts"
         integrations = Path(__file__).resolve().parent
-        if not hook.is_file():
-            hook = terminal_executable().with_name(hook.name)
         stage_runtime_asset(integrations / "context_window.ts", "pi")
         ipc_extension = stage_runtime_asset(integrations / "ipc.ts", "pi")
         launch_arguments = [
@@ -276,9 +285,15 @@ class PiAgentRuntime(AgentRuntime):
             launch_arguments.extend(["--fore-rsi-ipc-socket", endpoint["socket_path"]])
         else:
             launch_arguments.extend(["--fore-rsi-ipc-port", str(endpoint["port"])])
-        launch_arguments.extend(
-            ["--fore-rsi-ipc-token-file", endpoint["token_file"], "--extension", str(hook)]
-        )
+        launch_arguments.extend(["--fore-rsi-ipc-token-file", endpoint["token_file"]])
+        if headless:
+            launch_arguments.extend(["--mode", "rpc"])
+        else:
+            # Pi deduplicates extensions by path; reuse the user's installed terminal hook if present.
+            hook = pi_agent_directory() / "extensions" / "herdr-agent-state.ts"
+            if not hook.is_file():
+                hook = terminal_executable().with_name(hook.name)
+            launch_arguments.extend(["--extension", str(hook)])
 
         launcher: list[str] = []
         if self.branch is None:
@@ -306,6 +321,73 @@ class PiAgentRuntime(AgentRuntime):
         if instructions.is_file():
             launch_arguments.extend(["--append-system-prompt", str(instructions)])
         return [*launcher, str(executable), *self.tool_mcp_args(), *launch_arguments]
+
+    async def open_headless_turn(self) -> bool:
+        """Start a PTY-less `pi --mode rpc` daemon bound to `ipc.ts` and `tool_mcp.ts`."""
+        if self.headless_process is not None and self.headless_process.returncode is None:
+            return True
+        await self.stop_headless_process()
+        executable = await self.ensure_installed()
+        self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
+        command = self.build_launch_command(
+            executable,
+            system_prompt=self.effective_system_prompt(),
+            headless=True,
+        )
+        environment = {**os.environ, **self.launch_environment()}
+        self.headless_process, self.headless_job = await spawn_headless_tree(
+            command,
+            cwd=Path.cwd(),
+            env=environment,
+            stdin_mode=asyncio.subprocess.PIPE,
+            stdout_mode=asyncio.subprocess.DEVNULL,
+            stderr_mode=asyncio.subprocess.DEVNULL,
+        )
+        last_error: BaseException | None = None
+        try:
+            async with asyncio.timeout(self.readiness_timeout_seconds):
+                while True:
+                    if self.headless_process.returncode is not None:
+                        raise RuntimeError(
+                            f"Headless Pi process exited before IPC readiness "
+                            f"(code={self.headless_process.returncode})."
+                        )
+                    try:
+                        await self.bind_live_session(None, connect_retries=3)
+                        return True
+                    except (RuntimeError, OSError, httpx2.HTTPError) as error:
+                        last_error = error
+                        await asyncio.sleep(0.05)
+        except BaseException as exc:
+            await self.stop_headless_process()
+            self.cleanup_ipc_endpoint()
+            if isinstance(exc, TimeoutError) and last_error is not None:
+                raise RuntimeError(f"Headless Pi IPC did not become ready: {last_error}") from exc
+            raise
+
+    async def release_headless_for_pane_attach(self) -> None:
+        """Shut down the headless `pi --mode rpc` daemon cleanly before interactive PTY attach."""
+        await self.stop_headless_process()
+        self.cleanup_ipc_endpoint()
+
+    async def stop_headless_process(self) -> None:
+        """Flush and terminate any running headless `pi --mode rpc` process tree."""
+        process, self.headless_process = self.headless_process, None
+        job, self.headless_job = self.headless_job, None
+        if process is None:
+            return
+        if process.stdin is not None:
+            with suppress(Exception):
+                process.stdin.close()
+        if process.returncode is None and os.name != "nt":
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(process.pid, signal.SIGTERM)
+            with suppress(TimeoutError, OSError):
+                async with asyncio.timeout(0.5):
+                    await process.wait()
+        await terminate_ephemeral_tree(process, job)
+        with suppress(BaseException):
+            await process.wait()
 
     def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
         """Persist `.instructions.md` and member session directory before mounting a dormant pane."""
@@ -415,10 +497,15 @@ class PiAgentRuntime(AgentRuntime):
         async with self.message_lock:
             if mode == "steer" and self.pending_settled_seq is None:
                 raise RuntimeError("Pi member has no active workflow turn to steer.")
-            agent = await self.get_agent()
-            if agent is None:
-                raise RuntimeError("Start the Pi member before sending a message.")
-            await self.bind_live_session(agent)
+            if self.headless_active:
+                if self.headless_process is None or self.headless_process.returncode is not None:
+                    raise RuntimeError("Headless Pi process is no longer running.")
+                await self.bind_live_session(None)
+            else:
+                agent = await self.get_agent()
+                if agent is None:
+                    raise RuntimeError("Start the Pi member before sending a message.")
+                await self.bind_live_session(agent)
             async with self.ipc_client() as client:
                 response = await client.post("/message", json={"message": message, "mode": mode})
                 if response.status_code == 409:
@@ -471,8 +558,9 @@ class PiAgentRuntime(AgentRuntime):
             response.raise_for_status()
 
     async def stop_agent_runtime(self, *, fast: bool = False) -> None:
-        """Stop the Pi pane and remove its private IPC socket directory and token file."""
+        """Stop the Pi pane or headless daemon and remove its private IPC socket and token file."""
         try:
+            await self.stop_headless_process()
             await super().stop_agent_runtime(fast=fast)
         finally:
             self.cleanup_ipc_endpoint()
@@ -497,8 +585,14 @@ class PiAgentRuntime(AgentRuntime):
         return Response(status_code=204)
 
     async def is_healthy(self) -> bool:
-        """Return whether both the Pi pane and its private `ipc.ts` `/state` listener are live."""
+        """Return whether the Pi pane (or headless RPC daemon) and its `ipc.ts` `/state` are live."""
+        if self.dormant:
+            return await super().is_healthy()
         if self.ipc_endpoint is None or not await super().is_healthy():
+            return False
+        if self.headless_active and (
+            self.headless_process is None or self.headless_process.returncode is not None
+        ):
             return False
         try:
             async with asyncio.timeout(5), self.ipc_client() as client:
@@ -560,11 +654,11 @@ class PiAgentRuntime(AgentRuntime):
 
     async def bind_live_session(
         self,
-        agent: dict[str, object],
+        agent: dict[str, object] | None,
         *,
         connect_retries: int = 0,
     ) -> None:
-        """Verify that the terminal pane and `ipc.ts` agree on this member's exact `.jsonl` file.
+        """Verify that `ipc.ts` (and any attached terminal pane) agree on this member's `.jsonl` file.
 
         For newly forked members, records the child filename chosen by Pi into `fork.json` once
         `session_id` and `self.session_directory` match.
@@ -574,13 +668,14 @@ class PiAgentRuntime(AgentRuntime):
             response.raise_for_status()
             state = response.json()
         record = Path(state["record_file"]).resolve()
-        session = agent.get("agent_session")
-        if (
-            not isinstance(session, dict)
-            or session.get("kind") != "path"
-            or Path(session["value"]).resolve() != record
-        ):
-            raise RuntimeError("Pi's terminal and IPC did not report the same transcript.")
+        if agent is not None:
+            session = agent.get("agent_session")
+            if (
+                not isinstance(session, dict)
+                or session.get("kind") != "path"
+                or Path(session["value"]).resolve() != record
+            ):
+                raise RuntimeError("Pi's terminal and IPC did not report the same transcript.")
 
         # Pi names forked files dynamically; persist `record_file` only after ID and parent match.
         if self.branch is not None:
@@ -715,6 +810,7 @@ class PiAgentRuntime(AgentRuntime):
         model: str | None = None,
         effort: ReasoningEffort | None = None,
         read_only: bool = False,
+        timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     ) -> EphemeralSubagentResult:
         """Execute `pi -p --mode json --no-session --no-approve --no-mcp`."""
         excluded = [
@@ -747,8 +843,12 @@ class PiAgentRuntime(AgentRuntime):
         if effort is not None:
             cmd.extend(["--thinking", effort])
         cmd.append(prompt)
-        stdout, stderr, code = await run_headless_cli(cmd, cwd=cwd, stdin_text=None)
+        stdout, stderr, code, timed_out = await run_headless_cli(
+            cmd, cwd=cwd, stdin_text=None, timeout_seconds=timeout_seconds
+        )
         parsed = parse_pi_ephemeral_jsonl(stdout, fallback_model=model)
+        if timed_out:
+            return replace(parsed, timed_out=True)
         if code != 0 and not parsed.output:
             detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
             raise ToolError(f"Ephemeral `pi -p` failed: {detail}")
