@@ -224,7 +224,7 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
 | --- | --- |
 | `report.md` | Live task report with exploration table, baseline `#0` comparisons, and chart embeds (`default` workflow) |
 | `report_assets/` | Generated PNG milestone and search charts (`default` workflow) |
-| `explorations/lineage.sqlite3` | SQLite database backing the exploration lineage graph, measurements, and live scheduling status, paired with the bounded `explorations/frontier_brief.md` summary (`default` workflow) |
+| `explorations/lineage.sqlite3` | SQLite database backing the exploration lineage graph, measurements, and live scheduling status, paired with `explorations/frontier_brief.md` indexing all `mature` nodes (with 1-hop `parents`/`children` links and Pareto multi-metric summaries) plus active and recent branches (`default` workflow) |
 | `explorations/<id>-<name>/` | Per-exploration directory containing `progress.md`, `record.md`, `experiment_report.md`, `experiment_report.json`, per-item `artifacts/`, and `workspace.patch` when a retired workspace is reclaimed |
 | `shared/` | Cross-workgroup message space holding reusable `target_profile.md`, `experiment_runbook.md`, steady-state `profiles/`, and shared `benchmarks/` |
 | `workspaces/<id>-<name>/` | Isolated candidate checkouts and linked Git worktrees matching exploration IDs (`default` workflow) |
