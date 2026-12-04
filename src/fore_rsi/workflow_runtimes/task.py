@@ -410,12 +410,11 @@ class Task:
             return None
         constraints = revision.task_submission.constraints
         status: dict[str, object] = {}
-        if constraints.time_budget is not None:
-            remaining = self.remaining_time_budget_seconds
-            assert remaining is not None
-            status["elapsed_seconds"] = round(self.elapsed_seconds)
-            status["time_budget_seconds"] = round(constraints.time_budget)
-            status["remaining_seconds"] = round(remaining)
+        if (time_budget := constraints.time_budget) is not None:
+            elapsed = self.elapsed_seconds
+            status["elapsed_seconds"] = round(elapsed)
+            status["time_budget_seconds"] = round(time_budget)
+            status["remaining_seconds"] = round(max(0.0, time_budget - elapsed))
         if constraints.token_budget is not None:
             status["used_tokens"] = self.used_tokens
             status["token_budget"] = constraints.token_budget

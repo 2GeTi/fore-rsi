@@ -1032,18 +1032,20 @@ class ExperimentSubflow:
         tracked_pid: int | None = None
         pid_created_at: float | None = None
         pid_exited = False
+        previous_pid_exited = False
         if pid is not None and pid > 0:
             tracked_pid = pid
             pid_created_at = tracked_pid_create_time(pid)
             pid_exited = not is_tracked_pid_running(pid, pid_created_at)
-        elif (
-            pid is None
-            and existing is not None
-            and existing.pid is not None
-        ):
-            tracked_pid = existing.pid
-            pid_created_at = existing.pid_created_at
-            pid_exited = existing.pid_exited or not is_tracked_pid_running(tracked_pid, pid_created_at)
+        elif pid is None and existing is not None and existing.pid is not None:
+            # Use an exited PID to suppress the warning without carrying it into scheduling.
+            previous_pid_exited = existing.pid_exited or not is_tracked_pid_running(
+                existing.pid,
+                existing.pid_created_at,
+            )
+            if not previous_pid_exited:
+                tracked_pid = existing.pid
+                pid_created_at = existing.pid_created_at
 
         now = monotonic()
         started_at = existing.started_at if existing is not None else now
@@ -1053,7 +1055,7 @@ class ExperimentSubflow:
         )
         remaining_budget = (
             self.workflow.task.remaining_time_budget_seconds
-            if remaining_estimate is not None and not pid_exited else None
+            if remaining_estimate is not None and not (pid_exited or previous_pid_exited) else None
         )
 
         # Stage: When a local wrapper PID is tracked (`watch_running_experiments` polls OS exit every
