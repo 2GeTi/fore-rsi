@@ -1212,10 +1212,10 @@ def resolve_uniform_model_tag(members: Sequence[AgentMemberSnapshot]) -> str:
 
 
 def member_model_rows(
-    member: AgentMemberSnapshot | None, shared_model: str, width: int
+    member: AgentMemberSnapshot, shared_model: str, width: int
 ) -> list[Text]:
     """Provide the member's model row when the zone header does not display it."""
-    tag = format_member_model(member) if member is not None else ""
+    tag = format_member_model(member)
     if tag and tag != shared_model:
         return [padded_box_line(Text(f"  {tag}", style="dim"), width=width)]
     return []

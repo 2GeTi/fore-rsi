@@ -37,7 +37,6 @@ from fore_rsi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout,
 )
 
-from ..agents.checker import CheckerAgent
 from ..agents.experimenter import ExperimenterAgent
 from ..agents.explorer import ExplorerAgent
 from ..agents.explorer.tools import (
@@ -546,7 +545,7 @@ class ExplorationSubflow:
                 *(
                     agent.reset_conversation_if_bloated()
                     for agent in group.agents.values()
-                    if isinstance(agent, (ExplorerAgent, CheckerAgent))
+                    if isinstance(agent, ExplorerAgent)
                 )
             )
         selected = await self.select_direction(group, assignment)
@@ -2257,8 +2256,6 @@ class ExplorationSubflow:
         for group, cp in ordered:
             if ExplorerAgent.role_name in group.saved_agent_names:
                 cp.explorer_name = group.saved_agent_names[ExplorerAgent.role_name]
-            if CheckerAgent.role_name in group.saved_agent_names:
-                cp.checker_name = group.saved_agent_names[CheckerAgent.role_name]
             cp.dormant = group in self.dormant_groups
             cp.idle_search = group in self.idle_search_groups
             cp.finish_review_attempts = self.finish_review_attempts[group]
