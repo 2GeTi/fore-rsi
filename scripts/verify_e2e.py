@@ -1855,9 +1855,6 @@ async def verify_submit_and_failure_reporting() -> None:
                 }
             )
         )
-        b_status = wf.task.budget_status()
-        if b_status is None or b_status.get("remaining_seconds") != 300 or b_status.get("cost_budget_usd") != 10.0:
-            raise AssertionError(f"Unexpected `Task.budget_status()`: {b_status!r}")
         rendered_sel = wf.render_role_prompt(
             "explorer/select_direction.j2",
             {
@@ -1873,11 +1870,11 @@ async def verify_submit_and_failure_reporting() -> None:
             },
         )
         if (
-            "Session budget status:" not in rendered_sel
+            "Session budget status:" in rendered_sel
             or "Active sibling branches" not in rendered_sel
             or "Concurrent direction selection:" not in rendered_sel
         ):
-            raise AssertionError(f"`select_direction.j2` missing budget/sibling context:\n{rendered_sel}")
+            raise AssertionError(f"Unexpected budget/sibling context in `select_direction.j2`:\n{rendered_sel}")
         tracked_res = wf.experiments.track_member_experiment(
             budget_exp,
             exp_cand_id,
@@ -1886,8 +1883,8 @@ async def verify_submit_and_failure_reporting() -> None:
             experiment_commands=["bash run.sh"],
             estimated_seconds=600,
         )
-        if "budget_warning" not in tracked_res:
-            raise AssertionError(f"Expected `budget_warning` when `estimated_seconds > remaining_seconds`: {tracked_res!r}")
+        if "budget_warning" in tracked_res:
+            raise AssertionError(f"Unexpected slacking-inducing `budget_warning`: {tracked_res!r}")
         budget_stop_obj = TaskStop("budget", "Task cost budget exhausted ($5.10 / $5.00).", 1)
         wf.task.record_stop(budget_stop_obj)
         if not wf.is_resumable_shutdown:
@@ -2160,6 +2157,113 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             or await exp2.check_experiments(("2",)) is not None
         ):
             raise AssertionError("Out-of-step `submit_experiment_report` did not release gpu1 cleanly.")
+
+        # Settle #5 (`gpu0, gpu2, gpu3`) and #6 so all 4 GPUs are free, then verify priority,
+        # short-screen duration, ephemeral warm-state affinity (`reusable_tags` + warm unit),
+        # and `MAX_FAST_LANE_BYPASSES` anti-starvation ordering.
+        team.finish_measurement(
+            "5",
+            ExperimentReport(
+                text="Done 5",
+                summary="ok",
+                resources_released=True,
+                experiment_commands=["bash run.sh"],
+                estimated_seconds=600,
+            ),
+        )
+        team.team_experiments.pop("6", None)
+        wf.exploration_pool.update("2", status="mature", reusable_tags=["sglang-warm-mtp"])
+        team.member_warm_states[exp2].reusable_tags = frozenset({"sglang-warm-mtp"})
+
+        cold_long_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Cold-Long",
+                description="Long cold benchmark",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ws),
+                experiment_spec="Run 1200s full",
+                experiment_priority="low",
+                estimated_seconds=1200,
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        fast_screen_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Fast-Screen",
+                description="45s targeted screen",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ws),
+                experiment_spec="Run 45s screen",
+                experiment_priority="normal",
+                estimated_seconds=45,
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        hot_reuse_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Hot-Reuse",
+                description="Reuses exp2 warm MTP server state on gpu1",
+                parent_exploration_ids=["2"],
+                code_workspace_path=str(ws),
+                experiment_spec="Reuse hot MTP state",
+                experiment_priority="normal",
+                estimated_seconds=180,
+                reusable_tags=["sglang-warm-mtp"],
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        critical_synth_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Crit-Synth",
+                description="Critical multi-parent synthesis",
+                parent_exploration_ids=["0", "2"],
+                code_workspace_path=str(ws),
+                experiment_spec="Synthesize 0+2",
+                experiment_priority="critical",
+                estimated_seconds=300,
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        for cid in (cold_long_id, fast_screen_id, hot_reuse_id, critical_synth_id):
+            team.queue_exploration_item_for_experiment(cid)
+
+        ranked_before = team.ordered_waiting_ids(
+            active_warm_members=[exp1, exp2], free_pool=team.free_units()
+        )
+        if ranked_before[-1] != cold_long_id or ranked_before[0] not in (critical_synth_id, hot_reuse_id):
+            raise AssertionError(
+                f"Expected critical/hot-reuse and fast screen ahead of cold 1200s run, got {ranked_before}"
+            )
+
+        # Restrict to 1 free GPU (`gpu0`, `gpu2`, `gpu3` temporarily leased) + both Experimenters idle:
+        # `hot_reuse_id` or `critical_synth_id` sharing warm state with `exp2` must route to `exp2` on `gpu1`!
+        team.experiment_leases["hold"] = ("gpu0", "gpu2", "gpu3")
+        exp1.dispatched_batches.clear()
+        exp2.dispatched_batches.clear()
+        async with asyncio.TaskGroup() as tg:
+            team.dispatch_to_idle_experimenters(tg)
+        team.experiment_leases.pop("hold", None)
+        if not exp2.dispatched_batches or exp1.dispatched_batches:
+            raise AssertionError(
+                f"Expected warm-affine Experimenter `exp2` (`gpu1`) to win dispatch, got exp1={exp1.dispatched_batches}, exp2={exp2.dispatched_batches}"
+            )
+        first_picked = exp2.dispatched_batches[0][0]
+        if team.experiment_leases.get(first_picked) != ("gpu1",):
+            raise AssertionError(f"Expected warm unit `gpu1` lease, got {team.experiment_leases}")
+
+        # Verify `MAX_FAST_LANE_BYPASSES` promotes an aged item ahead of newer fast-lane items.
+        team.fast_lane_bypasses[cold_long_id] = 3
+        ranked_aged = team.ordered_waiting_ids(
+            active_warm_members=[exp1, exp2], free_pool=team.free_units()
+        )
+        if ranked_aged[0] != cold_long_id:
+            raise AssertionError(
+                f"Expected anti-starvation ceiling to promote `{cold_long_id}` to head, got {ranked_aged}"
+            )
 
 
 def verify_builtin_workflows_and_prompts() -> None:
