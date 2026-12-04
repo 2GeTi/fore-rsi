@@ -19,6 +19,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from stat import S_ISREG
 from time import monotonic
 from typing import TYPE_CHECKING, Literal
 
@@ -64,6 +65,9 @@ if TYPE_CHECKING:
 
 DEFAULT_CHECK_INTERVAL_SECONDS = 60.0
 PID_STALL_CHECK_INTERVAL_SECONDS = 300.0
+PROCESS_TREE_STALL_SECONDS = 180.0
+ACTIVITY_SAMPLE_INTERVAL_SECONDS = 15.0
+MIN_OVERRUN_CHECK_SECONDS = 45.0
 MIN_CHECK_INTERVAL_SECONDS = 5.0
 MAX_CHECK_INTERVAL_SECONDS = 1800.0
 PID_POLL_INTERVAL_SECONDS = 2.0
@@ -101,15 +105,70 @@ class RunningExperiment:
     pid_exited: bool = False
     # Units leased by this run until it settles.
     units: tuple[str, ...] = ()
+    last_sampled_at: float = 0.0
+    last_activity_at: float = 0.0
+    last_activity_signature: tuple[object, ...] | None = None
+    stall_wake_count: int = 0
+    overrun_woken: bool = False
+    wake_reason: str | None = None
 
-    def refresh_pid(self, now: float) -> None:
-        """Mark `pid_exited` and advance `next_check_at` to `now` if the tracked local PID exited."""
+    def refresh_pid(
+        self,
+        now: float,
+        *,
+        artifacts_dir: Path | None = None,
+        estimated_seconds: int | None = None,
+    ) -> None:
+        """Refresh PID exit, process-tree/artifact stall state, and estimate-overrun wakeups."""
+        if self.last_activity_at <= 0.0:
+            self.last_activity_at = self.started_at
         if (
             self.pid is not None
             and not self.pid_exited
             and not is_tracked_pid_running(self.pid, self.pid_created_at)
         ):
             self.pid_exited = True
+            self.wake_reason = "pid_exited"
+            self.next_check_at = min(self.next_check_at, now)
+            return
+
+        if (
+            estimated_seconds is not None
+            and not self.overrun_woken
+            and (now - self.started_at)
+            >= max(float(estimated_seconds) * 1.25, float(estimated_seconds) + MIN_OVERRUN_CHECK_SECONDS)
+        ):
+            self.overrun_woken = True
+            self.wake_reason = "overran_estimate"
+            self.next_check_at = min(self.next_check_at, now)
+
+        if self.pid is None or self.pid_exited:
+            return
+        if (now - self.last_sampled_at) < ACTIVITY_SAMPLE_INTERVAL_SECONDS:
+            return
+        self.last_sampled_at = now
+        sig = (
+            sample_process_tree_activity(self.pid, self.pid_created_at),
+            sample_directory_activity(artifacts_dir),
+        )
+        if self.last_activity_signature is None:
+            self.last_activity_signature = sig
+            self.last_activity_at = now
+            return
+        if sig != self.last_activity_signature:
+            self.last_activity_signature = sig
+            self.last_activity_at = now
+            if self.wake_reason == "stalled_process_tree":
+                self.wake_reason = None
+            return
+        stall_threshold = min(
+            MAX_CHECK_INTERVAL_SECONDS,
+            PROCESS_TREE_STALL_SECONDS * (2 ** min(3, self.stall_wake_count)),
+        )
+        if (now - self.last_activity_at) >= stall_threshold:
+            self.stall_wake_count += 1
+            self.last_activity_at = now
+            self.wake_reason = "stalled_process_tree"
             self.next_check_at = min(self.next_check_at, now)
 
 
@@ -817,8 +876,13 @@ class ExperimentSubflow:
 
             now = monotonic()
             next_wakeup: float | None = None
-            for run in tuple(self.running_experiments.values()):
-                run.refresh_pid(now)
+            for item_id, run in tuple(self.running_experiments.items()):
+                artifacts_dir, estimated_seconds = self.item_artifacts_and_estimate(item_id)
+                run.refresh_pid(
+                    now,
+                    artifacts_dir=artifacts_dir,
+                    estimated_seconds=estimated_seconds,
+                )
                 if run.pid_exited or now >= run.next_check_at:
                     if run.owner in self.busy_members:
                         continue
@@ -826,6 +890,12 @@ class ExperimentSubflow:
                     wake_at = now + 1.0
                 else:
                     wake_at = run.next_check_at
+                    if estimated_seconds is not None and not run.overrun_woken:
+                        overrun_at = run.started_at + max(
+                            float(estimated_seconds) * 1.25,
+                            float(estimated_seconds) + MIN_OVERRUN_CHECK_SECONDS,
+                        )
+                        wake_at = min(wake_at, overrun_at)
                     if run.pid is not None and not run.pid_exited:
                         wake_at = min(wake_at, now + PID_POLL_INTERVAL_SECONDS)
 
@@ -1196,7 +1266,8 @@ class ExperimentSubflow:
         )
 
         # Stage: When a local wrapper PID is tracked (`watch_running_experiments` polls OS exit every
-        # 2s), avoid 60s LLM polling churn by setting the fallback timer to a stall-safety horizon
+        # 2s and samples process-tree/artifact activity every 15s), bound the fallback reminder to
+        # the estimate overrun horizon (or `PID_STALL_CHECK_INTERVAL_SECONDS` when unestimated)
         # unless the Experimenter explicitly requested `check_after_seconds`.
         if check_after_seconds is not None:
             interval = max(
@@ -1204,10 +1275,13 @@ class ExperimentSubflow:
                 min(MAX_CHECK_INTERVAL_SECONDS, float(check_after_seconds)),
             )
         elif tracked_pid is not None:
-            interval = min(
-                MAX_CHECK_INTERVAL_SECONDS,
-                max(PID_STALL_CHECK_INTERVAL_SECONDS, (remaining_estimate or 0.0) * 1.15),
-            )
+            if remaining_estimate is not None:
+                interval = min(
+                    MAX_CHECK_INTERVAL_SECONDS,
+                    max(MIN_OVERRUN_CHECK_SECONDS, remaining_estimate * 1.25 + 30.0),
+                )
+            else:
+                interval = PID_STALL_CHECK_INTERVAL_SECONDS
         else:
             interval = DEFAULT_CHECK_INTERVAL_SECONDS
 
@@ -1231,6 +1305,20 @@ class ExperimentSubflow:
                     "Lease at least one resource unit with set_experiment_resources before tracking a running experiment."
                 )
 
+        same_pid = (
+            existing is not None
+            and tracked_pid is not None
+            and tracked_pid == existing.pid
+        )
+        overrun_deadline = (
+            started_at
+            + max(
+                float(resolved_estimate) * 1.25,
+                float(resolved_estimate) + MIN_OVERRUN_CHECK_SECONDS,
+            )
+            if resolved_estimate is not None
+            else None
+        )
         self.experiment_leases[exploration_id] = leased_units
         self.running_experiments[exploration_id] = RunningExperiment(
             exploration_id=exploration_id,
@@ -1243,6 +1331,12 @@ class ExperimentSubflow:
             pid_created_at=pid_created_at,
             pid_exited=pid_exited,
             units=leased_units,
+            last_sampled_at=existing.last_sampled_at if same_pid else 0.0,
+            last_activity_at=now,
+            last_activity_signature=existing.last_activity_signature if same_pid else None,
+            stall_wake_count=existing.stall_wake_count if same_pid else 0,
+            overrun_woken=overrun_deadline is not None and now >= overrun_deadline,
+            wake_reason="pid_exited" if pid_exited else None,
         )
         self.interrupted_runs.pop(exploration_id, None)
         self.fast_lane_bypasses.pop(exploration_id, None)
@@ -1446,6 +1540,8 @@ class ExperimentSubflow:
         now = monotonic()
         running = []
         for item_id, run in self.running_experiments.items():
+            artifacts_dir, estimated_seconds = self.item_artifacts_and_estimate(item_id)
+            run.refresh_pid(now, artifacts_dir=artifacts_dir, estimated_seconds=estimated_seconds)
             item = self.exploration_pool.get(item_id)
             running.append({
                 "exploration_id": item_id,
@@ -1454,6 +1550,7 @@ class ExperimentSubflow:
                 "estimated_seconds": item.estimated_seconds,
                 "units": list(self.experiment_leases.get(item_id, run.units)),
                 "elapsed_seconds": int(max(0.0, now - run.started_at)),
+                "wake_reason": run.wake_reason,
                 "note": run.note,
             })
         return {
@@ -2294,14 +2391,21 @@ class ExperimentSubflow:
             item_id for item_id, run in self.running_experiments.items() if run.owner is member
         )
 
+    def item_artifacts_and_estimate(self, item_id: str) -> tuple[Path, int | None]:
+        """Return the resolved `artifacts/` directory and `estimated_seconds` for `item_id`."""
+        item = self.exploration_pool.get(item_id)
+        artifacts_dir = (self.exploration_pool.item_directory(item_id, item.name) / "artifacts").resolve()
+        return artifacts_dir, item.estimated_seconds
+
     def due_running_ids(self, member: ExperimenterAgent) -> tuple[str, ...]:
-        """Return `member`'s tracked background runs whose PID exited or reminder timer elapsed."""
+        """Return `member`'s tracked background runs whose PID exited, stalled, overran, or became due."""
         now = monotonic()
         due: list[str] = []
         for item_id, run in self.running_experiments.items():
             if run.owner is not member:
                 continue
-            run.refresh_pid(now)
+            artifacts_dir, estimated_seconds = self.item_artifacts_and_estimate(item_id)
+            run.refresh_pid(now, artifacts_dir=artifacts_dir, estimated_seconds=estimated_seconds)
             if run.pid_exited or now >= run.next_check_at:
                 due.append(item_id)
         return tuple(due)
@@ -2315,8 +2419,9 @@ class ExperimentSubflow:
         for item_id, run in self.running_experiments.items():
             if run.owner is not member or item_id == exclude_id:
                 continue
-            run.refresh_pid(now)
             item = self.exploration_pool.get(item_id)
+            artifacts_dir = (self.exploration_pool.item_directory(item_id, item.name) / "artifacts").resolve()
+            run.refresh_pid(now, artifacts_dir=artifacts_dir, estimated_seconds=item.estimated_seconds)
             entries.append({
                 "exploration_id": item_id,
                 "name": item.name,
@@ -2324,14 +2429,13 @@ class ExperimentSubflow:
                 "elapsed_seconds": int(max(0.0, now - run.started_at)),
                 "pid": run.pid,
                 "pid_running": (not run.pid_exited) if run.pid is not None else None,
+                "wake_reason": run.wake_reason,
                 "seconds_until_check": int(max(0.0, run.next_check_at - now)),
                 "units": list(self.experiment_leases.get(item_id, run.units)),
                 "experiment_commands": list(item.experiment_commands),
                 "note": run.note,
                 "code_workspace_path": item.code_workspace_path,
-                "artifacts_directory": str(
-                    (self.exploration_pool.item_directory(item_id, item.name) / "artifacts").resolve()
-                ),
+                "artifacts_directory": str(artifacts_dir),
                 "exploration_record_path": str(
                     self.exploration_pool.exploration_record_path(item_id, name=item.name)
                 ),
@@ -2353,8 +2457,9 @@ class ExperimentSubflow:
         for item_id, run in self.running_experiments.items():
             if run.owner is member:
                 continue
-            run.refresh_pid(now)
             item = self.exploration_pool.get(item_id)
+            artifacts_dir = (self.exploration_pool.item_directory(item_id, item.name) / "artifacts").resolve()
+            run.refresh_pid(now, artifacts_dir=artifacts_dir, estimated_seconds=item.estimated_seconds)
             entries.append({
                 "owner": run.owner.get_full_name(),
                 "exploration_id": item_id,
@@ -2901,3 +3006,57 @@ def is_tracked_pid_running(pid: int, created_at: float | None) -> bool:
         return created_at is None and psutil.pid_exists(pid)
     except (psutil.Error, OSError):
         return False
+
+
+def sample_process_tree_activity(
+    pid: int, created_at: float | None,
+) -> tuple[float, tuple[tuple[int, float], ...]] | None:
+    """Sample cumulative CPU seconds and live child identities across `pid`'s local process tree."""
+    if pid <= 0:
+        return None
+    try:
+        root = psutil.Process(pid)
+        if created_at is not None and abs(root.create_time() - created_at) > 1.0:
+            return None
+        processes = [root, *root.children(recursive=True)]
+    except (psutil.Error, OSError):
+        return None
+
+    total_cpu = 0.0
+    child_identities: list[tuple[int, float]] = []
+    for index, proc in enumerate(processes):
+        try:
+            times = proc.cpu_times()
+            total_cpu += float(times.user + times.system)
+            total_cpu += float(
+                getattr(times, "children_user", 0.0) + getattr(times, "children_system", 0.0)
+            )
+            if index > 0:
+                child_identities.append((proc.pid, round(proc.create_time(), 1)))
+        except (psutil.Error, OSError):
+            continue
+    child_identities.sort()
+    return (round(total_cpu, 2), tuple(child_identities))
+
+
+def sample_directory_activity(directory: Path | None) -> tuple[int, int, int]:
+    """Return `(file_count, latest_mtime_ns, total_bytes)` across regular files under `directory`."""
+    if directory is None or not directory.is_dir():
+        return (0, 0, 0)
+    count = 0
+    latest_mtime_ns = 0
+    total_bytes = 0
+    try:
+        for candidate in directory.rglob("*"):
+            try:
+                st = candidate.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not S_ISREG(st.st_mode):
+                continue
+            count += 1
+            latest_mtime_ns = max(latest_mtime_ns, st.st_mtime_ns)
+            total_bytes += st.st_size
+    except OSError:
+        return (count, latest_mtime_ns, total_bytes)
+    return (count, latest_mtime_ns, total_bytes)

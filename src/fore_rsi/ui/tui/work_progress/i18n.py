@@ -100,6 +100,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Task knowledge": "任务知识库",
     "Domain knowledge ({count})": "知识（{count} 篇）",
     "Meta-knowledge ({count})": "元知识（{count} 篇）",
+    "+{count} files": "+{count} 个文件",
+    "Companion files ({count})": "配套文件（{count}）",
     "Session": "本会话沉淀",
     "Built-in": "内置基线",
     "No knowledge entries yet": "暂无知识沉淀",

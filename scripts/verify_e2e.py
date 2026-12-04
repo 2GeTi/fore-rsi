@@ -2790,6 +2790,88 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                         ),
                     )
 
+        # Verify `RunningExperiment.refresh_pid` early wakeups (`overran_estimate` + `stalled_process_tree`
+        # with exponential backoff) and artifact-write liveness reset on a real sleeping child process.
+        from fore_rsi.rsi_workflows.default.subflows.experiment_subflow import (
+            ACTIVITY_SAMPLE_INTERVAL_SECONDS,
+            MIN_OVERRUN_CHECK_SECONDS,
+            PROCESS_TREE_STALL_SECONDS,
+            RunningExperiment,
+            tracked_pid_create_time,
+        )
+
+        stall_art_dir = wf.session_directory / "stall-artifacts"
+        stall_art_dir.mkdir(parents=True, exist_ok=True)
+        sleeper = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import time; time.sleep(60)"
+        )
+        try:
+            created_stamp = tracked_pid_create_time(sleeper.pid)
+            base_t = 1000.0
+            stalled_run = RunningExperiment(
+                exploration_id=bg_base_id,
+                owner=exp1,
+                started_at=base_t,
+                next_check_at=base_t + 900.0,
+                pid=sleeper.pid,
+                pid_created_at=created_stamp,
+                units=("gpu0",),
+            )
+            stalled_run.refresh_pid(base_t + 20.0, artifacts_dir=stall_art_dir, estimated_seconds=60)
+            if stalled_run.wake_reason is not None or stalled_run.next_check_at != base_t + 900.0:
+                raise AssertionError(f"Unexpected early wakeup at +20s: {stalled_run!r}")
+
+            overrun_t = base_t + max(60.0 * 1.25, 60.0 + MIN_OVERRUN_CHECK_SECONDS) + 1.0
+            stalled_run.refresh_pid(overrun_t, artifacts_dir=stall_art_dir, estimated_seconds=60)
+            if (
+                stalled_run.wake_reason != "overran_estimate"
+                or not stalled_run.overrun_woken
+                or stalled_run.next_check_at > overrun_t
+            ):
+                raise AssertionError(f"Expected `overran_estimate` wakeup, got {stalled_run!r}")
+
+            # Simulate Experimenter resetting `next_check_at` with raised estimate (600s); artifact
+            # growth at +150s must reset the stall clock, and zero CPU + zero artifact change across
+            # `PROCESS_TREE_STALL_SECONDS` (180s) must wake with `stalled_process_tree` then back off 2x.
+            stalled_run.next_check_at = base_t + 900.0
+            stalled_run.overrun_woken = False
+            stalled_run.wake_reason = None
+            (stall_art_dir / "step.log").write_text("epoch 1\n", encoding="utf-8")
+            stalled_run.refresh_pid(
+                base_t + 150.0,
+                artifacts_dir=stall_art_dir,
+                estimated_seconds=600,
+            )
+            if stalled_run.wake_reason is not None:
+                raise AssertionError("Artifact write should keep process-tree activity fresh.")
+
+            stall_fire_t = base_t + 150.0 + PROCESS_TREE_STALL_SECONDS + ACTIVITY_SAMPLE_INTERVAL_SECONDS
+            stalled_run.refresh_pid(
+                stall_fire_t,
+                artifacts_dir=stall_art_dir,
+                estimated_seconds=600,
+            )
+            if (
+                stalled_run.wake_reason != "stalled_process_tree"
+                or stalled_run.stall_wake_count != 1
+                or stalled_run.next_check_at > stall_fire_t
+            ):
+                raise AssertionError(f"Expected `stalled_process_tree` wakeup #1, got {stalled_run!r}")
+
+            stalled_run.next_check_at = stall_fire_t + 900.0
+            stalled_run.wake_reason = None
+            stalled_run.refresh_pid(
+                stall_fire_t + PROCESS_TREE_STALL_SECONDS + ACTIVITY_SAMPLE_INTERVAL_SECONDS,
+                artifacts_dir=stall_art_dir,
+                estimated_seconds=600,
+            )
+            if stalled_run.wake_reason is not None:
+                raise AssertionError("Expected 2x exponential backoff (360s) before 2nd stall wakeup.")
+        finally:
+            with suppress(ProcessLookupError):
+                sleeper.terminate()
+            await sleeper.wait()
+
 
 def verify_builtin_workflows_and_prompts() -> None:
     """Verify packaged `default` and `inference` workflows, knowledge base, and `StrictUndefined` prompts."""
@@ -3272,6 +3354,17 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
                 ),
                 task_revision_number=1,
             )
+        pool_b.add(
+            ExplorationItem(
+                name="Merged 1+2 Regressed",
+                description="Attempted merge of #1 and #2 that erased cache locality",
+                parent_exploration_ids=["1", "2"],
+                status="retired",
+                experiment_summary="No net gain over #2",
+                analysis_summary="Shared scratchpad conflicted with KV paging.",
+            ),
+            task_revision_number=1,
+        )
         # `pool_a` must detect `pool_b`'s WAL commits and serve filtered queries coherently.
         total_kv, kv_page = pool_a.query_items(
             statuses=["retired"], parent_id="0", query="kv paging", limit=3, offset=1
@@ -3285,7 +3378,7 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             exploration_pool=pool_a,
         )
         if (
-            len(pool_a.list()) != 18
+            len(pool_a.list()) != 19
             or total_kv != 8
             or len(kv_page) != 3
             or tool_page.get("total") != 8
@@ -3303,9 +3396,14 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             not brief.is_file()
             or (sess / "shared").exists()
             or "`#2` Node 2" not in brief_text
+            or "## Synthesis Reference" not in brief_text
+            or "Independent unmerged mature branches:" not in brief_text
+            or "`#18` (#1 + #2, `retired`)" not in brief_text
             or "query_explorations" not in brief_text
             or "older settled nodes omitted" not in brief_text
             or "# 会话前沿简报" not in zh_brief
+            or "## 合流参考" not in zh_brief
+            or "`#18` (#1 + #2, `retired`)" not in zh_brief
         ):
             raise AssertionError(f"Unexpected `explorations/frontier_brief.md` content:\n{brief_text}\n---\n{zh_brief}")
 
@@ -4563,6 +4661,16 @@ def build_e2e_workflow_class() -> type:
                         "## References\n\n"
                         "Verified in `../../explorations/1-Fused QKV Rope/record.md`.\n",
                     )
+                    kb_assets_dir = kb_entry_file.with_suffix("")
+                    write_private_text(
+                        kb_assets_dir / "fused_qkv_rope.cu",
+                        "__global__ void fused_qkv_rope_kernel() {}\n",
+                    )
+                    (kb_assets_dir / "lut.bin").write_bytes(b"\x00\x01\x02\x03")
+                    write_private_text(
+                        kb_assets_dir / "tools" / "bench_qkv.py",
+                        "def run_qkv_bench() -> bool:\n    return True\n",
+                    )
                     recorded_kb = await client.call_tool(
                         "record_knowledge_entry",
                         {
@@ -4574,6 +4682,15 @@ def build_e2e_workflow_class() -> type:
                     )
                     if recorded_kb.is_error:
                         raise AssertionError(f"Valid `knowledge` entry rejected: {recorded_kb.content}")
+                    recorded_kb_json = json.loads(recorded_kb.content[0].text)
+                    if recorded_kb_json.get("asset_files") != [
+                        "fused_qkv_rope.cu",
+                        "lut.bin",
+                        "tools/bench_qkv.py",
+                    ]:
+                        raise AssertionError(
+                            f"Expected companion `asset_files` in `record_knowledge_entry`, got {recorded_kb_json!r}"
+                        )
 
                     meta_entry_file = (
                         knowledge_base.kind_directory("meta-knowledge")
@@ -4616,8 +4733,62 @@ def build_e2e_workflow_class() -> type:
                     validated_tree = validate_knowledge_tree(
                         knowledge_base.directory, source="session"
                     )
-                    if len(validated_tree["knowledge"]) != 1 or len(validated_tree["meta-knowledge"]) != 1:
+                    resolved_kb_assets = kb_assets_dir.resolve()
+                    if (
+                        len(validated_tree["knowledge"]) != 1
+                        or len(validated_tree["meta-knowledge"]) != 1
+                        or tuple(
+                            p.relative_to(resolved_kb_assets).as_posix()
+                            for p in validated_tree["knowledge"][0].list_asset_files()
+                        )
+                        != ("fused_qkv_rope.cu", "lut.bin", "tools/bench_qkv.py")
+                    ):
                         raise AssertionError(f"Unexpected validated session knowledge tree: {validated_tree}")
+                    orphan_assets_dir = (
+                        knowledge_base.kind_directory("knowledge") / "kernel-design" / "orphan-assets"
+                    )
+                    write_private_text(orphan_assets_dir / "helper.sh", "#!/bin/sh\necho ok\n")
+                    try:
+                        validate_knowledge_tree(knowledge_base.directory, source="session")
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError(
+                            "Expected `validate_knowledge_tree` to reject orphan companion directory."
+                        )
+                    finally:
+                        shutil.rmtree(orphan_assets_dir, ignore_errors=True)
+
+                    from fore_rsi.rsi_workflows.default.reference_adoption import (
+                        import_reference_knowledge,
+                    )
+
+                    adopted_kb_dir = self.session_directory / "runtime" / "adopted-kb-check"
+                    adopted_kb = KnowledgeBase(adopted_kb_dir)
+                    copied_kb = import_reference_knowledge(
+                        self.session_directory,
+                        adopted_kb,
+                    )
+                    if (
+                        copied_kb != 2
+                        or not (
+                            adopted_kb.kind_directory("knowledge")
+                            / "kernel-design"
+                            / "fused-qkv-rope-register-bound"
+                            / "fused_qkv_rope.cu"
+                        ).is_file()
+                        or not (
+                            adopted_kb.kind_directory("knowledge")
+                            / "kernel-design"
+                            / "fused-qkv-rope-register-bound"
+                            / "tools"
+                            / "bench_qkv.py"
+                        ).is_file()
+                    ):
+                        raise AssertionError(
+                            f"`import_reference_knowledge` did not copy companion `<slug>/` assets (copied={copied_kb})."
+                        )
+                    shutil.rmtree(adopted_kb_dir, ignore_errors=True)
                     orphan_file = (
                         knowledge_base.kind_directory("knowledge") / "kernel-design" / "unindexed-topic.md"
                     )
@@ -5715,6 +5886,136 @@ async def verify_checker_pool_and_subagents() -> None:
                 raise AssertionError(
                     f"Expected surplus Claude Checker retired on scale-down, got {wf.checker_pool.members}"
                 )
+
+            # Verify `CheckerPool.review_direction`:
+            # 1) Single proposer (`active_direction_proposers_count() == 0`) dispatches immediately (no coalesce wait).
+            # 2) Concurrent proposers coalesce into one side-by-side batch turn, validating `exploration_id`
+            #    in `submit_direction_check` and resolving approved vs duplicate-rejected verdicts independently.
+            from mcp.server.mcpserver.exceptions import ToolError
+
+            from fore_rsi.rsi_workflows.default.agents.checker.tools import (
+                submit_direction_check,
+            )
+            from fore_rsi.workflow_runtimes.base_agent import StepToolCalls
+
+            wf.checker_pool.direction_coalesce_window_seconds = 0.25
+            sole_checker = wf.checker_pool.members[0]
+            batch_prompts: list[str] = []
+
+            async def scripted_request_submission(
+                prompt: str, expected_calls: Any, **kwargs: Any
+            ) -> bool:
+                del kwargs
+                batch_prompts.append(prompt)
+                sole_checker.step_tool_calls = StepToolCalls(expected_calls, attempt_number=1)
+                try:
+                    batch_ids = sole_checker.active_direction_batch_ids
+                    if len(batch_ids) == 1:
+                        await submit_direction_check(
+                            True, "Strong standalone hypothesis.", checker=sole_checker
+                        )
+                    else:
+                        try:
+                            await submit_direction_check(
+                                True, "Missing exploration_id in batch must fail.", checker=sole_checker
+                            )
+                        except ToolError:
+                            pass
+                        else:
+                            raise AssertionError("Expected batch `submit_direction_check` without ID to fail.")
+                        try:
+                            await submit_direction_check(
+                                True,
+                                "Unknown ID must fail.",
+                                exploration_id="999",
+                                checker=sole_checker,
+                            )
+                        except ToolError:
+                            pass
+                        else:
+                            raise AssertionError("Expected unknown `exploration_id` to fail.")
+                        await submit_direction_check(
+                            True,
+                            "Strongest fused design in batch.",
+                            exploration_id=batch_ids[0],
+                            checker=sole_checker,
+                        )
+                        try:
+                            await submit_direction_check(
+                                False,
+                                "Duplicate decision for same ID must fail.",
+                                exploration_id=batch_ids[0],
+                                checker=sole_checker,
+                            )
+                        except ToolError:
+                            pass
+                        else:
+                            raise AssertionError("Expected duplicate `exploration_id` decision to fail.")
+                        for extra_id in batch_ids[1:]:
+                            await submit_direction_check(
+                                False,
+                                f"Duplicates #{batch_ids[0]}; pivot to uncovered scheduling bottleneck.",
+                                exploration_id=extra_id,
+                                checker=sole_checker,
+                            )
+                    return True
+                finally:
+                    sole_checker.step_tool_calls = None
+
+            wf.exploration_pool.update(
+                id2, code_workspace_path=str(wf.workspaces_directory / "2-moe")
+            )
+            orig_req_sub = sole_checker.request_submission
+            sole_checker.request_submission = scripted_request_submission  # type: ignore[method-assign]
+            try:
+                t_solo = time.monotonic()
+                solo_verdict = await wf.checker_pool.review_direction(claude_ex, id2)
+                solo_elapsed = time.monotonic() - t_solo
+                if (
+                    solo_verdict != (True, "Strong standalone hypothesis.")
+                    or solo_elapsed >= 0.2
+                    or "concurrent direction proposals side by side" in batch_prompts[-1]
+                ):
+                    raise AssertionError(
+                        f"Expected 0s fast path for lone proposer, got elapsed={solo_elapsed:.3f}s, verdict={solo_verdict}"
+                    )
+
+                wf.exploration_pool.update(id2, status="pending_confirmation")
+                id3 = wf.exploration_pool.add(
+                    ExplorationItem(
+                        name="Duplicate MoE Dispatch",
+                        description="Same MoE overlap mechanism",
+                        parent_exploration_ids=["0"],
+                        code_workspace_path=str(wf.workspaces_directory / "3-dup"),
+                        workgroup_name="workgroup-3",
+                        explorer_name=second_claude_ex.agent_name,
+                        status="pending_confirmation",
+                    ),
+                    task_revision_number=1,
+                )
+                assert id3 is not None
+                wf.exploration.proposing_direction_groups.add(gpt_ex.workgroup)
+                rev_a = asyncio.create_task(wf.checker_pool.review_direction(claude_ex, id2))
+                await asyncio.sleep(0.03)
+                wf.exploration.proposing_direction_groups.clear()
+                rev_b = asyncio.create_task(wf.checker_pool.review_direction(second_claude_ex, id3))
+                verdict_a, verdict_b = await asyncio.gather(rev_a, rev_b)
+                if (
+                    len(batch_prompts) != 2
+                    or "Review 2 concurrent direction proposals side by side" not in batch_prompts[-1]
+                    or verdict_a != (True, "Strongest fused design in batch.")
+                    or verdict_b is None
+                    or verdict_b[0] is not False
+                    or f"Duplicates #{id2}" not in verdict_b[1]
+                ):
+                    raise AssertionError(
+                        f"Unexpected coalesced batch review outcome: prompts={len(batch_prompts)}, a={verdict_a}, b={verdict_b}"
+                    )
+            finally:
+                wf.exploration.proposing_direction_groups.clear()
+                wf.exploration_pool.update(id2, status="pending_confirmation")
+                sole_checker.request_submission = orig_req_sub  # type: ignore[method-assign]
+                await wf.checker_pool.close()
         finally:
             wf.agent_scheduler.create_agent = orig_create  # type: ignore[method-assign]
 
@@ -6553,6 +6854,10 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 for entry in (*app.knowledge_entries, *app.meta_knowledge_entries)
             )
             or "apply_rope_in_registers" not in kb_text
+            or "+3 files" not in kb_text
+            or "fused_qkv_rope_kernel" not in kb_text
+            or "bytes binary file" not in kb_text
+            or "run_qkv_bench" not in kb_text
             or "原理与判断" not in kb_text
         ):
             raise AssertionError(f"Expected expanded `Knowledge` content with one title per entry, got:\n{kb_text}")

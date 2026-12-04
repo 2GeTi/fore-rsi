@@ -572,7 +572,7 @@ def remap_measurements(
 
 
 def import_reference_knowledge(reference_dir: Path, dest_kb: KnowledgeBase) -> int:
-    """Copy and index validated session `knowledge_base/` entries from `reference_dir` into `dest_kb`."""
+    """Copy and index validated session `knowledge_base/` entries and companion `<slug>/` assets."""
     src_kb = KnowledgeBase(reference_dir)
     imported = 0
     for kind in KNOWLEDGE_KINDS:
@@ -581,15 +581,28 @@ def import_reference_knowledge(reference_dir: Path, dest_kb: KnowledgeBase) -> i
             if entry.relative_path in existing_paths or not entry.path.is_file():
                 continue
             target_path = dest_kb.kind_directory(kind) / entry.relative_path
-            if target_path.exists():
+            target_assets_dir = target_path.with_suffix("")
+            if target_path.exists() or target_assets_dir.exists():
                 continue
             try:
                 content = entry.path.read_text(encoding="utf-8")
                 write_private_text(target_path, content)
+                src_assets = entry.list_asset_files()
+                if src_assets:
+                    src_assets_root = entry.assets_directory.resolve()
+                    dest_assets_root = target_assets_dir.resolve()
+                    for src_asset in src_assets:
+                        rel_asset = src_asset.relative_to(src_assets_root)
+                        dest_asset = (dest_assets_root / rel_asset).resolve()
+                        if not dest_asset.is_relative_to(dest_assets_root):
+                            continue
+                        dest_asset.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        shutil.copy2(src_asset, dest_asset)
                 dest_kb.record(kind, entry.relative_path, entry.summary)
                 imported += 1
             except (OSError, ValueError) as error:
                 target_path.unlink(missing_ok=True)
+                shutil.rmtree(target_assets_dir, ignore_errors=True)
                 logger.warning(
                     "Skipped importing reference {} entry '{}': {}",
                     kind,
