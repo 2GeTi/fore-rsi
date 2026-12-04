@@ -39,6 +39,8 @@ __all__ = [
     "KNOWLEDGE_KINDS",
     "KNOWLEDGE_SECTIONS_EN",
     "KNOWLEDGE_SECTIONS_ZH",
+    "MAX_KNOWLEDGE_ASSET_FILE_BYTES",
+    "MAX_KNOWLEDGE_ENTRY_ASSETS_BYTES",
     "META_KNOWLEDGE_KIND",
     "META_KNOWLEDGE_SECTIONS_EN",
     "META_KNOWLEDGE_SECTIONS_ZH",
@@ -109,6 +111,11 @@ MIN_MOTIVATION_CHARS_ZH = 80
 MIN_MOTIVATION_CHARS_EN = 180
 MIN_SUMMARY_CHARS = 10
 MAX_SUMMARY_CHARS = 320
+MAX_KNOWLEDGE_ASSET_FILE_BYTES = 4 * 1024 * 1024
+MAX_KNOWLEDGE_ENTRY_ASSETS_BYTES = 16 * 1024 * 1024
+IGNORED_KNOWLEDGE_ASSET_NAMES = frozenset(
+    {".DS_Store", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
+)
 
 
 @dataclass(frozen=True)
@@ -128,6 +135,30 @@ class KnowledgeEntry:
     def relative_path(self) -> str:
         """Return `<category>/<slug>.md` relative to its `<kind>/` directory."""
         return f"{self.category}/{self.slug}.md"
+
+    @property
+    def assets_directory(self) -> Path:
+        """Return the optional companion `<category>/<slug>/` asset directory beside `self.path`."""
+        return self.path.with_suffix("")
+
+    def list_asset_files(self) -> tuple[Path, ...]:
+        """Return sorted regular, symlink-free companion files under `self.assets_directory`."""
+        assets_dir = self.assets_directory
+        try:
+            if assets_dir.is_symlink() or not assets_dir.is_dir():
+                return ()
+            resolved_assets = assets_dir.resolve(strict=True)
+        except OSError:
+            return ()
+        files: list[Path] = []
+        for candidate in sorted(resolved_assets.rglob("*")):
+            rel_parts = candidate.relative_to(resolved_assets).parts
+            if is_ignored_knowledge_asset_parts(rel_parts):
+                continue
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            files.append(candidate)
+        return tuple(files)
 
 
 class KnowledgeBase:
@@ -215,6 +246,7 @@ class KnowledgeBase:
 
         content = resolved_path.read_text(encoding="utf-8")
         title = validate_knowledge_markdown(content, kind)
+        validate_entry_assets_directory(resolved_path.with_suffix(""))
 
         existing = self.list_session(kind)
         existing_headings = {entry.category: entry.category_title for entry in existing}
@@ -289,12 +321,13 @@ async def record_knowledge_entry(
     category_title: str | None = None,
     *,
     knowledge_base: KnowledgeBase,
-) -> dict[str, str]:
-    """Validate and index a Markdown entry written under `<session>/knowledge_base/<kind>/`.
+) -> dict[str, object]:
+    """Validate and index a Markdown entry (plus any `<category>/<slug>/` companion files) under `<session>/knowledge_base/<kind>/`.
 
-    Write or update the Markdown file at `<session>/knowledge_base/<kind>/<category>/<slug>.md`
-    following the canonical 5-section template (with a detailed `Motivation` / `动机` section)
-    before calling this tool. Pass `kind` (`"knowledge"` or `"meta-knowledge"`), `entry_path`
+    Write or update `<session>/knowledge_base/<kind>/<category>/<slug>.md` following the canonical
+    5-section template (and optionally place reusable companion scripts, probes, kernels, patches,
+    configs, or multi-file tools of any language/extension inside `<category>/<slug>/`) before
+    calling this tool. Pass `kind` (`"knowledge"` or `"meta-knowledge"`), `entry_path`
     (`<category>/<slug>.md` or its absolute path), a plain one-sentence `summary` for `index.md`,
     and an optional human-readable `category_title` heading.
     """
@@ -307,13 +340,21 @@ async def record_knowledge_entry(
         )
     except (OSError, UnicodeError, ValueError) as error:
         raise ToolError(str(error)) from error
-    return {
+    assets = entry.list_asset_files()
+    result: dict[str, object] = {
         "kind": entry.kind,
         "relative_path": entry.relative_path,
         "entry_path": str(entry.path),
         "index_path": str(knowledge_base.session_index_path(kind)),
         "title": entry.title,
     }
+    if assets:
+        assets_root = entry.assets_directory.resolve()
+        result["assets_directory"] = str(assets_root)
+        result["asset_files"] = [
+            asset.relative_to(assets_root).as_posix() for asset in assets
+        ]
+    return result
 
 
 def knowledge_template_path(
@@ -644,19 +685,91 @@ def validate_kind_directory(
     if top_heading is None:
         raise ValueError(f"{index_path} is empty; include a top-level `# <Title>` heading.")
 
+    valid_asset_dirs: set[Path] = set()
+    for entry in entries:
+        assets_dir = entry.assets_directory
+        validate_entry_assets_directory(assets_dir)
+        if assets_dir.is_dir():
+            valid_asset_dirs.add(assets_dir.resolve(strict=True))
+
+    valid_category_dirs = { (resolved_dir / entry.category).resolve(strict=True) for entry in entries }
     for path in sorted(resolved_dir.rglob("*")):
-        if path.name == ".DS_Store":
+        rel_parts = path.relative_to(resolved_dir).parts
+        if is_ignored_knowledge_asset_parts(rel_parts):
             continue
         if path.is_symlink():
             raise ValueError(f"Symlink {path} is not permitted inside {resolved_dir}.")
-        if path == index_path or path.is_dir():
+        resolved_candidate = path.resolve(strict=True)
+        if any(
+            resolved_candidate == asset_root or resolved_candidate.is_relative_to(asset_root)
+            for asset_root in valid_asset_dirs
+        ):
+            continue
+        if path == index_path:
+            continue
+        if path.is_dir():
+            if resolved_candidate not in valid_category_dirs:
+                raise ValueError(
+                    f"Orphan directory {path} under {resolved_dir}; companion asset directories must match an indexed '<category>/<slug>.md' entry."
+                )
             continue
         rel_posix = path.relative_to(resolved_dir).as_posix()
         if rel_posix not in seen_relpaths:
             raise ValueError(
-                f"Unindexed file {path} under {resolved_dir}; register every entry in {index_path}."
+                f"Unindexed file {path} under {resolved_dir}; register every entry in {index_path} or place companion files under '<category>/<slug>/'."
             )
     return entries
+
+
+def is_ignored_knowledge_asset_parts(parts: Sequence[str]) -> bool:
+    """Return True if any path segment is transient OS/interpreter cache noise."""
+    return any(
+        part in IGNORED_KNOWLEDGE_ASSET_NAMES or part.endswith(".pyc")
+        for part in parts
+    )
+
+
+def validate_entry_assets_directory(assets_directory: Path) -> list[Path]:
+    """Validate optional `<category>/<slug>/` companion files without file-extension restrictions."""
+    if assets_directory.is_symlink():
+        raise ValueError(
+            f"Companion asset directory {assets_directory} must not be a symlink."
+        )
+    if not assets_directory.exists():
+        return []
+    if not assets_directory.is_dir():
+        raise ValueError(
+            f"Companion asset path {assets_directory} must be a directory."
+        )
+    resolved_assets = assets_directory.resolve(strict=True)
+    total_bytes = 0
+    files: list[Path] = []
+    for candidate in sorted(resolved_assets.rglob("*")):
+        rel_parts = candidate.relative_to(resolved_assets).parts
+        if is_ignored_knowledge_asset_parts(rel_parts):
+            continue
+        if candidate.is_symlink():
+            raise ValueError(
+                f"Symlink {candidate} is not permitted inside companion assets {resolved_assets}."
+            )
+        if candidate.is_dir():
+            continue
+        if not candidate.is_file():
+            raise ValueError(
+                f"Companion asset {candidate} must be a regular file."
+            )
+        size = candidate.stat().st_size
+        if size > MAX_KNOWLEDGE_ASSET_FILE_BYTES:
+            raise ValueError(
+                f"Companion asset {candidate} ({size} bytes) exceeds the {MAX_KNOWLEDGE_ASSET_FILE_BYTES}-byte per-file limit; keep large binaries or raw traces outside knowledge_base."
+            )
+        total_bytes += size
+        if total_bytes > MAX_KNOWLEDGE_ENTRY_ASSETS_BYTES:
+            raise ValueError(
+                f"Companion assets under {resolved_assets} ({total_bytes} bytes) exceed the {MAX_KNOWLEDGE_ENTRY_ASSETS_BYTES}-byte per-entry limit."
+            )
+        files.append(candidate)
+    return files
 
 
 INDEXED_ENTRIES_CACHE: dict[

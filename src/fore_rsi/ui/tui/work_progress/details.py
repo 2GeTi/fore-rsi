@@ -328,7 +328,14 @@ class ProgressDetails(Vertical):
         # Mode 1d: Session-wide `Knowledge` & `Meta-knowledge` (`<session>/knowledge_base/`).
         if self.tab == "knowledge-tab":
             expanded_sigs = tuple(
-                (key, self.file_cache.get(entry.path, (0, 0))[0])
+                (
+                    key,
+                    self.file_cache.get(entry.path, (0, 0))[0],
+                    tuple(
+                        (asset, self.file_cache.get(asset, (0, 0))[0])
+                        for asset in entry.list_asset_files()
+                    ),
+                )
                 for entry in (*self.app.knowledge_entries, *self.app.meta_knowledge_entries)
                 if (key := f"{entry.kind}/{entry.relative_path}") in self.expanded_knowledge_keys
             )
@@ -1275,12 +1282,19 @@ class ProgressDetails(Vertical):
                     parts.append(Text(""))
                 entry_key = f"{entry.kind}/{entry.relative_path}"
                 expanded = entry_key in self.expanded_knowledge_keys
+                assets = entry.list_asset_files()
+                badge = (
+                    f"{entry.category_title} · "
+                    + self.app.tr("+{count} files").format(count=len(assets))
+                    if assets
+                    else entry.category_title
+                )
                 parts.append(
                     self.collapsible_header(
                         entry.title,
                         expanded=expanded,
                         action=f"app.toggle_knowledge_entry({entry_key!r})",
-                        badge=entry.category_title,
+                        badge=badge,
                         indent="  ",
                     )
                 )
@@ -1288,9 +1302,27 @@ class ProgressDetails(Vertical):
                     body = self.render_disclosed_document(
                         entry.path, fallback=entry.summary, title=entry.title
                     )
-                    parts.append(
-                        DisclosureBody(MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH))
-                    )
+                    expanded_blocks: list[RenderableType] = [
+                        MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH)
+                    ]
+                    if assets:
+                        assets_root = entry.assets_directory.resolve()
+                        expanded_blocks.append(Text(""))
+                        expanded_blocks.append(
+                            Text(
+                                self.app.tr("Companion files ({count})").format(count=len(assets)),
+                                style="bold",
+                            )
+                        )
+                        for asset in assets:
+                            rel_asset = asset.relative_to(assets_root).as_posix()
+                            expanded_blocks.append(Text(f"• {rel_asset}", style="cyan"))
+                            cached_asset = self.file_cache.get(asset)
+                            if cached_asset is not None and cached_asset[3] is not None:
+                                expanded_blocks.append(
+                                    MaxWidthBlock(cached_asset[3], max_width=TABLE_MAX_WIDTH)
+                                )
+                    parts.append(DisclosureBody(Group(*expanded_blocks)))
                 elif entry.summary:
                     snippet, _ = summarize_lead_text(entry.summary, OVERVIEW_NOTE_CELLS)
                     parts.append(
@@ -2090,6 +2122,18 @@ class ProgressDetails(Vertical):
                 lexer = {
                     ".py": "python",
                     ".sh": "bash",
+                    ".bash": "bash",
+                    ".cu": "cpp",
+                    ".cuh": "cpp",
+                    ".cpp": "cpp",
+                    ".cc": "cpp",
+                    ".c": "c",
+                    ".h": "c",
+                    ".hpp": "cpp",
+                    ".rs": "rust",
+                    ".sql": "sql",
+                    ".patch": "diff",
+                    ".diff": "diff",
                     ".json": "json",
                     ".toml": "toml",
                     ".yaml": "yaml",
@@ -2149,7 +2193,7 @@ class ProgressDetails(Vertical):
             self.show_selection()
 
     async def refresh_expanded_knowledge_files(self) -> None:
-        """Load and cache any expanded session knowledge Markdown files when changed."""
+        """Load and cache any expanded session knowledge Markdown and companion files when changed."""
         kb = self.app.knowledge_base
         all_entries = (*self.app.knowledge_entries, *self.app.meta_knowledge_entries)
         updated = False
@@ -2159,6 +2203,9 @@ class ProgressDetails(Vertical):
                 continue
             changed, _ = await self.cache_markdown_file(entry.path, kb.directory)
             updated = updated or changed
+            for asset in entry.list_asset_files():
+                asset_changed, _ = await self.cache_markdown_file(asset, kb.directory)
+                updated = updated or asset_changed
         if updated and self.tab == "knowledge-tab":
             self.show_selection()
 

@@ -3,16 +3,30 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
+{% if batch_items is defined and batch_items %}
+Review {{ batch_items | length }} concurrent direction proposals side by side ({{ batch_item_ids | tojson }}):
+{% for entry in batch_items %}
+
+### Item {{ entry.exploration_id }} ({{ entry.name }})
+{{ entry.exploration_item }}
+Proposal file: `{{ entry.exploration_record_path }}`
+{% endfor %}
+{% else %}
 Should this workgroup pursue the direction proposed in this pending exploration item?
 
 {{ exploration_item }}
+{% endif %}
 {% if active_items is defined and active_items %}
 Active sibling branches in flight: {{ active_items | tojson }}
 {% endif %}{% if pace_telemetry is defined and pace_telemetry %}
 Session resource telemetry: {{ pace_telemetry | tojson }}
 {% endif %}
 
+{% if batch_items is defined and batch_items %}
+Consult `{{ frontier_brief_path }}` first once for the whole batch (using `query_explorations` for filtered historical lookups or `{{ overview_report_path }}` when full tables are needed; `{{ target_profile_path }}`, `{{ runbook_path }}`, and shared profiles live under `{{ shared_directory }}`, and per-node `record.md`, `experiment_report.md`, `experiment_report.json`, and `artifacts/` live under `{{ pool_directory }}`), then read EVERY assigned item's `Proposal file` (`record.md`). Compare proposals side by side across the batch as well as against active/prior nodes: use stronger proposals in the batch as a quality bar, welcome genuinely distinct mechanisms or hypotheses racing on the same dominant bottleneck, and when multiple proposals in this batch (or active siblings) propose the same mechanism on the same parent/scope, approve only the strongest, best-reasoned design while rejecting duplicate(s) with concrete guidance toward uncovered bottlenecks or distinct approaches. Keep direction review focused on leverage, novelty, theoretical soundness, and substantive feasibility analysis, leaving line-by-line code checks for implementation review.
+{% else %}
 Read its proposal at `{{ exploration_record_path }}` and consult `{{ frontier_brief_path }}` first (using `query_explorations` for filtered historical lookups or `{{ overview_report_path }}` when full tables are needed; `{{ target_profile_path }}`, `{{ runbook_path }}`, and shared profiles live under `{{ shared_directory }}`, and per-node `record.md`, `experiment_report.md`, `experiment_report.json`, and `artifacts/` live under `{{ pool_directory }}`). Open the `record.md` of relevant active or prior sibling nodes touching the same bottleneck or mechanism whenever one-line summaries are insufficient to verify novelty, prior failure causes, or trade-offs. Keep direction review focused on leverage, novelty, theoretical soundness, and substantive feasibility analysis, leaving line-by-line code checks for implementation review.
+{% endif %}
 {% set session_kb = knowledge_base.active_session_index_path("knowledge") %}
 {% set session_meta = knowledge_base.active_session_index_path("meta-knowledge") %}
 {% set builtin_kb = knowledge_base.active_builtin_index_paths("knowledge") %}
@@ -29,8 +43,12 @@ Knowledge base indexes: {% for idx in builtin_kb %}{% if not loop.first %}, {% e
 
 Check parent selection and convergence against the session overview and parent records:
 - Pareto parent selection: verify that the base suits the round's objective and belongs to the compatible `mature` frontier on comparable evidence. Require a concrete rationale for a constrained continuation, a dependency on a verified foundation, incomplete comparisons, or a fallback to `#0`.
-- Multi-branch synthesis: prioritize compatible `mature` nodes whose verified complementary contributions remain split, including gains and enabling foundations. If the proposal defers synthesis, check for an equivalent active attempt or a concrete reason. Verify the base, each parent's contribution, and the acceptance plan (objective, retained gains, hard limits, and allowed regressions), including full `valid` evaluation when experiments apply.
+- Multi-branch synthesis (advisory, never mandatory): welcome combining compatible `mature` nodes when their verified contributions genuinely complement one another (checking the base, each parent's contribution, and the acceptance plan, and rejecting blind re-runs of already-retired parent combinations without a new diagnosis), while never forcing synthesis or rejecting a strong single-parent direction merely because unmerged `mature` leaves exist.
 
 Check that `name` fits within 28 display cells (`<= 14` Chinese characters or `<= 28` English characters) and names the concrete technical mechanism(s) rather than vague slogans (`统一主干合流`, `终极合流`), and reject proposals that merely re-measure unchanged baselines or profiles already recorded under `{{ shared_directory }}` or `{{ pool_directory }}`.
 
-Submit your decision with `{{ tool }}(approved=..., reason=...)` (`approved` and `reason` are both required).
+{% if batch_items is defined and batch_items %}
+Submit one decision per assigned item (`{{ batch_item_ids | tojson }}`) by calling `{{ tool }}(exploration_id=..., approved=..., reason=...)` for every item, then end your turn immediately with a single short confirmation line instead of repeating verdicts in chat.
+{% else %}
+Submit your decision with `{{ tool }}(approved=..., reason=...)` (`approved` and `reason` are both required), then end your turn immediately with a single short confirmation line.
+{% endif %}

@@ -10,6 +10,7 @@ consulting `explorations/frontier_brief.md`, `shared/target_profile.md`,
 `artifacts/` on demand.
 """
 
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -71,6 +72,9 @@ class CheckerAgent(BaseAgent):
         """Bind Checker review MCP tools to `self` and configure workgroup-scoped instructions."""
         self.workflow = workflow
         self.direction_check: tuple[bool, str] | None = None
+        self.active_direction_batch_ids: tuple[str, ...] = ()
+        self.direction_decisions: dict[str, tuple[bool, str]] = {}
+        self.on_direction_decided: Callable[[str, tuple[bool, str]], None] | None = None
         self.finish_check: FinishCheck | None = None
         self.exploration_check: ExplorationCheck | None = None
         self.progress_check: ProgressCheck | None = None
@@ -103,17 +107,138 @@ class CheckerAgent(BaseAgent):
     # ------------------------------------------------------------------
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
-        """Attribute Checker review turns to the exploration node currently under review."""
+        """Attribute Checker review turns to the exploration node(s) currently under review."""
+        if self.active_direction_batch_ids:
+            return self.active_direction_batch_ids
         return (self.current_review[1],) if self.current_review is not None else ()
 
     async def review_direction(self, exploration_item_id: str) -> tuple[bool, str] | None:
         """Review `exploration_item_id`'s pending proposal and return `(approved, reason)` or `None`.
 
-        Called by `ExplorationSubflow.select_direction`.
+        Single-item wrapper over `review_directions` used by paired workgroups and custom callers.
         """
-        if await self.request_review("check_direction", submit_direction_check, exploration_item_id):
-            return self.direction_check
-        return None
+        decisions = await self.review_directions((exploration_item_id,))
+        return decisions.get(exploration_item_id)
+
+    async def review_directions(
+        self,
+        exploration_item_ids: Sequence[str],
+        *,
+        on_decided: Callable[[str, tuple[bool, str]], None] | None = None,
+    ) -> dict[str, tuple[bool, str]]:
+        """Review one or more pending direction proposals side by side in a single Checker turn.
+
+        Called by `CheckerPool` so concurrent direction proposals share a single context load,
+        calibrate quality against one another, and deduplicate overlapping mechanisms in place:
+            render `check_direction.j2` (single or batch) --> `submit_direction_check` per item
+                +-- all items decided        --> return `{item_id: (approved, reason)}`
+                +-- partial progress on turn --> reset retry counter & prompt only unsettled IDs
+                +-- attempts exhausted       --> return decisions recorded so far
+        """
+        batch_ids = tuple(dict.fromkeys(exploration_item_ids))
+        if not batch_ids:
+            return {}
+        revision = self.workflow.task.current_task
+        assert revision is not None
+        await self.workflow.ensure_fresh_report()
+        exploration_pool = self.workflow.exploration_pool
+        batch_id_set = set(batch_ids)
+        include_fields = {
+            "exploration_id",
+            "name",
+            "description",
+            "parent_exploration_ids",
+            "code_workspace_path",
+            "required_units",
+            "target_metrics",
+        }
+        batch_entries: list[dict[str, object]] = []
+        for item_id in batch_ids:
+            item = exploration_pool.get(item_id)
+            batch_entries.append({
+                "exploration_id": item_id,
+                "name": item.name,
+                "exploration_item": item.model_dump_json(include=include_fields, exclude_none=True),
+                "exploration_record_path": exploration_pool.exploration_record_path(
+                    item_id, name=item.name
+                ),
+            })
+
+        primary = batch_entries[0]
+        active_items = [
+            entry
+            for entry in exploration_pool.active_items_summary()
+            if str(entry.get("exploration_id", "")) not in batch_id_set
+        ]
+        tool_name = submit_direction_check.__name__
+        prompt = merge_prompts([
+            self.workflow.render_role_prompt("common/user.j2"),
+            f"Current task: {revision.revision_file_path.resolve()}",
+            self.workflow.render_role_prompt(
+                "checker/check_direction.j2",
+                {
+                    "exploration_item": primary["exploration_item"],
+                    "exploration_record_path": primary["exploration_record_path"],
+                    "batch_items": batch_entries if len(batch_entries) > 1 else [],
+                    "batch_item_ids": list(batch_ids),
+                    "active_items": active_items,
+                    "tool": tool_name,
+                },
+            ),
+        ])
+
+        def build_retry_prompt(remaining: tuple[str, ...]) -> str:
+            if len(batch_ids) == 1:
+                return (
+                    f"Continue the same review and submit your decision with "
+                    f"`{tool_name}(approved=..., reason=...)` using the evidence gathered."
+                )
+            return (
+                f"Submit direction decisions ONLY for the remaining undecided item(s) {list(remaining)} "
+                f"by calling `{tool_name}(exploration_id=..., approved=..., reason=...)` for each one "
+                "without repeating items already decided."
+            )
+
+        expected = ExpectedToolCalls(step="check_direction", tools=frozenset({tool_name}))
+        limit = max(1, self.workflow_config.max_attempts)
+        attempts_used = 0
+        self.direction_check = None
+        self.direction_decisions = {}
+        self.active_direction_batch_ids = batch_ids
+        self.on_direction_decided = on_decided
+        self.current_review = (revision, batch_ids[0])
+        current_prompt = prompt
+        try:
+            while attempts_used < limit:
+                remaining = self.unsettled_direction_ids()
+                if not remaining:
+                    break
+                previous_remaining = len(remaining)
+                retry_prompt = build_retry_prompt(remaining)
+                submitted = await self.request_submission(
+                    current_prompt,
+                    expected,
+                    max_attempts=limit - attempts_used,
+                    retry_prompt=retry_prompt,
+                    is_step_complete=lambda: not self.unsettled_direction_ids(),
+                )
+                remaining = self.unsettled_direction_ids()
+                if not remaining:
+                    break
+                if len(remaining) < previous_remaining:
+                    attempts_used = 0
+                else:
+                    attempts_used += (
+                        self.step_tool_calls.attempt_number if self.step_tool_calls else 1
+                    )
+                    if not submitted:
+                        break
+                current_prompt = build_retry_prompt(remaining)
+            return dict(self.direction_decisions)
+        finally:
+            self.active_direction_batch_ids = ()
+            self.on_direction_decided = None
+            self.current_review = None
 
     async def review_exploration(self, exploration_item_id: str) -> ExplorationCheck | None:
         """Review `exploration_item_id`'s implementation and experiment plan; return `ExplorationCheck`.
@@ -177,8 +302,56 @@ class CheckerAgent(BaseAgent):
         return self.reference_check if submitted else None
 
     # ------------------------------------------------------------------
-    # Whole-task stop staging and shared review turn runner
+    # Direction batch resolution, whole-task stop staging, and turn runner
     # ------------------------------------------------------------------
+
+    def resolve_direction_review_id(self, exploration_id: str | None) -> str:
+        """Validate and return the target item ID for a `submit_direction_check` tool call."""
+        batch_ids = self.active_direction_batch_ids
+        if not batch_ids:
+            if self.current_review is None:
+                raise ToolError("No direction review is currently active.")
+            target_id = self.current_review[1]
+            if exploration_id is not None and exploration_id != target_id:
+                raise ToolError(
+                    f"Direction check must target active item {target_id!r}, not {exploration_id!r}."
+                )
+            return target_id
+        if exploration_id is None:
+            if len(batch_ids) == 1:
+                target_id = batch_ids[0]
+            else:
+                remaining = list(self.unsettled_direction_ids())
+                raise ToolError(
+                    f"Batch direction review is active for {list(batch_ids)} (remaining: {remaining}); "
+                    "pass `exploration_id` explicitly on every `submit_direction_check` call."
+                )
+        else:
+            target_id = exploration_id
+            if target_id not in batch_ids:
+                raise ToolError(
+                    f"Item {target_id!r} is not in your assigned review batch {list(batch_ids)}."
+                )
+        if target_id in self.direction_decisions:
+            remaining = list(self.unsettled_direction_ids())
+            raise ToolError(
+                f"Decision for item {target_id!r} was already recorded; remaining undecided items: {remaining}."
+            )
+        return target_id
+
+    def record_direction_decision(self, exploration_id: str, approved: bool, reason: str) -> None:
+        """Store `(approved, reason)` for `exploration_id` and notify any waiting batch caller immediately."""
+        verdict = (approved, reason)
+        self.direction_check = verdict
+        self.direction_decisions[exploration_id] = verdict
+        if self.on_direction_decided is not None:
+            self.on_direction_decided(exploration_id, verdict)
+
+    def unsettled_direction_ids(self) -> tuple[str, ...]:
+        """Return item IDs in `active_direction_batch_ids` that do not yet have a recorded decision."""
+        return tuple(
+            item_id for item_id in self.active_direction_batch_ids if item_id not in self.direction_decisions
+        )
 
     def submit_task_stop(self, confirmation: TaskStopConfirmation) -> None:
         """Validate `confirmation.condition` against the reviewed task revision and stage it for `apply_task_stop`.

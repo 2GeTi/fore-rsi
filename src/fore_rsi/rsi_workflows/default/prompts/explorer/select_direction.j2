@@ -11,7 +11,7 @@ Propose the highest-leverage next direction for `{{ task_file }}`. Parallel work
 
 Use `{{ frontier_brief_path }}` (and `query_explorations` or `{{ overview_report_path }}` when needed) plus the relevant node records to assess the frontier and convergence:
 - Pareto comparison: compare `mature` nodes that meet hard task constraints using matching workloads, protocols, and metric directions. Keep non-dominated nodes on the frontier, treating differences within known measurement noise or task tolerance as ties and unmeasured conditions as unknown.
-- Multi-branch synthesis onto one trunk: prioritize combining compatible `mature` branches with verified complementary contributions, including gains and enabling foundations. Use `reference` wins within their tested scope. Choose a stable frontier base, list all contributing parents in `parent_exploration_ids`, and state each contribution, the round objective, hard limits, and allowed regressions in the proposal.
+- Multi-branch synthesis (optional when natural): when compatible `mature` branches carry complementary gains or enabling foundations (see `Synthesis Reference` in `{{ frontier_brief_path }}` when present), you may combine them onto a stable frontier base—listing all contributing parents in `parent_exploration_ids`, avoiding blind repeats of already-retired parent combinations, and keeping tightly coupled or conflicting branches separate whenever single-parent exploration has higher leverage.
 
 {% if exploration_item is defined %}
 Continue from item {{ exploration_item.exploration_id }} ({{ exploration_item.name }}, `{{ exploration_item.status }}`). Include `{{ exploration_item.exploration_id }}` as a direct parent; any additional parents must be `"0"` or `mature` items in this pool. Workspace: `{{ exploration_item.code_workspace_path }}`. Conclusion: {{ exploration_item.analysis_summary or 'See the working record.' }} (`{{ exploration_record_path }}`).
@@ -26,7 +26,7 @@ Session resource telemetry: {{ pace_telemetry | tojson }}{% if node_spend is def
 {% endif %}{% if active_items is defined and active_items %}
 Active sibling branches (do not duplicate an identical mechanism on the same parent): {{ active_items | tojson }}
 {% endif %}{% if selecting_peers is defined and selecting_peers %}
-Concurrent direction selection: your workgroup (`{{ workgroup_name }}`) is selecting alongside {{ selecting_peers | tojson }}. Check or note one-line direction intents under `{{ shared_directory }}` (and use native peer messaging via `list_team_members` when your CLI provides it) so simultaneous proposals diversify across synthesis and orthogonal bottlenecks instead of colliding.
+Concurrent direction selection: your workgroup (`{{ workgroup_name }}`) is selecting alongside {{ selecting_peers | tojson }}. Check `{{ shared_directory }}/direction_board.md` (if present) early, and as soon as you settle on a candidate mechanism, append one short line (`- {{ workgroup_name }}: parent(s) -> concrete mechanism & target layer`) to `{{ shared_directory }}/direction_board.md` before drafting `{{ record_draft_path }}` so teammates see in-flight intents immediately and diversify across distinct hypotheses or uncovered bottlenecks instead of colliding.
 {% endif %}
 {% set session_kb = knowledge_base.active_session_index_path("knowledge") %}
 {% set session_meta = knowledge_base.active_session_index_path("meta-knowledge") %}
@@ -39,7 +39,7 @@ Knowledge base indexes (note whether prior negative entries hit a fixable bug vs
 {% endfor %}{% if session_kb %}- Session domain knowledge: `{{ session_kb }}`
 {% endif %}{% if session_meta %}- Session meta-knowledge: `{{ session_meta }}`
 {% endif %}{% endif %}
-Read the full `record.md` of your chosen parents AND inspect the `record.md` of relevant active, `mature`, or retired sibling/prior nodes touching the same bottleneck or mechanism (do not rely solely on one-line `report.md` summaries) so you reuse proven findings, avoid dead ends, and separate fixable bugs from true limits.
+Read the full `record.md` of your chosen parents, inspect the `record.md` of relevant active, `mature`, or retired sibling/prior nodes touching the same bottleneck or mechanism, and perform only targeted code lookups needed to verify feasibility and exact hook points (staying scoped to `{{ pool_directory }}`, `{{ shared_directory }}`{% if reference_sessions %}, explicitly attached reference sessions,{% endif %} and the target repository—saving exhaustive codebase sweeps and edits for the implementation step after Checker approval).
 
 Reserve `report_no_viable_direction` strictly for when whole-task stop conditions are already met or no distinct direction fits the current assignment and remaining budget; never create a placeholder item.
 {% if feedback %}
@@ -59,4 +59,4 @@ Submit your proposal in two lightweight steps (no JSON-escaped Markdown):
    - `description`: 3 short plain-language bullets for `Work progress -> Proposal` stating (1) the bottleneck, (2) the intuitive approach, and (3) how it will be tested—keeping file paths, symbols, and flag dumps in `{{ record_draft_path }}`.
    - `parent_exploration_ids` and `code_workspace_path` (`null` or absolute path).
 
-Wait for Checker approval before populating or editing workspace files.
+Wait for Checker approval before populating or editing workspace files; once `{{ tool }}` succeeds, end your turn immediately with a single short line instead of repeating the proposal in chat.

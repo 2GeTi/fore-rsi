@@ -164,6 +164,7 @@ class ExplorationSubflow:
         self.requested_directions: deque[str] = deque()
         self.dispatch_requested = asyncio.Event()
         self.continuing_direction_groups: set[Workgroup] = set()
+        self.proposing_direction_groups: set[Workgroup] = set()
         if workflow.checker_pool is None:
             workflow.checker_pool = CheckerPool(workflow, workspace_id)
         workflow.agent_scheduler.on_capacity_change = self.publish_explorer_slots
@@ -204,6 +205,9 @@ class ExplorationSubflow:
             if first_recoverable_fault(error) is not None:
                 self.workflow.shutting_down = True
             raise
+        finally:
+            if self.workflow.checker_pool is not None:
+                await self.workflow.checker_pool.close()
 
     async def initialize_explorers(self) -> None:
         """Prepare `#0` (or adopt `--reference` frontier) in `workgroup-1` and dispatch `#0`.
@@ -573,10 +577,7 @@ class ExplorationSubflow:
         if cp.stage == "review_direction":
             explorer = group.member(ExplorerAgent)
             assert self.workflow.checker_pool is not None
-            async with self.workflow.checker_pool.lease(
-                explorer, item_id=cp.item_id
-            ) as checker:
-                review = await checker.review_direction(cp.item_id)
+            review = await self.workflow.checker_pool.review_direction(explorer, cp.item_id)
             if review is None:
                 self.retire_pending_direction(
                     cp.item_id, "No decision was submitted before attempts ran out.",
@@ -661,9 +662,23 @@ class ExplorationSubflow:
                         f"Consider this requested direction: {pending_suggestion}"
                     )
                     pending_suggestion = None
-                exploration_item_id = await explorer.propose_direction(
-                    feedback, assignment.required_parent_exploration_id,
-                )
+                self.proposing_direction_groups.add(group)
+                try:
+                    exploration_item_id = await explorer.propose_direction(
+                        feedback, assignment.required_parent_exploration_id,
+                    )
+                finally:
+                    self.proposing_direction_groups.discard(group)
+                    if (submitted_id := explorer.current_exploration_item_id) is not None:
+                        self.record_group_stage(
+                            group,
+                            "review_direction",
+                            item_id=submitted_id,
+                            suggested_direction=pending_suggestion,
+                            required_parent_exploration_id=assignment.required_parent_exploration_id,
+                        )
+                    if self.workflow.checker_pool is not None:
+                        self.workflow.checker_pool.notify_direction_progress()
                 if self.workflow.task.should_stop:
                     if exploration_item_id is not None:
                         stop = self.workflow.task.stop_decision
@@ -699,18 +714,10 @@ class ExplorationSubflow:
                             )
                     return NoViableDirectionFound(state_before_propose)
                 self.consecutive_no_direction_count = 0
-                self.record_group_stage(
-                    group,
-                    "review_direction",
-                    item_id=exploration_item_id,
-                    suggested_direction=pending_suggestion,
-                    required_parent_exploration_id=assignment.required_parent_exploration_id,
-                )
                 assert self.workflow.checker_pool is not None
-                async with self.workflow.checker_pool.lease(
-                    explorer, item_id=exploration_item_id
-                ) as checker:
-                    review = await checker.review_direction(exploration_item_id)
+                review = await self.workflow.checker_pool.review_direction(
+                    explorer, exploration_item_id
+                )
                 if review is None:
                     self.retire_pending_direction(
                         exploration_item_id, "No decision was submitted before attempts ran out.",
@@ -2431,6 +2438,10 @@ class ExplorationSubflow:
             self.mark_baseline_settled()
             return True
         return not self.workflow.exploration_pool.get(exploration_item_id).adoptable_conditions
+
+    def active_direction_proposers_count(self) -> int:
+        """Return the number of workgroups actively drafting a direction proposal right now."""
+        return len(self.proposing_direction_groups)
 
     def explorer_workgroup_quota(self) -> Quota:
         """Return concurrent Explorer workgroup capacity once Explorer and Checker both have healthy quota."""

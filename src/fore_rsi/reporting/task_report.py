@@ -535,6 +535,14 @@ def write_frontier_brief(
             )
         lines.append("")
 
+    synthesis_lines = render_synthesis_reference_lines(
+        resolved_items,
+        mature_items=mature_items,
+        is_zh=is_zh,
+    )
+    if synthesis_lines:
+        lines.extend(synthesis_lines)
+
     write_private_text(brief_path, "\n".join(lines).rstrip() + "\n")
     return brief_path
 
@@ -582,6 +590,74 @@ def format_mature_brief_metrics(
         or item.analysis_summary
         or ("无实测架构里程碑" if is_zh else "unmeasured milestone")
     )
+
+
+def render_synthesis_reference_lines(
+    resolved_items: Sequence[ExplorationItem],
+    *,
+    mature_items: Sequence[ExplorationItem],
+    is_zh: bool,
+) -> list[str]:
+    """Render advisory unmerged `mature` leaves and prior multi-parent synthesis outcomes.
+
+    Keeps synthesis guidance purely informational—highlighting independent `mature` leaves that
+    have not yet been subsumed into a descendant `mature` node alongside settled/in-flight
+    multi-parent attempts (including `retired` syntheses with zero net gain) so agents neither
+    overlook clean combinations nor repeat an already-tested parent set.
+    """
+    mature_ancestors: set[str] = set()
+    for item in mature_items:
+        for pid in item.parent_exploration_ids:
+            if pid != BASELINE_ID:
+                mature_ancestors.add(pid)
+
+    unmerged_leaves = [
+        item
+        for item in mature_items
+        if item.exploration_id is not None
+        and item.exploration_id != BASELINE_ID
+        and item.exploration_id not in mature_ancestors
+    ]
+    synthesis_attempts = [
+        item
+        for item in resolved_items
+        if item.exploration_id is not None and len(item.parent_exploration_ids) >= 2
+    ]
+    if len(unmerged_leaves) < 2 and not synthesis_attempts:
+        return []
+
+    out: list[str] = ["## 合流参考" if is_zh else "## Synthesis Reference", ""]
+    if len(unmerged_leaves) >= 2:
+        leaf_tags = ", ".join(f"`#{it.exploration_id}` ({it.name})" for it in unmerged_leaves)
+        if is_zh:
+            out.append(
+                f"- 尚未合流的独立成熟分支：{leaf_tags} —— 若机制互补且便于集成可考虑合流；若路线互斥或不便合并无需强求。"
+            )
+        else:
+            out.append(
+                f"- Independent unmerged mature branches: {leaf_tags} — consider synthesizing when "
+                "complementary and clean to integrate; skip when mutually exclusive or awkward to merge."
+            )
+    if synthesis_attempts:
+        out.append(
+            "- 已记录的多父合流尝试（含无净提升结案的组合，避免重复重测同一父集）："
+            if is_zh
+            else "- Recorded multi-parent synthesis attempts (including retired no-gain sets; avoid re-testing identical parent sets):"
+        )
+        for item in synthesis_attempts[-MAX_FRONTIER_RECENT_SETTLED:]:
+            eid = item.exploration_id or ""
+            parents = " + ".join(f"#{p}" for p in item.parent_exploration_ids)
+            note = (
+                item.experiment_summary
+                or item.analysis_summary
+                or item.branch_stop_reason
+                or item.description
+            )
+            out.append(
+                f"  - `#{eid}` ({parents}, `{item.status}`) — {compact_report_cell(note, max_chars=140)}"
+            )
+    out.append("")
+    return out
 
 
 def render_comparisons(

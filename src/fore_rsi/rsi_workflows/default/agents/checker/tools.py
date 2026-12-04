@@ -65,18 +65,25 @@ class TaskStopConfirmation(BaseModel):
     reason: RequiredText
 
 
-async def submit_direction_check(approved: bool, reason: RequiredText, *, checker: "CheckerAgent") -> dict[str, bool]:
-    """Record approval or rejection on the exploration item assigned for direction review.
+async def submit_direction_check(
+    approved: bool,
+    reason: RequiredText,
+    exploration_id: RequiredText | None = None,
+    *,
+    checker: "CheckerAgent",
+) -> dict[str, object]:
+    """Record approval or rejection on an exploration item assigned for direction review.
 
-    Explain why the approach and its starting point fit the task. For a rejection, give a
-    concise reason that readers can understand and the Explorer can act on when choosing again.
+    Pass `exploration_id` explicitly when reviewing a batch of proposals in the same turn (it may
+    be omitted when reviewing a single item). Explain why the approach and its starting point fit
+    the task; for a rejection, give a concise, actionable reason (such as why a stronger proposal
+    in the same batch already covers this mechanism and where to pivot instead).
     """
-    checker.require_tool_submission(submit_direction_check.__name__)
+    checker.require_tool_submission(submit_direction_check.__name__, allow_multiple=True)
     if (stop_reason := checker.workflow.task.stop_reason) is not None:
         raise ToolError(stop_reason)
+    exploration_item_id = checker.resolve_direction_review_id(exploration_id)
     exploration_pool = checker.workflow.exploration_pool
-    assert checker.current_review is not None
-    _, exploration_item_id = checker.current_review
     verdict = "approved" if approved else "rejected"
     checkout = exploration_pool.get(exploration_item_id).code_workspace_path
 
@@ -96,8 +103,12 @@ async def submit_direction_check(approved: bool, reason: RequiredText, *, checke
     )
     if not approved:
         release_empty_checkout(checkout, checker.workflow.workspaces_directory)
-    checker.direction_check = approved, reason
-    return {"submitted": True}
+    checker.record_direction_decision(exploration_item_id, approved, reason)
+    return {
+        "submitted": True,
+        "exploration_id": exploration_item_id,
+        "remaining_ids": list(checker.unsettled_direction_ids()),
+    }
 
 
 async def submit_exploration_check(
