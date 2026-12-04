@@ -14,7 +14,8 @@ Produces two complementary PNG visuals per comparable `(condition, metric, unit,
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+import threading
+from collections import OrderedDict, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -143,14 +144,36 @@ def render_progress_charts(
             --> `render_search_chart()`     (`<stem>-search.png`)
             --> return `(milestones_filename, search_filename)`
     """
-    from matplotlib import rc_context
-
     effective_meta = meta or infer_fallback_meta(title, observations)
-    families = resolve_chart_fonts()
-    scale = build_chart_scale(direction, observations, baseline, effective_meta)
     milestones_name = f"{stem}-milestones.png"
     search_name = f"{stem}-search.png"
+    milestones_path = directory / milestones_name
+    search_path = directory / search_name
 
+    base_sig = build_chart_series_key(
+        title, direction, observations, baseline_index, baseline, effective_meta
+    )
+    milestones_key = ("milestones", base_sig)
+    search_key = (
+        "search",
+        base_sig,
+        effective_meta.total_explorations,
+        effective_meta.total_turns,
+        round(effective_meta.active_seconds)
+        if effective_meta.active_seconds is not None
+        else None,
+    )
+    cached_milestones = lookup_cached_chart_png(milestones_key)
+    cached_search = lookup_cached_chart_png(search_key)
+    if cached_milestones is not None and cached_search is not None:
+        milestones_path.write_bytes(cached_milestones)
+        search_path.write_bytes(cached_search)
+        return milestones_name, search_name
+
+    from matplotlib import rc_context
+
+    families = resolve_chart_fonts()
+    scale = build_chart_scale(direction, observations, baseline, effective_meta)
     with rc_context(
         {
             "font.family": "sans-serif",
@@ -158,25 +181,34 @@ def render_progress_charts(
             "axes.unicode_minus": False,
         }
     ):
-        render_milestones_chart(
-            directory / milestones_name,
-            title,
-            direction,
-            observations,
-            baseline_index,
-            baseline,
-            scale,
-            effective_meta,
-        )
-        render_search_chart(
-            directory / search_name,
-            title,
-            direction,
-            observations,
-            baseline,
-            scale,
-            effective_meta,
-        )
+        if cached_milestones is not None:
+            milestones_path.write_bytes(cached_milestones)
+        else:
+            render_milestones_chart(
+                milestones_path,
+                title,
+                direction,
+                observations,
+                baseline_index,
+                baseline,
+                scale,
+                effective_meta,
+            )
+            store_cached_chart_png(milestones_key, milestones_path.read_bytes())
+
+        if cached_search is not None:
+            search_path.write_bytes(cached_search)
+        else:
+            render_search_chart(
+                search_path,
+                title,
+                direction,
+                observations,
+                baseline,
+                scale,
+                effective_meta,
+            )
+            store_cached_chart_png(search_key, search_path.read_bytes())
     return milestones_name, search_name
 
 
@@ -1553,3 +1585,72 @@ def infer_fallback_meta(title: str, observations: Sequence[Observation]) -> Char
         is_zh=is_zh,
         total_explorations=len({obs.exploration_id for obs in observations}),
     )
+
+
+MAX_CACHED_CHART_PNGS = 96
+CHART_CACHE_LOCK = threading.Lock()
+CHART_PNG_CACHE: OrderedDict[tuple[object, ...], bytes] = OrderedDict()
+
+
+def build_chart_series_key(
+    title: str,
+    direction: str,
+    observations: Sequence[Observation],
+    baseline_index: int | None,
+    baseline: MeasuredBaseline | None,
+    meta: ChartSessionMeta,
+) -> tuple[object, ...]:
+    """Build an immutable tuple key capturing every series input affecting rendered PNG pixels."""
+    obs_tuple = tuple(
+        (
+            obs.exploration_id,
+            obs.index,
+            obs.measurement.condition,
+            obs.measurement.metric,
+            obs.measurement.value,
+            obs.measurement.unit,
+            obs.measurement.direction,
+            obs.measurement.status,
+            obs.adopted,
+            tuple(obs.parent_ids),
+            obs.ancestor_ids,
+            obs.item_name,
+        )
+        for obs in observations
+    )
+    baseline_tuple = (
+        (baseline.value, baseline.source.exploration_id, baseline.source.measurement.status)
+        if baseline is not None
+        else None
+    )
+    return (
+        title,
+        direction,
+        baseline_index,
+        baseline_tuple,
+        meta.condition,
+        meta.metric,
+        meta.unit,
+        meta.is_zh,
+        meta.is_evolving,
+        meta.baseline_name,
+        obs_tuple,
+    )
+
+
+def lookup_cached_chart_png(key: tuple[object, ...]) -> bytes | None:
+    """Return cached PNG bytes for `key` if already rendered in this process."""
+    with CHART_CACHE_LOCK:
+        cached = CHART_PNG_CACHE.get(key)
+        if cached is not None:
+            CHART_PNG_CACHE.move_to_end(key)
+        return cached
+
+
+def store_cached_chart_png(key: tuple[object, ...], png_bytes: bytes) -> None:
+    """Store rendered PNG bytes for `key` in the bounded in-memory LRU cache."""
+    with CHART_CACHE_LOCK:
+        CHART_PNG_CACHE[key] = png_bytes
+        CHART_PNG_CACHE.move_to_end(key)
+        while len(CHART_PNG_CACHE) > MAX_CACHED_CHART_PNGS:
+            CHART_PNG_CACHE.popitem(last=False)

@@ -29,6 +29,7 @@ from fore_rsi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     ExperimentReport,
 )
+from fore_rsi.workflow_runtimes.exploration_pool import query_explorations
 from fore_rsi.workflow_runtimes.knowledge_base import record_knowledge_entry
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
@@ -83,6 +84,7 @@ class ExperimenterAgent(BaseAgent):
                     submit_experiment_report,
                 )
             ),
+            register_agent_tool(query_explorations, exploration_pool=workflow.exploration_pool),
             register_agent_tool(record_knowledge_entry, knowledge_base=workflow.knowledge_base),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)

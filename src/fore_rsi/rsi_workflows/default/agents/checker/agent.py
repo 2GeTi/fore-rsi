@@ -20,6 +20,7 @@ from fore_rsi.config import AgentConfig
 from fore_rsi.utils.prompt_renderer import merge_prompts
 from fore_rsi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from fore_rsi.workflow_runtimes.experiment_report import EXPERIMENT_REPORT_FILENAME
+from fore_rsi.workflow_runtimes.exploration_pool import query_explorations
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import (
@@ -82,7 +83,10 @@ class CheckerAgent(BaseAgent):
         ]
         if workflow.reference_sessions:
             role_tools.append(submit_reference_check)
-        tools = [register_agent_tool(tool, checker=self) for tool in role_tools]
+        tools = [
+            *(register_agent_tool(tool, checker=self) for tool in role_tools),
+            register_agent_tool(query_explorations, exploration_pool=workflow.exploration_pool),
+        ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts([
             workflow.render_role_prompt("common/system.j2"),

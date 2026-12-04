@@ -25,7 +25,7 @@ from fore_rsi.agent_runtimes.usage import (
 )
 from fore_rsi.config import WorkflowConfig
 from fore_rsi.reporting import BASELINE_ID
-from fore_rsi.reporting.task_report import write_task_report
+from fore_rsi.reporting.task_report import FRONTIER_BRIEF_FILENAME, write_task_report
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.prompt_renderer import render_prompt_from_dirs
 from fore_rsi.utils.terminal import run_terminal
@@ -107,6 +107,9 @@ class DefaultWorkflow(BaseWorkflow):
         self.runbook_path = self.shared_docs.resolve_or_migrate_doc(self.RUNBOOK_FILENAME)
         self.task = Task(self.session_directory, auto_start_clock=False)
         self.exploration_pool = ExplorationPool(self.session_directory)
+        self.frontier_brief_path = (
+            self.exploration_pool.directory / FRONTIER_BRIEF_FILENAME
+        ).resolve()
         self.knowledge_base = KnowledgeBase(
             self.session_directory,
             builtin_roots=self.knowledge_base_dirs,
@@ -823,6 +826,7 @@ class DefaultWorkflow(BaseWorkflow):
         """Return workflow-scoped Jinja2 variables merged into every `render_role_prompt` call."""
         return {
             "overview_report_path": self.overview_report_path,
+            "frontier_brief_path": self.frontier_brief_path,
             "pool_directory": self.exploration_pool.directory.resolve(),
             "shared_directory": self.shared_directory,
             "target_profile_path": self.target_profile_path,
@@ -958,7 +962,11 @@ class DefaultWorkflow(BaseWorkflow):
         if (
             self.task.current_task is not None
             and not self.exploration_pool.is_empty()
-            and (self.report_requested.is_set() or not self.overview_report_path.is_file())
+            and (
+                self.report_requested.is_set()
+                or not self.overview_report_path.is_file()
+                or not self.frontier_brief_path.is_file()
+            )
         ):
             self.report_requested.clear()
             await self.publish_task_report()

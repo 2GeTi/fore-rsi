@@ -51,10 +51,14 @@ from . import (
 )
 from .progress_charts import ChartSessionMeta, render_progress_charts
 
-__all__ = ["write_task_report"]
+__all__ = ["FRONTIER_BRIEF_FILENAME", "write_frontier_brief", "write_task_report"]
 
 REPORT_TEMPLATE = Path(__file__).with_name("templates") / "task_report.md.j2"
 REPORT_ASSETS_DIRECTORY = Path("report_assets")
+FRONTIER_BRIEF_FILENAME = "frontier_brief.md"
+MAX_FRONTIER_MATURE_ITEMS = 16
+MAX_FRONTIER_ACTIVE_ITEMS = 32
+MAX_FRONTIER_RECENT_SETTLED = 12
 
 
 def write_task_report(
@@ -75,7 +79,7 @@ def write_task_report(
                 --> render_comparisons(): write PNG charts
             --> render Jinja template `task_report.md.j2` in memory
             --> os.replace() every staged PNG into `report_assets/` (same filesystem)
-            --> write_private_text(`report.md`) AFTER assets are in place
+            --> write_private_text(`report.md`) & `explorations/frontier_brief.md`
     """
     directory = pool.directory.parent
     report_path = directory / "report.md"
@@ -201,6 +205,7 @@ def write_task_report(
                 active_files.add(asset.name)
                 asset.replace(assets_directory / asset.name)
         write_private_text(report_path, contents.rstrip() + "\n")
+        write_frontier_brief(pool, goal, outcome=outcome, items=items)
         if assets_directory.is_dir():
             for existing in assets_directory.iterdir():
                 if (
@@ -210,6 +215,231 @@ def write_task_report(
                 ):
                     existing.unlink(missing_ok=True)
     return report_path
+
+
+def write_frontier_brief(
+    pool: ExplorationPool,
+    goal: str,
+    *,
+    outcome: str | None = None,
+    items: Sequence[ExplorationItem] | None = None,
+) -> Path:
+    """Write a bounded O(1)-size `<session>/explorations/frontier_brief.md` summary without Matplotlib.
+
+    Stored inside `pool.directory` (`<session>/explorations/`) rather than `<session>/shared/` so
+    `Work progress -> Message space` and `--reference` shared-doc reuse remain strictly scoped to
+    team-authored profile/runbook artifacts. Preserves multi-objective Pareto leaders and
+    `adopted_conditions` trunks ahead of scalar-gain ranking, and directs deep historical lookups
+    to the `query_explorations` MCP tool and `report.md`.
+    """
+    directory = pool.directory.parent
+    pool.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    brief_path = pool.directory / FRONTIER_BRIEF_FILENAME
+
+    resolved_items = list(items) if items is not None else pool.list()
+    is_zh = contains_cjk(goal)
+    counts = Counter(item.status for item in resolved_items)
+    catalog = pool.comparison_catalog()
+    baseline_index, groups = group_measurements(resolved_items)
+    comparable = comparable_groups(resolved_items, groups)
+    baselines_by_key = {
+        key: comparison_baseline(obs, baseline_index) for key, obs in comparable.items()
+    }
+
+    best_gain_by_id: dict[str, float] = {}
+    headline_by_id: dict[str, list[str]] = {}
+    pareto_leader_ids: set[str] = set()
+    for key, obs_list in sorted(comparable.items()):
+        condition, metric, unit, direction = key
+        base = baselines_by_key.get(key)
+        valid_obs = [
+            obs for obs in obs_list if obs.measurement.status == "valid" and obs.measurement.value is not None
+        ]
+        if valid_obs:
+            peak_val = (
+                max(obs.measurement.value for obs in valid_obs if obs.measurement.value is not None)
+                if direction == "higher"
+                else min(obs.measurement.value for obs in valid_obs if obs.measurement.value is not None)
+            )
+            for obs in valid_obs:
+                if obs.measurement.value == peak_val and obs.exploration_id != BASELINE_ID:
+                    pareto_leader_ids.add(obs.exploration_id)
+        for obs in valid_obs:
+            gain = (
+                None
+                if obs.exploration_id == BASELINE_ID
+                else improvement_percent(obs.measurement, base)
+            )
+            gain_str = f" ({format_improvement_percent(gain)})" if gain is not None else ""
+            headline_by_id.setdefault(obs.exploration_id, []).append(
+                f"{condition}/{metric}={obs.measurement.value} {unit}{gain_str}".strip()
+            )
+            if gain is not None:
+                prev = best_gain_by_id.get(obs.exploration_id)
+                if prev is None or gain > prev:
+                    best_gain_by_id[obs.exploration_id] = gain
+
+    active_count = (
+        counts["pending_confirmation"]
+        + counts["approved"]
+        + counts["exploring"]
+        + counts["queued_for_experiment"]
+        + counts["experimenting"]
+    )
+    if is_zh:
+        lines: list[str] = [
+            "# 会话前沿简报",
+            "",
+            f"目标：{goal.strip()}",
+            (
+                f"探索池汇总：共 {len(resolved_items)} 个节点"
+                f"（成熟 {counts['mature']}、在途 {active_count}、"
+                f"未采纳 {counts['retired']}、已驳回 {counts['rejected']}）"
+            ),
+        ]
+        if outcome:
+            lines.append(f"当前状态：{one_line_excerpt(outcome, 180)}")
+        lines.append("")
+    else:
+        lines = [
+            "# Session Frontier Brief",
+            "",
+            f"Goal: {goal.strip()}",
+            (
+                f"Pool summary: {len(resolved_items)} total "
+                f"({counts['mature']} mature, {active_count} active, "
+                f"{counts['retired']} retired, {counts['rejected']} rejected)"
+            ),
+        ]
+        if outcome:
+            lines.append(f"Outcome: {one_line_excerpt(outcome, 180)}")
+        lines.append("")
+
+    if catalog:
+        lines.append("## 基准对照指标" if is_zh else "## Canonical Comparison Baselines")
+        lines.append("")
+        for entry in catalog:
+            bval = entry.get("baseline_value")
+            bsrc = entry.get("baseline_source")
+            if is_zh:
+                dir_note = "越高越好" if entry["direction"] == "higher" else "越低越好"
+                base_note = f"{bval} {entry['unit']}（来自 {bsrc}）".strip() if bval is not None else "待 #0 实测"
+                lines.append(
+                    f"- `{entry['condition']} / {entry['metric']}`（{entry['unit']}，{dir_note}）：{base_note}"
+                )
+            else:
+                base_note = (
+                    f"{bval} {entry['unit']} from {bsrc}".strip()
+                    if bval is not None
+                    else "pending #0"
+                )
+                lines.append(
+                    f"- `{entry['condition']} / {entry['metric']}` ({entry['unit']}, {entry['direction']} is better): {base_note}"
+                )
+        lines.append("")
+
+    mature_items = [
+        item for item in resolved_items if item.status == "mature" and item.exploration_id is not None
+    ]
+    if mature_items:
+        baseline_nodes = [item for item in mature_items if item.exploration_id == BASELINE_ID]
+        non_baseline = [item for item in mature_items if item.exploration_id != BASELINE_ID]
+        ranked_mature = sorted(
+            non_baseline,
+            key=lambda it: (
+                1
+                if ((it.exploration_id or "") in pareto_leader_ids or bool(it.adopted_conditions))
+                else 0,
+                best_gain_by_id.get(it.exploration_id or "", float("-inf")),
+                int(it.exploration_id) if (it.exploration_id or "").isdecimal() else -1,
+            ),
+            reverse=True,
+        )[: max(0, MAX_FRONTIER_MATURE_ITEMS - len(baseline_nodes))]
+        selected_mature = [*baseline_nodes, *ranked_mature]
+        lines.append(
+            f"## 成熟前沿节点（展示 {len(selected_mature)} / {len(mature_items)}）"
+            if is_zh
+            else f"## Mature Frontier (showing {len(selected_mature)} of {len(mature_items)})"
+        )
+        lines.append("")
+        for item in selected_mature:
+            eid = item.exploration_id or ""
+            parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or ("根节点" if is_zh else "root")
+            rel_progress = pool.item_directory(eid, item.name).relative_to(directory) / PROGRESS_FILENAME
+            metrics_text = "; ".join(headline_by_id.get(eid, ())[:3]) or (
+                item.experiment_summary
+                or item.analysis_summary
+                or ("无实测架构里程碑" if is_zh else "unmeasured milestone")
+            )
+            adopted_tag = (
+                f" [adopted: {', '.join(item.adopted_conditions)}]"
+                if item.adopted_conditions
+                else ""
+            )
+            lines.append(
+                f"- `#{eid}` {item.name} ({'父节点' if is_zh else 'parents'}: {parents}){adopted_tag} — "
+                f"{one_line_excerpt(metrics_text, 180)} [{rel_progress.as_posix()}]"
+            )
+        lines.append("")
+
+    active_statuses = {
+        "pending_confirmation",
+        "approved",
+        "exploring",
+        "queued_for_experiment",
+        "experimenting",
+    }
+    active_items = [item for item in resolved_items if item.status in active_statuses]
+    if active_items:
+        lines.append("## 在途活跃分支" if is_zh else "## Live In-Flight Branches")
+        lines.append("")
+        for item in active_items[-MAX_FRONTIER_ACTIVE_ITEMS:]:
+            eid = item.exploration_id or ""
+            parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or ("根节点" if is_zh else "root")
+            owner = item.workgroup_name or "unassigned"
+            lines.append(
+                f"- `#{eid}` {item.name} (`{item.status}`, {owner}, {'父节点' if is_zh else 'parents'}: {parents}) — "
+                f"{one_line_excerpt(item.description, 140)}"
+            )
+        lines.append("")
+
+    settled_items = [
+        item
+        for item in resolved_items
+        if item.status in ("retired", "rejected") and item.exploration_id is not None
+    ]
+    if settled_items:
+        recent_settled = settled_items[-MAX_FRONTIER_RECENT_SETTLED:]
+        lines.append(
+            f"## 最近结项与驳回分支（最近 {len(recent_settled)} / {len(settled_items)}）"
+            if is_zh
+            else f"## Recent Retired / Rejected Attempts (latest {len(recent_settled)} of {len(settled_items)})"
+        )
+        lines.append("")
+        for item in reversed(recent_settled):
+            eid = item.exploration_id or ""
+            parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or ("根节点" if is_zh else "root")
+            note = (
+                item.experiment_summary
+                or item.analysis_summary
+                or item.branch_stop_reason
+                or item.description
+            )
+            lines.append(
+                f"- `#{eid}` {item.name} (`{item.status}`, {'父节点' if is_zh else 'parents'}: {parents}) — "
+                f"{one_line_excerpt(note, 160)}"
+            )
+        if len(settled_items) > len(recent_settled):
+            omitted = len(settled_items) - len(recent_settled)
+            lines.append(
+                f"- （其余 {omitted} 个较早结项节点已折叠；可调用 `query_explorations` 按关键词/父节点/指标检索，或按需查看 `report.md`。）"
+                if is_zh
+                else f"- ({omitted} older settled nodes omitted; call `query_explorations` or inspect `report.md` for earlier branches.)"
+            )
+        lines.append("")
+
+    write_private_text(brief_path, "\n".join(lines).rstrip() + "\n")
+    return brief_path
 
 
 def render_comparisons(
@@ -552,3 +782,11 @@ def format_knowledge_report_entries(
 def escape_markdown_cell(text: str) -> str:
     """Collapse whitespace and backslash-escape Markdown table/link punctuation in `text`."""
     return re.sub(r"([\\`*_\[\]<>|])", r"\\\1", " ".join(text.split()))
+
+
+def one_line_excerpt(text: str, max_chars: int) -> str:
+    """Collapse multi-line text into a single concise line capped at `max_chars`."""
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= max_chars:
+        return collapsed
+    return collapsed[: max(1, max_chars - 1)].rstrip() + "…"

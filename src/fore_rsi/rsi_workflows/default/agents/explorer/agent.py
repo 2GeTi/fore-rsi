@@ -20,6 +20,7 @@ from fore_rsi.agent_runtimes.tool_mcp import (
 from fore_rsi.config import AgentConfig
 from fore_rsi.utils.prompt_renderer import merge_prompts
 from fore_rsi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
+from fore_rsi.workflow_runtimes.exploration_pool import query_explorations
 from fore_rsi.workflow_runtimes.knowledge_base import record_knowledge_entry
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
@@ -83,6 +84,7 @@ class ExplorerAgent(BaseAgent):
             workflow=workflow,
             tools=[
                 *(register_agent_tool(tool, explorer=self) for tool in tools),
+                register_agent_tool(query_explorations, exploration_pool=workflow.exploration_pool),
                 register_agent_tool(record_knowledge_entry, knowledge_base=workflow.knowledge_base),
             ],
         )

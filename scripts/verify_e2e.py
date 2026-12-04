@@ -88,6 +88,7 @@ async def verify_end_to_end(
     await verify_agy_post_error_retry_state_machine()
     await verify_submit_and_failure_reporting()
     await verify_multi_gpu_experimenter_dispatch()
+    await verify_scalable_pool_usage_and_reporting()
 
     # Verify custom 2-arg `BaseWorkflow.__init__(self, config, session_directory)` compatibility.
     class LegacyTwoArgWorkflow(BaseWorkflow):
@@ -2537,6 +2538,378 @@ def verify_builtin_workflows_and_prompts() -> None:
                     )
 
 
+async def verify_scalable_pool_usage_and_reporting() -> None:
+    """Verify SQLite WAL + RAM cache coherence, multi-transcript usage, chart caching, and frontier briefs."""
+    from fore_rsi.agent_runtimes.usage import (
+        CODEX_SEED_CACHE,
+        MEMBER_USAGE_CACHE,
+        SUPPORTS_ARCHIVED_MEMBER_USAGE,
+        collect_session_usage,
+        collect_single_member_usage,
+        encode_member_stem,
+    )
+    from fore_rsi.reporting import comparison_baseline, group_measurements
+    from fore_rsi.reporting.progress_charts import (
+        CHART_PNG_CACHE,
+        render_progress_charts,
+    )
+    from fore_rsi.reporting.task_report import write_frontier_brief, write_task_report
+    from fore_rsi.utils.paths import write_private_text
+    from fore_rsi.workflow_runtimes import (
+        ExperimentMetricResult,
+        ExplorationItem,
+        ExplorationPool,
+        query_explorations,
+    )
+
+    if not SUPPORTS_ARCHIVED_MEMBER_USAGE:
+        raise AssertionError("Expected `SUPPORTS_ARCHIVED_MEMBER_USAGE = True`.")
+
+    with tempfile.TemporaryDirectory(prefix="frsi-scale-pool-") as tmp:
+        sess = (Path(tmp) / "scale-session").resolve()
+        pool_a = ExplorationPool(sess)
+        with pool_a.connection() as conn:
+            journal = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            if journal != "wal":
+                raise AssertionError(f"Expected SQLite WAL mode on ExplorationPool, got {journal!r}")
+
+        pool_a.add(
+            ExplorationItem(
+                name="Baseline",
+                description="Reference decoding setup",
+                status="mature",
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=1000.0,
+                        evidence="base.json",
+                    )
+                ],
+            ),
+            task_revision_number=1,
+        )
+        # Prime `pool_a` RAM snapshot cache, then mutate via an independent `pool_b` writer.
+        if len(pool_a.list()) != 1:
+            raise AssertionError("Expected 1 item in pool_a.")
+        pool_b = ExplorationPool(sess)
+        for idx in range(1, 18):
+            is_mature = idx in (1, 2)
+            pool_b.add(
+                ExplorationItem(
+                    name=f"Node {idx}",
+                    description=f"Hypothesis {idx} targeting KV paging" if idx % 2 else f"Hypothesis {idx}",
+                    parent_exploration_ids=["0"],
+                    status="mature" if is_mature else "retired",
+                    experiment_summary=f"{1000 + idx * 50} tok/s" if is_mature else "Regressed p99",
+                    measurements=(
+                        [
+                            ExperimentMetricResult(
+                                condition="c16",
+                                metric="throughput",
+                                unit="tok/s",
+                                direction="higher",
+                                status="valid",
+                                value=float(1000 + idx * 100),
+                                evidence="cand.json",
+                            )
+                        ]
+                        if is_mature
+                        else []
+                    ),
+                ),
+                task_revision_number=1,
+            )
+        # `pool_a` must detect `pool_b`'s WAL commits and serve filtered queries coherently.
+        total_kv, kv_page = pool_a.query_items(
+            statuses=["retired"], parent_id="0", query="kv paging", limit=3, offset=1
+        )
+        tool_page = await query_explorations(
+            statuses=["retired"],
+            parent_id="#0",
+            query="kv paging",
+            limit=3,
+            offset=1,
+            exploration_pool=pool_a,
+        )
+        if (
+            len(pool_a.list()) != 18
+            or total_kv != 8
+            or len(kv_page) != 3
+            or tool_page.get("total") != 8
+            or len(tool_page.get("items", ())) != 3  # type: ignore[arg-type]
+        ):
+            raise AssertionError(
+                f"Expected coherent WAL snapshot & query_explorations pagination, got total={total_kv}, tool={tool_page!r}"
+            )
+
+        write_task_report(pool_a, "Maximize c16 throughput.")
+        brief = sess / "explorations" / "frontier_brief.md"
+        brief_text = brief.read_text(encoding="utf-8")
+        zh_brief = write_frontier_brief(pool_a, "最大化 c16 吞吐率").read_text(encoding="utf-8")
+        if (
+            not brief.is_file()
+            or (sess / "shared").exists()
+            or "`#2` Node 2" not in brief_text
+            or "query_explorations" not in brief_text
+            or "older settled nodes omitted" not in brief_text
+            or "# 会话前沿简报" not in zh_brief
+        ):
+            raise AssertionError(f"Unexpected `explorations/frontier_brief.md` content:\n{brief_text}\n---\n{zh_brief}")
+
+        # Verify chart PNG LRU cache hits without corrupting dimensions.
+        items = pool_a.list()
+        base_idx, grouped = group_measurements(items)
+        obs = grouped[("c16", "throughput", "tok/s", "higher")]
+        base_val = comparison_baseline(obs, base_idx)
+        chart_dir = sess / "chart_check"
+        chart_dir.mkdir(parents=True, exist_ok=True)
+        render_progress_charts(
+            chart_dir, "c16-tput", "c16 · throughput (tok/s)", "higher", obs, base_idx, base_val
+        )
+        cache_len_after_first = len(CHART_PNG_CACHE)
+        second_dir = sess / "chart_check_2"
+        second_dir.mkdir(parents=True, exist_ok=True)
+        m_name, s_name = render_progress_charts(
+            second_dir, "c16-tput", "c16 · throughput (tok/s)", "higher", obs, base_idx, base_val
+        )
+        if (
+            cache_len_after_first < 2
+            or (second_dir / m_name).read_bytes() != (chart_dir / m_name).read_bytes()
+            or (second_dir / s_name).read_bytes() != (chart_dir / s_name).read_bytes()
+        ):
+            raise AssertionError("Expected identical cached chart PNGs on repeated render.")
+
+        # Verify multi-transcript monotonic usage across `reset_conversation()` rotations.
+        harnesses = sess / "runtime" / "harnesses"
+        pi_member = harnesses / "pi" / encode_member_stem("checkers", "checker-1")
+        write_private_text(
+            pi_member / "archive-1.jsonl",
+            json.dumps(
+                {
+                    "id": "e1",
+                    "message": {
+                        "role": "assistant",
+                        "model": "gpt-5.4",
+                        "usage": {"input": 2000, "output": 500},
+                    },
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            pi_member / "session.jsonl",
+            json.dumps(
+                {
+                    "id": "e1",
+                    "message": {
+                        "role": "assistant",
+                        "model": "gpt-5.4",
+                        "usage": {"input": 3000, "output": 700},
+                    },
+                }
+            )
+            + "\n",
+        )
+        claude_stem = encode_member_stem("checkers", "checker-2")
+        claude_proj = harnesses / "claude" / "projects" / "agents" / claude_stem
+        for idx, tok_in in enumerate((1500, 2500), start=1):
+            write_private_text(
+                claude_proj / f"00000000-0000-0000-0000-00000000020{idx}.jsonl",
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "id": f"m-{idx}",
+                            "model": "claude-opus-4-6",
+                            "usage": {"input_tokens": tok_in, "output_tokens": 100},
+                        },
+                    }
+                )
+                + "\n",
+            )
+        pi_single = collect_single_member_usage(
+            sess, workgroup="checkers", agent="checker-1", harness="pi"
+        )
+        claude_single = collect_single_member_usage(
+            sess, workgroup="checkers", agent="checker-2", harness="claude"
+        )
+        # Verify Codex snapshot seed caching + O(1) member-scoped Antigravity turn accounting.
+        codex_dir = harnesses / "codex"
+        from fore_rsi.agent_runtimes.codex.threads import CodexThread
+
+        snap_tid = "00000000-0000-0000-0000-000000000901"
+        mem_tid = "00000000-0000-0000-0000-000000000902"
+        codex_home = sess / "codex_home"
+        codex_day = codex_home / "sessions" / "2026" / "12" / "04"
+        codex_snap_rollout = codex_day / f"rollout-2026-12-04T00-00-01-{snap_tid}.jsonl"
+        write_private_text(
+            codex_snap_rollout,
+            json.dumps(
+                {
+                    "timestamp": "2026-12-04T00:00:01Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {
+                                "input_tokens": 400,
+                                "cached_input_tokens": 0,
+                                "cache_write_input_tokens": 0,
+                                "output_tokens": 100,
+                                "total_tokens": 500,
+                            }
+                        },
+                    },
+                }
+            )
+            + "\n",
+        )
+        codex_member_rollout = codex_day / f"rollout-2026-12-04T00-00-02-{mem_tid}.jsonl"
+        write_private_text(
+            codex_member_rollout,
+            codex_snap_rollout.read_text(encoding="utf-8")
+            + json.dumps({"type": "turn_context", "payload": {"model": "gpt-5.4"}})
+            + "\n"
+            + json.dumps(
+                {
+                    "timestamp": "2026-12-04T00:00:02Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {
+                                "input_tokens": 1400,
+                                "cached_input_tokens": 0,
+                                "cache_write_input_tokens": 0,
+                                "output_tokens": 300,
+                                "total_tokens": 1700,
+                            }
+                        },
+                    },
+                }
+            )
+            + "\n",
+        )
+        codex_stem = encode_member_stem("workgroup-1", "explorer-1")
+        CodexThread(snap_tid, codex_snap_rollout, codex_home, codex_home, None).register(
+            sess, codex_dir / "snapshot-seed.id"
+        )
+        CodexThread(mem_tid, codex_member_rollout, codex_home, codex_home, None).register(
+            sess, codex_dir / f"{codex_stem}.id"
+        )
+        codex_single = collect_single_member_usage(
+            sess, workgroup="workgroup-1", agent="explorer-1", harness="codex"
+        )
+        agy_dir = harnesses / "agy"
+        agy_cid_1 = "00000000-0000-0000-0000-000000000911"
+        agy_cid_2 = "00000000-0000-0000-0000-000000000912"
+        agy_tp_1 = (
+            Path.home()
+            / ".gemini"
+            / "antigravity-cli"
+            / "brain"
+            / agy_cid_1
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        agy_tp_2 = (
+            Path.home()
+            / ".gemini"
+            / "antigravity-cli"
+            / "brain"
+            / agy_cid_2
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        try:
+            write_private_text(
+                agy_tp_1,
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "step_index": 1,
+                        "created_at": "2026-12-04T00:00:01Z",
+                        "model": "gemini-4-neon",
+                        "input_tokens": 800,
+                        "output_tokens": 200,
+                    }
+                )
+                + "\n",
+            )
+            write_private_text(
+                agy_tp_2,
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "step_index": 1,
+                        "created_at": "2026-12-04T00:00:02Z",
+                        "model": "gemini-4-neon",
+                        "input_tokens": 900,
+                        "output_tokens": 100,
+                    }
+                )
+                + "\n",
+            )
+            write_private_text(agy_dir / f"{encode_member_stem('workgroup-2', 'explorer-2')}.id", agy_cid_1 + "\n")
+            write_private_text(agy_dir / f"{encode_member_stem('workgroup-3', 'explorer-3')}.id", agy_cid_2 + "\n")
+            agy_single_1 = collect_single_member_usage(
+                sess, workgroup="workgroup-2", agent="explorer-2", harness="agy"
+            )
+            # Mutating sibling `explorer-3` must not invalidate `explorer-2`'s `MEMBER_USAGE_CACHE` entry.
+            write_private_text(
+                agy_tp_2,
+                agy_tp_2.read_text(encoding="utf-8")
+                + json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "step_index": 2,
+                        "created_at": "2026-12-04T00:00:03Z",
+                        "model": "gemini-4-neon",
+                        "input_tokens": 400,
+                        "output_tokens": 100,
+                    }
+                )
+                + "\n",
+            )
+            agy_single_1_cached = collect_single_member_usage(
+                sess, workgroup="workgroup-2", agent="explorer-2", harness="agy"
+            )
+            agy_single_2 = collect_single_member_usage(
+                sess, workgroup="workgroup-3", agent="explorer-3", harness="agy"
+            )
+            full_usage = collect_session_usage(sess)
+        finally:
+            shutil.rmtree(agy_tp_1.parents[2], ignore_errors=True)
+            shutil.rmtree(agy_tp_2.parents[2], ignore_errors=True)
+        if (
+            pi_single is None
+            or pi_single.usage.total_tokens != (2500 + 3700)
+            or claude_single is None
+            or claude_single.usage.total_tokens != (1600 + 2600)
+            or codex_single is None
+            or codex_single.usage.total_tokens != 1200
+            or not CODEX_SEED_CACHE
+            or agy_single_1 is None
+            or agy_single_1.usage.total_tokens != 1000
+            or agy_single_1_cached is not agy_single_1
+            or not MEMBER_USAGE_CACHE
+            or agy_single_2 is None
+            or agy_single_2.usage.total_tokens != 1500
+            or full_usage.total.total_tokens != (6200 + 4200 + 1200 + 1000 + 1500)
+        ):
+            raise AssertionError(
+                "Expected O(1) multi-transcript monotonic usage across all harnesses, got "
+                f"pi={pi_single}, claude={claude_single}, codex={codex_single}, "
+                f"agy1={agy_single_1}, agy2={agy_single_2}, total={full_usage.total}"
+            )
+
+
 def build_e2e_workflow_class() -> type:
     """Build the deterministic `BaseWorkflow` subclass exercising MCP tools, pool, and operator stop."""
     from mcp import ClientSession, StdioServerParameters
@@ -4242,6 +4615,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         )
 
     report_md = (session_dir / "report.md").read_text(encoding="utf-8")
+    frontier_brief = session_dir / "explorations" / "frontier_brief.md"
     assets_dir = session_dir / "report_assets"
     usage_json = session_dir / "runtime" / "usage.json"
     png_files = sorted(assets_dir.glob("*.png"))
@@ -4249,6 +4623,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
     search_pngs = [p for p in png_files if p.name.endswith("-search.png")]
     if (
         "+25%" not in report_md
+        or not frontier_brief.is_file()
+        or "`#1` Fused QKV Rope" not in frontier_brief.read_text(encoding="utf-8")
         or "+40%" not in report_md
         or "| Node | Parents | Exploration |" not in report_md
         or "| #1, #2 |" not in report_md
