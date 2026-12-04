@@ -199,7 +199,7 @@ class WorkflowRunner:
 
     @staticmethod
     def list_workflow_sessions(output_dir: Path) -> list[dict[str, object]]:
-        """Return observed session summaries under `output_dir` without mutating files."""
+        """Return readable session summaries under `output_dir` and warn about skipped records."""
         try:
             session_directories = sorted(output_dir.iterdir())
         except FileNotFoundError:
@@ -209,7 +209,13 @@ class WorkflowRunner:
         for session_directory in session_directories:
             if not session_directory.is_dir():
                 continue
-            if (session := WorkflowRunner.read_workflow_session(session_directory)) is not None:
+            try:
+                session = WorkflowRunner.read_workflow_session(session_directory)
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                record_path = WorkflowRunner.session_record_path(output_dir, session_directory.name)
+                logger.warning("Skipping unreadable workflow record {}: {}", record_path, error)
+                continue
+            if session is not None:
                 sessions.append(session)
         return sessions
 
@@ -222,6 +228,8 @@ class WorkflowRunner:
         except FileNotFoundError:
             return None
         record = json.loads(content)
+        if not isinstance(record, dict):
+            raise TypeError("Workflow record must contain a JSON object.")
         session: dict[str, object] = {
             "session_name": record["session_name"],
             "workflow_name": record["workflow_name"],
