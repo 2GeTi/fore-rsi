@@ -32,6 +32,7 @@ from fore_rsi.workflow_runtimes.base_agent import (
     extract_quota_errors,
     first_recoverable_fault,
 )
+from fore_rsi.workflow_runtimes.exploration_pool import ACTIVE_EXPLORATION_STATUSES
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
 from fore_rsi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout,
@@ -39,12 +40,6 @@ from fore_rsi.workflow_runtimes.workspace_provisioning import (
 
 from ..agents.experimenter import ExperimenterAgent
 from ..agents.explorer import ExplorerAgent
-from ..agents.explorer.tools import (
-    inside_directory,
-    reclaim_retired_workspaces,
-    release_empty_checkout,
-    same_directory,
-)
 from ..checkpoint import (
     DefaultWorkflowCheckpoint,
     EvaluationMode,
@@ -54,6 +49,12 @@ from ..checkpoint import (
 from ..reference_adoption import (
     commit_reference_adoption,
     format_adoption_plan_for_review,
+)
+from ..workspaces import (
+    inside_directory,
+    reclaim_retired_workspaces,
+    release_empty_checkout,
+    same_directory,
 )
 from .checker_pool import CheckerPool
 
@@ -2171,13 +2172,7 @@ class ExplorationSubflow:
         for item_id, item in items_by_id.items():
             if item_id in claimed_items:
                 continue
-            if item.status not in (
-                "pending_confirmation",
-                "approved",
-                "exploring",
-                "queued_for_experiment",
-                "experimenting",
-            ):
+            if item.status not in ACTIVE_EXPLORATION_STATUSES:
                 continue
             if (
                 item_id == BASELINE_ID

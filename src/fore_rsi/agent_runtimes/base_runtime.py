@@ -373,7 +373,10 @@ class AgentRuntime(ABC):
             if not (was_headless and self.can_attach_pane_mid_turn):
                 await self.wait_for_dispatch_ready(agent)
         except BaseException:
-            await self.suspend_to_dormant_pane()
+            try:
+                await self.suspend_to_dormant_pane()
+            finally:
+                self.dormant = True
             raise
         self.failed_pane_id = None
         get_pane_activation_manager(self.terminal_session_name).register(self)

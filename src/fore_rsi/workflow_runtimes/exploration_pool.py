@@ -100,6 +100,16 @@ ExplorationItemStatus = Literal[
     "mature",
 ]
 
+ACTIVE_EXPLORATION_STATUSES: frozenset[ExplorationItemStatus] = frozenset(
+    {
+        "pending_confirmation",
+        "approved",
+        "exploring",
+        "queued_for_experiment",
+        "experimenting",
+    }
+)
+
 
 MAX_EXPLORATION_NAME_CELLS = 28
 
@@ -780,16 +790,9 @@ class ExplorationPool:
         Called by workflow agents when rendering direction-selection and review prompts so
         concurrent workgroups see active sibling mechanisms and parents without mutating pool state.
         """
-        active_statuses = {
-            "pending_confirmation",
-            "approved",
-            "exploring",
-            "queued_for_experiment",
-            "experimenting",
-        }
         summary: list[dict[str, object]] = []
         for item in self.list():
-            if item.exploration_id == exclude_id or item.status not in active_statuses:
+            if item.exploration_id == exclude_id or item.status not in ACTIVE_EXPLORATION_STATUSES:
                 continue
             entry: dict[str, object] = {
                 "id": item.exploration_id,

@@ -39,7 +39,11 @@ from fore_rsi.workflow_runtimes.base_agent import (
     first_recoverable_fault,
 )
 from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow, ReferenceSession
-from fore_rsi.workflow_runtimes.exploration_pool import ExplorationPool, format_seconds
+from fore_rsi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
+    ExplorationPool,
+    format_seconds,
+)
 from fore_rsi.workflow_runtimes.knowledge_base import KnowledgeBase
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
 from fore_rsi.workflow_runtimes.shared_docs import SharedDocs
@@ -52,7 +56,6 @@ from .agents.coordinator import CoordinatorAgent
 from .agents.coordinator.tools import check_team_backends_ready
 from .agents.experimenter import ExperimenterAgent
 from .agents.explorer import ExplorerAgent
-from .agents.explorer.tools import reclaim_retired_workspaces
 from .agents.watchdog.agent import WatchdogAgent
 from .checkpoint import (
     DefaultWorkflowCheckpoint,
@@ -64,6 +67,7 @@ from .subflows.checker_pool import CHECKERS_WORKGROUP_NAME, CheckerPool
 from .subflows.experiment_subflow import ExperimentSubflow
 from .subflows.exploration_subflow import ExplorationSubflow
 from .subflows.watchdog_subflow import run_watchdog_subflow
+from .workspaces import reclaim_retired_workspaces
 
 
 class DefaultWorkflow(BaseWorkflow):
@@ -475,12 +479,7 @@ class DefaultWorkflow(BaseWorkflow):
                     cleanup_pending=True,
                     branch_stop_reason=stop.reason,
                 )
-            elif item.status in (
-                "pending_confirmation",
-                "approved",
-                "exploring",
-                "queued_for_experiment",
-            ):
+            elif item.status in ACTIVE_EXPLORATION_STATUSES:
                 status = "mature" if item.exploration_id == BASELINE_ID else "retired"
                 pool.update(
                     item.exploration_id,

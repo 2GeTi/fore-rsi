@@ -25,6 +25,7 @@ from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.prompt_renderer import render_prompt
 from fore_rsi.utils.text import contains_cjk
 from fore_rsi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
     PROGRESS_FILENAME,
     ExplorationItem,
     ExplorationPool,
@@ -40,7 +41,6 @@ from fore_rsi.workflow_runtimes.task import TaskBudgets, read_task_budgets
 from fore_rsi.workflow_runtimes.watchdog_reports import WatchdogReports
 
 from . import (
-    ACTIVE_EXPLORATION_STATUSES,
     BASELINE_ID,
     ComparisonKey,
     Observation,
