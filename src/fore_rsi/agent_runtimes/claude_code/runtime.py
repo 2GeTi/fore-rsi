@@ -124,7 +124,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.headless_runner_task: asyncio.Task[None] | None = None
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job = None
-        self.headless_in_flight_tools = 0
+        self.headless_in_flight_tool_ids: set[str] = set()
         self.last_headless_result_error: str | None = None
 
     @property
@@ -414,7 +414,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.awaiting_start = False
                     self.awaiting_start_deadline = None
                     self.complete_step_requested = False
-                    self.headless_in_flight_tools = 0
+                    self.headless_in_flight_tool_ids.clear()
                     self.changed.notify_all()
 
                 command, profile = self.build_headless_command(executable)
@@ -455,7 +455,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         await process.wait()
                     self.headless_process = None
                     self.headless_job = None
-                    self.headless_in_flight_tools = 0
+                    self.headless_in_flight_tool_ids.clear()
                     self.sync_headless_transcript(profile)
 
                 rc = process.returncode or 0
@@ -526,27 +526,42 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 if isinstance(model := msg.get("model"), str) and model:
                     self.record_model_selection(model, self.agent_config.effort)
                 content = msg.get("content")
-                tool_count = (
-                    sum(
-                        1
-                        for block in content
-                        if isinstance(block, dict)
-                        and block.get("type") in ("tool_use", "server_tool_use")
-                    )
-                    if isinstance(content, list)
-                    else 0
-                )
-                if tool_count:
-                    self.headless_in_flight_tools += tool_count
+                saw_tool = False
+                if isinstance(content, list):
+                    for idx, block in enumerate(content):
+                        if isinstance(block, dict) and block.get("type") in (
+                            "tool_use",
+                            "server_tool_use",
+                        ):
+                            saw_tool = True
+                            tool_id = str(block.get("id") or f"anon-{time.monotonic_ns()}-{idx}")
+                            self.headless_in_flight_tool_ids.add(tool_id)
+                if saw_tool:
                     self.record_stream_activity(assistant_output=False)
                 else:
                     self.record_stream_activity(assistant_output=True)
             else:
                 self.record_stream_activity(assistant_output=True)
         elif kind == "user":
-            self.headless_in_flight_tools = max(0, self.headless_in_flight_tools - 1)
+            msg = event.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            matched_any = False
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") in (
+                        "tool_result",
+                        "mcp_tool_result",
+                    ):
+                        matched_any = True
+                        if tool_id := str(block.get("tool_use_id") or ""):
+                            self.headless_in_flight_tool_ids.discard(tool_id)
+                        elif self.headless_in_flight_tool_ids:
+                            self.headless_in_flight_tool_ids.pop()
+            if not matched_any and self.headless_in_flight_tool_ids:
+                self.headless_in_flight_tool_ids.pop()
             self.record_stream_activity(assistant_output=False)
         elif kind == "result":
+            self.headless_in_flight_tool_ids.clear()
             self.record_stream_activity(assistant_output=True)
             if event.get("is_error") is True:
                 detail = str(event.get("result") or "Claude Code headless turn returned an error.")
@@ -582,7 +597,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             with suppress(asyncio.CancelledError, BaseException):
                 await task
         async with self.changed:
-            self.headless_in_flight_tools = 0
+            self.headless_in_flight_tool_ids.clear()
             if self.headless_active:
                 self.queue.clear()
                 self.steers.clear()
@@ -740,7 +755,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     def has_active_foreground_work(self) -> bool:
         """Return whether a foreground tool invocation is active inside headless Claude Code."""
-        return self.headless_active and self.headless_in_flight_tools > 0
+        return self.headless_active and bool(self.headless_in_flight_tool_ids)
 
     async def interrupt_completed_turn(self) -> None:
         """Abort the idle post-submission workflow turn in place once step deliverables commit."""
@@ -752,7 +767,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.workflow_turn is not None
                     and not self.awaiting_start
                     and not self.steers
-                    and self.headless_in_flight_tools == 0
+                    and not self.headless_in_flight_tool_ids
                 ):
                     self.complete_step_requested = True
                     process = self.headless_process

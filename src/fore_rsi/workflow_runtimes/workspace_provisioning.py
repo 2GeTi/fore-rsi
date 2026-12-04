@@ -18,6 +18,7 @@ __all__ = [
     "acquire_git_worktree_lock",
     "clone_git_worktree_with_overlay",
     "provision_workspace_checkout",
+    "prune_git_common_dir",
     "prune_git_worktrees",
     "remove_provisioned_workspace",
     "resolve_git_common_dir",

@@ -972,6 +972,30 @@ class ExplorationPool:
                 item.experiment_duration_seconds or 0
             )
 
+    def shares_workspace_checkout(self, exploration_id: str, resolved_checkout: Path) -> bool:
+        """Return True if any other non-rejected item references `resolved_checkout`."""
+        with self.cache_lock:
+            try:
+                items = self.refresh_snapshot_cache(require_db=False)
+            except FileNotFoundError:
+                return False
+            for other in items:
+                if (
+                    other.exploration_id == exploration_id
+                    or other.status == "rejected"
+                    or not other.code_workspace_path
+                ):
+                    continue
+                other_ws = Path(other.code_workspace_path)
+                with suppress(OSError):
+                    if other_ws.exists() and resolved_checkout.exists():
+                        if samestat(other_ws.stat(), resolved_checkout.stat()):
+                            return True
+                        continue
+                if other_ws.resolve() == resolved_checkout:
+                    return True
+            return False
+
     # ------------------------------------------------------------------
     # Live session progress and viewer polling
     # ------------------------------------------------------------------

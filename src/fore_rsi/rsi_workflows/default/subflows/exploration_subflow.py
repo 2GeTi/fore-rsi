@@ -1004,14 +1004,8 @@ class ExplorationSubflow:
             return False
         if not any(entry.name != ".git" for entry in resolved_checkout.iterdir()):
             return False
-
-        for other in pool.list():
-            if other.exploration_id == exploration_item_id or not other.code_workspace_path:
-                continue
-            if other.exploration_id == BASELINE_ID or other.exploration_id in item.parent_exploration_ids:
-                other_ws = Path(other.code_workspace_path).resolve()
-                if same_directory(resolved_checkout, other_ws):
-                    return False
+        if pool.shares_workspace_checkout(exploration_item_id, resolved_checkout):
+            return False
 
         record_file = pool.item_directory(exploration_item_id, item.name) / "record.md"
         return record_file.is_file() and record_file.stat().st_size > 0
