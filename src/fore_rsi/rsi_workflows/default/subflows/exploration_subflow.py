@@ -991,9 +991,9 @@ class ExplorationSubflow:
                     pool.append_record(exploration_item_id, f"\n**Finish {verdict}:** {feedback}\n")
                     if review["approved"]:
                         pool.update(exploration_item_id, status="mature" if publish else "retired")
-                        if publish:
-                            self.broadcast_mature_node_notice(exploration_item_id, exclude_group=group)
                         stopped_by_checker = checker.apply_task_stop()
+                        if publish and not stopped_by_checker and not self.workflow.task.should_stop:
+                            self.broadcast_mature_node_notice(exploration_item_id, exclude_group=group)
                     elif checker.apply_task_stop():
                         pool.update(exploration_item_id, status="retired")
                         stopped_by_checker = True
@@ -1109,9 +1109,9 @@ class ExplorationSubflow:
                     status="mature" if publish else "retired",
                     branch_stop_reason=stop_reason,
                 )
-                if publish:
-                    self.broadcast_mature_node_notice(exploration_item_id, exclude_group=group)
                 stopped_by_checker = checker.apply_task_stop()
+                if publish and not stopped_by_checker and not self.workflow.task.should_stop:
+                    self.broadcast_mature_node_notice(exploration_item_id, exclude_group=group)
 
         self.consecutive_aborted_rounds.pop(group, None)
         if made_progress or stop_reason:

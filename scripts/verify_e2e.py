@@ -2265,6 +2265,37 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                 f"Expected anti-starvation ceiling to promote `{cold_long_id}` to head, got {ranked_aged}"
             )
 
+        # Verify warm-unit occupancy gating and stale `reusable_tags` eviction on unrelated runs.
+        hot_item = wf.exploration_pool.get(hot_reuse_id)
+        if team.warm_affinity_level(hot_item, exp2, ("gpu3",), time.monotonic()) >= 2:
+            raise AssertionError("Occupied warm unit `gpu1` should not score hot-hardware affinity >= 2.")
+        team.finish_measurement(
+            first_picked,
+            ExperimentReport(
+                text="Done first_picked",
+                summary="ok",
+                resources_released=True,
+                experiment_commands=["bash run.sh"],
+                estimated_seconds=60,
+            ),
+        )
+        team.assigned_experiments[cold_long_id] = exp2
+        team.experiment_leases[cold_long_id] = ("gpu0",)
+        team.finish_measurement(
+            cold_long_id,
+            ExperimentReport(
+                text="Done cold_long",
+                summary="ok",
+                resources_released=True,
+                experiment_commands=["bash run.sh"],
+                estimated_seconds=1200,
+            ),
+        )
+        if team.member_warm_states[exp2].reusable_tags:
+            raise AssertionError(
+                f"Expected cold unrelated run to evict stale `reusable_tags`, got {team.member_warm_states[exp2]!r}"
+            )
+
 
 def verify_builtin_workflows_and_prompts() -> None:
     """Verify packaged `default` and `inference` workflows, knowledge base, and `StrictUndefined` prompts."""

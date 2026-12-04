@@ -1566,13 +1566,13 @@ class ExperimentSubflow:
                     m.status == "failed" for m in report.measurements
                 )
                 prior_warm = self.member_warm_states.get(owner)
+                active_tags: set[str] = set()
+                for running_id in self.member_running_ids(owner):
+                    active_tags.update(self.exploration_pool.get(running_id).reusable_tags)
                 preserved_tags = (
                     frozenset()
                     if all_failed
-                    else (
-                        frozenset(item.reusable_tags)
-                        | (prior_warm.reusable_tags if prior_warm is not None else frozenset())
-                    )
+                    else frozenset((*item.reusable_tags, *active_tags))
                 )
                 self.member_warm_states[owner] = MemberWarmState(
                     last_item_id=exploration_item_id,
@@ -2415,6 +2415,24 @@ class ExperimentSubflow:
             return 0
         if not self.member_running_ids(member) and (now - warm.updated_at) > WARM_REUSE_WINDOW_SECONDS:
             return 0
+        units_accessible = not warm.units or bool(
+            set(warm.units) & (set(free_pool) | set(self.member_leased_units(member)))
+        )
+        shared_parents = (frozenset(item.parent_exploration_ids) - {BASELINE_ID}) & (
+            warm.lineage_ids - {BASELINE_ID}
+        )
+        if not units_accessible:
+            if (
+                (item.exploration_id is not None and item.exploration_id == warm.last_item_id)
+                or (
+                    warm.last_item_id is not None
+                    and warm.last_item_id != BASELINE_ID
+                    and warm.last_item_id in item.parent_exploration_ids
+                )
+                or bool(shared_parents)
+            ):
+                return 1
+            return 0
         if (
             (item.exploration_id is not None and item.exploration_id == warm.last_item_id)
             or bool(frozenset(item.reusable_tags) & warm.reusable_tags)
@@ -2426,9 +2444,6 @@ class ExperimentSubflow:
             and warm.last_item_id in item.parent_exploration_ids
         ):
             return 2
-        shared_parents = (frozenset(item.parent_exploration_ids) - {BASELINE_ID}) & (
-            warm.lineage_ids - {BASELINE_ID}
-        )
         if shared_parents:
             return 2 if bool(set(warm.units) & set(free_pool)) else 1
         return 0
