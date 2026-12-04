@@ -81,6 +81,8 @@ export function register(on) {
       activeTurn = { id: e.turnId, workflow: workflowPrompt };
       workflowPrompt = false;
       await report($, { event: 'start', turnId: e.turnId, workflow: activeTurn.workflow });
+    } else {
+      await report($, { event: 'subagent_start', agentId: String(e.agentId), turnId: String(e.turnId || '') });
     }
     return next(e);
   });
@@ -98,6 +100,8 @@ export function register(on) {
       if (completedTurn === e.turnId) completedTurn = undefined;
       if (steeredTurn === e.turnId) steeredTurn = undefined;
       await report($, { event: 'complete', turnId: e.turnId, reason });
+    } else {
+      await report($, { event: 'subagent_complete', agentId: String(e.agentId), turnId: String(e.turnId || '') });
     }
     return next(e);
   });

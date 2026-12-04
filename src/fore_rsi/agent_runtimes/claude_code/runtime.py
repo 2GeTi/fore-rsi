@@ -126,6 +126,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.headless_job = None
         self.headless_in_flight_tool_ids: set[str] = set()
         self.headless_subagent_tool_ids: set[str] = set()
+        self.interactive_subagent_turns: set[tuple[str, str]] = set()
         self.last_headless_result_error: str | None = None
 
     @property
@@ -856,7 +857,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         """Return the number of native Claude `Task`/`Agent` subagents currently running."""
         if self.closed or self.dormant:
             return 0
-        return len(self.headless_subagent_tool_ids)
+        if self.headless_active:
+            return len(self.headless_subagent_tool_ids)
+        return len({aid for aid, _ in self.interactive_subagent_turns if aid})
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return this member's workflow-owned `<conversation_id>.jsonl` transcript if present."""
@@ -997,9 +1000,19 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 effort = None
             self.record_model_selection(model, effort)
             return Response(status_code=200)
+        sub_before = self.native_active_subagents()
         async with self.changed:
             if kind == "session":
                 bind_session_transcript(self.get_agent_file_path(""), Path(event["transcript"]))
+            elif kind == "subagent_start":
+                agent_id = str(event.get("agentId") or "")
+                turn_id = str(event.get("turnId") or "turn")
+                if agent_id:
+                    self.interactive_subagent_turns.add((agent_id, turn_id))
+            elif kind == "subagent_complete":
+                agent_id = str(event.get("agentId") or "")
+                turn_id = str(event.get("turnId") or "turn")
+                self.interactive_subagent_turns.discard((agent_id, turn_id))
             elif kind == "start":
                 self.active_turn = event["turnId"]
                 if event["workflow"]:
@@ -1023,7 +1036,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 self.active_turn = None
                 self.workflow_turn = None
                 self.complete_step_requested = False
+                self.interactive_subagent_turns.clear()
             self.changed.notify_all()
+        if (
+            self.on_model_selection_changed is not None
+            and self.native_active_subagents() != sub_before
+        ):
+            self.on_model_selection_changed()
         return Response(status_code=200)
 
     async def disconnect(self, stream_token: object | None = None) -> None:
@@ -1032,9 +1051,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         When `stream_token` is supplied by `open_inputs`, leaves state untouched if a newer
         reconnected stream has already replaced it.
         """
+        had_subs = False
         async with self.changed:
             if stream_token is not None and self.active_input_stream is not stream_token:
                 return
+            had_subs = bool(self.interactive_subagent_turns)
+            self.interactive_subagent_turns.clear()
             self.active_input_stream = None
             self.queue.clear()
             self.steers.clear()
@@ -1043,6 +1065,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             self.awaiting_start_deadline = None
             self.active_turn = self.workflow_turn = None
             self.changed.notify_all()
+        if had_subs and self.on_model_selection_changed is not None:
+            self.on_model_selection_changed()
 
     def tool_mcp_args(self) -> list[str]:
         """Build `--mcp-config` and `--allowedTools` flags for this member's ForeRSI role tools.
