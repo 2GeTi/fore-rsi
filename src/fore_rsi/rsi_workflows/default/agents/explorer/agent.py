@@ -295,6 +295,7 @@ class ExplorerAgent(BaseAgent):
                 ),
                 prior_retries=prior_retries,
                 in_node_rounds=len(exploration_item.prior_stage_durations) + prior_retries,
+                node_spend=self.workflow.node_spend_telemetry(exploration_item_id),
             )
         prompt = self.workflow.render_role_prompt(f"explorer/{step}.j2", context)
         choices = [name, *(alternative.__name__ for alternative in alternatives)]

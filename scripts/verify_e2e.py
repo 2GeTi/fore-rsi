@@ -1855,6 +1855,43 @@ async def verify_submit_and_failure_reporting() -> None:
                 }
             )
         )
+        from fore_rsi.agent_runtimes.usage import SessionUsageSummary, TokenUsage
+
+        wf.node_usage_loaded = True
+        wf.by_node_usage[cand_id] = TokenUsage(
+            turns=4,
+            input_tokens=40_000,
+            cache_read_tokens=160_000,
+            output_tokens=5_000,
+            cost_usd=0.85,
+            priced_tokens=205_000,
+        )
+        wf.cached_usage_summary = SessionUsageSummary(
+            total=TokenUsage(
+                turns=18,
+                input_tokens=120_000,
+                cache_read_tokens=480_000,
+                output_tokens=25_000,
+                cost_usd=3.40,
+                priced_tokens=625_000,
+            ),
+            by_node=dict(wf.by_node_usage),
+        )
+        pace = wf.pace_telemetry()
+        cand_spend = wf.node_spend_telemetry(cand_id)
+        if (
+            pace is None
+            or pace.get("session_calls") != 18
+            or pace.get("session_cost_usd") != "$3.40"
+            or pace.get("cache_hit_rate") != "80%"
+            or "remaining_seconds" in pace
+            or "time_budget_seconds" in pace
+            or "cost_budget_usd" in pace
+            or cand_spend is None
+            or cand_spend.get("turns") != 4
+            or cand_spend.get("cost_usd") != "$0.85"
+        ):
+            raise AssertionError(f"Unexpected pace/node telemetry: pace={pace!r}, node={cand_spend!r}")
         rendered_sel = wf.render_role_prompt(
             "explorer/select_direction.j2",
             {
@@ -1869,12 +1906,28 @@ async def verify_submit_and_failure_reporting() -> None:
                 "active_items": active_sibs,
             },
         )
+        rendered_chk = wf.render_role_prompt(
+            "checker/check_exploration.j2",
+            {
+                "exploration_item": wf.exploration_pool.get(cand_id).model_dump_json(exclude_none=True),
+                "exploration_record_path": wf.exploration_pool.exploration_record_path(cand_id),
+                "node_spend": cand_spend,
+                "active_items": active_sibs,
+                "stop_conditions": [],
+                "tool": "submit_exploration_check",
+            },
+        )
         if (
             "Session budget status:" in rendered_sel
+            or "Session pace & spend" not in rendered_sel
             or "Active sibling branches" not in rendered_sel
             or "Concurrent direction selection:" not in rendered_sel
+            or "Session pace & spend:" not in rendered_chk
+            or "Reviewed node spend:" not in rendered_chk
         ):
-            raise AssertionError(f"Unexpected budget/sibling context in `select_direction.j2`:\n{rendered_sel}")
+            raise AssertionError(
+                f"Unexpected pace/sibling context in prompts:\n{rendered_sel}\n---\n{rendered_chk}"
+            )
         tracked_res = wf.experiments.track_member_experiment(
             budget_exp,
             exp_cand_id,
@@ -2295,6 +2348,130 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             raise AssertionError(
                 f"Expected cold unrelated run to evict stale `reusable_tags`, got {team.member_warm_states[exp2]!r}"
             )
+
+        # Drain remaining queued items from prior ranking check, then verify compact-pool dispatch:
+        # 1) `set_member_capacity(exp1, False, ...)` must NOT block dispatching a new item onto a
+        #    dedicated free unit (`gpu1`) when `exp1` already holds a background run on `gpu0`.
+        # 2) Bloated conversation rotation (`>= 90k` prompt tokens) still triggers on `exp1` even
+        #    while overlapping background runs remain active in `running_experiments`.
+        # 3) Multiplexing onto already-leased `gpu0` happens ONLY after `accept_additional=True`.
+        from fore_rsi.agent_runtimes.usage import latest_member_prompt_tokens
+
+        for leftover_id in list(team.team_experiments):
+            team.team_experiments.pop(leftover_id, None)
+        exp1.dispatched_batches.clear()
+        exp2.dispatched_batches.clear()
+
+        bg_base_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Compact-BG-0",
+                description="Active background run on gpu0",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ws),
+                experiment_spec="Run 600s on gpu0",
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        free_follow_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Compact-Free-1",
+                description="Must dispatch onto free gpu1 immediately despite accept_additional=False",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ws),
+                experiment_spec="Run 600s on free unit",
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        mux_item_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Compact-Mux-2",
+                description="Must wait until accept_additional=True when zero free units remain",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ws),
+                experiment_spec="Light screen on leased gpu0",
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        team.queue_exploration_item_for_experiment(bg_base_id)
+        team.busy_members.add(exp2)
+        try:
+            async with asyncio.TaskGroup() as tg:
+                team.dispatch_to_idle_experimenters(tg)
+            if team.experiment_leases.get(bg_base_id) != ("gpu0",) or bg_base_id not in team.running_experiments:
+                raise AssertionError(f"Expected `{bg_base_id}` running on `gpu0`, got {team.experiment_leases}")
+
+            cap_false = team.set_member_capacity(
+                exp1, False, "gpu0 saturated", reusable_tags=["sglang-warm-c1"]
+            )
+            if "new_dispatches_paused" in cap_false or exp1 in team.member_capacity_overrides:
+                raise AssertionError(f"Expected `accept_additional=False` not to pause free-unit dispatch: {cap_false}")
+
+            write_private_text(wf.runbook_path, "# Runbook\n- Shared host setup ready.\n")
+            exp1.agent_runtime.session_directory.mkdir(parents=True, exist_ok=True)
+            exp1.agent_runtime.record_file.write_text(
+                json.dumps({"type": "session", "id": "pi-exp1-bloated"}) + "\n"
+                + json.dumps({
+                    "id": "m1",
+                    "message": {
+                        "role": "assistant",
+                        "model": "gpt-5.4",
+                        "provider": "openai",
+                        "usage": {"input": 95_000, "output": 1_000, "cacheRead": 0, "cacheWrite": 0},
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            if latest_member_prompt_tokens(wf.session_directory, "experiments", "experimenter-1", "pi") != 95_000:
+                raise AssertionError("Expected 95k prompt tokens on `experimenter-1` before free-unit dispatch.")
+
+            team.queue_exploration_item_for_experiment(free_follow_id)
+            async with asyncio.TaskGroup() as tg:
+                team.dispatch_to_idle_experimenters(tg)
+            if (
+                team.experiment_leases.get(free_follow_id) != ("gpu1",)
+                or latest_member_prompt_tokens(wf.session_directory, "experiments", "experimenter-1", "pi") != 0
+            ):
+                raise AssertionError(
+                    "Expected `experimenter-1` to immediately lease free `gpu1` and rotate its bloated 95k transcript: "
+                    f"leases={team.experiment_leases}, tokens={latest_member_prompt_tokens(wf.session_directory, 'experiments', 'experimenter-1', 'pi')}"
+                )
+
+            # Occupy remaining `gpu2` and `gpu3`; `mux_item_id` must NOT multiplex onto `exp1` until `accept_additional=True`.
+            team.experiment_leases["hold-23"] = ("gpu2", "gpu3")
+            team.queue_exploration_item_for_experiment(mux_item_id)
+            async with asyncio.TaskGroup() as tg:
+                team.dispatch_to_idle_experimenters(tg)
+            if mux_item_id in team.assigned_experiments:
+                raise AssertionError("Multiplexed onto leased units without `accept_additional=True`!")
+
+            team.set_member_capacity(exp1, True, "spare headroom on gpu0")
+            async with asyncio.TaskGroup() as tg:
+                team.dispatch_to_idle_experimenters(tg)
+            if (
+                team.experiment_leases.get(mux_item_id) != ("gpu0",)
+                or exp1 in team.member_capacity_overrides
+            ):
+                raise AssertionError(
+                    f"Expected one-shot multiplex onto `gpu0` after `accept_additional=True`, got leases={team.experiment_leases}, overrides={team.member_capacity_overrides}"
+                )
+        finally:
+            team.busy_members.discard(exp2)
+            team.experiment_leases.pop("hold-23", None)
+            for cleanup_id in (bg_base_id, free_follow_id, mux_item_id):
+                if cleanup_id in team.team_experiments:
+                    team.finish_measurement(
+                        cleanup_id,
+                        ExperimentReport(
+                            text="Done compact check",
+                            summary="ok",
+                            resources_released=True,
+                            experiment_commands=["bash run.sh"],
+                            estimated_seconds=60,
+                        ),
+                    )
 
 
 def verify_builtin_workflows_and_prompts() -> None:

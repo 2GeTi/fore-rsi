@@ -6,7 +6,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 Before this node finalizes and this persistent workgroup moves on to its next node, check both **whether finalizing this node now is justified (`approved`)** and **what new progress it added (`made_progress`)**:
 
 {{ exploration_item }}
-Completed experiment rounds on this node: `{{ in_node_rounds | default(0) }}`
+Completed experiment rounds on this node: `{{ in_node_rounds | default(0) }}`{% if node_spend is defined and node_spend %} | Node spend: {{ node_spend | tojson }}{% endif %}{% if pace_telemetry is defined and pace_telemetry %} | Session pace: {{ pace_telemetry | tojson }}{% endif %}
 
 Requested publication: `publish={{ publish | tojson }}`.
 
