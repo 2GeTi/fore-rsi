@@ -353,7 +353,7 @@ class ExplorationGraph(ScrollView):
                 and not item.branch_stop_reason
                 and status in ACTIVE_STATUSES
             )
-            muted = status == "retired"
+            muted = status in ("retired", "paused", "stopped")
             glyph = STATUS_GLYPHS.get(status, "◦") if status is not None else "◦"
             status_label = format_status_with_duration(
                 self.app.tr(subtitle), item, status, reused_label=self.app.tr("Reused")
@@ -802,7 +802,7 @@ class ExplorationGraph(ScrollView):
         item: ExplorationItem | None,
         status: DisplayStatus | None,
     ) -> tuple[tuple[str, str], ...]:
-        """Return `1..3` `(row_text, style)` lines with one independent metric per line."""
+        """Return up to three `(row_text, style)` lines for metrics or current activity."""
         if item is None:
             return (("", "dim"),)
 
@@ -891,6 +891,8 @@ class ExplorationGraph(ScrollView):
             )
             return ((self.app.tr(template).format(count=failed_count), COLOR_ROSE),)
 
+        if status in ("paused", "stopped"):
+            return ()
         if item.branch_stop_reason:
             return ((self.app.tr("Stopped"), "dim"),)
         if status == "experimenting" and item.estimated_seconds:

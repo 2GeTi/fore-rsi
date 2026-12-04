@@ -81,6 +81,7 @@ from .agent_team_graph import (
 from .details import SESSION_TABS, ProgressDetails
 from .exploration_graph import ExplorationGraph, GraphNode, nodes_equal
 from .i18n import (
+    ACTIVE_STATUSES,
     COLOR_AMBER,
     COLOR_BLUE,
     COLOR_GREEN,
@@ -682,7 +683,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             self.team_graph.display = has_team_nodes
             empty.display = not has_team_nodes
             if not has_team_nodes:
-                empty.update(self.empty_message())
+                empty.update(self.tr("No team members to display"))
         else:
             self.team_graph.display = False
             self.graph.display = has_graph_nodes
@@ -1050,7 +1051,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             quota_text = quota if quota != "unlimited" else "∞"
             label = f"{self.tr('Exploration groups')} {active}/{quota_text}"
             if quota == 0:
-                label += f" ({self.tr('Paused')})"
+                label += f" ({self.tr('Pausing' if active else 'Paused')})"
             segments.append(Text(label, style="bold"))
 
         if self.show_live_progress and self.session_progress.experiment_blocker:
@@ -1157,8 +1158,19 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         return badges
 
     def display_status(self, item: ExplorationItem) -> DisplayStatus:
-        """Return `"blocked"` when `item_blocker(item)` is active, otherwise `item.status`."""
-        return "blocked" if self.item_blocker(item) else item.status
+        """Show blocked, stopped, or paused items without changing their saved phase."""
+        if self.item_blocker(item):
+            return "blocked"
+        if item.status in ACTIVE_STATUSES or item.status == "queued_for_experiment":
+            if (
+                item.branch_stop_reason
+                or self.workflow_state == WorkflowState.COMPLETED
+                or (self.task_stop is not None and not self.task_stop.is_budget_limit)
+            ):
+                return "stopped"
+            if not self.show_live_progress:
+                return "paused"
+        return item.status
 
     def item_blocker(self, item: ExplorationItem) -> str | None:
         """Return a localized explanation when `item` has unconfirmed cleanup or failed allocation."""
@@ -1243,7 +1255,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     def apply_language(self, language: UiLanguage) -> None:
         """Update all static headings and tab titles to `language`."""
         self.language = language
-        self.query_one("#empty", Static).update(self.empty_message())
         for tab_id, label in (
             ("lineage-graph-tab", "Lineage"),
             ("team-graph-tab", "Agent team"),
@@ -1259,21 +1270,19 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.redraw()
 
     def empty_message(self) -> str:
-        """Return the localized placeholder shown in `#empty` when no graph nodes are visible."""
+        """Return the localized placeholder for an empty lineage or overview."""
         if self.items and self.hidden_status:
             return self.tr(
                 "All explorations are hidden by the active status filter (click the filter dot above to show)"
             )
-        if self.show_live_progress and not self.items and not self.hidden_status:
-            if (
-                not self.task_goal
-                and not self.has_task_report
-                and self.session_progress.explorer_slots is None
-            ):
+        if self.show_live_progress and not self.items:
+            if (slots := self.session_progress.explorer_slots) is not None:
+                active, quota = slots
+                if quota == 0:
+                    return self.tr("Exploration is pausing…" if active else "Exploration is paused.")
+                return self.tr("Waiting for baseline #0 to be registered…")
+            if not self.task_goal and not self.has_task_report:
                 return self.tr("Waiting for task submission…")
-            return self.tr(
-                "Seed team is studying the codebase and environment to register baseline #0…"
-            )
         return self.tr("No explorations to display")
 
     def tr(self, text: str) -> str:

@@ -102,6 +102,8 @@ OVERVIEW_STATUS_ORDER: tuple[str, ...] = (
     "approved",
     "exploring",
     "pending_confirmation",
+    "paused",
+    "stopped",
     "retired",
     "rejected",
 )
@@ -272,8 +274,10 @@ class ProgressDetails(Vertical):
                 avail_width,
                 self.app.task_goal,
                 self.goal_expanded,
-                self.app.show_live_progress,
-                self.app.session_progress.blocked_experiments,
+                self.app.workflow_state,
+                self.app.task_stop,
+                self.app.has_task_report,
+                self.app.session_progress,
                 self.app.team_snapshot.members,
                 tuple(self.app.items),
                 baseline_sig,
@@ -375,6 +379,7 @@ class ProgressDetails(Vertical):
             self.update_pane_if_changed(pane_id, body_id, (lang, None), Text(""))
             return
 
+        status = self.app.display_status(item)
         blocker = self.app.item_blocker(item)
         if self.tab == "experiment":
             baseline_sig = tuple(
@@ -391,6 +396,7 @@ class ProgressDetails(Vertical):
                 lang,
                 self.available_content_width(),
                 item,
+                status,
                 baseline_sig,
                 parent_items_sig,
                 self.app.usage_summary.by_node.get(item.exploration_id)
@@ -412,6 +418,7 @@ class ProgressDetails(Vertical):
         sig = (
             lang,
             item,
+            status,
             blocker,
             self.app.usage_summary.by_node.get(item.exploration_id)
             if item.exploration_id is not None
@@ -846,7 +853,7 @@ class ProgressDetails(Vertical):
             status = self.app.display_status(item)
             status_label_en, color = STATUS_STYLES[status]
             glyph = STATUS_GLYPHS.get(status, "◦")
-            muted = status in ("retired", "rejected")
+            muted = status in ("retired", "rejected", "paused", "stopped")
             target_tab = (
                 "experiment"
                 if (item.measurements or item.experiment_summary or item.experiment_result)
@@ -1382,7 +1389,11 @@ class ProgressDetails(Vertical):
         status = self.app.display_status(item)
         status_label_en, color = STATUS_STYLES[status]
         glyph = STATUS_GLYPHS.get(status, "◦")
-        status_style = "dim" if status in ("retired", "rejected") else (color if color != "default" else "")
+        status_style = (
+            "dim"
+            if status in ("retired", "rejected", "paused", "stopped")
+            else (color if color != "default" else "")
+        )
 
         header = Text()
         header.append(f"#{item.exploration_id}", style=f"bold {COLOR_BLUE}")
@@ -1499,6 +1510,7 @@ class ProgressDetails(Vertical):
     def render_experiments_view(self, item: ExplorationItem) -> RenderableType:
         """Format node banner, calm outcome summary, metric table, and progressive disclosures."""
         parts: list[RenderableType] = [*self.render_node_header_block(item), Text("")]
+        status = self.app.display_status(item)
 
         # Section 1: Calm normal-weight outcome summary (never multi-line bold walls).
         if item.experiment_summary:
@@ -1506,9 +1518,9 @@ class ProgressDetails(Vertical):
             summary_line.append(f"{self.app.tr('Outcome')}  ", style=f"bold {COLOR_BLUE}")
             summary_line.append(" ".join(item.experiment_summary.split()))
             parts.append(MaxWidthBlock(summary_line, max_width=PROSE_MAX_WIDTH))
-        elif item.status == "experimenting":
+        elif status == "experimenting":
             parts.append(Text(self.app.tr("Experiment running…"), style=f"bold {COLOR_SKY}"))
-        elif item.status == "queued_for_experiment":
+        elif status == "queued_for_experiment":
             parts.append(Text(self.app.tr("Queued for experiment"), style=f"bold {COLOR_AMBER}"))
         elif not item.measurements and not item.experiment_result:
             parts.append(Text(self.app.tr("No experiment result yet"), style="dim"))
