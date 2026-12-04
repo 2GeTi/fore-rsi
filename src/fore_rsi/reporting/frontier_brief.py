@@ -13,13 +13,13 @@ from pathlib import Path
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.text import contains_cjk
 from fore_rsi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
     PROGRESS_FILENAME,
     ExplorationItem,
     ExplorationPool,
 )
 
 from . import (
-    ACTIVE_EXPLORATION_STATUSES,
     BASELINE_ID,
     ComparisonKey,
     compact_report_cell,

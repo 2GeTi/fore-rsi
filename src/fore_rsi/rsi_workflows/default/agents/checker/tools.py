@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from fore_rsi.workflow_runtimes.types import RequiredText
 
 from ...checkpoint import EvaluationMode, QueuePriority
-from ..explorer.tools import release_empty_checkout
+from ...workspaces import release_empty_checkout
 
 if TYPE_CHECKING:
     from .agent import CheckerAgent
