@@ -69,7 +69,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "All explorations are hidden by the active status filter (click the filter dot above to show)": (
         "所有节点已被顶栏状态过滤隐藏（点击上方状态圆点可恢复显示）"
     ),
-    "Coordinator is parsing the task and starting the team…": "协调者正在解析任务并启动团队…",
+    "Waiting for task submission…": "等待提交任务…",
     "Seed team is studying the codebase and environment to register baseline #0…": (
         "种子团队正在调研代码与实验环境并准备根基线 #0…"
     ),

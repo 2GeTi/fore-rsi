@@ -1270,7 +1270,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 and not self.has_task_report
                 and self.session_progress.explorer_slots is None
             ):
-                return self.tr("Coordinator is parsing the task and starting the team…")
+                return self.tr("Waiting for task submission…")
             return self.tr(
                 "Seed team is studying the codebase and environment to register baseline #0…"
             )
