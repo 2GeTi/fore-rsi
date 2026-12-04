@@ -6155,11 +6155,17 @@ async def verify_checker_pool_and_subagents() -> None:
                 item_id,
                 experiment_spec="Run 120s 1-GPU latency probe.",
                 required_units=1,
-                estimated_seconds=120,
                 record_entry="\n### Probe Implementation\nVerified syntax.\n",
             )
+            claude_ex.submitted_evaluation_mode = "screen"
             return True
 
+        wf.exploration.record_group_stage(
+            claude_ex.workgroup,
+            "review_direction",
+            item_id=probe_id,
+            suggested_direction="Coordinator requested fast screen",
+        )
         claude_ex.explore_hook = record_fast_probe
         try:
             step_res = await wf.exploration.implement_and_review_item(claude_ex.workgroup, probe_id)
@@ -6169,14 +6175,18 @@ async def verify_checker_pool_and_subagents() -> None:
         fast_rec = wf.exploration_pool.exploration_record_path(
             probe_id, name="Fast Probe"
         ).read_text(encoding="utf-8")
+        probe_hint = wf.experiments.queue_hints.get(probe_id)
         if (
             not isinstance(step_res, asyncio.Future)
             or fast_item.checker_name is not None
             or fast_item.status != "queued_for_experiment"
             or "Exploration preflight — fast-tracked" not in fast_rec
+            or probe_hint is None
+            or probe_hint.priority != "high"
+            or probe_hint.evaluation_mode != "screen"
         ):
             raise AssertionError(
-                f"Expected fast-probe to bypass `CheckerPool`, got {fast_item}"
+                f"Expected fast-probe to bypass `CheckerPool` with `priority='high'`, got {fast_item}, hint={probe_hint}"
             )
 
         # High-cost / high-risk cases MUST NOT bypass `CheckerPool`, while qualitative

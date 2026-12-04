@@ -101,6 +101,7 @@ class ExplorationGroupCheckpoint(BaseModel):
     required_parent_exploration_id: str | None = None
     direction_feedback: str | None = None
     submitted_parent_entries: dict[str, str] = Field(default_factory=dict)
+    submitted_evaluation_mode: EvaluationMode | None = None
     continuation_conclusion: str | None = None
     continuation_publish: bool = False
 

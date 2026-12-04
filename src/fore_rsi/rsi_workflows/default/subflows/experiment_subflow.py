@@ -532,6 +532,8 @@ class ExperimentSubflow:
                     self.interrupted_runs.pop(item_id, None)
                     continue
                 now = monotonic()
+                adopted_item = self.exploration_pool.get(item_id)
+                adopted_note = saved.note or "Re-attached running process on session resume"
                 self.assigned_experiments[item_id] = owner
                 self.experiment_leases[item_id] = leased_now
                 claimed_units.update(leased_now)
@@ -541,12 +543,21 @@ class ExperimentSubflow:
                     started_at=now,
                     next_check_at=now + MIN_CHECK_INTERVAL_SECONDS,
                     check_interval_seconds=DEFAULT_CHECK_INTERVAL_SECONDS,
-                    note=saved.note or "Re-attached running process on session resume",
+                    note=adopted_note,
                     pid=saved.pid,
                     pid_created_at=saved.pid_created_at,
                     pid_exited=False,
                     units=leased_now,
                 )
+                adopted_lineage = frozenset({item_id, *adopted_item.parent_exploration_ids})
+                for unit in leased_now:
+                    self.unit_warm_states[unit] = UnitWarmState(
+                        owner=owner,
+                        last_item_id=item_id,
+                        lineage_ids=adopted_lineage,
+                        note=adopted_note,
+                        updated_at=now,
+                    )
                 self.interrupted_runs.pop(item_id, None)
                 self.exploration_pool.update(
                     item_id,
@@ -605,7 +616,21 @@ class ExperimentSubflow:
         prior_units = self.experiment_leases.get(target_id, ())
         self.experiment_leases[target_id] = requested
         if target_id in self.running_experiments:
-            self.running_experiments[target_id].units = requested
+            active_run = self.running_experiments[target_id]
+            active_run.units = requested
+            added_units = set(requested) - set(prior_units)
+            if added_units:
+                now = monotonic()
+                target_item = self.exploration_pool.get(target_id)
+                lineage = frozenset({target_id, *target_item.parent_exploration_ids})
+                for unit in added_units:
+                    self.unit_warm_states[unit] = UnitWarmState(
+                        owner=member,
+                        last_item_id=target_id,
+                        lineage_ids=lineage,
+                        note=active_run.note or reason,
+                        updated_at=now,
+                    )
 
         notice = f"{member.get_full_name()} leased {', '.join(requested)} for item {target_id}. {reason}"
         self.exploration_pool.append_record(target_id, f"\n{notice}\n")

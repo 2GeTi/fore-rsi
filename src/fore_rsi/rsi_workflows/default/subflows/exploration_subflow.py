@@ -606,6 +606,7 @@ class ExplorationSubflow:
 
         explorer = group.member(ExplorerAgent)
         explorer.submitted_parent_entries = dict(cp.submitted_parent_entries)
+        explorer.submitted_evaluation_mode = cp.submitted_evaluation_mode
         return await self.implement_and_review_item(
             group,
             cp.item_id,
@@ -785,6 +786,9 @@ class ExplorationSubflow:
         # attributed `parent_entries` are published to parent records only once approved.
         exploration_pool = workflow.exploration_pool
         exploration_pool.update(exploration_item_id, status="exploring")
+        prior_cp = self.group_states.get(group)
+        preserved_suggestion = prior_cp.suggested_direction if prior_cp is not None else None
+        seeded_high = bool(preserved_suggestion)
         feedback: str | None = initial_feedback
         limit = workflow.config.max_attempts
         for attempt_index in range(limit):
@@ -797,6 +801,7 @@ class ExplorationSubflow:
                     group,
                     "implement",
                     item_id=exploration_item_id,
+                    suggested_direction=preserved_suggestion,
                     direction_feedback=feedback,
                 )
                 if not await explorer.explore_item(exploration_item_id, feedback):
@@ -819,8 +824,6 @@ class ExplorationSubflow:
                     ),
                     parent_entries=explorer.submitted_parent_entries or None,
                 )
-                group_cp = self.group_states.get(group)
-                seeded_high = group_cp is not None and bool(group_cp.suggested_direction)
                 self.record_group_stage(group, "await_experiment", item_id=exploration_item_id)
                 experiment_completion = workflow.experiments.queue_exploration_item_for_experiment(
                     exploration_item_id,
@@ -833,7 +836,9 @@ class ExplorationSubflow:
                 "implement",
                 item_id=exploration_item_id,
                 awaiting_implementation_review=True,
+                suggested_direction=preserved_suggestion,
                 submitted_parent_entries=explorer.submitted_parent_entries,
+                submitted_evaluation_mode=explorer.submitted_evaluation_mode,
             )
             if workflow.task.should_stop:
                 return "task_stopped"
@@ -888,8 +893,6 @@ class ExplorationSubflow:
                     )
                 if not item.experiment_spec:
                     return await self.conclude_item(group, exploration_item_id)
-                group_cp = self.group_states.get(group)
-                seeded_high = group_cp is not None and bool(group_cp.suggested_direction)
                 effective_priority = review.get("priority") or (
                     "high" if seeded_high else None
                 )
@@ -2276,6 +2279,7 @@ class ExplorationSubflow:
         required_parent_exploration_id: str | None = None,
         direction_feedback: str | None = None,
         submitted_parent_entries: dict[str, str] | None = None,
+        submitted_evaluation_mode: EvaluationMode | None = None,
         continuation_conclusion: str | None = None,
         continuation_publish: bool = False,
     ) -> None:
@@ -2300,6 +2304,7 @@ class ExplorationSubflow:
         cp.required_parent_exploration_id = required_parent_exploration_id
         cp.direction_feedback = direction_feedback
         cp.submitted_parent_entries = dict(submitted_parent_entries or {})
+        cp.submitted_evaluation_mode = submitted_evaluation_mode
         cp.continuation_conclusion = continuation_conclusion
         cp.continuation_publish = continuation_publish
         cp.dormant = group in self.dormant_groups
