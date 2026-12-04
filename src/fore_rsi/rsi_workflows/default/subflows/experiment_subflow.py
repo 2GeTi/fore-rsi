@@ -118,7 +118,7 @@ class ExperimentSubflow:
         self.pending_team_revision: TaskRevision | None = None
         self.consecutive_team_failures = 0
         self.consecutive_experiment_failures = 0
-        self.starting_group: asyncio.Task[object] | None = None
+        self.starting_groups: set[asyncio.Task[object]] = set()
         self.resource_units: dict[str, str] = {}
         self.members: list[ExperimenterAgent] = []
         self.dormant_members: list[ExperimenterAgent] = []
@@ -328,35 +328,61 @@ class ExperimentSubflow:
             and self.pending_team_revision is revision
             and not self.workflow.task.should_stop
         ):
-            try:
-                member = await self.start_experimenter()
-            except BaseException as error:
-                if not isinstance(error, asyncio.CancelledError):
-                    quota_errors = extract_quota_errors(error)
-                    recovered = [
-                        await self.workflow.agent_scheduler.report_quota_exhausted(item.agent)
-                        for item in quota_errors
-                        if item.agent is not None
-                    ]
-                    if recovered and all(recovered):
-                        updated_quota = self.workflow.agent_scheduler.max_concurrent_workgroups(
-                            (ExperimenterAgent,)
-                        )
-                        team_size = (
-                            len(self.resource_units)
-                            if updated_quota == "unlimited"
-                            else updated_quota
-                        )
-                        logger.warning(
-                            "Model quota exhausted while starting Experimenter; failing over to remaining healthy model slots: {}",
-                            quota_errors[0],
-                        )
-                        continue
-                raise
-            if member is None:
+            # Reactivate dormant members or seed `experiment_runbook.md` on one member first;
+            # once the runbook is ready, launch remaining resident Experimenters concurrently.
+            need_serial_step = bool(self.dormant_members) or (
+                not self.workflow.has_experiment_runbook() and not self.runbook_study_attempted
+            )
+            batch_size = 1 if need_serial_step else (team_size - len(self.members))
+            outcomes = await asyncio.gather(
+                *(self.start_experimenter() for _ in range(batch_size)),
+                return_exceptions=True,
+            )
+            started_any = False
+            quota_exhausted: list[AgentQuotaExhaustedError] = []
+            cancelled_error: asyncio.CancelledError | None = None
+            fatal_error: BaseException | None = None
+            for outcome in outcomes:
+                if isinstance(outcome, asyncio.CancelledError):
+                    if cancelled_error is None:
+                        cancelled_error = outcome
+                elif isinstance(outcome, BaseException):
+                    if q_errs := extract_quota_errors(outcome):
+                        quota_exhausted.extend(q_errs)
+                    elif fatal_error is None:
+                        fatal_error = outcome
+                elif outcome is not None:
+                    self.members.append(outcome)
+                    started_any = True
+            if started_any:
+                self.workflow.save_checkpoint()
+            if cancelled_error is not None:
+                raise cancelled_error
+            if fatal_error is not None:
+                raise fatal_error
+            if quota_exhausted:
+                recovered = [
+                    await self.workflow.agent_scheduler.report_quota_exhausted(item.agent)
+                    for item in quota_exhausted
+                    if item.agent is not None
+                ]
+                if recovered and all(recovered):
+                    updated_quota = self.workflow.agent_scheduler.max_concurrent_workgroups(
+                        (ExperimenterAgent,)
+                    )
+                    team_size = (
+                        len(self.resource_units)
+                        if updated_quota == "unlimited"
+                        else updated_quota
+                    )
+                    logger.warning(
+                        "Model quota exhausted while starting Experimenter; failing over to remaining healthy model slots: {}",
+                        quota_exhausted[0],
+                    )
+                    continue
+                raise quota_exhausted[0]
+            if not started_any:
                 return
-            self.members.append(member)
-            self.workflow.save_checkpoint()
 
     def adopt_interrupted_runs(self) -> None:
         """Bind resumed `interrupted_runs` to live Experimenters, re-attach live PIDs, and pin leases.
@@ -628,9 +654,9 @@ class ExperimentSubflow:
         self.resume_team_deferred = False
         self.consecutive_team_failures = 0
         self.pending_team_revision = revision
-        if self.starting_group is not None:
-            self.starting_group.cancel()
-            self.starting_group = None
+        for launch_task in tuple(self.starting_groups):
+            launch_task.cancel()
+        self.starting_groups.clear()
         self.dispatch_requested.set()
         if hasattr(self.workflow, "exploration"):
             self.workflow.exploration.dispatch_requested.set()
@@ -915,6 +941,8 @@ class ExperimentSubflow:
                 )
                 assignments.append((item_id, grant))
             self.workflow.save_checkpoint()
+            if not self.member_running_ids(member) and self.workflow.has_experiment_runbook():
+                await member.reset_conversation_if_bloated()
             failure_reason = await member.run_experiments(assignments)
             self.consecutive_team_failures = 0
         except AgentQuotaExhaustedError as error:
@@ -2449,7 +2477,8 @@ class ExperimentSubflow:
                     raise
             return member
 
-        launch = self.starting_group = asyncio.create_task(create_and_seed())
+        launch = asyncio.create_task(create_and_seed())
+        self.starting_groups.add(launch)
         try:
             try:
                 member = await launch
@@ -2466,8 +2495,7 @@ class ExperimentSubflow:
                 return member
             return None
         finally:
-            if self.starting_group is launch:
-                self.starting_group = None
+            self.starting_groups.discard(launch)
             if not succeeded:
                 if (
                     created_group is not None

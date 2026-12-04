@@ -54,6 +54,7 @@ __all__ = [
     "format_model_rate",
     "format_token_count",
     "format_usd",
+    "latest_member_prompt_tokens",
     "read_saved_session_usage",
     "resolve_model_pricing",
     "save_session_usage",
@@ -559,6 +560,137 @@ def session_overhead_usage(summary: SessionUsageSummary) -> TokenUsage:
     for node_usage in summary.by_node.values():
         attributed = attributed.add(node_usage)
     return summary.total.subtract(attributed)
+
+
+def latest_member_prompt_tokens(
+    session_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
+    harness: str,
+) -> int:
+    """Return the active native conversation's latest single-call prompt size in tokens, or `0`.
+
+    Called by `BaseAgent.latest_prompt_tokens` at clean round/wave boundaries to decide whether
+    to archive a bloated conversation via `AgentRuntime.reset_conversation()`. Inspects only the
+    active conversation binding (ignoring `.history-ids`, `.history-sessions`, `archive-*.jsonl`,
+    and `codex_thread_history`) so a freshly reset member immediately reports `0`.
+    """
+    short = {"antigravity": "agy", "claude_code": "claude"}.get(harness.strip().lower(), harness.strip().lower())
+    harnesses_root = (
+        session_directory.resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.HARNESSES_DIR_NAME
+    )
+    stem = encode_member_stem(workgroup_name, agent_name)
+
+    if short == "pi":
+        transcript = resolve_active_pi_transcript(harnesses_root / "pi" / stem)
+        if transcript is None:
+            return 0
+        latest = 0
+        for record in iter_jsonl_dicts(transcript):
+            msg = record.get("message")
+            if isinstance(msg, dict) and msg.get("role") == "assistant" and isinstance(usage := msg.get("usage"), dict):
+                latest = int_field(usage, "input") + int_field(usage, "cacheRead") + int_field(usage, "cacheWrite")
+        return max(0, latest)
+
+    if short == "claude":
+        claude_dir = harnesses_root / "claude"
+        session_entry = claude_dir / f"{stem}.session"
+        if not session_entry.is_file():
+            return 0
+        try:
+            binding = json.loads(session_entry.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return 0
+        if not isinstance(binding, dict) or not isinstance(conv_id := binding.get("id"), str) or not conv_id:
+            return 0
+        owned = claude_dir / "projects" / "agents" / stem / f"{conv_id}.jsonl"
+        link = binding.get("transcript_link")
+        transcript = (
+            owned
+            if owned.is_file()
+            else (Path(link) if isinstance(link, str) and Path(link).is_file() else None)
+        )
+        if transcript is None:
+            return 0
+        latest = 0
+        for record in iter_jsonl_dicts(transcript):
+            msg = record.get("message")
+            if isinstance(msg, dict) and isinstance(usage := msg.get("usage"), dict):
+                latest = (
+                    int_field(usage, "input_tokens")
+                    + int_field(usage, "cache_read_input_tokens")
+                    + int_field(usage, "cache_creation_input_tokens")
+                )
+        return max(0, latest)
+
+    if short == "codex":
+        id_file = harnesses_root / "codex" / f"{stem}.id"
+        if not id_file.is_file():
+            return 0
+        from fore_rsi.agent_runtimes.codex.threads import CodexThread, open_thread_index
+
+        try:
+            saved_tid = id_file.read_text(encoding="utf-8").strip()
+            if not saved_tid:
+                return 0
+            with open_thread_index() as index:
+                row = index.execute(
+                    "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
+                    "WHERE workflow = ? AND member = ?",
+                    (str(session_directory.resolve()), id_file.name),
+                ).fetchone()
+            if row is None or row[0] != saved_tid:
+                return 0
+            thread_id, codex_home, sqlite_home, log_dir = row
+            home = Path(codex_home)
+            rollouts = CodexThread(
+                id=thread_id,
+                rollout=home / "sessions" / f"rollout-{thread_id}.jsonl",
+                home=home,
+                sqlite_home=Path(sqlite_home),
+                log_dir=log_dir,
+            ).record_files()
+        except (OSError, sqlite3.Error, ValueError):
+            return 0
+        latest = 0
+        for rollout in rollouts:
+            if rollout.suffix != ".jsonl":
+                continue
+            for record in iter_jsonl_dicts(rollout):
+                payload = record.get("payload")
+                if (
+                    record.get("type") == "event_msg"
+                    and isinstance(payload, dict)
+                    and payload.get("type") == "token_count"
+                    and isinstance(info := payload.get("info"), dict)
+                    and isinstance(last := info.get("last_token_usage"), dict)
+                ):
+                    latest = int_field(last, "input_tokens")
+        return max(0, latest)
+
+    if short == "agy":
+        id_file = harnesses_root / "agy" / f"{stem}.id"
+        if not id_file.is_file():
+            return 0
+        try:
+            conv_id = id_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return 0
+        if not conv_id or (tp := find_agy_transcript(conv_id)) is None:
+            return 0
+        latest = 0
+        for record in iter_jsonl_dicts(tp):
+            if record.get("type") == "PLANNER_RESPONSE":
+                latest = (
+                    int_field(record, "input_tokens")
+                    + int_field(record, "cache_read_tokens")
+                    + int_field(record, "cache_write_tokens")
+                )
+        return max(0, latest)
+
+    return 0
 
 
 def save_session_usage(session_directory: Path, summary: SessionUsageSummary) -> Path:
@@ -1506,6 +1638,23 @@ def sum_experiment_compute(
         wall_seconds = max(wall_seconds, saved.experiment_seconds)
         unit_seconds = max(unit_seconds, saved.experiment_unit_seconds)
     return (wall_seconds, unit_seconds)
+
+
+def resolve_active_pi_transcript(member_dir: Path) -> Path | None:
+    """Return the currently bound Pi `.jsonl` transcript, ignoring `archive-*.jsonl` rotations."""
+    if not member_dir.is_dir():
+        return None
+    fork_file = member_dir / "fork.json"
+    if fork_file.is_file():
+        with suppress(OSError, ValueError):
+            fork_meta = json.loads(fork_file.read_text(encoding="utf-8"))
+            if isinstance(fork_meta, dict) and isinstance(rec_name := fork_meta.get("record_file"), str) and rec_name:
+                candidate = member_dir / rec_name
+                if candidate.is_file():
+                    return candidate
+        return None
+    session_file = member_dir / "session.jsonl"
+    return session_file if session_file.is_file() else None
 
 
 def resolve_pi_transcripts(

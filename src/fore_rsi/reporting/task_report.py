@@ -120,8 +120,14 @@ def write_task_report(
                 "reused_from": item.reused_from,
                 "branch_stop_reason": item.branch_stop_reason,
                 "cleanup_pending": item.cleanup_pending,
-                "experiment": experiment_outcome(item, is_zh=is_zh, paused=paused),
-                "analysis": item.analysis_summary,
+                "experiment": compact_report_cell(
+                    experiment_outcome(item, is_zh=is_zh, paused=paused), max_chars=200
+                ),
+                "analysis": (
+                    compact_report_cell(item.analysis_summary, max_chars=220)
+                    if item.analysis_summary
+                    else None
+                ),
                 "adopted_conditions": item.adopted_conditions,
                 "is_baseline": exploration_id == BASELINE_ID,
             }
@@ -298,7 +304,7 @@ def write_frontier_brief(
             ),
         ]
         if outcome:
-            lines.append(f"当前状态：{one_line_excerpt(outcome, 180)}")
+            lines.append(f"当前状态：{compact_report_cell(outcome, max_chars=180)}")
         lines.append("")
     else:
         lines = [
@@ -312,7 +318,7 @@ def write_frontier_brief(
             ),
         ]
         if outcome:
-            lines.append(f"Outcome: {one_line_excerpt(outcome, 180)}")
+            lines.append(f"Outcome: {compact_report_cell(outcome, max_chars=180)}")
         lines.append("")
 
     if catalog:
@@ -378,7 +384,7 @@ def write_frontier_brief(
             )
             lines.append(
                 f"- `#{eid}` {item.name} ({'父节点' if is_zh else 'parents'}: {parents}){adopted_tag} — "
-                f"{one_line_excerpt(metrics_text, 180)} [{rel_progress.as_posix()}]"
+                f"{compact_report_cell(metrics_text, max_chars=180)} [{rel_progress.as_posix()}]"
             )
         lines.append("")
 
@@ -399,7 +405,7 @@ def write_frontier_brief(
             owner = item.workgroup_name or "unassigned"
             lines.append(
                 f"- `#{eid}` {item.name} (`{item.status}`, {owner}, {'父节点' if is_zh else 'parents'}: {parents}) — "
-                f"{one_line_excerpt(item.description, 140)}"
+                f"{compact_report_cell(item.description, max_chars=140)}"
             )
         lines.append("")
 
@@ -427,7 +433,7 @@ def write_frontier_brief(
             )
             lines.append(
                 f"- `#{eid}` {item.name} (`{item.status}`, {'父节点' if is_zh else 'parents'}: {parents}) — "
-                f"{one_line_excerpt(note, 160)}"
+                f"{compact_report_cell(note, max_chars=160)}"
             )
         if len(settled_items) > len(recent_settled):
             omitted = len(settled_items) - len(recent_settled)
@@ -772,21 +778,27 @@ def format_knowledge_report_entries(
             {
                 "title": entry.title,
                 "category_title": entry.category_title,
-                "summary": entry.summary,
+                "summary": compact_report_cell(entry.summary, max_chars=220),
                 "url": rel_url,
             }
         )
     return formatted
 
 
-def escape_markdown_cell(text: str) -> str:
-    """Collapse whitespace and backslash-escape Markdown table/link punctuation in `text`."""
-    return re.sub(r"([\\`*_\[\]<>|])", r"\\\1", " ".join(text.split()))
-
-
-def one_line_excerpt(text: str, max_chars: int) -> str:
-    """Collapse multi-line text into a single concise line capped at `max_chars`."""
+def compact_report_cell(text: str, *, max_chars: int = 220) -> str:
+    """Collapse whitespace and cap overview cells or brief lines at `max_chars` cleanly."""
     collapsed = " ".join(text.split())
     if len(collapsed) <= max_chars:
         return collapsed
-    return collapsed[: max(1, max_chars - 1)].rstrip() + "…"
+    cut = collapsed[: max(1, max_chars - 1)].rstrip()
+    for sep in ("；", "。", "，", "; ", ". ", ", ", " "):
+        idx = cut.rfind(sep)
+        if idx >= max_chars * 2 // 3:
+            cut = cut[: idx + (1 if sep in {"；", "。"} else 0)].rstrip(" ,;，；")
+            break
+    return f"{cut}…"
+
+
+def escape_markdown_cell(text: str) -> str:
+    """Collapse whitespace and backslash-escape Markdown table/link punctuation in `text`."""
+    return re.sub(r"([\\`*_\[\]<>|])", r"\\\1", " ".join(text.split()))

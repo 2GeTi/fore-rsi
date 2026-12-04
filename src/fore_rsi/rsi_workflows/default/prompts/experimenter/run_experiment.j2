@@ -55,7 +55,7 @@ Experiment request:
 Read the task, `{{ runbook_path }}` (if present), and each item's exploration record (reusing existing `experiment_report.md` / `experiment_report.json` / `artifacts/` under `{{ pool_directory }}` instead of re-running unchanged baselines or controls). Keep each candidate's `code_workspace_path` strictly unmodified.
 
 Resource leasing & multi-unit coordination:
-- Need additional free units from `Shared free pool`? Claim them directly with `set_experiment_resources(resource_ids=[...], reason=..., exploration_id=...)`.
+- Need additional free units from `Shared free pool` (either because the mechanism requires multi-unit execution, OR to run multiple independent benchmark conditions/workloads of this item in parallel on isolated devices/ports when `free_units` are idle and `queued_experiments` are not waiting for them)? Claim them directly with `set_experiment_resources(resource_ids=[...], reason=..., exploration_id=...)` to cut critical-path wall-clock turnaround, staying on minimum units whenever `queued_experiments` need capacity.
 - Need multiple units currently occupied by active runs? Check `peer_active_experiments` and call `{{ track_tool }}(exploration_id=..., state="waiting_for_capacity", required_units=..., note=...)` before starting commands so pre-leased units return to the pool and coalesce cleanly without starvation.
 - Exceeds `Resource inventory` altogether? Write the capacity blocker to `Report Markdown` + `Report JSON` (`measurements: []`, `resources_released: true`) and call `{{ tool }}(exploration_id=...)`.
 

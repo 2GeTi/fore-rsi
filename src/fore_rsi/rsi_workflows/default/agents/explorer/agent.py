@@ -284,11 +284,17 @@ class ExplorerAgent(BaseAgent):
         )
         if exploration_item_id is not None:
             exploration_item = exploration_pool.get(exploration_item_id)
+            item_dir = exploration_pool.item_directory(
+                exploration_item_id, exploration_item.name
+            )
+            prior_retries = len(tuple(item_dir.glob("experiment_report.attempt-*.json")))
             context.update(
                 exploration_item=exploration_item,
                 exploration_record_path=exploration_pool.exploration_record_path(
                     exploration_item_id, name=exploration_item.name,
                 ),
+                prior_retries=prior_retries,
+                in_node_rounds=len(exploration_item.prior_stage_durations) + prior_retries,
             )
         prompt = self.workflow.render_role_prompt(f"explorer/{step}.j2", context)
         choices = [name, *(alternative.__name__ for alternative in alternatives)]
