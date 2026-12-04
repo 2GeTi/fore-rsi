@@ -82,17 +82,20 @@ async def run_headless_cli(
         err_task = asyncio.create_task(process.stderr.read())
         timed_out = False
         try:
-            if stdin_text is not None and process.stdin is not None:
-                with suppress(BrokenPipeError, ConnectionResetError):
-                    process.stdin.write(stdin_text.encode("utf-8") + b"\n")
-                    await process.stdin.drain()
-                process.stdin.close()
+            async def feed_and_wait() -> None:
+                if stdin_text is not None and process.stdin is not None:
+                    with suppress(BrokenPipeError, ConnectionResetError):
+                        process.stdin.write(stdin_text.encode("utf-8") + b"\n")
+                        await process.stdin.drain()
+                    process.stdin.close()
+                await wait_for_leader_exit(process)
+
             try:
                 if timeout_seconds is not None and timeout_seconds > 0:
                     async with asyncio.timeout(timeout_seconds):
-                        await wait_for_leader_exit(process)
+                        await feed_and_wait()
                 else:
-                    await wait_for_leader_exit(process)
+                    await feed_and_wait()
             except TimeoutError:
                 timed_out = True
             await terminate_ephemeral_tree(process, job)

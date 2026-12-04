@@ -249,6 +249,7 @@ class CodexAgentRuntime(AgentRuntime):
             on_activity=lambda assistant: self.record_stream_activity(assistant_output=assistant),
             on_prompt_accepted=self.mark_prompt_accepted,
             on_model_selection=self.record_model_selection,
+            on_subagent_changed=self.notify_subagent_activity,
         )
         settings = [
             *self.NON_INTERACTIVE_SETTINGS,
@@ -501,6 +502,17 @@ class CodexAgentRuntime(AgentRuntime):
         if resolved is not None:
             self.saved_thread_id = resolved
         return resolved
+
+    def native_active_subagents(self) -> int:
+        """Return the number of native Codex subagent threads currently running inside `app_server`."""
+        if self.closed or self.dormant or self.app_server is None:
+            return 0
+        return self.app_server.active_subagents_count()
+
+    def notify_subagent_activity(self) -> None:
+        """Publish updated live subagent counts when native Codex subagent threads start or finish."""
+        if self.on_model_selection_changed is not None:
+            self.on_model_selection_changed()
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return rollout files belonging exclusively to this member's Codex thread(s)."""

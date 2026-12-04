@@ -304,7 +304,8 @@ class BaseAgent:
                 ) < effective_limit:
                     self.active_ephemeral_subagents += 1
                     break
-                await self.subagent_condition.wait()
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self.subagent_condition.wait(), timeout=0.5)
         self.base_workflow.publish_agent_states()
         try:
             yield

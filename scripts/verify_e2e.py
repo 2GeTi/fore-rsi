@@ -5235,7 +5235,9 @@ async def verify_checker_pool_and_subagents() -> None:
                     common_constraints={},
                     resources=Resource(
                         deployment_resources={},
-                        experiment_resources=ExperimentResources(units={}),
+                        experiment_resources=ExperimentResources(
+                            units={"gpu0": "A100", "gpu1": "A100"}
+                        ),
                     ),
                     stop_conditions=[],
                     time_budget=None,
@@ -5261,6 +5263,7 @@ async def verify_checker_pool_and_subagents() -> None:
         class HeadlessExplorer(ExplorerAgent):
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 super().__init__(*args, **kwargs)
+                self.explore_hook: Any = None
 
                 async def noop_start(*s_args: Any, **s_kwargs: Any) -> None:
                     return None
@@ -5270,6 +5273,13 @@ async def verify_checker_pool_and_subagents() -> None:
 
                 self.agent_runtime.start = noop_start  # type: ignore[method-assign]
                 self.agent_runtime.close = noop_close  # type: ignore[method-assign]
+
+            async def explore_item(
+                self, exploration_item_id: str, feedback: str | None = None
+            ) -> bool:
+                if self.explore_hook is not None:
+                    return bool(await self.explore_hook(exploration_item_id, feedback))
+                return await super().explore_item(exploration_item_id, feedback)
 
         class HeadlessChecker(CheckerAgent):
             def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -5733,8 +5743,9 @@ async def verify_checker_pool_and_subagents() -> None:
             if "审核池 1/2" not in zh_text or "子代理 2/5" not in zh_text:
                 raise AssertionError(f"Expected Chinese `审核池 1/2` and `子代理 2/5` in TUI, got:\n{zh_text}")
 
-        # Verify 20-way concurrent locked Git worktree + dirty-overlay provisioning, CoW directory
-        # cloning, automatic candidate checkout provisioning, and risk-tiered fast-probe gating.
+        # Verify 20-way concurrent locked Git worktree + dirty-overlay provisioning (including
+        # intra-repo symlinks), CoW directory cloning, automatic candidate checkout provisioning,
+        # and risk-tiered fast-probe gating on the existing `wf` session.
         from fore_rsi.rsi_workflows.default.subflows.experiment_subflow import (
             ExperimentSubflow,
         )
@@ -5756,10 +5767,19 @@ async def verify_checker_pool_and_subagents() -> None:
                 ["git", "-C", str(git_base), "config", "user.name", "ForeRSI Test"], check=True
             )
             write_private_text(git_base / "engine.py", "VERSION = 1\n")
-            subprocess.run(["git", "-C", str(git_base), "add", "engine.py"], check=True)
+            tracked = ["engine.py"]
+            if os.name != "nt":
+                write_private_text(git_base / "v1.py", "V = 1\n")
+                write_private_text(git_base / "v2.py", "V = 2\n")
+                (git_base / "active.py").symlink_to("v1.py")
+                tracked.extend(["v1.py", "v2.py", "active.py"])
+            subprocess.run(["git", "-C", str(git_base), "add", *tracked], check=True)
             subprocess.run(["git", "-C", str(git_base), "commit", "-q", "-m", "init"], check=True)
             write_private_text(git_base / "engine.py", "VERSION = 2\n")
             write_private_text(git_base / "overlay_helper.py", "HELPER = True\n")
+            if os.name != "nt":
+                (git_base / "active.py").unlink()
+                (git_base / "active.py").symlink_to("v2.py")
 
         await asyncio.to_thread(init_git_source)
 
@@ -5776,6 +5796,13 @@ async def verify_checker_pool_and_subagents() -> None:
                 or not (dst / "overlay_helper.py").is_file()
             ):
                 raise AssertionError(f"Worktree overlay incomplete at {dst}")
+            if os.name != "nt" and (
+                not (dst / "active.py").is_symlink()
+                or os.readlink(dst / "active.py") != "v2.py"
+                or (dst / "v1.py").read_text(encoding="utf-8") != "V = 1\n"
+                or (git_base / "v1.py").read_text(encoding="utf-8") != "V = 1\n"
+            ):
+                raise AssertionError(f"Dirty symlink overlay corrupted target at {dst}")
         await asyncio.gather(
             *(asyncio.to_thread(remove_provisioned_workspace, dst, git_base) for dst in wt_targets)
         )
@@ -5802,48 +5829,16 @@ async def verify_checker_pool_and_subagents() -> None:
         ):
             raise AssertionError("Plain-directory CoW `provision_workspace_checkout` failed.")
 
-        # Exercise `ExplorationSubflow.implement_and_review_item` auto-provisioning + fast-probe bypass.
-        gating_sess = root / "gating-session"
-        gating_wf = DefaultWorkflow(WorkflowConfig(), gating_sess, cache_directory=cache)
-        gating_wf.checker_pool = CheckerPool(gating_wf, "w1")
-        gating_wf.exploration = ExplorationSubflow(gating_wf, "w1")
-        gating_wf.experiments = ExperimentSubflow(gating_wf, "w1")
-        gating_wf.task.publish_task(
-            TaskSubmission(
-                goal="Verify fast-probe gating",
-                constraints=TaskConstraints(
-                    common_constraints={},
-                    resources=Resource(
-                        deployment_resources={},
-                        experiment_resources=ExperimentResources(
-                            units={"gpu0": "A100", "gpu1": "A100"}
-                        ),
-                    ),
-                    stop_conditions=[],
-                    time_budget=None,
-                ),
-                agent_team=AgentTeam(roles={}, watchdog_interval_seconds=None, team_comments=[]),
-                environment_variables={},
-                task_comments=[],
-            )
-        )
-        base_ws = gating_wf.workspaces_directory / "0-base"
+        # Exercise `ExplorationSubflow.implement_and_review_item` auto-provisioning + fast-probe
+        # bypass directly on `wf` (where `wf.checker_pool` holds an unstarted `HeadlessChecker`
+        # that would stamp `checker_name` and fail `review_exploration` if ever leased).
+        wf.experiments = ExperimentSubflow(wf, "w1")
+        base_ws = wf.workspaces_directory / "0-base"
         provision_workspace_checkout(git_base, base_ws)
-        gating_wf.exploration_pool.add(
-            ExplorationItem(
-                exploration_id="0",
-                name="Baseline",
-                description="Root baseline",
-                status="mature",
-                parent_exploration_ids=[],
-                code_workspace_path=str(base_ws),
-            ),
-            task_revision_number=1,
-            record_entry="## Baseline\n",
-        )
-        probe_ws = gating_wf.workspaces_directory / "1-fast-probe"
-        probe_ws.mkdir(parents=True, exist_ok=True)  # Empty auto-allocated candidate directory.
-        probe_id = gating_wf.exploration_pool.add(
+        wf.exploration_pool.update("0", code_workspace_path=str(base_ws))
+        probe_ws = wf.workspaces_directory / "3-fast-probe"
+        probe_ws.mkdir(parents=True, exist_ok=True)
+        probe_id = wf.exploration_pool.add(
             ExplorationItem(
                 name="Fast Probe",
                 description="Single-unit 120s screen",
@@ -5854,38 +5849,16 @@ async def verify_checker_pool_and_subagents() -> None:
             task_revision_number=1,
             record_entry="## Approved Direction\n",
         )
-        probe_wg = await gating_wf.workgroups.create(
-            workspace_id="w1", workgroup_name="workgroup-1"
-        )
-        probe_ex = HeadlessExplorer(
-            "explorer-1",
-            probe_wg,
-            AgentConfig(harness="claude", model="claude-opus-4-6"),
-            workflow=gating_wf,
-        )
-        probe_wg.agents[probe_ex.agent_name] = probe_ex
+        assert probe_id is not None
+        claude_ex.agent_runtime.agent_config.max_subagents = 5
 
-        checker_leases = 0
-        orig_lease = gating_wf.checker_pool.lease
-
-        from contextlib import asynccontextmanager
-
-        @asynccontextmanager
-        async def fail_if_leased(*l_args: Any, **l_kwargs: Any) -> Any:
-            nonlocal checker_leases
-            checker_leases += 1
-            async with orig_lease(*l_args, **l_kwargs) as ck:
-                yield ck
-
-        gating_wf.checker_pool.lease = fail_if_leased  # type: ignore[method-assign]
-
-        async def stub_explore_item(item_id: str, feedback: str | None) -> bool:
+        async def record_fast_probe(item_id: str, feedback: str | None) -> bool:
             if not (probe_ws / "engine.py").is_file() or not (probe_ws / ".git").is_file():
                 raise AssertionError(
                     "Expected `implement_and_review_item` to auto-provision candidate worktree before `explore_item`."
                 )
             write_private_text(probe_ws / "engine.py", "VERSION = 3\n")
-            gating_wf.exploration_pool.update(
+            wf.exploration_pool.update(
                 item_id,
                 experiment_spec="Run 120s 1-GPU latency probe.",
                 required_units=1,
@@ -5894,42 +5867,45 @@ async def verify_checker_pool_and_subagents() -> None:
             )
             return True
 
-        probe_ex.explore_item = stub_explore_item  # type: ignore[method-assign]
-        step_res = await gating_wf.exploration.implement_and_review_item(probe_wg, probe_id)
-        fast_item = gating_wf.exploration_pool.get(probe_id)
-        fast_rec = gating_wf.exploration_pool.exploration_record_path(
+        claude_ex.explore_hook = record_fast_probe
+        try:
+            step_res = await wf.exploration.implement_and_review_item(claude_ex.workgroup, probe_id)
+        finally:
+            claude_ex.explore_hook = None
+        fast_item = wf.exploration_pool.get(probe_id)
+        fast_rec = wf.exploration_pool.exploration_record_path(
             probe_id, name="Fast Probe"
         ).read_text(encoding="utf-8")
         if (
             not isinstance(step_res, asyncio.Future)
-            or checker_leases != 0
+            or fast_item.checker_name is not None
             or fast_item.status != "queued_for_experiment"
             or "Exploration preflight — fast-tracked" not in fast_rec
         ):
             raise AssertionError(
-                f"Expected fast-probe to bypass `CheckerPool` (`checker_leases={checker_leases}`), got {fast_item}"
+                f"Expected fast-probe to bypass `CheckerPool`, got {fast_item}"
             )
 
         # High-cost / high-risk cases MUST NOT bypass `CheckerPool`.
-        if gating_wf.exploration.can_bypass_implementation_review("0", had_checker_feedback=False):
+        if wf.exploration.can_bypass_implementation_review("0", had_checker_feedback=False):
             raise AssertionError("Baseline #0 must never bypass Checker review.")
-        if gating_wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=True):
+        if wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=True):
             raise AssertionError("Rework after Checker feedback must never bypass Checker review.")
-        gating_wf.exploration_pool.update(probe_id, required_units=2)
-        if gating_wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=False):
+        wf.exploration_pool.update(probe_id, required_units=2)
+        if wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=False):
             raise AssertionError("Multi-unit (`required_units=2`) run must never bypass Checker review.")
-        gating_wf.exploration_pool.update(probe_id, required_units=1, estimated_seconds=900)
-        if gating_wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=False):
+        wf.exploration_pool.update(probe_id, required_units=1, estimated_seconds=900)
+        if wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=False):
             raise AssertionError("Long benchmark (`estimated_seconds=900`) must never bypass Checker review.")
-        gating_wf.exploration_pool.update(
-            probe_id, estimated_seconds=120, parent_exploration_ids=["0", "99"]
+        wf.exploration_pool.update(
+            probe_id, estimated_seconds=120, parent_exploration_ids=["0", id1]
         )
-        if gating_wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=False):
+        if wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=False):
             raise AssertionError("Multi-parent synthesis must never bypass Checker review.")
-        gating_wf.exploration_pool.update(
+        wf.exploration_pool.update(
             probe_id, parent_exploration_ids=["0"], code_workspace_path=str(base_ws)
         )
-        if gating_wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=False):
+        if wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=False):
             raise AssertionError("Shared baseline `#0` checkout must never bypass Checker review.")
 
 

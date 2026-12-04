@@ -78,6 +78,7 @@ def provision_workspace_checkout(
         src,
         dest,
         symlinks=False,
+        ignore_dangling_symlinks=True,
         ignore=shutil.ignore_patterns(*IGNORED_OVERLAY_PARTS),
     )
     return True
@@ -159,21 +160,39 @@ def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
         if ("R" in xy or "C" in xy) and idx < len(tokens):
             orig_str = tokens[idx].decode("utf-8", errors="surrogateescape")
             idx += 1
-            orig_target = (dest / orig_str).resolve()
-            if orig_target.is_relative_to(dest) and orig_target.is_file():
+            orig_target = safe_checkout_entry(dest, orig_str)
+            if orig_target is not None and (
+                orig_target.is_symlink() or orig_target.is_file()
+            ):
                 orig_target.unlink(missing_ok=True)
         rel_parts = Path(rel_str).parts
         if any(part in IGNORED_OVERLAY_PARTS for part in rel_parts):
             continue
-        src_file = (src / rel_str).resolve()
-        dest_file = (dest / rel_str).resolve()
-        if not dest_file.is_relative_to(dest):
+        src_entry = safe_checkout_entry(src, rel_str)
+        dest_entry = safe_checkout_entry(dest, rel_str)
+        if src_entry is None or dest_entry is None:
             continue
-        if src_file.is_relative_to(src) and src_file.is_file() and not src_file.is_symlink():
-            dest_file.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_file, dest_file)
-        elif not src_file.exists() and dest_file.is_file():
-            dest_file.unlink(missing_ok=True)
+        if src_entry.is_symlink():
+            if dest_entry.is_symlink() or dest_entry.is_file():
+                dest_entry.unlink(missing_ok=True)
+            with suppress(OSError, ValueError):
+                raw_target = os.readlink(src_entry)
+                resolved_src = (src_entry.parent / raw_target).resolve(strict=False)
+                if resolved_src.is_relative_to(src):
+                    link_target = (
+                        str(dest / resolved_src.relative_to(src))
+                        if Path(raw_target).is_absolute()
+                        else raw_target
+                    )
+                    dest_entry.parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink(link_target, dest_entry)
+        elif src_entry.is_file():
+            if dest_entry.is_symlink():
+                dest_entry.unlink(missing_ok=True)
+            dest_entry.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_entry, dest_entry)
+        elif not src_entry.exists() and (dest_entry.is_symlink() or dest_entry.is_file()):
+            dest_entry.unlink(missing_ok=True)
     return True
 
 
@@ -262,7 +281,7 @@ def acquire_git_worktree_lock(common_dir: Path) -> Iterator[None]:
 
 def clone_cow_directory(src: Path, dest: Path) -> bool:
     """Clone `src` to `dest` via APFS `cp -cR` or Linux `cp --reflink=auto` when supported."""
-    if has_symlinks_or_git(src):
+    if dest.exists() or has_symlinks_or_git(src):
         return False
     cmd: list[str] | None = None
     if sys.platform == "darwin":
@@ -286,6 +305,30 @@ def clone_cow_directory(src: Path, dest: Path) -> bool:
         if cache_dir.is_dir() and not cache_dir.is_symlink():
             shutil.rmtree(cache_dir, ignore_errors=True)
     return dest.is_dir()
+
+
+def safe_checkout_entry(root: Path, rel_str: str) -> Path | None:
+    """Return `root / rel_str` without resolving a leaf symlink when no parent escapes `root`."""
+    rel = Path(rel_str)
+    if rel.is_absolute() or not rel.parts:
+        return None
+    current = root
+    for part in rel.parts[:-1]:
+        if part in ("", ".", ".."):
+            return None
+        current = current / part
+        if current.is_symlink():
+            return None
+    leaf = rel.parts[-1]
+    if leaf in ("", ".", ".."):
+        return None
+    candidate = current / leaf
+    try:
+        if not candidate.parent.resolve().is_relative_to(root):
+            return None
+    except OSError:
+        return None
+    return candidate
 
 
 def has_symlinks_or_git(root: Path) -> bool:

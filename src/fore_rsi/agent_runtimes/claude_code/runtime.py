@@ -125,6 +125,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job = None
         self.headless_in_flight_tool_ids: set[str] = set()
+        self.headless_subagent_tool_ids: set[str] = set()
         self.last_headless_result_error: str | None = None
 
     @property
@@ -415,6 +416,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.awaiting_start_deadline = None
                     self.complete_step_requested = False
                     self.headless_in_flight_tool_ids.clear()
+                    self.headless_subagent_tool_ids.clear()
                     self.changed.notify_all()
 
                 command, profile = self.build_headless_command(executable)
@@ -456,6 +458,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.headless_process = None
                     self.headless_job = None
                     self.headless_in_flight_tool_ids.clear()
+                    had_subs = bool(self.headless_subagent_tool_ids)
+                    self.headless_subagent_tool_ids.clear()
+                    if had_subs and self.on_model_selection_changed is not None:
+                        self.on_model_selection_changed()
                     self.sync_headless_transcript(profile)
 
                 rc = process.returncode or 0
@@ -527,6 +533,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.record_model_selection(model, self.agent_config.effort)
                 content = msg.get("content")
                 saw_tool = False
+                sub_before = len(self.headless_subagent_tool_ids)
                 if isinstance(content, list):
                     for idx, block in enumerate(content):
                         if isinstance(block, dict) and block.get("type") in (
@@ -536,6 +543,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             saw_tool = True
                             tool_id = str(block.get("id") or f"anon-{time.monotonic_ns()}-{idx}")
                             self.headless_in_flight_tool_ids.add(tool_id)
+                            if block.get("name") in ("Task", "Agent"):
+                                self.headless_subagent_tool_ids.add(tool_id)
+                if (
+                    self.on_model_selection_changed is not None
+                    and len(self.headless_subagent_tool_ids) != sub_before
+                ):
+                    self.on_model_selection_changed()
                 if saw_tool:
                     self.record_stream_activity(assistant_output=False)
                 else:
@@ -546,6 +560,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             msg = event.get("message")
             content = msg.get("content") if isinstance(msg, dict) else None
             matched_any = False
+            sub_before = len(self.headless_subagent_tool_ids)
             if isinstance(content, list):
                 for block in content:
                     if isinstance(block, dict) and block.get("type") in (
@@ -555,13 +570,25 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         matched_any = True
                         if tool_id := str(block.get("tool_use_id") or ""):
                             self.headless_in_flight_tool_ids.discard(tool_id)
+                            self.headless_subagent_tool_ids.discard(tool_id)
                         elif self.headless_in_flight_tool_ids:
-                            self.headless_in_flight_tool_ids.pop()
+                            popped = self.headless_in_flight_tool_ids.pop()
+                            self.headless_subagent_tool_ids.discard(popped)
             if not matched_any and self.headless_in_flight_tool_ids:
-                self.headless_in_flight_tool_ids.pop()
+                popped = self.headless_in_flight_tool_ids.pop()
+                self.headless_subagent_tool_ids.discard(popped)
+            if (
+                self.on_model_selection_changed is not None
+                and len(self.headless_subagent_tool_ids) != sub_before
+            ):
+                self.on_model_selection_changed()
             self.record_stream_activity(assistant_output=False)
         elif kind == "result":
             self.headless_in_flight_tool_ids.clear()
+            if self.headless_subagent_tool_ids:
+                self.headless_subagent_tool_ids.clear()
+                if self.on_model_selection_changed is not None:
+                    self.on_model_selection_changed()
             self.record_stream_activity(assistant_output=True)
             if event.get("is_error") is True:
                 detail = str(event.get("result") or "Claude Code headless turn returned an error.")
@@ -598,6 +625,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 await task
         async with self.changed:
             self.headless_in_flight_tool_ids.clear()
+            self.headless_subagent_tool_ids.clear()
             if self.headless_active:
                 self.queue.clear()
                 self.steers.clear()
@@ -823,6 +851,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 except (OSError, ValueError, TypeError):
                     pass
         return self.conversation_id
+
+    def native_active_subagents(self) -> int:
+        """Return the number of native Claude `Task`/`Agent` subagents currently running."""
+        if self.closed or self.dormant:
+            return 0
+        return len(self.headless_subagent_tool_ids)
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return this member's workflow-owned `<conversation_id>.jsonl` transcript if present."""
