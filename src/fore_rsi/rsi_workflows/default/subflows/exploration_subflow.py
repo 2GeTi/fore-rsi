@@ -37,7 +37,6 @@ from fore_rsi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout,
 )
 
-from ..agents.checker import CheckerAgent
 from ..agents.experimenter import ExperimenterAgent
 from ..agents.explorer import ExplorerAgent
 from ..agents.explorer.tools import (
@@ -127,7 +126,6 @@ class ExplorationSubflow:
     """
 
     PAUSED_GROUP_COOLDOWN_SECONDS: ClassVar[float] = 60.0
-    FAST_PROBE_MAX_ESTIMATED_SECONDS: ClassVar[int] = 300
 
     def __init__(self, workflow: "DefaultWorkflow", workspace_id: str) -> None:
         """Initialize persistent workgroup pools, step queues, and scheduler capacity hooks."""
@@ -547,7 +545,7 @@ class ExplorationSubflow:
                 *(
                     agent.reset_conversation_if_bloated()
                     for agent in group.agents.values()
-                    if isinstance(agent, (ExplorerAgent, CheckerAgent))
+                    if isinstance(agent, ExplorerAgent)
                 )
             )
         selected = await self.select_direction(group, assignment)
@@ -998,23 +996,15 @@ class ExplorationSubflow:
         multi-parent syntheses, multi-unit jobs, full or unclassified benchmark sweeps, zero-run
         milestones, and shared/parent checkouts, while fast-tracking isolated `"screen"` probes.
         """
-        if exploration_item_id == BASELINE_ID or had_checker_feedback or evaluation_mode == "full":
+        if exploration_item_id == BASELINE_ID or had_checker_feedback or evaluation_mode != "screen":
             return False
         pool = self.workflow.exploration_pool
         item = pool.get(exploration_item_id)
-        is_fast_probe = evaluation_mode == "screen" or (
-            item.estimated_seconds is not None
-            and item.estimated_seconds <= self.FAST_PROBE_MAX_ESTIMATED_SECONDS
-        )
         if (
             len(item.parent_exploration_ids) != 1
             or not (item.experiment_spec and item.experiment_spec.strip())
             or (item.required_units or 1) != 1
-            or not is_fast_probe
-            or (
-                item.estimated_seconds is not None
-                and item.estimated_seconds > self.FAST_PROBE_MAX_ESTIMATED_SECONDS
-            )
+            or item.estimated_seconds is not None
             or not item.code_workspace_path
         ):
             return False
@@ -2266,8 +2256,6 @@ class ExplorationSubflow:
         for group, cp in ordered:
             if ExplorerAgent.role_name in group.saved_agent_names:
                 cp.explorer_name = group.saved_agent_names[ExplorerAgent.role_name]
-            if CheckerAgent.role_name in group.saved_agent_names:
-                cp.checker_name = group.saved_agent_names[CheckerAgent.role_name]
             cp.dormant = group in self.dormant_groups
             cp.idle_search = group in self.idle_search_groups
             cp.finish_review_attempts = self.finish_review_attempts[group]

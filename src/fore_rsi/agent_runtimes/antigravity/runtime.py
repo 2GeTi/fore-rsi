@@ -1718,14 +1718,8 @@ class AntigravityAgentRuntime(AgentRuntime):
     def ensure_mcp_server_name(self) -> str:
         """Allocate or read one compact workflow-wide MCP server identifier (`frsi_<6hex>`)."""
         name_file = self.harness_directory / "mcp-name"
-        if name_file.is_file():
-            existing = name_file.read_text(encoding="utf-8").strip()
-            if len(existing) <= 16:
-                return existing
-            suffix = existing.removeprefix("fore_rsi_")[:6] or uuid4().hex[:6]
-            migrated = f"frsi_{suffix}"
-            write_private_text(name_file, migrated + "\n")
-            return migrated
+        if name_file.is_file() and (existing := name_file.read_text(encoding="utf-8").strip()):
+            return existing
         name = f"frsi_{uuid4().hex[:6]}"
         write_private_text(name_file, name + "\n")
         return name

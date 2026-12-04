@@ -839,7 +839,11 @@ class ExperimentSubflow:
             path = self.exploration_pool.item_file(
                 exploration_item_id, EXPERIMENT_REPORT_FILENAME, name=exploration_item.name,
             )
-            record += f"\nExternal report file: `{path}`\n"
+            md_path = path.with_name(EXPERIMENT_REPORT_MARKDOWN_FILENAME)
+            record += (
+                f"\nExternal report Markdown: `{md_path}`\n"
+                f"External report file: `{path}`\n"
+            )
         self.exploration_pool.update(
             exploration_item_id, status="queued_for_experiment", record_entry=record,
         )
