@@ -40,6 +40,7 @@ if TYPE_CHECKING:
         MetricTarget,
     )
     from fore_rsi.workflow_runtimes.exploration_pool import (
+        ACTIVE_EXPLORATION_STATUSES,
         ExplorationItem,
         ExplorationPool,
         ExplorationSubmission,
@@ -78,6 +79,7 @@ if TYPE_CHECKING:
     )
 
 LAZY_EXPORTS = {
+    "ACTIVE_EXPLORATION_STATUSES": "fore_rsi.workflow_runtimes.exploration_pool:ACTIVE_EXPLORATION_STATUSES",
     "AgentAllocation": "fore_rsi.workflow_runtimes.agent_scheduler:AgentAllocation",
     "AgentScheduler": "fore_rsi.workflow_runtimes.agent_scheduler:AgentScheduler",
     "AgentState": "fore_rsi.workflow_runtimes.base_agent:AgentState",
@@ -131,6 +133,7 @@ LAZY_EXPORTS = {
 }
 
 __all__ = [
+    "ACTIVE_EXPLORATION_STATUSES",
     "SHARED_DIR_NAME",
     "AgentAllocation",
     "AgentScheduler",

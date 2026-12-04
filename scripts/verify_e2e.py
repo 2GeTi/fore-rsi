@@ -2771,8 +2771,9 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                     )
 
         # Verify `RunningExperiment.refresh_pid` early wakeups (`overran_estimate` + `stalled_process_tree`
-        # with exponential backoff) and artifact-write liveness reset on a real sleeping child process.
-        from fore_rsi.rsi_workflows.default.subflows.experiment_subflow import (
+        # with exponential backoff), read-only snapshot purity, and artifact-write liveness reset on a
+        # real sleeping child process.
+        from fore_rsi.rsi_workflows.default.subflows.experiment_tracking import (
             ACTIVITY_SAMPLE_INTERVAL_SECONDS,
             MIN_OVERRUN_CHECK_SECONDS,
             PROCESS_TREE_STALL_SECONDS,
@@ -2800,6 +2801,30 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             stalled_run.refresh_pid(base_t + 20.0, artifacts_dir=stall_art_dir, estimated_seconds=60)
             if stalled_run.wake_reason is not None or stalled_run.next_check_at != base_t + 900.0:
                 raise AssertionError(f"Unexpected early wakeup at +20s: {stalled_run!r}")
+
+            # Verify read-only snapshots (`describe_member_runs`, `describe_peer_runs`, `watchdog_snapshot`)
+            # never mutate `overrun_woken`, `stall_wake_count`, or `next_check_at` as a side effect.
+            wf.exploration_pool.update(bg_base_id, estimated_seconds=1)
+            wf.experiments.running_experiments[bg_base_id] = stalled_run
+            try:
+                member_snap = wf.experiments.describe_member_runs(exp1)
+                peer_snap = wf.experiments.describe_peer_runs(exp2)
+                wd_snap = wf.experiments.watchdog_snapshot()
+                if (
+                    stalled_run.overrun_woken
+                    or stalled_run.stall_wake_count != 0
+                    or stalled_run.wake_reason is not None
+                    or stalled_run.next_check_at != base_t + 900.0
+                    or member_snap[0]["pid_running"] is not True
+                    or len(peer_snap) != 1
+                    or len(wd_snap["running_experiments"]) != 1  # type: ignore[arg-type]
+                ):
+                    raise AssertionError(
+                        f"Read-only experiment snapshots mutated `RunningExperiment`: {stalled_run!r}"
+                    )
+            finally:
+                wf.experiments.running_experiments.pop(bg_base_id, None)
+                wf.exploration_pool.update(bg_base_id, estimated_seconds=None)
 
             overrun_t = base_t + max(60.0 * 1.25, 60.0 + MIN_OVERRUN_CHECK_SECONDS) + 1.0
             stalled_run.refresh_pid(overrun_t, artifacts_dir=stall_art_dir, estimated_seconds=60)
@@ -5244,7 +5269,7 @@ def build_e2e_workflow_class() -> type:
             }
             if catalog_sources.get("stress-c32") != "#0 (reference)":
                 raise AssertionError(f"Expected `#0 (reference)` fallback in catalog, got: {catalog_sources}")
-            from fore_rsi.rsi_workflows.default.agents.explorer.tools import (
+            from fore_rsi.rsi_workflows.default.workspaces import (
                 archive_retired_workspace,
                 reclaim_retired_workspaces,
             )

@@ -442,36 +442,26 @@ class CheckerPool:
             task.add_done_callback(self.batch_tasks.discard)
 
     async def wait_for_direction_coalesce_window(self) -> None:
-        """Wait briefly for in-flight sibling proposers, returning immediately when alone or full."""
+        """Wait up to `direction_coalesce_window_seconds` while sibling proposers remain in flight."""
         if self.max_direction_batch_size <= 1 or self.direction_coalesce_window_seconds <= 0:
             return
-        window = self.direction_coalesce_window_seconds
         while not self.workflow.task.should_stop and not self.workflow.shutting_down:
             live = [item for item in self.pending_direction_reviews if not item.future.done()]
-            if not live or len(live) >= self.max_direction_batch_size:
+            if (
+                not live
+                or len(live) >= self.max_direction_batch_size
+                or self.active_proposers_count() <= 0
+            ):
                 return
-            active_proposers = self.active_proposers_count()
-            if active_proposers <= 0:
-                return
-            if len(live) == 1:
-                solo_wait = (
-                    min(window * 2.5, window + active_proposers * 1.0)
-                    if window >= 1.0 and active_proposers >= 2
-                    else window
-                )
-                deadline = live[0].enqueued_at + solo_wait
-            else:
-                max_wait = max(window * 1.5, min(window * 3.0, window + active_proposers * 1.0)) if window >= 1.0 else window * 1.5
-                deadline = min(
-                    live[0].enqueued_at + max_wait,
-                    live[-1].enqueued_at + window * 0.8,
-                )
-            remaining = deadline - monotonic()
+            remaining = (live[0].enqueued_at + self.direction_coalesce_window_seconds) - monotonic()
             if remaining <= 0:
                 return
             self.direction_wakeup.clear()
-            live_after = sum(1 for item in self.pending_direction_reviews if not item.future.done())
-            if live_after >= self.max_direction_batch_size or self.active_proposers_count() <= 0:
+            if (
+                sum(1 for item in self.pending_direction_reviews if not item.future.done())
+                >= self.max_direction_batch_size
+                or self.active_proposers_count() <= 0
+            ):
                 return
             with suppress(TimeoutError):
                 await asyncio.wait_for(self.direction_wakeup.wait(), timeout=remaining)

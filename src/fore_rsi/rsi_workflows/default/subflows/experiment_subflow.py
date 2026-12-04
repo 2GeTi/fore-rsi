@@ -16,14 +16,11 @@ import asyncio
 from collections import deque
 from collections.abc import Collection, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from stat import S_ISREG
 from time import monotonic
 from typing import TYPE_CHECKING, Literal
 
-import psutil
 from loguru import logger
 
 from fore_rsi.agent_runtimes import canonical_harness_name
@@ -57,119 +54,31 @@ from ..checkpoint import (
     InterruptedRunCheckpoint,
     QueuePriority,
 )
+from .experiment_tracking import (
+    DEFAULT_CHECK_INTERVAL_SECONDS,
+    MAX_CHECK_INTERVAL_SECONDS,
+    MIN_CHECK_INTERVAL_SECONDS,
+    MIN_OVERRUN_CHECK_SECONDS,
+    PID_POLL_INTERVAL_SECONDS,
+    PID_STALL_CHECK_INTERVAL_SECONDS,
+    RunningExperiment,
+    UnitWarmState,
+    derive_resource_units,
+    is_tracked_pid_running,
+    tracked_pid_create_time,
+)
 
 if TYPE_CHECKING:
     from fore_rsi.workflow_runtimes.task import TaskRevision, TaskSubmission
 
     from ..workflow import DefaultWorkflow
 
-DEFAULT_CHECK_INTERVAL_SECONDS = 60.0
-PID_STALL_CHECK_INTERVAL_SECONDS = 300.0
-PROCESS_TREE_STALL_SECONDS = 180.0
-ACTIVITY_SAMPLE_INTERVAL_SECONDS = 15.0
-MIN_OVERRUN_CHECK_SECONDS = 45.0
-MIN_CHECK_INTERVAL_SECONDS = 5.0
-MAX_CHECK_INTERVAL_SECONDS = 1800.0
-PID_POLL_INTERVAL_SECONDS = 2.0
 MAX_FAST_LANE_BYPASSES = 3
 WARM_REUSE_WINDOW_SECONDS = 900.0
 CONTINUOUS_PIPELINE_RESET_TOKENS = 180_000
 EXPERIMENTS_WORKGROUP_NAME = "experiments"
 
 type ExperimentTrackingState = Literal["running", "waiting_for_capacity"]
-
-
-@dataclass
-class UnitWarmState:
-    """Ephemeral warm lineage and cache/daemon state held on a physical resource unit."""
-
-    owner: ExperimenterAgent | None = None
-    last_item_id: str | None = None
-    lineage_ids: frozenset[str] = frozenset()
-    note: str = ""
-    updated_at: float = 0.0
-
-
-@dataclass
-class RunningExperiment:
-    """Live tracking record for one background experiment owned by a resident Experimenter."""
-
-    exploration_id: str
-    owner: ExperimenterAgent
-    started_at: float
-    next_check_at: float
-    check_interval_seconds: float = DEFAULT_CHECK_INTERVAL_SECONDS
-    note: str = ""
-    pid: int | None = None
-    pid_created_at: float | None = None
-    pid_exited: bool = False
-    # Units leased by this run until it settles.
-    units: tuple[str, ...] = ()
-    last_sampled_at: float = 0.0
-    last_activity_at: float = 0.0
-    last_activity_signature: tuple[object, ...] | None = None
-    stall_wake_count: int = 0
-    overrun_woken: bool = False
-    wake_reason: str | None = None
-
-    def refresh_pid(
-        self,
-        now: float,
-        *,
-        artifacts_dir: Path | None = None,
-        estimated_seconds: int | None = None,
-    ) -> None:
-        """Refresh PID exit, process-tree/artifact stall state, and estimate-overrun wakeups."""
-        if self.last_activity_at <= 0.0:
-            self.last_activity_at = self.started_at
-        if (
-            self.pid is not None
-            and not self.pid_exited
-            and not is_tracked_pid_running(self.pid, self.pid_created_at)
-        ):
-            self.pid_exited = True
-            self.wake_reason = "pid_exited"
-            self.next_check_at = min(self.next_check_at, now)
-            return
-
-        if (
-            estimated_seconds is not None
-            and not self.overrun_woken
-            and (now - self.started_at)
-            >= max(float(estimated_seconds) * 1.25, float(estimated_seconds) + MIN_OVERRUN_CHECK_SECONDS)
-        ):
-            self.overrun_woken = True
-            self.wake_reason = "overran_estimate"
-            self.next_check_at = min(self.next_check_at, now)
-
-        if self.pid is None or self.pid_exited:
-            return
-        if (now - self.last_sampled_at) < ACTIVITY_SAMPLE_INTERVAL_SECONDS:
-            return
-        self.last_sampled_at = now
-        sig = (
-            sample_process_tree_activity(self.pid, self.pid_created_at),
-            sample_directory_activity(artifacts_dir),
-        )
-        if self.last_activity_signature is None:
-            self.last_activity_signature = sig
-            self.last_activity_at = now
-            return
-        if sig != self.last_activity_signature:
-            self.last_activity_signature = sig
-            self.last_activity_at = now
-            if self.wake_reason == "stalled_process_tree":
-                self.wake_reason = None
-            return
-        stall_threshold = min(
-            MAX_CHECK_INTERVAL_SECONDS,
-            PROCESS_TREE_STALL_SECONDS * (2 ** min(3, self.stall_wake_count)),
-        )
-        if (now - self.last_activity_at) >= stall_threshold:
-            self.stall_wake_count += 1
-            self.last_activity_at = now
-            self.wake_reason = "stalled_process_tree"
-            self.next_check_at = min(self.next_check_at, now)
 
 
 class ExperimentSubflow:
@@ -1540,12 +1449,10 @@ class ExperimentSubflow:
         }
 
     def watchdog_snapshot(self) -> dict[str, object]:
-        """Return live running-experiment durations, resource leases, and queue depth for Watchdog audits."""
+        """Return read-only running-experiment durations, resource leases, and queue depth for Watchdog audits."""
         now = monotonic()
         running = []
         for item_id, run in self.running_experiments.items():
-            artifacts_dir, estimated_seconds = self.item_artifacts_and_estimate(item_id)
-            run.refresh_pid(now, artifacts_dir=artifacts_dir, estimated_seconds=estimated_seconds)
             item = self.exploration_pool.get(item_id)
             running.append({
                 "exploration_id": item_id,
@@ -2417,7 +2324,7 @@ class ExperimentSubflow:
     def describe_member_runs(
         self, member: ExperimenterAgent, *, exclude_id: str | None = None,
     ) -> list[dict[str, object]]:
-        """Build structured snapshots of `member`'s active background runs for prompts and `list_experiments`."""
+        """Build read-only snapshots of `member`'s active background runs for prompts and `list_experiments`."""
         now = monotonic()
         entries: list[dict[str, object]] = []
         for item_id, run in self.running_experiments.items():
@@ -2425,14 +2332,13 @@ class ExperimentSubflow:
                 continue
             item = self.exploration_pool.get(item_id)
             artifacts_dir = (self.exploration_pool.item_directory(item_id, item.name) / "artifacts").resolve()
-            run.refresh_pid(now, artifacts_dir=artifacts_dir, estimated_seconds=item.estimated_seconds)
             entries.append({
                 "exploration_id": item_id,
                 "name": item.name,
                 "estimated_seconds": item.estimated_seconds,
                 "elapsed_seconds": int(max(0.0, now - run.started_at)),
                 "pid": run.pid,
-                "pid_running": (not run.pid_exited) if run.pid is not None else None,
+                "pid_running": run.is_pid_alive(),
                 "wake_reason": run.wake_reason,
                 "seconds_until_check": int(max(0.0, run.next_check_at - now)),
                 "units": list(self.experiment_leases.get(item_id, run.units)),
@@ -2455,15 +2361,13 @@ class ExperimentSubflow:
         return entries
 
     def describe_peer_runs(self, member: ExperimenterAgent) -> list[dict[str, object]]:
-        """Build concise placement snapshots of peer Experimenters' active or launching runs."""
+        """Build read-only placement snapshots of peer Experimenters' active or launching runs."""
         now = monotonic()
         entries: list[dict[str, object]] = []
         for item_id, run in self.running_experiments.items():
             if run.owner is member:
                 continue
             item = self.exploration_pool.get(item_id)
-            artifacts_dir = (self.exploration_pool.item_directory(item_id, item.name) / "artifacts").resolve()
-            run.refresh_pid(now, artifacts_dir=artifacts_dir, estimated_seconds=item.estimated_seconds)
             entries.append({
                 "owner": run.owner.get_full_name(),
                 "exploration_id": item_id,
@@ -2976,91 +2880,3 @@ class ExperimentSubflow:
                             experimenter_name=persisted_member_name,
                         )
                     )
-
-
-def derive_resource_units(submission: "TaskSubmission") -> dict[str, str]:
-    """Return configured `experiment_resources.units`, or the default `'shared'` pool entry."""
-    return submission.constraints.resources.experiment_resources.units or {
-        "shared": "Use the task's undivided measurement budget exclusively within its stated limits."
-    }
-
-
-def tracked_pid_create_time(pid: int) -> float | None:
-    """Return `psutil.Process(pid).create_time()` when readable, or `None` if exited or restricted."""
-    if pid <= 0:
-        return None
-    try:
-        return psutil.Process(pid).create_time()
-    except (psutil.Error, OSError):
-        return None
-
-
-def is_tracked_pid_running(pid: int, created_at: float | None) -> bool:
-    """Return True when local `pid` exists, matches `created_at`, and has not exited into zombie state."""
-    if pid <= 0:
-        return False
-    try:
-        proc = psutil.Process(pid)
-        if created_at is not None and abs(proc.create_time() - created_at) > 1.0:
-            return False
-        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
-    except (psutil.NoSuchProcess, psutil.ZombieProcess):
-        return False
-    except psutil.AccessDenied:
-        return created_at is None and psutil.pid_exists(pid)
-    except (psutil.Error, OSError):
-        return False
-
-
-def sample_process_tree_activity(
-    pid: int, created_at: float | None,
-) -> tuple[float, tuple[tuple[int, float], ...]] | None:
-    """Sample cumulative CPU seconds and live child identities across `pid`'s local process tree."""
-    if pid <= 0:
-        return None
-    try:
-        root = psutil.Process(pid)
-        if created_at is not None and abs(root.create_time() - created_at) > 1.0:
-            return None
-        processes = [root, *root.children(recursive=True)]
-    except (psutil.Error, OSError):
-        return None
-
-    total_cpu = 0.0
-    child_identities: list[tuple[int, float]] = []
-    for index, proc in enumerate(processes):
-        try:
-            times = proc.cpu_times()
-            total_cpu += float(times.user + times.system)
-            total_cpu += float(
-                getattr(times, "children_user", 0.0) + getattr(times, "children_system", 0.0)
-            )
-            if index > 0:
-                child_identities.append((proc.pid, round(proc.create_time(), 1)))
-        except (psutil.Error, OSError):
-            continue
-    child_identities.sort()
-    return (round(total_cpu, 2), tuple(child_identities))
-
-
-def sample_directory_activity(directory: Path | None) -> tuple[int, int, int]:
-    """Return `(file_count, latest_mtime_ns, total_bytes)` across regular files under `directory`."""
-    if directory is None or not directory.is_dir():
-        return (0, 0, 0)
-    count = 0
-    latest_mtime_ns = 0
-    total_bytes = 0
-    try:
-        for candidate in directory.rglob("*"):
-            try:
-                st = candidate.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if not S_ISREG(st.st_mode):
-                continue
-            count += 1
-            latest_mtime_ns = max(latest_mtime_ns, st.st_mtime_ns)
-            total_bytes += st.st_size
-    except OSError:
-        return (count, latest_mtime_ns, total_bytes)
-    return (count, latest_mtime_ns, total_bytes)

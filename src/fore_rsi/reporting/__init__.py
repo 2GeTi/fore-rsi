@@ -16,19 +16,9 @@ if TYPE_CHECKING:
 
 # The built-in workflow registers the unedited starting configuration as exploration `#0`.
 BASELINE_ID = "0"
-ACTIVE_EXPLORATION_STATUSES: frozenset[str] = frozenset(
-    {
-        "pending_confirmation",
-        "approved",
-        "exploring",
-        "queued_for_experiment",
-        "experimenting",
-    }
-)
 type ComparisonKey = tuple[str, str, str, str]
 
 __all__ = [
-    "ACTIVE_EXPLORATION_STATUSES",
     "BASELINE_ID",
     "ComparisonKey",
     "MeasuredBaseline",
