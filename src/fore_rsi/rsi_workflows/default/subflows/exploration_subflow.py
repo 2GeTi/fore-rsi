@@ -489,7 +489,11 @@ class ExplorationSubflow:
     # ------------------------------------------------------------------
 
     async def explore_new_round(
-        self, group: Workgroup, assignment: NewExplorationRound,
+        self,
+        group: Workgroup,
+        assignment: NewExplorationRound,
+        *,
+        allow_context_reset: bool = True,
     ) -> ExplorationStepResult:
         """Run direction selection and implementation for one `Workgroup` round."""
         self.record_group_stage(
@@ -501,7 +505,7 @@ class ExplorationSubflow:
         )
         if not await self.ensure_group_members(group):
             return "task_stopped"
-        if assignment.initial_feedback is None:
+        if allow_context_reset and assignment.initial_feedback is None:
             await asyncio.gather(
                 group.member(ExplorerAgent).reset_conversation_if_bloated(),
                 group.member(CheckerAgent).reset_conversation_if_bloated(),
@@ -525,6 +529,7 @@ class ExplorationSubflow:
                     required_parent_exploration_id=cp.required_parent_exploration_id,
                     initial_feedback=cp.direction_feedback,
                 ),
+                allow_context_reset=False,
             )
         if not await self.ensure_group_members(group):
             return "task_stopped"

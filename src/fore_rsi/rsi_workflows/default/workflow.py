@@ -965,7 +965,7 @@ class DefaultWorkflow(BaseWorkflow):
         self.report_requested.set()
 
     async def ensure_fresh_report(self) -> Path:
-        """Flush `<session>/report.md` if dirty, coalescing with any in-flight refresh."""
+        """Flush `<session>/report.md` and `explorations/frontier_brief.md` if dirty, coalescing in-flight refreshes."""
         if (
             self.task.current_task is not None
             and not self.exploration_pool.is_empty()
@@ -985,8 +985,10 @@ class DefaultWorkflow(BaseWorkflow):
         """Coalesce `ExplorationPool` update signals and refresh `report.md` in the background."""
         while True:
             self.report_requested.clear()
-            await self.publish_task_report(min_seq=max(1, self.report_dirty_seq))
-            if self.report_flushed_seq >= self.report_dirty_seq:
+            ok = await self.publish_task_report(min_seq=max(1, self.report_dirty_seq))
+            if (not ok and not self.report_requested.is_set()) or (
+                self.report_flushed_seq >= self.report_dirty_seq
+            ):
                 await self.report_requested.wait()
 
     async def publish_task_report(
@@ -994,15 +996,16 @@ class DefaultWorkflow(BaseWorkflow):
         *,
         outcome: str | None = None,
         min_seq: int | None = None,
-    ) -> None:
-        """Render `<session>/report.md`, `runtime/usage.json`, and progress charts on a worker thread.
+    ) -> bool:
+        """Render `<session>/report.md`, `explorations/frontier_brief.md`, `runtime/usage.json`, and charts.
 
         Called by `publish_task_reports` on pool updates, `ensure_fresh_report` before agent turns,
         and `run` for the final outcome. `min_seq` singleflight-coalesces concurrent callers so
         parallel agent turns await one in-flight render instead of re-rendering charts back-to-back.
+        Returns `True` when the requested snapshot is fresh on disk, or `False` on caught I/O errors.
         """
         if self.storage_abandoned:
-            return
+            return True
         revision = self.task.current_task
         assert revision is not None
 
@@ -1028,7 +1031,7 @@ class DefaultWorkflow(BaseWorkflow):
                 and self.overview_report_path.is_file()
                 and self.frontier_brief_path.is_file()
             ):
-                return
+                return True
             captured_seq = max(1, self.report_dirty_seq)
             publication = asyncio.create_task(asyncio.to_thread(render_snapshot))
             # Invariant: Wait for any in-flight staged file replacement to finish before propagating cancellation.
@@ -1039,6 +1042,8 @@ class DefaultWorkflow(BaseWorkflow):
                 raise
             except (OSError, sqlite3.Error, RuntimeError, ValueError, ArithmeticError):
                 logger.exception("Could not refresh {}", self.overview_report_path)
+                return False
             else:
                 self.report_flushed_seq = max(self.report_flushed_seq, captured_seq)
                 self.on_usage_updated(usage_snapshot)
+                return True

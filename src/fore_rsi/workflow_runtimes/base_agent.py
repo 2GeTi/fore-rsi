@@ -704,6 +704,19 @@ class BaseAgent:
             self.agent_runtime.harness_name,
         )
 
+    async def reset_conversation(self) -> bool:
+        """Archive and reset this member's native conversation at a clean unit-of-work boundary."""
+        if (
+            self.state in (AgentState.RETIRED, AgentState.FAILED)
+            or self.agent_runtime.is_entry_pane
+            or self.agent_runtime.closed
+        ):
+            return False
+        reset = await self.agent_runtime.reset_conversation()
+        if reset:
+            self.base_workflow.publish_agent_states()
+        return reset
+
     async def reset_conversation_if_bloated(
         self,
         *,
@@ -711,9 +724,9 @@ class BaseAgent:
     ) -> bool:
         """Archive and reset this member's native conversation at a clean boundary when bloated.
 
-        Called between completed exploration rounds, drained experiment waves, and scheduled
-        Watchdog reviews so stale multi-hundred-thousand-token transcripts do not accumulate
-        across independent units of work while preserving `self.inbox` and cumulative usage.
+        Called between completed exploration rounds and drained experiment waves so stale
+        multi-hundred-thousand-token transcripts do not accumulate across independent units of work
+        while preserving `self.inbox` and cumulative session usage.
         """
         if (
             self.state in (AgentState.RETIRED, AgentState.FAILED)
@@ -724,14 +737,13 @@ class BaseAgent:
         prompt_tokens = self.latest_prompt_tokens()
         if prompt_tokens < max_prompt_tokens:
             return False
-        reset = await self.agent_runtime.reset_conversation()
+        reset = await self.reset_conversation()
         if reset:
             logger.info(
                 "{} reset native conversation at clean boundary (prior prompt={} tokens)",
                 self.get_full_name(),
                 prompt_tokens,
             )
-            self.base_workflow.publish_agent_states()
         return reset
 
     async def park_in_place(self) -> None:

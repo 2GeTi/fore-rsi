@@ -96,14 +96,14 @@
 ### {{ '知识' if is_zh else 'Knowledge' }}
 
 {% for entry in knowledge_entries -%}
-- {{ report_link(entry.title, entry.url) }} ({{ markdown_cell(entry.category_title) }})
+- {{ report_link(entry.title, entry.url) }} ({{ markdown_cell(entry.category_title) }}){{ '：' if is_zh else ': ' }}{{ entry.summary }}
 {% endfor -%}
 {% endif -%}
 {% if meta_knowledge_entries %}
 ### {{ '元知识' if is_zh else 'Meta-knowledge' }}
 
 {% for entry in meta_knowledge_entries -%}
-- {{ report_link(entry.title, entry.url) }} ({{ markdown_cell(entry.category_title) }})
+- {{ report_link(entry.title, entry.url) }} ({{ markdown_cell(entry.category_title) }}){{ '：' if is_zh else ': ' }}{{ entry.summary }}
 {% endfor -%}
 {% endif -%}
 {% endif -%}

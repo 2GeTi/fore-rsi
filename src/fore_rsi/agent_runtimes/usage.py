@@ -584,36 +584,14 @@ def latest_member_prompt_tokens(
     stem = encode_member_stem(workgroup_name, agent_name)
 
     if short == "pi":
-        pi_entry = harnesses_root / "pi" / stem
-        transcript: Path | None = None
-        fork_file = pi_entry / "fork.json"
-        if fork_file.is_file():
-            with suppress(OSError, ValueError):
-                fork_meta = json.loads(fork_file.read_text(encoding="utf-8"))
-                if (
-                    isinstance(fork_meta, dict)
-                    and isinstance(rec_name := fork_meta.get("record_file"), str)
-                    and rec_name
-                    and (candidate := pi_entry / rec_name).is_file()
-                ):
-                    transcript = candidate
-        if transcript is None and (default_session := pi_entry / "session.jsonl").is_file():
-            transcript = default_session
+        transcript = resolve_active_pi_transcript(harnesses_root / "pi" / stem)
         if transcript is None:
             return 0
         latest = 0
         for record in iter_jsonl_dicts(transcript):
             msg = record.get("message")
-            if (
-                isinstance(msg, dict)
-                and msg.get("role") == "assistant"
-                and isinstance(usage := msg.get("usage"), dict)
-            ):
-                latest = (
-                    int_field(usage, "input")
-                    + int_field(usage, "cacheRead")
-                    + int_field(usage, "cacheWrite")
-                )
+            if isinstance(msg, dict) and msg.get("role") == "assistant" and isinstance(usage := msg.get("usage"), dict):
+                latest = int_field(usage, "input") + int_field(usage, "cacheRead") + int_field(usage, "cacheWrite")
         return max(0, latest)
 
     if short == "claude":
@@ -1660,6 +1638,23 @@ def sum_experiment_compute(
         wall_seconds = max(wall_seconds, saved.experiment_seconds)
         unit_seconds = max(unit_seconds, saved.experiment_unit_seconds)
     return (wall_seconds, unit_seconds)
+
+
+def resolve_active_pi_transcript(member_dir: Path) -> Path | None:
+    """Return the currently bound Pi `.jsonl` transcript, ignoring `archive-*.jsonl` rotations."""
+    if not member_dir.is_dir():
+        return None
+    fork_file = member_dir / "fork.json"
+    if fork_file.is_file():
+        with suppress(OSError, ValueError):
+            fork_meta = json.loads(fork_file.read_text(encoding="utf-8"))
+            if isinstance(fork_meta, dict) and isinstance(rec_name := fork_meta.get("record_file"), str) and rec_name:
+                candidate = member_dir / rec_name
+                if candidate.is_file():
+                    return candidate
+        return None
+    session_file = member_dir / "session.jsonl"
+    return session_file if session_file.is_file() else None
 
 
 def resolve_pi_transcripts(

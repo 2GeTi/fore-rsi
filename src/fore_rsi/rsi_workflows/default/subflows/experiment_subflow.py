@@ -340,12 +340,14 @@ class ExperimentSubflow:
             )
             started_any = False
             quota_exhausted: list[AgentQuotaExhaustedError] = []
+            cancelled_error: asyncio.CancelledError | None = None
             fatal_error: BaseException | None = None
             for outcome in outcomes:
-                if isinstance(outcome, BaseException):
-                    if not isinstance(outcome, asyncio.CancelledError) and (
-                        q_errs := extract_quota_errors(outcome)
-                    ):
+                if isinstance(outcome, asyncio.CancelledError):
+                    if cancelled_error is None:
+                        cancelled_error = outcome
+                elif isinstance(outcome, BaseException):
+                    if q_errs := extract_quota_errors(outcome):
                         quota_exhausted.extend(q_errs)
                     elif fatal_error is None:
                         fatal_error = outcome
@@ -354,6 +356,8 @@ class ExperimentSubflow:
                     started_any = True
             if started_any:
                 self.workflow.save_checkpoint()
+            if cancelled_error is not None:
+                raise cancelled_error
             if fatal_error is not None:
                 raise fatal_error
             if quota_exhausted:
