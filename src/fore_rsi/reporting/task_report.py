@@ -45,6 +45,7 @@ from . import (
     Observation,
     comparable_groups,
     comparison_baseline,
+    compute_ancestors_map,
     format_improvement_percent,
     group_measurements,
     improvement_percent,
@@ -605,11 +606,14 @@ def render_synthesis_reference_lines(
     multi-parent attempts (including `retired` syntheses with zero net gain) so agents neither
     overlook clean combinations nor repeat an already-tested parent set.
     """
+    ancestors_by_id = compute_ancestors_map(resolved_items)
     mature_ancestors: set[str] = set()
     for item in mature_items:
-        for pid in item.parent_exploration_ids:
-            if pid != BASELINE_ID:
-                mature_ancestors.add(pid)
+        if item.exploration_id is None:
+            continue
+        for aid in ancestors_by_id.get(item.exploration_id, ()):
+            if aid != BASELINE_ID:
+                mature_ancestors.add(aid)
 
     unmerged_leaves = [
         item
@@ -621,7 +625,9 @@ def render_synthesis_reference_lines(
     synthesis_attempts = [
         item
         for item in resolved_items
-        if item.exploration_id is not None and len(item.parent_exploration_ids) >= 2
+        if item.exploration_id is not None
+        and item.status != "rejected"
+        and len(item.parent_exploration_ids) >= 2
     ]
     if len(unmerged_leaves) < 2 and not synthesis_attempts:
         return []

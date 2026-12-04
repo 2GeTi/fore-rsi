@@ -647,7 +647,7 @@ class ExplorationSubflow:
                 self.record_group_stage(
                     group,
                     "select_direction",
-                    suggested_direction=pending_suggestion,
+                    suggested_direction=assignment.suggested_direction,
                     required_parent_exploration_id=assignment.required_parent_exploration_id,
                     direction_feedback=feedback,
                 )
@@ -674,7 +674,7 @@ class ExplorationSubflow:
                             group,
                             "review_direction",
                             item_id=submitted_id,
-                            suggested_direction=pending_suggestion,
+                            suggested_direction=assignment.suggested_direction,
                             required_parent_exploration_id=assignment.required_parent_exploration_id,
                         )
                     if self.workflow.checker_pool is not None:
@@ -687,7 +687,7 @@ class ExplorationSubflow:
                                 group,
                                 "review_direction",
                                 item_id=exploration_item_id,
-                                suggested_direction=pending_suggestion,
+                                suggested_direction=assignment.suggested_direction,
                                 required_parent_exploration_id=assignment.required_parent_exploration_id,
                             )
                         else:
@@ -753,7 +753,7 @@ class ExplorationSubflow:
                     group,
                     "review_direction",
                     item_id=explorer.current_exploration_item_id,
-                    suggested_direction=pending_suggestion,
+                    suggested_direction=assignment.suggested_direction,
                     required_parent_exploration_id=assignment.required_parent_exploration_id,
                 )
             raise

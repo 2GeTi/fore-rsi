@@ -4666,6 +4666,7 @@ def build_e2e_workflow_class() -> type:
                         kb_assets_dir / "fused_qkv_rope.cu",
                         "__global__ void fused_qkv_rope_kernel() {}\n",
                     )
+                    (kb_assets_dir / "lut.bin").write_bytes(b"\x00\x01\x02\x03")
                     write_private_text(
                         kb_assets_dir / "tools" / "bench_qkv.py",
                         "def run_qkv_bench() -> bool:\n    return True\n",
@@ -4684,6 +4685,7 @@ def build_e2e_workflow_class() -> type:
                     recorded_kb_json = json.loads(recorded_kb.content[0].text)
                     if recorded_kb_json.get("asset_files") != [
                         "fused_qkv_rope.cu",
+                        "lut.bin",
                         "tools/bench_qkv.py",
                     ]:
                         raise AssertionError(
@@ -4739,7 +4741,7 @@ def build_e2e_workflow_class() -> type:
                             p.relative_to(resolved_kb_assets).as_posix()
                             for p in validated_tree["knowledge"][0].list_asset_files()
                         )
-                        != ("fused_qkv_rope.cu", "tools/bench_qkv.py")
+                        != ("fused_qkv_rope.cu", "lut.bin", "tools/bench_qkv.py")
                     ):
                         raise AssertionError(f"Unexpected validated session knowledge tree: {validated_tree}")
                     orphan_assets_dir = (
@@ -6852,8 +6854,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 for entry in (*app.knowledge_entries, *app.meta_knowledge_entries)
             )
             or "apply_rope_in_registers" not in kb_text
-            or "+2 files" not in kb_text
+            or "+3 files" not in kb_text
             or "fused_qkv_rope_kernel" not in kb_text
+            or "bytes binary file" not in kb_text
             or "run_qkv_bench" not in kb_text
             or "原理与判断" not in kb_text
         ):

@@ -2097,7 +2097,11 @@ class ProgressDetails(Vertical):
         return rendered
 
     async def cache_markdown_file(
-        self, path: Path, root: Path | None,
+        self,
+        path: Path,
+        root: Path | None,
+        *,
+        allow_binary: bool = False,
     ) -> tuple[bool, str]:
         """Update `self.file_cache[path]` when `(mtime_ns, size)` changes, returning `(changed, error)`."""
         try:
@@ -2112,7 +2116,18 @@ class ProgressDetails(Vertical):
             return (False, "")
 
         try:
-            text = await asyncio.to_thread(read_document, path, root)
+            if allow_binary:
+                text, is_binary = await asyncio.to_thread(
+                    read_companion_preview, path, root
+                )
+                if is_binary:
+                    rendered_md: Markdown | None = CleanMarkdown(
+                        f"*({stat.st_size:,} bytes binary file)*"
+                    )
+                    self.file_cache[path] = (signature[0], signature[1], "", rendered_md)
+                    return (True, "")
+            else:
+                text = await asyncio.to_thread(read_document, path, root)
             stripped = text.strip()
             if not stripped:
                 rendered_md = None
@@ -2194,17 +2209,19 @@ class ProgressDetails(Vertical):
 
     async def refresh_expanded_knowledge_files(self) -> None:
         """Load and cache any expanded session knowledge Markdown and companion files when changed."""
-        kb = self.app.knowledge_base
         all_entries = (*self.app.knowledge_entries, *self.app.meta_knowledge_entries)
         updated = False
         for entry in all_entries:
             entry_key = f"{entry.kind}/{entry.relative_path}"
             if entry_key not in self.expanded_knowledge_keys:
                 continue
-            changed, _ = await self.cache_markdown_file(entry.path, kb.directory)
+            entry_root = entry.path.parent.parent.resolve()
+            changed, _ = await self.cache_markdown_file(entry.path, entry_root)
             updated = updated or changed
             for asset in entry.list_asset_files():
-                asset_changed, _ = await self.cache_markdown_file(asset, kb.directory)
+                asset_changed, _ = await self.cache_markdown_file(
+                    asset, entry_root, allow_binary=True
+                )
                 updated = updated or asset_changed
         if updated and self.tab == "knowledge-tab":
             self.show_selection()
@@ -2532,8 +2549,35 @@ def format_overview_number(value: float) -> str:
 
 def read_document(path: Path, report_directory: Path | None) -> str:
     """Read UTF-8 text from `path`, enforcing symlink-free containment when `report_directory` is set."""
-    if report_directory is not None and (
-        path.resolve(strict=True) != path or not path.is_relative_to(report_directory)
+    resolved_root = report_directory.resolve() if report_directory is not None else None
+    if resolved_root is not None and (
+        path.resolve(strict=True) != path or not path.is_relative_to(resolved_root)
     ):
         raise PermissionError("Report is no longer at its published location.")
     return path.read_text(encoding="utf-8")
+
+
+def read_companion_preview(
+    path: Path, root_directory: Path | None, *, max_bytes: int = 65_536
+) -> tuple[str, bool]:
+    """Read a bounded preview of companion asset `path`, returning `(text, is_binary)`."""
+    resolved_root = root_directory.resolve() if root_directory is not None else None
+    if resolved_root is not None and (
+        path.resolve(strict=True) != path or not path.is_relative_to(resolved_root)
+    ):
+        raise PermissionError("Companion file is outside its published knowledge directory.")
+    with path.open("rb") as handle:
+        sample = handle.read(max_bytes + 1)
+    if b"\x00" in sample:
+        return ("", True)
+    truncated = len(sample) > max_bytes
+    chunk = sample[:max_bytes]
+    try:
+        decoded = (
+            chunk.decode("utf-8", errors="ignore") + "\n… (truncated preview)"
+            if truncated
+            else chunk.decode("utf-8")
+        )
+    except UnicodeDecodeError:
+        return ("", True)
+    return (decoded, False)
