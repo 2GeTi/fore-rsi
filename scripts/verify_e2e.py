@@ -3309,6 +3309,160 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
         ):
             raise AssertionError(f"Unexpected `explorations/frontier_brief.md` content:\n{brief_text}\n---\n{zh_brief}")
 
+        # Verify `write_frontier_brief` preserves ALL `mature` nodes (>16), ranks multi-condition
+        # balanced Pareto compromises ahead of regressed single-condition spikes, and renders 1-hop
+        # upward (`parents`) + downward (`children` / `leaf`) lineage relationships.
+        pareto_sess = sess / "pareto_brief_check"
+        pareto_pool = ExplorationPool(pareto_sess)
+        pareto_pool.add(
+            ExplorationItem(
+                exploration_id="0",
+                name="Baseline",
+                description="Root",
+                status="mature",
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="c1",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=100.0,
+                        evidence="e",
+                    ),
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=1000.0,
+                        evidence="e",
+                    ),
+                ],
+            ),
+            task_revision_number=1,
+        )
+        for idx in range(1, 21):
+            c1_val = 130.0 if idx == 1 else (126.0 + (idx % 3))
+            c16_val = 900.0 if idx == 1 else 850.0
+            pareto_pool.add(
+                ExplorationItem(
+                    exploration_id=str(idx),
+                    name=f"C1 Spike {idx}",
+                    description="Single-condition spike with C16 regression",
+                    status="mature",
+                    parent_exploration_ids=["0"],
+                    measurements=[
+                        ExperimentMetricResult(
+                            condition="c1",
+                            metric="throughput",
+                            unit="tok/s",
+                            direction="higher",
+                            status="valid",
+                            value=c1_val,
+                            evidence="e",
+                        ),
+                        ExperimentMetricResult(
+                            condition="c16",
+                            metric="throughput",
+                            unit="tok/s",
+                            direction="higher",
+                            status="valid",
+                            value=c16_val,
+                            evidence="e",
+                        ),
+                    ],
+                ),
+                task_revision_number=1,
+            )
+        pareto_pool.add(
+            ExplorationItem(
+                exploration_id="21",
+                name="Balanced Dual Coalesce",
+                description="Improves both C1 and C16 by +25% with zero regression",
+                status="mature",
+                parent_exploration_ids=["1"],
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="c1",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=125.0,
+                        evidence="e",
+                    ),
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=1250.0,
+                        evidence="e",
+                    ),
+                ],
+            ),
+            task_revision_number=1,
+        )
+        pareto_pool.add(
+            ExplorationItem(
+                exploration_id="22",
+                name="In-Flight Child",
+                description="Active probe on #21",
+                status="experimenting",
+                parent_exploration_ids=["21"],
+            ),
+            task_revision_number=1,
+        )
+        pareto_pool.add(
+            ExplorationItem(
+                exploration_id="23",
+                name="Retired Child",
+                description="Retired attempt on #21",
+                status="retired",
+                parent_exploration_ids=["21"],
+            ),
+            task_revision_number=1,
+        )
+        pareto_pool.add(
+            ExplorationItem(
+                exploration_id="24",
+                name="Rejected Direction",
+                description="Rejected direction on #3",
+                status="rejected",
+                parent_exploration_ids=["3"],
+            ),
+            task_revision_number=1,
+        )
+        en_pareto_brief = write_frontier_brief(
+            pareto_pool, "Optimize C1 and C16 throughput"
+        ).read_text(encoding="utf-8")
+        zh_pareto_brief = write_frontier_brief(
+            pareto_pool, "同时优化 C1 与 C16 吞吐"
+        ).read_text(encoding="utf-8")
+        if (
+            "## Mature Nodes (22 total)" not in en_pareto_brief
+            or any(f"`#{i}`" not in en_pareto_brief for i in range(22))
+            or en_pareto_brief.index("`#21` Balanced Dual Coalesce")
+            > en_pareto_brief.index("`#1` C1 Spike 1")
+            or "`#1` C1 Spike 1 (parents: #0; children: #21) [Pareto]" not in en_pareto_brief
+            or "`#21` Balanced Dual Coalesce (parents: #1; children: #22[active] (+1 retired)) [Pareto]"
+            not in en_pareto_brief
+            or "`#2` C1 Spike 2 (parents: #0; children: leaf)" not in en_pareto_brief
+            or "`#3` C1 Spike 3 (parents: #0; children: leaf (+1 rejected))" not in en_pareto_brief
+            or "2/2 metrics, avg +25%, min +25%" not in en_pareto_brief
+            or "## 成熟节点（全量 22 个）" not in zh_pareto_brief
+            or "（父节点: #1；子节点: #22[在途] (+1 未采纳)） [Pareto]" not in zh_pareto_brief
+            or "（父节点: #0；子节点: 叶节点 (+1 已驳回)）" not in zh_pareto_brief
+            or "（父节点: #0；子节点: 叶节点）" not in zh_pareto_brief
+        ):
+            raise AssertionError(
+                f"Expected full mature visibility, balanced Pareto priority, and 1-hop parent/child links:\n"
+                f"{en_pareto_brief}\n---\n{zh_pareto_brief}"
+            )
+
         # Verify chart PNG LRU cache hits without corrupting dimensions.
         items = pool_a.list()
         base_idx, grouped = group_measurements(items)
