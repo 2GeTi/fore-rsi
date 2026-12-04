@@ -26,7 +26,8 @@ from fore_rsi.agent_runtimes.usage import (
 )
 from fore_rsi.config import WorkflowConfig
 from fore_rsi.reporting import BASELINE_ID
-from fore_rsi.reporting.task_report import FRONTIER_BRIEF_FILENAME, write_task_report
+from fore_rsi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
+from fore_rsi.reporting.task_report import write_task_report
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.prompt_renderer import render_prompt_from_dirs
 from fore_rsi.utils.terminal import run_terminal

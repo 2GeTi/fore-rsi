@@ -16,7 +16,35 @@ if TYPE_CHECKING:
 
 # The built-in workflow registers the unedited starting configuration as exploration `#0`.
 BASELINE_ID = "0"
+ACTIVE_EXPLORATION_STATUSES: frozenset[str] = frozenset(
+    {
+        "pending_confirmation",
+        "approved",
+        "exploring",
+        "queued_for_experiment",
+        "experimenting",
+    }
+)
 type ComparisonKey = tuple[str, str, str, str]
+
+__all__ = [
+    "ACTIVE_EXPLORATION_STATUSES",
+    "BASELINE_ID",
+    "ComparisonKey",
+    "MeasuredBaseline",
+    "Observation",
+    "compact_report_cell",
+    "comparable_groups",
+    "comparison_baseline",
+    "comparison_key",
+    "compute_ancestors_map",
+    "format_improvement_percent",
+    "format_multiplier",
+    "group_measurements",
+    "improvement_percent",
+    "relative_improvement_percent",
+    "speedup_multiplier",
+]
 
 
 @dataclass(frozen=True)
@@ -231,3 +259,17 @@ def comparable_groups(
 def comparison_key(result: ExperimentMetricResult) -> ComparisonKey:
     """Return `(condition, metric, unit, direction)` identifying comparable measurements."""
     return result.condition, result.metric, result.unit, result.direction
+
+
+def compact_report_cell(text: str, *, max_chars: int = 220) -> str:
+    """Collapse whitespace and cap overview cells or brief lines cleanly at `max_chars`."""
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= max_chars:
+        return collapsed
+    cut = collapsed[: max(1, max_chars - 1)].rstrip()
+    for sep in ("；", "。", "，", "; ", ". ", ", ", " "):
+        idx = cut.rfind(sep)
+        if idx >= max_chars * 2 // 3:
+            cut = cut[: idx + (1 if sep in {"；", "。"} else 0)].rstrip(" ,;，；")
+            break
+    return f"{cut}…"
