@@ -18,13 +18,14 @@ from urllib.parse import quote
 
 from loguru import logger
 
+from fore_rsi.agent_runtimes.ephemeral import EphemeralSubagentResult
 from fore_rsi.agent_runtimes.pane_activation import get_pane_activation_manager
 from fore_rsi.agent_runtimes.tool_mcp import (
     AgentTool,
     ToolMcpHost,
     create_tool_mcp,
 )
-from fore_rsi.config import AgentConfig, WorkflowConfig
+from fore_rsi.config import AgentConfig, ReasoningEffort, WorkflowConfig
 from fore_rsi.utils.terminal import (
     PaneLocation,
     call_terminal_rpc,
@@ -67,6 +68,7 @@ class AgentRuntime(ABC):
 
     harness_name: ClassVar[str]
     supports_conversation_reset: ClassVar[bool] = True
+    supports_ephemeral_subagent: ClassVar[bool] = False
     TERMINAL_READY_TIMEOUT_MS: ClassVar[int] = 90_000
 
     def __init__(
@@ -1155,6 +1157,22 @@ class AgentRuntime(ABC):
         finally:
             get_pane_activation_manager(self.terminal_session_name).release_turn_permit(self)
             self.pane_id = self.terminal_id = None
+
+    @classmethod
+    async def run_ephemeral_subagent(
+        cls,
+        executable: Path,
+        *,
+        prompt: str,
+        cwd: Path,
+        model: str | None = None,
+        effort: ReasoningEffort | None = None,
+        read_only: bool = False,
+    ) -> EphemeralSubagentResult:
+        """Execute a one-shot headless non-interactive subagent turn without persisting sessions."""
+        raise NotImplementedError(
+            f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."
+        )
 
 
 def tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> bool:

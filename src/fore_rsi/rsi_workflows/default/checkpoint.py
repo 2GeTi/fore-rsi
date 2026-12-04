@@ -147,6 +147,13 @@ def load_checkpoint(
     checkpoint.explorer_fork_snapshot = None
     checkpoint.experimenter_fork_snapshot = None
 
+    migrated_legacy_checkers: list[str] = []
+    for group in checkpoint.exploration_groups:
+        if group.checker_name:
+            if group.checker_name not in migrated_legacy_checkers:
+                migrated_legacy_checkers.append(group.checker_name)
+            group.checker_name = None
+
     harnesses_root = (
         session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.HARNESSES_DIR_NAME
     )
@@ -156,9 +163,12 @@ def load_checkpoint(
             if subdir.is_dir():
                 discovered_members |= scan_harness_members(subdir)
 
+    legacy_disk_checkers: list[str] = []
     for workgroup_name, agent_name in sorted(discovered_members):
         if match := re.fullmatch(r"workgroup-(\d+)", workgroup_name):
             checkpoint.workgroup_sequence = max(checkpoint.workgroup_sequence, int(match[1]))
+            if agent_name.startswith("checker-") and agent_name not in legacy_disk_checkers:
+                legacy_disk_checkers.append(agent_name)
         if agent_name == "coordinator":
             checkpoint.agent_name_counters["coordinator"] = max(
                 checkpoint.agent_name_counters.get("coordinator", 0), 1
@@ -190,6 +200,18 @@ def load_checkpoint(
             and agent_name not in checkpoint.checker_pool_agents
         ):
             checkpoint.checker_pool_agents.append(agent_name)
+
+    for legacy_name in migrated_legacy_checkers:
+        if legacy_name not in checkpoint.checker_pool_agents:
+            checkpoint.checker_pool_agents.append(legacy_name)
+    if not checkpoint.checker_pool_agents and legacy_disk_checkers:
+        legacy_disk_checkers.sort(
+            key=lambda name: (
+                int(m[1]) if (m := re.fullmatch(r"checker-(\d+)", name)) else 10**9,
+                name,
+            )
+        )
+        checkpoint.checker_pool_agents.extend(legacy_disk_checkers)
 
     if checkpoint.watchdog is not None:
         wg_name, wd_name, saved_num = checkpoint.watchdog

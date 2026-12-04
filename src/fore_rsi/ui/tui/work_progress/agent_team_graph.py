@@ -1106,7 +1106,8 @@ def build_agent_team_snapshot(
                             unit_bucket.append(str(u))
 
     queued_ids: list[str] = []
-    checker_items: dict[str, tuple[int, int | str, str]] = {}
+    checker_pending_items: dict[str, tuple[tuple[int, int | str], str]] = {}
+    checker_active_items: dict[str, tuple[tuple[int, int | str], str]] = {}
     for item in items:
         eid = item.exploration_id
         if eid is None:
@@ -1121,12 +1122,15 @@ def build_agent_team_snapshot(
             if item.workgroup_name and group_meta.get(item.workgroup_name, (None, None))[1] is None:
                 group_meta[item.workgroup_name] = ("await_experiment", eid)
         elif item.checker_name and item.status in ("pending_confirmation", "approved", "exploring"):
-            priority = 1 if item.status == "pending_confirmation" else 0
-            sort_key = (0, int(eid)) if eid.isdecimal() else (1, eid)
-            rank = (priority, sort_key, eid)
-            prior = checker_items.get(item.checker_name)
-            if prior is None or (prior[0], prior[1]) < (rank[0], rank[1]):
-                checker_items[item.checker_name] = rank
+            recency_key: tuple[int, int | str] = (1, int(eid)) if eid.isdecimal() else (0, eid)
+            target_map = (
+                checker_pending_items
+                if item.status == "pending_confirmation"
+                else checker_active_items
+            )
+            prior = target_map.get(item.checker_name)
+            if prior is None or recency_key > prior[0]:
+                target_map[item.checker_name] = (recency_key, eid)
 
     def resolve_exp_leases(agent_name: str) -> tuple[str | None, tuple[str, ...], tuple[str, ...], bool]:
         ids = tuple(
@@ -1161,14 +1165,17 @@ def build_agent_team_snapshot(
         if role == "Experimenter":
             item_id = exp_item_id
         elif role == "Checker" and wg == "checkers":
-            ck_match = checker_items.get(ag)
-            item_id = (
-                ck_match[2]
-                if ck_match is not None
-                and state in ("running", "queued")
-                and step_name != "check_reference_adoption"
-                else None
-            )
+            live_item_id = str(raw["item_id"]) if raw.get("item_id") is not None else None
+            if state not in ("running", "queued") or step_name == "check_reference_adoption":
+                item_id = None
+            elif live_item_id is not None:
+                item_id = live_item_id
+            elif step_name in ("check_exploration", "check_progress", "check_finish"):
+                ck_match = checker_active_items.get(ag) or checker_pending_items.get(ag)
+                item_id = ck_match[1] if ck_match is not None else None
+            else:
+                ck_match = checker_pending_items.get(ag) or checker_active_items.get(ag)
+                item_id = ck_match[1] if ck_match is not None else None
         else:
             item_id = wg_item_id
         members.append(

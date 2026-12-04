@@ -4662,14 +4662,17 @@ async def verify_checker_pool_and_subagents() -> None:
         bin_dir = root / "bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
 
+        bg_child_pid_file = root / "ephemeral_bg_child.pid"
         shim_py = bin_dir / "claude_shim.py"
         shim_py.write_text(
-            "import json, sys\n"
+            "import json, subprocess, sys\n"
             "args = sys.argv[1:]\n"
             "if args[:2] == ['auth', 'status']:\n"
             "    print(json.dumps({'loggedIn': True}))\n"
             "    raise SystemExit(0)\n"
             "prompt = sys.stdin.read().strip()\n"
+            f"bg = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({str(bg_child_pid_file)!r}, 'w', encoding='utf-8').write(str(bg.pid))\n"
             "model = 'claude-sonnet-4-6'\n"
             "if '--model' in args:\n"
             "    model = args[args.index('--model') + 1]\n"
@@ -4943,6 +4946,7 @@ async def verify_checker_pool_and_subagents() -> None:
                     ):
                         raise AssertionError(f"Unexpected `query_explorations` payload: {q_payload}")
 
+                    sub_started = time.monotonic()
                     sub_res = await mcp_session.call_tool(
                         "delegate_subagent",
                         {
@@ -4954,8 +4958,11 @@ async def verify_checker_pool_and_subagents() -> None:
                             "read_only": True,
                         },
                     )
-                    if sub_res.is_error:
-                        raise AssertionError(f"`delegate_subagent` failed: {sub_res}")
+                    sub_elapsed = time.monotonic() - sub_started
+                    if sub_res.is_error or sub_elapsed > 15.0:
+                        raise AssertionError(
+                            f"`delegate_subagent` failed or hung on background child ({sub_elapsed:.2f}s): {sub_res}"
+                        )
                     sub_payload = json.loads(sub_res.content[0].text)
                     if (
                         sub_payload["total_tokens"] != 2300
@@ -4963,6 +4970,22 @@ async def verify_checker_pool_and_subagents() -> None:
                         or not Path(sub_payload["transcript_path"]).is_file()
                     ):
                         raise AssertionError(f"Unexpected `delegate_subagent` output: {sub_payload}")
+                    spawned_bg_pid = int(bg_child_pid_file.read_text(encoding="utf-8").strip())
+                    for _ in range(25):
+                        try:
+                            bg_proc = psutil.Process(spawned_bg_pid)
+                            if (
+                                not bg_proc.is_running()
+                                or bg_proc.status() == psutil.STATUS_ZOMBIE
+                            ):
+                                break
+                        except psutil.NoSuchProcess:
+                            break
+                        await asyncio.sleep(0.02)
+                    else:
+                        raise AssertionError(
+                            f"Ephemeral subagent leaked grandchild process pid={spawned_bg_pid}"
+                        )
 
                     claude_ex.agent_runtime.agent_config.max_subagents = 0
                     disabled_res = await mcp_session.call_tool(
@@ -4998,9 +5021,63 @@ async def verify_checker_pool_and_subagents() -> None:
         if "Frontier Brief" not in brief_md or "Fused QKV Kernel" not in brief_md:
             raise AssertionError(f"Unexpected `frontier_brief.md` content:\n{brief_md}")
 
-        # Verify TUI `AgentTeamGraph` renders `Review pool` (`审核池`), `#1` Checker badge, and `<= 122` cols.
+        # Verify legacy paired `exploration_groups[].checker_name` checkpoints migrate cleanly to `CheckerPool`.
+        from fore_rsi.rsi_workflows.default.checkpoint import (
+            checkpoint_file_path,
+            load_checkpoint,
+        )
+
+        legacy_sess = root / "legacy-cp-session"
+        write_private_text(
+            checkpoint_file_path(legacy_sess),
+            json.dumps(
+                {
+                    "exploration_groups": [
+                        {
+                            "workgroup_name": "workgroup-1",
+                            "explorer_name": "explorer-1",
+                            "checker_name": "checker-1",
+                        },
+                        {
+                            "workgroup_name": "workgroup-2",
+                            "explorer_name": "explorer-2",
+                            "checker_name": "checker-2",
+                        },
+                    ]
+                }
+            ),
+        )
+        migrated_cp = load_checkpoint(legacy_sess, "claude")
+        if migrated_cp.checker_pool_agents != ["checker-1", "checker-2"] or any(
+            grp.checker_name is not None for grp in migrated_cp.exploration_groups
+        ):
+            raise AssertionError(f"Legacy Checker migration failed: {migrated_cp!r}")
+
+        # Verify TUI `AgentTeamGraph` renders `Review pool` (`审核池`), reused Checker item priority, and `<= 122` cols.
         write_private_text(sess / "report.md", "# Report\n")
         wf.exploration_pool.update(id1, checker_name="checker-1")
+        wf.exploration_pool.update(id2, checker_name="checker-1")
+        reused_pending_snap = build_agent_team_snapshot(
+            {
+                "members": [
+                    {
+                        "workgroup": "checkers",
+                        "agent": "checker-1",
+                        "role": "Checker",
+                        "state": "running",
+                        "step": "check_direction",
+                        "model": "gpt-5.4",
+                    }
+                ]
+            },
+            {"checker_pool_agents": ["checker-1"]},
+            items=wf.exploration_pool.list(),
+        )
+        if reused_pending_snap.members[0].item_id != id2:
+            raise AssertionError(
+                f"Expected reused `checker-1` running `check_direction` to show pending #{id2}, "
+                f"got {reused_pending_snap.members[0]!r}"
+            )
         team_snap = build_agent_team_snapshot(
             {
                 "members": [

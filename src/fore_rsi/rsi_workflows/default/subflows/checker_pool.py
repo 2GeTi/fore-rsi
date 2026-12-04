@@ -88,7 +88,8 @@ class CheckerPool:
             return
 
         exp_cfg = explorer.agent_runtime.agent_config
-        explorer_family = infer_model_family(exp_cfg.harness, exp_cfg.model)
+        exp_model = explorer.agent_runtime.model_selection()[0] or exp_cfg.model
+        explorer_family = infer_model_family(exp_cfg.harness, exp_model)
         checker = await self.acquire_checker(explorer_family)
         if item_id is not None:
             self.bind_item_checker(item_id, checker.agent_name)
@@ -114,7 +115,8 @@ class CheckerPool:
                     for member in idle
                     if infer_model_family(
                         member.agent_runtime.agent_config.harness,
-                        member.agent_runtime.agent_config.model,
+                        member.agent_runtime.model_selection()[0]
+                        or member.agent_runtime.agent_config.model,
                     )
                     != explorer_family
                 ]
@@ -218,7 +220,7 @@ class CheckerPool:
             and getattr(checker.agent_runtime, "supports_conversation_reset", False)
         ):
             with suppress(OSError, RuntimeError):
-                await checker.agent_runtime.reset_conversation()
+                await checker.reset_conversation()
 
         async with self.condition:
             self.busy.discard(checker)

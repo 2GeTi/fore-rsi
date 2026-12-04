@@ -325,6 +325,14 @@ class ExplorationSubflow:
                     if quota_err is not None:
                         if baseline_group is not None:
                             await baseline_group.discard_failed_members()
+                            scheduler = self.workflow.agent_scheduler
+                            for member in tuple(baseline_group.agents.values()):
+                                cfg = member.agent_runtime.agent_config
+                                if (
+                                    canonical_harness_name(cfg.harness),
+                                    cfg.model,
+                                ) in scheduler.exhausted_models:
+                                    await baseline_group.discard_member(member)
                         self.workflow.save_checkpoint()
                         logger.warning(
                             "Model quota exhausted during baseline setup; failing over to remaining healthy model slots: {}",
