@@ -19,7 +19,10 @@ from typing import TYPE_CHECKING, Literal
 from mcp.server.mcpserver.exceptions import ToolError
 
 from fore_rsi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
-from fore_rsi.agent_runtimes.ephemeral import EphemeralSubagentResult
+from fore_rsi.agent_runtimes.ephemeral import (
+    DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentResult,
+)
 from fore_rsi.agent_runtimes.pricing import estimate_call_cost, load_pricing_overrides
 from fore_rsi.agent_runtimes.usage import TokenUsage
 from fore_rsi.config import ReasoningEffort
@@ -46,6 +49,7 @@ async def delegate_subagent(
     effort: ReasoningEffort | None = None,
     working_directory: str | None = None,
     read_only: bool = False,
+    timeout_seconds: int = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     *,
     caller: "BaseAgent",
 ) -> dict[str, object]:
@@ -55,8 +59,11 @@ async def delegate_subagent(
     `delegate_subagent` when you need a model or CLI backend outside your own harness's native
     subagent catalog (for example invoking a GPT model via `harness='codex'` while running inside
     `agy`, or getting an independent cross-model critique/spike on `claude` or `pi`). Counts
-    toward your `max_subagents` concurrency limit and records token/cost usage automatically.
+    toward your `max_subagents` concurrency limit, kills hung runs after `timeout_seconds`, and
+    records token/cost usage automatically.
     """
+    if timeout_seconds < 1:
+        raise ToolError("timeout_seconds must be at least 1 second.")
     try:
         canonical = canonical_harness_name(harness)
     except ValueError as error:
@@ -92,10 +99,22 @@ async def delegate_subagent(
             model=clean_model,
             effort=effort,
             read_only=read_only,
+            timeout_seconds=float(timeout_seconds),
         )
 
-    transcript_path = write_ephemeral_audit_log(caller, prompt=prompt, cwd=cwd, result=result)
+    transcript_path = write_ephemeral_audit_log(
+        caller,
+        prompt=prompt,
+        cwd=cwd,
+        result=result,
+        timeout_seconds=timeout_seconds if result.timed_out else None,
+    )
     call_usage = record_ephemeral_subagent_usage(caller, result)
+    if result.timed_out:
+        raise ToolError(
+            f"Ephemeral `{result.harness}` subagent timed out after {timeout_seconds}s; "
+            f"partial transcript saved to {transcript_path}."
+        )
     return {
         "harness": result.harness,
         "model": result.model,
@@ -157,6 +176,7 @@ def write_ephemeral_audit_log(
     prompt: str,
     cwd: Path,
     result: EphemeralSubagentResult,
+    timeout_seconds: int | None = None,
 ) -> Path:
     """Persist a readable Markdown audit record for an ephemeral subagent invocation."""
     seq = next(SUBAGENT_SEQ)
@@ -164,10 +184,16 @@ def write_ephemeral_audit_log(
     log_dir = caller.base_workflow.runtime_directory / EPHEMERAL_DIR_NAME
     log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = log_dir / f"{stamp}-{seq:04d}-{caller.agent_name}-{result.harness}.md"
+    status_line = (
+        f"- Status: `[TIMED OUT after {timeout_seconds}s]`\n"
+        if timeout_seconds is not None
+        else "- Status: `completed`\n"
+    )
     body = (
         f"# Ephemeral Subagent ({result.harness})\n\n"
         f"- Caller: `{caller.get_full_name()}` ({caller.role_name})\n"
         f"- Model: `{result.model or 'default'}`\n"
+        f"{status_line}"
         f"- Working directory: `{cwd}`\n\n"
         f"## Prompt\n\n{prompt.strip()}\n\n"
         f"## Output\n\n{result.output.strip()}\n"

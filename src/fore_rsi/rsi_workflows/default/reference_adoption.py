@@ -22,7 +22,6 @@ adopted directly into the new pool, verified by `Checker` before any node is com
 from __future__ import annotations
 
 import shutil
-import subprocess
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,7 +32,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from fore_rsi.reporting import BASELINE_ID, compute_ancestors_map
 from fore_rsi.utils.paths import write_private_text
-from fore_rsi.utils.process import BACKGROUND_PROCESS_FLAGS
 from fore_rsi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
@@ -55,6 +53,10 @@ from fore_rsi.workflow_runtimes.shared_docs import (
     SharedDocs,
 )
 from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
+from fore_rsi.workflow_runtimes.workspace_provisioning import (
+    provision_workspace_checkout,
+    remove_provisioned_workspace,
+)
 
 if TYPE_CHECKING:
     from fore_rsi.workflow_runtimes.base_workflow import ReferenceSession
@@ -387,8 +389,10 @@ def commit_reference_adoption(
             src_item = node.source_item
             target_dir = pool.item_directory(node.new_id, src_item.name)
             dest_ws = reserve_workspace_directory(workspaces_root, target_dir.name)
-            clone_reference_workspace(node.source_workspace, dest_ws)
-            rollback.callback(remove_cloned_workspace, dest_ws, node.source_workspace)
+            provision_workspace_checkout(
+                node.source_workspace, dest_ws, overwrite_non_empty=True
+            )
+            rollback.callback(remove_provisioned_workspace, dest_ws, node.source_workspace)
 
             remapped_measurements = remap_measurements(
                 src_item.measurements,
@@ -492,122 +496,6 @@ def reserve_workspace_directory(workspaces_root: Path, directory_name: str) -> P
         candidate = workspaces_root / f"{directory_name}--{suffix}"
         suffix += 1
     return candidate
-
-
-def clone_reference_workspace(source_workspace: Path, dest_workspace: Path) -> None:
-    """Materialize an independent checkout at `dest_workspace` matching `source_workspace`.
-
-    Uses a detached `git worktree` against `source_workspace`'s shared Git object store plus an
-    exact overlay of uncommitted/untracked working-tree files when `source_workspace` is a Git
-    checkout, falling back to a symlink-free file copy excluding `.git` otherwise.
-    """
-    src = source_workspace.resolve()
-    dest = dest_workspace.resolve()
-    if (src / ".git").exists() and clone_git_worktree_with_overlay(src, dest):
-        return
-    if dest.exists():
-        shutil.rmtree(dest, ignore_errors=True)
-    shutil.copytree(
-        src,
-        dest,
-        symlinks=False,
-        ignore=shutil.ignore_patterns(".git", "__pycache__"),
-    )
-
-
-def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
-    """Create a detached `git worktree` at `dest` and replay dirty/untracked files from `src`."""
-    try:
-        rev_proc = subprocess.run(
-            ["git", "-C", str(src), "rev-parse", "HEAD", "--git-common-dir"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=15,
-            check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
-        lines = [line.strip() for line in rev_proc.stdout.splitlines() if line.strip()]
-        if len(lines) < 2:
-            return False
-        head_rev = lines[0]
-        common_dir = (src / lines[1]).resolve()
-        subprocess.run(
-            ["git", "-C", str(common_dir), "worktree", "add", "--detach", str(dest), head_rev],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=60,
-            check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
-        status_proc = subprocess.run(
-            ["git", "-C", str(src), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=30,
-            check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
-    except (OSError, subprocess.SubprocessError):
-        remove_cloned_workspace(dest, src)
-        return False
-
-    tokens = status_proc.stdout.split(b"\x00")
-    idx = 0
-    while idx < len(tokens):
-        entry = tokens[idx]
-        idx += 1
-        if len(entry) < 4:
-            continue
-        xy = entry[:2].decode("ascii", errors="replace")
-        rel_str = entry[3:].decode("utf-8", errors="surrogateescape")
-        # In `-z` porcelain v1, renames/copies emit `XY new_path\0orig_path\0`.
-        if ("R" in xy or "C" in xy) and idx < len(tokens):
-            orig_str = tokens[idx].decode("utf-8", errors="surrogateescape")
-            idx += 1
-            orig_target = (dest / orig_str).resolve()
-            if orig_target.is_relative_to(dest) and orig_target.is_file():
-                orig_target.unlink(missing_ok=True)
-        src_file = (src / rel_str).resolve()
-        dest_file = (dest / rel_str).resolve()
-        if not dest_file.is_relative_to(dest):
-            continue
-        if src_file.is_relative_to(src) and src_file.is_file() and not src_file.is_symlink():
-            dest_file.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_file, dest_file)
-        elif not src_file.exists() and dest_file.is_file():
-            dest_file.unlink(missing_ok=True)
-    return True
-
-
-def remove_cloned_workspace(dest_workspace: Path, source_workspace: Path) -> None:
-    """Remove `dest_workspace` and prune any linked Git worktree entry on rollback."""
-    common_dir: Path | None = None
-    with suppress(OSError, subprocess.SubprocessError):
-        proc = subprocess.run(
-            ["git", "-C", str(source_workspace), "rev-parse", "--git-common-dir"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=10,
-            check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
-        if raw := proc.stdout.strip():
-            common_dir = (source_workspace / raw).resolve()
-    shutil.rmtree(dest_workspace, ignore_errors=True)
-    if common_dir is not None:
-        with suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
-                ["git", "-C", str(common_dir), "worktree", "prune"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=10,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
-            )
 
 
 def copy_item_artifacts(source_item_dir: Path, dest_item_dir: Path) -> None:

@@ -12,8 +12,9 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import Request
@@ -42,7 +43,14 @@ from fore_rsi.agent_runtimes.claude_code.record_file import (
     session_directory,
     snapshot_claude_session,
 )
-from fore_rsi.agent_runtimes.ephemeral import EphemeralSubagentResult, run_headless_cli
+from fore_rsi.agent_runtimes.ephemeral import (
+    DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentResult,
+    run_headless_cli,
+    spawn_headless_tree,
+    terminate_ephemeral_tree,
+    wait_for_leader_exit,
+)
 from fore_rsi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
 from fore_rsi.agent_runtimes.pricing import float_field, int_field
 from fore_rsi.agent_runtimes.tool_mcp import (
@@ -112,6 +120,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.failure: str | None = None
         self.launched_max_subagents: int | None = agent_config.max_subagents
         self.config_restart_pending = False
+        self.headless_executable: Path | None = None
+        self.headless_runner_task: asyncio.Task[None] | None = None
+        self.headless_process: asyncio.subprocess.Process | None = None
+        self.headless_job = None
+        self.headless_in_flight_tools = 0
+        self.last_headless_result_error: str | None = None
 
     @property
     def connected(self) -> bool:
@@ -308,6 +322,276 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if system_prompt is not None:
             write_private_text(self.get_agent_file_path(".instructions.md"), system_prompt)
 
+    async def open_headless_turn(self) -> bool:
+        """Prepare PTY-less `claude -p --output-format stream-json` execution for background turns."""
+        self.headless_executable = await self.ensure_installed()
+        self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
+        self.failure = None
+        return True
+
+    async def release_headless_for_pane_attach(self) -> None:
+        """Stop any lingering headless Claude turn task before attaching an interactive TUI pane."""
+        await self.stop_headless_turn()
+
+    def build_headless_command(self, executable: Path) -> tuple[list[str], Path]:
+        """Build a replayable `claude -p --output-format stream-json` command and return `(argv, profile)`."""
+        profile = Path(
+            os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
+        ).expanduser().resolve()
+        self.profile_environment, session_arguments, self.conversation_id = prepare_claude_session(
+            self.get_agent_file_path(""), profile
+        )
+        resuming_in_place = (
+            "--resume" in session_arguments and "--fork-session" not in session_arguments
+        )
+        selected_model, auto_compact_window, context_env = resolve_claude_launch_context(
+            profile,
+            Path.cwd(),
+            requested_model=self.agent_config.model,
+            resuming_in_place=resuming_in_place,
+        )
+        self.profile_environment.update(context_env)
+
+        disallowed_tools = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion"]
+        if self.agent_config.max_subagents == 0:
+            disallowed_tools.extend(["Task", "Agent"])
+        self.launched_max_subagents = self.agent_config.max_subagents
+        self.config_restart_pending = False
+
+        options = [
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            *session_arguments,
+            "--permission-mode",
+            "dontAsk",
+            f"--disallowedTools={','.join(disallowed_tools)}",
+            "--name",
+            self.session_display_name,
+        ]
+        if selected_model is not None:
+            options.extend(["--model", selected_model])
+        if auto_compact_window is not None:
+            options.extend(["--autocompact", str(auto_compact_window)])
+        if self.agent_config.effort is not None:
+            options.extend(["--effort", self.agent_config.effort])
+        instructions = self.get_agent_file_path(".instructions.md")
+        if (prompt_text := self.effective_system_prompt()) is not None:
+            write_private_text(instructions, prompt_text)
+        if instructions.is_file():
+            role_body = instructions.read_text(encoding="utf-8").strip()
+            if role_body:
+                options.extend(["--append-system-prompt", role_body])
+        return [str(executable), *self.tool_mcp_args(), *options], profile
+
+    async def run_headless_turn_loop(self) -> None:
+        """Drain queued/steered prompts via headless `claude -p --output-format stream-json` runs.
+
+        Headless turn loop:
+            pop `steers` or `queue` --> `build_headless_command` --> `spawn_headless_tree`
+                --> feed prompt via stdin --> stream NDJSON events (`model`, `tool_use`, `result`)
+                --> wait_for_leader_exit --> `sync_headless_transcript` (`bind_session_transcript`)
+                --> notify `self.changed` until queues empty or failure latched
+        """
+        executable = self.headless_executable or await self.ensure_installed()
+        self.headless_executable = executable
+        try:
+            while not self.closed:
+                async with self.changed:
+                    if self.failure is not None or (not self.steers and not self.queue):
+                        self.awaiting_start = False
+                        self.awaiting_start_deadline = None
+                        self.active_turn = None
+                        self.workflow_turn = None
+                        self.changed.notify_all()
+                        return
+                    prompt = self.steers.popleft() if self.steers else self.queue.popleft()
+                    turn_id = f"headless-{uuid4().hex}"
+                    self.active_turn = turn_id
+                    self.workflow_turn = turn_id
+                    self.last_prompt_accepted = True
+                    self.awaiting_start = False
+                    self.awaiting_start_deadline = None
+                    self.complete_step_requested = False
+                    self.headless_in_flight_tools = 0
+                    self.changed.notify_all()
+
+                command, profile = self.build_headless_command(executable)
+                environment = {**os.environ, **self.launch_environment()}
+                process, job = await spawn_headless_tree(
+                    command,
+                    cwd=Path.cwd(),
+                    env=environment,
+                    stdin_mode=asyncio.subprocess.PIPE,
+                    stdout_mode=asyncio.subprocess.PIPE,
+                    stderr_mode=asyncio.subprocess.PIPE,
+                )
+                self.headless_process = process
+                self.headless_job = job
+                assert process.stdout is not None and process.stderr is not None
+                stderr_task = asyncio.create_task(process.stderr.read())
+                try:
+                    if process.stdin is not None:
+                        with suppress(BrokenPipeError, ConnectionResetError):
+                            process.stdin.write(prompt.encode("utf-8") + b"\n")
+                            await process.stdin.drain()
+                        process.stdin.close()
+                    await self.consume_headless_stdout(process.stdout)
+                except asyncio.CancelledError:
+                    await terminate_ephemeral_tree(process, job)
+                    stderr_task.cancel()
+                    with suppress(BaseException):
+                        await stderr_task
+                    with suppress(BaseException):
+                        await process.wait()
+                    raise
+                finally:
+                    # Reap child tree and bind `<uuid>.jsonl` into workflow storage after FD close.
+                    await wait_for_leader_exit(process)
+                    await terminate_ephemeral_tree(process, job)
+                    err_bytes = await stderr_task
+                    with suppress(BaseException):
+                        await process.wait()
+                    self.headless_process = None
+                    self.headless_job = None
+                    self.headless_in_flight_tools = 0
+                    self.sync_headless_transcript(profile)
+
+                rc = process.returncode or 0
+                result_error = self.last_headless_result_error
+                self.last_headless_result_error = None
+                async with self.changed:
+                    self.active_turn = None
+                    self.workflow_turn = None
+                    was_completed_step = self.complete_step_requested
+                    self.complete_step_requested = False
+                    if not was_completed_step and not self.closed:
+                        if result_error:
+                            self.failure = result_error
+                        elif rc != 0:
+                            err_tail = err_bytes.decode("utf-8", errors="replace").strip()[-800:]
+                            self.failure = (
+                                f"Claude Code headless turn failed: {err_tail}"
+                                if err_tail
+                                else f"Claude Code headless turn exited with status {rc}"
+                            )
+                    self.changed.notify_all()
+        except Exception as error:  # noqa: BLE001 -- surface startup/IO errors to `wait_for_settle`.
+            async with self.changed:
+                if not self.closed and self.failure is None:
+                    self.failure = str(error) or type(error).__name__
+                self.awaiting_start = False
+                self.awaiting_start_deadline = None
+                self.active_turn = None
+                self.workflow_turn = None
+                self.complete_step_requested = False
+                self.changed.notify_all()
+
+    async def consume_headless_stdout(self, stdout: asyncio.StreamReader) -> None:
+        """Parse arbitrarily long NDJSON lines from `claude -p --output-format stream-json`."""
+        self.last_headless_result_error: str | None = None
+        buffer = bytearray()
+        while True:
+            chunk = await stdout.read(16384)
+            if not chunk:
+                if buffer:
+                    self.apply_headless_stream_line(buffer.decode("utf-8", errors="replace"))
+                return
+            buffer.extend(chunk)
+            while (nl := buffer.find(b"\n")) != -1:
+                raw_line = bytes(buffer[:nl]).decode("utf-8", errors="replace")
+                del buffer[: nl + 1]
+                self.apply_headless_stream_line(raw_line)
+
+    def apply_headless_stream_line(self, raw_line: str) -> None:
+        """Update model selection, stream activity, and in-flight tool state from one JSONL event."""
+        stripped = raw_line.strip()
+        if not stripped.startswith("{"):
+            return
+        try:
+            event = json.loads(stripped)
+        except ValueError:
+            return
+        if not isinstance(event, dict):
+            return
+        kind = event.get("type")
+        if kind == "system":
+            if isinstance(model := event.get("model"), str) and model:
+                self.record_model_selection(model, self.agent_config.effort)
+            self.record_stream_activity(assistant_output=False)
+        elif kind == "assistant":
+            msg = event.get("message")
+            if isinstance(msg, dict):
+                if isinstance(model := msg.get("model"), str) and model:
+                    self.record_model_selection(model, self.agent_config.effort)
+                content = msg.get("content")
+                tool_count = (
+                    sum(
+                        1
+                        for block in content
+                        if isinstance(block, dict)
+                        and block.get("type") in ("tool_use", "server_tool_use")
+                    )
+                    if isinstance(content, list)
+                    else 0
+                )
+                if tool_count:
+                    self.headless_in_flight_tools += tool_count
+                    self.record_stream_activity(assistant_output=False)
+                else:
+                    self.record_stream_activity(assistant_output=True)
+            else:
+                self.record_stream_activity(assistant_output=True)
+        elif kind == "user":
+            self.headless_in_flight_tools = max(0, self.headless_in_flight_tools - 1)
+            self.record_stream_activity(assistant_output=False)
+        elif kind == "result":
+            self.record_stream_activity(assistant_output=True)
+            if event.get("is_error") is True:
+                detail = str(event.get("result") or "Claude Code headless turn returned an error.")
+                self.last_headless_result_error = detail
+
+    def sync_headless_transcript(self, profile: Path) -> None:
+        """Bind `<profile>/projects/*/<conversation_id>.jsonl` into workflow storage once written."""
+        conv_id = self.conversation_id
+        if conv_id is None:
+            return
+        member_base = self.get_agent_file_path("")
+        owned = session_directory(member_base) / f"{conv_id}.jsonl"
+        if owned.is_file():
+            return
+        projects_root = profile / "projects"
+        if not projects_root.is_dir():
+            return
+        for candidate in projects_root.glob(f"*/{conv_id}.jsonl"):
+            if candidate.is_file():
+                with suppress(OSError, ValueError):
+                    bind_session_transcript(member_base, candidate)
+                return
+
+    async def stop_headless_turn(self) -> None:
+        """Cancel any active headless Claude turn runner and reap its subprocess tree."""
+        task, self.headless_runner_task = self.headless_runner_task, None
+        process, self.headless_process = self.headless_process, None
+        job, self.headless_job = self.headless_job, None
+        if process is not None:
+            await terminate_ephemeral_tree(process, job)
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError, BaseException):
+                await task
+        async with self.changed:
+            self.headless_in_flight_tools = 0
+            if self.headless_active:
+                self.queue.clear()
+                self.steers.clear()
+                self.awaiting_start = False
+                self.awaiting_start_deadline = None
+                self.active_turn = None
+                self.workflow_turn = None
+                self.changed.notify_all()
+
     async def reset_conversation(self) -> bool:
         """Archive `.session` while keeping prior `<uuid>.jsonl` transcripts for monotonic usage."""
         async with self.lifecycle, self.message_lock:
@@ -376,8 +660,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     async def send_message(self, message: str, mode: MessageDeliveryMode = "queue") -> None:
         """Enqueue `message` on `self.steers` (`"steer"`) or `self.queue` (`"queue"`).
 
-        Called by `BaseAgent.send_message`. Returns as soon as the prompt is buffered for the
-        connected `open_inputs` stream; steers preempt queued prompts and inject into active turns.
+        Called by `BaseAgent.send_message`. Buffers prompts for the connected `open_inputs` stream
+        in interactive mode or starts `run_headless_turn_loop` in PTY-less headless mode.
         """
         if mode not in {"queue", "steer"} or not message.strip():
             raise ValueError("Claude Code requires a nonempty queue or steer message.")
@@ -387,6 +671,20 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
         async with self.changed:
+            if self.headless_active:
+                if mode == "steer" and self.workflow_turn is None and not self.awaiting_start:
+                    raise RuntimeError("Claude Code member has no active workflow turn to steer.")
+                if mode == "queue":
+                    self.failure = None
+                (self.steers if mode == "steer" else self.queue).append(message)
+                if self.headless_runner_task is None or self.headless_runner_task.done():
+                    self.awaiting_start = True
+                    self.awaiting_start_deadline = (
+                        time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
+                    )
+                    self.headless_runner_task = asyncio.create_task(self.run_headless_turn_loop())
+                self.changed.notify_all()
+                return
             if not self.connected or self.terminal_id is None:
                 raise RuntimeError("Claude Code's input channel is not connected.")
             if mode == "steer" and self.workflow_turn is None and not self.awaiting_start:
@@ -409,7 +707,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 if self.failure is not None:
                     failure, self.failure = self.failure, None
                     raise RuntimeError(failure)
-                if not self.connected:
+                if not self.connected and not self.headless_active:
                     raise RuntimeError("Claude Code's input channel closed.")
                 if (
                     not self.steers
@@ -440,8 +738,29 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         super().reset_step_completion()
         self.complete_step_requested = False
 
+    def has_active_foreground_work(self) -> bool:
+        """Return whether a foreground tool invocation is active inside headless Claude Code."""
+        return self.headless_active and self.headless_in_flight_tools > 0
+
     async def interrupt_completed_turn(self) -> None:
-        """Signal `turn_events` to abort the idle post-submission workflow turn in place."""
+        """Abort the idle post-submission workflow turn in place once step deliverables commit."""
+        if self.headless_active:
+            process: asyncio.subprocess.Process | None = None
+            job = None
+            async with self.changed:
+                if (
+                    self.workflow_turn is not None
+                    and not self.awaiting_start
+                    and not self.steers
+                    and self.headless_in_flight_tools == 0
+                ):
+                    self.complete_step_requested = True
+                    process = self.headless_process
+                    job = self.headless_job
+                    self.changed.notify_all()
+            if process is not None:
+                await terminate_ephemeral_tree(process, job)
+            return
         async with self.changed:
             if (
                 self.connected
@@ -453,7 +772,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 self.changed.notify_all()
 
     async def stop_agent_runtime(self, *, fast: bool = False) -> None:
-        """Close the `/inputs` stream, stop the Claude TUI pane, and reset latched turn errors."""
+        """Stop any headless runner, close `/inputs`, stop the TUI pane, and clear latched errors."""
+        await self.stop_headless_turn()
         await self.disconnect()
         await super().stop_agent_runtime(fast=fast)
         self.failure = None
@@ -466,11 +786,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         return cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".session").is_file()
 
     async def is_healthy(self) -> bool:
-        """Return whether the pane and `/inputs` stream are live and no CLI flag restart is pending."""
+        """Return whether the pane or headless channel is live and no CLI flag restart is pending."""
         if self.dormant:
             return await super().is_healthy()
         if self.config_restart_pending and self.active_turn is None and not self.awaiting_start:
             return False
+        if self.headless_active:
+            return await super().is_healthy()
         return self.connected and await super().is_healthy()
 
     def native_session_id(self) -> str | None:
@@ -716,6 +1038,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         model: str | None = None,
         effort: ReasoningEffort | None = None,
         read_only: bool = False,
+        timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     ) -> EphemeralSubagentResult:
         """Execute `claude -p --output-format json --no-session-persistence`."""
         disallowed = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion", "Task", "Agent"]
@@ -735,9 +1058,21 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             cmd.extend(["--model", model])
         if effort is not None:
             cmd.extend(["--effort", effort])
-        stdout, stderr, code = await run_headless_cli(
-            cmd, cwd=cwd, stdin_text=prompt, env=dict(os.environ)
+        stdout, stderr, code, timed_out = await run_headless_cli(
+            cmd,
+            cwd=cwd,
+            stdin_text=prompt,
+            env=dict(os.environ),
+            timeout_seconds=timeout_seconds,
         )
+        if timed_out:
+            try:
+                parsed = parse_claude_ephemeral_json(stdout, fallback_model=model)
+            except ToolError:
+                parsed = EphemeralSubagentResult(
+                    harness="claude", model=model, output=(stdout or stderr).strip()
+                )
+            return replace(parsed, timed_out=True)
         parsed = parse_claude_ephemeral_json(stdout, fallback_model=model)
         if code != 0 and not parsed.output:
             detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"

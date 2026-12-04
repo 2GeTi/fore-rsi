@@ -9,6 +9,7 @@ import os
 import platform
 import sqlite3
 from collections.abc import Sequence
+from dataclasses import replace
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
@@ -38,7 +39,11 @@ from fore_rsi.agent_runtimes.codex.threads import (
     member_thread_id,
     open_thread_index,
 )
-from fore_rsi.agent_runtimes.ephemeral import EphemeralSubagentResult, run_headless_cli
+from fore_rsi.agent_runtimes.ephemeral import (
+    DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentResult,
+    run_headless_cli,
+)
 from fore_rsi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
 from fore_rsi.agent_runtimes.pricing import int_field
 from fore_rsi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
@@ -70,6 +75,7 @@ class CodexAgentRuntime(AgentRuntime):
 
     harness_name = "codex"
     supports_ephemeral_subagent = True
+    can_attach_pane_mid_turn = True
     NON_INTERACTIVE_SETTINGS = (
         "-c",
         "features.default_mode_request_user_input=false",
@@ -644,6 +650,7 @@ class CodexAgentRuntime(AgentRuntime):
         model: str | None = None,
         effort: ReasoningEffort | None = None,
         read_only: bool = False,
+        timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     ) -> EphemeralSubagentResult:
         """Execute `codex exec --ephemeral --json` without persisting host threads."""
         with TemporaryDirectory(prefix="fore-rsi-codex-sub-") as tmp:
@@ -671,7 +678,9 @@ class CodexAgentRuntime(AgentRuntime):
             if effort is not None:
                 cmd.extend(["-c", f"model_reasoning_effort={json.dumps(effort)}"])
             cmd.append("-")
-            stdout, stderr, code = await run_headless_cli(cmd, cwd=cwd, stdin_text=prompt)
+            stdout, stderr, code, timed_out = await run_headless_cli(
+                cmd, cwd=cwd, stdin_text=prompt, timeout_seconds=timeout_seconds
+            )
             last_msg = (
                 last_msg_file.read_text(encoding="utf-8", errors="replace").strip()
                 if last_msg_file.is_file()
@@ -680,6 +689,8 @@ class CodexAgentRuntime(AgentRuntime):
         parsed = parse_codex_ephemeral_jsonl(
             stdout, fallback_model=model, fallback_text=last_msg
         )
+        if timed_out:
+            return replace(parsed, timed_out=True)
         if code != 0 and not parsed.output:
             detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
             raise ToolError(f"Ephemeral `codex exec` failed: {detail}")

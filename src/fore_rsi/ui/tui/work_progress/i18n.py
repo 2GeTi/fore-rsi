@@ -184,6 +184,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Reviewing finish…": "审核分支结项…",
     "Cross-branch review…": "跨分支巡查与总结…",
     "Running…": "运行中…",
+    "sub {active}/{limit}": "子代理 {active}/{limit}",
+    "sub {active}": "子代理 {active}",
     "Queued {item} for experiment": "{item} 排队待测",
     "Waiting on {item} experiment": "等待 {item} 实验结果",
     "Monitoring {item}": "监控 {item} 实验",
