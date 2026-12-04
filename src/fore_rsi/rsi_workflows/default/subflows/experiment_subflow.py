@@ -1057,23 +1057,34 @@ class ExperimentSubflow:
 
         if pid is not None and pid < 0:
             raise ValueError("pid must be a positive OS process ID (or 0 / omitted when no local PID applies).")
-        now = monotonic()
         tracked_pid: int | None = None
         pid_created_at: float | None = None
         pid_exited = False
+        previous_pid_exited = False
         if pid is not None and pid > 0:
             tracked_pid = pid
             pid_created_at = tracked_pid_create_time(pid)
             pid_exited = not is_tracked_pid_running(pid, pid_created_at)
-        elif (
-            pid is None
-            and existing is not None
-            and existing.pid is not None
-            and not existing.pid_exited
-            and is_tracked_pid_running(existing.pid, existing.pid_created_at)
-        ):
-            tracked_pid = existing.pid
-            pid_created_at = existing.pid_created_at
+        elif pid is None and existing is not None and existing.pid is not None:
+            # Use an exited PID to suppress the warning without carrying it into scheduling.
+            previous_pid_exited = existing.pid_exited or not is_tracked_pid_running(
+                existing.pid,
+                existing.pid_created_at,
+            )
+            if not previous_pid_exited:
+                tracked_pid = existing.pid
+                pid_created_at = existing.pid_created_at
+
+        now = monotonic()
+        started_at = existing.started_at if existing is not None else now
+        remaining_estimate = (
+            max(0.0, resolved_estimate - (now - started_at))
+            if resolved_estimate is not None else None
+        )
+        remaining_budget = (
+            self.workflow.task.remaining_time_budget_seconds
+            if remaining_estimate is not None and not (pid_exited or previous_pid_exited) else None
+        )
 
         # Stage: When a local wrapper PID is tracked (`watch_running_experiments` polls OS exit every
         # 2s), avoid 60s LLM polling churn by setting the fallback timer to a stall-safety horizon
@@ -1084,20 +1095,14 @@ class ExperimentSubflow:
                 min(MAX_CHECK_INTERVAL_SECONDS, float(check_after_seconds)),
             )
         elif tracked_pid is not None:
-            remaining_est = (
-                max(0.0, float(resolved_estimate) - (now - existing.started_at))
-                if resolved_estimate is not None and existing is not None
-                else (float(resolved_estimate) if resolved_estimate is not None else 0.0)
-            )
             interval = min(
                 MAX_CHECK_INTERVAL_SECONDS,
-                max(PID_STALL_CHECK_INTERVAL_SECONDS, remaining_est * 1.15),
+                max(PID_STALL_CHECK_INTERVAL_SECONDS, (remaining_estimate or 0.0) * 1.15),
             )
         else:
             interval = DEFAULT_CHECK_INTERVAL_SECONDS
 
         next_check_at = now if pid_exited else now + interval
-        started_at = existing.started_at if existing is not None else now
         current_lease = self.experiment_leases.get(exploration_id) or (
             existing.units if existing is not None else ()
         )
@@ -1186,16 +1191,15 @@ class ExperimentSubflow:
                 f"Process {tracked_pid} has already exited; submit_experiment_report now if finished, "
                 "or inspect its output on the immediate status check."
             )
-        if (
-            resolved_estimate is not None
-            and (budget := self.workflow.task.budget_status()) is not None
-            and isinstance(remaining := budget.get("remaining_seconds"), int)
-            and resolved_estimate > remaining
+        elif (
+            remaining_estimate is not None
+            and remaining_budget is not None
+            and remaining_estimate > remaining_budget
         ):
             result["budget_warning"] = (
-                f"estimated_seconds ({resolved_estimate}s) exceeds remaining task time_budget "
-                f"({remaining}s); the session will pause at the budget cap before this run finishes "
-                "unless shortened to a faster targeted check."
+                f"Estimated remaining experiment time ({remaining_estimate:.3f}s) exceeds the "
+                f"remaining task time budget ({remaining_budget:.3f}s). The session may pause "
+                "before this run finishes unless shortened to a faster targeted check."
             )
         return result
 

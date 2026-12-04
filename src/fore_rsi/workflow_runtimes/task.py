@@ -391,23 +391,30 @@ class Task:
             return None
         return monotonic() + (budget - self.elapsed_seconds)
 
+    @property
+    def remaining_time_budget_seconds(self) -> float | None:
+        """Return unrounded time left for experiment estimates, or `None` without a time cap."""
+        revision = self.current_task
+        if revision is None or (budget := revision.task_submission.constraints.time_budget) is None:
+            return None
+        return max(0.0, budget - self.elapsed_seconds)
+
     def budget_status(self) -> dict[str, object] | None:
         """Return live elapsed and remaining time, token, and USD budget telemetry when configured.
 
-        Consumed by workflow prompt context builders and experiment tracking checks as a read-only
-        snapshot; returns `None` before revision 1 is published or when no budget caps are set.
+        Workflow prompts use this read-only snapshot with time displayed in whole seconds.
+        Returns `None` before revision 1 is published or when no budget caps are set.
         """
         revision = self.current_task
         if revision is None:
             return None
         constraints = revision.task_submission.constraints
         status: dict[str, object] = {}
-        if constraints.time_budget is not None:
-            elapsed = round(self.elapsed_seconds)
-            budget = round(constraints.time_budget)
-            status["elapsed_seconds"] = elapsed
-            status["time_budget_seconds"] = budget
-            status["remaining_seconds"] = max(0, budget - elapsed)
+        if (time_budget := constraints.time_budget) is not None:
+            elapsed = self.elapsed_seconds
+            status["elapsed_seconds"] = round(elapsed)
+            status["time_budget_seconds"] = round(time_budget)
+            status["remaining_seconds"] = round(max(0.0, time_budget - elapsed))
         if constraints.token_budget is not None:
             status["used_tokens"] = self.used_tokens
             status["token_budget"] = constraints.token_budget
