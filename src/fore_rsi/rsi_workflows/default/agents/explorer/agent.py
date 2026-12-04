@@ -34,6 +34,7 @@ from .tools import (
 )
 
 if TYPE_CHECKING:
+    from ...checkpoint import EvaluationMode
     from ...reference_adoption import ReferenceAdoptionPlan
     from ...workflow import DefaultWorkflow
 
@@ -67,6 +68,7 @@ class ExplorerAgent(BaseAgent):
         self.record_draft_path: Path | None = None
         self.spec_draft_path: Path | None = None
         self.submitted_parent_entries: dict[str, str] = {}
+        self.submitted_evaluation_mode: EvaluationMode | None = None
         self.next_action: tuple[NextAction, str, bool, bool] | None = None
         self.staged_reference_adoption: ReferenceAdoptionPlan | None = None
         tools: list[AgentTool] = [
@@ -208,6 +210,7 @@ class ExplorerAgent(BaseAgent):
         """
         self.current_exploration_item_id = exploration_item_id
         self.submitted_parent_entries = {}
+        self.submitted_evaluation_mode = None
         ancestors = sorted(
             self.workflow.exploration_pool.ancestor_ids(exploration_item_id),
             key=lambda key: (0, int(key)) if key.isdecimal() else (1, key),

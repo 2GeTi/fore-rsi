@@ -12,11 +12,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict
 
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, PositiveInt
+from pydantic import BaseModel
 
-from fore_rsi.workflow_runtimes.exploration_pool import ExperimentPriority
 from fore_rsi.workflow_runtimes.types import RequiredText
 
+from ...checkpoint import EvaluationMode, QueuePriority
 from ..explorer.tools import release_empty_checkout
 
 if TYPE_CHECKING:
@@ -37,8 +37,8 @@ class ExplorationCheck(TypedDict):
     result: ExplorationCheckResult
     reason: str
     made_progress: bool
-    experiment_priority: ExperimentPriority | None
-    estimated_seconds: int | None
+    priority: QueuePriority | None
+    evaluation_mode: EvaluationMode | None
 
 
 class ProgressCheck(TypedDict):
@@ -105,8 +105,8 @@ async def submit_exploration_check(
     reason: RequiredText,
     *,
     made_progress: bool = False,
-    experiment_priority: ExperimentPriority | None = None,
-    estimated_seconds: PositiveInt | None = None,
+    priority: QueuePriority | None = None,
+    evaluation_mode: EvaluationMode | None = None,
     task_stop: TaskStopConfirmation | None = None,
     checker: "CheckerAgent",
 ) -> dict[str, bool]:
@@ -114,10 +114,10 @@ async def submit_exploration_check(
 
     Use approve when the work advances the proposal—whether running an experiment_spec, completing an
     unmeasured architectural/refactoring milestone, or iterating across multi-stage engineering on the
-    same node. Approval dispatches the submitted experiment_spec, if any (optionally calibrating
-    `experiment_priority` in `"critical"|"high"|"normal"|"low"` and `estimated_seconds` for queue
-    scheduling); otherwise the item goes to conclusion (from which it can finalize or advance to
-    another stage via advance_experiment).
+    same node. Approval dispatches the submitted experiment_spec, if any (optionally tagging queue
+    `evaluation_mode` as `"screen"` for a fast targeted `reference` slice or `"full"` for full task
+    evaluation, and `priority` in `"high"|"normal"|"low"` without guessing seconds); otherwise the
+    item goes to conclusion (from which it can finalize or advance via advance_experiment).
     Use continue_exploration for a fixable implementation or pre-flight gap on this step, naming the change needed in reason.
     Use conclude_item strictly to break a genuine dead loop when repeated attempts spin on an already-falsified
     mechanism, blind-tune noise without causal basis, or repeat an unfixable blocker—sending the item directly
@@ -136,8 +136,8 @@ async def submit_exploration_check(
         "result": result,
         "reason": reason,
         "made_progress": made_progress,
-        "experiment_priority": experiment_priority,
-        "estimated_seconds": estimated_seconds,
+        "priority": priority,
+        "evaluation_mode": evaluation_mode,
     }
     return {"submitted": True}
 

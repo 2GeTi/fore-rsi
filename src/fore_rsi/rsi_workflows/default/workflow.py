@@ -12,6 +12,7 @@ import asyncio
 import json
 import sqlite3
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from time import monotonic
 from typing import ClassVar, Literal
@@ -132,6 +133,7 @@ class DefaultWorkflow(BaseWorkflow):
         self.report_lock = asyncio.Lock()
         self.report_dirty_seq = 0
         self.report_flushed_seq = 0
+        self.cached_compute_totals: tuple[int, int, int] = (-1, 0, 0)
         self.report_outcome: str | None = None
         self.watchdog_wake = asyncio.Event()
         self.watchdog_wake_reasons: list[str] = []
@@ -491,6 +493,7 @@ class DefaultWorkflow(BaseWorkflow):
         updated_ckpt = checkpoint.model_copy(
             update={
                 "exploration_groups": [],
+                "experiment_queue_hints": {},
                 "interrupted_runs": {},
             }
         )
@@ -731,6 +734,7 @@ class DefaultWorkflow(BaseWorkflow):
             experimenter_groups=experimenter_groups,
             exploration_groups=self.exploration.snapshot_group_checkpoints(),
             requested_directions=list(self.exploration.requested_directions),
+            experiment_queue_hints=self.experiments.snapshot_queue_hints(),
             interrupted_runs=self.experiments.snapshot_interrupted_runs(),
             retired_records=retired_records,
         )
@@ -851,10 +855,10 @@ class DefaultWorkflow(BaseWorkflow):
         }
 
     def pace_telemetry(self) -> dict[str, object] | None:
-        """Return O(1) session elapsed time, token/USD spend, compute time, and landed `mature` velocity.
+        """Return O(1) factual session runtime, experiment compute, token/USD spend, and cache rate.
 
-        Surfaced across role prompts to incentivize high-throughput, cost-disciplined iteration
-        without exposing countdown-to-stop fields that encourage end-of-budget slacking.
+        Surfaced across role prompts strictly to curb process waste (raw log dumps, cold restarts,
+        and unscreened hardware runs) without exposing countdowns or shallow-count scoreboards.
         """
         if self.task.current_task is None:
             return None
@@ -863,8 +867,21 @@ class DefaultWorkflow(BaseWorkflow):
         usage = self.cached_usage_summary
         tot = usage.total if usage is not None else None
         has_tokens = tot is not None and tot.total_tokens > 0
-        counts = self.exploration_pool.pace_counts()
-        if elapsed < 1.0 and not has_tokens and counts.non_reused_total == 0:
+        if self.cached_compute_totals[0] != self.report_dirty_seq:
+            wall_secs = 0
+            unit_secs = 0
+            for item in self.exploration_pool.list():
+                secs = sum(max(0, s) for s in item.prior_stage_durations) + (
+                    item.experiment_duration_seconds or 0
+                )
+                if secs > 0:
+                    wall_secs += secs
+                    unit_secs += secs * max(1, item.required_units)
+            self.cached_compute_totals = (self.report_dirty_seq, wall_secs, unit_secs)
+        _, pool_wall, pool_unit = self.cached_compute_totals
+        exp_wall = max(pool_wall, usage.experiment_seconds if usage is not None else 0)
+        exp_unit = max(pool_unit, usage.experiment_unit_seconds if usage is not None else 0)
+        if elapsed < 1.0 and not has_tokens and exp_wall <= 0:
             return None
 
         telemetry: dict[str, object] = {}
@@ -880,31 +897,11 @@ class DefaultWorkflow(BaseWorkflow):
                 )
             if tot.cache_hit_rate is not None:
                 telemetry["cache_hit_rate"] = f"{tot.cache_hit_rate * 100:.0f}%"
-
-        exp_wall = max(
-            counts.experiment_wall_seconds,
-            usage.experiment_seconds if usage is not None else 0,
-        )
-        exp_unit = max(
-            counts.experiment_unit_seconds,
-            usage.experiment_unit_seconds if usage is not None else 0,
-        )
         if exp_wall > 0:
             telemetry["experiment_compute"] = (
                 f"{format_seconds(exp_wall)} wall ({format_seconds(exp_unit)} unit-time)"
                 if exp_unit > exp_wall
                 else format_seconds(exp_wall)
-            )
-
-        new_mature = counts.new_mature
-        telemetry["new_mature_nodes"] = new_mature
-        telemetry["settled_candidates"] = counts.settled
-        telemetry["active_candidates"] = counts.in_flight
-        if new_mature > 0 and elapsed >= 1.0:
-            telemetry["avg_time_per_mature"] = format_seconds(round(elapsed / new_mature))
-        if new_mature > 0 and has_tokens and tot is not None and tot.has_cost:
-            telemetry["avg_cost_per_mature"] = format_usd(
-                tot.cost_usd / new_mature, partial=bool(usage and usage.unpriced_models)
             )
         return telemetry
 
@@ -914,7 +911,12 @@ class DefaultWorkflow(BaseWorkflow):
             return None
         self.ensure_node_usage_loaded()
         node_u = self.by_node_usage.get(exploration_id)
-        exp_secs = self.exploration_pool.item_experiment_seconds(exploration_id)
+        exp_secs = 0
+        with suppress(FileNotFoundError):
+            item = self.exploration_pool.get(exploration_id)
+            exp_secs = sum(max(0, s) for s in item.prior_stage_durations) + (
+                item.experiment_duration_seconds or 0
+            )
         has_usage = node_u is not None and (node_u.total_tokens > 0 or node_u.cost_usd > 0.0)
         if not has_usage and exp_secs <= 0:
             return None

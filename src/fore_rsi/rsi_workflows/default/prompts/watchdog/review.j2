@@ -15,7 +15,8 @@ Use the records relevant to the question:
 - Exploration items: `{{ pool.directory.resolve() }}`. Each item's `progress.md` gives its current status; `record.md` holds its detailed notes, wall-clock experiment durations, and measurements.
 - Live experiment queue and running durations: {{ experiment_runtime | tojson }}
 - Session token usage, estimated USD cost, and compute telemetry: {{ usage_summary | tojson }}
-{% if reports %}- Previous review: `{{ reports[-1] }}`. Check its open items against current evidence. Record what was resolved, what still needs action, and what no longer applies to this revision.
+{% if budget_status is defined and budget_status %}- Configured task budget status (audit burn rate and queue overdue `mature` syntheses via Coordinator when appropriate): {{ budget_status | tojson }}
+{% endif %}{% if reports %}- Previous review: `{{ reports[-1] }}`. Check its open items against current evidence. Record what was resolved, what still needs action, and what no longer applies to this revision.
 {% endif %}- Session knowledge base: `{{ knowledge_base.directory }}` ({% if knowledge_base.active_session_index_path("knowledge") %}session knowledge: `{{ knowledge_base.active_session_index_path("knowledge") }}`; {% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}session meta-knowledge: `{{ knowledge_base.active_session_index_path("meta-knowledge") }}`; {% endif %}`knowledge/` for domain findings, `meta-knowledge/` for research & team process lessons{% for idx in knowledge_base.active_builtin_index_paths("meta-knowledge") %}; built-in meta-knowledge: `{{ idx }}`{% endfor %}{% for idx in knowledge_base.active_builtin_index_paths("knowledge") %}; built-in domain knowledge: `{{ idx }}`{% endfor %}).
 {% block extra_review_sources %}{% endblock %}
 Member conversations:

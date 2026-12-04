@@ -50,8 +50,11 @@ from fore_rsi.workflow_runtimes.workgroup import Workgroup
 from ..agents.experimenter import ExperimenterAgent
 from ..checkpoint import (
     DefaultWorkflowCheckpoint,
+    EvaluationMode,
     ExperimenterGroupCheckpoint,
+    ExperimentQueueHint,
     InterruptedRunCheckpoint,
+    QueuePriority,
 )
 
 if TYPE_CHECKING:
@@ -66,25 +69,19 @@ MAX_CHECK_INTERVAL_SECONDS = 1800.0
 PID_POLL_INTERVAL_SECONDS = 2.0
 MAX_FAST_LANE_BYPASSES = 3
 WARM_REUSE_WINDOW_SECONDS = 900.0
+CONTINUOUS_PIPELINE_RESET_TOKENS = 180_000
 EXPERIMENTS_WORKGROUP_NAME = "experiments"
-PRIORITY_SCORE_WEIGHTS: dict[str, int] = {
-    "critical": 45,
-    "high": 25,
-    "normal": 10,
-    "low": 0,
-}
 
 type ExperimentTrackingState = Literal["running", "waiting_for_capacity"]
 
 
 @dataclass
-class MemberWarmState:
-    """Ephemeral warm lineage, leased-unit, and reusable-tag state on a resident Experimenter."""
+class UnitWarmState:
+    """Ephemeral warm lineage and cache/daemon state held on a physical resource unit."""
 
+    owner: ExperimenterAgent | None = None
     last_item_id: str | None = None
     lineage_ids: frozenset[str] = frozenset()
-    units: tuple[str, ...] = ()
-    reusable_tags: frozenset[str] = frozenset()
     note: str = ""
     updated_at: float = 0.0
 
@@ -157,9 +154,10 @@ class ExperimentSubflow:
         self.assigned_experiments: dict[str, ExperimenterAgent] = {}
         self.running_experiments: dict[str, RunningExperiment] = {}
         self.dispatch_started_at: dict[str, float] = {}
-        # Per-member concurrency override (`True`: accept one concurrent item; `False`: pause dispatches).
+        # Per-member concurrency override (`True`: multiplex leased units; `False`: pause member dispatches).
         self.member_capacity_overrides: dict[ExperimenterAgent, bool] = {}
-        self.member_warm_states: dict[ExperimenterAgent, MemberWarmState] = {}
+        self.unit_warm_states: dict[str, UnitWarmState] = {}
+        self.queue_hints: dict[str, ExperimentQueueHint] = {}
         self.deferred_by: dict[str, set[ExperimenterAgent]] = {}
         self.fast_lane_bypasses: dict[str, int] = {}
         self.awaiting_cleanup: set[str] = set()
@@ -342,7 +340,7 @@ class ExperimentSubflow:
                     self.dormant_members.append(retiring)
             self.members.remove(retiring)
             self.member_capacity_overrides.pop(retiring, None)
-            self.member_warm_states.pop(retiring, None)
+            self.detach_member_warm_ownership(retiring)
             self.clear_member_deferrals(retiring)
             self.settle_abandoned_member_affinities(
                 retiring, "Experimenter retired before resuming interrupted measurement."
@@ -630,50 +628,40 @@ class ExperimentSubflow:
         accept_additional: bool,
         reason: str,
         *,
-        reusable_tags: Sequence[str] | None = None,
+        pause_member: bool = False,
     ) -> dict[str, object]:
-        """Record an Experimenter's proactive concurrent-capacity offer, saturation hold, or warm tags.
+        """Record an Experimenter's leased-unit multiplexing opt-in or host-saturation pause.
 
-        Called by the `set_experiment_capacity` MCP tool so busy Experimenters pull in additional
-        concurrent work only when they verify headroom, and optionally advertise ephemeral warm
-        tags (`reusable_tags`) so matching queued experiments run while that state is still hot.
+        Separates leased-unit multiplexing (`accept_additional=True`) from whole-member dispatch
+        holds (`pause_member=True`) so `accept_additional=False` never blocks automatic dispatch
+        onto dedicated free pool units while preserving host-saturation brakes when needed.
         """
         if (stop_reason := self.workflow.task.stop_reason) is not None:
             raise ValueError(stop_reason)
         if member not in self.members or member.state in (AgentState.RETIRED, AgentState.FAILED):
             raise ValueError("Only active resident Experimenters may update capacity.")
+        if accept_additional and pause_member:
+            raise ValueError("Cannot set both accept_additional=True and pause_member=True.")
 
+        has_active_load = bool(self.member_running_ids(member)) or any(
+            owner is member for owner in self.assigned_experiments.values()
+        )
         if accept_additional:
             self.member_capacity_overrides[member] = True
             self.clear_member_deferrals(member)
+        elif pause_member and has_active_load:
+            self.member_capacity_overrides[member] = False
         else:
             self.member_capacity_overrides.pop(member, None)
-
-        if reusable_tags is not None:
-            prior_warm = self.member_warm_states.get(member)
-            self.member_warm_states[member] = MemberWarmState(
-                last_item_id=prior_warm.last_item_id if prior_warm is not None else None,
-                lineage_ids=prior_warm.lineage_ids if prior_warm is not None else frozenset(),
-                units=(
-                    self.member_leased_units(member)
-                    or (prior_warm.units if prior_warm is not None else ())
-                ),
-                reusable_tags=frozenset(tag for tag in reusable_tags if tag),
-                note=reason,
-                updated_at=monotonic(),
-            )
 
         self.dispatch_requested.set()
         if hasattr(self.workflow, "exploration"):
             self.workflow.exploration.dispatch_requested.set()
+        override = self.member_capacity_overrides.get(member)
         return {
-            "accept_additional": accept_additional,
+            "accept_additional": override is True,
+            "new_dispatches_paused": override is False,
             "reason": reason,
-            "reusable_tags": sorted(
-                self.member_warm_states[member].reusable_tags
-                if member in self.member_warm_states
-                else ()
-            ),
             "free_resources": list(self.free_units()),
             "queued_count": len(self.unassigned_waiting_ids),
         }
@@ -721,15 +709,19 @@ class ExperimentSubflow:
     # ------------------------------------------------------------------
 
     def queue_exploration_item_for_experiment(
-        self, exploration_item_id: str,
+        self,
+        exploration_item_id: str,
+        *,
+        priority: QueuePriority | None = None,
+        evaluation_mode: EvaluationMode | None = None,
     ) -> asyncio.Future[str] | None:
         """Enqueue an approved exploration item for measurement and return its completion `Future`.
 
         Called by `ExplorationSubflow.implement_and_review_item`.
 
         Routing flow:
-            `Experimenter` role present --> `team_experiments` FIFO queue --> wake Experimenter dispatch
-            `Experimenter` role omitted --> `external_experiments` map   --> record `experiment_report.json` path
+            `Experimenter` role present --> `team_experiments` queue --> wake Experimenter dispatch
+            `Experimenter` role omitted --> `external_experiments` map --> record `experiment_report.json` path
         """
         if self.workflow.task.should_stop:
             return None
@@ -767,6 +759,13 @@ class ExperimentSubflow:
         self.exploration_pool.update(
             exploration_item_id, status="queued_for_experiment", record_entry=record,
         )
+        if priority is not None or evaluation_mode is not None:
+            self.queue_hints[exploration_item_id] = ExperimentQueueHint(
+                priority=priority or "normal",
+                evaluation_mode=evaluation_mode,
+            )
+        else:
+            self.queue_hints.pop(exploration_item_id, None)
         completion = asyncio.get_running_loop().create_future()
         if team_measures:
             # Prioritize baseline `#0` (and its command-fix retries) ahead of queued candidates.
@@ -779,6 +778,7 @@ class ExperimentSubflow:
                 self.team_experiments[exploration_item_id] = completion
         else:
             self.external_experiments[exploration_item_id] = completion
+        self.workflow.save_checkpoint()
         self.dispatch_requested.set()
         return completion
 
@@ -882,7 +882,7 @@ class ExperimentSubflow:
             ordered_candidates = sorted(
                 available_members,
                 key=lambda m: (
-                    -self.warm_affinity_level(item, m, usable_free, now),
+                    -self.member_warm_affinity(item, m, usable_free, now),
                     len(self.member_running_ids(m)) + len(batches.get(m, ())),
                     member_order[m],
                 ),
@@ -890,6 +890,14 @@ class ExperimentSubflow:
             matched_member: ExperimenterAgent | None = None
             initial_lease: tuple[str, ...] = ()
             used_multiplex = False
+            free_set = set(usable_free)
+            warm_free_entries = [
+                (-lvl, idx, unit)
+                for idx, unit in enumerate(usable_free)
+                if (lvl := self.unit_warm_level(item, unit, free_set, now)) >= 1
+            ]
+            warm_free_entries.sort()
+            preferred_warm = tuple(unit for _, _, unit in warm_free_entries)
             for member in ordered_candidates:
                 if member in self.deferred_by.get(item_id, ()):
                     continue
@@ -901,16 +909,21 @@ class ExperimentSubflow:
                 ):
                     continue
                 capacity_override = self.member_capacity_overrides.get(member)
+                has_existing_load = bool(self.member_running_ids(member)) or bool(existing_batch)
+                if (
+                    capacity_override is False
+                    and has_existing_load
+                    and item_id not in self.interrupted_runs
+                ):
+                    continue
                 pinned_for_item = self.interrupted_item_units(item_id, member)
-                warm_level = self.warm_affinity_level(item, member, usable_free, now)
-                warm_state = self.member_warm_states.get(member)
-                preferred_warm = (
-                    tuple(u for u in warm_state.units if u in usable_free)
-                    if warm_level >= 2 and warm_state is not None
-                    else ()
+                member_warm = tuple(
+                    unit
+                    for unit in preferred_warm
+                    if (st := self.unit_warm_states.get(unit)) is not None and st.owner is member
                 )
                 combined_free = tuple(
-                    dict.fromkeys((*pinned_for_item, *preferred_warm, *usable_free))
+                    dict.fromkeys((*pinned_for_item, *member_warm, *preferred_warm, *usable_free))
                 )
                 if len(combined_free) >= needed:
                     matched_member = member
@@ -1006,8 +1019,18 @@ class ExperimentSubflow:
             if (
                 self.workflow.has_experiment_runbook()
                 and not member.agent_runtime.has_active_foreground_work()
+                and not getattr(member.agent_runtime, "awaiting_background_tasks", False)
             ):
-                await member.reset_conversation_if_bloated()
+                running_ids = self.member_running_ids(member)
+                if not running_ids:
+                    await member.reset_conversation_if_bloated()
+                elif all(
+                    (run := self.running_experiments.get(rid)) is not None and run.pid is not None
+                    for rid in running_ids
+                ):
+                    await member.reset_conversation_if_bloated(
+                        max_prompt_tokens=CONTINUOUS_PIPELINE_RESET_TOKENS
+                    )
             failure_reason = await member.run_experiments(assignments)
             self.consecutive_team_failures = 0
         except AgentQuotaExhaustedError as error:
@@ -1047,11 +1070,6 @@ class ExperimentSubflow:
         member.turn_settled_ids.clear()
         try:
             if not self.workflow.task.should_stop:
-                if (
-                    self.workflow.has_experiment_runbook()
-                    and not member.agent_runtime.has_active_foreground_work()
-                ):
-                    await member.reset_conversation_if_bloated()
                 failure_reason = await member.check_experiments(due_ids)
                 self.consecutive_team_failures = 0
         except AgentQuotaExhaustedError as error:
@@ -1094,7 +1112,6 @@ class ExperimentSubflow:
         check_after_seconds: float | None = None,
         resource_ids: list[str] | None = None,
         required_units: int | None = None,
-        reusable_tags: Sequence[str] | None = None,
     ) -> dict[str, object]:
         """Register background execution or team-wide capacity deferral (`track_experiment` MCP tool)."""
         if (stop_reason := self.workflow.task.stop_reason) is not None:
@@ -1230,25 +1247,20 @@ class ExperimentSubflow:
                 cmd_block = "\n".join(resolved_commands)
                 entry_lines.append(f"\n```sh\n{cmd_block}\n```")
             record_entry = "\n".join(entry_lines) + "\n"
-        resolved_tags = (
-            [tag for tag in reusable_tags if tag]
-            if reusable_tags is not None
-            else list(item.reusable_tags)
-        )
-        self.member_warm_states[member] = MemberWarmState(
-            last_item_id=exploration_id,
-            lineage_ids=frozenset({exploration_id, *item.parent_exploration_ids}),
-            units=leased_units,
-            reusable_tags=frozenset(resolved_tags),
-            note=note,
-            updated_at=now,
-        )
+        lineage = frozenset({exploration_id, *item.parent_exploration_ids})
+        for unit in leased_units:
+            self.unit_warm_states[unit] = UnitWarmState(
+                owner=member,
+                last_item_id=exploration_id,
+                lineage_ids=lineage,
+                note=note,
+                updated_at=now,
+            )
         self.exploration_pool.update(
             exploration_id,
             status="experimenting",
             experiment_commands=resolved_commands,
             estimated_seconds=resolved_estimate,
-            reusable_tags=resolved_tags,
             experiment_summary=None,
             record_entry=record_entry,
         )
@@ -1369,17 +1381,21 @@ class ExperimentSubflow:
             if item_id == exclude_id:
                 continue
             item = self.exploration_pool.get(item_id)
+            hint = self.queue_hints.get(item_id)
             row: dict[str, object] = {
                 "exploration_id": item_id,
                 "name": item.name,
-                "priority": item.experiment_priority,
+                "parents": list(item.parent_exploration_ids),
+                "priority": hint.priority if hint is not None else "normal",
                 "required_units": item.required_units,
                 "prior_stages": len(item.prior_stage_durations),
             }
+            if hint is not None and hint.evaluation_mode is not None:
+                row["evaluation_mode"] = hint.evaluation_mode
             if item.estimated_seconds is not None:
                 row["estimated_seconds"] = item.estimated_seconds
-            if item.reusable_tags:
-                row["reusable_tags"] = list(item.reusable_tags)
+            if item.experiment_spec:
+                row["spec_preview"] = " ".join(item.experiment_spec.split())[:140]
             if member is not None:
                 row["deferred_on_you"] = member in self.deferred_by.get(item_id, ())
             entries.append(row)
@@ -1392,6 +1408,7 @@ class ExperimentSubflow:
             "your_leased_resources": list(self.member_leased_units(member)),
             "your_warm_state": self.describe_member_warm_state(member),
             "accepting_additional_concurrent": override is True,
+            "new_dispatches_paused": override is False,
             "free_resources": list(self.free_units()),
             "active_leases": self.resource_assignments(),
             "active_runs": self.describe_member_runs(member),
@@ -1547,6 +1564,7 @@ class ExperimentSubflow:
         self.interrupted_runs.pop(exploration_item_id, None)
         self.experiment_leases.pop(exploration_item_id, None)
         self.fast_lane_bypasses.pop(exploration_item_id, None)
+        self.queue_hints.pop(exploration_item_id, None)
         self.awaiting_cleanup.discard(exploration_item_id)
         if exploration_item_id in self.external_experiments:
             completion = self.external_experiments.pop(exploration_item_id)
@@ -1554,32 +1572,26 @@ class ExperimentSubflow:
             self.assigned_experiments.pop(exploration_item_id, None)
             completion = self.team_experiments.pop(exploration_item_id)
         if owner is not None:
-            if (
-                self.member_capacity_overrides.get(owner) is True
-                and not self.member_running_ids(owner)
-            ):
+            override = self.member_capacity_overrides.get(owner)
+            if override is False or (override is True and not self.member_running_ids(owner)):
                 self.member_capacity_overrides.pop(owner, None)
             if cleanup_evidence is None:
                 all_failed = bool(report.measurements) and all(
                     m.status == "failed" for m in report.measurements
                 )
-                prior_warm = self.member_warm_states.get(owner)
-                active_tags: set[str] = set()
-                for running_id in self.member_running_ids(owner):
-                    active_tags.update(self.exploration_pool.get(running_id).reusable_tags)
-                preserved_tags = (
-                    frozenset()
-                    if all_failed
-                    else frozenset((*item.reusable_tags, *active_tags))
-                )
-                self.member_warm_states[owner] = MemberWarmState(
-                    last_item_id=exploration_item_id,
-                    lineage_ids=frozenset({exploration_item_id, *item.parent_exploration_ids}),
-                    units=held_units or (prior_warm.units if prior_warm is not None else ()),
-                    reusable_tags=preserved_tags,
-                    note=report.summary or (prior_warm.note if prior_warm is not None else ""),
-                    updated_at=monotonic(),
-                )
+                now = monotonic()
+                lineage = frozenset({exploration_item_id, *item.parent_exploration_ids})
+                for unit in held_units:
+                    if all_failed:
+                        self.unit_warm_states.pop(unit, None)
+                    else:
+                        self.unit_warm_states[unit] = UnitWarmState(
+                            owner=owner,
+                            last_item_id=exploration_item_id,
+                            lineage_ids=lineage,
+                            note=report.summary or "",
+                            updated_at=now,
+                        )
         self.unblock_satisfied_deferrals(released_owner=owner)
         if not completion.done():
             completion.set_result(exploration_item_id)
@@ -1711,6 +1723,10 @@ class ExperimentSubflow:
         self.interrupted_runs = {
             item_id: entry.model_copy(deep=True)
             for item_id, entry in checkpoint.interrupted_runs.items()
+        }
+        self.queue_hints = {
+            item_id: hint.model_copy(deep=True)
+            for item_id, hint in checkpoint.experiment_queue_hints.items()
         }
         priority_owners = {
             entry.owner for entry in self.interrupted_runs.values() if entry.owner is not None
@@ -1971,7 +1987,7 @@ class ExperimentSubflow:
 
         self.busy_members.discard(member)
         self.member_capacity_overrides.pop(member, None)
-        self.member_warm_states.pop(member, None)
+        self.detach_member_warm_ownership(member)
         self.clear_member_deferrals(member)
         if member in self.members:
             self.members.remove(member)
@@ -2010,7 +2026,7 @@ class ExperimentSubflow:
 
         self.busy_members.discard(member)
         self.member_capacity_overrides.pop(member, None)
-        self.member_warm_states.pop(member, None)
+        self.detach_member_warm_ownership(member)
         self.clear_member_deferrals(member)
         if member in self.members:
             self.members.remove(member)
@@ -2042,7 +2058,7 @@ class ExperimentSubflow:
         if member.state != AgentState.FAILED or self.workflow.shutting_down:
             return
         self.member_capacity_overrides.pop(member, None)
-        self.member_warm_states.pop(member, None)
+        self.detach_member_warm_ownership(member)
         for item_id, run in tuple(self.running_experiments.items()):
             if run.owner is member:
                 self.finish_measurement(
@@ -2285,6 +2301,7 @@ class ExperimentSubflow:
                 "pid_running": (not run.pid_exited) if run.pid is not None else None,
                 "seconds_until_check": int(max(0.0, run.next_check_at - now)),
                 "units": list(self.experiment_leases.get(item_id, run.units)),
+                "experiment_commands": list(item.experiment_commands),
                 "note": run.note,
                 "code_workspace_path": item.code_workspace_path,
                 "artifacts_directory": str(
@@ -2382,59 +2399,55 @@ class ExperimentSubflow:
             and self.pending_team_revision is None
         )
 
-    def describe_member_warm_state(
-        self, member: ExperimenterAgent,
-    ) -> dict[str, object] | None:
-        """Return a serializable snapshot of `member`'s fresh warm state, or `None` when expired."""
-        warm = self.member_warm_states.get(member)
-        if warm is None:
-            return None
-        age = monotonic() - warm.updated_at
-        if not self.member_running_ids(member) and age > WARM_REUSE_WINDOW_SECONDS:
-            return None
+    def detach_member_warm_ownership(self, member: ExperimenterAgent) -> None:
+        """Clear `owner` references to a retired/failed `member` while keeping unit cache warmth."""
+        for warm in self.unit_warm_states.values():
+            if warm.owner is member:
+                warm.owner = None
+
+    def snapshot_queue_hints(self) -> dict[str, ExperimentQueueHint]:
+        """Serialize active queued-item scheduling hints for `checkpoint.json`."""
         return {
-            "last_exploration_id": warm.last_item_id,
-            "units": list(warm.units),
-            "reusable_tags": sorted(warm.reusable_tags),
-            "age_seconds": int(max(0.0, age)),
-            "note": warm.note,
+            item_id: hint.model_copy(deep=True)
+            for item_id, hint in self.queue_hints.items()
+            if item_id in self.team_experiments and item_id not in self.awaiting_cleanup
         }
 
-    def warm_affinity_level(
+    def describe_member_warm_state(
+        self, member: ExperimenterAgent,
+    ) -> list[dict[str, object]] | None:
+        """Return fresh per-unit warm lineage snapshots last touched by `member`, or `None`."""
+        now = monotonic()
+        leased_by_member = set(self.member_leased_units(member))
+        snapshots: list[dict[str, object]] = []
+        for unit, warm in self.unit_warm_states.items():
+            if warm.owner is not member or unit not in self.resource_units:
+                continue
+            age = now - warm.updated_at
+            if unit not in leased_by_member and age > WARM_REUSE_WINDOW_SECONDS:
+                continue
+            snapshots.append({
+                "unit": unit,
+                "last_exploration_id": warm.last_item_id,
+                "age_seconds": int(max(0.0, age)),
+                "note": warm.note,
+            })
+        return snapshots or None
+
+    def unit_warm_level(
         self,
         item: ExplorationItem,
-        member: ExperimenterAgent,
-        free_pool: Collection[str],
+        unit: str,
+        free_set: set[str],
         now: float,
     ) -> int:
-        """Score (`0..3`) how strongly `item` can reuse `member`'s currently hot environment/lineage."""
-        warm = self.member_warm_states.get(member)
-        if warm is None:
+        """Return lineage warm-reuse level (`0..3`) between `item` and physical `unit`."""
+        warm = self.unit_warm_states.get(unit)
+        if warm is None or unit not in self.resource_units:
             return 0
-        if not self.member_running_ids(member) and (now - warm.updated_at) > WARM_REUSE_WINDOW_SECONDS:
+        if unit in free_set and (now - warm.updated_at) > WARM_REUSE_WINDOW_SECONDS:
             return 0
-        units_accessible = not warm.units or bool(
-            set(warm.units) & (set(free_pool) | set(self.member_leased_units(member)))
-        )
-        shared_parents = (frozenset(item.parent_exploration_ids) - {BASELINE_ID}) & (
-            warm.lineage_ids - {BASELINE_ID}
-        )
-        if not units_accessible:
-            if (
-                (item.exploration_id is not None and item.exploration_id == warm.last_item_id)
-                or (
-                    warm.last_item_id is not None
-                    and warm.last_item_id != BASELINE_ID
-                    and warm.last_item_id in item.parent_exploration_ids
-                )
-                or bool(shared_parents)
-            ):
-                return 1
-            return 0
-        if (
-            (item.exploration_id is not None and item.exploration_id == warm.last_item_id)
-            or bool(frozenset(item.reusable_tags) & warm.reusable_tags)
-        ):
+        if item.exploration_id is not None and item.exploration_id == warm.last_item_id:
             return 3
         if (
             warm.last_item_id is not None
@@ -2442,51 +2455,93 @@ class ExperimentSubflow:
             and warm.last_item_id in item.parent_exploration_ids
         ):
             return 2
-        if shared_parents:
-            return 2 if bool(set(warm.units) & set(free_pool)) else 1
-        return 0
+        shared_parents = (frozenset(item.parent_exploration_ids) - {BASELINE_ID}) & (
+            warm.lineage_ids - {BASELINE_ID}
+        )
+        return 1 if shared_parents else 0
 
-    def item_dispatch_score(
+    def member_warm_affinity(
+        self,
+        item: ExplorationItem,
+        member: ExperimenterAgent,
+        free_pool: Collection[str],
+        now: float,
+    ) -> int:
+        """Score how strongly `member` owns a currently accessible warm unit matching `item`."""
+        free_set = set(free_pool)
+        accessible = free_set | set(self.member_leased_units(member))
+        best = 0
+        for unit in accessible:
+            warm = self.unit_warm_states.get(unit)
+            if warm is None or warm.owner is not member:
+                continue
+            best = max(best, self.unit_warm_level(item, unit, free_set, now))
+        return best
+
+    def item_dispatch_key(
         self,
         item: ExplorationItem,
         *,
         active_warm_members: Sequence[ExperimenterAgent] = (),
         free_pool: Collection[str] = (),
         now: float | None = None,
-    ) -> int:
-        """Compute composite dispatch score from priority, structural value, warm reuse, and duration."""
+    ) -> tuple[int, int, int, int, int, int]:
+        """Return deterministic dispatch tuple `(starved_gate, -hot_unit, -hot_owner, tier, mode, est)`.
+
+        Orders `#0`/resumed items first in `ordered_waiting_ids`, then:
+            1. `starved_gate`: promotes runnable items bypassed `>= MAX_FAST_LANE_BYPASSES` times
+            2. `-hot_unit` / `-hot_owner`: grabs ephemeral warm state (`advance_experiment` on the
+               same node `3`, or direct child `2`) while its physical unit is still free in `free_pool`
+            3. `tier`: compounds high-leverage work (`high` priority, multi-parent syntheses, and
+               fast stage screens `0`; targeted `"screen"` checks, stage promotions, and coalescing
+               multi-unit runs `1`; normal full evaluations `2`; `low` priority `3`)
+            4. `mode` / `est`: runs fast screens ahead of full benchmarks before FIFO tie-breaking
+        """
+        stamp = monotonic() if now is None else now
         item_id = item.exploration_id or ""
         bypasses = self.fast_lane_bypasses.get(item_id, 0)
-        score = PRIORITY_SCORE_WEIGHTS.get(item.experiment_priority, 10)
-        if any(s > 0 for s in item.prior_stage_durations):
-            score += 18
-        if len(item.parent_exploration_ids) > 1:
-            score += 16
-        if item_id in self.deferred_by or (max(1, item.required_units) > 1 and bypasses >= 1):
-            score += 20
+        starved_gate = 0 if bypasses >= MAX_FAST_LANE_BYPASSES else 1
 
-        if active_warm_members:
-            stamp = monotonic() if now is None else now
-            best_warm = max(
-                (self.warm_affinity_level(item, m, free_pool, stamp) for m in active_warm_members),
-                default=0,
+        free_set = set(free_pool)
+        best_free_unit = max(
+            (self.unit_warm_level(item, u, free_set, stamp) for u in free_pool),
+            default=0,
+        )
+        hot_unit = best_free_unit if best_free_unit >= 2 else 0
+        idle_set = set(active_warm_members)
+        hot_owner = (
+            1
+            if hot_unit >= 2
+            and any(
+                (st := self.unit_warm_states.get(u)) is not None
+                and st.owner in idle_set
+                and self.unit_warm_level(item, u, free_set, stamp) == best_free_unit
+                for u in free_pool
             )
-            score += {3: 32, 2: 16, 1: 6}.get(best_warm, 0)
+            else 0
+        )
 
-        est = item.estimated_seconds
-        if est is None:
-            score += 4
-        elif est <= 90:
-            score += 22
-        elif est <= 240:
-            score += 14
-        elif est <= 600:
-            score += 5
-        elif est > 900:
-            score -= 6
+        hint = self.queue_hints.get(item_id)
+        priority = hint.priority if hint is not None else "normal"
+        eval_mode = hint.evaluation_mode if hint is not None else None
+        is_synthesis = len(item.parent_exploration_ids) > 1
+        is_stage_promo = any(s > 0 for s in item.prior_stage_durations)
+        is_coalescing = item_id in self.deferred_by or (
+            max(1, item.required_units) > 1 and bypasses >= 1
+        )
+        is_screen = eval_mode == "screen"
+        if priority == "high" or is_synthesis or (is_stage_promo and is_screen):
+            tier = 0
+        elif is_screen or is_stage_promo or is_coalescing:
+            tier = 1
+        elif priority == "low":
+            tier = 3
+        else:
+            tier = 2
 
-        score += 4 * bypasses
-        return score
+        mode_rank = 0 if is_screen else (1 if eval_mode is None else 2)
+        est_rank = item.estimated_seconds if item.estimated_seconds is not None else 300
+        return (starved_gate, -hot_unit, -hot_owner, tier, mode_rank, est_rank)
 
     def ordered_waiting_ids(
         self,
@@ -2495,10 +2550,10 @@ class ExperimentSubflow:
         free_pool: Collection[str] = (),
         now: float | None = None,
     ) -> tuple[str, ...]:
-        """Order unassigned queued IDs by `#0`/resumed head, anti-starvation gate, composite score, duration, and FIFO."""
+        """Order unassigned queued IDs by `#0`/resumed head, dispatch tuple, and FIFO arrival."""
         stamp = monotonic() if now is None else now
         head: list[str] = []
-        candidates: list[tuple[int, int, int, int, str]] = []
+        candidates: list[tuple[tuple[int, int, int, int, int, int], int, str]] = []
         for queue_index, item_id in enumerate(self.team_experiments):
             if item_id in self.assigned_experiments or item_id in self.awaiting_cleanup:
                 continue
@@ -2506,19 +2561,15 @@ class ExperimentSubflow:
                 head.append(item_id)
                 continue
             item = self.exploration_pool.get(item_id)
-            starved_gate = (
-                0 if self.fast_lane_bypasses.get(item_id, 0) >= MAX_FAST_LANE_BYPASSES else 1
-            )
-            score = self.item_dispatch_score(
+            key = self.item_dispatch_key(
                 item,
                 active_warm_members=active_warm_members,
                 free_pool=free_pool,
                 now=stamp,
             )
-            duration_tiebreak = item.estimated_seconds if item.estimated_seconds is not None else 300
-            candidates.append((starved_gate, -score, duration_tiebreak, queue_index, item_id))
+            candidates.append((key, queue_index, item_id))
         candidates.sort()
-        return (*head, *(entry[4] for entry in candidates))
+        return (*head, *(entry[2] for entry in candidates))
 
     @property
     def unassigned_waiting_ids(self) -> tuple[str, ...]:
@@ -2534,10 +2585,25 @@ class ExperimentSubflow:
         )
 
     def record_fast_lane_dispatch(self, dispatched_id: str) -> None:
-        """Increment anti-starvation counters on older queued items bypassed by `dispatched_id`."""
+        """Increment anti-starvation counters only on older runnable items bypassed by `dispatched_id`."""
         self.fast_lane_bypasses.pop(dispatched_id, None)
         if dispatched_id == BASELINE_ID or dispatched_id in self.interrupted_runs:
             return
+        total_units = max(1, len(self.resource_units))
+        healthy_pool_size = max(1, total_units - len(self.cleanup_blocked_units()))
+        free_pool = self.free_units()
+        now = monotonic()
+        active_members = [
+            m
+            for m in self.members
+            if m not in self.busy_members and m.state not in (AgentState.RETIRED, AgentState.FAILED)
+        ]
+        dispatched_key = self.item_dispatch_key(
+            self.exploration_pool.get(dispatched_id),
+            active_warm_members=active_members,
+            free_pool=free_pool,
+            now=now,
+        )
         for older_id in self.team_experiments:
             if older_id == dispatched_id:
                 break
@@ -2548,7 +2614,19 @@ class ExperimentSubflow:
                 or older_id in self.interrupted_runs
             ):
                 continue
-            self.fast_lane_bypasses[older_id] = self.fast_lane_bypasses.get(older_id, 0) + 1
+            older_item = self.exploration_pool.get(older_id)
+            raw_need = max(1, older_item.required_units)
+            older_need = 1 if raw_need > total_units else raw_need
+            if older_need > healthy_pool_size:
+                continue
+            older_key = self.item_dispatch_key(
+                older_item,
+                active_warm_members=active_members,
+                free_pool=free_pool,
+                now=now,
+            )
+            if dispatched_key < older_key:
+                self.fast_lane_bypasses[older_id] = self.fast_lane_bypasses.get(older_id, 0) + 1
 
     def resolve_queue_blocker(self) -> str | None:
         """Return an operator-visible blocker banner when queued items are stalled on cleanup holds."""

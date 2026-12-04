@@ -37,7 +37,6 @@ from pydantic import (
 from rich.cells import cell_len
 
 from fore_rsi.reporting import (
-    BASELINE_ID,
     ComparisonKey,
     comparable_groups,
     comparison_baseline,
@@ -58,12 +57,10 @@ __all__ = [
     "EXPLORATION_RECORD_FILENAME",
     "MAX_EXPLORATION_NAME_CELLS",
     "PROGRESS_FILENAME",
-    "ExperimentPriority",
     "ExplorationItem",
     "ExplorationItemStatus",
     "ExplorationPool",
     "ExplorationSubmission",
-    "PoolPaceCounts",
     "SessionProgress",
     "format_seconds",
     "query_explorations",
@@ -84,8 +81,7 @@ UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     experiment_commands=:experiment_commands, estimated_seconds=:estimated_seconds,
     prior_stage_durations=:prior_stage_durations,
     experiment_duration_seconds=:experiment_duration_seconds,
-    required_units=:required_units, experiment_priority=:experiment_priority,
-    reusable_tags=:reusable_tags, target_metrics=:target_metrics,
+    required_units=:required_units, target_metrics=:target_metrics,
     experiment_result=:experiment_result, experiment_summary=:experiment_summary,
     measurements=:measurements, analysis_summary=:analysis_summary,
     adopted_conditions=:adopted_conditions,
@@ -103,7 +99,6 @@ ExplorationItemStatus = Literal[
     "retired",
     "mature",
 ]
-ExperimentPriority = Literal["critical", "high", "normal", "low"]
 
 
 MAX_EXPLORATION_NAME_CELLS = 28
@@ -164,27 +159,6 @@ class ExplorationSubmission(BaseModel):
         default=1,
         description="Number of units from experiment_resources.units required concurrently by the experiment.",
     )
-    experiment_priority: ExperimentPriority = Field(
-        default="normal",
-        description=(
-            "Relative scheduling priority ('critical', 'high', 'normal', or 'low') reflecting "
-            "expected frontier impact or unblocking urgency."
-        ),
-    )
-    estimated_seconds: PositiveInt | None = Field(
-        default=None,
-        description=(
-            "Estimated wall-clock runtime in seconds (fast screens schedule ahead of long "
-            "benchmarks; refined by the Experimenter before launch)."
-        ),
-    )
-    reusable_tags: list[SingleLineText] = Field(
-        default_factory=list,
-        description=(
-            "Optional short tags identifying warm services, loaded checkpoints/datasets, or cached "
-            "states this experiment can reuse or leave warm."
-        ),
-    )
     target_metrics: list[MetricTarget] = Field(
         default_factory=list,
         description="Canonical (condition, metric, unit, direction) targets declared for comparable runs.",
@@ -218,6 +192,10 @@ class ExplorationItem(ExplorationSubmission):
     experiment_commands: list[RequiredText] = Field(
         default_factory=list,
         description="Concrete shell commands constructed and executed by the Experimenter.",
+    )
+    estimated_seconds: PositiveInt | None = Field(
+        default=None,
+        description="Pre-run wall-clock runtime estimate in seconds determined by the Experimenter.",
     )
     prior_stage_durations: list[int] = Field(
         default_factory=list,
@@ -265,18 +243,6 @@ class SessionProgress:
     blocked_experiments: frozenset[str] = frozenset()
 
 
-@dataclass(frozen=True)
-class PoolPaceCounts:
-    """Cached O(1) pool outcome and experiment-compute aggregates invalidated on SQLite commits."""
-
-    non_reused_total: int = 0
-    new_mature: int = 0
-    settled: int = 0
-    in_flight: int = 0
-    experiment_wall_seconds: int = 0
-    experiment_unit_seconds: int = 0
-
-
 class ExplorationPool:
     """Own durable exploration lineage in SQLite and synchronized per-item Markdown records.
 
@@ -307,7 +273,6 @@ class ExplorationPool:
         self.cached_all_items: tuple[ExplorationItem, ...] = ()
         self.cached_items_by_id: dict[str, ExplorationItem] = {}
         self.cached_catalog: tuple[dict[str, object], ...] | None = None
-        self.cached_pace_counts: PoolPaceCounts | None = None
         if not read_only:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.initialize_schema()
@@ -367,15 +332,13 @@ class ExplorationPool:
                    (exploration_id, task_revision_number, name, description, status, branch_stop_reason,
                     cleanup_pending, reused_from, parent_exploration_ids, code_workspace_path, experiment_spec,
                     experiment_commands, estimated_seconds, prior_stage_durations,
-                    experiment_duration_seconds, required_units, experiment_priority, reusable_tags,
-                    target_metrics, experiment_result,
+                    experiment_duration_seconds, required_units, target_metrics, experiment_result,
                     experiment_summary, measurements, analysis_summary, adopted_conditions,
                     workgroup_name, explorer_name, checker_name, experimenter_name)
                    VALUES (:exploration_id, :task_revision_number, :name, :description, :status, :branch_stop_reason,
                            :cleanup_pending, :reused_from, :parent_exploration_ids, :code_workspace_path, :experiment_spec,
                            :experiment_commands, :estimated_seconds, :prior_stage_durations,
-                           :experiment_duration_seconds, :required_units, :experiment_priority, :reusable_tags,
-                           :target_metrics, :experiment_result,
+                           :experiment_duration_seconds, :required_units, :target_metrics, :experiment_result,
                            :experiment_summary, :measurements, :analysis_summary, :adopted_conditions,
                            :workgroup_name, :explorer_name, :checker_name, :experimenter_name)""",
                 row_values(item),
@@ -625,9 +588,6 @@ class ExplorationPool:
         experiment_spec: str,
         record_entry: str,
         required_units: int | None = None,
-        experiment_priority: ExperimentPriority | None = None,
-        estimated_seconds: int | None = None,
-        reusable_tags: builtins.list[str] | None = None,
         target_metrics: builtins.list[MetricTarget] | None = None,
     ) -> ExplorationItem:
         """Archive an item's failed `experiment_report.json` and reset its state for a measurement retry.
@@ -653,7 +613,7 @@ class ExplorationPool:
                 "status": "exploring",
                 "experiment_spec": experiment_spec,
                 "experiment_commands": [],
-                "estimated_seconds": estimated_seconds,
+                "estimated_seconds": None,
                 "experiment_duration_seconds": None,
                 "experiment_result": None,
                 "experiment_summary": None,
@@ -663,10 +623,6 @@ class ExplorationPool:
             }
             if required_units is not None:
                 changes["required_units"] = required_units
-            if experiment_priority is not None:
-                changes["experiment_priority"] = experiment_priority
-            if reusable_tags is not None:
-                changes["reusable_tags"] = reusable_tags
             if target_metrics is not None:
                 changes["target_metrics"] = target_metrics
             updated = ExplorationItem.model_validate(
@@ -907,71 +863,6 @@ class ExplorationPool:
             self.cached_catalog = tuple(catalog)
             return [dict(row) for row in self.cached_catalog]
 
-    def pace_counts(self) -> PoolPaceCounts:
-        """Return cached O(1) candidate outcome and experiment-compute totals across the pool."""
-        with self.cache_lock:
-            try:
-                items = self.refresh_snapshot_cache(require_db=False)
-            except FileNotFoundError:
-                return PoolPaceCounts()
-            if not items:
-                return PoolPaceCounts()
-            if self.cached_pace_counts is not None:
-                return self.cached_pace_counts
-            active_statuses = {
-                "pending_confirmation",
-                "approved",
-                "exploring",
-                "queued_for_experiment",
-                "experimenting",
-            }
-            non_reused = 0
-            new_mature = 0
-            settled = 0
-            in_flight = 0
-            wall_seconds = 0
-            unit_seconds = 0
-            for item in items:
-                item_secs = sum(max(0, s) for s in item.prior_stage_durations) + (
-                    item.experiment_duration_seconds or 0
-                )
-                if item_secs > 0:
-                    wall_seconds += item_secs
-                    unit_seconds += item_secs * max(1, item.required_units)
-                if item.exploration_id == BASELINE_ID or item.reused_from is not None:
-                    continue
-                non_reused += 1
-                if item.status == "mature":
-                    new_mature += 1
-                    settled += 1
-                elif item.status in {"retired", "rejected"}:
-                    settled += 1
-                elif item.status in active_statuses:
-                    in_flight += 1
-            self.cached_pace_counts = PoolPaceCounts(
-                non_reused_total=non_reused,
-                new_mature=new_mature,
-                settled=settled,
-                in_flight=in_flight,
-                experiment_wall_seconds=wall_seconds,
-                experiment_unit_seconds=unit_seconds,
-            )
-            return self.cached_pace_counts
-
-    def item_experiment_seconds(self, exploration_id: str) -> int:
-        """Return accumulated completed experiment wall seconds for `exploration_id` without copying."""
-        with self.cache_lock:
-            try:
-                self.refresh_snapshot_cache(require_db=False)
-            except FileNotFoundError:
-                return 0
-            item = self.cached_items_by_id.get(exploration_id)
-            if item is None:
-                return 0
-            return sum(max(0, s) for s in item.prior_stage_durations) + (
-                item.experiment_duration_seconds or 0
-            )
-
     def shares_workspace_checkout(self, exploration_id: str, resolved_checkout: Path) -> bool:
         """Return True if any other non-rejected item references `resolved_checkout`."""
         with self.cache_lock:
@@ -995,7 +886,6 @@ class ExplorationPool:
                 if other_ws.resolve() == resolved_checkout:
                     return True
             return False
-
     # ------------------------------------------------------------------
     # Live session progress and viewer polling
     # ------------------------------------------------------------------
@@ -1142,7 +1032,6 @@ class ExplorationPool:
         with self.cache_lock:
             self.cached_token = None
             self.cached_catalog = None
-            self.cached_pace_counts = None
         if notify and self.on_update is not None:
             self.on_update()
 
@@ -1154,7 +1043,6 @@ class ExplorationPool:
             self.cached_all_items = ()
             self.cached_items_by_id = {}
             self.cached_catalog = None
-            self.cached_pace_counts = None
             if require_db and self.read_only:
                 raise FileNotFoundError(self.database_path)
             if not self.read_only:
@@ -1165,7 +1053,6 @@ class ExplorationPool:
                     item.exploration_id: item for item in items if item.exploration_id is not None
                 }
                 self.cached_catalog = None
-                self.cached_pace_counts = None
                 self.cached_token = database_commit_token(self.database_path)
                 return self.cached_all_items
             return ()
@@ -1179,7 +1066,6 @@ class ExplorationPool:
             item.exploration_id: item for item in items if item.exploration_id is not None
         }
         self.cached_catalog = None
-        self.cached_pace_counts = None
         self.cached_token = post_token if post_token == token else None
         return self.cached_all_items
 
@@ -1235,8 +1121,6 @@ class ExplorationPool:
                 "prior_stage_durations": "TEXT NOT NULL DEFAULT '[]'",
                 "experiment_duration_seconds": "INTEGER",
                 "required_units": "INTEGER NOT NULL DEFAULT 1",
-                "experiment_priority": "TEXT NOT NULL DEFAULT 'normal'",
-                "reusable_tags": "TEXT NOT NULL DEFAULT '[]'",
                 "target_metrics": "TEXT NOT NULL DEFAULT '[]'",
                 "experiment_summary": "TEXT",
                 "measurements": "TEXT NOT NULL DEFAULT '[]'",
@@ -1449,21 +1333,11 @@ def progress_markdown(item: ExplorationItem) -> str:
         f"- Experiment duration: {', '.join(timing_details)}\n" if timing_details else ""
     )
     summary = f"- Experiment: {item.experiment_summary}\n" if item.experiment_summary else ""
-    priority_line = (
-        f"- Priority: `{item.experiment_priority}`\n"
-        if item.experiment_priority != "normal"
-        else ""
-    )
-    tags_line = (
-        f"- Reusable tags: {', '.join(f'`{t}`' for t in item.reusable_tags)}\n"
-        if item.reusable_tags
-        else ""
-    )
     reused = f"- Reused from: `{item.reused_from}`\n" if item.reused_from else ""
     status = "blocked" if item.cleanup_pending else item.status
     header = (
         f"# Exploration {item.exploration_id}: {item.name}\n\n{item.description}\n\n"
-        f"- Status: `{status}`\n{reused}{priority_line}{tags_line}"
+        f"- Status: `{status}`\n{reused}"
         f"- Parents: {parents}\n- Recorded checkout: {checkout}\n{timing_line}{summary}\n"
         f"[Detailed exploration record]({EXPLORATION_RECORD_FILENAME})\n"
     )
@@ -1525,8 +1399,6 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "prior_stage_durations": json.dumps(item.prior_stage_durations, ensure_ascii=False),
         "experiment_duration_seconds": item.experiment_duration_seconds,
         "required_units": item.required_units,
-        "experiment_priority": item.experiment_priority,
-        "reusable_tags": json.dumps(item.reusable_tags, ensure_ascii=False),
         "target_metrics": json.dumps(
             [target.model_dump(mode="json") for target in item.target_metrics],
             ensure_ascii=False,
@@ -1546,11 +1418,12 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
 def item_from_row(row: sqlite3.Row) -> ExplorationItem:
     """Deserialize a SQLite `explorations` row into an `ExplorationItem`."""
     fields = dict(row)
+    fields.pop("experiment_priority", None)
+    fields.pop("reusable_tags", None)
     for key in (
         "parent_exploration_ids",
         "experiment_commands",
         "prior_stage_durations",
-        "reusable_tags",
         "target_metrics",
         "measurements",
         "adopted_conditions",
@@ -1561,10 +1434,6 @@ def item_from_row(row: sqlite3.Row) -> ExplorationItem:
         fields["cleanup_pending"] = bool(fields["cleanup_pending"])
     if fields.get("required_units") is None:
         fields["required_units"] = 1
-    if fields.get("experiment_priority") not in ("critical", "high", "normal", "low"):
-        fields["experiment_priority"] = "normal"
-    if fields.get("reusable_tags") is None:
-        fields["reusable_tags"] = []
     return ExplorationItem.model_validate(fields)
 
 

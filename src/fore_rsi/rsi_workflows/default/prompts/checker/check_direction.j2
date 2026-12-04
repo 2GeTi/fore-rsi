@@ -9,7 +9,7 @@ Should this workgroup pursue the direction proposed in this pending exploration 
 {% if active_items is defined and active_items %}
 Active sibling branches in flight: {{ active_items | tojson }}
 {% endif %}{% if pace_telemetry is defined and pace_telemetry %}
-Session pace & spend (steer toward high-ROI frontier wins, never wind down on elapsed time): {{ pace_telemetry | tojson }}
+Session resource telemetry: {{ pace_telemetry | tojson }}
 {% endif %}
 
 Read its proposal at `{{ exploration_record_path }}` and consult `{{ frontier_brief_path }}` first (using `query_explorations` for filtered historical lookups or `{{ overview_report_path }}` when full tables are needed; `{{ target_profile_path }}`, `{{ runbook_path }}`, and shared profiles live under `{{ shared_directory }}`, and per-node `record.md`, `experiment_report.md`, `experiment_report.json`, and `artifacts/` live under `{{ pool_directory }}`). Open the `record.md` of relevant active or prior sibling nodes touching the same bottleneck or mechanism whenever one-line summaries are insufficient to verify novelty, prior failure causes, or trade-offs. Keep direction review focused on leverage, novelty, theoretical soundness, and substantive feasibility analysis, leaving line-by-line code checks for implementation review.

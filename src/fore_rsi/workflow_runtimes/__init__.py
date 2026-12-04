@@ -40,7 +40,6 @@ if TYPE_CHECKING:
         MetricTarget,
     )
     from fore_rsi.workflow_runtimes.exploration_pool import (
-        ExperimentPriority,
         ExplorationItem,
         ExplorationPool,
         ExplorationSubmission,
@@ -86,7 +85,6 @@ LAZY_EXPORTS = {
     "BaseWorkflow": "fore_rsi.workflow_runtimes.base_workflow:BaseWorkflow",
     "ExpectedToolCalls": "fore_rsi.workflow_runtimes.base_agent:ExpectedToolCalls",
     "ExperimentMetricResult": "fore_rsi.workflow_runtimes.experiment_report:ExperimentMetricResult",
-    "ExperimentPriority": "fore_rsi.workflow_runtimes.exploration_pool:ExperimentPriority",
     "ExperimentReport": "fore_rsi.workflow_runtimes.experiment_report:ExperimentReport",
     "ExperimentReportSubmission": "fore_rsi.workflow_runtimes.experiment_report:ExperimentReportSubmission",
     "ExplorationItem": "fore_rsi.workflow_runtimes.exploration_pool:ExplorationItem",
@@ -141,7 +139,6 @@ __all__ = [
     "BaseWorkflow",
     "ExpectedToolCalls",
     "ExperimentMetricResult",
-    "ExperimentPriority",
     "ExperimentReport",
     "ExperimentReportSubmission",
     "ExplorationItem",

@@ -29,7 +29,6 @@ from fore_rsi.workflow_runtimes.experiment_report import (
     validate_local_evidence,
 )
 from fore_rsi.workflow_runtimes.exploration_pool import (
-    ExperimentPriority,
     ExplorationItem,
     ExplorationPool,
     ExplorationSubmission,
@@ -37,6 +36,7 @@ from fore_rsi.workflow_runtimes.exploration_pool import (
 from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
 from fore_rsi.workflow_runtimes.workspace_provisioning import prune_git_worktrees
 
+from ...checkpoint import EvaluationMode
 from ...reference_adoption import (
     ReferenceAdoptionSubmission,
     ReferenceNodeSelection,
@@ -96,9 +96,6 @@ async def submit_exploration_item(
     parent_exploration_ids: list[RequiredText] | None = None,
     code_workspace_path: str | None = None,
     required_units: PositiveInt = 1,
-    experiment_priority: ExperimentPriority = "normal",
-    estimated_seconds: PositiveInt | None = None,
-    reusable_tags: list[SingleLineText] | None = None,
     target_metrics: list[MetricTarget] | None = None,
     *,
     explorer: "ExplorerAgent",
@@ -110,10 +107,8 @@ async def submit_exploration_item(
     when a baseline benchmark applies), then pass `name` (<= 14 Chinese or <= 28 English chars),
     `description` (2-3 plain-language bullets), `parent_exploration_ids`, `code_workspace_path`
     (absolute path for `#0`, or `null` to auto-allocate `<session>/workspaces/<id>-<name>`),
-    `required_units`, optional `experiment_priority` (`"critical"`, `"high"`, `"normal"`, or `"low"`),
-    optional `estimated_seconds` (fast screens schedule ahead of long runs), optional `reusable_tags`
-    (warm services/caches this branch can reuse), and `target_metrics`. Returns the registered
-    `exploration_id`, `code_workspace_path`, and `exploration_record_path`.
+    `required_units`, and `target_metrics`. Returns the registered `exploration_id`,
+    `code_workspace_path`, and `exploration_record_path`.
     """
     explorer.require_tool_submission(submit_exploration_item.__name__)
     if explorer.workflow.task.should_stop:
@@ -137,9 +132,6 @@ async def submit_exploration_item(
             code_workspace_path=code_workspace_path,
             experiment_spec=spec_text,
             required_units=required_units,
-            experiment_priority=experiment_priority,
-            estimated_seconds=estimated_seconds,
-            reusable_tags=list(reusable_tags or ()),
             target_metrics=list(target_metrics or ()),
         )
     except (OSError, ValidationError, ValueError) as error:
@@ -300,9 +292,7 @@ async def submit_exploration_update(
     exploration_id: RequiredText,
     has_experiment: bool = True,
     required_units: PositiveInt | None = None,
-    experiment_priority: ExperimentPriority | None = None,
-    estimated_seconds: PositiveInt | None = None,
-    reusable_tags: list[SingleLineText] | None = None,
+    evaluation_mode: EvaluationMode | None = None,
     target_metrics: list[MetricTarget] | None = None,
     parent_notes: list[ParentNote] | None = None,
     *,
@@ -312,10 +302,9 @@ async def submit_exploration_update(
 
     Write implementation notes directly to your assigned `record` `.md` file, and when
     `has_experiment=True`, write the evaluation request directly to your assigned `spec` `.md` file
-    (pass `has_experiment=False` when no measurement run is needed). Optionally supply
-    `experiment_priority` (`"critical"`, `"high"`, `"normal"`, or `"low"`), `estimated_seconds`
-    (so short fast screens schedule ahead of long benchmarks), and `reusable_tags` (warm services,
-    loaded weights/datasets, or caches this run can reuse or leave hot).
+    (pass `has_experiment=False` when no measurement run is needed). Optionally set
+    `evaluation_mode` to `"screen"` for a fast targeted single-unit `reference` probe or `"full"`
+    for full task evaluation.
     """
     explorer.require_tool_submission(submit_exploration_update.__name__)
     exploration_item_id = explorer.current_exploration_item_id
@@ -399,19 +388,12 @@ async def submit_exploration_update(
                 experiment_spec=experiment_spec,
                 record_entry=record,
                 required_units=effective_units,
-                experiment_priority=experiment_priority,
-                estimated_seconds=estimated_seconds,
-                reusable_tags=list(reusable_tags) if reusable_tags is not None else None,
                 target_metrics=target_metrics,
             )
         else:
             extra: dict[str, object] = {"required_units": effective_units}
-            if experiment_priority is not None:
-                extra["experiment_priority"] = experiment_priority
-            if estimated_seconds is not None or not has_experiment:
-                extra["estimated_seconds"] = estimated_seconds if has_experiment else None
-            if reusable_tags is not None:
-                extra["reusable_tags"] = list(reusable_tags)
+            if not has_experiment:
+                extra["estimated_seconds"] = None
             if target_metrics is not None:
                 extra["target_metrics"] = target_metrics
             exploration_pool.update(
@@ -423,6 +405,7 @@ async def submit_exploration_update(
     except (OSError, ValidationError, ValueError) as error:
         raise ToolError(str(error)) from error
     explorer.submitted_parent_entries = parent_entries
+    explorer.submitted_evaluation_mode = evaluation_mode if has_experiment else None
     return {"exploration_id": exploration_item_id}
 
 
