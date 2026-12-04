@@ -63,16 +63,17 @@ def compact_metric_unit(unit: str) -> str:
 
 ZH_TRANSLATIONS: dict[str, str] = {
     "No explorations to display": "暂无可显示的探索节点",
+    "No team members to display": "暂无可显示的团队成员",
     "Zoom out (-)": "缩小进展图 (-)",
     "Reset zoom (0)": "重置进展图缩放 (0)",
     "Zoom in (+)": "放大进展图 (+)",
     "All explorations are hidden by the active status filter (click the filter dot above to show)": (
         "所有节点已被顶栏状态过滤隐藏（点击上方状态圆点可恢复显示）"
     ),
-    "Coordinator is parsing the task and starting the team…": "协调者正在解析任务并启动团队…",
-    "Seed team is studying the codebase and environment to register baseline #0…": (
-        "种子团队正在调研代码与实验环境并准备根基线 #0…"
-    ),
+    "Waiting for task submission…": "等待提交任务…",
+    "New explorations are paused.": "新探索已暂停。",
+    "Exploration is paused.": "探索已暂停。",
+    "Waiting for baseline #0 to be registered…": "等待登记基线 #0…",
     "Overview": "概览",
     "Goal": "优化目标",
     "Show full goal": "展开全文",
@@ -224,6 +225,9 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Branch stop reason": "分支停止原因",
     "Exploration groups": "探索组",
     "Paused": "已暂停",
+    "New explorations paused": "新探索已暂停",
+    "Stopped": "已停止",
+    "{phase} ({state})": "{phase}（{state}）",
     "Experiment team blocked": "实验团队受阻",
     "Resource allocation failed. Ask the Coordinator to resubmit the task to retry.": (
         "资源分配失败。请让协调者重新提交任务以重试。"
