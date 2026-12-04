@@ -3010,8 +3010,8 @@ def is_tracked_pid_running(pid: int, created_at: float | None) -> bool:
 
 def sample_process_tree_activity(
     pid: int, created_at: float | None,
-) -> tuple[float, int, tuple[tuple[int, float], ...]] | None:
-    """Sample cumulative CPU, OS I/O bytes, and live child identities across `pid`'s process tree."""
+) -> tuple[float, tuple[tuple[int, float], ...]] | None:
+    """Sample cumulative CPU seconds and live child identities across `pid`'s local process tree."""
     if pid <= 0:
         return None
     try:
@@ -3023,7 +3023,6 @@ def sample_process_tree_activity(
         return None
 
     total_cpu = 0.0
-    total_io = 0
     child_identities: list[tuple[int, float]] = []
     for index, proc in enumerate(processes):
         try:
@@ -3032,20 +3031,12 @@ def sample_process_tree_activity(
             total_cpu += float(
                 getattr(times, "children_user", 0.0) + getattr(times, "children_system", 0.0)
             )
-            with suppress(psutil.Error, OSError, AttributeError):
-                io_fn = getattr(proc, "io_counters", None)
-                if io_fn is not None:
-                    io = io_fn()
-                    total_io += int(
-                        getattr(io, "read_chars", io.read_bytes)
-                        + getattr(io, "write_chars", io.write_bytes)
-                    )
             if index > 0:
                 child_identities.append((proc.pid, round(proc.create_time(), 1)))
         except (psutil.Error, OSError):
             continue
     child_identities.sort()
-    return (round(total_cpu, 2), total_io, tuple(child_identities))
+    return (round(total_cpu, 2), tuple(child_identities))
 
 
 def sample_directory_activity(directory: Path | None) -> tuple[int, int, int]:
