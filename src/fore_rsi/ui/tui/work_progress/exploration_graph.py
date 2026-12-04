@@ -353,10 +353,18 @@ class ExplorationGraph(ScrollView):
                 and not item.branch_stop_reason
                 and status in ACTIVE_STATUSES
             )
-            muted = status in ("retired", "paused", "stopped")
+            muted = status == "retired"
             glyph = STATUS_GLYPHS.get(status, "◦") if status is not None else "◦"
+            label = (
+                self.app.exploration_status_label(status, item)
+                if status is not None
+                else self.app.tr(subtitle)
+            )
             status_label = format_status_with_duration(
-                self.app.tr(subtitle), item, status, reused_label=self.app.tr("Reused")
+                label,
+                item,
+                None if self.app.inactive_exploration_label(status, item) else status,
+                reused_label=self.app.tr("Reused"),
             )
             lineage_tag, lineage_style = self.lineage_badge(
                 key, item, status_label=status_label, glyph=glyph
@@ -891,7 +899,12 @@ class ExplorationGraph(ScrollView):
             )
             return ((self.app.tr(template).format(count=failed_count), COLOR_ROSE),)
 
-        if status in ("paused", "stopped"):
+        if self.app.inactive_exploration_label(status, item):
+            if status == "experimenting" and item.estimated_seconds:
+                estimate = self.app.tr("estimated {duration}").format(
+                    duration=format_compact_duration(item.estimated_seconds),
+                )
+                return ((estimate, COLOR_SKY),)
             return ()
         if item.branch_stop_reason:
             return ((self.app.tr("Stopped"), "dim"),)

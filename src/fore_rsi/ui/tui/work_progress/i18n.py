@@ -8,7 +8,7 @@ from typing import Literal
 from fore_rsi.config import UiLanguage
 from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItemStatus
 
-type DisplayStatus = ExplorationItemStatus | Literal["blocked", "paused", "stopped"]
+type DisplayStatus = ExplorationItemStatus | Literal["blocked"]
 
 COLOR_BLUE = "#2f6fed"
 COLOR_SKY = "#0891b2"
@@ -34,8 +34,6 @@ STATUS_STYLES: dict[DisplayStatus, tuple[str, str]] = {
     "queued_for_experiment": ("Queued for experiment", COLOR_AMBER),
     "experimenting": ("Experimenting", COLOR_SKY),
     "blocked": ("Blocked", COLOR_LAVENDER),
-    "paused": ("Paused", "default"),
-    "stopped": ("Stopped", "default"),
     "retired": ("Not adopted", "default"),
     "mature": ("Mature", COLOR_GREEN),
 }
@@ -73,7 +71,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
         "所有节点已被顶栏状态过滤隐藏（点击上方状态圆点可恢复显示）"
     ),
     "Waiting for task submission…": "等待提交任务…",
-    "Exploration is pausing…": "探索正在暂停…",
+    "New explorations are paused.": "新探索已暂停。",
     "Exploration is paused.": "探索已暂停。",
     "Waiting for baseline #0 to be registered…": "等待登记基线 #0…",
     "Overview": "概览",
@@ -227,8 +225,9 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Branch stop reason": "分支停止原因",
     "Exploration groups": "探索组",
     "Paused": "已暂停",
-    "Pausing": "正在暂停",
+    "New explorations paused": "新探索已暂停",
     "Stopped": "已停止",
+    "{phase} ({state})": "{phase}（{state}）",
     "Experiment team blocked": "实验团队受阻",
     "Resource allocation failed. Ask the Coordinator to resubmit the task to retry.": (
         "资源分配失败。请让协调者重新提交任务以重试。"

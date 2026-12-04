@@ -1051,7 +1051,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             quota_text = quota if quota != "unlimited" else "∞"
             label = f"{self.tr('Exploration groups')} {active}/{quota_text}"
             if quota == 0:
-                label += f" ({self.tr('Pausing' if active else 'Paused')})"
+                label += f" ({self.tr('New explorations paused' if active else 'Paused')})"
             segments.append(Text(label, style="bold"))
 
         if self.show_live_progress and self.session_progress.experiment_blocker:
@@ -1158,19 +1158,31 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         return badges
 
     def display_status(self, item: ExplorationItem) -> DisplayStatus:
-        """Show blocked, stopped, or paused items without changing their saved phase."""
-        if self.item_blocker(item):
-            return "blocked"
-        if item.status in ACTIVE_STATUSES or item.status == "queued_for_experiment":
-            if (
-                item.branch_stop_reason
-                or self.workflow_state == WorkflowState.COMPLETED
-                or (self.task_stop is not None and not self.task_stop.is_budget_limit)
-            ):
-                return "stopped"
-            if not self.show_live_progress:
-                return "paused"
-        return item.status
+        """Return the item phase used for filtering, ordering, and choosing its visual style."""
+        return "blocked" if self.item_blocker(item) else item.status
+
+    def inactive_exploration_label(
+        self, status: DisplayStatus | None, item: ExplorationItem | None = None,
+    ) -> str | None:
+        """Return the current lifecycle label for a saved in-flight phase, if it is no longer active."""
+        if status not in ACTIVE_STATUSES and status != "queued_for_experiment":
+            return None
+        if (
+            (item is not None and item.branch_stop_reason)
+            or self.workflow_state == WorkflowState.COMPLETED
+            or (self.task_stop is not None and not self.task_stop.is_budget_limit)
+        ):
+            return self.tr("Stopped")
+        return None if self.show_live_progress else self.tr("Paused")
+
+    def exploration_status_label(
+        self, status: DisplayStatus, item: ExplorationItem | None = None,
+    ) -> str:
+        """Label the saved phase and qualify it when an item or session is inactive."""
+        phase = self.tr(STATUS_STYLES[status][0])
+        if lifecycle := self.inactive_exploration_label(status, item):
+            return self.tr("{phase} ({state})").format(phase=phase, state=lifecycle)
+        return phase
 
     def item_blocker(self, item: ExplorationItem) -> str | None:
         """Return a localized explanation when `item` has unconfirmed cleanup or failed allocation."""
@@ -1279,7 +1291,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             if (slots := self.session_progress.explorer_slots) is not None:
                 active, quota = slots
                 if quota == 0:
-                    return self.tr("Exploration is pausing…" if active else "Exploration is paused.")
+                    return self.tr("New explorations are paused." if active else "Exploration is paused.")
                 return self.tr("Waiting for baseline #0 to be registered…")
             if not self.task_goal and not self.has_task_report:
                 return self.tr("Waiting for task submission…")

@@ -57,6 +57,7 @@ from .i18n import (
     COLOR_ROSE,
     COLOR_SKY,
     STATUS_STYLES,
+    DisplayStatus,
     compact_metric_unit,
 )
 
@@ -94,7 +95,7 @@ GOAL_PREVIEW_CELLS = 176
 OVERVIEW_NOTE_CELLS = 168
 LONG_EXPERIMENT_RESULT_CHARS = 480
 
-OVERVIEW_STATUS_ORDER: tuple[str, ...] = (
+OVERVIEW_STATUS_ORDER: tuple[DisplayStatus, ...] = (
     "mature",
     "experimenting",
     "queued_for_experiment",
@@ -102,8 +103,6 @@ OVERVIEW_STATUS_ORDER: tuple[str, ...] = (
     "approved",
     "exploring",
     "pending_confirmation",
-    "paused",
-    "stopped",
     "retired",
     "rejected",
 )
@@ -379,7 +378,7 @@ class ProgressDetails(Vertical):
             self.update_pane_if_changed(pane_id, body_id, (lang, None), Text(""))
             return
 
-        status = self.app.display_status(item)
+        status_label = self.app.exploration_status_label(self.app.display_status(item), item)
         blocker = self.app.item_blocker(item)
         if self.tab == "experiment":
             baseline_sig = tuple(
@@ -396,7 +395,7 @@ class ProgressDetails(Vertical):
                 lang,
                 self.available_content_width(),
                 item,
-                status,
+                status_label,
                 baseline_sig,
                 parent_items_sig,
                 self.app.usage_summary.by_node.get(item.exploration_id)
@@ -418,7 +417,7 @@ class ProgressDetails(Vertical):
         sig = (
             lang,
             item,
-            status,
+            status_label,
             blocker,
             self.app.usage_summary.by_node.get(item.exploration_id)
             if item.exploration_id is not None
@@ -816,8 +815,7 @@ class ProgressDetails(Vertical):
         for status_key in OVERVIEW_STATUS_ORDER:
             count = status_counts.get(status_key, 0)
             if count:
-                label, _ = STATUS_STYLES[status_key]
-                subtitle_parts.append(f"{count} {self.app.tr(label)}")
+                subtitle_parts.append(f"{count} {self.app.exploration_status_label(status_key)}")
         blocks: list[RenderableType] = [
             section_heading(self.app.tr("Explorations"), " · ".join(subtitle_parts))
         ]
@@ -851,9 +849,9 @@ class ProgressDetails(Vertical):
         for idx, item in enumerate(branch_items):
             eid = item.exploration_id or ""
             status = self.app.display_status(item)
-            status_label_en, color = STATUS_STYLES[status]
+            _, color = STATUS_STYLES[status]
             glyph = STATUS_GLYPHS.get(status, "◦")
-            muted = status in ("retired", "rejected", "paused", "stopped")
+            muted = status in ("retired", "rejected")
             target_tab = (
                 "experiment"
                 if (item.measurements or item.experiment_summary or item.experiment_result)
@@ -898,12 +896,20 @@ class ProgressDetails(Vertical):
                 )
                 meta_parts.append(f"← {lineage}")
 
-            status_text = self.app.tr(status_label_en)
+            status_text = self.app.exploration_status_label(status, item)
+            inactive = self.app.inactive_exploration_label(status, item)
             if status == "experimenting" and item.estimated_seconds and not has_body:
-                status_text = self.app.tr("Running · est. {duration}").format(
+                template = "estimated {duration}" if inactive else "Running · est. {duration}"
+                timing = self.app.tr(template).format(
                     duration=format_seconds(item.estimated_seconds)
                 )
-            elif status in ("approved", "exploring") and item.prior_stage_durations and not has_body:
+                status_text = f"{status_text} · {timing}" if inactive else timing
+            elif (
+                not inactive
+                and status in ("approved", "exploring")
+                and item.prior_stage_durations
+                and not has_body
+            ):
                 status_text = self.app.tr("Stage {stage} · implementing").format(
                     stage=len(item.prior_stage_durations) + 1
                 )
@@ -1387,19 +1393,15 @@ class ProgressDetails(Vertical):
     def render_node_header_block(self, item: ExplorationItem) -> list[RenderableType]:
         """Build the 2-line node banner: `#ID  Title · Status` + team & metadata subtitle."""
         status = self.app.display_status(item)
-        status_label_en, color = STATUS_STYLES[status]
+        _, color = STATUS_STYLES[status]
         glyph = STATUS_GLYPHS.get(status, "◦")
-        status_style = (
-            "dim"
-            if status in ("retired", "rejected", "paused", "stopped")
-            else (color if color != "default" else "")
-        )
+        status_style = "dim" if status in ("retired", "rejected") else (color if color != "default" else "")
 
         header = Text()
         header.append(f"#{item.exploration_id}", style=f"bold {COLOR_BLUE}")
         if item.name:
             header.append(f"  {item.name}", style="bold")
-        header.append(f"   {glyph} {self.app.tr(status_label_en)}", style=status_style)
+        header.append(f"   {glyph} {self.app.exploration_status_label(status, item)}", style=status_style)
 
         subtitle_parts: list[str] = []
         if item.reused_from:
@@ -1511,6 +1513,7 @@ class ProgressDetails(Vertical):
         """Format node banner, calm outcome summary, metric table, and progressive disclosures."""
         parts: list[RenderableType] = [*self.render_node_header_block(item), Text("")]
         status = self.app.display_status(item)
+        inactive = self.app.inactive_exploration_label(status, item)
 
         # Section 1: Calm normal-weight outcome summary (never multi-line bold walls).
         if item.experiment_summary:
@@ -1518,9 +1521,9 @@ class ProgressDetails(Vertical):
             summary_line.append(f"{self.app.tr('Outcome')}  ", style=f"bold {COLOR_BLUE}")
             summary_line.append(" ".join(item.experiment_summary.split()))
             parts.append(MaxWidthBlock(summary_line, max_width=PROSE_MAX_WIDTH))
-        elif status == "experimenting":
+        elif status == "experimenting" and not inactive:
             parts.append(Text(self.app.tr("Experiment running…"), style=f"bold {COLOR_SKY}"))
-        elif status == "queued_for_experiment":
+        elif status == "queued_for_experiment" and not inactive:
             parts.append(Text(self.app.tr("Queued for experiment"), style=f"bold {COLOR_AMBER}"))
         elif not item.measurements and not item.experiment_result:
             parts.append(Text(self.app.tr("No experiment result yet"), style="dim"))
