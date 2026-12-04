@@ -12,7 +12,6 @@ import asyncio
 import json
 import sqlite3
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from pathlib import Path
 from time import monotonic
 from typing import ClassVar, Literal
@@ -23,7 +22,6 @@ from fore_rsi.agent_runtimes.usage import (
     SessionUsageSummary,
     format_token_count,
     format_usd,
-    sum_experiment_compute,
 )
 from fore_rsi.config import WorkflowConfig
 from fore_rsi.reporting import BASELINE_ID
@@ -865,13 +863,8 @@ class DefaultWorkflow(BaseWorkflow):
         usage = self.cached_usage_summary
         tot = usage.total if usage is not None else None
         has_tokens = tot is not None and tot.total_tokens > 0
-        items = self.exploration_pool.list()
-        non_reused = [
-            it
-            for it in items
-            if it.exploration_id != BASELINE_ID and it.reused_from is None
-        ]
-        if elapsed < 1.0 and not has_tokens and not non_reused:
+        counts = self.exploration_pool.pace_counts()
+        if elapsed < 1.0 and not has_tokens and counts.non_reused_total == 0:
             return None
 
         telemetry: dict[str, object] = {}
@@ -888,7 +881,14 @@ class DefaultWorkflow(BaseWorkflow):
             if tot.cache_hit_rate is not None:
                 telemetry["cache_hit_rate"] = f"{tot.cache_hit_rate * 100:.0f}%"
 
-        exp_wall, exp_unit = sum_experiment_compute(items, usage)
+        exp_wall = max(
+            counts.experiment_wall_seconds,
+            usage.experiment_seconds if usage is not None else 0,
+        )
+        exp_unit = max(
+            counts.experiment_unit_seconds,
+            usage.experiment_unit_seconds if usage is not None else 0,
+        )
         if exp_wall > 0:
             telemetry["experiment_compute"] = (
                 f"{format_seconds(exp_wall)} wall ({format_seconds(exp_unit)} unit-time)"
@@ -896,19 +896,10 @@ class DefaultWorkflow(BaseWorkflow):
                 else format_seconds(exp_wall)
             )
 
-        active_statuses = {
-            "pending_confirmation",
-            "approved",
-            "exploring",
-            "queued_for_experiment",
-            "experimenting",
-        }
-        new_mature = sum(1 for it in non_reused if it.status == "mature")
-        settled = sum(1 for it in non_reused if it.status in {"mature", "retired", "rejected"})
-        in_flight = sum(1 for it in non_reused if it.status in active_statuses)
+        new_mature = counts.new_mature
         telemetry["new_mature_nodes"] = new_mature
-        telemetry["settled_candidates"] = settled
-        telemetry["active_candidates"] = in_flight
+        telemetry["settled_candidates"] = counts.settled
+        telemetry["active_candidates"] = counts.in_flight
         if new_mature > 0 and elapsed >= 1.0:
             telemetry["avg_time_per_mature"] = format_seconds(round(elapsed / new_mature))
         if new_mature > 0 and has_tokens and tot is not None and tot.has_cost:
@@ -923,12 +914,7 @@ class DefaultWorkflow(BaseWorkflow):
             return None
         self.ensure_node_usage_loaded()
         node_u = self.by_node_usage.get(exploration_id)
-        exp_secs = 0
-        with suppress(FileNotFoundError):
-            item = self.exploration_pool.get(exploration_id)
-            exp_secs = sum(max(0, s) for s in item.prior_stage_durations) + (
-                item.experiment_duration_seconds or 0
-            )
+        exp_secs = self.exploration_pool.item_experiment_seconds(exploration_id)
         has_usage = node_u is not None and (node_u.total_tokens > 0 or node_u.cost_usd > 0.0)
         if not has_usage and exp_secs <= 0:
             return None

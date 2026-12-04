@@ -37,6 +37,7 @@ from pydantic import (
 from rich.cells import cell_len
 
 from fore_rsi.reporting import (
+    BASELINE_ID,
     ComparisonKey,
     comparable_groups,
     comparison_baseline,
@@ -62,6 +63,7 @@ __all__ = [
     "ExplorationItemStatus",
     "ExplorationPool",
     "ExplorationSubmission",
+    "PoolPaceCounts",
     "SessionProgress",
     "format_seconds",
     "query_explorations",
@@ -263,6 +265,18 @@ class SessionProgress:
     blocked_experiments: frozenset[str] = frozenset()
 
 
+@dataclass(frozen=True)
+class PoolPaceCounts:
+    """Cached O(1) pool outcome and experiment-compute aggregates invalidated on SQLite commits."""
+
+    non_reused_total: int = 0
+    new_mature: int = 0
+    settled: int = 0
+    in_flight: int = 0
+    experiment_wall_seconds: int = 0
+    experiment_unit_seconds: int = 0
+
+
 class ExplorationPool:
     """Own durable exploration lineage in SQLite and synchronized per-item Markdown records.
 
@@ -293,6 +307,7 @@ class ExplorationPool:
         self.cached_all_items: tuple[ExplorationItem, ...] = ()
         self.cached_items_by_id: dict[str, ExplorationItem] = {}
         self.cached_catalog: tuple[dict[str, object], ...] | None = None
+        self.cached_pace_counts: PoolPaceCounts | None = None
         if not read_only:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.initialize_schema()
@@ -892,6 +907,71 @@ class ExplorationPool:
             self.cached_catalog = tuple(catalog)
             return [dict(row) for row in self.cached_catalog]
 
+    def pace_counts(self) -> PoolPaceCounts:
+        """Return cached O(1) candidate outcome and experiment-compute totals across the pool."""
+        with self.cache_lock:
+            try:
+                items = self.refresh_snapshot_cache(require_db=False)
+            except FileNotFoundError:
+                return PoolPaceCounts()
+            if not items:
+                return PoolPaceCounts()
+            if self.cached_pace_counts is not None:
+                return self.cached_pace_counts
+            active_statuses = {
+                "pending_confirmation",
+                "approved",
+                "exploring",
+                "queued_for_experiment",
+                "experimenting",
+            }
+            non_reused = 0
+            new_mature = 0
+            settled = 0
+            in_flight = 0
+            wall_seconds = 0
+            unit_seconds = 0
+            for item in items:
+                item_secs = sum(max(0, s) for s in item.prior_stage_durations) + (
+                    item.experiment_duration_seconds or 0
+                )
+                if item_secs > 0:
+                    wall_seconds += item_secs
+                    unit_seconds += item_secs * max(1, item.required_units)
+                if item.exploration_id == BASELINE_ID or item.reused_from is not None:
+                    continue
+                non_reused += 1
+                if item.status == "mature":
+                    new_mature += 1
+                    settled += 1
+                elif item.status in {"retired", "rejected"}:
+                    settled += 1
+                elif item.status in active_statuses:
+                    in_flight += 1
+            self.cached_pace_counts = PoolPaceCounts(
+                non_reused_total=non_reused,
+                new_mature=new_mature,
+                settled=settled,
+                in_flight=in_flight,
+                experiment_wall_seconds=wall_seconds,
+                experiment_unit_seconds=unit_seconds,
+            )
+            return self.cached_pace_counts
+
+    def item_experiment_seconds(self, exploration_id: str) -> int:
+        """Return accumulated completed experiment wall seconds for `exploration_id` without copying."""
+        with self.cache_lock:
+            try:
+                self.refresh_snapshot_cache(require_db=False)
+            except FileNotFoundError:
+                return 0
+            item = self.cached_items_by_id.get(exploration_id)
+            if item is None:
+                return 0
+            return sum(max(0, s) for s in item.prior_stage_durations) + (
+                item.experiment_duration_seconds or 0
+            )
+
     # ------------------------------------------------------------------
     # Live session progress and viewer polling
     # ------------------------------------------------------------------
@@ -1038,6 +1118,7 @@ class ExplorationPool:
         with self.cache_lock:
             self.cached_token = None
             self.cached_catalog = None
+            self.cached_pace_counts = None
         if notify and self.on_update is not None:
             self.on_update()
 
@@ -1049,6 +1130,7 @@ class ExplorationPool:
             self.cached_all_items = ()
             self.cached_items_by_id = {}
             self.cached_catalog = None
+            self.cached_pace_counts = None
             if require_db and self.read_only:
                 raise FileNotFoundError(self.database_path)
             if not self.read_only:
@@ -1059,6 +1141,7 @@ class ExplorationPool:
                     item.exploration_id: item for item in items if item.exploration_id is not None
                 }
                 self.cached_catalog = None
+                self.cached_pace_counts = None
                 self.cached_token = database_commit_token(self.database_path)
                 return self.cached_all_items
             return ()
@@ -1072,6 +1155,7 @@ class ExplorationPool:
             item.exploration_id: item for item in items if item.exploration_id is not None
         }
         self.cached_catalog = None
+        self.cached_pace_counts = None
         self.cached_token = post_token if post_token == token else None
         return self.cached_all_items
 

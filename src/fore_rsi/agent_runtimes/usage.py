@@ -60,7 +60,6 @@ __all__ = [
     "save_session_usage",
     "session_overhead_usage",
     "sort_usage_map",
-    "sum_experiment_compute",
     "usage_record_path",
 ]
 
