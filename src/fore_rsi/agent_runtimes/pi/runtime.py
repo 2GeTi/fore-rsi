@@ -17,6 +17,7 @@ from typing import NotRequired, Self, TypedDict
 from uuid import uuid4
 
 import httpx2
+from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 
@@ -30,9 +31,11 @@ from fore_rsi.agent_runtimes.base_runtime import (
     MessageDeliveryMode,
     RuntimeForkSource,
 )
+from fore_rsi.agent_runtimes.ephemeral import EphemeralSubagentResult, run_headless_cli
 from fore_rsi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
+from fore_rsi.agent_runtimes.pricing import int_field
 from fore_rsi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
-from fore_rsi.config import AgentConfig
+from fore_rsi.config import AgentConfig, ReasoningEffort
 from fore_rsi.utils.paths import stage_runtime_asset, write_private_text
 from fore_rsi.utils.terminal import terminal_executable
 
@@ -58,6 +61,7 @@ class PiAgentRuntime(AgentRuntime):
     """
 
     harness_name = "pi"
+    supports_ephemeral_subagent = True
     # Bounds native startup and HTTP header acknowledgement, never model or benchmark duration.
     readiness_timeout_seconds = 30
 
@@ -700,6 +704,123 @@ class PiAgentRuntime(AgentRuntime):
             raise SystemExit(f"fore-rsi: {detail}")
         has_models = bool(stdout.strip()) and not stdout.lstrip().startswith("No models available.")
         return has_models, None
+
+    @classmethod
+    async def run_ephemeral_subagent(
+        cls,
+        executable: Path,
+        *,
+        prompt: str,
+        cwd: Path,
+        model: str | None = None,
+        effort: ReasoningEffort | None = None,
+        read_only: bool = False,
+    ) -> EphemeralSubagentResult:
+        """Execute `pi -p --mode json --no-session --no-approve --no-mcp`."""
+        excluded = [
+            "ask_question",
+            "ask_user",
+            "ask_user_question",
+            "question",
+            "questionnaire",
+            "request_user_input",
+            "enter_plan_mode",
+            "exit_plan_mode",
+            "subagent",
+        ]
+        if read_only:
+            excluded.extend(["write", "edit", "bash"])
+        cmd = [
+            str(executable),
+            "-p",
+            "--mode",
+            "json",
+            "--no-session",
+            "--no-approve",
+            "--no-mcp",
+            "--no-extensions",
+            "--exclude-tools",
+            ",".join(excluded),
+        ]
+        if model is not None:
+            cmd.extend(["--model", model])
+        if effort is not None:
+            cmd.extend(["--thinking", effort])
+        cmd.append(prompt)
+        stdout, stderr, code = await run_headless_cli(cmd, cwd=cwd, stdin_text=None)
+        parsed = parse_pi_ephemeral_jsonl(stdout, fallback_model=model)
+        if code != 0 and not parsed.output:
+            detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
+            raise ToolError(f"Ephemeral `pi -p` failed: {detail}")
+        return parsed
+
+
+def parse_pi_ephemeral_jsonl(
+    stdout: str,
+    *,
+    fallback_model: str | None = None,
+) -> EphemeralSubagentResult:
+    """Extract assistant output text and usage from `pi -p --mode json` stdout."""
+    detected_model = fallback_model
+    texts: list[str] = []
+    inp = 0
+    cr = 0
+    cw = 0
+    out = 0
+    cost_sum = 0.0
+    saw_json = False
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        saw_json = True
+        msg = record.get("message")
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            if isinstance(msg.get("model"), str) and msg["model"]:
+                prov = msg.get("provider")
+                detected_model = (
+                    f"{prov}/{msg['model']}"
+                    if isinstance(prov, str) and prov and "/" not in msg["model"]
+                    else str(msg["model"])
+                )
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                texts.append(content.strip())
+            elif isinstance(content, list):
+                chunks = [
+                    str(part.get("text") or "").strip()
+                    for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                ]
+                if any(chunks):
+                    texts.append("\n".join(c for c in chunks if c))
+            if isinstance(usage := msg.get("usage"), dict):
+                inp += max(0, int_field(usage, "input"))
+                cr += max(0, int_field(usage, "cacheRead"))
+                cw += max(0, int_field(usage, "cacheWrite"))
+                out += max(0, int_field(usage, "output"))
+                if isinstance(cost_obj := usage.get("cost"), dict) and isinstance(
+                    cost_obj.get("total"), (int, float)
+                ):
+                    cost_sum += max(0.0, float(cost_obj["total"]))
+
+    final_output = texts[-1] if texts else ("" if saw_json else stdout.strip())
+    return EphemeralSubagentResult(
+        harness="pi",
+        model=detected_model,
+        output=final_output,
+        input_tokens=inp,
+        cache_read_tokens=cr,
+        cache_write_tokens=cw,
+        output_tokens=out,
+        provider_cost_usd=cost_sum if cost_sum > 0.0 else None,
+    )
 
 
 PI_AMBIENT_KEY_ENV_VARS = (

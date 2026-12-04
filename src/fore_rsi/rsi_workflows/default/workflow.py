@@ -58,6 +58,7 @@ from .checkpoint import (
     load_checkpoint,
     save_checkpoint,
 )
+from .subflows.checker_pool import CHECKERS_WORKGROUP_NAME, CheckerPool
 from .subflows.experiment_subflow import ExperimentSubflow
 from .subflows.exploration_subflow import ExplorationSubflow
 from .subflows.watchdog_subflow import run_watchdog_subflow
@@ -136,6 +137,7 @@ class DefaultWorkflow(BaseWorkflow):
         self.watchdog_wake_reasons: list[str] = []
         self.exploration_pool.on_update = self.request_report_refresh
         self.knowledge_base.on_update = self.request_report_refresh
+        self.checker_pool: CheckerPool | None = None
         self.exploration: ExplorationSubflow
         self.experiments: ExperimentSubflow
 
@@ -172,6 +174,7 @@ class DefaultWorkflow(BaseWorkflow):
                     `Watchdog`, `relay_task_revisions`, and `publish_task_reports`
                 --> [finally] pause clock, cancel workers, and `finalize_progress`
         """
+        self.checker_pool = CheckerPool(self, workspace_id)
         self.exploration = ExplorationSubflow(self, workspace_id)
         self.experiments = ExperimentSubflow(self, workspace_id)
         self.subflows_restored = not self.resume
@@ -323,6 +326,8 @@ class DefaultWorkflow(BaseWorkflow):
         if self.checkpoint.watchdog is not None:
             wg_name, wd_name, _ = self.checkpoint.watchdog
             paused.add((wg_name, wd_name))
+        for checker_name in self.checkpoint.checker_pool_agents:
+            paused.add((CHECKERS_WORKGROUP_NAME, checker_name))
         for exp_member in self.checkpoint.experimenter_groups:
             paused.add((exp_member.workgroup_name, exp_member.experimenter_name))
         for group in self.checkpoint.exploration_groups:
@@ -364,6 +369,8 @@ class DefaultWorkflow(BaseWorkflow):
             return
         self.subflows_restored = True
         if self.resume and self.task.current_task is not None:
+            if self.checker_pool is not None:
+                self.checker_pool.restore_from_checkpoint(self.checkpoint)
             self.experiments.restore_from_checkpoint(self.checkpoint)
             self.exploration.restore_from_checkpoint(self.checkpoint)
             if (
@@ -716,6 +723,11 @@ class DefaultWorkflow(BaseWorkflow):
             baseline_settled=self.exploration.baseline_settled,
             baseline_attempts=self.exploration.baseline_attempts,
             watchdog=watchdog_entry,
+            checker_pool_agents=(
+                self.checker_pool.snapshot_agent_names()
+                if self.checker_pool is not None
+                else []
+            ),
             experimenter_groups=experimenter_groups,
             exploration_groups=self.exploration.snapshot_group_checkpoints(),
             requested_directions=list(self.exploration.requested_directions),

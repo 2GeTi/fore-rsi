@@ -372,6 +372,92 @@ class BaseWorkflow(ABC):
                 self.persist_usage_coalesced(updated)
             self.on_usage_updated(updated)
 
+    def record_ephemeral_member_usage(
+        self,
+        agent: BaseAgent,
+        *,
+        harness: str,
+        model_label: str,
+        call_usage: TokenUsage,
+        node_ids: Sequence[str] = (),
+    ) -> None:
+        """Fold one headless `delegate_subagent` call into cached and persisted session usage."""
+        if self.storage_abandoned:
+            return
+        with suppress(OSError, ValueError):
+            self.ensure_node_usage_loaded()
+            if self.cached_usage_summary is None and not self.cached_member_usages:
+                self.collect_usage()
+            clean_ids = tuple(dict.fromkeys(nid for nid in node_ids if nid))
+            if clean_ids:
+                for node_id, share in zip(clean_ids, call_usage.split(len(clean_ids))):
+                    self.by_node_usage[node_id] = self.by_node_usage.get(
+                        node_id, TokenUsage()
+                    ).add(share)
+
+            eph_harness = f"ephemeral:{harness}"
+            wg_name = agent.workgroup.workgroup_name
+            agent_name = agent.agent_name
+            member_key = (wg_name, agent_name, eph_harness)
+            prior = self.cached_member_usages.get(member_key)
+            if prior is None:
+                self.cached_member_usages[member_key] = MemberUsage(
+                    workgroup=wg_name,
+                    agent=agent_name,
+                    role=agent.role_name,
+                    harness=eph_harness,
+                    models=(model_label,),
+                    usage=call_usage,
+                    by_model={model_label: call_usage},
+                )
+            else:
+                merged_by_model = dict(prior.by_model)
+                merged_by_model[model_label] = merged_by_model.get(
+                    model_label, TokenUsage()
+                ).add(call_usage)
+                merged_models = (
+                    prior.models
+                    if model_label in prior.models
+                    else (*prior.models, model_label)
+                )
+                self.cached_member_usages[member_key] = replace(
+                    prior,
+                    role=agent.role_name,
+                    models=merged_models,
+                    usage=prior.usage.add(call_usage),
+                    by_model=merged_by_model,
+                )
+
+            updated = build_session_usage_summary(
+                tuple(self.cached_member_usages.values()),
+                by_node=self.by_node_usage,
+                member_watermarks=self.member_usage_watermarks,
+                active_seconds=(
+                    self.cached_usage_summary.active_seconds
+                    if self.cached_usage_summary is not None
+                    else None
+                ),
+                experiment_seconds=(
+                    self.cached_usage_summary.experiment_seconds
+                    if self.cached_usage_summary is not None
+                    else 0
+                ),
+                experiment_unit_seconds=(
+                    self.cached_usage_summary.experiment_unit_seconds
+                    if self.cached_usage_summary is not None
+                    else 0
+                ),
+            )
+            self.cached_usage_summary = updated
+            if self.pending_usage_handle is not None:
+                self.pending_usage_handle.cancel()
+                self.pending_usage_handle = None
+            self.pending_usage_summary = None
+            if not updated.is_empty:
+                save_session_usage(self.session_directory, updated)
+                self.last_usage_written_at = time.monotonic()
+            self.on_usage_updated(updated)
+
     def list_team_members(
         self,
         *,
@@ -428,6 +514,11 @@ class BaseWorkflow(ABC):
             for agent in wg.agents.values():
                 runtime = agent.agent_runtime
                 model, effort = runtime.model_selection()
+                active_nodes = (
+                    ()
+                    if paused_all
+                    else tuple(nid for nid in agent.active_usage_node_ids() if nid)
+                )
                 state_val = (
                     "paused"
                     if (paused_all and agent.state.value != "failed")
@@ -441,6 +532,7 @@ class BaseWorkflow(ABC):
                         "harness": runtime.harness_name,
                         "state": state_val,
                         "step": None if paused_all else agent.active_step_name,
+                        "item_id": active_nodes[0] if active_nodes else None,
                         "model": model,
                         "effort": effort,
                         "native_session_id": runtime.native_session_id(),
@@ -458,6 +550,7 @@ class BaseWorkflow(ABC):
                             if entry.get("state") != "failed":
                                 entry["state"] = "paused"
                             entry["step"] = None
+                            entry["item_id"] = None
                     paused_payload = json.dumps({"members": raw_members}, ensure_ascii=False) + "\n"
                     write_private_text(states_file, paused_payload)
                     st = states_file.stat()

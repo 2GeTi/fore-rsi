@@ -3,9 +3,11 @@
 
 """Checker role reviewing direction proposals, implementations, progress claims, and task stops.
 
-Each Explorer workgroup has its own dedicated `CheckerAgent` starting from a clean zero-context
-conversation and consulting `shared/target_profile.md`, `shared/experiment_runbook.md`,
-`knowledge_base/`, concrete source diffs, `record.md`, and `artifacts/` on demand.
+`CheckerPool` manages resident `CheckerAgent` reviewers in the shared `checkers` workgroup,
+resetting conversations between reviews when archived multi-transcript usage is active and
+consulting `explorations/frontier_brief.md`, `shared/target_profile.md`,
+`shared/experiment_runbook.md`, `knowledge_base/`, concrete source diffs, `record.md`, and
+`artifacts/` on demand.
 """
 
 from typing import TYPE_CHECKING

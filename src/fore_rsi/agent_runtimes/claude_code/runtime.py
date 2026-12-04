@@ -15,6 +15,7 @@ from contextlib import suppress
 from pathlib import Path
 from uuid import UUID
 
+from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 
@@ -41,12 +42,14 @@ from fore_rsi.agent_runtimes.claude_code.record_file import (
     session_directory,
     snapshot_claude_session,
 )
+from fore_rsi.agent_runtimes.ephemeral import EphemeralSubagentResult, run_headless_cli
 from fore_rsi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
+from fore_rsi.agent_runtimes.pricing import float_field, int_field
 from fore_rsi.agent_runtimes.tool_mcp import (
     AgentTool,
     ToolMcpHost,
 )
-from fore_rsi.config import AgentConfig
+from fore_rsi.config import AgentConfig, ReasoningEffort
 from fore_rsi.utils.paths import stage_runtime_asset, write_private_text
 
 
@@ -71,6 +74,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     """
 
     harness_name = "claude"
+    supports_ephemeral_subagent = True
     START_ACK_TIMEOUT_SECONDS = 30.0
 
     def __init__(
@@ -701,3 +705,96 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             return json.loads(stdout[start : end + 1]).get("loggedIn") is True
         except json.JSONDecodeError:
             return False
+
+    @classmethod
+    async def run_ephemeral_subagent(
+        cls,
+        executable: Path,
+        *,
+        prompt: str,
+        cwd: Path,
+        model: str | None = None,
+        effort: ReasoningEffort | None = None,
+        read_only: bool = False,
+    ) -> EphemeralSubagentResult:
+        """Execute `claude -p --output-format json --no-session-persistence`."""
+        disallowed = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion", "Task", "Agent"]
+        if read_only:
+            disallowed.extend(["Edit", "Write", "NotebookEdit", "Bash"])
+        cmd = [
+            str(executable),
+            "-p",
+            "--output-format",
+            "json",
+            "--no-session-persistence",
+            "--permission-mode",
+            "dontAsk",
+            f"--disallowedTools={','.join(disallowed)}",
+        ]
+        if model is not None:
+            cmd.extend(["--model", model])
+        if effort is not None:
+            cmd.extend(["--effort", effort])
+        stdout, stderr, code = await run_headless_cli(
+            cmd, cwd=cwd, stdin_text=prompt, env=dict(os.environ)
+        )
+        parsed = parse_claude_ephemeral_json(stdout, fallback_model=model)
+        if code != 0 and not parsed.output:
+            detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
+            raise ToolError(f"Ephemeral `claude -p` failed: {detail}")
+        return parsed
+
+
+def parse_claude_ephemeral_json(
+    stdout: str,
+    *,
+    fallback_model: str | None = None,
+) -> EphemeralSubagentResult:
+    """Extract final result text, model, tokens, and USD cost from `claude -p --output-format json`."""
+    raw_text = stdout.strip()
+    parsed: dict[str, object] | None = None
+    for candidate in (raw_text, *(reversed(raw_text.splitlines()))):
+        stripped = candidate.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            loaded = json.loads(stripped)
+        except ValueError:
+            continue
+        if isinstance(loaded, dict):
+            parsed = loaded
+            break
+    if parsed is None:
+        return EphemeralSubagentResult(harness="claude", model=fallback_model, output=raw_text)
+
+    if parsed.get("is_error") is True:
+        raise ToolError(
+            f"Ephemeral `claude -p` returned an error: {parsed.get('result') or raw_text}"
+        )
+
+    detected_model = fallback_model
+    if isinstance(model_usage := parsed.get("modelUsage"), dict) and model_usage:
+        first_model = next(iter(model_usage))
+        if isinstance(first_model, str) and first_model:
+            detected_model = first_model
+    elif isinstance(parsed.get("model"), str) and parsed["model"]:
+        detected_model = str(parsed["model"])
+
+    usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
+    assert isinstance(usage, dict)
+    raw_cost = (
+        float_field(parsed, "total_cost_usd")
+        if isinstance(parsed.get("total_cost_usd"), (int, float))
+        else None
+    )
+    result_text = str(parsed.get("result") or "").strip()
+    return EphemeralSubagentResult(
+        harness="claude",
+        model=detected_model,
+        output=result_text,
+        input_tokens=int_field(usage, "input_tokens"),
+        cache_read_tokens=int_field(usage, "cache_read_input_tokens"),
+        cache_write_tokens=int_field(usage, "cache_creation_input_tokens"),
+        output_tokens=int_field(usage, "output_tokens"),
+        provider_cost_usd=raw_cost if raw_cost and raw_cost > 0.0 else None,
+    )

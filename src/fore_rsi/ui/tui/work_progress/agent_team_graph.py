@@ -110,8 +110,8 @@ class AgentTeamGraph(ScrollView):
     """Virtualized 3-zone canvas rendering ForeRSI's Control, Exploration Workgroups, and Experiment Pool.
 
     Zones fit side-by-side inside a standard 120-col pane without horizontal scrolling:
-        Zone 0 (`Control & oversight`, x=2, w=32)  : `coordinator` & `watchdog-1`
-        Zone 1 (`Exploration groups`, x=37, w=40)  : unified `workgroup-k` cards (`explorer-k` + `checker-k`)
+        Zone 0 (`Control & oversight`, x=2, w=32)  : `coordinator`, `watchdog-1`, & shared `Review pool`
+        Zone 1 (`Exploration groups`, x=37, w=40)  : `workgroup-k` cards (`explorer-k`, or paired `+ checker-k`)
         Bus    (`x=77..82`, w=6)                   : live `#ID` wires for actively running experiments
         Zone 2 (`Experiment pool`, x=83, w=35)     : resident `experimenter-1..M` workers & GPU leases
 
@@ -179,13 +179,17 @@ class AgentTeamGraph(ScrollView):
             (m for m in snapshot.members if m.role == "Watchdog"),
             key=lambda m: member_number_key(m.agent),
         )
+        pool_checkers = sorted(
+            (m for m in snapshot.members if m.role == "Checker" and m.workgroup == "checkers"),
+            key=lambda m: member_number_key(m.agent),
+        )
         experimenters = sorted(
             (m for m in snapshot.members if m.role == "Experimenter"),
             key=lambda m: member_number_key(m.agent),
         )
         workgroups: dict[str, dict[str, AgentMemberSnapshot]] = {}
         for m in snapshot.members:
-            if m.role in ("Explorer", "Checker"):
+            if m.role == "Explorer" or (m.role == "Checker" and m.workgroup != "checkers"):
                 workgroups.setdefault(m.workgroup, {})[m.role] = m
         ordered_wg_names = sorted(workgroups, key=member_number_key)
 
@@ -195,7 +199,7 @@ class AgentTeamGraph(ScrollView):
             shared_model = ""
         cards_top_y = TEAM_PAD_Y + HEADER_ROWS
 
-        # Zone 0: Control & oversight (`coordinator` + `watchdog-N`).
+        # Zone 0: Control & oversight (`coordinator` + `watchdog-N`) and shared `Review pool` (`checkers`).
         ctrl_y = cards_top_y
         for coord in coordinators:
             card = self.build_singleton_card(
@@ -225,7 +229,36 @@ class AgentTeamGraph(ScrollView):
             self.place_card(card)
             ctrl_y += card.height + TEAM_ROW_GAP
 
-        # Zone 1: Exploration workgroups (`explorer-k` + `checker-k` paired inside one `workgroup-k` box).
+        if pool_checkers:
+            busy_ck_count = sum(
+                1
+                for ck in pool_checkers
+                if live
+                and effective_member_state(ck.state, live=live, completed=completed)
+                in ("running", "queued")
+            )
+            ck_hdr = Text(
+                f"{self.app.tr('Review pool')} {busy_ck_count}/{len(pool_checkers)}",
+                style="bold dim",
+                no_wrap=True,
+            )
+            ck_hdr.truncate(CTRL_WIDTH, overflow="ellipsis", pad=True)
+            self.box_lines[CTRL_X, ctrl_y] = (CTRL_WIDTH, ck_hdr)
+            ctrl_y += 1
+            for ck_member in pool_checkers:
+                ck_card = self.build_checker_card(
+                    ck_member,
+                    x=CTRL_X,
+                    y=ctrl_y,
+                    width=CTRL_WIDTH,
+                    live=live,
+                    completed=completed,
+                    shared_model=shared_model,
+                )
+                self.place_card(ck_card)
+                ctrl_y += ck_card.height + TEAM_ROW_GAP
+
+        # Zone 1: Exploration workgroups (`explorer-k`, or legacy paired `explorer-k` + `checker-k`).
         wg_y = cards_top_y
         wg_mid_by_item: dict[str, list[int]] = {}
         for wg_name in ordered_wg_names:
@@ -440,6 +473,68 @@ class AgentTeamGraph(ScrollView):
             x=x, y=y, width=width, height=TEAM_CARD_HEIGHT, working=working, baked=baked
         )
 
+    def build_checker_card(
+        self,
+        member: AgentMemberSnapshot,
+        *,
+        x: int,
+        y: int,
+        width: int,
+        live: bool,
+        completed: bool,
+        shared_model: str,
+    ) -> TeamPlacedCard:
+        """Build a 4-row shared `checker-k` card in Zone 0's `Review pool`."""
+        eff_state = effective_member_state(member.state, live=live, completed=completed)
+        working = live and eff_state in ("running", "queued")
+        color = (
+            COLOR_ROSE
+            if eff_state == "failed"
+            else (COLOR_AMBER if working else "default")
+        )
+        muted = eff_state in ("paused", "sleeping") and not working
+        group_badge = self.localize_group_badge(member.workgroup)
+        item_badge = f"#{member.item_id}" if (working and member.item_id is not None) else ""
+        member_model = format_member_model(member)
+        model_tag = member_model if (member_model and member_model != shared_model) else ""
+
+        top_line = format_left_right_box_line(
+            left=Text(member.agent, style="dim" if muted else "bold", no_wrap=True),
+            right=Text(model_tag, style="dim", no_wrap=True),
+            width=width,
+        )
+        status_text = self.describe_member_activity(member, eff_state)
+        base_glyph = "✕" if eff_state == "failed" else "○"
+        status_style = (
+            "dim"
+            if muted
+            else (f"bold {COLOR_AMBER}" if working else "")
+        )
+
+        def build_interior(spinner: str | None) -> list[Text]:
+            glyph = spinner if (spinner is not None and working) else base_glyph
+            s_row = padded_box_line(
+                Text(f"{glyph} {status_text}", style=status_style, no_wrap=True),
+                width=width,
+            )
+            return [top_line, s_row]
+
+        baked = bake_comet_box(
+            width=width,
+            height=TEAM_CARD_HEIGHT,
+            color=color,
+            selected=False,
+            muted=muted,
+            working=working,
+            interior_builder=build_interior,
+            header_left=group_badge,
+            header_right=item_badge,
+            header_right_style=f"bold {COLOR_AMBER}",
+        )
+        return TeamPlacedCard(
+            x=x, y=y, width=width, height=TEAM_CARD_HEIGHT, working=working, baked=baked
+        )
+
     def build_workgroup_card(
         self,
         wg_name: str,
@@ -452,9 +547,9 @@ class AgentTeamGraph(ScrollView):
         live: bool,
         completed: bool,
         queued_ids: tuple[str, ...],
-        shared_model: str,
+        shared_model: str = "",
     ) -> tuple[TeamPlacedCard, str | None]:
-        """Build the paired Explorer and Checker card with each member's own model row."""
+        """Build a `workgroup-k` card (`explorer-k`, or legacy paired `explorer-k` + `checker-k`)."""
         ex_state = (
             effective_member_state(explorer.state, live=live, completed=completed)
             if explorer is not None
@@ -501,39 +596,68 @@ class AgentTeamGraph(ScrollView):
             if explorer is not None
             else "—"
         )
-        ck_label = (
-            self.describe_member_activity(checker, ck_state, queued_ids=queued_ids)
-            if checker is not None
-            else "—"
-        )
         ex_name = explorer.agent if explorer is not None else "explorer"
-        ck_name = checker.agent if checker is not None else "checker"
-        ex_model_rows = member_model_rows(explorer, shared_model, width)
-        ck_model_rows = member_model_rows(checker, shared_model, width)
-        height = TEAM_CARD_HEIGHT + len(ex_model_rows) + len(ck_model_rows)
+        ex_model = format_member_model(explorer) if explorer is not None else ""
+        ex_model_tag = ex_model if (ex_model and ex_model != shared_model) else ""
 
-        def build_interior(spinner: str | None) -> list[Text]:
-            ex_glyph = spinner if (spinner is not None and ex_working) else ("✕" if ex_state == "failed" else "○")
-            ck_glyph = spinner if (spinner is not None and ck_working) else ("✕" if ck_state == "failed" else "○")
-            r1 = format_paired_member_row(
-                glyph=ex_glyph,
-                name=ex_name,
-                status=ex_label,
-                active=ex_working,
-                highlight_color=COLOR_BLUE if ex_working else (COLOR_SKY if awaiting_exp else None),
-                muted=muted and not awaiting_exp,
+        if checker is None and explorer is not None:
+            height = TEAM_CARD_HEIGHT
+            top_line = format_left_right_box_line(
+                left=Text(
+                    ex_name,
+                    style="bold" if ex_working else ("dim" if (muted and not awaiting_exp) else ""),
+                    no_wrap=True,
+                ),
+                right=Text(ex_model_tag, style="dim", no_wrap=True),
                 width=width,
             )
-            r2 = format_paired_member_row(
-                glyph=ck_glyph,
-                name=ck_name,
-                status=ck_label,
-                active=ck_working,
-                highlight_color=COLOR_AMBER if ck_working else None,
-                muted=muted or not ck_working,
-                width=width,
+            base_ex_glyph = "✕" if ex_state == "failed" else "○"
+            ex_status_style = (
+                f"bold {COLOR_BLUE}"
+                if ex_working
+                else (COLOR_SKY if awaiting_exp else ("dim" if muted else ""))
             )
-            return [r1, *ex_model_rows, r2, *ck_model_rows]
+
+            def build_interior(spinner: str | None) -> list[Text]:
+                glyph = spinner if (spinner is not None and ex_working) else base_ex_glyph
+                s_row = padded_box_line(
+                    Text(f"{glyph} {ex_label}", style=ex_status_style, no_wrap=True),
+                    width=width,
+                )
+                return [top_line, s_row]
+        else:
+            ck_label = (
+                self.describe_member_activity(checker, ck_state, queued_ids=queued_ids)
+                if checker is not None
+                else "—"
+            )
+            ck_name = checker.agent if checker is not None else "checker"
+            ex_model_rows = member_model_rows(explorer, shared_model, width)
+            ck_model_rows = member_model_rows(checker, shared_model, width)
+            height = TEAM_CARD_HEIGHT + len(ex_model_rows) + len(ck_model_rows)
+
+            def build_interior(spinner: str | None) -> list[Text]:
+                ex_glyph = spinner if (spinner is not None and ex_working) else ("✕" if ex_state == "failed" else "○")
+                ck_glyph = spinner if (spinner is not None and ck_working) else ("✕" if ck_state == "failed" else "○")
+                r1 = format_paired_member_row(
+                    glyph=ex_glyph,
+                    name=ex_name,
+                    status=ex_label,
+                    active=ex_working,
+                    highlight_color=COLOR_BLUE if ex_working else (COLOR_SKY if awaiting_exp else None),
+                    muted=muted and not awaiting_exp,
+                    width=width,
+                )
+                r2 = format_paired_member_row(
+                    glyph=ck_glyph,
+                    name=ck_name,
+                    status=ck_label,
+                    active=ck_working,
+                    highlight_color=COLOR_AMBER if ck_working else None,
+                    muted=muted or not ck_working,
+                    width=width,
+                )
+                return [r1, *ex_model_rows, r2, *ck_model_rows]
 
         baked = bake_comet_box(
             width=width,
@@ -662,6 +786,8 @@ class AgentTeamGraph(ScrollView):
             return "全局"
         if workgroup == "watchdog":
             return "巡查"
+        if workgroup == "checkers":
+            return "审核池"
         if workgroup == "experiments":
             return "实验组"
         if workgroup.startswith("workgroup-"):
@@ -693,6 +819,7 @@ class AgentTeamGraph(ScrollView):
                     )
                 ),
                 "prepare_baseline": self.app.tr("Preparing #0 baseline…"),
+                "check_reference_adoption": self.app.tr("Reviewing reference adoption…"),
                 "select_direction": self.app.tr("Selecting direction…"),
                 "find_next_exploration": self.app.tr("Selecting direction…"),
                 "check_direction": self.app.tr("Reviewing direction…"),
@@ -935,6 +1062,10 @@ def build_agent_team_snapshot(
             saved_members["global", str(coord_name)] = ("Coordinator", "paused")
         if isinstance(wd := raw_checkpoint.get("watchdog"), list) and len(wd) >= 2:
             saved_members[str(wd[0]), str(wd[1])] = ("Watchdog", "paused")
+        if isinstance(ck_pool := raw_checkpoint.get("checker_pool_agents"), list):
+            for ck_name in ck_pool:
+                if ck_name:
+                    saved_members["checkers", str(ck_name)] = ("Checker", "paused")
         if isinstance(exp_groups := raw_checkpoint.get("experimenter_groups"), list):
             for entry in exp_groups:
                 if isinstance(entry, Mapping):
@@ -975,6 +1106,8 @@ def build_agent_team_snapshot(
                             unit_bucket.append(str(u))
 
     queued_ids: list[str] = []
+    checker_pending_items: dict[str, tuple[tuple[int, int | str], str]] = {}
+    checker_active_items: dict[str, tuple[tuple[int, int | str], str]] = {}
     for item in items:
         eid = item.exploration_id
         if eid is None:
@@ -988,6 +1121,16 @@ def build_agent_team_snapshot(
                     id_bucket.append(eid)
             if item.workgroup_name and group_meta.get(item.workgroup_name, (None, None))[1] is None:
                 group_meta[item.workgroup_name] = ("await_experiment", eid)
+        elif item.checker_name and item.status in ("pending_confirmation", "approved", "exploring"):
+            recency_key: tuple[int, int | str] = (1, int(eid)) if eid.isdecimal() else (0, eid)
+            target_map = (
+                checker_pending_items
+                if item.status == "pending_confirmation"
+                else checker_active_items
+            )
+            prior = target_map.get(item.checker_name)
+            if prior is None or recency_key > prior[0]:
+                target_map[item.checker_name] = (recency_key, eid)
 
     def resolve_exp_leases(agent_name: str) -> tuple[str | None, tuple[str, ...], tuple[str, ...], bool]:
         ids = tuple(
@@ -1018,14 +1161,30 @@ def build_agent_team_snapshot(
         seen.add((wg, ag))
         stage, wg_item_id = group_meta.get(wg, (None, None))
         exp_item_id, exp_item_ids, units, monitoring_gpu = resolve_exp_leases(ag)
-        item_id = exp_item_id if role == "Experimenter" else wg_item_id
+        step_name = str(raw["step"]) if raw.get("step") else None
+        if role == "Experimenter":
+            item_id = exp_item_id
+        elif role == "Checker" and wg == "checkers":
+            live_item_id = str(raw["item_id"]) if raw.get("item_id") is not None else None
+            if state not in ("running", "queued") or step_name == "check_reference_adoption":
+                item_id = None
+            elif live_item_id is not None:
+                item_id = live_item_id
+            elif step_name in ("check_exploration", "check_progress", "check_finish"):
+                ck_match = checker_active_items.get(ag) or checker_pending_items.get(ag)
+                item_id = ck_match[1] if ck_match is not None else None
+            else:
+                ck_match = checker_pending_items.get(ag) or checker_active_items.get(ag)
+                item_id = ck_match[1] if ck_match is not None else None
+        else:
+            item_id = wg_item_id
         members.append(
             AgentMemberSnapshot(
                 workgroup=wg,
                 agent=ag,
                 role=role,
                 state=state,
-                step=str(raw["step"]) if raw.get("step") else None,
+                step=step_name,
                 model=str(raw["model"]) if raw.get("model") else None,
                 effort=str(raw["effort"]) if raw.get("effort") else None,
                 item_id=item_id,
@@ -1061,7 +1220,9 @@ def build_agent_team_snapshot(
         active_wgs = {
             m.workgroup
             for m in members
-            if m.role in ("Explorer", "Checker") and m.state != "retired"
+            if m.role in ("Explorer", "Checker")
+            and m.workgroup != "checkers"
+            and m.state != "retired"
         }
         pending_slots = max(0, explorer_slots[1] - len(active_wgs))
 

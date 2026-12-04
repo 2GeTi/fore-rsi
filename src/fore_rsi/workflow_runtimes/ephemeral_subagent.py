@@ -1,0 +1,176 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Cross-harness headless ephemeral subagent MCP tool and token/cost attribution.
+
+When an agent running on one CLI backend (such as `agy`, whose built-in subagents only support
+its native model catalog) needs an isolated research, review, or implementation subagent on a
+model/backend hosted by another CLI (`codex`, `claude`, or `pi`), `delegate_subagent` invokes the
+target `AgentRuntime.run_ephemeral_subagent` without opening a TUI pane or exposing workflow
+submission MCP tools, enforces the parent agent's `max_subagents` concurrency limit, and
+attributes consumed tokens and USD cost to the parent member and active exploration node(s).
+"""
+
+from datetime import UTC, datetime
+from itertools import count
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
+
+from mcp.server.mcpserver.exceptions import ToolError
+
+from fore_rsi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
+from fore_rsi.agent_runtimes.ephemeral import EphemeralSubagentResult
+from fore_rsi.agent_runtimes.pricing import estimate_call_cost, load_pricing_overrides
+from fore_rsi.agent_runtimes.usage import TokenUsage
+from fore_rsi.config import ReasoningEffort
+from fore_rsi.utils.paths import write_private_text
+from fore_rsi.workflow_runtimes.types import RequiredText
+
+if TYPE_CHECKING:
+    from fore_rsi.workflow_runtimes.base_agent import BaseAgent
+
+__all__ = [
+    "EphemeralSubagentResult",
+    "delegate_subagent",
+    "record_ephemeral_subagent_usage",
+]
+
+EPHEMERAL_DIR_NAME = "ephemeral_subagents"
+SUBAGENT_SEQ = count(1)
+
+
+async def delegate_subagent(
+    prompt: RequiredText,
+    harness: Literal["codex", "claude", "pi"] = "codex",
+    model: str | None = None,
+    effort: ReasoningEffort | None = None,
+    working_directory: str | None = None,
+    read_only: bool = False,
+    *,
+    caller: "BaseAgent",
+) -> dict[str, object]:
+    """Run an isolated one-shot ephemeral subagent on `codex`, `claude`, or `pi` and return its result.
+
+    Prefer your own CLI's built-in subagent tool for routine same-backend delegation. Use
+    `delegate_subagent` when you need a model or CLI backend outside your own harness's native
+    subagent catalog (for example invoking a GPT model via `harness='codex'` while running inside
+    `agy`, or getting an independent cross-model critique/spike on `claude` or `pi`). Counts
+    toward your `max_subagents` concurrency limit and records token/cost usage automatically.
+    """
+    try:
+        canonical = canonical_harness_name(harness)
+    except ValueError as error:
+        raise ToolError(str(error)) from error
+    runtime_class = get_agent_runtime_class(canonical)
+    if not runtime_class.supports_ephemeral_subagent:
+        raise ToolError(
+            f"Harness {harness!r} does not expose a headless ephemeral subagent mode; "
+            "use native subagents inside your CLI, or pass `harness='codex'`, `'claude'`, or `'pi'`."
+        )
+
+    cwd = (
+        Path(working_directory).expanduser().resolve()
+        if working_directory
+        else Path.cwd().resolve()
+    )
+    if not cwd.is_dir():
+        raise ToolError(f"working_directory does not exist or is not a directory: {cwd}")
+
+    clean_model = model.strip() if model and model.strip() else None
+    if not await runtime_class.can_open_standby(model=clean_model):
+        raise ToolError(
+            f"Target subagent harness {harness!r} is not installed or signed in on this host"
+            + (f" for model {clean_model!r}." if clean_model else ".")
+        )
+    executable = await runtime_class.ensure_installed()
+
+    async with caller.acquire_subagent_slot():
+        result = await runtime_class.run_ephemeral_subagent(
+            executable,
+            prompt=prompt,
+            cwd=cwd,
+            model=clean_model,
+            effort=effort,
+            read_only=read_only,
+        )
+
+    transcript_path = write_ephemeral_audit_log(caller, prompt=prompt, cwd=cwd, result=result)
+    call_usage = record_ephemeral_subagent_usage(caller, result)
+    return {
+        "harness": result.harness,
+        "model": result.model,
+        "output": result.output,
+        "total_tokens": call_usage.total_tokens,
+        "cost_usd": round(call_usage.cost_usd, 6),
+        "transcript_path": str(transcript_path),
+    }
+
+
+def record_ephemeral_subagent_usage(
+    caller: "BaseAgent",
+    result: EphemeralSubagentResult,
+) -> TokenUsage:
+    """Fold `result` into `<session>/runtime/usage.json` and `caller`'s active `by_node_usage`."""
+    inp = max(0, result.input_tokens)
+    cr = max(0, result.cache_read_tokens)
+    cw = max(0, result.cache_write_tokens)
+    out = max(0, result.output_tokens)
+    total_tok = inp + cr + cw + out
+    if total_tok == 0 and not (result.provider_cost_usd and result.provider_cost_usd > 0.0):
+        return TokenUsage()
+
+    overrides = load_pricing_overrides()
+    clean_model = result.model.strip() if result.model and result.model.strip() else None
+    model_label = clean_model or f"{result.harness}:default"
+    cost_usd, is_priced = estimate_call_cost(
+        clean_model,
+        input_tokens=inp,
+        cache_read_tokens=cr,
+        cache_write_tokens=cw,
+        output_tokens=out,
+        provider_cost_usd=result.provider_cost_usd,
+        custom_pricing=overrides,
+    )
+    call_usage = TokenUsage(
+        turns=1,
+        input_tokens=inp,
+        cache_read_tokens=cr,
+        cache_write_tokens=cw,
+        output_tokens=out,
+        cost_usd=cost_usd,
+        priced_tokens=total_tok if is_priced else 0,
+        unpriced_tokens=0 if is_priced else total_tok,
+    )
+    caller.base_workflow.record_ephemeral_member_usage(
+        caller,
+        harness=result.harness,
+        model_label=model_label,
+        call_usage=call_usage,
+        node_ids=tuple(caller.active_usage_node_ids()),
+    )
+    return call_usage
+
+
+def write_ephemeral_audit_log(
+    caller: "BaseAgent",
+    *,
+    prompt: str,
+    cwd: Path,
+    result: EphemeralSubagentResult,
+) -> Path:
+    """Persist a readable Markdown audit record for an ephemeral subagent invocation."""
+    seq = next(SUBAGENT_SEQ)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    log_dir = caller.base_workflow.runtime_directory / EPHEMERAL_DIR_NAME
+    log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = log_dir / f"{stamp}-{seq:04d}-{caller.agent_name}-{result.harness}.md"
+    body = (
+        f"# Ephemeral Subagent ({result.harness})\n\n"
+        f"- Caller: `{caller.get_full_name()}` ({caller.role_name})\n"
+        f"- Model: `{result.model or 'default'}`\n"
+        f"- Working directory: `{cwd}`\n\n"
+        f"## Prompt\n\n{prompt.strip()}\n\n"
+        f"## Output\n\n{result.output.strip()}\n"
+    )
+    write_private_text(path, body)
+    return path

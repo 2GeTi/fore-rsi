@@ -12,9 +12,11 @@ from collections.abc import Sequence
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Self
 from uuid import uuid4
 
+from mcp.server.mcpserver.exceptions import ToolError
 from websockets.exceptions import WebSocketException
 
 from fore_rsi.agent_runtimes.authentication import (
@@ -36,9 +38,11 @@ from fore_rsi.agent_runtimes.codex.threads import (
     member_thread_id,
     open_thread_index,
 )
+from fore_rsi.agent_runtimes.ephemeral import EphemeralSubagentResult, run_headless_cli
 from fore_rsi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
+from fore_rsi.agent_runtimes.pricing import int_field
 from fore_rsi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
-from fore_rsi.config import AgentConfig
+from fore_rsi.config import AgentConfig, ReasoningEffort
 from fore_rsi.utils.paths import write_private_text
 
 
@@ -65,6 +69,7 @@ class CodexAgentRuntime(AgentRuntime):
     """
 
     harness_name = "codex"
+    supports_ephemeral_subagent = True
     NON_INTERACTIVE_SETTINGS = (
         "-c",
         "features.default_mode_request_user_input=false",
@@ -628,6 +633,118 @@ class CodexAgentRuntime(AgentRuntime):
             return not account.get("requiresOpenaiAuth") or account.get("account") is not None
         finally:
             await server.close()
+
+    @classmethod
+    async def run_ephemeral_subagent(
+        cls,
+        executable: Path,
+        *,
+        prompt: str,
+        cwd: Path,
+        model: str | None = None,
+        effort: ReasoningEffort | None = None,
+        read_only: bool = False,
+    ) -> EphemeralSubagentResult:
+        """Execute `codex exec --ephemeral --json` without persisting host threads."""
+        with TemporaryDirectory(prefix="fore-rsi-codex-sub-") as tmp:
+            last_msg_file = Path(tmp) / "last_message.txt"
+            cmd = [
+                str(executable),
+                "exec",
+                "--ephemeral",
+                "--json",
+                "--skip-git-repo-check",
+                "-C",
+                str(cwd),
+                "-s",
+                "read-only" if read_only else "danger-full-access",
+                "-o",
+                str(last_msg_file),
+                "-c",
+                "features.multi_agent=false",
+                "-c",
+                "features.multi_agent_v2=false",
+                *cls.NON_INTERACTIVE_SETTINGS,
+            ]
+            if model is not None:
+                cmd.extend(["-m", model])
+            if effort is not None:
+                cmd.extend(["-c", f"model_reasoning_effort={json.dumps(effort)}"])
+            cmd.append("-")
+            stdout, stderr, code = await run_headless_cli(cmd, cwd=cwd, stdin_text=prompt)
+            last_msg = (
+                last_msg_file.read_text(encoding="utf-8", errors="replace").strip()
+                if last_msg_file.is_file()
+                else ""
+            )
+        parsed = parse_codex_ephemeral_jsonl(
+            stdout, fallback_model=model, fallback_text=last_msg
+        )
+        if code != 0 and not parsed.output:
+            detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
+            raise ToolError(f"Ephemeral `codex exec` failed: {detail}")
+        return parsed
+
+
+def parse_codex_ephemeral_jsonl(
+    stdout: str,
+    *,
+    fallback_model: str | None = None,
+    fallback_text: str = "",
+) -> EphemeralSubagentResult:
+    """Extract final assistant text and normalized token counts from `codex exec --json` stdout."""
+    detected_model = fallback_model
+    messages: list[str] = []
+    inp = 0
+    cr = 0
+    cw = 0
+    out = 0
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        ev_type = event.get("type")
+        if isinstance(event.get("model"), str) and event["model"]:
+            detected_model = event["model"]
+        if ev_type == "item.completed" and isinstance(item := event.get("item"), dict):
+            if item.get("type") in ("agent_message", "message") and isinstance(
+                txt := item.get("text"), str
+            ):
+                messages.append(txt.strip())
+        elif ev_type == "turn.completed" and isinstance(usage := event.get("usage"), dict):
+            raw_in = int_field(usage, "input_tokens")
+            c_read = int_field(usage, "cached_input_tokens")
+            c_write = int_field(usage, "cache_write_input_tokens")
+            inp += max(0, raw_in - c_read - c_write)
+            cr += max(0, c_read)
+            cw += max(0, c_write)
+            out += max(0, int_field(usage, "output_tokens"))
+        elif (
+            ev_type == "event_msg"
+            and isinstance(payload := event.get("payload"), dict)
+            and payload.get("type") == "agent_message"
+            and isinstance(msg_txt := payload.get("message"), str)
+        ):
+            messages.append(msg_txt.strip())
+
+    final_text = fallback_text.strip() or (
+        "\n\n".join(m for m in messages if m) if messages else ""
+    )
+    return EphemeralSubagentResult(
+        harness="codex",
+        model=detected_model,
+        output=final_text,
+        input_tokens=inp,
+        cache_read_tokens=cr,
+        cache_write_tokens=cw,
+        output_tokens=out,
+    )
 
 
 def check_local_codex_auth() -> bool | None:
