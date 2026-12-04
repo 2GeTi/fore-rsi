@@ -224,7 +224,7 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话复用缓存（`--c
 | --- | --- |
 | `report.md` | `default` 工作流实时更新的任务汇总报告，包含探索总表、基线 `#0` 对比与趋势图嵌入 |
 | `report_assets/` | `default` 工作流自动生成的采纳里程碑图与搜索历史图（PNG） |
-| `explorations/lineage.sqlite3` | `default` 工作流存储探索谱系图、指标测量记录与实时团队调度状态的 SQLite 数据库（同目录配套 `explorations/frontier_brief.md`，全量索引 `mature` 节点的一跳父子关系与多指标 Pareto 摘要及在途/近期分支） |
+| `explorations/lineage.sqlite3` | `default` 工作流存储探索谱系图、指标测量记录与实时团队调度状态的 SQLite 数据库（同目录配套 `explorations/frontier_brief.md`，汇总多跳谱系拓扑图、全量 `mature` 节点的多指标 Pareto 摘要、在途与近期分支及合流参考） |
 | `explorations/<id>-<name>/` | 单个探索节点的目录，包含 `progress.md`、`record.md`、`experiment_report.md`、`experiment_report.json`、评测产物目录 `artifacts/` 及回收退役工作区时归档的 `workspace.patch` |
 | `shared/` | 跨工作组共享消息空间，沉淀可复用的 `target_profile.md`、`experiment_runbook.md`、稳态剖析 `profiles/` 及共享微基准脚本 `benchmarks/` |
 | `workspaces/<id>-<name>/` | `default` 工作流中与探索节点编号一一对应的候选代码目录与 Git worktree |

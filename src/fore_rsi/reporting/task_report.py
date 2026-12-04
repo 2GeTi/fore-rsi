@@ -234,10 +234,11 @@ def write_frontier_brief(
 
     Stored inside `pool.directory` (`<session>/explorations/`) rather than `<session>/shared/` so
     `Work progress -> Message space` and `--reference` shared-doc reuse remain strictly scoped to
-    team-authored profile/runbook artifacts. Lists every `mature` node (with 1-hop `parents` and
-    `children` lineage links, true multi-objective Pareto status, and balanced multi-condition
-    ranking so multi-metric trade-offs are never evicted by single-condition spikes), followed by
-    active in-flight branches and recent settled attempts.
+    team-authored profile/runbook artifacts. Renders a compact multi-hop `Lineage Graph` (including
+    `mature` nodes, `active` branches, `retired` continuation bridges, multi-parent merge links, and
+    folded terminal `retired`/`rejected` counts), followed by every `mature` node as a clean
+    single-line Pareto-ranked metric entry, active in-flight branches, recent settled attempts, and
+    advisory synthesis context.
     """
     directory = pool.directory.parent
     pool.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -247,6 +248,7 @@ def write_frontier_brief(
     is_zh = contains_cjk(goal)
     counts = Counter(item.status for item in resolved_items)
     catalog = pool.comparison_catalog()
+    ancestors_by_id = compute_ancestors_map(resolved_items)
     baseline_index, groups = group_measurements(resolved_items)
     comparable = comparable_groups(resolved_items, groups)
     baselines_by_key = {
@@ -261,24 +263,6 @@ def write_frontier_brief(
         "queued_for_experiment",
         "experimenting",
     }
-    mature_children_by_id: dict[str, list[str]] = {}
-    active_children_by_id: dict[str, list[str]] = {}
-    retired_children_count: Counter[str] = Counter()
-    rejected_children_count: Counter[str] = Counter()
-    for node in resolved_items:
-        cid = node.exploration_id
-        if cid is None:
-            continue
-        for pid in dict.fromkeys(node.parent_exploration_ids):
-            if node.status == "mature":
-                mature_children_by_id.setdefault(pid, []).append(f"#{cid}")
-            elif node.status in active_statuses:
-                tag = f"#{cid}[在途]" if is_zh else f"#{cid}[active]"
-                active_children_by_id.setdefault(pid, []).append(tag)
-            elif node.status == "retired":
-                retired_children_count[pid] += 1
-            elif node.status == "rejected":
-                rejected_children_count[pid] += 1
 
     base_oriented: dict[ComparisonKey, float] = {
         key: (base.value if key[3] == "higher" else -base.value)
@@ -402,6 +386,16 @@ def write_frontier_brief(
                 )
         lines.append("")
 
+    lineage_lines = render_frontier_lineage_graph(
+        resolved_items,
+        ancestors_by_id=ancestors_by_id,
+        pareto_non_dominated_ids=pareto_non_dominated_ids,
+        active_statuses=active_statuses,
+        is_zh=is_zh,
+    )
+    if lineage_lines:
+        lines.extend(lineage_lines)
+
     if mature_items:
         baseline_nodes = [item for item in mature_items if item.exploration_id == BASELINE_ID]
         non_baseline = [item for item in mature_items if item.exploration_id != BASELINE_ID]
@@ -428,32 +422,6 @@ def write_frontier_brief(
         lines.append("")
         for item in selected_mature:
             eid = item.exploration_id or ""
-            parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or (
-                "根节点" if is_zh else "root"
-            )
-            direct_children = [
-                *mature_children_by_id.get(eid, ()),
-                *active_children_by_id.get(eid, ()),
-            ]
-            ret_cnt = retired_children_count.get(eid, 0)
-            rej_cnt = rejected_children_count.get(eid, 0)
-            settled_suffix_parts: list[str] = []
-            if ret_cnt:
-                settled_suffix_parts.append(
-                    f"+{ret_cnt} 未采纳" if is_zh else f"+{ret_cnt} retired"
-                )
-            if rej_cnt:
-                settled_suffix_parts.append(
-                    f"+{rej_cnt} 已驳回" if is_zh else f"+{rej_cnt} rejected"
-                )
-            settled_suffix = (
-                f" ({', '.join(settled_suffix_parts)})" if settled_suffix_parts else ""
-            )
-            if direct_children:
-                children_str = ", ".join(direct_children) + settled_suffix
-            else:
-                children_str = ("叶节点" if is_zh else "leaf") + settled_suffix
-
             badges: list[str] = []
             if eid in pareto_non_dominated_ids:
                 badges.append("Pareto")
@@ -476,13 +444,8 @@ def write_frontier_brief(
             rel_progress = (
                 pool.item_directory(eid, item.name).relative_to(directory) / PROGRESS_FILENAME
             )
-            relation = (
-                f"（父节点: {parents}；子节点: {children_str}）"
-                if is_zh
-                else f" (parents: {parents}; children: {children_str})"
-            )
             lines.append(
-                f"- `#{eid}` {item.name}{relation}{badge_str} — "
+                f"- `#{eid}` {item.name}{badge_str} — "
                 f"{compact_report_cell(metrics_text, max_chars=150)} [{rel_progress.as_posix()}]"
             )
         lines.append("")
@@ -539,6 +502,7 @@ def write_frontier_brief(
     synthesis_lines = render_synthesis_reference_lines(
         resolved_items,
         mature_items=mature_items,
+        ancestors_by_id=ancestors_by_id,
         is_zh=is_zh,
     )
     if synthesis_lines:
@@ -546,6 +510,203 @@ def write_frontier_brief(
 
     write_private_text(brief_path, "\n".join(lines).rstrip() + "\n")
     return brief_path
+
+
+def render_frontier_lineage_graph(
+    resolved_items: Sequence[ExplorationItem],
+    *,
+    ancestors_by_id: dict[str, frozenset[str]],
+    pareto_non_dominated_ids: set[str],
+    active_statuses: set[str],
+    is_zh: bool,
+) -> list[str]:
+    """Render a compact multi-hop ASCII lineage DAG for `explorations/frontier_brief.md`.
+
+    Called by `write_frontier_brief` ahead of `Mature Nodes` so Explorers and Checkers can inspect
+    full multi-hop ancestry, `retired` continuation bridges (`#0 -> #3 [retired bridge] -> #5`),
+    multi-parent synthesis edges (`merge: #4 + #2` and `merged into #12`), and live active branches
+    in one scannable block without repeating 1-hop `(parents; children)` text on every mature row.
+
+    Graph construction flow:
+        seed `{#0 (if present)} | mature | active` --> expand transitive `ancestors_by_id`
+            --> fold terminal non-backbone `retired` / `rejected` leaves as `(+N retired)` counts
+            --> attach each backbone node under its primary cycle-free backbone parent
+            --> annotate multi-parent merges on both child (`merge: ...`) and secondary parents
+            --> emit deterministic DFS tree inside a fenced ```text block
+    """
+    items_in_order = [item for item in resolved_items if item.exploration_id is not None]
+    if not items_in_order:
+        return []
+    items_by_id = {
+        item.exploration_id: item for item in items_in_order if item.exploration_id is not None
+    }
+
+    seed_ids: set[str] = {
+        item.exploration_id
+        for item in items_in_order
+        if item.exploration_id is not None
+        and (item.status == "mature" or item.status in active_statuses)
+    }
+    if BASELINE_ID in items_by_id:
+        seed_ids.add(BASELINE_ID)
+    if not seed_ids:
+        return []
+
+    backbone_ids = set(seed_ids)
+    for sid in seed_ids:
+        backbone_ids.update(aid for aid in ancestors_by_id.get(sid, ()) if aid in items_by_id)
+
+    # Stage: fold non-backbone terminal `retired`/`rejected` attempts onto their parent counts so
+    # dead-end probes never bloat the tree while `retired` continuation bridges stay expanded once.
+    folded_retired_by_parent: Counter[str] = Counter()
+    folded_rejected_by_parent: Counter[str] = Counter()
+    for item in items_in_order:
+        eid = item.exploration_id
+        if eid is None or eid in backbone_ids:
+            continue
+        for pid in dict.fromkeys(item.parent_exploration_ids):
+            if item.status == "retired":
+                folded_retired_by_parent[pid] += 1
+            elif item.status == "rejected":
+                folded_rejected_by_parent[pid] += 1
+
+    backbone_items = [
+        item
+        for item in items_in_order
+        if item.exploration_id is not None and item.exploration_id in backbone_ids
+    ]
+    leads_to_mature: set[str] = {
+        item.exploration_id
+        for item in backbone_items
+        if item.exploration_id is not None and item.status == "mature"
+    }
+    for mid in list(leads_to_mature):
+        leads_to_mature.update(aid for aid in ancestors_by_id.get(mid, ()) if aid in backbone_ids)
+
+    # Stage: build a cycle-safe primary-parent spanning forest and secondary-parent merge cross-refs.
+    roots: list[ExplorationItem] = []
+    children_by_parent: dict[str, list[ExplorationItem]] = {}
+    primary_parent_by_id: dict[str, str | None] = {}
+    merged_into_mature: dict[str, list[str]] = {}
+    merging_into_active: dict[str, list[str]] = {}
+
+    for item in backbone_items:
+        eid = item.exploration_id
+        assert eid is not None
+        parents = list(dict.fromkeys(item.parent_exploration_ids))
+        primary_parent = next(
+            (
+                pid
+                for pid in parents
+                if pid in backbone_ids
+                and pid != eid
+                and eid not in ancestors_by_id.get(pid, frozenset())
+            ),
+            None,
+        )
+        primary_parent_by_id[eid] = primary_parent
+        if primary_parent is None:
+            roots.append(item)
+        else:
+            children_by_parent.setdefault(primary_parent, []).append(item)
+
+        if len(parents) >= 2:
+            for pid in parents:
+                if pid == primary_parent or pid not in backbone_ids:
+                    continue
+                if eid in leads_to_mature:
+                    merged_into_mature.setdefault(pid, []).append(f"#{eid}")
+                else:
+                    merging_into_active.setdefault(pid, []).append(f"#{eid}")
+
+    def format_node_line(node: ExplorationItem) -> str:
+        nid = node.exploration_id or ""
+        parents = list(dict.fromkeys(node.parent_exploration_ids))
+        primary_parent = primary_parent_by_id.get(nid)
+        if len(parents) >= 2:
+            merge_expr = " + ".join(f"#{p}" for p in parents)
+            origin = f"（合流: {merge_expr}）" if is_zh else f" (merge: {merge_expr})"
+        elif primary_parent is None and parents:
+            from_expr = ", ".join(f"#{p}" for p in parents)
+            origin = f"（源自 {from_expr}）" if is_zh else f" (from {from_expr})"
+        else:
+            origin = ""
+
+        tags: list[str] = []
+        if node.status == "mature":
+            tags.append("mature")
+            if nid in pareto_non_dominated_ids:
+                tags.append("Pareto")
+            if node.adopted_conditions:
+                tags.append(
+                    f"已采纳: {', '.join(node.adopted_conditions)}"
+                    if is_zh
+                    else f"adopted: {', '.join(node.adopted_conditions)}"
+                )
+        elif node.status in active_statuses:
+            tags.append(node.status)
+            if node.workgroup_name:
+                tags.append(node.workgroup_name)
+        elif (
+            node.status == "retired"
+            and nid != BASELINE_ID
+            and bool(children_by_parent.get(nid))
+        ):
+            tags.append("retired 桥接" if is_zh else "retired bridge")
+        else:
+            tags.append(node.status)
+
+        if merged_into_mature.get(nid):
+            targets = ", ".join(merged_into_mature[nid][:4])
+            tags.append(f"已合入 {targets}" if is_zh else f"merged into {targets}")
+        if merging_into_active.get(nid):
+            targets = ", ".join(merging_into_active[nid][:4])
+            tags.append(f"合流中 {targets}" if is_zh else f"merging in {targets}")
+
+        ret_cnt = folded_retired_by_parent.get(nid, 0)
+        rej_cnt = folded_rejected_by_parent.get(nid, 0)
+        folded_parts: list[str] = []
+        if ret_cnt:
+            folded_parts.append(f"+{ret_cnt} 未采纳" if is_zh else f"+{ret_cnt} retired")
+        if rej_cnt:
+            folded_parts.append(f"+{rej_cnt} 已驳回" if is_zh else f"+{rej_cnt} rejected")
+        folded_suffix = f" ({', '.join(folded_parts)})" if folded_parts else ""
+
+        clean_name = compact_report_cell(node.name, max_chars=48)
+        return f"#{nid} {clean_name}{origin} [{', '.join(tags)}]{folded_suffix}"
+
+    tree_lines: list[str] = []
+    visited: set[str] = set()
+
+    def emit_node(node: ExplorationItem, prefix: str, connector: str, child_prefix: str) -> None:
+        nid = node.exploration_id
+        if nid is None or nid in visited:
+            return
+        visited.add(nid)
+        tree_lines.append(f"{prefix}{connector}{format_node_line(node)}")
+        children = [
+            ch for ch in children_by_parent.get(nid, ()) if ch.exploration_id not in visited
+        ]
+        for idx, child in enumerate(children):
+            is_last = idx == len(children) - 1
+            next_connector = "└── " if is_last else "├── "
+            next_child_prefix = f"{child_prefix}{'    ' if is_last else '│   '}"
+            emit_node(child, child_prefix, next_connector, next_child_prefix)
+
+    for root in roots:
+        emit_node(root, "", "", "")
+    for item in backbone_items:
+        if item.exploration_id is not None and item.exploration_id not in visited:
+            emit_node(item, "", "", "")
+
+    return [
+        "## 谱系拓扑图" if is_zh else "## Lineage Graph",
+        "",
+        "```text",
+        *tree_lines,
+        "```",
+        "",
+    ]
 
 
 def format_mature_brief_metrics(
@@ -597,6 +758,7 @@ def render_synthesis_reference_lines(
     resolved_items: Sequence[ExplorationItem],
     *,
     mature_items: Sequence[ExplorationItem],
+    ancestors_by_id: dict[str, frozenset[str]],
     is_zh: bool,
 ) -> list[str]:
     """Render advisory unmerged `mature` leaves and prior multi-parent synthesis outcomes.
@@ -606,7 +768,6 @@ def render_synthesis_reference_lines(
     multi-parent attempts (including `retired` syntheses with zero net gain) so agents neither
     overlook clean combinations nor repeat an already-tested parent set.
     """
-    ancestors_by_id = compute_ancestors_map(resolved_items)
     mature_ancestors: set[str] = set()
     for item in mature_items:
         if item.exploration_id is None:
