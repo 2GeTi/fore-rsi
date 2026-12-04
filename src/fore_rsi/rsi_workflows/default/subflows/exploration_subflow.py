@@ -17,6 +17,7 @@ import re
 from collections import Counter, deque
 from collections.abc import Coroutine
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from loguru import logger
@@ -32,11 +33,19 @@ from fore_rsi.workflow_runtimes.base_agent import (
     first_recoverable_fault,
 )
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
+from fore_rsi.workflow_runtimes.workspace_provisioning import (
+    provision_workspace_checkout,
+)
 
 from ..agents.checker import CheckerAgent
 from ..agents.experimenter import ExperimenterAgent
 from ..agents.explorer import ExplorerAgent
-from ..agents.explorer.tools import reclaim_retired_workspaces, release_empty_checkout
+from ..agents.explorer.tools import (
+    inside_directory,
+    reclaim_retired_workspaces,
+    release_empty_checkout,
+    same_directory,
+)
 from ..checkpoint import (
     DefaultWorkflowCheckpoint,
     ExplorationGroupCheckpoint,
@@ -117,6 +126,7 @@ class ExplorationSubflow:
     """
 
     PAUSED_GROUP_COOLDOWN_SECONDS: ClassVar[float] = 60.0
+    FAST_PROBE_MAX_ESTIMATED_SECONDS: ClassVar[int] = 300
 
     def __init__(self, workflow: "DefaultWorkflow", workspace_id: str) -> None:
         """Initialize persistent workgroup pools, step queues, and scheduler capacity hooks."""
@@ -600,6 +610,7 @@ class ExplorationSubflow:
             cp.item_id,
             skip_initial_explore=cp.awaiting_implementation_review,
             initial_feedback=cp.direction_feedback,
+            had_checker_feedback=bool(cp.direction_feedback),
         )
 
     async def select_direction(
@@ -748,16 +759,21 @@ class ExplorationSubflow:
         *,
         skip_initial_explore: bool = False,
         initial_feedback: str | None = None,
+        had_checker_feedback: bool = False,
     ) -> ExplorationStepResult:
-        """Execute candidate changes (or `#0` command fixes), run Checker review, and dispatch experiments.
+        """Execute candidate changes (or `#0` command fixes), gate review by risk, and dispatch runs.
 
         Implementation and review loop:
-            `explorer.explore_item` --> `checker.review_exploration`
-                +-- `approve` (`experiment_spec` set)  --> enqueue on `ExperimentSubflow` (`Future`)
-                +-- `approve` (`experiment_spec` null) --> `conclude_item` directly
-                +-- `continue_exploration`             --> rework in place up to `max_attempts`
-                +-- `conclude_item`                    --> `conclude_item(allow_in_node_loop=False)`
-                +-- `retire_workgroup`                 --> finalize node & start `next_unconstrained_round`
+            [auto-provision empty candidate checkout from primary parent via locked worktree/CoW]
+            `explorer.explore_item`
+                +-- single-unit fast probe (`<= 300s`, isolated checkout, host preflight OK)
+                |                                      --> fast-track directly to `ExperimentSubflow`
+                +-- high-value / high-cost / rework    --> `checker.review_exploration`
+                    +-- `approve` (`experiment_spec` set)  --> enqueue on `ExperimentSubflow` (`Future`)
+                    +-- `approve` (`experiment_spec` null) --> `conclude_item` directly
+                    +-- `continue_exploration`             --> rework in place up to `max_attempts`
+                    +-- `conclude_item`                    --> `conclude_item(allow_in_node_loop=False)`
+                    +-- `retire_workgroup`                 --> finalize node & start `next_unconstrained_round`
         """
         workflow = self.workflow
         if workflow.task.should_stop:
@@ -765,7 +781,7 @@ class ExplorationSubflow:
         explorer = group.member(ExplorerAgent)
 
         # Invariant: Rework iterations reuse the same `exploration_item_id` and source checkout;
-        # attributed `parent_entries` are published to parent records only once Checker approves.
+        # attributed `parent_entries` are published to parent records only once approved.
         exploration_pool = workflow.exploration_pool
         exploration_pool.update(exploration_item_id, status="exploring")
         feedback: str | None = initial_feedback
@@ -774,6 +790,8 @@ class ExplorationSubflow:
             if workflow.task.should_stop:
                 return "task_stopped"
             if not (skip_initial_explore and attempt_index == 0):
+                if attempt_index == 0 and exploration_item_id != BASELINE_ID:
+                    await self.ensure_candidate_workspace_provisioned(exploration_item_id)
                 self.record_group_stage(
                     group,
                     "implement",
@@ -787,6 +805,24 @@ class ExplorationSubflow:
                         "Explorer did not submit the implementation for review.",
                     )
                     return self.round_after_aborted_item(group)
+            if self.can_bypass_implementation_review(
+                exploration_item_id,
+                had_checker_feedback=(attempt_index > 0 or had_checker_feedback),
+            ):
+                exploration_pool.update(
+                    exploration_item_id,
+                    record_entry=(
+                        "\n**Exploration preflight — fast-tracked:** Single-unit screening probe "
+                        f"(`<= {self.FAST_PROBE_MAX_ESTIMATED_SECONDS}s`) in isolated checkout "
+                        "passed host preflight.\n"
+                    ),
+                    parent_entries=explorer.submitted_parent_entries or None,
+                )
+                self.record_group_stage(group, "await_experiment", item_id=exploration_item_id)
+                experiment_completion = workflow.experiments.queue_exploration_item_for_experiment(
+                    exploration_item_id,
+                )
+                return "task_stopped" if experiment_completion is None else experiment_completion
             self.record_group_stage(
                 group,
                 "implement",
@@ -874,6 +910,105 @@ class ExplorationSubflow:
             f"Implementation still needs rework after {limit} reviews: {feedback}",
         )
         return self.round_after_aborted_item(group)
+
+    async def ensure_candidate_workspace_provisioned(self, exploration_item_id: str) -> None:
+        """Populate an empty candidate `code_workspace_path` from its primary parent checkout."""
+        pool = self.workflow.exploration_pool
+        item = pool.get(exploration_item_id)
+        if not item.code_workspace_path:
+            return
+        dest = Path(item.code_workspace_path)
+        if dest.is_symlink():
+            return
+        code_root = self.workflow.workspaces_directory.resolve()
+        resolved_dest = dest.resolve()
+        if not inside_directory(resolved_dest, code_root) or same_directory(
+            resolved_dest, code_root
+        ):
+            return
+        if dest.exists() and any(dest.iterdir()):
+            return
+
+        queue: deque[str] = deque(item.parent_exploration_ids or [BASELINE_ID])
+        visited: set[str] = set()
+        source_checkout: Path | None = None
+        while queue:
+            pid = queue.popleft()
+            if pid in visited:
+                continue
+            visited.add(pid)
+            try:
+                parent_item = pool.get(pid)
+            except FileNotFoundError:
+                continue
+            if parent_item.code_workspace_path:
+                cand = Path(parent_item.code_workspace_path)
+                if (
+                    cand.is_dir()
+                    and not cand.is_symlink()
+                    and not same_directory(cand.resolve(), resolved_dest)
+                    and any(cand.iterdir())
+                ):
+                    source_checkout = cand.resolve()
+                    break
+            for anc_id in parent_item.parent_exploration_ids:
+                if anc_id not in visited:
+                    queue.append(anc_id)
+        if source_checkout is None and BASELINE_ID not in visited:
+            try:
+                base_item = pool.get(BASELINE_ID)
+                if base_item.code_workspace_path:
+                    cand = Path(base_item.code_workspace_path)
+                    if cand.is_dir() and not cand.is_symlink() and any(cand.iterdir()):
+                        source_checkout = cand.resolve()
+            except FileNotFoundError:
+                pass
+        if source_checkout is None:
+            return
+        await asyncio.to_thread(provision_workspace_checkout, source_checkout, resolved_dest)
+
+    def can_bypass_implementation_review(
+        self,
+        exploration_item_id: str,
+        *,
+        had_checker_feedback: bool,
+    ) -> bool:
+        """Return True when a single-parent, single-unit fast screening probe passes host preflight.
+
+        Risk-tiered gating keeps `CheckerPool` mandatory on baseline `#0`, prior Checker reworks,
+        multi-parent syntheses, multi-unit jobs, long or un-estimated benchmark sweeps, zero-run
+        milestones, and shared/parent checkouts, while fast-tracking `<= 300s` isolated probes.
+        """
+        if exploration_item_id == BASELINE_ID or had_checker_feedback:
+            return False
+        pool = self.workflow.exploration_pool
+        item = pool.get(exploration_item_id)
+        if (
+            len(item.parent_exploration_ids) != 1
+            or not (item.experiment_spec and item.experiment_spec.strip())
+            or (item.required_units or 1) != 1
+            or item.estimated_seconds is None
+            or item.estimated_seconds > self.FAST_PROBE_MAX_ESTIMATED_SECONDS
+            or not item.code_workspace_path
+        ):
+            return False
+
+        checkout = Path(item.code_workspace_path)
+        if checkout.is_symlink() or not checkout.is_dir():
+            return False
+        resolved_checkout = checkout.resolve()
+        code_root = self.workflow.workspaces_directory.resolve()
+        if not inside_directory(resolved_checkout, code_root) or same_directory(
+            resolved_checkout, code_root
+        ):
+            return False
+        if not any(entry.name != ".git" for entry in resolved_checkout.iterdir()):
+            return False
+        if pool.shares_workspace_checkout(exploration_item_id, resolved_checkout):
+            return False
+
+        record_file = pool.item_directory(exploration_item_id, item.name) / "record.md"
+        return record_file.is_file() and record_file.stat().st_size > 0
 
     async def conclude_item(
         self,

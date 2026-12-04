@@ -9,6 +9,7 @@ import os
 import platform
 import sqlite3
 from collections.abc import Sequence
+from dataclasses import replace
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
@@ -38,7 +39,11 @@ from fore_rsi.agent_runtimes.codex.threads import (
     member_thread_id,
     open_thread_index,
 )
-from fore_rsi.agent_runtimes.ephemeral import EphemeralSubagentResult, run_headless_cli
+from fore_rsi.agent_runtimes.ephemeral import (
+    DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentResult,
+    run_headless_cli,
+)
 from fore_rsi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
 from fore_rsi.agent_runtimes.pricing import int_field
 from fore_rsi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
@@ -70,6 +75,7 @@ class CodexAgentRuntime(AgentRuntime):
 
     harness_name = "codex"
     supports_ephemeral_subagent = True
+    can_attach_pane_mid_turn = True
     NON_INTERACTIVE_SETTINGS = (
         "-c",
         "features.default_mode_request_user_input=false",
@@ -243,6 +249,7 @@ class CodexAgentRuntime(AgentRuntime):
             on_activity=lambda assistant: self.record_stream_activity(assistant_output=assistant),
             on_prompt_accepted=self.mark_prompt_accepted,
             on_model_selection=self.record_model_selection,
+            on_subagent_changed=self.notify_subagent_activity,
         )
         settings = [
             *self.NON_INTERACTIVE_SETTINGS,
@@ -496,6 +503,17 @@ class CodexAgentRuntime(AgentRuntime):
             self.saved_thread_id = resolved
         return resolved
 
+    def native_active_subagents(self) -> int:
+        """Return the number of native Codex subagent threads currently running inside `app_server`."""
+        if self.closed or self.dormant or self.app_server is None:
+            return 0
+        return self.app_server.active_subagents_count()
+
+    def notify_subagent_activity(self) -> None:
+        """Publish updated live subagent counts when native Codex subagent threads start or finish."""
+        if self.on_model_selection_changed is not None:
+            self.on_model_selection_changed()
+
     def conversation_files(self) -> tuple[Path, ...]:
         """Return rollout files belonging exclusively to this member's Codex thread(s)."""
         if self.thread is not None:
@@ -644,6 +662,7 @@ class CodexAgentRuntime(AgentRuntime):
         model: str | None = None,
         effort: ReasoningEffort | None = None,
         read_only: bool = False,
+        timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     ) -> EphemeralSubagentResult:
         """Execute `codex exec --ephemeral --json` without persisting host threads."""
         with TemporaryDirectory(prefix="fore-rsi-codex-sub-") as tmp:
@@ -671,7 +690,9 @@ class CodexAgentRuntime(AgentRuntime):
             if effort is not None:
                 cmd.extend(["-c", f"model_reasoning_effort={json.dumps(effort)}"])
             cmd.append("-")
-            stdout, stderr, code = await run_headless_cli(cmd, cwd=cwd, stdin_text=prompt)
+            stdout, stderr, code, timed_out = await run_headless_cli(
+                cmd, cwd=cwd, stdin_text=prompt, timeout_seconds=timeout_seconds
+            )
             last_msg = (
                 last_msg_file.read_text(encoding="utf-8", errors="replace").strip()
                 if last_msg_file.is_file()
@@ -680,6 +701,8 @@ class CodexAgentRuntime(AgentRuntime):
         parsed = parse_codex_ephemeral_jsonl(
             stdout, fallback_model=model, fallback_text=last_msg
         )
+        if timed_out:
+            return replace(parsed, timed_out=True)
         if code != 0 and not parsed.output:
             detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
             raise ToolError(f"Ephemeral `codex exec` failed: {detail}")

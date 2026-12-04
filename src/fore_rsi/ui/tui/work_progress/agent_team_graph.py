@@ -80,6 +80,8 @@ class AgentMemberSnapshot:
     group_stage: str | None = None
     leased_units: tuple[str, ...] = ()
     monitoring_gpu: bool = False
+    active_subagents: int = 0
+    max_subagents: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -861,7 +863,18 @@ class AgentTeamGraph(ScrollView):
                 ),
                 "review_workflow": self.app.tr("Cross-branch review…"),
             }
-            return step_map.get(step, self.app.tr("Running…"))
+            label = step_map.get(step, self.app.tr("Running…"))
+            if member.active_subagents > 0:
+                sub_note = (
+                    self.app.tr("sub {active}/{limit}").format(
+                        active=member.active_subagents,
+                        limit=member.max_subagents,
+                    )
+                    if member.max_subagents is not None and member.max_subagents > 0
+                    else self.app.tr("sub {active}").format(active=member.active_subagents)
+                )
+                return f"{label} · {sub_note}"
+            return label
 
         if eff_state != "paused":
             if member.role == "Explorer" and member.group_stage == "await_experiment" and item_tag:
@@ -1192,6 +1205,16 @@ def build_agent_team_snapshot(
                 group_stage=stage,
                 leased_units=units if role == "Experimenter" else (),
                 monitoring_gpu=monitoring_gpu if role == "Experimenter" else False,
+                active_subagents=(
+                    max(0, int(raw["active_subagents"]))
+                    if isinstance(raw.get("active_subagents"), int)
+                    else 0
+                ),
+                max_subagents=(
+                    int(raw["max_subagents"])
+                    if isinstance(raw.get("max_subagents"), int)
+                    else None
+                ),
             )
         )
 

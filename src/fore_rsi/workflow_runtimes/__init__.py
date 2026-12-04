@@ -32,6 +32,7 @@ if TYPE_CHECKING:
         ReferenceSession,
         SharedCache,
     )
+    from fore_rsi.workflow_runtimes.ephemeral_subagent import delegate_subagent
     from fore_rsi.workflow_runtimes.experiment_report import (
         ExperimentMetricResult,
         ExperimentReport,
@@ -71,6 +72,11 @@ if TYPE_CHECKING:
     from fore_rsi.workflow_runtimes.watchdog_reports import WatchdogReports
     from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
     from fore_rsi.workflow_runtimes.workgroup import Workgroup, Workgroups
+    from fore_rsi.workflow_runtimes.workspace_provisioning import (
+        provision_workspace_checkout,
+        prune_git_worktrees,
+        remove_provisioned_workspace,
+    )
 
 LAZY_EXPORTS = {
     "AgentAllocation": "fore_rsi.workflow_runtimes.agent_scheduler:AgentAllocation",
@@ -114,10 +120,14 @@ LAZY_EXPORTS = {
     "Workgroup": "fore_rsi.workflow_runtimes.workgroup:Workgroup",
     "Workgroups": "fore_rsi.workflow_runtimes.workgroup:Workgroups",
     "collect_session_usage": "fore_rsi.agent_runtimes.usage:collect_session_usage",
+    "delegate_subagent": "fore_rsi.workflow_runtimes.ephemeral_subagent:delegate_subagent",
     "knowledge_entry_template": "fore_rsi.workflow_runtimes.knowledge_base:knowledge_entry_template",
     "knowledge_template_path": "fore_rsi.workflow_runtimes.knowledge_base:knowledge_template_path",
+    "provision_workspace_checkout": "fore_rsi.workflow_runtimes.workspace_provisioning:provision_workspace_checkout",
+    "prune_git_worktrees": "fore_rsi.workflow_runtimes.workspace_provisioning:prune_git_worktrees",
     "query_explorations": "fore_rsi.workflow_runtimes.exploration_pool:query_explorations",
     "record_knowledge_entry": "fore_rsi.workflow_runtimes.knowledge_base:record_knowledge_entry",
+    "remove_provisioned_workspace": "fore_rsi.workflow_runtimes.workspace_provisioning:remove_provisioned_workspace",
     "validate_knowledge_markdown": "fore_rsi.workflow_runtimes.knowledge_base:validate_knowledge_markdown",
     "validate_knowledge_tree": "fore_rsi.workflow_runtimes.knowledge_base:validate_knowledge_tree",
 }
@@ -164,10 +174,14 @@ __all__ = [
     "Workgroup",
     "Workgroups",
     "collect_session_usage",
+    "delegate_subagent",
     "knowledge_entry_template",
     "knowledge_template_path",
+    "provision_workspace_checkout",
+    "prune_git_worktrees",
     "query_explorations",
     "record_knowledge_entry",
+    "remove_provisioned_workspace",
     "validate_knowledge_markdown",
     "validate_knowledge_tree",
 ]

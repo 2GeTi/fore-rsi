@@ -279,6 +279,15 @@ class BaseAgent:
         )
         self.agent_runtime.on_model_selection_changed = workflow.publish_agent_states
 
+    def active_subagent_count(self) -> int:
+        """Return total live ephemeral + native CLI subagents running under this member."""
+        return self.active_ephemeral_subagents + self.agent_runtime.native_active_subagents()
+
+    def effective_max_subagents(self) -> int:
+        """Return this member's configured `max_subagents` ceiling (default `DEFAULT_MAX_SUBAGENTS`)."""
+        limit = self.agent_runtime.agent_config.max_subagents
+        return limit if limit is not None else AgentConfig.DEFAULT_MAX_SUBAGENTS
+
     @asynccontextmanager
     async def acquire_subagent_slot(self) -> AsyncIterator[None]:
         """Enforce `max_subagents` dynamically across concurrent `delegate_subagent` calls."""
@@ -289,19 +298,22 @@ class BaseAgent:
                     raise ToolError(
                         f"Subagents are disabled for {self.get_full_name()} (max_subagents=0)."
                     )
-                effective_limit = (
-                    limit if limit is not None else AgentConfig.DEFAULT_MAX_SUBAGENTS
-                )
-                if self.active_ephemeral_subagents < effective_limit:
+                effective_limit = self.effective_max_subagents()
+                if (
+                    self.active_ephemeral_subagents + self.agent_runtime.native_active_subagents()
+                ) < effective_limit:
                     self.active_ephemeral_subagents += 1
                     break
-                await self.subagent_condition.wait()
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self.subagent_condition.wait(), timeout=0.5)
+        self.base_workflow.publish_agent_states()
         try:
             yield
         finally:
             async with self.subagent_condition:
                 self.active_ephemeral_subagents = max(0, self.active_ephemeral_subagents - 1)
                 self.subagent_condition.notify_all()
+            self.base_workflow.publish_agent_states()
 
     # ------------------------------------------------------------------
     # Core workflow turn execution and step-tool submission loop

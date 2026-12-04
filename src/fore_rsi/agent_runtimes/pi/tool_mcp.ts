@@ -57,7 +57,7 @@ export default function registerToolMcp(pi: ExtensionAPI): void {
       throw new Error("ForeRSI tools require a local workflow host.");
     }
     pi.registerMcpServer("fore_rsi", { url: url.href, exposure: "direct" });
-    if (context.mode === "tui") {
+    if (context.mode === "tui" || context.mode === "rpc") {
       modelUrl = new URL("model", url);
       await reportSelection(event, context);
     }

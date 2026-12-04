@@ -61,12 +61,14 @@ class CodexAppServer:
         on_activity: Callable[[bool], None] | None = None,
         on_prompt_accepted: Callable[[], None] | None = None,
         on_model_selection: Callable[[object, object], None] | None = None,
+        on_subagent_changed: Callable[[], None] | None = None,
     ) -> None:
         """Allocate a fresh capability token and empty RPC/turn tracking tables."""
         self.codex_home: Path
         self.on_activity = on_activity
         self.on_prompt_accepted = on_prompt_accepted
         self.on_model_selection = on_model_selection
+        self.on_subagent_changed = on_subagent_changed
         self.token = token_urlsafe(32)
         self.url: str | None = None
         self.process: asyncio.subprocess.Process | None = None
@@ -80,8 +82,14 @@ class CodexAppServer:
         self.pending_inputs: dict[str, str | None] = {}
         self.completed_step_turns: set[str] = set()
         self.in_flight_items: set[str] = set()
+        self.active_subagent_turns: set[tuple[str, str]] = set()
+        self.collab_running_threads: set[str] = set()
         self.settled = asyncio.Condition()
         self.turn_failure: CodexAppServerError | None = None
+
+    def active_subagents_count(self) -> int:
+        """Return the number of distinct child subagent threads currently running inside this server."""
+        return len({tid for tid, _ in self.active_subagent_turns} | self.collab_running_threads)
 
     # -------------------------------------------------------------------------
     # Server startup, thread opening, message submission, and teardown
@@ -344,6 +352,8 @@ class CodexAppServer:
         reader, self.reader = self.reader, None
         process, self.process = self.process, None
         diagnostics, self.diagnostics = self.diagnostics, None
+        self.active_subagent_turns.clear()
+        self.collab_running_threads.clear()
         try:
             if connection is not None:
                 with suppress(OSError, WebSocketException):
@@ -429,7 +439,30 @@ class CodexAppServer:
             `item/started` / `completed`    --> track `in_flight_items` & stream activity
             `turn/completed`                --> pop matching `pending_inputs`, latch error if failed, notify `settled`
         """
-        if parameters.get("threadId") != self.thread_id:
+        event_tid = parameters.get("threadId")
+        if event_tid != self.thread_id:
+            if self.thread_id is not None and isinstance(event_tid, str) and event_tid:
+                before = self.active_subagents_count()
+                if method == "turn/started":
+                    turn = parameters.get("turn")
+                    tid_turn = str(turn.get("id") or "turn") if isinstance(turn, dict) else "turn"
+                    self.active_subagent_turns.add((event_tid, tid_turn))
+                elif method == "turn/completed":
+                    turn = parameters.get("turn")
+                    tid_turn = str(turn.get("id") or "turn") if isinstance(turn, dict) else "turn"
+                    self.active_subagent_turns.discard((event_tid, tid_turn))
+                    self.collab_running_threads.discard(event_tid)
+                elif method == "error" and not parameters.get("willRetry"):
+                    tid_turn = str(parameters.get("turnId") or "turn")
+                    self.active_subagent_turns.discard((event_tid, tid_turn))
+                    self.collab_running_threads.discard(event_tid)
+                elif method == "thread/closed":
+                    self.active_subagent_turns = {
+                        pair for pair in self.active_subagent_turns if pair[0] != event_tid
+                    }
+                    self.collab_running_threads.discard(event_tid)
+                if self.on_subagent_changed is not None and self.active_subagents_count() != before:
+                    self.on_subagent_changed()
             return
         if method == "thread/settings/updated":
             settings = parameters.get("threadSettings")
@@ -439,6 +472,8 @@ class CodexAppServer:
         if method == "item/started":
             item = parameters["item"]
             item_type = item.get("type")
+            if item_type == "collabAgentToolCall":
+                self.sync_collab_agent_states(item)
             if item_type == "agentMessage":
                 self.in_flight_items.clear()
             if self.on_activity is not None:
@@ -453,6 +488,8 @@ class CodexAppServer:
             return
         if method == "item/completed":
             item = parameters.get("item") or {}
+            if item.get("type") == "collabAgentToolCall":
+                self.sync_collab_agent_states(item)
             if item.get("id"):
                 self.in_flight_items.discard(str(item["id"]))
             if self.on_activity is not None:
@@ -503,6 +540,26 @@ class CodexAppServer:
                 if error is not None:
                     self.turn_failure = CodexAppServerError(f"Codex turn {turn_id}: {error}")
                 self.settled.notify_all()
+
+    def sync_collab_agent_states(self, item: dict[str, Any]) -> None:
+        """Update `collab_running_threads` from a `collabAgentToolCall` item's `agentsStates` map."""
+        states = item.get("agentsStates")
+        if not isinstance(states, dict):
+            return
+        before = self.active_subagents_count()
+        for child_tid, raw_state in states.items():
+            if not isinstance(child_tid, str) or not child_tid or not isinstance(raw_state, dict):
+                continue
+            status = raw_state.get("status")
+            if status in ("pendingInit", "running"):
+                self.collab_running_threads.add(child_tid)
+            elif status in ("completed", "errored", "shutdown", "notFound"):
+                self.collab_running_threads.discard(child_tid)
+                self.active_subagent_turns = {
+                    pair for pair in self.active_subagent_turns if pair[0] != child_tid
+                }
+        if self.on_subagent_changed is not None and self.active_subagents_count() != before:
+            self.on_subagent_changed()
 
     def unattended_reply(self, method: str, parameters: dict[str, Any]) -> dict[str, Any] | None:
         """Auto-resolve unattended workflow prompts while leaving manual pane approvals interactive.
