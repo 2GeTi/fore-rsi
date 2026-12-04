@@ -75,44 +75,19 @@ async def verify_end_to_end(
     output_dir: Path, cache_dir: Path, *, expect_version: str | None
 ) -> None:
     """Exercise packaged CLI, terminal workspace, MCP bridge, SQLite pool, report, TUI, and cleanup."""
-    from fore_rsi import BaseWorkflow, SharedCache, WorkflowConfig, WorkflowState
+    from fore_rsi import BaseWorkflow, WorkflowConfig, WorkflowState
     from fore_rsi.config import user_config_dir, user_state_dir
     from fore_rsi.sessions.manager import bind_session_storage, read_session_bindings
     from fore_rsi.ui.tui.tui_runner import TuiRunner
     from fore_rsi.utils.paths import write_private_text
     from fore_rsi.utils.terminal import run_terminal
     from fore_rsi.workflow_runtimes import WorkflowRunner
-    from fore_rsi.workflow_runtimes.workflow_runner import instantiate_workflow
 
     verify_cli_and_fault_contracts(expect_version=expect_version)
     await verify_agy_post_error_retry_state_machine()
     await verify_submit_and_failure_reporting()
     await verify_multi_gpu_experimenter_dispatch()
     await verify_scalable_pool_usage_and_reporting()
-
-    # Verify custom 2-arg `BaseWorkflow.__init__(self, config, session_directory)` compatibility.
-    class LegacyTwoArgWorkflow(BaseWorkflow):
-        workflow_name = "legacy-two-arg"
-
-        def __init__(self, config: WorkflowConfig, session_directory: Path) -> None:
-            super().__init__(config, session_directory)
-
-        async def run_workflow(self, workspace_id: str) -> WorkflowState | None:
-            return WorkflowState.COMPLETED
-
-    legacy_instance = instantiate_workflow(
-        LegacyTwoArgWorkflow,
-        WorkflowConfig(workflow_name="legacy-two-arg"),
-        session_directory=output_dir / "legacy-check",
-        cache_directory=cache_dir,
-    )
-    if (
-        legacy_instance.cache_directory != cache_dir.resolve()
-        or legacy_instance.shared_cache != SharedCache(cache_dir)
-        or legacy_instance.runtime_directory != (output_dir / "legacy-check" / "runtime").resolve()
-    ):
-        raise AssertionError("2-argument BaseWorkflow subclass did not receive bound cache/runtime paths.")
-
     await verify_checker_pool_and_subagents()
 
     session_name = "e2e-session"
@@ -430,8 +405,14 @@ async def verify_end_to_end(
         class AbandonCheckWorkflow(BaseWorkflow):
             workflow_name = "abandon-check"
 
-            def __init__(self, config: WorkflowConfig, session_directory: Path) -> None:
-                super().__init__(config, session_directory)
+            def __init__(
+                self,
+                config: WorkflowConfig,
+                session_directory: Path,
+                *,
+                cache_directory: Path | None = None,
+            ) -> None:
+                super().__init__(config, session_directory, cache_directory=cache_directory)
                 self.task = Task(self.session_directory)
 
             async def run_workflow(self, workspace_id: str) -> WorkflowState | None:
@@ -1618,7 +1599,6 @@ async def verify_submit_and_failure_reporting() -> None:
                 ExplorationGroupCheckpoint(
                     workgroup_name="workgroup-1",
                     explorer_name="explorer-1",
-                    checker_name="checker-1",
                     stage="conclude",
                     item_id=cand_id,
                     completed_stages=0,
@@ -4066,7 +4046,7 @@ def build_e2e_workflow_class() -> type:
             ):
                 raise AssertionError("Reopening earlier backend did not advance recency ordering.")
             write_private_text(
-                agy_rt.member_file_path(self.session_directory, "workgroup-2", "checker-2", ".id"),
+                agy_rt.member_file_path(self.session_directory, "checkers", "checker-2", ".id"),
                 "00000000-0000-0000-0000-000000000023\n",
             )
             write_private_text(
@@ -4075,21 +4055,19 @@ def build_e2e_workflow_class() -> type:
             )
             write_private_text(
                 self.workflow_runtime_directory / "checkpoint.json",
-                '{"explorer_fork_snapshot": "snap-legacy", '
-                '"exploration_groups": [{"workgroup_name": "workgroup-2", "explorer_name": "explorer-2", "checker_name": "checker-2"}]}\n',
+                '{"exploration_groups": [{"workgroup_name": "workgroup-2", "explorer_name": "explorer-2"}]}\n',
             )
-            scanned = load_checkpoint(self.session_directory, "claude")
+            scanned = load_checkpoint(self.session_directory)
             if (
                 scanned.workgroup_sequence < 2
                 or scanned.agent_name_counters.get("explorer") != 2
                 or scanned.agent_name_counters.get("checker") != 2
+                or scanned.checker_pool_agents != ["checker-2"]
                 or scanned.watchdog != ("watchdog", "watchdog-3", 0)
-                or scanned.explorer_fork_snapshots != {"claude": "snap-legacy"}
             ):
-                raise AssertionError(f"Multi-harness checkpoint scan/migration failed: {scanned}")
+                raise AssertionError(f"Multi-harness checkpoint scan failed: {scanned}")
 
             from fore_rsi.agent_runtimes.base_runtime import RuntimeForkSource
-            from fore_rsi.rsi_workflows.default.checkpoint import save_checkpoint
             from fore_rsi.workflow_runtimes import ForkSnapshot, Workgroup
 
             exp_snap = ForkSnapshot(
@@ -4112,12 +4090,6 @@ def build_e2e_workflow_class() -> type:
                 or role_wg.resolve_role_fork_source(SampleChecker) != {"claude": chk_snap}
             ):
                 raise AssertionError("Per-role `Workgroup.fork_source` did not isolate same-harness roles.")
-            scanned.checker_fork_snapshots = {"antigravity": "snap-chk-agy"}
-            save_checkpoint(self.session_directory, scanned)
-            if load_checkpoint(self.session_directory, "claude").checker_fork_snapshots != {
-                "antigravity": "snap-chk-agy"
-            }:
-                raise AssertionError("`checker_fork_snapshots` did not round-trip in checkpoint.json.")
 
             self.task = task
             self.stop_requested = asyncio.Event()
@@ -4289,7 +4261,7 @@ def build_e2e_workflow_class() -> type:
                                 "effort": "high",
                             },
                             {
-                                "workgroup": "workgroup-1",
+                                "workgroup": "checkers",
                                 "agent": "checker-1",
                                 "role": "Checker",
                                 "state": "sleeping",
@@ -6211,38 +6183,6 @@ async def verify_checker_pool_and_subagents() -> None:
         if "Frontier Brief" not in brief_md or "Fused QKV Kernel" not in brief_md:
             raise AssertionError(f"Unexpected `frontier_brief.md` content:\n{brief_md}")
 
-        # Verify legacy paired `exploration_groups[].checker_name` checkpoints migrate cleanly to `CheckerPool`.
-        from fore_rsi.rsi_workflows.default.checkpoint import (
-            checkpoint_file_path,
-            load_checkpoint,
-        )
-
-        legacy_sess = root / "legacy-cp-session"
-        write_private_text(
-            checkpoint_file_path(legacy_sess),
-            json.dumps(
-                {
-                    "exploration_groups": [
-                        {
-                            "workgroup_name": "workgroup-1",
-                            "explorer_name": "explorer-1",
-                            "checker_name": "checker-1",
-                        },
-                        {
-                            "workgroup_name": "workgroup-2",
-                            "explorer_name": "explorer-2",
-                            "checker_name": "checker-2",
-                        },
-                    ]
-                }
-            ),
-        )
-        migrated_cp = load_checkpoint(legacy_sess, "claude")
-        if migrated_cp.checker_pool_agents != ["checker-1", "checker-2"] or any(
-            grp.checker_name is not None for grp in migrated_cp.exploration_groups
-        ):
-            raise AssertionError(f"Legacy Checker migration failed: {migrated_cp!r}")
-
         # Verify TUI `AgentTeamGraph` renders `Review pool` (`审核池`), reused Checker item priority, and `<= 122` cols.
         write_private_text(sess / "report.md", "# Report\n")
         wf.exploration_pool.update(id1, checker_name="checker-1")
@@ -6491,8 +6431,7 @@ async def verify_checker_pool_and_subagents() -> None:
             )
 
         # High-cost / high-risk cases MUST NOT bypass `CheckerPool`, while qualitative
-        # `evaluation_mode="screen"` (without Explorer-guessed `estimated_seconds`) MUST bypass.
-        wf.exploration_pool.update(probe_id, estimated_seconds=None)
+        # `evaluation_mode="screen"` on an unmeasured isolated probe MUST bypass.
         if not wf.exploration.can_bypass_implementation_review(
             probe_id, evaluation_mode="screen", had_checker_feedback=False
         ):
@@ -6504,27 +6443,38 @@ async def verify_checker_pool_and_subagents() -> None:
         if wf.exploration.can_bypass_implementation_review(
             probe_id, evaluation_mode=None, had_checker_feedback=False
         ):
-            raise AssertionError("Unclassified (`evaluation_mode=None`, no `estimated_seconds`) run must not bypass Checker review.")
-        wf.exploration_pool.update(probe_id, estimated_seconds=120)
-        if wf.exploration.can_bypass_implementation_review("0", had_checker_feedback=False):
+            raise AssertionError("Unclassified (`evaluation_mode=None`) run must not bypass Checker review.")
+        if wf.exploration.can_bypass_implementation_review(
+            "0", evaluation_mode="screen", had_checker_feedback=False
+        ):
             raise AssertionError("Baseline #0 must never bypass Checker review.")
-        if wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=True):
+        if wf.exploration.can_bypass_implementation_review(
+            probe_id, evaluation_mode="screen", had_checker_feedback=True
+        ):
             raise AssertionError("Rework after Checker feedback must never bypass Checker review.")
         wf.exploration_pool.update(probe_id, required_units=2)
-        if wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=False):
+        if wf.exploration.can_bypass_implementation_review(
+            probe_id, evaluation_mode="screen", had_checker_feedback=False
+        ):
             raise AssertionError("Multi-unit (`required_units=2`) run must never bypass Checker review.")
-        wf.exploration_pool.update(probe_id, required_units=1, estimated_seconds=900)
-        if wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=False):
-            raise AssertionError("Long benchmark (`estimated_seconds=900`) must never bypass Checker review.")
+        wf.exploration_pool.update(probe_id, required_units=1, estimated_seconds=120)
+        if wf.exploration.can_bypass_implementation_review(
+            probe_id, evaluation_mode="screen", had_checker_feedback=False
+        ):
+            raise AssertionError("Already-measured retry (`estimated_seconds` set) must never bypass Checker review.")
         wf.exploration_pool.update(
-            probe_id, estimated_seconds=120, parent_exploration_ids=["0", id1]
+            probe_id, estimated_seconds=None, parent_exploration_ids=["0", id1]
         )
-        if wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=False):
+        if wf.exploration.can_bypass_implementation_review(
+            probe_id, evaluation_mode="screen", had_checker_feedback=False
+        ):
             raise AssertionError("Multi-parent synthesis must never bypass Checker review.")
         wf.exploration_pool.update(
             probe_id, parent_exploration_ids=["0"], code_workspace_path=str(base_ws)
         )
-        if wf.exploration.can_bypass_implementation_review(probe_id, had_checker_feedback=False):
+        if wf.exploration.can_bypass_implementation_review(
+            probe_id, evaluation_mode="screen", had_checker_feedback=False
+        ):
             raise AssertionError("Shared baseline `#0` checkout must never bypass Checker review.")
 
 

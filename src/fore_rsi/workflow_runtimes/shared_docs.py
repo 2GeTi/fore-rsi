@@ -6,11 +6,8 @@
 from __future__ import annotations
 
 import re
-import shutil
 from dataclasses import dataclass
 from pathlib import Path
-
-from fore_rsi.config import WorkflowConfig
 
 __all__ = [
     "SHARED_DIR_NAME",
@@ -40,36 +37,16 @@ class SharedDocEntry:
 
 
 class SharedDocs:
-    """Manage `<session>/shared/`, the workflow-neutral cross-workgroup message space.
-
-    Provides backwards-compatible fallback discovery over `<session>/runtime/workflow/` so sessions
-    created before `<session>/shared/` (or resumed across upgrades) expose legacy workflow files
-    immediately in `Work progress -> Message space`.
-    """
+    """Manage `<session>/shared/`, the workflow-neutral cross-workgroup message space."""
 
     def __init__(self, session_directory: Path) -> None:
-        """Bind `<session>/shared/` and the legacy `runtime/workflow/` fallback root."""
+        """Bind `<session>/shared/` for `session_directory`."""
         self.session_directory = session_directory.resolve()
         self.directory = self.session_directory / SHARED_DIR_NAME
-        self.legacy_workflow_dir = (
-            self.session_directory
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        )
-
-    def resolve_or_migrate_doc(self, filename: str) -> Path:
-        """Return `<session>/shared/<filename>`, seeding from legacy `runtime/workflow/<filename>` if present."""
-        target = (self.directory / filename).resolve()
-        legacy = (self.legacy_workflow_dir / filename).resolve()
-        if not target.exists() and legacy.is_file():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(legacy, target)
-        return target
 
     def list_entries(self) -> list[SharedDocEntry]:
         """List readable files in `<session>/shared/` grouped neutrally by top-level directory."""
         entries: list[SharedDocEntry] = []
-        seen_names: set[str] = set()
 
         if self.directory.is_dir():
             candidates = sorted(
@@ -93,7 +70,6 @@ class SharedDocs:
                     continue
                 rel_posix = rel.as_posix()
                 group = rel.parts[0] if len(rel.parts) > 1 else ""
-                seen_names.add(rel_posix)
                 entries.append(
                     build_shared_entry(
                         key=f"shared/{rel_posix}",
@@ -103,29 +79,6 @@ class SharedDocs:
                         root=self.directory,
                     )
                 )
-
-        # Fallback for pre-`shared/` sessions whose documents still live in `runtime/workflow/`.
-        for legacy_name in ("target_profile.md", "experiment_runbook.md"):
-            if legacy_name in seen_names:
-                continue
-            legacy_path = (self.legacy_workflow_dir / legacy_name).resolve()
-            if not legacy_path.is_file() or not legacy_path.is_relative_to(self.legacy_workflow_dir):
-                continue
-            try:
-                size = legacy_path.stat().st_size
-            except OSError:
-                continue
-            if size == 0 or size > MAX_SHARED_PREVIEW_BYTES:
-                continue
-            entries.append(
-                build_shared_entry(
-                    key=f"legacy/{legacy_name}",
-                    group="",
-                    badge=f"runtime/workflow/{legacy_name} · {format_byte_size(size)}",
-                    path=legacy_path,
-                    root=self.legacy_workflow_dir,
-                )
-            )
 
         entries.sort(key=lambda e: (0 if e.group == "" else 1, e.group, e.key))
         return entries

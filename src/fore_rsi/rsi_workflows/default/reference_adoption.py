@@ -640,20 +640,4 @@ def copy_reference_shared_docs(reference_dir: Path, dest_shared_dir: Path) -> in
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(resolved, target)
                     copied += 1
-
-    for legacy_name in ("target_profile.md", "experiment_runbook.md"):
-        target = (dest_root / legacy_name).resolve()
-        legacy = (src_docs.legacy_workflow_dir / legacy_name).resolve()
-        if (
-            not target.exists()
-            and legacy.is_relative_to(src_docs.legacy_workflow_dir.resolve())
-            and legacy.is_file()
-            and not legacy.is_symlink()
-        ):
-            with suppress(OSError):
-                size = legacy.stat().st_size
-                if 0 < size <= MAX_SHARED_PREVIEW_BYTES:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(legacy, target)
-                    copied += 1
     return copied

@@ -103,10 +103,8 @@ class DefaultWorkflow(BaseWorkflow):
         self.overview_report_path = (self.session_directory / "report.md").resolve()
         self.shared_docs = SharedDocs(self.session_directory)
         self.shared_directory = self.shared_docs.directory.resolve()
-        self.target_profile_path = self.shared_docs.resolve_or_migrate_doc(
-            self.TARGET_PROFILE_FILENAME
-        )
-        self.runbook_path = self.shared_docs.resolve_or_migrate_doc(self.RUNBOOK_FILENAME)
+        self.target_profile_path = (self.shared_directory / self.TARGET_PROFILE_FILENAME).resolve()
+        self.runbook_path = (self.shared_directory / self.RUNBOOK_FILENAME).resolve()
         self.task = Task(self.session_directory, auto_start_clock=False)
         self.exploration_pool = ExplorationPool(self.session_directory)
         self.frontier_brief_path = (
@@ -335,8 +333,6 @@ class DefaultWorkflow(BaseWorkflow):
         for group in self.checkpoint.exploration_groups:
             if group.explorer_name:
                 paused.add((group.workgroup_name, group.explorer_name))
-            if group.checker_name:
-                paused.add((group.workgroup_name, group.checker_name))
         return paused
 
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
@@ -583,9 +579,7 @@ class DefaultWorkflow(BaseWorkflow):
 
     def prepare_resumed_identities(self) -> None:
         """Load `checkpoint.json` and restore sequence counters, Coordinator name, and transcripts."""
-        self.checkpoint = load_checkpoint(
-            self.session_directory, self.default_agent_config.harness
-        )
+        self.checkpoint = load_checkpoint(self.session_directory)
         self.workgroups.workgroup_sequence = self.checkpoint.workgroup_sequence
         self.agent_scheduler.agent_name_counters.update(self.checkpoint.agent_name_counters)
         if self.checkpoint.coordinator_name is not None:
@@ -712,11 +706,6 @@ class DefaultWorkflow(BaseWorkflow):
             agent_name_counters=dict(self.agent_scheduler.agent_name_counters),
             coordinator_name=self.workgroups.global_workgroup.saved_agent_names.get(
                 CoordinatorAgent.role_name, self.checkpoint.coordinator_name
-            ),
-            explorer_fork_snapshots=dict(sorted(self.checkpoint.explorer_fork_snapshots.items())),
-            checker_fork_snapshots=dict(sorted(self.checkpoint.checker_fork_snapshots.items())),
-            experimenter_fork_snapshots=dict(
-                sorted(self.checkpoint.experimenter_fork_snapshots.items())
             ),
             baseline_workgroup=(
                 self.exploration.baseline_group.workgroup_name

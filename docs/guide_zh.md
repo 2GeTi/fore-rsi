@@ -153,7 +153,7 @@ ForeRSI 会把每个被引用会话的 `report.md`、`explorations/`、`workspac
 当候选方案通过审核进入 `queued_for_experiment` 状态时，其 `record.md` 会写明候选工作目录（`Working directory`）、实验需求说明以及外部报告文件路径（`<output-dir>/<session>/explorations/<id>-<name>/experiment_report.json`）。
 
 1. 按记录中的需求完成评测，停止测试服务并确认硬件资源已释放。
-2. 将详细实验说明直接写入同目录下的 `experiment_report.md`，并将结构化指标写入 `experiment_report.json`（`resources_released` 设为 `true`，也兼容直接在 JSON 内联 `"report"` 字段）：
+2. 将详细实验说明直接写入同目录下的 `experiment_report.md`，并将结构化指标写入 `experiment_report.json`（`resources_released` 设为 `true`）：
 
 ```json
 {

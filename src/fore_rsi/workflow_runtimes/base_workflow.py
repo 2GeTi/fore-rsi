@@ -177,12 +177,12 @@ class BaseWorkflow(ABC):
         self.workflow_runtime_directory = (
             self.runtime_directory / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
         )
-        resolved_cache = (
+        self.cache_directory = (
             cache_directory.resolve()
             if cache_directory is not None
             else resolve_project_path(Path("./cache"))
         )
-        self.bind_cache_directory(resolved_cache)
+        self.shared_cache = SharedCache(self.cache_directory)
         self.reference_sessions: tuple[ReferenceSession, ...] = ()
         self.subflow_tasks = asyncio.TaskGroup()
         self.tool_mcp_host = ToolMcpHost()
@@ -207,11 +207,6 @@ class BaseWorkflow(ABC):
         self.pending_usage_handle: asyncio.TimerHandle | None = None
         self.last_usage_written_at: float = 0.0
         self.last_published_states_entry: tuple[tuple[int, int] | None, str] | None = None
-
-    def bind_cache_directory(self, cache_directory: Path) -> None:
-        """Bind `self.cache_directory` and `self.shared_cache` to `cache_directory`."""
-        self.cache_directory = cache_directory.resolve()
-        self.shared_cache = SharedCache(self.cache_directory)
 
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
         """Bind read-only prior sessions supplied via `--reference` onto this workflow."""

@@ -127,7 +127,6 @@ class ExplorationSubflow:
     """
 
     PAUSED_GROUP_COOLDOWN_SECONDS: ClassVar[float] = 60.0
-    FAST_PROBE_MAX_ESTIMATED_SECONDS: ClassVar[int] = 300
 
     def __init__(self, workflow: "DefaultWorkflow", workspace_id: str) -> None:
         """Initialize persistent workgroup pools, step queues, and scheduler capacity hooks."""
@@ -998,23 +997,15 @@ class ExplorationSubflow:
         multi-parent syntheses, multi-unit jobs, full or unclassified benchmark sweeps, zero-run
         milestones, and shared/parent checkouts, while fast-tracking isolated `"screen"` probes.
         """
-        if exploration_item_id == BASELINE_ID or had_checker_feedback or evaluation_mode == "full":
+        if exploration_item_id == BASELINE_ID or had_checker_feedback or evaluation_mode != "screen":
             return False
         pool = self.workflow.exploration_pool
         item = pool.get(exploration_item_id)
-        is_fast_probe = evaluation_mode == "screen" or (
-            item.estimated_seconds is not None
-            and item.estimated_seconds <= self.FAST_PROBE_MAX_ESTIMATED_SECONDS
-        )
         if (
             len(item.parent_exploration_ids) != 1
             or not (item.experiment_spec and item.experiment_spec.strip())
             or (item.required_units or 1) != 1
-            or not is_fast_probe
-            or (
-                item.estimated_seconds is not None
-                and item.estimated_seconds > self.FAST_PROBE_MAX_ESTIMATED_SECONDS
-            )
+            or item.estimated_seconds is not None
             or not item.code_workspace_path
         ):
             return False

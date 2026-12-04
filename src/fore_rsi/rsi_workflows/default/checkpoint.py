@@ -12,7 +12,6 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from fore_rsi.agent_runtimes import get_agent_runtime_class
 from fore_rsi.config import WorkflowConfig
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.workflow_runtimes.watchdog_reports import WATCHDOG_DIR_NAME
@@ -49,7 +48,7 @@ type EvaluationMode = Literal["screen", "full"]
 class ExperimentQueueHint(BaseModel):
     """Transient workflow-internal scheduling hints calibrated on experiment queue entry."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     priority: QueuePriority = "normal"
     evaluation_mode: EvaluationMode | None = None
@@ -58,16 +57,11 @@ class ExperimentQueueHint(BaseModel):
 class DefaultWorkflowCheckpoint(BaseModel):
     """Complete serializable orchestration checkpoint for `DefaultWorkflow`."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     workgroup_sequence: int = 0
     agent_name_counters: dict[str, int] = Field(default_factory=dict)
     coordinator_name: str | None = None
-    explorer_fork_snapshots: dict[str, str] = Field(default_factory=dict)
-    checker_fork_snapshots: dict[str, str] = Field(default_factory=dict)
-    experimenter_fork_snapshots: dict[str, str] = Field(default_factory=dict)
-    explorer_fork_snapshot: str | None = None
-    experimenter_fork_snapshot: str | None = None
     baseline_workgroup: str | None = None
     baseline_settled: bool = False
     baseline_attempts: int = 0
@@ -82,13 +76,12 @@ class DefaultWorkflowCheckpoint(BaseModel):
 
 
 class ExplorationGroupCheckpoint(BaseModel):
-    """Saved identity, review counters, and step position for one Explorer/Checker workgroup."""
+    """Saved identity, review counters, and step position for one Explorer workgroup."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     workgroup_name: str
     explorer_name: str | None = None
-    checker_name: str | None = None
     dormant: bool = False
     idle_search: bool = False
     finish_review_attempts: int = 0
@@ -109,7 +102,7 @@ class ExplorationGroupCheckpoint(BaseModel):
 class ExperimenterGroupCheckpoint(BaseModel):
     """Saved workgroup and member identity for one resident Experimenter."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     workgroup_name: str
     experimenter_name: str
@@ -123,7 +116,7 @@ class InterruptedRunCheckpoint(BaseModel):
     elsewhere while the original job may still occupy them.
     """
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     owner: str | None = None
     units: list[str] = Field(default_factory=list)
@@ -132,15 +125,13 @@ class InterruptedRunCheckpoint(BaseModel):
     note: str = ""
 
 
-def load_checkpoint(
-    session_directory: Path, default_harness: str | None = None,
-) -> DefaultWorkflowCheckpoint:
+def load_checkpoint(session_directory: Path) -> DefaultWorkflowCheckpoint:
     """Load `<session>/runtime/workflow/checkpoint.json` and reconcile sequence floors across harnesses.
 
     Called by `DefaultWorkflow` when resuming or opening an existing session in standby mode.
 
     Recovery flow:
-        read `checkpoint.json` (or initialize default) --> migrate legacy single-harness fork fields
+        read `checkpoint.json` (or initialize default)
             --> scan `<session>/runtime/harnesses/<backend>/member-*`
             --> reconcile `workgroup_sequence`, `agent_name_counters`, `coordinator_name`, & `watchdog`
     """
@@ -151,25 +142,6 @@ def load_checkpoint(
     else:
         checkpoint = DefaultWorkflowCheckpoint()
 
-    if default_harness is not None:
-        default_runtime_class = get_agent_runtime_class(default_harness)
-        runtime_harness = default_runtime_class.harness_name
-        if checkpoint.explorer_fork_snapshot and not checkpoint.explorer_fork_snapshots:
-            checkpoint.explorer_fork_snapshots[runtime_harness] = checkpoint.explorer_fork_snapshot
-        if checkpoint.experimenter_fork_snapshot and not checkpoint.experimenter_fork_snapshots:
-            checkpoint.experimenter_fork_snapshots[runtime_harness] = (
-                checkpoint.experimenter_fork_snapshot
-            )
-    checkpoint.explorer_fork_snapshot = None
-    checkpoint.experimenter_fork_snapshot = None
-
-    migrated_legacy_checkers: list[str] = []
-    for group in checkpoint.exploration_groups:
-        if group.checker_name:
-            if group.checker_name not in migrated_legacy_checkers:
-                migrated_legacy_checkers.append(group.checker_name)
-            group.checker_name = None
-
     harnesses_root = (
         session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.HARNESSES_DIR_NAME
     )
@@ -179,12 +151,9 @@ def load_checkpoint(
             if subdir.is_dir():
                 discovered_members |= scan_harness_members(subdir)
 
-    legacy_disk_checkers: list[str] = []
     for workgroup_name, agent_name in sorted(discovered_members):
         if match := re.fullmatch(r"workgroup-(\d+)", workgroup_name):
             checkpoint.workgroup_sequence = max(checkpoint.workgroup_sequence, int(match[1]))
-            if agent_name.startswith("checker-") and agent_name not in legacy_disk_checkers:
-                legacy_disk_checkers.append(agent_name)
         if agent_name == "coordinator":
             checkpoint.agent_name_counters["coordinator"] = max(
                 checkpoint.agent_name_counters.get("coordinator", 0), 1
@@ -216,18 +185,6 @@ def load_checkpoint(
             and agent_name not in checkpoint.checker_pool_agents
         ):
             checkpoint.checker_pool_agents.append(agent_name)
-
-    for legacy_name in migrated_legacy_checkers:
-        if legacy_name not in checkpoint.checker_pool_agents:
-            checkpoint.checker_pool_agents.append(legacy_name)
-    if not checkpoint.checker_pool_agents and legacy_disk_checkers:
-        legacy_disk_checkers.sort(
-            key=lambda name: (
-                int(m[1]) if (m := re.fullmatch(r"checker-(\d+)", name)) else 10**9,
-                name,
-            )
-        )
-        checkpoint.checker_pool_agents.extend(legacy_disk_checkers)
 
     if checkpoint.watchdog is not None:
         wg_name, wd_name, saved_num = checkpoint.watchdog

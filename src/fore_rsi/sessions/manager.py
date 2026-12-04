@@ -209,9 +209,6 @@ def open_session_index() -> Iterator[sqlite3.Connection]:
             "CREATE TABLE IF NOT EXISTS sessions ("
             "session_name TEXT PRIMARY KEY NOT NULL, output_dir TEXT NOT NULL)"
         )
-        columns = {row[1] for row in index.execute("PRAGMA table_info(sessions)")}
-        if "cache_dir" in columns and "output_dir" not in columns:
-            index.execute("ALTER TABLE sessions RENAME COLUMN cache_dir TO output_dir")
         yield index
 
 

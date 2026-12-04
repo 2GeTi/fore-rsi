@@ -4,7 +4,6 @@
 """Supervise one workflow session's host process, MCP server, and `runtime/workflow.json` state."""
 
 import asyncio
-import inspect
 import json
 import math
 import os
@@ -103,8 +102,7 @@ class WorkflowRunner:
             self.prior_state = observed
             saved_reason = record.get("stop_reason")
 
-        self.workflow = instantiate_workflow(
-            workflow_class,
+        self.workflow = workflow_class(
             workflow_config,
             session_directory=self.session_dir,
             cache_directory=resolved_cache,
@@ -801,26 +799,3 @@ def parse_saved_reference_sessions(raw: object) -> tuple[ReferenceSession, ...]:
         if isinstance(name, str) and name and isinstance(directory, str) and directory:
             parsed.append(ReferenceSession(name=name, directory=Path(directory).expanduser().resolve()))
     return tuple(parsed)
-
-
-def instantiate_workflow(
-    workflow_class: type["BaseWorkflow"],
-    workflow_config: WorkflowConfig,
-    *,
-    session_directory: Path,
-    cache_directory: Path,
-) -> "BaseWorkflow":
-    """Instantiate `workflow_class`, supporting both `(config, session_directory)` and `cache_directory`."""
-    parameters = inspect.signature(workflow_class.__init__).parameters
-    accepts_cache = "cache_directory" in parameters or any(
-        param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()
-    )
-    if accepts_cache:
-        return workflow_class(
-            workflow_config,
-            session_directory=session_directory,
-            cache_directory=cache_directory,
-        )
-    workflow = workflow_class(workflow_config, session_directory=session_directory)
-    workflow.bind_cache_directory(cache_directory)
-    return workflow

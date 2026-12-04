@@ -153,7 +153,7 @@ If benchmarks must run on an external system or under manual operator control, t
 When an exploration item is approved for measurement, its status changes to `queued_for_experiment` and its `record.md` lists the candidate's `Working directory`, experiment request, and `External report file` path (`<output-dir>/<session>/explorations/<id>-<name>/experiment_report.json`).
 
 1. Run the requested evaluation, stop any test services, and verify hardware cleanup.
-2. Write the detailed narrative notes to `experiment_report.md` beside `experiment_report.json`, and write structured metrics to `experiment_report.json` with `resources_released` set to `true` (inline `"report"` in `experiment_report.json` is also accepted):
+2. Write the detailed narrative notes to `experiment_report.md` beside `experiment_report.json`, and write structured metrics to `experiment_report.json` with `resources_released` set to `true`:
 
 ```json
 {

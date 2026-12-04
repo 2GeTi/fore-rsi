@@ -1106,33 +1106,13 @@ class ExplorationPool:
             record.write((entry.rstrip("\n") + "\n").encode("utf-8"))
 
     def initialize_schema(self) -> None:
-        """Create or migrate SQLite tables, indexes, and missing `progress.md` summaries on writable startup."""
+        """Create SQLite tables, indexes, and missing `progress.md` summaries on writable startup."""
         with self.connection() as database, database:
             with suppress(sqlite3.OperationalError):
                 database.execute("PRAGMA journal_mode=WAL")
                 database.execute("PRAGMA synchronous=NORMAL")
             database.execute("BEGIN IMMEDIATE")
-            progress_columns = {
-                "branch_stop_reason": "TEXT",
-                "cleanup_pending": "INTEGER NOT NULL DEFAULT 0",
-                "reused_from": "TEXT",
-                "experiment_commands": "TEXT NOT NULL DEFAULT '[]'",
-                "estimated_seconds": "INTEGER",
-                "prior_stage_durations": "TEXT NOT NULL DEFAULT '[]'",
-                "experiment_duration_seconds": "INTEGER",
-                "required_units": "INTEGER NOT NULL DEFAULT 1",
-                "target_metrics": "TEXT NOT NULL DEFAULT '[]'",
-                "experiment_summary": "TEXT",
-                "measurements": "TEXT NOT NULL DEFAULT '[]'",
-                "analysis_summary": "TEXT",
-                "adopted_conditions": "TEXT NOT NULL DEFAULT '[]'",
-                "workgroup_name": "TEXT",
-                "explorer_name": "TEXT",
-                "checker_name": "TEXT",
-                "experimenter_name": "TEXT",
-            }
-            progress_schema = ", ".join(f"{name} {definition}" for name, definition in progress_columns.items())
-            database.execute(f"""CREATE TABLE IF NOT EXISTS explorations (
+            database.execute("""CREATE TABLE IF NOT EXISTS explorations (
                 exploration_id TEXT PRIMARY KEY NOT NULL,
                 task_revision_number INTEGER NOT NULL,
                 name TEXT NOT NULL,
@@ -1142,12 +1122,24 @@ class ExplorationPool:
                 code_workspace_path TEXT,
                 experiment_spec TEXT,
                 experiment_result TEXT,
-                {progress_schema}
+                branch_stop_reason TEXT,
+                cleanup_pending INTEGER NOT NULL DEFAULT 0,
+                reused_from TEXT,
+                experiment_commands TEXT NOT NULL DEFAULT '[]',
+                estimated_seconds INTEGER,
+                prior_stage_durations TEXT NOT NULL DEFAULT '[]',
+                experiment_duration_seconds INTEGER,
+                required_units INTEGER NOT NULL DEFAULT 1,
+                target_metrics TEXT NOT NULL DEFAULT '[]',
+                experiment_summary TEXT,
+                measurements TEXT NOT NULL DEFAULT '[]',
+                analysis_summary TEXT,
+                adopted_conditions TEXT NOT NULL DEFAULT '[]',
+                workgroup_name TEXT,
+                explorer_name TEXT,
+                checker_name TEXT,
+                experimenter_name TEXT
             )""")
-            columns = {row["name"] for row in database.execute("PRAGMA table_info(explorations)")}
-            for name, definition in progress_columns.items():
-                if name not in columns:
-                    database.execute(f"ALTER TABLE explorations ADD COLUMN {name} {definition}")
             database.execute("""CREATE TABLE IF NOT EXISTS session_progress (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 active_explorers INTEGER,
@@ -1161,7 +1153,6 @@ class ExplorationPool:
             database.execute("""CREATE INDEX IF NOT EXISTS numeric_exploration_ids ON explorations
                 (length(ltrim(exploration_id, '0')), ltrim(exploration_id, '0'))
                 WHERE exploration_id NOT GLOB '*[^0-9]*'""")
-            # Repair missing or stale `progress.md` files left by older schemas or interrupted runs.
             for row in database.execute("SELECT * FROM explorations"):
                 path = self.item_directory(row["exploration_id"], row["name"]) / PROGRESS_FILENAME
                 text = progress_markdown(item_from_row(row))
@@ -1418,8 +1409,6 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
 def item_from_row(row: sqlite3.Row) -> ExplorationItem:
     """Deserialize a SQLite `explorations` row into an `ExplorationItem`."""
     fields = dict(row)
-    fields.pop("experiment_priority", None)
-    fields.pop("reusable_tags", None)
     for key in (
         "parent_exploration_ids",
         "experiment_commands",

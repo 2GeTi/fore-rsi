@@ -187,13 +187,6 @@ class ExperimentReportSubmission(BaseModel):
         default=None,
         description="Pre-run wall-clock estimate in seconds determined by the Experimenter.",
     )
-    report: RequiredText | None = Field(
-        default=None,
-        description=(
-            "Optional inline Markdown report; omit when writing detailed Markdown directly to "
-            "`experiment_report.md` alongside `experiment_report.json`."
-        ),
-    )
     experiment_summary: SingleLineText
     resources_released: bool
     measurements: list[ExperimentMetricResult]
@@ -202,31 +195,24 @@ class ExperimentReportSubmission(BaseModel):
         self,
         exploration_id: str,
         *,
-        report_markdown_path: Path | None = None,
+        report_markdown_path: Path,
     ) -> ExperimentReport:
-        """Convert this JSON submission (plus companion `experiment_report.md`) into an `ExperimentReport`."""
+        """Convert this JSON submission and companion `experiment_report.md` into an `ExperimentReport`."""
         if self.exploration_id != exploration_id:
             raise ValueError(f"This file must describe exploration {exploration_id!r}, not {self.exploration_id!r}.")
-        report_text = self.report
-        if report_text is None and report_markdown_path is not None:
-            if report_markdown_path.is_symlink():
-                raise ValueError(f"Expected a regular file, not a symlink: {report_markdown_path}")
-            if report_markdown_path.is_file():
-                size = report_markdown_path.stat().st_size
-                if size > MAX_EXPERIMENT_REPORT_MARKDOWN_BYTES:
-                    raise ValueError(
-                        f"{report_markdown_path.name} ({size} bytes) exceeds the 1 MiB limit; "
-                        "keep raw logs in artifacts/ or remote storage."
-                    )
-                raw_md = report_markdown_path.read_text(encoding="utf-8").strip()
-                if not raw_md:
-                    raise ValueError(f"{report_markdown_path.name} must not be empty.")
-                report_text = raw_md
-        if report_text is None:
+        if report_markdown_path.is_symlink():
+            raise ValueError(f"Expected a regular file, not a symlink: {report_markdown_path}")
+        if not report_markdown_path.is_file():
+            raise ValueError(f"Write the Markdown report to {EXPERIMENT_REPORT_MARKDOWN_FILENAME}.")
+        size = report_markdown_path.stat().st_size
+        if size > MAX_EXPERIMENT_REPORT_MARKDOWN_BYTES:
             raise ValueError(
-                f"Write the Markdown report to {EXPERIMENT_REPORT_MARKDOWN_FILENAME} "
-                f"(or supply 'report' in {EXPERIMENT_REPORT_FILENAME})."
+                f"{report_markdown_path.name} ({size} bytes) exceeds the 1 MiB limit; "
+                "keep raw logs in artifacts/ or remote storage."
             )
+        report_text = report_markdown_path.read_text(encoding="utf-8").strip()
+        if not report_text:
+            raise ValueError(f"{report_markdown_path.name} must not be empty.")
         return ExperimentReport(
             report_text,
             self.experiment_summary,
