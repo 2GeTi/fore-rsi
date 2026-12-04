@@ -20,9 +20,12 @@ from fore_rsi.workflow_runtimes.watchdog_reports import WATCHDOG_DIR_NAME
 __all__ = [
     "CHECKPOINT_FILENAME",
     "DefaultWorkflowCheckpoint",
+    "EvaluationMode",
+    "ExperimentQueueHint",
     "ExperimenterGroupCheckpoint",
     "ExplorationGroupCheckpoint",
     "InterruptedRunCheckpoint",
+    "QueuePriority",
     "WorkgroupStage",
     "checkpoint_file_path",
     "load_checkpoint",
@@ -39,6 +42,17 @@ type WorkgroupStage = Literal[
     "conclude",
     "review_continuation",
 ]
+type QueuePriority = Literal["high", "normal", "low"]
+type EvaluationMode = Literal["screen", "full"]
+
+
+class ExperimentQueueHint(BaseModel):
+    """Transient workflow-internal scheduling hints calibrated on experiment queue entry."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    priority: QueuePriority = "normal"
+    evaluation_mode: EvaluationMode | None = None
 
 
 class DefaultWorkflowCheckpoint(BaseModel):
@@ -62,6 +76,7 @@ class DefaultWorkflowCheckpoint(BaseModel):
     experimenter_groups: list[ExperimenterGroupCheckpoint] = Field(default_factory=list)
     exploration_groups: list[ExplorationGroupCheckpoint] = Field(default_factory=list)
     requested_directions: list[str] = Field(default_factory=list)
+    experiment_queue_hints: dict[str, ExperimentQueueHint] = Field(default_factory=dict)
     interrupted_runs: dict[str, InterruptedRunCheckpoint] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
 
@@ -86,6 +101,7 @@ class ExplorationGroupCheckpoint(BaseModel):
     required_parent_exploration_id: str | None = None
     direction_feedback: str | None = None
     submitted_parent_entries: dict[str, str] = Field(default_factory=dict)
+    submitted_evaluation_mode: EvaluationMode | None = None
     continuation_conclusion: str | None = None
     continuation_publish: bool = False
 

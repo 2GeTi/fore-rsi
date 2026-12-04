@@ -83,6 +83,7 @@ class WatchdogAgent(BaseAgent):
             "wake_reasons": wake_reasons,
             "pool": self.workflow.exploration_pool,
             "experiment_runtime": self.workflow.experiments.watchdog_snapshot(),
+            "budget_status": self.workflow.task.budget_status(),
             "usage_summary": {
                 "total": usage.total.to_dict(),
                 "by_role": {role: u.to_dict() for role, u in usage.by_role.items()},

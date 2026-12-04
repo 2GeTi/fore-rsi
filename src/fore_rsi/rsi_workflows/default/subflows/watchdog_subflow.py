@@ -192,7 +192,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
             raise
         workflow.save_checkpoint()
         if ok:
-            await watchdog.reset_conversation()
+            await watchdog.reset_conversation_if_bloated()
         else:
             logger.warning(
                 "{} did not submit a report for task revision {}.",

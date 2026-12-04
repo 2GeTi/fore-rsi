@@ -48,6 +48,7 @@ from ..agents.explorer.tools import (
 )
 from ..checkpoint import (
     DefaultWorkflowCheckpoint,
+    EvaluationMode,
     ExplorationGroupCheckpoint,
     WorkgroupStage,
 )
@@ -605,6 +606,7 @@ class ExplorationSubflow:
 
         explorer = group.member(ExplorerAgent)
         explorer.submitted_parent_entries = dict(cp.submitted_parent_entries)
+        explorer.submitted_evaluation_mode = cp.submitted_evaluation_mode
         return await self.implement_and_review_item(
             group,
             cp.item_id,
@@ -784,6 +786,9 @@ class ExplorationSubflow:
         # attributed `parent_entries` are published to parent records only once approved.
         exploration_pool = workflow.exploration_pool
         exploration_pool.update(exploration_item_id, status="exploring")
+        prior_cp = self.group_states.get(group)
+        preserved_suggestion = prior_cp.suggested_direction if prior_cp is not None else None
+        seeded_high = bool(preserved_suggestion)
         feedback: str | None = initial_feedback
         limit = workflow.config.max_attempts
         for attempt_index in range(limit):
@@ -796,6 +801,7 @@ class ExplorationSubflow:
                     group,
                     "implement",
                     item_id=exploration_item_id,
+                    suggested_direction=preserved_suggestion,
                     direction_feedback=feedback,
                 )
                 if not await explorer.explore_item(exploration_item_id, feedback):
@@ -807,20 +813,22 @@ class ExplorationSubflow:
                     return self.round_after_aborted_item(group)
             if self.can_bypass_implementation_review(
                 exploration_item_id,
+                evaluation_mode=explorer.submitted_evaluation_mode,
                 had_checker_feedback=(attempt_index > 0 or had_checker_feedback),
             ):
                 exploration_pool.update(
                     exploration_item_id,
                     record_entry=(
                         "\n**Exploration preflight — fast-tracked:** Single-unit screening probe "
-                        f"(`<= {self.FAST_PROBE_MAX_ESTIMATED_SECONDS}s`) in isolated checkout "
-                        "passed host preflight.\n"
+                        "in isolated checkout passed host preflight.\n"
                     ),
                     parent_entries=explorer.submitted_parent_entries or None,
                 )
                 self.record_group_stage(group, "await_experiment", item_id=exploration_item_id)
                 experiment_completion = workflow.experiments.queue_exploration_item_for_experiment(
                     exploration_item_id,
+                    priority="high" if seeded_high else None,
+                    evaluation_mode="screen",
                 )
                 return "task_stopped" if experiment_completion is None else experiment_completion
             self.record_group_stage(
@@ -828,7 +836,9 @@ class ExplorationSubflow:
                 "implement",
                 item_id=exploration_item_id,
                 awaiting_implementation_review=True,
+                suggested_direction=preserved_suggestion,
                 submitted_parent_entries=explorer.submitted_parent_entries,
+                submitted_evaluation_mode=explorer.submitted_evaluation_mode,
             )
             if workflow.task.should_stop:
                 return "task_stopped"
@@ -867,17 +877,10 @@ class ExplorationSubflow:
                 return self.next_unconstrained_round()
             feedback = review["reason"]
             approved = review["result"] == "approve"
-            approval_updates: dict[str, object] = {}
-            if approved:
-                if (rev_prio := review.get("experiment_priority")) is not None:
-                    approval_updates["experiment_priority"] = rev_prio
-                if (rev_est := review.get("estimated_seconds")) is not None:
-                    approval_updates["estimated_seconds"] = rev_est
             item = exploration_pool.update(
                 exploration_item_id,
                 record_entry=f"\n**Exploration review — {review['result']}:** {feedback}\n",
                 parent_entries=explorer.submitted_parent_entries if approved else None,
-                **approval_updates,
             )
             if approved:
                 if exploration_item_id == BASELINE_ID:
@@ -890,9 +893,17 @@ class ExplorationSubflow:
                     )
                 if not item.experiment_spec:
                     return await self.conclude_item(group, exploration_item_id)
+                effective_priority = review.get("priority") or (
+                    "high" if seeded_high else None
+                )
+                effective_eval_mode = (
+                    review.get("evaluation_mode") or explorer.submitted_evaluation_mode
+                )
                 self.record_group_stage(group, "await_experiment", item_id=exploration_item_id)
                 experiment_completion = workflow.experiments.queue_exploration_item_for_experiment(
                     exploration_item_id,
+                    priority=effective_priority,
+                    evaluation_mode=effective_eval_mode,
                 )
                 return "task_stopped" if experiment_completion is None else experiment_completion
             if review["result"] == "conclude_item":
@@ -971,24 +982,32 @@ class ExplorationSubflow:
         self,
         exploration_item_id: str,
         *,
+        evaluation_mode: EvaluationMode | None = None,
         had_checker_feedback: bool,
     ) -> bool:
         """Return True when a single-parent, single-unit fast screening probe passes host preflight.
 
         Risk-tiered gating keeps `CheckerPool` mandatory on baseline `#0`, prior Checker reworks,
-        multi-parent syntheses, multi-unit jobs, long or un-estimated benchmark sweeps, zero-run
-        milestones, and shared/parent checkouts, while fast-tracking `<= 300s` isolated probes.
+        multi-parent syntheses, multi-unit jobs, full or unclassified benchmark sweeps, zero-run
+        milestones, and shared/parent checkouts, while fast-tracking isolated `"screen"` probes.
         """
-        if exploration_item_id == BASELINE_ID or had_checker_feedback:
+        if exploration_item_id == BASELINE_ID or had_checker_feedback or evaluation_mode == "full":
             return False
         pool = self.workflow.exploration_pool
         item = pool.get(exploration_item_id)
+        is_fast_probe = evaluation_mode == "screen" or (
+            item.estimated_seconds is not None
+            and item.estimated_seconds <= self.FAST_PROBE_MAX_ESTIMATED_SECONDS
+        )
         if (
             len(item.parent_exploration_ids) != 1
             or not (item.experiment_spec and item.experiment_spec.strip())
             or (item.required_units or 1) != 1
-            or item.estimated_seconds is None
-            or item.estimated_seconds > self.FAST_PROBE_MAX_ESTIMATED_SECONDS
+            or not is_fast_probe
+            or (
+                item.estimated_seconds is not None
+                and item.estimated_seconds > self.FAST_PROBE_MAX_ESTIMATED_SECONDS
+            )
             or not item.code_workspace_path
         ):
             return False
@@ -2260,6 +2279,7 @@ class ExplorationSubflow:
         required_parent_exploration_id: str | None = None,
         direction_feedback: str | None = None,
         submitted_parent_entries: dict[str, str] | None = None,
+        submitted_evaluation_mode: EvaluationMode | None = None,
         continuation_conclusion: str | None = None,
         continuation_publish: bool = False,
     ) -> None:
@@ -2284,6 +2304,7 @@ class ExplorationSubflow:
         cp.required_parent_exploration_id = required_parent_exploration_id
         cp.direction_feedback = direction_feedback
         cp.submitted_parent_entries = dict(submitted_parent_entries or {})
+        cp.submitted_evaluation_mode = submitted_evaluation_mode
         cp.continuation_conclusion = continuation_conclusion
         cp.continuation_publish = continuation_publish
         cp.dormant = group in self.dormant_groups

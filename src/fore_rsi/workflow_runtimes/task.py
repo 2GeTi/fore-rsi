@@ -392,6 +392,42 @@ class Task:
         return monotonic() + (budget - self.elapsed_seconds)
 
     @property
+    def remaining_time_budget_seconds(self) -> float | None:
+        """Return unrounded remaining active time budget in seconds, or `None` without a time cap."""
+        revision = self.current_task
+        if revision is None or (budget := revision.task_submission.constraints.time_budget) is None:
+            return None
+        return max(0.0, budget - self.elapsed_seconds)
+
+    def budget_status(self) -> dict[str, object] | None:
+        """Return live elapsed and remaining time, token, and USD budget telemetry when configured.
+
+        Consumed by strategic oversight roles (`WatchdogAgent`) without exposing countdown fields
+        to frontline workers; returns `None` before revision 1 is published or without budget caps.
+        """
+        revision = self.current_task
+        if revision is None:
+            return None
+        constraints = revision.task_submission.constraints
+        status: dict[str, object] = {}
+        if (time_budget := constraints.time_budget) is not None:
+            elapsed = self.elapsed_seconds
+            status["elapsed_seconds"] = round(elapsed)
+            status["time_budget_seconds"] = round(time_budget)
+            status["remaining_seconds"] = round(max(0.0, time_budget - elapsed))
+        if constraints.token_budget is not None:
+            status["used_tokens"] = self.used_tokens
+            status["token_budget"] = constraints.token_budget
+            status["remaining_tokens"] = max(0, constraints.token_budget - self.used_tokens)
+        if constraints.cost_budget is not None:
+            status["used_cost_usd"] = round(self.used_cost_usd, 2)
+            status["cost_budget_usd"] = round(constraints.cost_budget, 2)
+            status["remaining_cost_usd"] = round(
+                max(0.0, constraints.cost_budget - self.used_cost_usd), 2
+            )
+        return status or None
+
+    @property
     def stop_decision(self) -> TaskStop | None:
         """Return the latched `TaskStop`, recording a `deadline` or `budget` stop first if reached."""
         if self.recorded_stop is None and self.active_since is not None and (revision := self.current_task) is not None:

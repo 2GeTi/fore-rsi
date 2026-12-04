@@ -47,26 +47,28 @@ async def set_experiment_resources(
 async def set_experiment_capacity(
     accept_additional: bool,
     reason: RequiredText,
-    reusable_tags: list[SingleLineText] | None = None,
     *,
+    pause_member: bool = False,
     experimenter: "ExperimenterAgent",
 ) -> dict[str, object]:
-    """Proactively advertise or withdraw spare headroom on your *already-leased* units, or publish warm tags.
+    """Control concurrent multiplexing on your already-leased units or pause host-saturated dispatches.
 
-    Dedicated free units in `free_resources` are dispatched to idle Experimenters automatically as
-    soon as your turn settles—you do NOT need to call this tool to accept new items onto free pool
-    units. By default, the scheduler never stuffs additional experiments onto units you have already
-    leased. Call `set_experiment_capacity(accept_additional=True, reason=..., reusable_tags=[...])`
-    only when an active background run leaves sufficient spare headroom on your already-leased
-    unit(s) to multiplex another 1-unit item concurrently (or pass `accept_additional=False,
-    reusable_tags=[...]` to withdraw multiplexing on leased units while updating warm tags).
+    Dedicated free units in `free_resources` dispatch to idle Experimenters automatically once your
+    foreground turn settles—you do NOT need to call this tool to take queued work onto free pool
+    units, and `accept_additional=False` (with `pause_member=False`) never blocks free-unit dispatch.
+    By default, the scheduler never stuffs extra experiments onto units you have already leased.
+    Call `set_experiment_capacity(accept_additional=True, reason=...)` when an active background run
+    leaves sufficient headroom on your already-leased unit(s) to multiplex 1 concurrent 1-unit item
+    (consumed on the next dispatch). Pass `pause_member=True` (`accept_additional=False`) only when
+    shared host CPU, RAM, or I/O is saturated and no new items (even from `free_resources`) should
+    be dispatched to you until one of your active runs finishes.
     """
     try:
         return experimenter.workflow.experiments.set_member_capacity(
             experimenter,
             accept_additional,
             reason,
-            reusable_tags=reusable_tags,
+            pause_member=pause_member,
         )
     except ValueError as error:
         raise ToolError(str(error)) from error
@@ -82,20 +84,18 @@ async def track_experiment(
     check_after_seconds: float | None = None,
     resource_ids: list[RequiredText] | None = None,
     required_units: int | None = None,
-    reusable_tags: list[SingleLineText] | None = None,
     *,
     experimenter: "ExperimenterAgent",
 ) -> dict[str, object]:
     """Register or refresh background execution or capacity deferral for an assigned exploration item.
 
     Before starting commands, estimate the run's wall-clock duration (`estimated_seconds`). For any
-    run exceeding ~45s, detach a local wrapper process immediately and call `state="running"` with
-    `experiment_commands`, `estimated_seconds`, and `pid` (the local wrapper PID) so the runtime
+    non-trivial background run, detach a local wrapper process immediately and call `state="running"`
+    with `experiment_commands`, `estimated_seconds`, and `pid` (the local wrapper PID) so the runtime
     wakes you automatically within 2 seconds as soon as that PID exits—omit `check_after_seconds`
     when `pid` is provided so mid-run polling turns never block you from dispatching other free
     units (set `check_after_seconds` in 5-1800s only when `pid=0` / no local PID applies or when
-    an explicit mid-run check is needed). Optionally pass `resource_ids` to adjust leased units and
-    `reusable_tags` to advertise warm state left or held by this run.
+    an explicit mid-run check is needed), and optionally pass `resource_ids` to adjust leased units.
 
     Use `state="waiting_for_capacity"` before starting commands when active experiments across the
     team currently occupy the units or co-located host capacity this item requires; its pre-leased
@@ -122,7 +122,6 @@ async def track_experiment(
             check_after_seconds=check_after_seconds,
             resource_ids=resource_ids,
             required_units=required_units,
-            reusable_tags=reusable_tags,
         )
     except ValueError as error:
         raise ToolError(str(error)) from error

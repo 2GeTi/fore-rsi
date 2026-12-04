@@ -22,7 +22,7 @@ Choose the compatible Pareto-frontier `mature` parent best suited to the round's
 {% if comparison_catalog %}
 Canonical comparison targets and resolved `#0` baselines: {{ comparison_catalog | tojson }}
 {% endif %}{% if pace_telemetry is defined and pace_telemetry %}
-Session pace & spend (maximize landed `mature` wins per hour and dollar): {{ pace_telemetry | tojson }}{% if node_spend is defined and node_spend %} | Continuation parent spend: {{ node_spend | tojson }}{% endif %}
+Session resource telemetry: {{ pace_telemetry | tojson }}{% if node_spend is defined and node_spend %} | Continuation parent usage: {{ node_spend | tojson }}{% endif %}
 {% endif %}{% if active_items is defined and active_items %}
 Active sibling branches (do not duplicate an identical mechanism on the same parent): {{ active_items | tojson }}
 {% endif %}{% if selecting_peers is defined and selecting_peers %}

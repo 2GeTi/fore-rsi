@@ -7,10 +7,10 @@ Check your background experiment(s) now due for inspection.
 
 Task: `{{ task_file }}` | Target profile: `{{ target_profile_path }}` | Runbook: `{{ runbook_path }}`
 Your leased resources: {{ your_resources | tojson }} | Shared free pool: {{ free_units | tojson }} | Active team leases: {{ allocations | tojson }}
-{% if pace_telemetry is defined and pace_telemetry %}Session pace & spend: {{ pace_telemetry | tojson }}
+{% if pace_telemetry is defined and pace_telemetry %}Session resource telemetry: {{ pace_telemetry | tojson }}
 {% endif %}Due or exited experiments:
 {% for run in due_runs %}
-- Item {{ run.exploration_id }} ({{ run.name }}{% if run.estimated_seconds %}, est. {{ run.estimated_seconds }}s{% endif %}): leased={{ run.units | tojson }}, elapsed {{ run.elapsed_seconds }}s, {% if run.pid is not none %}PID {{ run.pid }} ({% if run.pid_running %}still running{% else %}exited{% endif %}){% else %}no local PID{% endif %}, note={{ run.note | tojson }}, workspace=`{{ run.code_workspace_path }}`, artifacts=`{{ run.artifacts_directory }}`, record=`{{ run.exploration_record_path }}`, report_md=`{{ run.report_markdown_path }}`, report_json=`{{ run.report_path }}`
+- Item {{ run.exploration_id }} ({{ run.name }}{% if run.estimated_seconds %}, est. {{ run.estimated_seconds }}s{% endif %}): leased={{ run.units | tojson }}, elapsed {{ run.elapsed_seconds }}s, {% if run.pid is not none %}PID {{ run.pid }} ({% if run.pid_running %}still running{% else %}exited{% endif %}){% else %}no local PID{% endif %}, {% if run.experiment_commands is defined and run.experiment_commands %}commands={{ run.experiment_commands | tojson }}, {% endif %}note={{ run.note | tojson }}, workspace=`{{ run.code_workspace_path }}`, artifacts=`{{ run.artifacts_directory }}`, record=`{{ run.exploration_record_path }}`, report_md=`{{ run.report_markdown_path }}`, report_json=`{{ run.report_path }}`
 {% endfor %}
 {% if other_active_runs %}Other active runs on your session: {{ other_active_runs | tojson }}
 {% endif %}{% if peer_active_experiments %}Peer Experimenters' active runs: {{ peer_active_experiments | tojson }}
