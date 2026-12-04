@@ -1077,7 +1077,7 @@ class AgentRuntime(ABC):
             return None
         try:
             result = await run_terminal(
-                ["agent", "get", self.terminal_id, "--json"],
+                ["agent", "get", self.terminal_id],
                 self.terminal_session_name,
                 capture_output=True,
             )

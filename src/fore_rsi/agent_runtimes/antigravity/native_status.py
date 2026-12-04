@@ -22,6 +22,37 @@ MCP_ADDRESS_FILE_ENV = "FORE_RSI_MCP_ADDRESS_FILE"
 USER_STATUSLINE_ENV = "FORE_RSI_AGY_USER_STATUSLINE"
 
 
+def agy_python_command(script_env_var: str) -> str:
+    """Return a shell command invoking `FORE_RSI_AGY_PYTHON` on `script_env_var`.
+
+    On Windows, `agy` executes hook and status-line commands via Go's `exec.Command("cmd", "/c", ...)`
+    which escapes embedded double quotes into `\\"` that `cmd.exe` rejects. Using `cmd /v:on /c`
+    with delayed expansion on `FORE_RSI_AGY_RUNNER` avoids any double quotes in the command string
+    while still preserving spaces and metacharacters inside `run_agy_python.cmd`.
+    """
+    if os.name == "nt":
+        return f"cmd /v:on /c !FORE_RSI_AGY_RUNNER! {script_env_var} rem"
+    return f'exec "$FORE_RSI_AGY_PYTHON" -I -S "${script_env_var}"'
+
+
+def stage_windows_runner(directory: Path) -> Path:
+    """Ensure the quote-free Windows batch shim `run_agy_python.cmd` exists in `directory`."""
+    runner_path = directory / "run_agy_python.cmd"
+    content = (
+        "@echo off\n"
+        "setlocal enabledelayedexpansion\n"
+        '"!FORE_RSI_AGY_PYTHON!" -I -S "!%~1!"\n'
+    )
+    try:
+        existing = runner_path.read_text(encoding="ascii")
+    except OSError:
+        existing = None
+    if existing != content:
+        directory.mkdir(parents=True, exist_ok=True)
+        runner_path.write_text(content, encoding="ascii")
+    return runner_path
+
+
 def status_line_settings(*, stack_with_default: bool = False) -> dict[str, object]:
     """Return `--settings` JSON configuring `agy` to run this module as its status-line command.
 
@@ -29,15 +60,10 @@ def status_line_settings(*, stack_with_default: bool = False) -> dict[str, objec
     and script paths from environment variables rather than interpolating raw paths into the shell
     string so directories with spaces or shell metacharacters stay safe.
     """
-    command = (
-        '@"%FORE_RSI_AGY_PYTHON%" -I -S "%FORE_RSI_AGY_STATUSLINE%"'
-        if os.name == "nt"
-        else 'exec "$FORE_RSI_AGY_PYTHON" -I -S "$FORE_RSI_AGY_STATUSLINE"'
-    )
     return {
         "statusLine": {
             "type": "command",
-            "command": command,
+            "command": agy_python_command("FORE_RSI_AGY_STATUSLINE"),
             "enabled": True,
             "stack_with_default": stack_with_default,
         }
@@ -63,11 +89,14 @@ def status_line_environment(
     user_statusline: str | None = None,
 ) -> dict[str, str]:
     """Return environment variables binding `status_line_settings()` to member files and routes."""
+    staged_statusline = stage_agy_script("native_status.py")
     environment = {
         "FORE_RSI_AGY_PYTHON": sys.executable,
-        "FORE_RSI_AGY_STATUSLINE": str(stage_agy_script("native_status.py")),
+        "FORE_RSI_AGY_STATUSLINE": str(staged_statusline),
         STATUS_FILE_ENV: str(path.resolve()),
     }
+    if os.name == "nt":
+        environment["FORE_RSI_AGY_RUNNER"] = str(stage_windows_runner(staged_statusline.parent))
     if id_file is not None:
         environment[ID_FILE_ENV] = str(id_file.resolve())
     if mcp_address_file is not None:
