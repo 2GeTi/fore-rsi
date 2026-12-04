@@ -14,6 +14,7 @@ type PrivateLocalListener = LocalListener;
 #[cfg(windows)]
 type PrivateLocalListener = crate::platform::PrivateLocalListener;
 
+#[cfg(unix)]
 pub(crate) enum LocalStreamRead {
     Data,
     Pending,
@@ -194,6 +195,7 @@ pub(crate) fn bind_private_local_listener(path: &Path) -> io::Result<PrivateLoca
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn poll_local_stream_read(
     stream: &mut LocalStream,
     buf: &mut [u8],
