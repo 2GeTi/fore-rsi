@@ -56,7 +56,6 @@ __all__ = ["FRONTIER_BRIEF_FILENAME", "write_frontier_brief", "write_task_report
 REPORT_TEMPLATE = Path(__file__).with_name("templates") / "task_report.md.j2"
 REPORT_ASSETS_DIRECTORY = Path("report_assets")
 FRONTIER_BRIEF_FILENAME = "frontier_brief.md"
-MAX_FRONTIER_MATURE_ITEMS = 16
 MAX_FRONTIER_ACTIVE_ITEMS = 32
 MAX_FRONTIER_RECENT_SETTLED = 12
 
@@ -230,13 +229,14 @@ def write_frontier_brief(
     outcome: str | None = None,
     items: Sequence[ExplorationItem] | None = None,
 ) -> Path:
-    """Write a bounded O(1)-size `<session>/explorations/frontier_brief.md` summary without Matplotlib.
+    """Write a compact `<session>/explorations/frontier_brief.md` index without Matplotlib.
 
     Stored inside `pool.directory` (`<session>/explorations/`) rather than `<session>/shared/` so
     `Work progress -> Message space` and `--reference` shared-doc reuse remain strictly scoped to
-    team-authored profile/runbook artifacts. Preserves multi-objective Pareto leaders and
-    `adopted_conditions` trunks ahead of scalar-gain ranking, and directs deep historical lookups
-    to the `query_explorations` MCP tool and `report.md`.
+    team-authored profile/runbook artifacts. Lists every `mature` node (with 1-hop `parents` and
+    `children` lineage links, true multi-objective Pareto status, and balanced multi-condition
+    ranking so multi-metric trade-offs are never evicted by single-condition spikes), followed by
+    active in-flight branches and recent settled attempts.
     """
     directory = pool.directory.parent
     pool.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -251,47 +251,104 @@ def write_frontier_brief(
     baselines_by_key = {
         key: comparison_baseline(obs, baseline_index) for key, obs in comparable.items()
     }
+    total_comparable_keys = len(comparable)
 
-    best_gain_by_id: dict[str, float] = {}
-    headline_by_id: dict[str, list[str]] = {}
-    pareto_leader_ids: set[str] = set()
+    active_statuses = {
+        "pending_confirmation",
+        "approved",
+        "exploring",
+        "queued_for_experiment",
+        "experimenting",
+    }
+    mature_children_by_id: dict[str, list[str]] = {}
+    active_children_by_id: dict[str, list[str]] = {}
+    retired_children_count: Counter[str] = Counter()
+    rejected_children_count: Counter[str] = Counter()
+    for node in resolved_items:
+        cid = node.exploration_id
+        if cid is None:
+            continue
+        for pid in dict.fromkeys(node.parent_exploration_ids):
+            if node.status == "mature":
+                mature_children_by_id.setdefault(pid, []).append(f"#{cid}")
+            elif node.status in active_statuses:
+                tag = f"#{cid}[在途]" if is_zh else f"#{cid}[active]"
+                active_children_by_id.setdefault(pid, []).append(tag)
+            elif node.status == "retired":
+                retired_children_count[pid] += 1
+            elif node.status == "rejected":
+                rejected_children_count[pid] += 1
+
+    base_oriented: dict[ComparisonKey, float] = {
+        key: (base.value if key[3] == "higher" else -base.value)
+        for key, base in baselines_by_key.items()
+        if base is not None
+    }
+    oriented_by_id: dict[str, dict[ComparisonKey, float]] = {}
+    gains_by_key_by_id: dict[str, dict[ComparisonKey, tuple[float, str]]] = {}
+    headline_by_key_by_id: dict[str, dict[ComparisonKey, str]] = {}
     for key, obs_list in sorted(comparable.items()):
         condition, metric, unit, direction = key
         base = baselines_by_key.get(key)
         valid_obs = [
-            obs for obs in obs_list if obs.measurement.status == "valid" and obs.measurement.value is not None
+            obs
+            for obs in obs_list
+            if obs.measurement.status == "valid" and obs.measurement.value is not None
         ]
-        if valid_obs:
-            peak_val = (
-                max(obs.measurement.value for obs in valid_obs if obs.measurement.value is not None)
-                if direction == "higher"
-                else min(obs.measurement.value for obs in valid_obs if obs.measurement.value is not None)
-            )
-            for obs in valid_obs:
-                if obs.measurement.value == peak_val and obs.exploration_id != BASELINE_ID:
-                    pareto_leader_ids.add(obs.exploration_id)
         for obs in valid_obs:
+            assert obs.measurement.value is not None
+            val = obs.measurement.value
+            oriented_val = val if direction == "higher" else -val
+            oriented_by_id.setdefault(obs.exploration_id, {})[key] = oriented_val
             gain = (
                 None
                 if obs.exploration_id == BASELINE_ID
                 else improvement_percent(obs.measurement, base)
             )
             gain_str = f" ({format_improvement_percent(gain)})" if gain is not None else ""
-            headline_by_id.setdefault(obs.exploration_id, []).append(
-                f"{condition}/{metric}={obs.measurement.value} {unit}{gain_str}".strip()
-            )
+            clause = f"{condition}/{metric}={val} {unit}{gain_str}".strip()
+            headline_by_key_by_id.setdefault(obs.exploration_id, {})[key] = clause
             if gain is not None:
-                prev = best_gain_by_id.get(obs.exploration_id)
-                if prev is None or gain > prev:
-                    best_gain_by_id[obs.exploration_id] = gain
+                gains_by_key_by_id.setdefault(obs.exploration_id, {})[key] = (gain, clause)
+    gains_by_id: dict[str, list[tuple[float, str]]] = {
+        eid: list(by_key.values()) for eid, by_key in gains_by_key_by_id.items()
+    }
+    headline_by_id: dict[str, list[str]] = {
+        eid: list(by_key.values()) for eid, by_key in headline_by_key_by_id.items()
+    }
 
-    active_count = (
-        counts["pending_confirmation"]
-        + counts["approved"]
-        + counts["exploring"]
-        + counts["queued_for_experiment"]
-        + counts["experimenting"]
-    )
+    mature_items = [
+        item for item in resolved_items if item.status == "mature" and item.exploration_id is not None
+    ]
+    mature_non_base_ids = [
+        item.exploration_id
+        for item in mature_items
+        if item.exploration_id is not None and item.exploration_id != BASELINE_ID
+    ]
+    pareto_non_dominated_ids: set[str] = set()
+    for uid in mature_non_base_ids:
+        u_vec = oriented_by_id.get(uid)
+        if not u_vec:
+            continue
+        dominated = False
+        for vid in mature_non_base_ids:
+            if vid == uid:
+                continue
+            v_vec = oriented_by_id.get(vid)
+            if not v_vec or not (v_vec.keys() >= u_vec.keys()):
+                continue
+            extra_keys = v_vec.keys() - u_vec.keys()
+            if (
+                all(v_vec[k] >= u_vec[k] for k in u_vec)
+                and all(k not in base_oriented or v_vec[k] >= base_oriented[k] for k in extra_keys)
+                and (any(v_vec[k] > u_vec[k] for k in u_vec) or bool(extra_keys))
+            ):
+                dominated = True
+                break
+        if not dominated:
+            pareto_non_dominated_ids.add(uid)
+
+    active_count = sum(counts[st] for st in active_statuses)
     if is_zh:
         lines: list[str] = [
             "# 会话前沿简报",
@@ -344,57 +401,91 @@ def write_frontier_brief(
                 )
         lines.append("")
 
-    mature_items = [
-        item for item in resolved_items if item.status == "mature" and item.exploration_id is not None
-    ]
     if mature_items:
         baseline_nodes = [item for item in mature_items if item.exploration_id == BASELINE_ID]
         non_baseline = [item for item in mature_items if item.exploration_id != BASELINE_ID]
-        ranked_mature = sorted(
-            non_baseline,
-            key=lambda it: (
-                1
-                if ((it.exploration_id or "") in pareto_leader_ids or bool(it.adopted_conditions))
-                else 0,
-                best_gain_by_id.get(it.exploration_id or "", float("-inf")),
-                int(it.exploration_id) if (it.exploration_id or "").isdecimal() else -1,
-            ),
-            reverse=True,
-        )[: max(0, MAX_FRONTIER_MATURE_ITEMS - len(baseline_nodes))]
-        selected_mature = [*baseline_nodes, *ranked_mature]
+
+        def mature_sort_key(it: ExplorationItem) -> tuple[int, int, float, float, int, float, int]:
+            eid = it.exploration_id or ""
+            gain_pairs = gains_by_id.get(eid, ())
+            gains = [g for g, _ in gain_pairs]
+            is_frontier = int(eid in pareto_non_dominated_ids or bool(it.adopted_conditions))
+            no_regression = int(bool(gains) and min(gains) >= -0.5)
+            mean_g = sum(gains) / len(gains) if gains else float("-inf")
+            min_g = min(gains) if gains else float("-inf")
+            cov = len(oriented_by_id.get(eid, ()))
+            max_g = max(gains) if gains else float("-inf")
+            num_id = int(eid) if eid.isdecimal() else -1
+            return (is_frontier, no_regression, mean_g, min_g, cov, max_g, num_id)
+
+        selected_mature = [*baseline_nodes, *sorted(non_baseline, key=mature_sort_key, reverse=True)]
         lines.append(
-            f"## 成熟前沿节点（展示 {len(selected_mature)} / {len(mature_items)}）"
+            f"## 成熟节点（全量 {len(selected_mature)} 个）"
             if is_zh
-            else f"## Mature Frontier (showing {len(selected_mature)} of {len(mature_items)})"
+            else f"## Mature Nodes ({len(selected_mature)} total)"
         )
         lines.append("")
         for item in selected_mature:
             eid = item.exploration_id or ""
-            parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or ("根节点" if is_zh else "root")
-            rel_progress = pool.item_directory(eid, item.name).relative_to(directory) / PROGRESS_FILENAME
-            metrics_text = "; ".join(headline_by_id.get(eid, ())[:3]) or (
-                item.experiment_summary
-                or item.analysis_summary
-                or ("无实测架构里程碑" if is_zh else "unmeasured milestone")
+            parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or (
+                "根节点" if is_zh else "root"
             )
-            adopted_tag = (
-                f" [adopted: {', '.join(item.adopted_conditions)}]"
-                if item.adopted_conditions
-                else ""
+            direct_children = [
+                *mature_children_by_id.get(eid, ()),
+                *active_children_by_id.get(eid, ()),
+            ]
+            ret_cnt = retired_children_count.get(eid, 0)
+            rej_cnt = rejected_children_count.get(eid, 0)
+            settled_suffix_parts: list[str] = []
+            if ret_cnt:
+                settled_suffix_parts.append(
+                    f"+{ret_cnt} 未采纳" if is_zh else f"+{ret_cnt} retired"
+                )
+            if rej_cnt:
+                settled_suffix_parts.append(
+                    f"+{rej_cnt} 已驳回" if is_zh else f"+{rej_cnt} rejected"
+                )
+            settled_suffix = (
+                f" ({', '.join(settled_suffix_parts)})" if settled_suffix_parts else ""
+            )
+            if direct_children:
+                children_str = ", ".join(direct_children) + settled_suffix
+            else:
+                children_str = ("叶节点" if is_zh else "leaf") + settled_suffix
+
+            badges: list[str] = []
+            if eid in pareto_non_dominated_ids:
+                badges.append("Pareto")
+            if item.adopted_conditions:
+                badges.append(
+                    f"已采纳: {', '.join(item.adopted_conditions)}"
+                    if is_zh
+                    else f"adopted: {', '.join(item.adopted_conditions)}"
+                )
+            badge_str = f" [{' | '.join(badges)}]" if badges else ""
+
+            metrics_text = format_mature_brief_metrics(
+                eid,
+                item=item,
+                gains_by_id=gains_by_id,
+                headline_by_id=headline_by_id,
+                total_comparable_keys=total_comparable_keys,
+                is_zh=is_zh,
+            )
+            rel_progress = (
+                pool.item_directory(eid, item.name).relative_to(directory) / PROGRESS_FILENAME
+            )
+            relation = (
+                f"（父节点: {parents}；子节点: {children_str}）"
+                if is_zh
+                else f" (parents: {parents}; children: {children_str})"
             )
             lines.append(
-                f"- `#{eid}` {item.name} ({'父节点' if is_zh else 'parents'}: {parents}){adopted_tag} — "
-                f"{compact_report_cell(metrics_text, max_chars=180)} [{rel_progress.as_posix()}]"
+                f"- `#{eid}` {item.name}{relation}{badge_str} — "
+                f"{compact_report_cell(metrics_text, max_chars=150)} [{rel_progress.as_posix()}]"
             )
         lines.append("")
 
-    active_statuses = {
-        "pending_confirmation",
-        "approved",
-        "exploring",
-        "queued_for_experiment",
-        "experimenting",
-    }
     active_items = [item for item in resolved_items if item.status in active_statuses]
     if active_items:
         lines.append("## 在途活跃分支" if is_zh else "## Live In-Flight Branches")
@@ -446,6 +537,51 @@ def write_frontier_brief(
 
     write_private_text(brief_path, "\n".join(lines).rstrip() + "\n")
     return brief_path
+
+
+def format_mature_brief_metrics(
+    exploration_id: str,
+    *,
+    item: ExplorationItem,
+    gains_by_id: dict[str, list[tuple[float, str]]],
+    headline_by_id: dict[str, list[str]],
+    total_comparable_keys: int,
+    is_zh: bool,
+) -> str:
+    """Format a compact multi-condition metric signature preserving both peak and worst deltas."""
+    gain_pairs = gains_by_id.get(exploration_id, [])
+    if len(gain_pairs) >= 2:
+        gains = [g for g, _ in gain_pairs]
+        mean_lbl = format_improvement_percent(sum(gains) / len(gains))
+        min_lbl = format_improvement_percent(min(gains))
+        cov_lbl = (
+            f"{len(gain_pairs)}/{total_comparable_keys}"
+            if total_comparable_keys > 0
+            else str(len(gain_pairs))
+        )
+        prefix = (
+            f"{cov_lbl}项 均值{mean_lbl} 下限{min_lbl}: "
+            if is_zh
+            else f"{cov_lbl} metrics, avg {mean_lbl}, min {min_lbl}: "
+        )
+        if len(gain_pairs) <= 3:
+            selected = [clause for _, clause in gain_pairs]
+        else:
+            ordered = sorted(gain_pairs, key=lambda pair: pair[0], reverse=True)
+            selected = [
+                ordered[0][1],
+                ordered[len(ordered) // 2][1],
+                ordered[-1][1],
+            ]
+        return prefix + "; ".join(selected)
+    clauses = headline_by_id.get(exploration_id, [])
+    if clauses:
+        return "; ".join(clauses[:3])
+    return (
+        item.experiment_summary
+        or item.analysis_summary
+        or ("无实测架构里程碑" if is_zh else "unmeasured milestone")
+    )
 
 
 def render_comparisons(
