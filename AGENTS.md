@@ -32,7 +32,8 @@ Trace the complete execution and cleanup path across owning modules before editi
   authentication and installation checks, cross-harness token usage and model pricing (`usage.py`, `pricing.py`), and
   the loopback MCP tool host (`tool_mcp.py`, `tool_stdio.py`). Keep harness-specific flags, transcripts, and turn hooks
   inside each adapter.
-- `src/fore_rsi/reporting/`: Live `report.md` rendering, baseline comparisons, and progress charts.
+- `src/fore_rsi/reporting/`: Live `report.md` and `explorations/frontier_brief.md` rendering, baseline comparisons,
+  and progress charts.
 - `src/fore_rsi/ui/tui/`: Terminal workspace orchestration (`TuiRunner`) and the Textual `Work progress` viewer.
   Viewers read session stores without mutating workflow state.
 - `terminal/`: Built-in Rust terminal multiplexer and workspace server. `terminal/vendor/` holds vendored upstream

@@ -40,25 +40,36 @@ from fore_rsi.workflow_runtimes.task import TaskBudgets, read_task_budgets
 from fore_rsi.workflow_runtimes.watchdog_reports import WatchdogReports
 
 from . import (
+    ACTIVE_EXPLORATION_STATUSES,
     BASELINE_ID,
     ComparisonKey,
     Observation,
+    compact_report_cell,
     comparable_groups,
     comparison_baseline,
-    compute_ancestors_map,
     format_improvement_percent,
     group_measurements,
     improvement_percent,
 )
+from .frontier_brief import write_frontier_brief
 from .progress_charts import ChartSessionMeta, render_progress_charts
 
-__all__ = ["FRONTIER_BRIEF_FILENAME", "write_frontier_brief", "write_task_report"]
+__all__ = ["write_task_report"]
 
 REPORT_TEMPLATE = Path(__file__).with_name("templates") / "task_report.md.j2"
 REPORT_ASSETS_DIRECTORY = Path("report_assets")
-FRONTIER_BRIEF_FILENAME = "frontier_brief.md"
-MAX_FRONTIER_ACTIVE_ITEMS = 32
-MAX_FRONTIER_RECENT_SETTLED = 12
+MAX_REPORT_METRIC_COLUMNS = 6
+
+ZH_STATUS_NAMES: dict[str, str] = {
+    "pending_confirmation": "待确认",
+    "approved": "已批准",
+    "rejected": "已拒绝",
+    "exploring": "探索中",
+    "queued_for_experiment": "实验排队中",
+    "experimenting": "实验中",
+    "retired": "未采纳",
+    "mature": "已成熟",
+}
 
 
 def write_task_report(
@@ -79,7 +90,7 @@ def write_task_report(
                 --> render_comparisons(): write PNG charts
             --> render Jinja template `task_report.md.j2` in memory
             --> os.replace() every staged PNG into `report_assets/` (same filesystem)
-            --> write_private_text(`report.md`) & `explorations/frontier_brief.md`
+            --> write_private_text(`report.md`) & `write_frontier_brief()`
     """
     directory = pool.directory.parent
     report_path = directory / "report.md"
@@ -89,13 +100,6 @@ def write_task_report(
     baseline_index, groups = group_measurements(items)
     groups = comparable_groups(items, groups)
     is_zh = contains_cjk(goal)
-    active_statuses = {
-        "pending_confirmation",
-        "approved",
-        "exploring",
-        "queued_for_experiment",
-        "experimenting",
-    }
     paused = bool(outcome)
     explorations = []
     for item in items:
@@ -115,7 +119,9 @@ def write_task_report(
                 "name": item.name,
                 "record_url": quote((location / item.exploration_record_path).as_posix()),
                 "status": format_report_status(
-                    item.status, is_zh=is_zh, paused=paused and item.status in active_statuses,
+                    item.status,
+                    is_zh=is_zh,
+                    paused=paused and item.status in ACTIVE_EXPLORATION_STATUSES,
                 ),
                 "reused_from": item.reused_from,
                 "branch_stop_reason": item.branch_stop_reason,
@@ -133,7 +139,9 @@ def write_task_report(
             }
         )
 
-    is_evolving = outcome is None or any(item.status in active_statuses for item in items)
+    is_evolving = outcome is None or any(
+        item.status in ACTIVE_EXPLORATION_STATUSES for item in items
+    )
     baseline_name = (
         items[baseline_index].name
         if baseline_index is not None and 0 <= baseline_index < len(items)
@@ -223,449 +231,6 @@ def write_task_report(
     return report_path
 
 
-def write_frontier_brief(
-    pool: ExplorationPool,
-    goal: str,
-    *,
-    outcome: str | None = None,
-    items: Sequence[ExplorationItem] | None = None,
-) -> Path:
-    """Write a compact `<session>/explorations/frontier_brief.md` index without Matplotlib.
-
-    Stored inside `pool.directory` (`<session>/explorations/`) rather than `<session>/shared/` so
-    `Work progress -> Message space` and `--reference` shared-doc reuse remain strictly scoped to
-    team-authored profile/runbook artifacts. Lists every `mature` node (with 1-hop `parents` and
-    `children` lineage links, true multi-objective Pareto status, and balanced multi-condition
-    ranking so multi-metric trade-offs are never evicted by single-condition spikes), followed by
-    active in-flight branches and recent settled attempts.
-    """
-    directory = pool.directory.parent
-    pool.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    brief_path = pool.directory / FRONTIER_BRIEF_FILENAME
-
-    resolved_items = list(items) if items is not None else pool.list()
-    is_zh = contains_cjk(goal)
-    counts = Counter(item.status for item in resolved_items)
-    catalog = pool.comparison_catalog()
-    baseline_index, groups = group_measurements(resolved_items)
-    comparable = comparable_groups(resolved_items, groups)
-    baselines_by_key = {
-        key: comparison_baseline(obs, baseline_index) for key, obs in comparable.items()
-    }
-    total_comparable_keys = len(comparable)
-
-    active_statuses = {
-        "pending_confirmation",
-        "approved",
-        "exploring",
-        "queued_for_experiment",
-        "experimenting",
-    }
-    mature_children_by_id: dict[str, list[str]] = {}
-    active_children_by_id: dict[str, list[str]] = {}
-    retired_children_count: Counter[str] = Counter()
-    rejected_children_count: Counter[str] = Counter()
-    for node in resolved_items:
-        cid = node.exploration_id
-        if cid is None:
-            continue
-        for pid in dict.fromkeys(node.parent_exploration_ids):
-            if node.status == "mature":
-                mature_children_by_id.setdefault(pid, []).append(f"#{cid}")
-            elif node.status in active_statuses:
-                tag = f"#{cid}[在途]" if is_zh else f"#{cid}[active]"
-                active_children_by_id.setdefault(pid, []).append(tag)
-            elif node.status == "retired":
-                retired_children_count[pid] += 1
-            elif node.status == "rejected":
-                rejected_children_count[pid] += 1
-
-    base_oriented: dict[ComparisonKey, float] = {
-        key: (base.value if key[3] == "higher" else -base.value)
-        for key, base in baselines_by_key.items()
-        if base is not None
-    }
-    oriented_by_id: dict[str, dict[ComparisonKey, float]] = {}
-    gains_by_key_by_id: dict[str, dict[ComparisonKey, tuple[float, str]]] = {}
-    headline_by_key_by_id: dict[str, dict[ComparisonKey, str]] = {}
-    for key, obs_list in sorted(comparable.items()):
-        condition, metric, unit, direction = key
-        base = baselines_by_key.get(key)
-        valid_obs = [
-            obs
-            for obs in obs_list
-            if obs.measurement.status == "valid" and obs.measurement.value is not None
-        ]
-        for obs in valid_obs:
-            assert obs.measurement.value is not None
-            val = obs.measurement.value
-            oriented_val = val if direction == "higher" else -val
-            oriented_by_id.setdefault(obs.exploration_id, {})[key] = oriented_val
-            gain = (
-                None
-                if obs.exploration_id == BASELINE_ID
-                else improvement_percent(obs.measurement, base)
-            )
-            gain_str = f" ({format_improvement_percent(gain)})" if gain is not None else ""
-            clause = f"{condition}/{metric}={val} {unit}{gain_str}".strip()
-            headline_by_key_by_id.setdefault(obs.exploration_id, {})[key] = clause
-            if gain is not None:
-                gains_by_key_by_id.setdefault(obs.exploration_id, {})[key] = (gain, clause)
-    gains_by_id: dict[str, list[tuple[float, str]]] = {
-        eid: list(by_key.values()) for eid, by_key in gains_by_key_by_id.items()
-    }
-    headline_by_id: dict[str, list[str]] = {
-        eid: list(by_key.values()) for eid, by_key in headline_by_key_by_id.items()
-    }
-
-    mature_items = [
-        item for item in resolved_items if item.status == "mature" and item.exploration_id is not None
-    ]
-    mature_non_base_ids = [
-        item.exploration_id
-        for item in mature_items
-        if item.exploration_id is not None and item.exploration_id != BASELINE_ID
-    ]
-    pareto_non_dominated_ids: set[str] = set()
-    for uid in mature_non_base_ids:
-        u_vec = oriented_by_id.get(uid)
-        if not u_vec:
-            continue
-        dominated = False
-        for vid in mature_non_base_ids:
-            if vid == uid:
-                continue
-            v_vec = oriented_by_id.get(vid)
-            if not v_vec or not (v_vec.keys() >= u_vec.keys()):
-                continue
-            extra_keys = v_vec.keys() - u_vec.keys()
-            if (
-                all(v_vec[k] >= u_vec[k] for k in u_vec)
-                and all(k not in base_oriented or v_vec[k] >= base_oriented[k] for k in extra_keys)
-                and (any(v_vec[k] > u_vec[k] for k in u_vec) or bool(extra_keys))
-            ):
-                dominated = True
-                break
-        if not dominated:
-            pareto_non_dominated_ids.add(uid)
-
-    active_count = sum(counts[st] for st in active_statuses)
-    if is_zh:
-        lines: list[str] = [
-            "# 会话前沿简报",
-            "",
-            f"目标：{goal.strip()}",
-            (
-                f"探索池汇总：共 {len(resolved_items)} 个节点"
-                f"（成熟 {counts['mature']}、在途 {active_count}、"
-                f"未采纳 {counts['retired']}、已驳回 {counts['rejected']}）"
-            ),
-        ]
-        if outcome:
-            lines.append(f"当前状态：{compact_report_cell(outcome, max_chars=180)}")
-        lines.append("")
-    else:
-        lines = [
-            "# Session Frontier Brief",
-            "",
-            f"Goal: {goal.strip()}",
-            (
-                f"Pool summary: {len(resolved_items)} total "
-                f"({counts['mature']} mature, {active_count} active, "
-                f"{counts['retired']} retired, {counts['rejected']} rejected)"
-            ),
-        ]
-        if outcome:
-            lines.append(f"Outcome: {compact_report_cell(outcome, max_chars=180)}")
-        lines.append("")
-
-    if catalog:
-        lines.append("## 基准对照指标" if is_zh else "## Canonical Comparison Baselines")
-        lines.append("")
-        for entry in catalog:
-            bval = entry.get("baseline_value")
-            bsrc = entry.get("baseline_source")
-            if is_zh:
-                dir_note = "越高越好" if entry["direction"] == "higher" else "越低越好"
-                base_note = f"{bval} {entry['unit']}（来自 {bsrc}）".strip() if bval is not None else "待 #0 实测"
-                lines.append(
-                    f"- `{entry['condition']} / {entry['metric']}`（{entry['unit']}，{dir_note}）：{base_note}"
-                )
-            else:
-                base_note = (
-                    f"{bval} {entry['unit']} from {bsrc}".strip()
-                    if bval is not None
-                    else "pending #0"
-                )
-                lines.append(
-                    f"- `{entry['condition']} / {entry['metric']}` ({entry['unit']}, {entry['direction']} is better): {base_note}"
-                )
-        lines.append("")
-
-    if mature_items:
-        baseline_nodes = [item for item in mature_items if item.exploration_id == BASELINE_ID]
-        non_baseline = [item for item in mature_items if item.exploration_id != BASELINE_ID]
-
-        def mature_sort_key(it: ExplorationItem) -> tuple[int, int, float, float, int, float, int]:
-            eid = it.exploration_id or ""
-            gain_pairs = gains_by_id.get(eid, ())
-            gains = [g for g, _ in gain_pairs]
-            is_frontier = int(eid in pareto_non_dominated_ids or bool(it.adopted_conditions))
-            no_regression = int(bool(gains) and min(gains) >= -0.5)
-            mean_g = sum(gains) / len(gains) if gains else float("-inf")
-            min_g = min(gains) if gains else float("-inf")
-            cov = len(oriented_by_id.get(eid, ()))
-            max_g = max(gains) if gains else float("-inf")
-            num_id = int(eid) if eid.isdecimal() else -1
-            return (is_frontier, no_regression, mean_g, min_g, cov, max_g, num_id)
-
-        selected_mature = [*baseline_nodes, *sorted(non_baseline, key=mature_sort_key, reverse=True)]
-        lines.append(
-            f"## 成熟节点（全量 {len(selected_mature)} 个）"
-            if is_zh
-            else f"## Mature Nodes ({len(selected_mature)} total)"
-        )
-        lines.append("")
-        for item in selected_mature:
-            eid = item.exploration_id or ""
-            parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or (
-                "根节点" if is_zh else "root"
-            )
-            direct_children = [
-                *mature_children_by_id.get(eid, ()),
-                *active_children_by_id.get(eid, ()),
-            ]
-            ret_cnt = retired_children_count.get(eid, 0)
-            rej_cnt = rejected_children_count.get(eid, 0)
-            settled_suffix_parts: list[str] = []
-            if ret_cnt:
-                settled_suffix_parts.append(
-                    f"+{ret_cnt} 未采纳" if is_zh else f"+{ret_cnt} retired"
-                )
-            if rej_cnt:
-                settled_suffix_parts.append(
-                    f"+{rej_cnt} 已驳回" if is_zh else f"+{rej_cnt} rejected"
-                )
-            settled_suffix = (
-                f" ({', '.join(settled_suffix_parts)})" if settled_suffix_parts else ""
-            )
-            if direct_children:
-                children_str = ", ".join(direct_children) + settled_suffix
-            else:
-                children_str = ("叶节点" if is_zh else "leaf") + settled_suffix
-
-            badges: list[str] = []
-            if eid in pareto_non_dominated_ids:
-                badges.append("Pareto")
-            if item.adopted_conditions:
-                badges.append(
-                    f"已采纳: {', '.join(item.adopted_conditions)}"
-                    if is_zh
-                    else f"adopted: {', '.join(item.adopted_conditions)}"
-                )
-            badge_str = f" [{' | '.join(badges)}]" if badges else ""
-
-            metrics_text = format_mature_brief_metrics(
-                eid,
-                item=item,
-                gains_by_id=gains_by_id,
-                headline_by_id=headline_by_id,
-                total_comparable_keys=total_comparable_keys,
-                is_zh=is_zh,
-            )
-            rel_progress = (
-                pool.item_directory(eid, item.name).relative_to(directory) / PROGRESS_FILENAME
-            )
-            relation = (
-                f"（父节点: {parents}；子节点: {children_str}）"
-                if is_zh
-                else f" (parents: {parents}; children: {children_str})"
-            )
-            lines.append(
-                f"- `#{eid}` {item.name}{relation}{badge_str} — "
-                f"{compact_report_cell(metrics_text, max_chars=150)} [{rel_progress.as_posix()}]"
-            )
-        lines.append("")
-
-    active_items = [item for item in resolved_items if item.status in active_statuses]
-    if active_items:
-        lines.append("## 在途活跃分支" if is_zh else "## Live In-Flight Branches")
-        lines.append("")
-        for item in active_items[-MAX_FRONTIER_ACTIVE_ITEMS:]:
-            eid = item.exploration_id or ""
-            parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or ("根节点" if is_zh else "root")
-            owner = item.workgroup_name or "unassigned"
-            lines.append(
-                f"- `#{eid}` {item.name} (`{item.status}`, {owner}, {'父节点' if is_zh else 'parents'}: {parents}) — "
-                f"{compact_report_cell(item.description, max_chars=140)}"
-            )
-        lines.append("")
-
-    settled_items = [
-        item
-        for item in resolved_items
-        if item.status in ("retired", "rejected") and item.exploration_id is not None
-    ]
-    if settled_items:
-        recent_settled = settled_items[-MAX_FRONTIER_RECENT_SETTLED:]
-        lines.append(
-            f"## 最近结项与驳回分支（最近 {len(recent_settled)} / {len(settled_items)}）"
-            if is_zh
-            else f"## Recent Retired / Rejected Attempts (latest {len(recent_settled)} of {len(settled_items)})"
-        )
-        lines.append("")
-        for item in reversed(recent_settled):
-            eid = item.exploration_id or ""
-            parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or ("根节点" if is_zh else "root")
-            note = (
-                item.experiment_summary
-                or item.analysis_summary
-                or item.branch_stop_reason
-                or item.description
-            )
-            lines.append(
-                f"- `#{eid}` {item.name} (`{item.status}`, {'父节点' if is_zh else 'parents'}: {parents}) — "
-                f"{compact_report_cell(note, max_chars=160)}"
-            )
-        if len(settled_items) > len(recent_settled):
-            omitted = len(settled_items) - len(recent_settled)
-            lines.append(
-                f"- （其余 {omitted} 个较早结项节点已折叠；可调用 `query_explorations` 按关键词/父节点/指标检索，或按需查看 `report.md`。）"
-                if is_zh
-                else f"- ({omitted} older settled nodes omitted; call `query_explorations` or inspect `report.md` for earlier branches.)"
-            )
-        lines.append("")
-
-    synthesis_lines = render_synthesis_reference_lines(
-        resolved_items,
-        mature_items=mature_items,
-        is_zh=is_zh,
-    )
-    if synthesis_lines:
-        lines.extend(synthesis_lines)
-
-    write_private_text(brief_path, "\n".join(lines).rstrip() + "\n")
-    return brief_path
-
-
-def format_mature_brief_metrics(
-    exploration_id: str,
-    *,
-    item: ExplorationItem,
-    gains_by_id: dict[str, list[tuple[float, str]]],
-    headline_by_id: dict[str, list[str]],
-    total_comparable_keys: int,
-    is_zh: bool,
-) -> str:
-    """Format a compact multi-condition metric signature preserving both peak and worst deltas."""
-    gain_pairs = gains_by_id.get(exploration_id, [])
-    if len(gain_pairs) >= 2:
-        gains = [g for g, _ in gain_pairs]
-        mean_lbl = format_improvement_percent(sum(gains) / len(gains))
-        min_lbl = format_improvement_percent(min(gains))
-        cov_lbl = (
-            f"{len(gain_pairs)}/{total_comparable_keys}"
-            if total_comparable_keys > 0
-            else str(len(gain_pairs))
-        )
-        prefix = (
-            f"{cov_lbl}项 均值{mean_lbl} 下限{min_lbl}: "
-            if is_zh
-            else f"{cov_lbl} metrics, avg {mean_lbl}, min {min_lbl}: "
-        )
-        if len(gain_pairs) <= 3:
-            selected = [clause for _, clause in gain_pairs]
-        else:
-            ordered = sorted(gain_pairs, key=lambda pair: pair[0], reverse=True)
-            selected = [
-                ordered[0][1],
-                ordered[len(ordered) // 2][1],
-                ordered[-1][1],
-            ]
-        return prefix + "; ".join(selected)
-    clauses = headline_by_id.get(exploration_id, [])
-    if clauses:
-        return "; ".join(clauses[:3])
-    return (
-        item.experiment_summary
-        or item.analysis_summary
-        or ("无实测架构里程碑" if is_zh else "unmeasured milestone")
-    )
-
-
-def render_synthesis_reference_lines(
-    resolved_items: Sequence[ExplorationItem],
-    *,
-    mature_items: Sequence[ExplorationItem],
-    is_zh: bool,
-) -> list[str]:
-    """Render advisory unmerged `mature` leaves and prior multi-parent synthesis outcomes.
-
-    Keeps synthesis guidance purely informational—highlighting independent `mature` leaves that
-    have not yet been subsumed into a descendant `mature` node alongside settled/in-flight
-    multi-parent attempts (including `retired` syntheses with zero net gain) so agents neither
-    overlook clean combinations nor repeat an already-tested parent set.
-    """
-    ancestors_by_id = compute_ancestors_map(resolved_items)
-    mature_ancestors: set[str] = set()
-    for item in mature_items:
-        if item.exploration_id is None:
-            continue
-        for aid in ancestors_by_id.get(item.exploration_id, ()):
-            if aid != BASELINE_ID:
-                mature_ancestors.add(aid)
-
-    unmerged_leaves = [
-        item
-        for item in mature_items
-        if item.exploration_id is not None
-        and item.exploration_id != BASELINE_ID
-        and item.exploration_id not in mature_ancestors
-    ]
-    synthesis_attempts = [
-        item
-        for item in resolved_items
-        if item.exploration_id is not None
-        and item.status != "rejected"
-        and len(item.parent_exploration_ids) >= 2
-    ]
-    if len(unmerged_leaves) < 2 and not synthesis_attempts:
-        return []
-
-    out: list[str] = ["## 合流参考" if is_zh else "## Synthesis Reference", ""]
-    if len(unmerged_leaves) >= 2:
-        leaf_tags = ", ".join(f"`#{it.exploration_id}` ({it.name})" for it in unmerged_leaves)
-        if is_zh:
-            out.append(
-                f"- 尚未合流的独立成熟分支：{leaf_tags} —— 若机制互补且便于集成可考虑合流；若路线互斥或不便合并无需强求。"
-            )
-        else:
-            out.append(
-                f"- Independent unmerged mature branches: {leaf_tags} — consider synthesizing when "
-                "complementary and clean to integrate; skip when mutually exclusive or awkward to merge."
-            )
-    if synthesis_attempts:
-        out.append(
-            "- 已记录的多父合流尝试（含无净提升结案的组合，避免重复重测同一父集）："
-            if is_zh
-            else "- Recorded multi-parent synthesis attempts (including retired no-gain sets; avoid re-testing identical parent sets):"
-        )
-        for item in synthesis_attempts[-MAX_FRONTIER_RECENT_SETTLED:]:
-            eid = item.exploration_id or ""
-            parents = " + ".join(f"#{p}" for p in item.parent_exploration_ids)
-            note = (
-                item.experiment_summary
-                or item.analysis_summary
-                or item.branch_stop_reason
-                or item.description
-            )
-            out.append(
-                f"  - `#{eid}` ({parents}, `{item.status}`) — {compact_report_cell(note, max_chars=140)}"
-            )
-    out.append("")
-    return out
-
-
 def render_comparisons(
     staging: Path,
     groups: dict[ComparisonKey, list[Observation]],
@@ -749,9 +314,6 @@ def render_comparisons(
             }
         )
     return sections
-
-
-MAX_REPORT_METRIC_COLUMNS = 6
 
 
 def build_condition_tables(
@@ -928,18 +490,6 @@ def build_efficiency_cost_context(
     }
 
 
-ZH_STATUS_NAMES: dict[str, str] = {
-    "pending_confirmation": "待确认",
-    "approved": "已批准",
-    "rejected": "已拒绝",
-    "exploring": "探索中",
-    "queued_for_experiment": "实验排队中",
-    "experimenting": "实验中",
-    "retired": "未采纳",
-    "mature": "已成熟",
-}
-
-
 def format_report_status(status: str, *, is_zh: bool, paused: bool = False) -> str:
     """Return a localized exploration status label for `report.md`."""
     label = ZH_STATUS_NAMES.get(status, status) if is_zh else status.replace("_", " ")
@@ -1001,20 +551,6 @@ def format_knowledge_report_entries(
             }
         )
     return formatted
-
-
-def compact_report_cell(text: str, *, max_chars: int = 220) -> str:
-    """Collapse whitespace and cap overview cells or brief lines at `max_chars` cleanly."""
-    collapsed = " ".join(text.split())
-    if len(collapsed) <= max_chars:
-        return collapsed
-    cut = collapsed[: max(1, max_chars - 1)].rstrip()
-    for sep in ("；", "。", "，", "; ", ". ", ", ", " "):
-        idx = cut.rfind(sep)
-        if idx >= max_chars * 2 // 3:
-            cut = cut[: idx + (1 if sep in {"；", "。"} else 0)].rstrip(" ,;，；")
-            break
-    return f"{cut}…"
 
 
 def escape_markdown_cell(text: str) -> str:
