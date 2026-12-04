@@ -57,6 +57,7 @@ __all__ = [
     "EXPLORATION_RECORD_FILENAME",
     "MAX_EXPLORATION_NAME_CELLS",
     "PROGRESS_FILENAME",
+    "ExperimentPriority",
     "ExplorationItem",
     "ExplorationItemStatus",
     "ExplorationPool",
@@ -81,7 +82,8 @@ UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     experiment_commands=:experiment_commands, estimated_seconds=:estimated_seconds,
     prior_stage_durations=:prior_stage_durations,
     experiment_duration_seconds=:experiment_duration_seconds,
-    required_units=:required_units, target_metrics=:target_metrics,
+    required_units=:required_units, experiment_priority=:experiment_priority,
+    reusable_tags=:reusable_tags, target_metrics=:target_metrics,
     experiment_result=:experiment_result, experiment_summary=:experiment_summary,
     measurements=:measurements, analysis_summary=:analysis_summary,
     adopted_conditions=:adopted_conditions,
@@ -99,6 +101,7 @@ ExplorationItemStatus = Literal[
     "retired",
     "mature",
 ]
+ExperimentPriority = Literal["critical", "high", "normal", "low"]
 
 
 MAX_EXPLORATION_NAME_CELLS = 28
@@ -159,6 +162,27 @@ class ExplorationSubmission(BaseModel):
         default=1,
         description="Number of units from experiment_resources.units required concurrently by the experiment.",
     )
+    experiment_priority: ExperimentPriority = Field(
+        default="normal",
+        description=(
+            "Relative scheduling priority ('critical', 'high', 'normal', or 'low') reflecting "
+            "expected frontier impact or unblocking urgency."
+        ),
+    )
+    estimated_seconds: PositiveInt | None = Field(
+        default=None,
+        description=(
+            "Estimated wall-clock runtime in seconds (fast screens schedule ahead of long "
+            "benchmarks; refined by the Experimenter before launch)."
+        ),
+    )
+    reusable_tags: list[SingleLineText] = Field(
+        default_factory=list,
+        description=(
+            "Optional short tags identifying warm services, loaded checkpoints/datasets, or cached "
+            "states this experiment can reuse or leave warm."
+        ),
+    )
     target_metrics: list[MetricTarget] = Field(
         default_factory=list,
         description="Canonical (condition, metric, unit, direction) targets declared for comparable runs.",
@@ -192,10 +216,6 @@ class ExplorationItem(ExplorationSubmission):
     experiment_commands: list[RequiredText] = Field(
         default_factory=list,
         description="Concrete shell commands constructed and executed by the Experimenter.",
-    )
-    estimated_seconds: PositiveInt | None = Field(
-        default=None,
-        description="Pre-run wall-clock runtime estimate in seconds determined by the Experimenter.",
     )
     prior_stage_durations: list[int] = Field(
         default_factory=list,
@@ -332,13 +352,15 @@ class ExplorationPool:
                    (exploration_id, task_revision_number, name, description, status, branch_stop_reason,
                     cleanup_pending, reused_from, parent_exploration_ids, code_workspace_path, experiment_spec,
                     experiment_commands, estimated_seconds, prior_stage_durations,
-                    experiment_duration_seconds, required_units, target_metrics, experiment_result,
+                    experiment_duration_seconds, required_units, experiment_priority, reusable_tags,
+                    target_metrics, experiment_result,
                     experiment_summary, measurements, analysis_summary, adopted_conditions,
                     workgroup_name, explorer_name, checker_name, experimenter_name)
                    VALUES (:exploration_id, :task_revision_number, :name, :description, :status, :branch_stop_reason,
                            :cleanup_pending, :reused_from, :parent_exploration_ids, :code_workspace_path, :experiment_spec,
                            :experiment_commands, :estimated_seconds, :prior_stage_durations,
-                           :experiment_duration_seconds, :required_units, :target_metrics, :experiment_result,
+                           :experiment_duration_seconds, :required_units, :experiment_priority, :reusable_tags,
+                           :target_metrics, :experiment_result,
                            :experiment_summary, :measurements, :analysis_summary, :adopted_conditions,
                            :workgroup_name, :explorer_name, :checker_name, :experimenter_name)""",
                 row_values(item),
@@ -588,6 +610,9 @@ class ExplorationPool:
         experiment_spec: str,
         record_entry: str,
         required_units: int | None = None,
+        experiment_priority: ExperimentPriority | None = None,
+        estimated_seconds: int | None = None,
+        reusable_tags: builtins.list[str] | None = None,
         target_metrics: builtins.list[MetricTarget] | None = None,
     ) -> ExplorationItem:
         """Archive an item's failed `experiment_report.json` and reset its state for a measurement retry.
@@ -613,7 +638,7 @@ class ExplorationPool:
                 "status": "exploring",
                 "experiment_spec": experiment_spec,
                 "experiment_commands": [],
-                "estimated_seconds": None,
+                "estimated_seconds": estimated_seconds,
                 "experiment_duration_seconds": None,
                 "experiment_result": None,
                 "experiment_summary": None,
@@ -623,6 +648,10 @@ class ExplorationPool:
             }
             if required_units is not None:
                 changes["required_units"] = required_units
+            if experiment_priority is not None:
+                changes["experiment_priority"] = experiment_priority
+            if reusable_tags is not None:
+                changes["reusable_tags"] = reusable_tags
             if target_metrics is not None:
                 changes["target_metrics"] = target_metrics
             updated = ExplorationItem.model_validate(
@@ -1098,6 +1127,8 @@ class ExplorationPool:
                 "prior_stage_durations": "TEXT NOT NULL DEFAULT '[]'",
                 "experiment_duration_seconds": "INTEGER",
                 "required_units": "INTEGER NOT NULL DEFAULT 1",
+                "experiment_priority": "TEXT NOT NULL DEFAULT 'normal'",
+                "reusable_tags": "TEXT NOT NULL DEFAULT '[]'",
                 "target_metrics": "TEXT NOT NULL DEFAULT '[]'",
                 "experiment_summary": "TEXT",
                 "measurements": "TEXT NOT NULL DEFAULT '[]'",
@@ -1310,11 +1341,21 @@ def progress_markdown(item: ExplorationItem) -> str:
         f"- Experiment duration: {', '.join(timing_details)}\n" if timing_details else ""
     )
     summary = f"- Experiment: {item.experiment_summary}\n" if item.experiment_summary else ""
+    priority_line = (
+        f"- Priority: `{item.experiment_priority}`\n"
+        if item.experiment_priority != "normal"
+        else ""
+    )
+    tags_line = (
+        f"- Reusable tags: {', '.join(f'`{t}`' for t in item.reusable_tags)}\n"
+        if item.reusable_tags
+        else ""
+    )
     reused = f"- Reused from: `{item.reused_from}`\n" if item.reused_from else ""
     status = "blocked" if item.cleanup_pending else item.status
     header = (
         f"# Exploration {item.exploration_id}: {item.name}\n\n{item.description}\n\n"
-        f"- Status: `{status}`\n{reused}"
+        f"- Status: `{status}`\n{reused}{priority_line}{tags_line}"
         f"- Parents: {parents}\n- Recorded checkout: {checkout}\n{timing_line}{summary}\n"
         f"[Detailed exploration record]({EXPLORATION_RECORD_FILENAME})\n"
     )
@@ -1376,6 +1417,8 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "prior_stage_durations": json.dumps(item.prior_stage_durations, ensure_ascii=False),
         "experiment_duration_seconds": item.experiment_duration_seconds,
         "required_units": item.required_units,
+        "experiment_priority": item.experiment_priority,
+        "reusable_tags": json.dumps(item.reusable_tags, ensure_ascii=False),
         "target_metrics": json.dumps(
             [target.model_dump(mode="json") for target in item.target_metrics],
             ensure_ascii=False,
@@ -1399,6 +1442,7 @@ def item_from_row(row: sqlite3.Row) -> ExplorationItem:
         "parent_exploration_ids",
         "experiment_commands",
         "prior_stage_durations",
+        "reusable_tags",
         "target_metrics",
         "measurements",
         "adopted_conditions",
@@ -1409,6 +1453,10 @@ def item_from_row(row: sqlite3.Row) -> ExplorationItem:
         fields["cleanup_pending"] = bool(fields["cleanup_pending"])
     if fields.get("required_units") is None:
         fields["required_units"] = 1
+    if fields.get("experiment_priority") not in ("critical", "high", "normal", "low"):
+        fields["experiment_priority"] = "normal"
+    if fields.get("reusable_tags") is None:
+        fields["reusable_tags"] = []
     return ExplorationItem.model_validate(fields)
 
 

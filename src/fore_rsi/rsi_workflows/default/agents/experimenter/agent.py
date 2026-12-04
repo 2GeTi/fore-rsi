@@ -207,6 +207,7 @@ class ExperimenterAgent(BaseAgent):
             "inventory": team.resource_units,
             "free_units": list(team.free_units()),
             "allocations": team.resource_assignments(),
+            "warm_context": team.describe_member_warm_state(self),
             "active_experiments": [
                 run
                 for run in team.describe_member_runs(self)

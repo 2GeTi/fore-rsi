@@ -831,10 +831,17 @@ class ExplorationSubflow:
                 return self.next_unconstrained_round()
             feedback = review["reason"]
             approved = review["result"] == "approve"
+            approval_updates: dict[str, object] = {}
+            if approved:
+                if (rev_prio := review.get("experiment_priority")) is not None:
+                    approval_updates["experiment_priority"] = rev_prio
+                if (rev_est := review.get("estimated_seconds")) is not None:
+                    approval_updates["estimated_seconds"] = rev_est
             item = exploration_pool.update(
                 exploration_item_id,
                 record_entry=f"\n**Exploration review — {review['result']}:** {feedback}\n",
                 parent_entries=explorer.submitted_parent_entries if approved else None,
+                **approval_updates,
             )
             if approved:
                 if exploration_item_id == BASELINE_ID:
@@ -938,6 +945,7 @@ class ExplorationSubflow:
                 self.finish_review_attempts.pop(group, None)
                 if action == "advance_experiment":
                     pool.advance_experiment_stage(exploration_item_id)
+                    await explorer.reset_conversation_if_bloated(max_prompt_tokens=120_000)
                 next_feedback = None if action == "advance_experiment" else conclusion
                 self.record_group_stage(
                     group,
@@ -984,6 +992,8 @@ class ExplorationSubflow:
                     if review["approved"]:
                         pool.update(exploration_item_id, status="mature" if publish else "retired")
                         stopped_by_checker = checker.apply_task_stop()
+                        if publish and not stopped_by_checker and not self.workflow.task.should_stop:
+                            self.broadcast_mature_node_notice(exploration_item_id, exclude_group=group)
                     elif checker.apply_task_stop():
                         pool.update(exploration_item_id, status="retired")
                         stopped_by_checker = True
@@ -1100,6 +1110,8 @@ class ExplorationSubflow:
                     branch_stop_reason=stop_reason,
                 )
                 stopped_by_checker = checker.apply_task_stop()
+                if publish and not stopped_by_checker and not self.workflow.task.should_stop:
+                    self.broadcast_mature_node_notice(exploration_item_id, exclude_group=group)
 
         self.consecutive_aborted_rounds.pop(group, None)
         if made_progress or stop_reason:
@@ -1373,6 +1385,28 @@ class ExplorationSubflow:
                 include_experimenters and isinstance(agent, ExperimenterAgent)
             ):
                 agent.add_to_inbox(message)
+
+    def broadcast_mature_node_notice(
+        self,
+        exploration_item_id: str,
+        *,
+        exclude_group: Workgroup | None = None,
+    ) -> None:
+        """Queue a non-interrupting frontier update in active peer Explorers' inboxes when a `mature` node lands."""
+        if exploration_item_id == BASELINE_ID:
+            return
+        item = self.workflow.exploration_pool.get(exploration_item_id)
+        parents = ", ".join(f"#{pid}" for pid in item.parent_exploration_ids) or "root"
+        adopted = (
+            f", adopted={item.adopted_conditions}" if item.adopted_conditions else ""
+        )
+        headline = " ".join(
+            (item.experiment_summary or item.analysis_summary or item.description).split()
+        )[:200]
+        self.broadcast_baseline_notice(
+            f"[Mature node #{exploration_item_id}] {item.name} (parents: {parents}{adopted}): {headline}",
+            exclude_group=exclude_group,
+        )
 
     # ------------------------------------------------------------------
     # Persistent workgroup pool management, dispatch, and step collection
