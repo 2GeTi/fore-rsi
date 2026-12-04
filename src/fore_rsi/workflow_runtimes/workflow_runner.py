@@ -211,7 +211,7 @@ class WorkflowRunner:
                 continue
             try:
                 session = WorkflowRunner.read_workflow_session(session_directory)
-            except (OSError, ValueError, KeyError) as error:
+            except (OSError, ValueError, TypeError, KeyError) as error:
                 record_path = WorkflowRunner.session_record_path(output_dir, session_directory.name)
                 logger.warning("Skipping unreadable workflow record {}: {}", record_path, error)
                 continue
@@ -229,7 +229,7 @@ class WorkflowRunner:
             return None
         record = json.loads(content)
         if not isinstance(record, dict):
-            raise ValueError("Workflow record must contain a JSON object.")
+            raise TypeError("Workflow record must contain a JSON object.")
         session: dict[str, object] = {
             "session_name": record["session_name"],
             "workflow_name": record["workflow_name"],
