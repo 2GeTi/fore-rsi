@@ -11,6 +11,7 @@ import sys
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
+from contextlib import suppress
 from pathlib import Path
 from uuid import UUID
 
@@ -292,6 +293,49 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             self.profile_environment["FORE_RSI_ROLE_FILE"] = str(instructions)
         return [str(executable), *self.tool_mcp_args(), *options]
 
+    def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
+        """Allocate `.session` UUID and `.instructions.md` so `native_session_id` resolves while dormant."""
+        profile = Path(
+            os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
+        ).expanduser().resolve()
+        self.profile_environment, _, self.conversation_id = prepare_claude_session(
+            self.get_agent_file_path(""), profile
+        )
+        if system_prompt is not None:
+            write_private_text(self.get_agent_file_path(".instructions.md"), system_prompt)
+
+    async def reset_conversation(self) -> bool:
+        """Archive `.session` while keeping prior `<uuid>.jsonl` transcripts for monotonic usage."""
+        async with self.lifecycle, self.message_lock:
+            if not self.dormant:
+                await self.suspend_to_dormant_pane()
+            session_file = self.get_agent_file_path(".session")
+            had_session = session_file.is_file()
+            if had_session:
+                with suppress(OSError, ValueError):
+                    parsed = json.loads(session_file.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict) and parsed.get("id"):
+                        history_file = self.get_agent_file_path(".history-sessions")
+                        existing = (
+                            [
+                                line.strip()
+                                for line in history_file.read_text(encoding="utf-8").splitlines()
+                                if line.strip()
+                            ]
+                            if history_file.is_file()
+                            else []
+                        )
+                        encoded = json.dumps(parsed, separators=(",", ":"))
+                        if encoded not in existing:
+                            existing.append(encoded)
+                            write_private_text(history_file, "\n".join(existing) + "\n")
+            session_file.unlink(missing_ok=True)
+            self.conversation_id = None
+            if self.workspace_id is not None:
+                self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
+                await self.suspend_to_dormant_pane()
+            return had_session
+
     def refresh_agent_config(self) -> None:
         """Rewrite `.instructions.md` and schedule a resume restart if `max_subagents=0` toggled."""
         instructions = self.get_agent_file_path(".instructions.md")
@@ -333,7 +377,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         """
         if mode not in {"queue", "steer"} or not message.strip():
             raise ValueError("Claude Code requires a nonempty queue or steer message.")
+        if self.dormant and mode == "steer":
+            raise RuntimeError("Claude Code member has no active workflow turn to steer.")
         if mode == "queue":
+            await self.ensure_turn_ready()
             self.last_prompt_accepted = False
         async with self.changed:
             if not self.connected or self.terminal_id is None:
@@ -416,6 +463,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     async def is_healthy(self) -> bool:
         """Return whether the pane and `/inputs` stream are live and no CLI flag restart is pending."""
+        if self.dormant:
+            return await super().is_healthy()
         if self.config_restart_pending and self.active_turn is None and not self.awaiting_start:
             return False
         return self.connected and await super().is_healthy()
@@ -449,8 +498,23 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         Called by `WorkflowRunner.delete_workflow_session` during `fore-rsi delete`.
         """
         claude_directory = cls.harness_dir(workflow_directory)
+        records_and_bindings: list[tuple[Path, dict[str, object]]] = []
         for record in claude_directory.glob("member-*.session"):
-            binding = json.loads(record.read_bytes())
+            with suppress(OSError, ValueError):
+                parsed = json.loads(record.read_bytes())
+                if isinstance(parsed, dict) and "id" in parsed:
+                    records_and_bindings.append((record, parsed))
+        for history_record in claude_directory.glob("member-*.history-sessions"):
+            anchor = history_record.with_suffix(".session")
+            with suppress(OSError):
+                for raw_line in history_record.read_text(encoding="utf-8").splitlines():
+                    if not raw_line.strip():
+                        continue
+                    with suppress(ValueError):
+                        parsed = json.loads(raw_line)
+                        if isinstance(parsed, dict) and "id" in parsed:
+                            records_and_bindings.append((anchor, parsed))
+        for record, binding in records_and_bindings:
             conversation = str(binding["id"])
             project_directory = session_directory(record)
             if "native_profile" not in binding:
@@ -541,7 +605,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         return StreamingResponse(inputs(), media_type="application/x-ndjson")
 
     async def on_turn_event(self, request: Request) -> Response:
-        """Process `session`, `start`, `complete`, and `failed` notifications from `turn_events`.
+        """Process native session, model, and turn notifications from the Claude mod.
 
         Mounted at `POST /turn` on `self.tool_mcp`. Distinguishes automated workflow turns
         (`event["workflow"] == True`) from manual operator turns typed directly into the TUI, so
@@ -550,8 +614,15 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         event = await request.json()
         if event["session_id"] != self.conversation_id:
             return Response(status_code=409)
+        kind = event.get("event")
+        if kind == "model":
+            model = event.get("model")
+            previous_model, effort = self.model_selection()
+            if self.live_model_selection is not None and model != previous_model:
+                effort = None
+            self.record_model_selection(model, effort)
+            return Response(status_code=200)
         async with self.changed:
-            kind = event.get("event")
             if kind == "session":
                 bind_session_transcript(self.get_agent_file_path(""), Path(event["transcript"]))
             elif kind == "start":

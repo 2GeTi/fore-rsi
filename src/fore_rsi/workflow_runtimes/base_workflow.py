@@ -427,7 +427,7 @@ class BaseWorkflow(ABC):
         for wg in self.workgroups.values():
             for agent in wg.agents.values():
                 runtime = agent.agent_runtime
-                cfg = runtime.agent_config
+                model, effort = runtime.model_selection()
                 state_val = (
                     "paused"
                     if (paused_all and agent.state.value != "failed")
@@ -441,8 +441,8 @@ class BaseWorkflow(ABC):
                         "harness": runtime.harness_name,
                         "state": state_val,
                         "step": None if paused_all else agent.active_step_name,
-                        "model": cfg.model,
-                        "effort": cfg.effort,
+                        "model": model,
+                        "effort": effort,
                         "native_session_id": runtime.native_session_id(),
                     }
                 )

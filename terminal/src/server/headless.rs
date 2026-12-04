@@ -826,6 +826,7 @@ impl HeadlessServer {
     }
 
     fn sync_foreground_client_state(&mut self) {
+        self.sync_viewed_pane_state();
         self.app.pixel_mouse_available = self.foreground_client_id.is_some_and(|id| {
             self.clients
                 .get(&id)
@@ -1018,6 +1019,7 @@ impl HeadlessServer {
         if was_foreground {
             self.promote_latest_remaining_client()
         } else {
+            self.sync_viewed_pane_state();
             false
         }
     }

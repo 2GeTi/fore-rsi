@@ -18,8 +18,9 @@ use crate::api::wait::{prompt_agent, wait_for_agent, wait_for_event, wait_for_ou
 use crate::api::{request_changes_ui, socket_path, ApiRequestMessage, ApiRequestSender, EventHub};
 use crate::ipc::{
     bind_local_listener, is_connection_closed_error, local_stream_peer_closed,
-    poll_local_stream_read, remove_socket_file_if_owned, set_local_stream_polling,
-    socket_file_identity, LocalStream, LocalStreamRead, SocketFileIdentity,
+    poll_local_stream_read, poll_local_stream_read_count, remove_socket_file_if_owned,
+    set_local_stream_polling, socket_file_identity, LocalStream, LocalStreamRead,
+    LocalStreamReadCount, SocketFileIdentity,
 };
 use crate::server::shutdown::{ServerStop, ShutdownReason};
 
@@ -30,6 +31,7 @@ const SOCKET_PERMISSION_MODE: u32 = 0o600;
 pub(super) const CONNECTION_POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const APP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_INITIAL_REQUEST_BYTES: usize = 1024 * 1024;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
@@ -342,183 +344,224 @@ fn handle_connection_with_stop(
         debug!(err = %err, "api connection write timeout unavailable");
     }
 
-    let Some(line) = read_initial_request_line(&mut stream)? else {
-        return Ok(());
-    };
+    let mut keepalive = false;
+    let mut read_buffer = Vec::new();
 
-    let line = line.trim();
-    if line.is_empty() {
-        return Ok(());
-    }
+    loop {
+        let timeout = if keepalive {
+            KEEPALIVE_IDLE_TIMEOUT
+        } else {
+            INITIAL_REQUEST_TIMEOUT
+        };
+        let line = match read_request_line_buffered(
+            &mut stream,
+            &mut read_buffer,
+            timeout,
+            MAX_INITIAL_REQUEST_BYTES,
+            running,
+            keepalive,
+        ) {
+            Ok(Some(line)) => line,
+            Ok(None) => return Ok(()),
+            Err(err) if keepalive && err.kind() == io::ErrorKind::TimedOut => return Ok(()),
+            Err(err) => return Err(err),
+        };
 
-    let request = match serde_json::from_str::<Request>(line) {
-        Ok(request) => request,
-        Err(request_error) => {
-            // Recover correlation without relaxing typed request validation or accepting
-            // ambiguous duplicate IDs. Invalid JSON and non-string IDs stay uncorrelated.
-            #[derive(serde::Deserialize)]
-            struct RequestId {
-                id: String,
+        let line = line.trim();
+        if line.is_empty() {
+            if keepalive {
+                continue;
             }
-            let id = if line.starts_with('{') {
-                serde_json::from_str::<RequestId>(line)
-                    .map(|request| request.id)
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let response =
-                retired_pane_graphics_method_error(line, &id).unwrap_or_else(|| ErrorResponse {
-                    id,
-                    error: ErrorBody {
-                        code: "invalid_request".into(),
-                        message: format!("invalid request: {request_error}"),
-                    },
-                });
-            write_json_line_allow_disconnect(&mut stream, &response)?;
             return Ok(());
         }
-    };
 
-    let request_id = request.id.clone();
-    let method = api_method_name(&request.method);
-    let changes_ui = request_changes_ui(&request);
-    crate::logging::api_request_started(&request_id, method, changes_ui);
-
-    match request.method {
-        #[cfg(unix)]
-        Method::ServerSshAgentRegister(params) => {
-            let lease = ssh_agents
-                .ok_or_else(|| io::Error::other("SSH agent registration is unavailable"))
-                .and_then(|registry| registry.register(PathBuf::from(params.socket_path)));
-            let lease = match lease {
-                Ok(lease) => lease,
-                Err(error) => {
-                    return write_text_line_allow_disconnect(
-                        &mut stream,
-                        &error_response_json(
-                            request_id,
-                            if error.kind() == io::ErrorKind::InvalidInput {
-                                "invalid_ssh_agent"
-                            } else {
-                                "ssh_agent_unavailable"
-                            },
-                            error.to_string(),
-                        ),
-                    )
+        let request = match serde_json::from_str::<Request>(line) {
+            Ok(request) => request,
+            Err(request_error) => {
+                // Recover correlation without relaxing typed request validation or accepting
+                // ambiguous duplicate IDs. Invalid JSON and non-string IDs stay uncorrelated.
+                #[derive(serde::Deserialize)]
+                struct RequestId {
+                    id: String,
                 }
-            };
-            write_json_line(
-                &mut stream,
-                &SuccessResponse {
-                    id: request_id,
-                    result: ResponseResult::Ok {},
-                },
-            )?;
-            set_local_stream_polling(&mut stream, true)?;
-            let mut byte = [0];
-            while running.load(Ordering::Relaxed) {
-                match poll_local_stream_read(&mut stream, &mut byte)? {
-                    LocalStreamRead::Pending => {
-                        // SSH can unlink an inherited socket after its bridge's lease closes.
-                        lease.refresh()?;
-                        std::thread::sleep(CONNECTION_POLL_INTERVAL);
+                let id = if line.starts_with('{') {
+                    serde_json::from_str::<RequestId>(line)
+                        .map(|request| request.id)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let response = retired_pane_graphics_method_error(line, &id).unwrap_or_else(|| {
+                    ErrorResponse {
+                        id,
+                        error: ErrorBody {
+                            code: "invalid_request".into(),
+                            message: format!("invalid request: {request_error}"),
+                        },
                     }
-                    _ => break,
+                });
+                write_json_line_allow_disconnect(&mut stream, &response)?;
+                if keepalive {
+                    continue;
+                }
+                return Ok(());
+            }
+        };
+
+        if let Method::Ping(params) = &request.method {
+            if params.keepalive {
+                keepalive = true;
+            }
+        }
+
+        let request_id = request.id.clone();
+        let method = api_method_name(&request.method);
+        let changes_ui = request_changes_ui(&request);
+        crate::logging::api_request_started(&request_id, method, changes_ui);
+
+        match request.method {
+            #[cfg(unix)]
+            Method::ServerSshAgentRegister(params) => {
+                let lease = ssh_agents
+                    .ok_or_else(|| io::Error::other("SSH agent registration is unavailable"))
+                    .and_then(|registry| registry.register(PathBuf::from(params.socket_path)));
+                let lease = match lease {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        return write_text_line_allow_disconnect(
+                            &mut stream,
+                            &error_response_json(
+                                request_id,
+                                if error.kind() == io::ErrorKind::InvalidInput {
+                                    "invalid_ssh_agent"
+                                } else {
+                                    "ssh_agent_unavailable"
+                                },
+                                error.to_string(),
+                            ),
+                        )
+                    }
+                };
+                write_json_line(
+                    &mut stream,
+                    &SuccessResponse {
+                        id: request_id,
+                        result: ResponseResult::Ok {},
+                    },
+                )?;
+                set_local_stream_polling(&mut stream, true)?;
+                let mut byte = [0];
+                while running.load(Ordering::Relaxed) {
+                    match poll_local_stream_read(&mut stream, &mut byte)? {
+                        LocalStreamRead::Pending => {
+                            // SSH can unlink an inherited socket after its bridge's lease closes.
+                            lease.refresh()?;
+                            std::thread::sleep(CONNECTION_POLL_INTERVAL);
+                        }
+                        _ => break,
+                    }
+                }
+                return Ok(());
+            }
+            Method::EventsSubscribe(params) => {
+                let result = stream_subscriptions(
+                    stream,
+                    request_id.clone(),
+                    params,
+                    api_tx,
+                    event_hub,
+                    running,
+                );
+                match &result {
+                    Ok(()) => crate::logging::api_request_completed(
+                        &request_id,
+                        method,
+                        "stream_closed",
+                        changes_ui,
+                    ),
+                    Err(err) => {
+                        crate::logging::api_request_failed(&request_id, method, &err.to_string())
+                    }
+                }
+                return result;
+            }
+            Method::EventsWait(params) => {
+                let response = wait_for_event(
+                    request_id.clone(),
+                    params,
+                    &mut stream,
+                    api_tx,
+                    event_hub,
+                    running,
+                )?;
+                finish_wait_response(&mut stream, response, &request_id, method, changes_ui)?;
+            }
+            Method::AgentPrompt(params) => {
+                let response = prompt_agent(
+                    request_id.clone(),
+                    params,
+                    &mut stream,
+                    api_tx,
+                    event_hub,
+                    running,
+                )?;
+                finish_wait_response(&mut stream, response, &request_id, method, changes_ui)?;
+            }
+            Method::AgentWait(params) => {
+                let response = wait_for_agent(
+                    request_id.clone(),
+                    params,
+                    &mut stream,
+                    api_tx,
+                    event_hub,
+                    running,
+                )?;
+                finish_wait_response(&mut stream, response, &request_id, method, changes_ui)?;
+            }
+            Method::PaneWaitForOutput(params) => {
+                let response =
+                    wait_for_output(request_id.clone(), params, &mut stream, api_tx, running)?;
+                finish_wait_response(&mut stream, response, &request_id, method, changes_ui)?;
+            }
+            method_body => {
+                let is_server_stop = matches!(method_body, Method::ServerStop(_));
+                let (response_write_tx, response_write_rx) = std::sync::mpsc::channel();
+                let stop_caller = is_server_stop
+                    .then(|| crate::platform::local_stream_peer_description(&stream))
+                    .flatten();
+                let response = handle_request(
+                    Request {
+                        id: request_id.clone(),
+                        method: method_body,
+                    },
+                    api_tx,
+                    capabilities.clone(),
+                    server_stop,
+                    stop_caller,
+                    Some(response_write_rx),
+                );
+                let result = write_text_line_allow_disconnect(&mut stream, &response);
+                let _ = response_write_tx.send(());
+                match &result {
+                    Ok(()) => crate::logging::api_request_completed(
+                        &request_id,
+                        method,
+                        api_response_outcome(&response),
+                        changes_ui,
+                    ),
+                    Err(err) => {
+                        crate::logging::api_request_failed(&request_id, method, &err.to_string())
+                    }
+                }
+                result?;
+                if is_server_stop {
+                    return Ok(());
                 }
             }
-            Ok(())
         }
-        Method::EventsSubscribe(params) => {
-            let result = stream_subscriptions(
-                stream,
-                request_id.clone(),
-                params,
-                api_tx,
-                event_hub,
-                running,
-            );
-            match &result {
-                Ok(()) => crate::logging::api_request_completed(
-                    &request_id,
-                    method,
-                    "stream_closed",
-                    changes_ui,
-                ),
-                Err(err) => {
-                    crate::logging::api_request_failed(&request_id, method, &err.to_string())
-                }
-            }
-            result
-        }
-        Method::EventsWait(params) => {
-            let response = wait_for_event(
-                request_id.clone(),
-                params,
-                &mut stream,
-                api_tx,
-                event_hub,
-                running,
-            )?;
-            finish_wait_response(&mut stream, response, &request_id, method, changes_ui)
-        }
-        Method::AgentPrompt(params) => {
-            let response = prompt_agent(
-                request_id.clone(),
-                params,
-                &mut stream,
-                api_tx,
-                event_hub,
-                running,
-            )?;
-            finish_wait_response(&mut stream, response, &request_id, method, changes_ui)
-        }
-        Method::AgentWait(params) => {
-            let response = wait_for_agent(
-                request_id.clone(),
-                params,
-                &mut stream,
-                api_tx,
-                event_hub,
-                running,
-            )?;
-            finish_wait_response(&mut stream, response, &request_id, method, changes_ui)
-        }
-        Method::PaneWaitForOutput(params) => {
-            let response =
-                wait_for_output(request_id.clone(), params, &mut stream, api_tx, running)?;
-            finish_wait_response(&mut stream, response, &request_id, method, changes_ui)
-        }
-        method_body => {
-            let (response_write_tx, response_write_rx) = std::sync::mpsc::channel();
-            let stop_caller = matches!(method_body, Method::ServerStop(_))
-                .then(|| crate::platform::local_stream_peer_description(&stream))
-                .flatten();
-            let response = handle_request(
-                Request {
-                    id: request_id.clone(),
-                    method: method_body,
-                },
-                api_tx,
-                capabilities,
-                server_stop,
-                stop_caller,
-                Some(response_write_rx),
-            );
-            let result = write_text_line_allow_disconnect(&mut stream, &response);
-            let _ = response_write_tx.send(());
-            match &result {
-                Ok(()) => crate::logging::api_request_completed(
-                    &request_id,
-                    method,
-                    api_response_outcome(&response),
-                    changes_ui,
-                ),
-                Err(err) => {
-                    crate::logging::api_request_failed(&request_id, method, &err.to_string())
-                }
-            }
-            result
+
+        if !keepalive || !running.load(Ordering::Relaxed) {
+            return Ok(());
         }
     }
 }
@@ -625,56 +668,74 @@ fn api_response_outcome(response: &str) -> &'static str {
     }
 }
 
-fn read_initial_request_line(stream: &mut LocalStream) -> std::io::Result<Option<String>> {
-    read_initial_request_line_with_timeout(stream, INITIAL_REQUEST_TIMEOUT)
-}
-
-fn read_initial_request_line_with_timeout(
+fn read_request_line_buffered(
     stream: &mut LocalStream,
-    timeout: Duration,
-) -> std::io::Result<Option<String>> {
-    read_initial_request_line_with_limits(stream, timeout, MAX_INITIAL_REQUEST_BYTES)
-}
-
-fn read_initial_request_line_with_limits(
-    stream: &mut LocalStream,
+    buffer: &mut Vec<u8>,
     timeout: Duration,
     max_bytes: usize,
+    running: &AtomicBool,
+    check_running: bool,
 ) -> std::io::Result<Option<String>> {
+    if let Some(newline_pos) = buffer.iter().position(|&b| b == b'\n') {
+        let line: Vec<u8> = buffer.drain(..=newline_pos).collect();
+        return String::from_utf8(line)
+            .map(Some)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+    }
+
     set_local_stream_polling(stream, true)?;
     let deadline = Instant::now() + timeout;
-    let mut bytes = Vec::new();
-    let mut byte = [0u8; 1];
+    let mut chunk = [0u8; 4096];
 
     let result = loop {
-        let read = match poll_local_stream_read(stream, &mut byte) {
+        if check_running && !running.load(Ordering::Relaxed) {
+            break Ok(None);
+        }
+        let read = match poll_local_stream_read_count(stream, &mut chunk) {
             Ok(read) => read,
             Err(err) => break Err(err),
         };
         match read {
-            LocalStreamRead::Closed => break Ok(None),
-            LocalStreamRead::Data => {
-                bytes.push(byte[0]);
-                if byte[0] == b'\n' {
-                    break String::from_utf8(bytes)
+            LocalStreamReadCount::Closed => {
+                buffer.clear();
+                break Ok(None);
+            }
+            LocalStreamReadCount::Data(count) => {
+                buffer.extend_from_slice(&chunk[..count]);
+                if let Some(newline_pos) = buffer.iter().position(|&b| b == b'\n') {
+                    if newline_pos > max_bytes {
+                        buffer.clear();
+                        break Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "api request line is too large",
+                        ));
+                    }
+                    let line: Vec<u8> = buffer.drain(..=newline_pos).collect();
+                    break String::from_utf8(line)
                         .map(Some)
                         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
                 }
-                if bytes.len() > max_bytes {
+                if buffer.len() > max_bytes {
+                    buffer.clear();
                     break Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "api request line is too large",
                     ));
                 }
             }
-            LocalStreamRead::Pending => {
+            LocalStreamReadCount::Pending => {
                 if Instant::now() >= deadline {
                     break Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "timed out reading api request",
                     ));
                 }
-                std::thread::sleep(CONNECTION_POLL_INTERVAL);
+                let sleep_dur = if buffer.is_empty() {
+                    Duration::from_millis(15)
+                } else {
+                    Duration::from_millis(2)
+                };
+                std::thread::sleep(sleep_dur);
             }
         }
     };

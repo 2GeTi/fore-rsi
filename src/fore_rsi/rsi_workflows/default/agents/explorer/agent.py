@@ -20,6 +20,7 @@ from fore_rsi.agent_runtimes.tool_mcp import (
 from fore_rsi.config import AgentConfig
 from fore_rsi.utils.prompt_renderer import merge_prompts
 from fore_rsi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
+from fore_rsi.workflow_runtimes.exploration_pool import query_explorations
 from fore_rsi.workflow_runtimes.knowledge_base import record_knowledge_entry
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
@@ -83,6 +84,7 @@ class ExplorerAgent(BaseAgent):
             workflow=workflow,
             tools=[
                 *(register_agent_tool(tool, explorer=self) for tool in tools),
+                register_agent_tool(query_explorations, exploration_pool=workflow.exploration_pool),
                 register_agent_tool(record_knowledge_entry, knowledge_base=workflow.knowledge_base),
             ],
         )
@@ -175,6 +177,15 @@ class ExplorerAgent(BaseAgent):
         self.required_parent_exploration_id = required_parent_exploration_id
         self.reported_no_viable_direction = False
         prefix = f"{self.workgroup.workgroup_name}-{self.agent_name}"
+        selecting_peers = (
+            sorted(
+                g.workgroup_name
+                for g, st in self.workflow.exploration.group_states.items()
+                if g is not self.workgroup and st.stage == "select_direction"
+            )
+            if hasattr(self.workflow, "exploration")
+            else []
+        )
         if await self.request_step(
             "select_direction",
             submit_exploration_item,
@@ -182,6 +193,9 @@ class ExplorerAgent(BaseAgent):
             record_draft_path=self.drafts_directory / f"{prefix}-record.md",
             exploration_item_id=required_parent_exploration_id,
             feedback=feedback,
+            workgroup_name=self.workgroup.workgroup_name,
+            selecting_peers=selecting_peers,
+            active_items=self.workflow.exploration_pool.active_items_summary(),
         ):
             return self.current_exploration_item_id
         return None

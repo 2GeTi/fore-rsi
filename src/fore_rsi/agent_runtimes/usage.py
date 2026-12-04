@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import threading
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -46,6 +48,7 @@ __all__ = [
     "collect_session_usage",
     "collect_single_member_usage",
     "discover_agy_descendant_ids",
+    "encode_member_stem",
     "estimate_call_cost",
     "find_agy_transcript",
     "format_model_rate",
@@ -502,17 +505,15 @@ def collect_single_member_usage(
             seed_events=None,
         )
     if short_harness == "agy":
-        role_sig = tuple(sorted(role_lookup.items()))
-        for member in collect_agy_members(
-            session_dir,
-            harnesses_root,
+        return collect_single_agy_member(
+            harnesses_root / "agy",
+            member_stem,
+            workgroup,
+            agent,
             role_lookup,
             pricing_overrides,
-            role_sig=role_sig,
             pricing_sig=pricing_sig,
-        ):
-            if member.workgroup == workgroup and member.agent == agent:
-                return member
+        )
     return None
 
 
@@ -745,6 +746,7 @@ def collect_single_pi_member(
         entry,
         tuple((tp, stat_sig(tp)) for tp in transcripts),
         stat_sig(entry / "fork.json"),
+        stat_sig(entry / "archived-seeds.txt"),
         len(seed_ids),
         role,
         pricing_sig,
@@ -819,8 +821,10 @@ def collect_claude_members(
         if not entry.is_file():
             continue
         parsed = decode_member_entry(entry.name)
-        if parsed is not None and parsed[2] == "session":
-            stems[entry.stem] = (parsed[0], parsed[1])
+        if parsed is not None and parsed[2] in ("session", "history-sessions"):
+            ext = parsed[2]
+            stem = entry.name[: -(len(ext) + 1)]
+            stems[stem] = (parsed[0], parsed[1])
     projects_agents = claude_dir / "projects" / "agents"
     if projects_agents.is_dir():
         for proj_dir in projects_agents.iterdir():
@@ -860,25 +864,32 @@ def collect_single_claude_member(
     pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
     seed_msg_cache: dict[Path, set[str]],
 ) -> MemberUsage | None:
-    """Scan all rotated `<uuid>.jsonl` and subagent transcripts for one Claude member."""
+    """Scan all rotated `<uuid>.jsonl`, `.history-sessions`, and subagent transcripts for one Claude member."""
     if not claude_dir.is_dir():
         return None
     entry = claude_dir / f"{member_stem}.session"
-    binding: dict[str, object] = {}
+    history_entry = claude_dir / f"{member_stem}.history-sessions"
+    bindings: list[dict[str, object]] = []
+    if history_entry.is_file():
+        with suppress(OSError, ValueError):
+            for raw_line in history_entry.read_text(encoding="utf-8").splitlines():
+                if raw_line.strip():
+                    parsed_hist = json.loads(raw_line)
+                    if isinstance(parsed_hist, dict):
+                        bindings.append(parsed_hist)
     if entry.is_file():
-        try:
+        with suppress(OSError, ValueError):
             raw_binding = json.loads(entry.read_text(encoding="utf-8"))
             if isinstance(raw_binding, dict):
-                binding = raw_binding
-        except (OSError, ValueError):
-            binding = {}
+                bindings.append(raw_binding)
 
     seed_msg_ids: set[str] = set()
-    if isinstance(fork_src := binding.get("fork_transcript"), str) and fork_src:
-        seed_path = Path(fork_src)
-        if seed_path not in seed_msg_cache:
-            seed_msg_cache[seed_path] = read_claude_message_ids(seed_path)
-        seed_msg_ids = seed_msg_cache[seed_path]
+    for binding in bindings:
+        if isinstance(fork_src := binding.get("fork_transcript"), str) and fork_src:
+            seed_path = Path(fork_src)
+            if seed_path not in seed_msg_cache:
+                seed_msg_cache[seed_path] = read_claude_message_ids(seed_path)
+            seed_msg_ids |= seed_msg_cache[seed_path]
 
     agent_proj_dir = claude_dir / "projects" / "agents" / member_stem
     seen_root_paths: set[Path] = set()
@@ -889,22 +900,23 @@ def collect_single_claude_member(
                 resolved_root = root_file.resolve()
                 seen_root_paths.add(resolved_root)
                 root_transcripts.append(root_file)
-    link = binding.get("transcript_link")
-    if isinstance(link, str) and link:
-        link_path = Path(link)
-        if link_path.is_file() and link_path.resolve() not in seen_root_paths:
-            seen_root_paths.add(link_path.resolve())
-            root_transcripts.append(link_path)
-    if not root_transcripts:
-        return None
-
     subagent_dirs: list[Path] = []
     if agent_proj_dir.is_dir():
         for conv_subdir in sorted(agent_proj_dir.iterdir()):
             if conv_subdir.is_dir():
                 subagent_dirs.append(conv_subdir / "subagents")
-    if isinstance(link, str) and link and isinstance(conv_id := binding.get("id"), str) and conv_id:
-        subagent_dirs.append(Path(link).parent / conv_id / "subagents")
+    for binding in bindings:
+        link = binding.get("transcript_link")
+        if isinstance(link, str) and link:
+            link_path = Path(link)
+            if link_path.is_file() and link_path.resolve() not in seen_root_paths:
+                seen_root_paths.add(link_path.resolve())
+                root_transcripts.append(link_path)
+            if isinstance(conv_id := binding.get("id"), str) and conv_id:
+                subagent_dirs.append(link_path.parent / conv_id / "subagents")
+    if not root_transcripts:
+        return None
+
     seen_sub_paths: set[Path] = set()
     subagent_transcripts: list[Path] = []
     for sub_dir in subagent_dirs:
@@ -923,6 +935,7 @@ def collect_single_claude_member(
         "claude",
         entry,
         stat_sig(entry),
+        stat_sig(history_entry),
         tuple((p, stat_sig(p)) for p in root_transcripts),
         tuple((p, stat_sig(p)) for p in subagent_transcripts),
         len(seed_msg_ids),
@@ -1026,7 +1039,7 @@ def collect_single_codex_member(
     pricing_overrides: Mapping[str, ModelPricing],
     *,
     pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
-    seed_events: set[tuple[str, int]] | None = None,
+    seed_events: Iterable[tuple[str, int]] | None = None,
 ) -> MemberUsage | None:
     """Scan all archived and active rollout files for one Codex member."""
     if not codex_dir.is_dir():
@@ -1146,21 +1159,7 @@ def collect_agy_members(
             AGY_SESSION_USAGE_CACHE.move_to_end(agy_cache_key)
             return list(cached_agy)
 
-    seed_root_steps: set[tuple[object, object]] = set()
-    seed_sub_steps: set[tuple[str, object, object]] = set()
-    for snap in sorted(agy_dir.glob("snapshot-*.id")):
-        conv_id = snap.read_text(encoding="utf-8", errors="replace").strip()
-        if not conv_id:
-            continue
-        if (tp := find_agy_transcript(conv_id)) is not None:
-            for record in iter_jsonl_dicts(tp):
-                if record.get("type") == "PLANNER_RESPONSE":
-                    seed_root_steps.add((record.get("step_index"), record.get("created_at")))
-        for sub_id in discover_agy_descendant_ids((conv_id,)):
-            if (sub_tp := find_agy_transcript(sub_id)) is not None:
-                for record in iter_jsonl_dicts(sub_tp):
-                    if record.get("type") == "PLANNER_RESPONSE":
-                        seed_sub_steps.add((sub_id, record.get("step_index"), record.get("created_at")))
+    seed_root_steps, seed_sub_steps, _ = collect_agy_seed_steps(agy_dir)
 
     discovered: dict[tuple[str, str], Path] = {}
     for entry in agy_dir.iterdir():
@@ -1302,6 +1301,154 @@ def collect_agy_members(
     return results
 
 
+def collect_single_agy_member(
+    agy_dir: Path,
+    member_stem: str,
+    workgroup: str,
+    agent: str,
+    role_lookup: Mapping[str, str],
+    pricing_overrides: Mapping[str, ModelPricing],
+    *,
+    pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
+) -> MemberUsage | None:
+    """Scan archived and active transcripts for one Antigravity member in O(1) fleet time."""
+    if not agy_dir.is_dir():
+        return None
+    entry = agy_dir / f"{member_stem}.id"
+    history_file = entry.with_suffix(".history-ids")
+    seed_file = entry.with_suffix(".seed-id")
+    cost_file = entry.with_suffix(".cost.json")
+
+    conv_id = (
+        entry.read_text(encoding="utf-8", errors="replace").strip()
+        if entry.is_file()
+        else ""
+    )
+    history_cids = (
+        [
+            line.strip()
+            for line in history_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+        if history_file.is_file()
+        else []
+    )
+    if not conv_id and not history_cids:
+        return None
+
+    seed_conv_id = (
+        seed_file.read_text(encoding="utf-8", errors="replace").strip()
+        if seed_file.is_file()
+        else ""
+    )
+    seed_root_steps, seed_sub_steps, has_explicit_seed_id = collect_agy_seed_steps(agy_dir)
+    suffix_match = AGENT_NUMBER_SUFFIX_RE.search(agent)
+    is_primary_member = suffix_match is None or int(suffix_match[1]) == 1
+    is_seed_origin = bool(seed_conv_id) or (
+        not has_explicit_seed_id and agy_workgroup_rank(workgroup) <= 4 and is_primary_member
+    )
+
+    acp_cost_usd = read_acp_usd_cost(cost_file)
+    root_cids = tuple(
+        cid for cid in dict.fromkeys((seed_conv_id, *history_cids, conv_id)) if cid
+    )
+    root_sources = [
+        (cid, tp) for cid in root_cids if (tp := find_agy_transcript(cid)) is not None
+    ]
+    sub_sources = [
+        (sub_id, sub_tp)
+        for sub_id in discover_agy_descendant_ids(root_cids)
+        if (sub_tp := find_agy_transcript(sub_id)) is not None
+    ]
+    if not root_sources and not sub_sources and acp_cost_usd is None:
+        return None
+
+    role = infer_role_name(agent, role_lookup)
+    cache_key = (
+        "agy",
+        entry,
+        stat_sig(entry),
+        stat_sig(history_file),
+        stat_sig(seed_file),
+        stat_sig(cost_file),
+        tuple((cid, stat_sig(tp)) for cid, tp in root_sources),
+        tuple((sid, stat_sig(tp)) for sid, tp in sub_sources),
+        is_seed_origin,
+        len(seed_root_steps),
+        len(seed_sub_steps),
+        role,
+        pricing_sig,
+    )
+    found, cached_member = lookup_cached_member(cache_key)
+    if found:
+        return cached_member
+
+    acc = MemberAccumulator(workgroup, agent, role, "agy")
+    if root_sources or sub_sources:
+        steps: dict[tuple[object, ...], dict[str, object]] = {}
+        for cid, tp in root_sources:
+            norm_cid = cid.lower()
+            is_seed_file = bool(seed_conv_id) and norm_cid == seed_conv_id.lower()
+            for idx, record in enumerate(iter_jsonl_dicts(tp)):
+                if record.get("type") != "PLANNER_RESPONSE":
+                    continue
+                pair = (record.get("step_index", idx), record.get("created_at", idx))
+                in_seed = is_seed_file or pair in seed_root_steps
+                if not is_seed_origin and in_seed:
+                    continue
+                step_key: tuple[object, ...] = (
+                    ("seed", role, pair[0], pair[1])
+                    if in_seed
+                    else ("member", norm_cid, pair[0], pair[1])
+                )
+                steps[step_key] = record
+        for sub_id, sub_tp in sub_sources:
+            for idx, record in enumerate(iter_jsonl_dicts(sub_tp)):
+                if record.get("type") != "PLANNER_RESPONSE":
+                    continue
+                if not is_seed_origin and (
+                    sub_id,
+                    record.get("step_index", idx),
+                    record.get("created_at", idx),
+                ) in seed_sub_steps:
+                    continue
+                sub_key: tuple[object, ...] = (
+                    "subagent",
+                    sub_id,
+                    record.get("step_index", idx),
+                    record.get("created_at", idx),
+                )
+                steps[sub_key] = record
+        for record in steps.values():
+            model_str = str(record["model"]) if isinstance(record.get("model"), str) else None
+            acc.add_call(
+                model_str,
+                input_tokens=int_field(record, "input_tokens"),
+                cache_read_tokens=int_field(record, "cache_read_tokens"),
+                cache_write_tokens=int_field(record, "cache_write_tokens"),
+                output_tokens=int_field(record, "output_tokens"),
+                pricing_overrides=pricing_overrides,
+            )
+    built = acc.build()
+    if (
+        acp_cost_usd is not None
+        and not built.usage.fully_priced
+        and acp_cost_usd > built.usage.cost_usd
+    ):
+        built = replace(
+            built,
+            usage=replace(
+                built.usage,
+                cost_usd=acp_cost_usd,
+                priced_tokens=built.usage.total_tokens,
+                unpriced_tokens=0,
+            ),
+        )
+    kept = built if (built.usage.total_tokens > 0 or built.usage.cost_usd > 0.0) else None
+    store_cached_member(cache_key, kept)
+    return kept
+
+
 # ------------------------------------------------------------------
 # Serialization, duration, and transcript parsing helpers
 # ------------------------------------------------------------------
@@ -1385,44 +1532,62 @@ def resolve_pi_transcripts(
                 if candidate.is_file():
                     explicit_record = candidate
 
+    seeds_file = member_dir / "archived-seeds.txt"
+    if seeds_file.is_file():
+        with suppress(OSError):
+            for raw_seed in seeds_file.read_text(encoding="utf-8").splitlines():
+                if raw_seed.strip():
+                    seed_path = Path(raw_seed.strip())
+                    if seed_path not in seed_id_cache:
+                        seed_id_cache[seed_path] = read_pi_entry_ids(seed_path)
+                    seed_ids = seed_ids | seed_id_cache[seed_path]
+
     transcripts: list[Path] = [p for p in sorted(member_dir.glob("*.jsonl")) if p.is_file()]
     if explicit_record is not None and explicit_record not in transcripts:
         transcripts.append(explicit_record)
     return (tuple(transcripts), seed_ids)
 
 
-def collect_codex_seed_events(session_dir: Path, codex_dir: Path) -> set[tuple[str, int]]:
-    """Collect `(timestamp, total_tokens)` signatures from Codex fork-snapshot rollout files."""
+def collect_codex_seed_events(session_dir: Path, codex_dir: Path) -> frozenset[tuple[str, int]]:
+    """Collect cached `(timestamp, total_tokens)` signatures from Codex `snapshot-*.id` rollouts."""
+    snaps = tuple(sorted(codex_dir.glob("snapshot-*.id")))
+    if not snaps:
+        return frozenset()
+    cache_key = (session_dir, tuple((snap, stat_sig(snap)) for snap in snaps))
+    with JSONL_CACHE_LOCK:
+        if (cached := CODEX_SEED_CACHE.get(cache_key)) is not None:
+            CODEX_SEED_CACHE.move_to_end(cache_key)
+            return cached
+
     from fore_rsi.agent_runtimes.codex.threads import member_record_files
 
     seed_events: set[tuple[str, int]] = set()
-    for snap in sorted(codex_dir.glob("snapshot-*.id")):
+    for snap in snaps:
         for rollout in member_record_files(session_dir, snap):
             if rollout.suffix == ".jsonl":
                 for record in iter_jsonl_dicts(rollout):
                     if (sig := codex_token_signature(record)) is not None:
                         seed_events.add(sig)
-    return seed_events
+    frozen = frozenset(seed_events)
+    with JSONL_CACHE_LOCK:
+        CODEX_SEED_CACHE[cache_key] = frozen
+        CODEX_SEED_CACHE.move_to_end(cache_key)
+        while len(CODEX_SEED_CACHE) > 256:
+            CODEX_SEED_CACHE.popitem(last=False)
+    return frozen
 
 
 def discover_codex_history_members(session_dir: Path) -> tuple[str, ...]:
     """Return `member-*.id` names recorded in `codex_thread_history` for `session_dir` if present."""
-    from fore_rsi.sessions.manager import open_session_index
+    from fore_rsi.agent_runtimes.codex.threads import open_thread_index
 
-    try:
-        with open_session_index() as index:
-            has_history = index.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='codex_thread_history'"
-            ).fetchone()
-            if not has_history:
-                return ()
-            rows = index.execute(
-                "SELECT DISTINCT member FROM codex_thread_history WHERE workflow = ?",
-                (str(session_dir),),
-            ).fetchall()
-    except OSError:
-        return ()
-    return tuple(str(row[0]) for row in rows if row and isinstance(row[0], str))
+    with suppress(OSError, sqlite3.Error), open_thread_index() as index:
+        rows = index.execute(
+            "SELECT DISTINCT member FROM codex_thread_history WHERE workflow = ?",
+            (str(session_dir),),
+        ).fetchall()
+        return tuple(str(row[0]) for row in rows if row and isinstance(row[0], str))
+    return ()
 
 
 def encode_member_stem(workgroup: str, agent: str) -> str:
@@ -1491,6 +1656,11 @@ JSONL_CACHE_LOCK = threading.Lock()
 JSONL_USAGE_CACHE: OrderedDict[Path, tuple[int, int, list[dict[str, object]]]] = OrderedDict()
 MEMBER_USAGE_CACHE: OrderedDict[tuple[object, ...], MemberUsage | None] = OrderedDict()
 AGY_SESSION_USAGE_CACHE: OrderedDict[tuple[object, ...], tuple[MemberUsage, ...]] = OrderedDict()
+CODEX_SEED_CACHE: OrderedDict[tuple[object, ...], frozenset[tuple[str, int]]] = OrderedDict()
+AGY_SEED_CACHE: OrderedDict[
+    tuple[object, ...],
+    tuple[frozenset[tuple[object, object]], frozenset[tuple[str, object, object]], bool],
+] = OrderedDict()
 
 
 def stat_sig(path: Path) -> tuple[int, int] | None:
@@ -1546,25 +1716,78 @@ def build_agy_dir_signature(agy_dir: Path) -> tuple[object, ...]:
                 if (tp := find_agy_transcript(cid)) is not None:
                     tp_sig = stat_sig(tp)
         elif suffix == ".history-ids":
-            try:
-                hist_cids = [
-                    line.strip()
-                    for line in child.read_text(encoding="utf-8", errors="replace").splitlines()
-                    if line.strip()
-                ]
-            except OSError:
-                hist_cids = []
             hist_sigs: list[tuple[str, tuple[int, int] | None]] = []
-            for hcid in hist_cids:
-                root_cids.append(hcid)
-                htp = find_agy_transcript(hcid)
-                hist_sigs.append((hcid, stat_sig(htp) if htp is not None else None))
+            try:
+                lines = child.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                lines = []
+            for raw_cid in lines:
+                cid = raw_cid.strip()
+                if cid:
+                    root_cids.append(cid)
+                    tp = find_agy_transcript(cid)
+                    hist_sigs.append((cid, stat_sig(tp) if tp is not None else None))
             tp_sig = tuple(hist_sigs)
         entries.append((child.name, child_sig, tp_sig))
     for sub_id in discover_agy_descendant_ids(root_cids):
         sub_tp = find_agy_transcript(sub_id)
         entries.append((f"subagent:{sub_id}", None, stat_sig(sub_tp) if sub_tp is not None else None))
     return tuple(entries)
+
+
+def collect_agy_seed_steps(
+    agy_dir: Path,
+) -> tuple[frozenset[tuple[object, object]], frozenset[tuple[str, object, object]], bool]:
+    """Collect cached Antigravity fork-seed steps keyed only by `snapshot-*.id` and `.seed-id` stats."""
+    snaps = tuple(sorted(agy_dir.glob("snapshot-*.id")))
+    seed_markers = tuple(sorted(agy_dir.glob("member-*.seed-id")))
+    if not snaps and not seed_markers:
+        return (frozenset(), frozenset(), False)
+
+    snap_entries: list[tuple[Path, tuple[int, int] | None, str, tuple[int, int] | None]] = []
+    snap_cids: list[str] = []
+    for snap in snaps:
+        try:
+            cid = snap.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            cid = ""
+        tp = find_agy_transcript(cid) if cid else None
+        snap_entries.append((snap, stat_sig(snap), cid, stat_sig(tp) if tp is not None else None))
+        if cid:
+            snap_cids.append(cid)
+    sub_entries = tuple(
+        (sub_id, stat_sig(sub_tp) if (sub_tp := find_agy_transcript(sub_id)) is not None else None)
+        for sub_id in discover_agy_descendant_ids(snap_cids)
+    )
+    cache_key = (agy_dir, tuple(snap_entries), sub_entries, bool(seed_markers))
+    with JSONL_CACHE_LOCK:
+        if (cached := AGY_SEED_CACHE.get(cache_key)) is not None:
+            AGY_SEED_CACHE.move_to_end(cache_key)
+            return cached
+
+    seed_root_steps: set[tuple[object, object]] = set()
+    seed_sub_steps: set[tuple[str, object, object]] = set()
+    for _, _, cid, _ in snap_entries:
+        if not cid:
+            continue
+        if (tp := find_agy_transcript(cid)) is not None:
+            for record in iter_jsonl_dicts(tp):
+                if record.get("type") == "PLANNER_RESPONSE":
+                    seed_root_steps.add((record.get("step_index"), record.get("created_at")))
+        for sub_id in discover_agy_descendant_ids((cid,)):
+            if (sub_tp := find_agy_transcript(sub_id)) is not None:
+                for record in iter_jsonl_dicts(sub_tp):
+                    if record.get("type") == "PLANNER_RESPONSE":
+                        seed_sub_steps.add(
+                            (sub_id, record.get("step_index"), record.get("created_at"))
+                        )
+    result = (frozenset(seed_root_steps), frozenset(seed_sub_steps), bool(seed_markers))
+    with JSONL_CACHE_LOCK:
+        AGY_SEED_CACHE[cache_key] = result
+        AGY_SEED_CACHE.move_to_end(cache_key)
+        while len(AGY_SEED_CACHE) > 256:
+            AGY_SEED_CACHE.popitem(last=False)
+    return result
 
 
 def agy_workgroup_rank(workgroup_name: str) -> int:
@@ -1620,10 +1843,15 @@ def slim_usage_record(parsed: dict[str, object]) -> dict[str, object] | None:
     if isinstance(payload, dict):
         rec_type = parsed.get("type")
         if rec_type == "session_meta":
+            slim_meta: dict[str, object] = {}
+            if isinstance(payload.get("id"), str):
+                slim_meta["id"] = payload["id"]
             base_inst = payload.get("base_instructions")
             prov = base_inst.get("provenance") if isinstance(base_inst, dict) else None
             if isinstance(prov, dict) and "model" in prov:
-                slim["payload"] = {"base_instructions": {"provenance": {"model": prov["model"]}}}
+                slim_meta["base_instructions"] = {"provenance": {"model": prov["model"]}}
+            if slim_meta:
+                slim["payload"] = slim_meta
         elif rec_type == "turn_context" and "model" in payload:
             slim["payload"] = {"model": payload["model"]}
         elif rec_type == "event_msg" and payload.get("type") == "token_count":

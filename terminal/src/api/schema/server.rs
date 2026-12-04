@@ -1,7 +1,11 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
-pub struct PingParams {}
+pub struct PingParams {
+    /// Keep this control socket open across multiple newline-delimited JSON requests until EOF.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub keepalive: bool,
+}
 
 crate::cli::projection::cli_params! {
     #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

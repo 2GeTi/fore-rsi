@@ -22,6 +22,7 @@ from fore_rsi.workflow_runtimes.base_agent import (
     InboxMessage,
     first_recoverable_fault,
 )
+from fore_rsi.workflow_runtimes.exploration_pool import query_explorations
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import (
@@ -62,15 +63,18 @@ class CoordinatorAgent(BaseAgent):
         self.task = workflow.task
         self.peer_inbox_ready = asyncio.Event()
         tools = [
-            register_agent_tool(tool, workflow=workflow)
-            for tool in (
-                submit_task,
-                resume_workflow,
-                stop_workflow,
-                request_exploration_direction,
-                relay_experiment_result,
-                confirm_experiment_cleanup,
-            )
+            *(
+                register_agent_tool(tool, workflow=workflow)
+                for tool in (
+                    submit_task,
+                    resume_workflow,
+                    stop_workflow,
+                    request_exploration_direction,
+                    relay_experiment_result,
+                    confirm_experiment_cleanup,
+                )
+            ),
+            register_agent_tool(query_explorations, exploration_pool=workflow.exploration_pool),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts(

@@ -2621,6 +2621,17 @@
             "cwd": {
               "type": "string"
             },
+            "dormant": {
+              "description": "Reconcile this managed pane in zero-PTY dormant mode without spawning a child process.",
+              "type": "boolean"
+            },
+            "dormant_text": {
+              "description": "Optional static or ANSI-formatted transcript rendered while the pane is dormant.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "env": {
               "additionalProperties": {
                 "type": "string"
@@ -3490,6 +3501,12 @@
           "type": "object"
         },
         "PingParams": {
+          "properties": {
+            "keepalive": {
+              "description": "Keep this control socket open across multiple newline-delimited JSON requests until EOF.",
+              "type": "boolean"
+            }
+          },
           "type": "object"
         },
         "PluginActionInvokeParams": {
@@ -10594,6 +10611,11 @@
               },
               "type": "array"
             },
+            "attached_clients": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
             "focused_pane_id": {
               "type": [
                 "string",
@@ -10637,6 +10659,12 @@
             },
             "version": {
               "type": "string"
+            },
+            "viewed_pane_ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "workspaces": {
               "items": {

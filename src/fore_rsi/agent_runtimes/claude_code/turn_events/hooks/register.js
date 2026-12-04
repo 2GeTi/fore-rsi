@@ -10,6 +10,7 @@ let roleInstructions;
 let steeredTurn;
 let completedTurn;
 let workflowPrompt = false;
+let modelTimer;
 
 /** Connect workflow input and native turn events to this visible conversation. */
 export function register(on) {
@@ -29,9 +30,36 @@ export function register(on) {
       if (endpoint) {
         await report($, { event: 'session', transcript: (await $.session.info()).transcriptPath });
         void readInputs($, file).catch(error => report($, { event: 'failed', error: String(error) }));
+        if (typeof $.session.model === 'function' && typeof $.clock?.every === 'function') {
+          modelTimer?.cancel();
+          let reportedModel;
+          let reporting = false;
+          const publishModel = async () => {
+            if (reporting) return;
+            reporting = true;
+            try {
+              const model = await $.session.model();
+              if (model && model !== reportedModel) {
+                await report($, { event: 'model', model });
+                reportedModel = model;
+              }
+            } catch {
+              // A pane can outlive its workflow host.
+            } finally {
+              reporting = false;
+            }
+          };
+          modelTimer = $.clock.every(1000, publishModel);
+          void publishModel();
+        }
       }
     }
     return started;
+  });
+  on('session.end', ($, e, next) => {
+    modelTimer?.cancel();
+    modelTimer = undefined;
+    return next(e);
   });
   // Add the member's role alongside the launcher's own instructions, including on native forks.
   on('prompt.compose', async ($, e, next) => {

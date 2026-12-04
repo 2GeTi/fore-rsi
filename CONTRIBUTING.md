@@ -18,7 +18,7 @@ Edits to Python modules under `src/fore_rsi/` take effect immediately on `fore-r
 
 | Path | Responsibility |
 | --- | --- |
-| `src/fore_rsi/__init__.py` | Lazy-loaded public SDK exports (`BaseWorkflow`, `SharedCache`, `BaseAgent`, `DefaultWorkflow`, `InferenceWorkflow`, `KnowledgeBase`, `Workgroup`, `Workgroups`, `AgentScheduler`, `ExpectedToolCalls`, `record_knowledge_entry`, `register_agent_tool`, and configuration/state types). |
+| `src/fore_rsi/__init__.py` | Lazy-loaded public SDK exports (`BaseWorkflow`, `SharedCache`, `BaseAgent`, `DefaultWorkflow`, `InferenceWorkflow`, `KnowledgeBase`, `Workgroup`, `Workgroups`, `AgentScheduler`, `ExpectedToolCalls`, `query_explorations`, `record_knowledge_entry`, `register_agent_tool`, and configuration/state types). |
 | `src/fore_rsi/cli/`, `main.py` | Command-line option parsing, validation, and top-level command dispatch. |
 | `src/fore_rsi/sessions/` | Detached workflow host startup and resume/standby orchestration (`host.py`), per-session locks, and SQLite-backed session storage bindings (`manager.py`: `list`, `stop`, `delete`). |
 | `src/fore_rsi/workflow_runtimes/` | Workflow-neutral runtime primitives: `BaseWorkflow`, `SharedCache`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`, `Task`, `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, and `KnowledgeBase`. |

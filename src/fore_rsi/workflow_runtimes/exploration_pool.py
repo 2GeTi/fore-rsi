@@ -10,8 +10,7 @@ team slot occupancy; viewers such as `WorkProgressApp` and `write_task_report` r
 consistent snapshots without mutating saved sessions.
 """
 
-from __future__ import annotations
-
+import builtins
 import json
 import re
 import sqlite3
@@ -51,6 +50,22 @@ from fore_rsi.workflow_runtimes.experiment_report import (
     MetricTarget,
 )
 from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
+
+__all__ = [
+    "EXPLORATIONS_DIR_NAME",
+    "EXPLORATION_DB_FILENAME",
+    "EXPLORATION_RECORD_FILENAME",
+    "MAX_EXPLORATION_NAME_CELLS",
+    "PROGRESS_FILENAME",
+    "ExplorationItem",
+    "ExplorationItemStatus",
+    "ExplorationPool",
+    "ExplorationSubmission",
+    "SessionProgress",
+    "format_seconds",
+    "query_explorations",
+    "read_submission",
+]
 
 EXPLORATIONS_DIR_NAME = "explorations"
 EXPLORATION_DB_FILENAME = "lineage.sqlite3"
@@ -493,7 +508,7 @@ class ExplorationPool:
         query: str | None = None,
         limit: int = 20,
         offset: int = 0,
-    ) -> tuple[int, list[ExplorationItem]]:
+    ) -> tuple[int, builtins.list[ExplorationItem]]:
         """Filter exploration items from the coherent snapshot cache and return `(total, page)`.
 
         Supports bounded read-only lineage search across large pools (hundreds to thousands of
@@ -504,7 +519,11 @@ class ExplorationPool:
                 items = self.refresh_snapshot_cache(require_db=False)
             except FileNotFoundError:
                 return (0, [])
-            id_set = {eid.strip() for eid in exploration_ids if eid.strip()} if exploration_ids else None
+            id_set = (
+                {eid.strip().lstrip("#") for eid in exploration_ids if eid.strip()}
+                if exploration_ids
+                else None
+            )
             status_set = {st.strip() for st in statuses if st.strip()} if statuses else None
             clean_parent = parent_id.strip().lstrip("#") if parent_id and parent_id.strip() else None
             cond_needle = condition.strip().lower() if condition and condition.strip() else None
@@ -569,7 +588,7 @@ class ExplorationPool:
         experiment_spec: str,
         record_entry: str,
         required_units: int | None = None,
-        target_metrics: list[MetricTarget] | None = None,
+        target_metrics: builtins.list[MetricTarget] | None = None,
     ) -> ExplorationItem:
         """Archive an item's failed `experiment_report.json` and reset its state for a measurement retry.
 
@@ -755,7 +774,35 @@ class ExplorationPool:
                 undo.callback(write_private_text, progress, before)
         return updated
 
-    def comparison_catalog(self) -> list[dict[str, object]]:
+    def active_items_summary(self, *, exclude_id: str | None = None) -> builtins.list[dict[str, object]]:
+        """Return compact read-only descriptors for in-flight pool items (`pending_confirmation`..`experimenting`).
+
+        Called by workflow agents when rendering direction-selection and review prompts so
+        concurrent workgroups see active sibling mechanisms and parents without mutating pool state.
+        """
+        active_statuses = {
+            "pending_confirmation",
+            "approved",
+            "exploring",
+            "queued_for_experiment",
+            "experimenting",
+        }
+        summary: list[dict[str, object]] = []
+        for item in self.list():
+            if item.exploration_id == exclude_id or item.status not in active_statuses:
+                continue
+            entry: dict[str, object] = {
+                "id": item.exploration_id,
+                "name": item.name,
+                "status": item.status,
+                "parents": item.parent_exploration_ids,
+            }
+            if item.workgroup_name:
+                entry["workgroup"] = item.workgroup_name
+            summary.append(entry)
+        return summary
+
+    def comparison_catalog(self) -> builtins.list[dict[str, object]]:
         """Return canonical comparison keys across declared `target_metrics` and observed measurements.
 
         Consumed by Explorer and Experimenter prompt templates so parallel branches reuse
@@ -820,7 +867,7 @@ class ExplorationPool:
     # Live session progress and viewer polling
     # ------------------------------------------------------------------
 
-    def read_progress(self) -> tuple[list[ExplorationItem], SessionProgress]:
+    def read_progress(self) -> tuple[builtins.list[ExplorationItem], SessionProgress]:
         """Read a single transactional snapshot of all items and team scheduling metadata.
 
         Called by `WorkProgressApp` to render the lineage graph, slot occupancy badge,
@@ -1013,7 +1060,9 @@ class ExplorationPool:
         return item_from_row(row)
 
     @staticmethod
-    def read_items(database: sqlite3.Connection, task_revision_number: int | None = None) -> list[ExplorationItem]:
+    def read_items(
+        database: sqlite3.Connection, task_revision_number: int | None = None
+    ) -> builtins.list[ExplorationItem]:
         """Query exploration items in numeric-then-lexical ID order within `database`'s snapshot."""
         query = "SELECT * FROM explorations"
         parameters = () if task_revision_number is None else (task_revision_number,)
@@ -1095,6 +1144,86 @@ class ExplorationPool:
                 text = progress_markdown(item_from_row(row))
                 if not path.exists() or path.read_text(encoding="utf-8") != text:
                     write_private_text(path, text)
+
+
+MAX_QUERY_EXPLORATIONS_LIMIT = 50
+
+
+async def query_explorations(
+    exploration_ids: list[str] | None = None,
+    statuses: list[ExplorationItemStatus] | None = None,
+    parent_id: str | None = None,
+    condition: str | None = None,
+    metric: str | None = None,
+    query: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+    *,
+    exploration_pool: ExplorationPool,
+) -> dict[str, object]:
+    """Search and paginate exploration lineage nodes without reading the full `report.md` table.
+
+    Filter by `exploration_ids` (e.g. `["0", "12"]`), `statuses` (e.g. `["mature", "retired"]`),
+    direct `parent_id`, measurement `condition` or `metric` substring, or case-insensitive `query`
+    text across names, descriptions, outcomes, conclusions, and workgroups. Returns `total`,
+    `offset`, `limit` (`1..50`), and compact `items` with `record_path` and `progress_path`.
+    """
+    clamped_limit = max(1, min(int(limit), MAX_QUERY_EXPLORATIONS_LIMIT))
+    clamped_offset = max(0, int(offset))
+    total, page = exploration_pool.query_items(
+        exploration_ids=exploration_ids,
+        statuses=statuses,
+        parent_id=parent_id,
+        condition=condition,
+        metric=metric,
+        query=query,
+        limit=clamped_limit,
+        offset=clamped_offset,
+    )
+    items_out: list[dict[str, object]] = []
+    for item in page:
+        eid = item.exploration_id or ""
+        item_dir = exploration_pool.item_directory(eid, item.name)
+        entry: dict[str, object] = {
+            "exploration_id": eid,
+            "name": item.name,
+            "status": item.status,
+            "parents": item.parent_exploration_ids,
+            "description": item.description,
+            "record_path": str((item_dir / EXPLORATION_RECORD_FILENAME).resolve()),
+            "progress_path": str((item_dir / PROGRESS_FILENAME).resolve()),
+        }
+        if item.workgroup_name:
+            entry["workgroup"] = item.workgroup_name
+        if item.reused_from:
+            entry["reused_from"] = item.reused_from
+        if item.adopted_conditions:
+            entry["adopted_conditions"] = item.adopted_conditions
+        if item.experiment_summary:
+            entry["experiment_summary"] = item.experiment_summary
+        if item.analysis_summary:
+            entry["analysis_summary"] = item.analysis_summary
+        if item.branch_stop_reason:
+            entry["branch_stop_reason"] = item.branch_stop_reason
+        if item.measurements:
+            entry["measurements"] = [
+                {
+                    "condition": m.condition,
+                    "metric": m.metric,
+                    "value": m.value,
+                    "unit": m.unit,
+                    "direction": m.direction,
+                    "status": m.status,
+                }
+                for m in item.measurements
+            ]
+        items_out.append(entry)
+    return {
+        "total": total,
+        "offset": clamped_offset,
+        "limit": clamped_limit,
+        "items": items_out,
+    }
 
 
 # ------------------------------------------------------------------

@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         InboxMessage,
     )
     from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow, SharedCache
+    from fore_rsi.workflow_runtimes.exploration_pool import query_explorations
     from fore_rsi.workflow_runtimes.knowledge_base import (
         KnowledgeBase,
         KnowledgeEntry,
@@ -86,6 +87,7 @@ LAZY_EXPORTS = {
     "collect_session_usage": "fore_rsi.agent_runtimes.usage:collect_session_usage",
     "knowledge_entry_template": "fore_rsi.workflow_runtimes.knowledge_base:knowledge_entry_template",
     "knowledge_template_path": "fore_rsi.workflow_runtimes.knowledge_base:knowledge_template_path",
+    "query_explorations": "fore_rsi.workflow_runtimes.exploration_pool:query_explorations",
     "record_knowledge_entry": "fore_rsi.workflow_runtimes.knowledge_base:record_knowledge_entry",
     "register_agent_tool": "fore_rsi.agent_runtimes.tool_mcp:register_agent_tool",
     "validate_knowledge_markdown": "fore_rsi.workflow_runtimes.knowledge_base:validate_knowledge_markdown",
@@ -124,6 +126,7 @@ __all__ = [
     "collect_session_usage",
     "knowledge_entry_template",
     "knowledge_template_path",
+    "query_explorations",
     "record_knowledge_entry",
     "register_agent_tool",
     "validate_knowledge_markdown",

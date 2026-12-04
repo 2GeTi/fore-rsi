@@ -88,7 +88,7 @@ async def verify_end_to_end(
     await verify_agy_post_error_retry_state_machine()
     await verify_submit_and_failure_reporting()
     await verify_multi_gpu_experimenter_dispatch()
-    verify_scalable_pool_usage_and_reporting()
+    await verify_scalable_pool_usage_and_reporting()
 
     # Verify custom 2-arg `BaseWorkflow.__init__(self, config, session_directory)` compatibility.
     class LegacyTwoArgWorkflow(BaseWorkflow):
@@ -162,8 +162,8 @@ async def verify_end_to_end(
             raise AssertionError(
                 f"Expected stopped session to keep paused transcript panes in sidebar: {post_panes}"
             )
-
         await verify_outputs_and_tui(session_dir)
+        await verify_dormant_pane_and_persistent_ipc(session_name, workspace_id, output_dir)
 
         # Verify `--reference` resolves prior session(s) read-only, persists across resume,
         # enters prompts, and selectively adopts mature frontier nodes + knowledge into a new pool.
@@ -494,6 +494,279 @@ async def verify_end_to_end(
             await run_terminal(["session", "stop", "--", session_name], capture_output=True)
         with suppress(Exception):
             await run_terminal(["session", "delete", "--", session_name], capture_output=True)
+
+
+async def verify_dormant_pane_and_persistent_ipc(
+    session_name: str,
+    workspace_id: str,
+    tmp_root: Path,
+) -> None:
+    """Verify persistent socket RPCs and zero-PTY `dormant -> live -> dormant` pane transitions."""
+    from fore_rsi.utils.terminal import (
+        call_terminal_rpc,
+        ensure_terminal_pane,
+        run_terminal,
+    )
+
+    dormant_key = "fore-rsi.agent/workgroup-9/explorer-9"
+    dormant_pane = await ensure_terminal_pane(
+        session_name,
+        key=dormant_key,
+        working_directory=tmp_root,
+        workspace_id=workspace_id,
+        label="workgroup-9/explorer-9",
+        tokens={"fore_rsi_group": "workgroup-9", "fore_rsi_state": "sleeping"},
+        dormant=True,
+        dormant_text="\x1b[1;36mworkgroup-9/explorer-9\x1b[0m\n\nSaved turn summary\n",
+    )
+    if os.name != "nt":
+        read_res = await call_terminal_rpc(
+            session_name,
+            "pane.read",
+            {"pane_id": dormant_pane["pane_id"], "source": "recent", "strip_ansi": True},
+        )
+        if read_res is None or "Saved turn summary" not in str(read_res.get("read", {}).get("text")):
+            raise AssertionError(f"Expected dormant pane.read to return transcript, got: {read_res}")
+
+    # Activate live runtime in place on the exact same `pane_id` and `terminal_id`.
+    live_pane = await ensure_terminal_pane(
+        session_name,
+        key=dormant_key,
+        working_directory=tmp_root,
+        workspace_id=workspace_id,
+        label="workgroup-9/explorer-9",
+        command=[sys.executable, "-c", "import time; print('LIVE_OK', flush=True); time.sleep(30)"],
+        tokens={"fore_rsi_group": "workgroup-9", "fore_rsi_state": "running"},
+        dormant=False,
+    )
+    if (
+        live_pane["pane_id"] != dormant_pane["pane_id"]
+        or live_pane["terminal_id"] != dormant_pane["terminal_id"]
+    ):
+        raise AssertionError(
+            f"Expected in-place dormant->live activation to preserve IDs: {dormant_pane} vs {live_pane}"
+        )
+
+    # Suspend back to zero-PTY dormant mode in place while preserving `pane_id` and `terminal_id`.
+    suspended_pane = await ensure_terminal_pane(
+        session_name,
+        key=dormant_key,
+        working_directory=tmp_root,
+        workspace_id=workspace_id,
+        label="workgroup-9/explorer-9",
+        tokens={"fore_rsi_group": "workgroup-9", "fore_rsi_state": "sleeping"},
+        dormant=True,
+        dormant_text="\x1b[1;36mworkgroup-9/explorer-9\x1b[0m\n\nUpdated dormant summary\n",
+    )
+    if (
+        suspended_pane["pane_id"] != dormant_pane["pane_id"]
+        or suspended_pane["terminal_id"] != dormant_pane["terminal_id"]
+    ):
+        raise AssertionError("Expected live->dormant suspension to preserve pane and terminal IDs.")
+    if os.name != "nt":
+        snap_res = await call_terminal_rpc(session_name, "session.snapshot")
+        if snap_res is None or snap_res.get("snapshot", {}).get("attached_clients", 0) != 0:
+            raise AssertionError(f"Expected `attached_clients=0` in headless test: {snap_res}")
+    await run_terminal(
+        ["pane", "remove", "--key", dormant_key, "--terminal-id", suspended_pane["terminal_id"]],
+        session_name,
+        capture_output=True,
+    )
+
+    # Verify turn-permit retention across active turns, in-place `suspend_if_idle`, viewer-detach
+    # eviction, and monotonic usage + storage cleanup across `reset_conversation()`.
+    from fore_rsi.agent_runtimes.claude_code.runtime import ClaudeCodeAgentRuntime
+    from fore_rsi.agent_runtimes.pane_activation import get_pane_activation_manager
+    from fore_rsi.agent_runtimes.pi.runtime import PiAgentRuntime
+    from fore_rsi.agent_runtimes.tool_mcp import ToolMcpHost
+    from fore_rsi.agent_runtimes.usage import collect_session_usage
+    from fore_rsi.config import AgentConfig
+    from fore_rsi.utils.terminal import terminal_command
+
+    rt_session_dir = tmp_root / session_name
+    mcp_host = ToolMcpHost()
+    async with mcp_host.serve():
+        pi_rt = PiAgentRuntime(
+            AgentConfig(harness="pi", model="openai/gpt-5.4"),
+            rt_session_dir,
+            workgroup_name="workgroup-8",
+            agent_name="explorer-8",
+            tool_mcp_host=mcp_host,
+        )
+        claude_rt = ClaudeCodeAgentRuntime(
+            AgentConfig(harness="claude", model="claude-sonnet-4-6"),
+            rt_session_dir,
+            workgroup_name="workgroup-8",
+            agent_name="checker-8",
+            tool_mcp_host=mcp_host,
+        )
+        try:
+            await pi_rt.start(workspace_id, initial_state="sleeping", is_entry=False, system_prompt="Role")
+            if not pi_rt.dormant or pi_rt.pane_id is None or pi_rt.terminal_id is None:
+                raise AssertionError("Expected non-entry `PiAgentRuntime.start` to mount zero-PTY dormant pane.")
+            initial_pane_id, initial_terminal_id = pi_rt.pane_id, pi_rt.terminal_id
+
+            manager = get_pane_activation_manager(session_name)
+            live_sub_pane = await ensure_terminal_pane(
+                session_name,
+                key=pi_rt.pane_key,
+                working_directory=tmp_root,
+                workspace_id=workspace_id,
+                label="workgroup-8/explorer-8",
+                command=[sys.executable, "-c", "import time; time.sleep(30)"],
+                tokens={"fore_rsi_group": "workgroup-8", "fore_rsi_state": "running"},
+                dormant=False,
+            )
+            pi_rt.dormant = False
+            pi_rt.pane_id, pi_rt.terminal_id = live_sub_pane["pane_id"], live_sub_pane["terminal_id"]
+            await pi_rt.ensure_turn_ready()
+            if pi_rt not in manager.turn_permit_holders or len(manager.turn_permit_holders) != 1:
+                raise AssertionError("Expected `ensure_turn_ready` to retain turn-process permit until settle.")
+
+            if os.name != "nt":
+                import select
+
+                from ptyprocess import PtyProcessUnicode as PtyProcess
+
+                from fore_rsi.agent_runtimes.antigravity.native_fork import (
+                    close_fork_pty,
+                )
+                from fore_rsi.ui.tui.tui_runner import sanitized_terminal_env
+
+                client_pty = PtyProcess.spawn(
+                    terminal_command(["client", "--fore-rsi"], session_name),
+                    env={**sanitized_terminal_env(), "TERM": "xterm-256color"},
+                    dimensions=(30, 100),
+                )
+                try:
+                    attach_deadline = time.monotonic() + 5.0
+                    while time.monotonic() < attach_deadline:
+                        with suppress(OSError, EOFError):
+                            while client_pty.isalive():
+                                rlist, _, _ = select.select([client_pty.fileno()], [], [], 0)
+                                if not rlist:
+                                    break
+                                client_pty.read(65536)
+                        snap = await call_terminal_rpc(session_name, "session.snapshot")
+                        if snap and snap.get("snapshot", {}).get("attached_clients", 0) >= 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    await manager.refresh_snapshot_views()
+                    if manager.attached_clients < 1:
+                        raise AssertionError("Expected `attached_clients >= 1` while terminal client is attached.")
+                finally:
+                    close_fork_pty(client_pty)
+                detach_deadline = time.monotonic() + 5.0
+                while manager.attached_clients != 0 and time.monotonic() < detach_deadline:
+                    await asyncio.sleep(0.05)
+                if manager.attached_clients != 0:
+                    raise AssertionError("Expected viewer detach to notify `PaneActivationManager` (`attached_clients=0`).")
+
+            await pi_rt.publish_agent_state_to_pane("sleeping")
+            suspend_deadline = time.monotonic() + 5.0
+            while not pi_rt.dormant and time.monotonic() < suspend_deadline:
+                await asyncio.sleep(0.05)
+            if (
+                not pi_rt.dormant
+                or pi_rt.pane_id != initial_pane_id
+                or pi_rt.terminal_id != initial_terminal_id
+                or pi_rt in manager.turn_permit_holders
+                or manager.runtimes_by_pane.get(initial_pane_id) is not pi_rt
+            ):
+                raise AssertionError(
+                    "Expected post-turn `suspend_if_idle` to preserve `pane_id`/`terminal_id` and release permit."
+                )
+
+            # Verify `reset_conversation()` preserves monotonic usage and cleans archived Claude symlinks.
+            pi_rt.record_file.write_text(
+                json.dumps({"type": "session", "id": "pi-old-id"}) + "\n"
+                + json.dumps({
+                    "id": "e1",
+                    "message": {
+                        "role": "assistant",
+                        "model": "gpt-5.4",
+                        "provider": "openai",
+                        "usage": {"input": 1000, "output": 200, "cacheRead": 0, "cacheWrite": 0},
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            if not await pi_rt.reset_conversation():
+                raise AssertionError("Expected `PiAgentRuntime.reset_conversation` to archive `session.jsonl`.")
+            pi_rt.record_file.write_text(
+                json.dumps({"type": "session", "id": "pi-new-id"}) + "\n"
+                + json.dumps({
+                    "id": "e2",
+                    "message": {
+                        "role": "assistant",
+                        "model": "gpt-5.4",
+                        "provider": "openai",
+                        "usage": {"input": 400, "output": 100, "cacheRead": 0, "cacheWrite": 0},
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            await claude_rt.start(workspace_id, initial_state="sleeping", is_entry=False, system_prompt="Checker")
+            old_claude_id = claude_rt.native_session_id()
+            assert old_claude_id is not None
+            old_session_json = json.loads(claude_rt.get_agent_file_path(".session").read_text(encoding="utf-8"))
+            old_owned_jsonl = (
+                claude_rt.harness_directory
+                / "projects"
+                / "agents"
+                / claude_rt.get_agent_file_path("").name
+                / f"{old_claude_id}.jsonl"
+            )
+            old_owned_jsonl.parent.mkdir(parents=True, exist_ok=True)
+            old_owned_jsonl.write_text(
+                json.dumps({
+                    "message": {
+                        "id": "cm1",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "usage": {"input_tokens": 800, "output_tokens": 150},
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            ext_link_dir = tmp_root / "claude-ext-links"
+            ext_link_dir.mkdir(parents=True, exist_ok=True)
+            ext_link = ext_link_dir / f"{old_claude_id}.jsonl"
+            if os.name != "nt":
+                ext_link.symlink_to(old_owned_jsonl)
+                old_session_json["transcript_link"] = str(ext_link)
+                claude_rt.get_agent_file_path(".session").write_text(
+                    json.dumps(old_session_json), encoding="utf-8"
+                )
+            if not await claude_rt.reset_conversation():
+                raise AssertionError("Expected `ClaudeCodeAgentRuntime.reset_conversation` to archive `.session`.")
+            new_claude_id = claude_rt.native_session_id()
+            if not new_claude_id or new_claude_id == old_claude_id:
+                raise AssertionError("Expected fresh Claude UUID after `reset_conversation()`.")
+
+            summary = collect_session_usage(rt_session_dir)
+            by_member = {(m.workgroup, m.agent): m.usage.total_tokens for m in summary.members}
+            if by_member.get(("workgroup-8", "explorer-8")) != 1700 or by_member.get(("workgroup-8", "checker-8")) != 950:
+                raise AssertionError(f"Expected monotonic usage across archived conversations, got: {by_member}")
+            await ClaudeCodeAgentRuntime.remove_workflow_storage(rt_session_dir)
+            if os.name != "nt" and ext_link.is_symlink():
+                raise AssertionError("Expected `ClaudeCodeAgentRuntime.remove_workflow_storage` to unlink archived symlink.")
+        finally:
+            await pi_rt.close(fast=True)
+            await claude_rt.close(fast=True)
+            shutil.rmtree(pi_rt.session_directory, ignore_errors=True)
+            for cleanup_path in (
+                pi_rt.get_agent_file_path(".instructions.md"),
+                claude_rt.get_agent_file_path(".session"),
+                claude_rt.get_agent_file_path(".history-sessions"),
+                claude_rt.get_agent_file_path(".instructions.md"),
+                claude_rt.harness_directory / "projects" / "agents" / claude_rt.get_agent_file_path("").name,
+            ):
+                if cleanup_path.is_dir():
+                    shutil.rmtree(cleanup_path, ignore_errors=True)
+                else:
+                    cleanup_path.unlink(missing_ok=True)
 
 
 def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
@@ -1550,7 +1823,49 @@ async def verify_submit_and_failure_reporting() -> None:
         wf.exploration_pool.update(exp_cand_id, status="experimenting")
         wf.experiments.assigned_experiments[exp_cand_id] = budget_exp
         wf.experiments.experiment_leases[exp_cand_id] = ("gpu0",)
-        wf.experiments.track_member_experiment(
+        active_sibs = wf.exploration_pool.active_items_summary(exclude_id=cand_id)
+        active_sib_ids = {str(entry["id"]) for entry in active_sibs}
+        if (
+            exp_cand_id not in active_sib_ids
+            or queued_cand_id not in active_sib_ids
+            or cand_id in active_sib_ids
+            or rejected_cand_id in active_sib_ids
+        ):
+            raise AssertionError(f"Unexpected `active_items_summary`: {active_sibs!r}")
+        cur_sub = wf.task.current_task.task_submission
+        wf.task.publish_task(
+            cur_sub.model_copy(
+                update={
+                    "constraints": cur_sub.constraints.model_copy(
+                        update={"time_budget": 300.0, "cost_budget": 10.0}
+                    )
+                }
+            )
+        )
+        b_status = wf.task.budget_status()
+        if b_status is None or b_status.get("remaining_seconds") != 300 or b_status.get("cost_budget_usd") != 10.0:
+            raise AssertionError(f"Unexpected `Task.budget_status()`: {b_status!r}")
+        rendered_sel = wf.render_role_prompt(
+            "explorer/select_direction.j2",
+            {
+                "task_file": wf.task.current_revision_file,
+                "workspaces_directory": wf.workspaces_directory,
+                "record_draft_path": wf.session_directory / "draft.md",
+                "tool": "submit_exploration_item",
+                "comparison_catalog": [],
+                "feedback": None,
+                "workgroup_name": "workgroup-1",
+                "selecting_peers": ["workgroup-2", "workgroup-3"],
+                "active_items": active_sibs,
+            },
+        )
+        if (
+            "Session budget status:" not in rendered_sel
+            or "Active sibling branches" not in rendered_sel
+            or "Concurrent direction selection:" not in rendered_sel
+        ):
+            raise AssertionError(f"`select_direction.j2` missing budget/sibling context:\n{rendered_sel}")
+        tracked_res = wf.experiments.track_member_experiment(
             budget_exp,
             exp_cand_id,
             "running",
@@ -1558,6 +1873,8 @@ async def verify_submit_and_failure_reporting() -> None:
             experiment_commands=["bash run.sh"],
             estimated_seconds=600,
         )
+        if "budget_warning" not in tracked_res:
+            raise AssertionError(f"Expected `budget_warning` when `estimated_seconds > remaining_seconds`: {tracked_res!r}")
         budget_stop_obj = TaskStop("budget", "Task cost budget exhausted ($5.10 / $5.00).", 1)
         wf.task.record_stop(budget_stop_obj)
         if not wf.is_resumable_shutdown:
@@ -2221,9 +2538,11 @@ def verify_builtin_workflows_and_prompts() -> None:
                     )
 
 
-def verify_scalable_pool_usage_and_reporting() -> None:
+async def verify_scalable_pool_usage_and_reporting() -> None:
     """Verify SQLite WAL + RAM cache coherence, multi-transcript usage, chart caching, and frontier briefs."""
     from fore_rsi.agent_runtimes.usage import (
+        CODEX_SEED_CACHE,
+        MEMBER_USAGE_CACHE,
         SUPPORTS_ARCHIVED_MEMBER_USAGE,
         collect_session_usage,
         collect_single_member_usage,
@@ -2234,12 +2553,13 @@ def verify_scalable_pool_usage_and_reporting() -> None:
         CHART_PNG_CACHE,
         render_progress_charts,
     )
-    from fore_rsi.reporting.task_report import write_frontier_brief
+    from fore_rsi.reporting.task_report import write_frontier_brief, write_task_report
     from fore_rsi.utils.paths import write_private_text
     from fore_rsi.workflow_runtimes import (
         ExperimentMetricResult,
         ExplorationItem,
         ExplorationPool,
+        query_explorations,
     )
 
     if not SUPPORTS_ARCHIVED_MEMBER_USAGE:
@@ -2307,19 +2627,38 @@ def verify_scalable_pool_usage_and_reporting() -> None:
         total_kv, kv_page = pool_a.query_items(
             statuses=["retired"], parent_id="0", query="kv paging", limit=3, offset=1
         )
-        if len(pool_a.list()) != 18 or total_kv != 8 or len(kv_page) != 3:
+        tool_page = await query_explorations(
+            statuses=["retired"],
+            parent_id="#0",
+            query="kv paging",
+            limit=3,
+            offset=1,
+            exploration_pool=pool_a,
+        )
+        if (
+            len(pool_a.list()) != 18
+            or total_kv != 8
+            or len(kv_page) != 3
+            or tool_page.get("total") != 8
+            or len(tool_page.get("items", ())) != 3  # type: ignore[arg-type]
+        ):
             raise AssertionError(
-                f"Expected coherent WAL snapshot & query_items pagination, got total={total_kv}, page={len(kv_page)}"
+                f"Expected coherent WAL snapshot & query_explorations pagination, got total={total_kv}, tool={tool_page!r}"
             )
 
-        brief = write_frontier_brief(pool_a, "Maximize c16 throughput.")
+        write_task_report(pool_a, "Maximize c16 throughput.")
+        brief = sess / "explorations" / "frontier_brief.md"
         brief_text = brief.read_text(encoding="utf-8")
+        zh_brief = write_frontier_brief(pool_a, "最大化 c16 吞吐率").read_text(encoding="utf-8")
         if (
-            brief != sess / "shared" / "frontier_brief.md"
+            not brief.is_file()
+            or (sess / "shared").exists()
             or "`#2` Node 2" not in brief_text
+            or "query_explorations" not in brief_text
             or "older settled nodes omitted" not in brief_text
+            or "# 会话前沿简报" not in zh_brief
         ):
-            raise AssertionError(f"Unexpected `frontier_brief.md` content:\n{brief_text}")
+            raise AssertionError(f"Unexpected `explorations/frontier_brief.md` content:\n{brief_text}\n---\n{zh_brief}")
 
         # Verify chart PNG LRU cache hits without corrupting dimensions.
         items = pool_a.list()
@@ -2398,16 +2737,176 @@ def verify_scalable_pool_usage_and_reporting() -> None:
         claude_single = collect_single_member_usage(
             sess, workgroup="checkers", agent="checker-2", harness="claude"
         )
-        full_usage = collect_session_usage(sess)
+        # Verify Codex snapshot seed caching + O(1) member-scoped Antigravity turn accounting.
+        codex_dir = harnesses / "codex"
+        from fore_rsi.agent_runtimes.codex.threads import CodexThread
+
+        snap_tid = "00000000-0000-0000-0000-000000000901"
+        mem_tid = "00000000-0000-0000-0000-000000000902"
+        codex_home = sess / "codex_home"
+        codex_day = codex_home / "sessions" / "2026" / "12" / "04"
+        codex_snap_rollout = codex_day / f"rollout-2026-12-04T00-00-01-{snap_tid}.jsonl"
+        write_private_text(
+            codex_snap_rollout,
+            json.dumps(
+                {
+                    "timestamp": "2026-12-04T00:00:01Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {
+                                "input_tokens": 400,
+                                "cached_input_tokens": 0,
+                                "cache_write_input_tokens": 0,
+                                "output_tokens": 100,
+                                "total_tokens": 500,
+                            }
+                        },
+                    },
+                }
+            )
+            + "\n",
+        )
+        codex_member_rollout = codex_day / f"rollout-2026-12-04T00-00-02-{mem_tid}.jsonl"
+        write_private_text(
+            codex_member_rollout,
+            codex_snap_rollout.read_text(encoding="utf-8")
+            + json.dumps({"type": "turn_context", "payload": {"model": "gpt-5.4"}})
+            + "\n"
+            + json.dumps(
+                {
+                    "timestamp": "2026-12-04T00:00:02Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {
+                                "input_tokens": 1400,
+                                "cached_input_tokens": 0,
+                                "cache_write_input_tokens": 0,
+                                "output_tokens": 300,
+                                "total_tokens": 1700,
+                            }
+                        },
+                    },
+                }
+            )
+            + "\n",
+        )
+        codex_stem = encode_member_stem("workgroup-1", "explorer-1")
+        CodexThread(snap_tid, codex_snap_rollout, codex_home, codex_home, None).register(
+            sess, codex_dir / "snapshot-seed.id"
+        )
+        CodexThread(mem_tid, codex_member_rollout, codex_home, codex_home, None).register(
+            sess, codex_dir / f"{codex_stem}.id"
+        )
+        codex_single = collect_single_member_usage(
+            sess, workgroup="workgroup-1", agent="explorer-1", harness="codex"
+        )
+        agy_dir = harnesses / "agy"
+        agy_cid_1 = "00000000-0000-0000-0000-000000000911"
+        agy_cid_2 = "00000000-0000-0000-0000-000000000912"
+        agy_tp_1 = (
+            Path.home()
+            / ".gemini"
+            / "antigravity-cli"
+            / "brain"
+            / agy_cid_1
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        agy_tp_2 = (
+            Path.home()
+            / ".gemini"
+            / "antigravity-cli"
+            / "brain"
+            / agy_cid_2
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        try:
+            write_private_text(
+                agy_tp_1,
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "step_index": 1,
+                        "created_at": "2026-12-04T00:00:01Z",
+                        "model": "gemini-4-neon",
+                        "input_tokens": 800,
+                        "output_tokens": 200,
+                    }
+                )
+                + "\n",
+            )
+            write_private_text(
+                agy_tp_2,
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "step_index": 1,
+                        "created_at": "2026-12-04T00:00:02Z",
+                        "model": "gemini-4-neon",
+                        "input_tokens": 900,
+                        "output_tokens": 100,
+                    }
+                )
+                + "\n",
+            )
+            write_private_text(agy_dir / f"{encode_member_stem('workgroup-2', 'explorer-2')}.id", agy_cid_1 + "\n")
+            write_private_text(agy_dir / f"{encode_member_stem('workgroup-3', 'explorer-3')}.id", agy_cid_2 + "\n")
+            agy_single_1 = collect_single_member_usage(
+                sess, workgroup="workgroup-2", agent="explorer-2", harness="agy"
+            )
+            # Mutating sibling `explorer-3` must not invalidate `explorer-2`'s `MEMBER_USAGE_CACHE` entry.
+            write_private_text(
+                agy_tp_2,
+                agy_tp_2.read_text(encoding="utf-8")
+                + json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "step_index": 2,
+                        "created_at": "2026-12-04T00:00:03Z",
+                        "model": "gemini-4-neon",
+                        "input_tokens": 400,
+                        "output_tokens": 100,
+                    }
+                )
+                + "\n",
+            )
+            agy_single_1_cached = collect_single_member_usage(
+                sess, workgroup="workgroup-2", agent="explorer-2", harness="agy"
+            )
+            agy_single_2 = collect_single_member_usage(
+                sess, workgroup="workgroup-3", agent="explorer-3", harness="agy"
+            )
+            full_usage = collect_session_usage(sess)
+        finally:
+            shutil.rmtree(agy_tp_1.parents[2], ignore_errors=True)
+            shutil.rmtree(agy_tp_2.parents[2], ignore_errors=True)
         if (
             pi_single is None
             or pi_single.usage.total_tokens != (2500 + 3700)
             or claude_single is None
             or claude_single.usage.total_tokens != (1600 + 2600)
-            or full_usage.total.total_tokens != (6200 + 4200)
+            or codex_single is None
+            or codex_single.usage.total_tokens != 1200
+            or not CODEX_SEED_CACHE
+            or agy_single_1 is None
+            or agy_single_1.usage.total_tokens != 1000
+            or agy_single_1_cached is not agy_single_1
+            or not MEMBER_USAGE_CACHE
+            or agy_single_2 is None
+            or agy_single_2.usage.total_tokens != 1500
+            or full_usage.total.total_tokens != (6200 + 4200 + 1200 + 1000 + 1500)
         ):
             raise AssertionError(
-                f"Expected multi-transcript monotonic usage across resets, got pi={pi_single}, claude={claude_single}, total={full_usage.total}"
+                "Expected O(1) multi-transcript monotonic usage across all harnesses, got "
+                f"pi={pi_single}, claude={claude_single}, codex={codex_single}, "
+                f"agy1={agy_single_1}, agy2={agy_single_2}, total={full_usage.total}"
             )
 
 
@@ -3055,7 +3554,6 @@ def build_e2e_workflow_class() -> type:
             prior_states_text = states_path.read_text(encoding="utf-8")
             self.publish_agent_states()
             saved_states = json.loads(states_path.read_text(encoding="utf-8"))["members"]
-            write_private_text(states_path, prior_states_text)
             state_ids = {
                 f"{row['workgroup']}/{row['agent']}": (row.get("harness"), row.get("native_session_id"))
                 for row in saved_states
@@ -3070,8 +3568,34 @@ def build_e2e_workflow_class() -> type:
 
             mcp_server = e2e_agent.agent_runtime.tool_mcp
             address_file = self.runtime_directory / "e2e-agent.mcp-url"
-            await self.tool_mcp_host.publish(mcp_server, address_file=address_file)
+            mcp_url = await self.tool_mcp_host.publish(mcp_server, address_file=address_file)
             try:
+                import httpx2
+
+                try:
+                    async with httpx2.AsyncClient(trust_env=False) as http_client:
+                        response = await http_client.post(
+                            mcp_url.removesuffix("/mcp") + "/status",
+                            json={
+                                "conversation_id": agy_uuid,
+                                "agent_state": "idle",
+                                "model": "gemini-4-argon",
+                                "effort": "medium",
+                            },
+                        )
+                        response.raise_for_status()
+                    models = {
+                        row["agent"]: (row["model"], row["effort"])
+                        for row in json.loads(states_path.read_text(encoding="utf-8"))["members"]
+                    }
+                    if (
+                        models["explorer-1"] != ("gemini-4-argon", "medium")
+                        or models["checker-1"] != ("claude-opus-4-6", None)
+                        or e2e_agent.agent_runtime.agent_config.model != "gemini-3.1-pro"
+                    ):
+                        raise AssertionError(f"Native model selection changed the wrong member or allocation: {models}")
+                finally:
+                    write_private_text(states_path, prior_states_text)
                 stdio_script = terminal_executable().parent / "tool_stdio.py"
                 params = StdioServerParameters(
                     command=sys.executable,
@@ -4072,6 +4596,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
     from fore_rsi.ui.tui.work_progress.agent_team_graph import AgentTeamGraph
     from fore_rsi.ui.tui.work_progress.app import WorkProgressApp
     from fore_rsi.ui.tui.work_progress.exploration_graph import ExplorationGraph
+    from fore_rsi.utils.paths import write_private_text
 
     top_level_names = {entry.name for entry in session_dir.iterdir()}
     expected_top_level = {
@@ -4090,6 +4615,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         )
 
     report_md = (session_dir / "report.md").read_text(encoding="utf-8")
+    frontier_brief = session_dir / "explorations" / "frontier_brief.md"
     assets_dir = session_dir / "report_assets"
     usage_json = session_dir / "runtime" / "usage.json"
     png_files = sorted(assets_dir.glob("*.png"))
@@ -4097,6 +4623,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
     search_pngs = [p for p in png_files if p.name.endswith("-search.png")]
     if (
         "+25%" not in report_md
+        or not frontier_brief.is_file()
+        or "`#1` Fused QKV Rope" not in frontier_brief.read_text(encoding="utf-8")
         or "+40%" not in report_md
         or "| Node | Parents | Exploration |" not in report_md
         or "| #1, #2 |" not in report_md
@@ -4405,6 +4933,21 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "Finished" in team_canvas_text
         ):
             raise AssertionError(f"Expected 3-zone `Agent team` tab without `Finished` or divider jump, got:\n{team_canvas_text}")
+        prior_states_text = app.agent_states_path.read_text(encoding="utf-8")
+        states = json.loads(prior_states_text)
+        explorer = next(row for row in states["members"] if row["agent"] == "explorer-1")
+        explorer.update(model="gpt-5.4-mini", effort="low")
+        try:
+            write_private_text(app.agent_states_path, json.dumps(states))
+            await app.refresh_items()
+            async with app.refresh_lock:
+                team_canvas_text = str(app.team_graph.canvas_surface.render())
+            if "gpt-5.4-mini · low" not in team_canvas_text or "gemini-4-neon · xhigh" not in team_canvas_text:
+                raise AssertionError(f"Agent team did not refresh the Explorer's model:\n{team_canvas_text}")
+        finally:
+            write_private_text(app.agent_states_path, prior_states_text)
+        await app.refresh_items()
+        await pilot.pause()
         from fore_rsi.ui.tui.work_progress.agent_team_graph import (
             AgentMemberSnapshot,
             AgentTeamSnapshot,

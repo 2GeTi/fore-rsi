@@ -17,6 +17,8 @@ from typing import NotRequired, Self, TypedDict
 from uuid import uuid4
 
 import httpx2
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import Response
 
 from fore_rsi.agent_runtimes.authentication import (
     CANCELLED_SIGN_IN,
@@ -81,6 +83,7 @@ class PiAgentRuntime(AgentRuntime):
         self.ipc_endpoint: IpcEndpoint | None = None
         self.pending_settled_seq: int | None = None
         self.session_id: str | None = None
+        self.tool_mcp.custom_route("/model", methods=["POST"])(self.on_model_event)
         self.session_directory = self.get_agent_file_path("").resolve()
         self.binding_file = self.session_directory / "fork.json"
         self.branch: dict[str, str] | None = (
@@ -300,6 +303,53 @@ class PiAgentRuntime(AgentRuntime):
             launch_arguments.extend(["--append-system-prompt", str(instructions)])
         return [*launcher, str(executable), *self.tool_mcp_args(), *launch_arguments]
 
+    def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
+        """Persist `.instructions.md` and member session directory before mounting a dormant pane."""
+        self.harness_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.session_directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if system_prompt is not None:
+            write_private_text(self.get_agent_file_path(".instructions.md"), system_prompt)
+
+    async def reset_conversation(self) -> bool:
+        """Archive the active Pi `session.jsonl` so the next turn opens a clean conversation."""
+        async with self.lifecycle, self.message_lock:
+            if not self.dormant:
+                await self.suspend_to_dormant_pane()
+            archived = False
+            candidates = [self.session_directory / "session.jsonl"]
+            if self.binding_file.is_file():
+                try:
+                    fork_meta = json.loads(self.binding_file.read_text(encoding="utf-8"))
+                    if isinstance(fork_meta, dict):
+                        if isinstance(raw_seed := fork_meta.get("seed"), str) and raw_seed.strip():
+                            seeds_file = self.session_directory / "archived-seeds.txt"
+                            existing = (
+                                {
+                                    line.strip()
+                                    for line in seeds_file.read_text(encoding="utf-8").splitlines()
+                                    if line.strip()
+                                }
+                                if seeds_file.is_file()
+                                else set()
+                            )
+                            existing.add(raw_seed.strip())
+                            write_private_text(seeds_file, "\n".join(sorted(existing)) + "\n")
+                        if isinstance(rel := fork_meta.get("record_file"), str) and rel:
+                            candidates.append(self.session_directory / rel)
+                except (OSError, ValueError):
+                    pass
+                self.binding_file.unlink(missing_ok=True)
+            self.branch = None
+            self.session_id = None
+            for record in candidates:
+                if record.is_file():
+                    archive_path = self.session_directory / f"archive-{uuid4().hex}.jsonl"
+                    record.replace(archive_path)
+                    archived = True
+            if self.workspace_id is not None:
+                await self.suspend_to_dormant_pane()
+            return archived
+
     def refresh_agent_config(self) -> None:
         """Rewrite `.instructions.md` when `max_subagents` changes on a live/parked Pi member."""
         instructions = self.get_agent_file_path(".instructions.md")
@@ -353,7 +403,10 @@ class PiAgentRuntime(AgentRuntime):
         """
         if mode not in {"queue", "steer"}:
             raise ValueError(f"Unsupported Pi message delivery mode: {mode!r}")
+        if self.dormant and mode == "steer":
+            raise RuntimeError("Pi member has no active workflow turn to steer.")
         if mode == "queue":
+            await self.ensure_turn_ready()
             self.last_prompt_accepted = False
         async with self.message_lock:
             if mode == "steer" and self.pending_settled_seq is None:
@@ -427,6 +480,17 @@ class PiAgentRuntime(AgentRuntime):
         """Return whether this Pi member already materialized `session.jsonl` or `fork.json`."""
         directory = cls.member_file_path(workflow_directory, workgroup_name, agent_name)
         return (directory / "fork.json").is_file() or (directory / "session.jsonl").is_file()
+
+    async def on_model_event(self, request: Request) -> Response:
+        """Accept a model selection from this member's Pi extension over its private endpoint."""
+        try:
+            selection = await request.json()
+        except (ClientDisconnect, ValueError):
+            return Response(status_code=400)
+        if not isinstance(selection, dict):
+            return Response(status_code=400)
+        self.record_model_selection(selection.get("model"), selection.get("effort"))
+        return Response(status_code=204)
 
     async def is_healthy(self) -> bool:
         """Return whether both the Pi pane and its private `ipc.ts` `/state` listener are live."""
