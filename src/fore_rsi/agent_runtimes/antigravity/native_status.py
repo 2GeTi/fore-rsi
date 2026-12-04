@@ -20,6 +20,23 @@ ID_FILE_ENV = "FORE_RSI_AGY_ID_FILE"
 STATUS_FILE_ENV = "FORE_RSI_AGY_STATUS_FILE"
 MCP_ADDRESS_FILE_ENV = "FORE_RSI_MCP_ADDRESS_FILE"
 USER_STATUSLINE_ENV = "FORE_RSI_AGY_USER_STATUSLINE"
+RUNNER_DIR_ENV = "FORE_RSI_AGY_RUNNER_DIR"
+WINDOWS_RUNNER_NAME = "run_agy_python.cmd"
+
+__all__ = [
+    "FORK_FOOTER_ENV",
+    "ID_FILE_ENV",
+    "MCP_ADDRESS_FILE_ENV",
+    "RUNNER_DIR_ENV",
+    "STATUS_FILE_ENV",
+    "USER_STATUSLINE_ENV",
+    "agy_python_command",
+    "report_status",
+    "stage_agy_script",
+    "stage_windows_runner",
+    "status_line_environment",
+    "status_line_settings",
+]
 
 
 def status_line_settings(*, stack_with_default: bool = False) -> dict[str, object]:
@@ -29,30 +46,29 @@ def status_line_settings(*, stack_with_default: bool = False) -> dict[str, objec
     and script paths from environment variables rather than interpolating raw paths into the shell
     string so directories with spaces or shell metacharacters stay safe.
     """
-    command = (
-        '@"%FORE_RSI_AGY_PYTHON%" -I -S "%FORE_RSI_AGY_STATUSLINE%"'
-        if os.name == "nt"
-        else 'exec "$FORE_RSI_AGY_PYTHON" -I -S "$FORE_RSI_AGY_STATUSLINE"'
-    )
     return {
         "statusLine": {
             "type": "command",
-            "command": command,
+            "command": agy_python_command("FORE_RSI_AGY_STATUSLINE"),
             "enabled": True,
             "stack_with_default": stack_with_default,
         }
     }
 
 
-def stage_agy_script(filename: str) -> Path:
-    """Copy stdlib helper `filename` into `user_state_dir()/runtime-assets/antigravity/`."""
-    source = Path(__file__).resolve().with_name(filename)
-    try:
-        from fore_rsi.utils.paths import stage_runtime_asset
+def agy_python_command(script_env_var: str) -> str:
+    """Return a shell command invoking `FORE_RSI_AGY_PYTHON` on the path in `script_env_var`.
 
-        return stage_runtime_asset(source, "antigravity")
-    except ImportError:
-        return source
+    Called by `status_line_settings()` and `AntigravityAgentRuntime.prepare_member_customizations()`.
+    On Windows, `agy` dispatches hook and status-line commands through Go's
+    `exec.Command("cmd", "/c", command)`, which escapes embedded double quotes into `\\"` that
+    `cmd.exe` rejects. Resolving `@run_agy_python.cmd` from `PATH` (prepended by `agy_launch.py`
+    via `FORE_RSI_AGY_RUNNER_DIR`) keeps the command string completely quote-free while preserving
+    spaces, parentheses, and special characters in user profile and interpreter paths.
+    """
+    if os.name == "nt":
+        return f"@{WINDOWS_RUNNER_NAME} {script_env_var}"
+    return f'exec "$FORE_RSI_AGY_PYTHON" -I -S "${script_env_var}"'
 
 
 def status_line_environment(
@@ -63,11 +79,15 @@ def status_line_environment(
     user_statusline: str | None = None,
 ) -> dict[str, str]:
     """Return environment variables binding `status_line_settings()` to member files and routes."""
+    staged_statusline = stage_agy_script("native_status.py")
     environment = {
         "FORE_RSI_AGY_PYTHON": sys.executable,
-        "FORE_RSI_AGY_STATUSLINE": str(stage_agy_script("native_status.py")),
+        "FORE_RSI_AGY_STATUSLINE": str(staged_statusline),
         STATUS_FILE_ENV: str(path.resolve()),
     }
+    if os.name == "nt":
+        runner_path = stage_windows_runner(staged_statusline.parent)
+        environment[RUNNER_DIR_ENV] = str(runner_path.parent)
     if id_file is not None:
         environment[ID_FILE_ENV] = str(id_file.resolve())
     if mcp_address_file is not None:
@@ -162,6 +182,48 @@ def report_status() -> None:
                 sys.stdout.buffer.flush()
         except (OSError, subprocess.SubprocessError):
             pass
+
+
+def stage_agy_script(filename: str) -> Path:
+    """Copy stdlib helper `filename` into `user_state_dir()/runtime-assets/antigravity/`."""
+    source = Path(__file__).resolve().with_name(filename)
+    try:
+        from fore_rsi.utils.paths import stage_runtime_asset
+
+        return stage_runtime_asset(source, "antigravity")
+    except ImportError:
+        return source
+
+
+def stage_windows_runner(directory: Path) -> Path:
+    """Atomically ensure the Windows batch launcher `run_agy_python.cmd` exists in `directory`."""
+    runner_path = directory / WINDOWS_RUNNER_NAME
+    content = (
+        "@echo off\r\n"
+        '"%FORE_RSI_AGY_PYTHON%" -I -S -c '
+        '"import os, runpy, sys; script = os.environ[sys.argv[1]]; '
+        "sys.argv = [script]; runpy.run_path(script, run_name='__main__')\" %~1\r\n"
+    ).encode("ascii")
+    try:
+        if runner_path.is_file() and runner_path.read_bytes() == content:
+            return runner_path
+    except OSError:
+        pass
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            dir=directory, mode="wb", delete_on_close=False
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(content)
+            temporary.close()
+            with suppress(PermissionError):
+                os.replace(temporary_path, runner_path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+    return runner_path
 
 
 STATUS_HEARTBEAT_INTERVAL_SECONDS = 1.5

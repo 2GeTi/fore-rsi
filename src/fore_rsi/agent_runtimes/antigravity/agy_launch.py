@@ -19,7 +19,8 @@ def main() -> None:
 
     Launch flow:
         read `<member>.id` (if valid UUID) --> build `agy` argv
-            +-- Windows (`nt`)    --> ignore `SIGINT` & `subprocess.call(argv)`
+            +-- Windows (`nt`)    --> prepend `FORE_RSI_AGY_RUNNER_DIR` to `PATH`, ignore `SIGINT`,
+            |                         & `subprocess.call(argv)`
             +-- macOS (`darwin`)  --> enable `CLOCAL` on PTY slave & `run_without_controlling_tty`
             |                         (`setsid` without `TIOCSCTTY` so neither `open("/dev/tty")`
             |                         nor `open(ttyname(0))` blocks in XNU `ttyopen` while
@@ -30,6 +31,15 @@ def main() -> None:
     conversation_args = read_conversation_args(Path(id_path_arg)) if id_path_arg else []
     argv = [executable, *conversation_args, *options]
     if os.name == "nt":
+        runner_dir = os.environ.get("FORE_RSI_AGY_RUNNER_DIR") or str(Path(__file__).resolve().parent)
+        current_path = os.environ.get("PATH", "")
+        existing_entries = {
+            os.path.normcase(entry) for entry in current_path.split(os.pathsep) if entry
+        }
+        if os.path.normcase(runner_dir) not in existing_entries:
+            os.environ["PATH"] = (
+                f"{runner_dir}{os.pathsep}{current_path}" if current_path else runner_dir
+            )
         signal.signal(signal.SIGINT, lambda *_: None)
         sys.exit(subprocess.call(argv))
     if sys.platform == "darwin":

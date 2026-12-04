@@ -48,6 +48,7 @@ from fore_rsi.utils.terminal import run_terminal
 from .acp import check_auth_method, extract_user_request, format_tool_label
 from .native_fork import fork_conversation
 from .native_status import (
+    agy_python_command,
     stage_agy_script,
     status_line_environment,
     status_line_settings,
@@ -1490,11 +1491,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         else:
             rule_path.unlink(missing_ok=True)
 
-        hook_command = (
-            '@"%FORE_RSI_AGY_PYTHON%" -I -S "%FORE_RSI_AGY_TURN_HOOK%"'
-            if os.name == "nt"
-            else 'exec "$FORE_RSI_AGY_PYTHON" -I -S "$FORE_RSI_AGY_TURN_HOOK"'
-        )
+        hook_command = agy_python_command("FORE_RSI_AGY_TURN_HOOK")
         matcher = (
             "ask_question|ask_user|ask_user_question|invoke_subagent|"
             f"mcp_{self.server_name}_.*|mcp__{self.server_name}__.*"
