@@ -18,10 +18,11 @@ use crate::api::wait::{prompt_agent, wait_for_agent, wait_for_event, wait_for_ou
 use crate::api::{request_changes_ui, socket_path, ApiRequestMessage, ApiRequestSender, EventHub};
 use crate::ipc::{
     bind_local_listener, is_connection_closed_error, local_stream_peer_closed,
-    poll_local_stream_read, poll_local_stream_read_count, remove_socket_file_if_owned,
-    set_local_stream_polling, socket_file_identity, LocalStream, LocalStreamRead,
-    LocalStreamReadCount, SocketFileIdentity,
+    poll_local_stream_read_count, remove_socket_file_if_owned, set_local_stream_polling,
+    socket_file_identity, LocalStream, LocalStreamReadCount, SocketFileIdentity,
 };
+#[cfg(unix)]
+use crate::ipc::{poll_local_stream_read, LocalStreamRead};
 use crate::server::shutdown::{ServerStop, ShutdownReason};
 
 #[cfg(test)]
@@ -838,8 +839,15 @@ mod windows_tests {
     fn windows_idle_initial_request_honors_timeout() {
         let (_client, mut server, path) = local_stream_pair("request-timeout");
 
-        let err = read_initial_request_line_with_timeout(&mut server, Duration::from_millis(50))
-            .unwrap_err();
+        let err = read_request_line_buffered(
+            &mut server,
+            &mut Vec::new(),
+            Duration::from_millis(50),
+            MAX_INITIAL_REQUEST_BYTES,
+            &AtomicBool::new(true),
+            false,
+        )
+        .unwrap_err();
 
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         let _ = std::fs::remove_file(path);
@@ -851,8 +859,15 @@ mod windows_tests {
         client.write_all(b"12345").unwrap();
         client.flush().unwrap();
 
-        let err = read_initial_request_line_with_limits(&mut server, Duration::from_secs(1), 4)
-            .unwrap_err();
+        let err = read_request_line_buffered(
+            &mut server,
+            &mut Vec::new(),
+            Duration::from_secs(1),
+            4,
+            &AtomicBool::new(true),
+            false,
+        )
+        .unwrap_err();
 
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(err.to_string(), "api request line is too large");
@@ -865,8 +880,15 @@ mod windows_tests {
         client.write_all(&[0xff, b'\n']).unwrap();
         client.flush().unwrap();
 
-        let err = read_initial_request_line_with_timeout(&mut server, Duration::from_secs(1))
-            .unwrap_err();
+        let err = read_request_line_buffered(
+            &mut server,
+            &mut Vec::new(),
+            Duration::from_secs(1),
+            MAX_INITIAL_REQUEST_BYTES,
+            &AtomicBool::new(true),
+            false,
+        )
+        .unwrap_err();
 
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let _ = std::fs::remove_file(path);
