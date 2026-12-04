@@ -3280,11 +3280,12 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
         encode_member_stem,
     )
     from fore_rsi.reporting import comparison_baseline, group_measurements
+    from fore_rsi.reporting.frontier_brief import write_frontier_brief
     from fore_rsi.reporting.progress_charts import (
         CHART_PNG_CACHE,
         render_progress_charts,
     )
-    from fore_rsi.reporting.task_report import write_frontier_brief, write_task_report
+    from fore_rsi.reporting.task_report import write_task_report
     from fore_rsi.utils.paths import write_private_text
     from fore_rsi.workflow_runtimes import (
         ExperimentMetricResult,
@@ -3583,9 +3584,9 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             ExplorationItem(
                 exploration_id="27",
                 name="Unified Coalesce Engine",
-                description="Multi-parent synthesis merging #21 and #2",
+                description="Multi-parent synthesis merging #21, #2, and retired #28",
                 status="mature",
-                parent_exploration_ids=["21", "2"],
+                parent_exploration_ids=["21", "2", "28"],
                 measurements=[
                     ExperimentMetricResult(
                         condition="c1",
@@ -3609,6 +3610,16 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             ),
             task_revision_number=1,
         )
+        pareto_pool.add(
+            ExplorationItem(
+                exploration_id="28",
+                name="Register Spill Probe",
+                description="Retired diagnostic merged as secondary synthesis parent into #27",
+                status="retired",
+                parent_exploration_ids=["0"],
+            ),
+            task_revision_number=1,
+        )
         en_pareto_brief = write_frontier_brief(
             pareto_pool, "Optimize C1 and C16 throughput"
         ).read_text(encoding="utf-8")
@@ -3620,11 +3631,13 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
         )[0]
         if (
             "## Lineage Graph" not in en_pareto_brief
-            or "├── #1 C1 Spike 1 [mature, Pareto]\n│   └── #21 Balanced Dual Coalesce [mature, Pareto] (+1 retired)\n│       ├── #22 In-Flight Child [experimenting, workgroup-2]\n│       └── #27 Unified Coalesce Engine (merge: #21 + #2) [mature, Pareto]"
+            or "├── #1 C1 Spike 1 [mature, Pareto]\n│   └── #21 Balanced Dual Coalesce [mature, Pareto] (+1 retired)\n│       ├── #22 In-Flight Child [experimenting, workgroup-2]\n│       └── #27 Unified Coalesce Engine (merge: #21 + #2 + #28) [mature, Pareto]"
             not in en_pareto_brief
             or "├── #2 C1 Spike 2 [mature, merged into #27]" not in en_pareto_brief
             or "├── #3 C1 Spike 3 [mature] (+1 rejected)" not in en_pareto_brief
-            or "└── #25 Decode Stall Probe [retired bridge]\n    └── #26 Swizzled Decode Stage [mature, adopted: c16]"
+            or "├── #25 Decode Stall Probe [retired bridge]\n│   └── #26 Swizzled Decode Stage [mature, adopted: c16]"
+            not in en_pareto_brief
+            or "└── #28 Register Spill Probe [retired bridge, merged into #27]"
             not in en_pareto_brief
             or "+1 retired" in en_pareto_brief.splitlines()[en_pareto_brief.splitlines().index("#0 Baseline [mature]")]
             or "## Mature Nodes (24 total)" not in en_pareto_brief
@@ -3637,10 +3650,11 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             > en_mature_section.index("`#1` C1 Spike 1 [Pareto] —")
             or "2/2 metrics, avg +25%, min +25%" not in en_mature_section
             or "## 谱系拓扑图" not in zh_pareto_brief
-            or "└── #27 Unified Coalesce Engine（合流: #21 + #2） [mature, Pareto]" not in zh_pareto_brief
+            or "└── #27 Unified Coalesce Engine（合流: #21 + #2 + #28） [mature, Pareto]" not in zh_pareto_brief
             or "├── #2 C1 Spike 2 [mature, 已合入 #27]" not in zh_pareto_brief
-            or "└── #25 Decode Stall Probe [retired 桥接]\n    └── #26 Swizzled Decode Stage [mature, 已采纳: c16]"
+            or "├── #25 Decode Stall Probe [retired 桥接]\n│   └── #26 Swizzled Decode Stage [mature, 已采纳: c16]"
             not in zh_pareto_brief
+            or "└── #28 Register Spill Probe [retired 桥接, 已合入 #27]" not in zh_pareto_brief
             or "## 成熟节点（全量 24 个）" not in zh_pareto_brief
             or "（父节点:" in zh_pareto_brief.split("## 成熟节点（全量 24 个）", 1)[-1].split("## 在途活跃分支", 1)[0]
         ):
@@ -5659,7 +5673,7 @@ async def verify_checker_pool_and_subagents() -> None:
     from mcp.client.stdio import stdio_client
 
     from fore_rsi.config import AgentConfig, WorkflowConfig
-    from fore_rsi.reporting.task_report import write_frontier_brief
+    from fore_rsi.reporting.frontier_brief import write_frontier_brief
     from fore_rsi.rsi_workflows.default.agents.checker.agent import CheckerAgent
     from fore_rsi.rsi_workflows.default.agents.explorer.agent import ExplorerAgent
     from fore_rsi.rsi_workflows.default.subflows.checker_pool import CheckerPool
