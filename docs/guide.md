@@ -14,7 +14,7 @@ You can describe a task interactively in the Coordinator pane or pass a Markdown
 | Fixed constraints | Invariants every candidate must preserve, such as model weights, numerical precision, API behavior, or deployment resource caps |
 | Experiment resources | Total hardware or cluster capacity, independently assignable device slots or concurrency permits, and cleanup verification rules |
 | Evaluation setup | Reference commands, datasets, random seeds, warmup settings, and quality checks for baseline `#0` and full candidate acceptance, plus any fast exploratory checks (such as standalone scripts or single-condition slices; Experimenters prepare shared native host environments, read-only assets, and persistent caches once up front and reuse them across branches) |
-| Team and schedule | Role quotas (`Explorer`, `Checker`, `Experimenter`, and `Watchdog`—enabled by default every 1 hour unless customized or disabled), optional per-role backends (`harness`), models, reasoning effort, and concurrent subagent caps (`max_subagents`), review cadence, time, token, or USD cost budgets, and task-wide stop conditions |
+| Team and schedule | Independent role quotas (`Explorer`, shared `Checker` review pool, `Experimenter`, and `Watchdog`—enabled by default every 1 hour unless customized or disabled), optional per-role backends (`harness`), models, reasoning effort, and concurrent subagent caps (`max_subagents`, default `5` per member), review cadence, time, token, or USD cost budgets, and task-wide stop conditions |
 
 ### Minimal task template
 
@@ -94,9 +94,9 @@ Tell the Coordinator in plain language whenever goals, allowed changes, or evalu
 
 ### Scale the team, mix backends or models, or enable Watchdog reviews
 
-Ask the Coordinator to change role quotas, assign specific backends (`pi`, `codex`, `claude`, `agy`), models, reasoning effort, or concurrent native subagent caps (`max_subagents`, including `0` to disable subagents) per role, or adjust Watchdog cadence. For example:
+Ask the Coordinator to change role quotas, assign specific backends (`pi`, `codex`, `claude`, `agy`), models, reasoning effort, or concurrent subagent caps (`max_subagents`, default `5` per member; `0` disables subagents) per role, or adjust Watchdog cadence. `Explorer` and `Checker` quotas scale independently—exploration workgroups lease reviewers on demand from the shared `Checker` pool, preferring cross-model-family reviewers when heterogeneous models are configured—and configuring multiple model allocations on `Explorer` distributes active branches proportionally across models so distinct hypotheses can race on core bottlenecks before synthesizing winners. Each agent uses its CLI's native subagents for local isolation and can invoke `delegate_subagent` (`codex`, `claude`, or `pi`) within `max_subagents` when a sub-task needs a model from another CLI (such as calling temporary `codex` from an `agy` agent). For example:
 
-> Use 2 Explorers on claude opus with at most 3 subagents each and 2 Explorers on codex gpt-5.4 with high effort, 4 Checkers on codex gpt-5.4, 2 Experimenters on pi sharing 4 GPUs, and 1 Watchdog reviewing progress every 20 minutes.
+> Use 3 Explorers on claude opus with at most 3 subagents each and 3 Explorers on codex gpt-5.4 with high effort, 2 Checkers (1 on claude opus and 1 on codex gpt-5.4), 2 Experimenters on pi sharing 4 GPUs, and 1 Watchdog reviewing progress every 20 minutes.
 
 When Experimenter quotas or experiment resource pools change, ForeRSI pauses new measurement dispatches, waits for active benchmarks to drain, updates the shared resource pool, and resizes the Experimenter team before starting queued runs.
 
@@ -114,7 +114,7 @@ Exploration workgroups choose candidate directions automatically, but you can in
 
 > Open an independent exploration branch to test chunked prefill size 4096 with CUDA graphs enabled.
 
-The Coordinator queues that direction for the next available Explorer and Checker pair without changing overall role quotas.
+The Coordinator queues that direction for the next available Explorer workgroup without changing overall role quotas.
 
 ### Set or revise time, token, or cost budgets and stop conditions
 
@@ -187,14 +187,14 @@ When an exploration item is approved for measurement, its status changes to `que
 
 ### Navigate the ForeRSI terminal and Work progress
 
-Select `Work progress` at the top of the ForeRSI sidebar, reopen any saved session from your shell with `fore-rsi --session NAME`, or resume execution directly with `fore-rsi resume --session NAME`. ForeRSI manages all session panes as a unified workspace: use the sidebar or native navigation shortcuts to switch between `Work progress` and agent panes (grouped under `global`, `watchdog`, `experiments`, and `workgroup-*`, including preserved transcript panes when viewing a stopped session), click `EN/中文` in the bottom-left sidebar footer to switch the workspace and `Work progress` between English and Chinese, click `detach` in the middle of the footer (or press `Ctrl+B` then `q`) to detach while leaving the team running, or press `Ctrl+C` twice in a live or standby workspace (once in an offline archived view) to stop the session. Above the left-sidebar footer, ForeRSI displays the live workflow status badge (`● Running`, `⏸ Paused`, `■ Stopped`, `✓ Completed`, or `✕ Failed`) alongside `⏸ Pause`, `▶ Resume`, and `■ Terminate` controls.
+Select `Work progress` at the top of the ForeRSI sidebar, reopen any saved session from your shell with `fore-rsi --session NAME`, or resume execution directly with `fore-rsi resume --session NAME`. ForeRSI manages all session panes as a unified workspace: use the sidebar or native navigation shortcuts to switch between `Work progress` and agent panes (grouped under `global`, `watchdog`, `checkers`, `experiments`, and `workgroup-*`, with background panes launching their interactive CLIs on demand when first focused so large teams stay lightweight), click `EN/中文` in the bottom-left sidebar footer to switch the workspace and `Work progress` between English and Chinese, click `detach` in the middle of the footer (or press `Ctrl+B` then `q`) to detach while leaving the team running, or press `Ctrl+C` twice in a live or standby workspace (once in an offline archived view) to stop the session. Above the left-sidebar footer, ForeRSI displays the live workflow status badge (`● Running`, `⏸ Paused`, `■ Stopped`, `✓ Completed`, or `✕ Failed`) alongside `⏸ Pause`, `▶ Resume`, and `■ Terminate` controls.
 
 Inside `Work progress`:
 
 - Top status, filter, and cost bar: The left side shows active exploration groups against quota (such as `3/4`, or `Paused` when `0`), any experiment blocker, and clickable status dots (`● Exploring`, `● Experimenting`, `○ Not adopted`) that toggle node visibility. The right-aligned badge (`$1.52 · 567K tok (55% cache)`, including `/ $budget` or `/ budget` caps when set) stays visible at any terminal width and opens `Cost & usage` on click.
 - Upper graph pane (`Lineage` and `Agent team`):
   - `Lineage` arranges baseline `#0` and derived nodes left-to-right by generation with status-colored borders, dashed `┄ #ID ┄` skip bridges, `├►` multi-parent collectors, lineage highlighting on selection, and a horizontal `Watchdog #1` -> `Watchdog #2` chain underneath. Use `−` and `+` in the divider to zoom between 50% and 150% (click the percentage to reset to 100%, or press `-`, `+`/`=`, and `0` when focused).
-  - `Agent team` displays three live zones—`Control & oversight` (`coordinator` and `watchdog`), `Exploration groups` (paired `explorer-k` and `checker-k` cards plus pending fork slots), and `Experiment pool` (resident `experimenter` workers, leased units, and active `#ID` runs)—and opens automatically during initialization before `#0` is registered.
+  - `Agent team` displays three live zones—`Control & oversight` (`coordinator`, `watchdog`, and the shared `Review pool` of `checker` agents), `Exploration groups` (`explorer-k` workgroup cards plus pending fork slots), and `Experiment pool` (resident `experimenter` workers, leased units, and active `#ID` runs)—and opens automatically during initialization before `#0` is registered.
   - Click any card or use arrow keys to select it, click the divider arrow to collapse or expand the lower pane, and drag the divider to resize panes.
 - Lower detail tabs:
   - Session tabs stay pinned on the left: `Overview` (task goal, condition-grouped comparison tables and exploration list showing all branches without folding, colored by status and lineage advancement), `Cost & usage` (session KPIs, configured budget progress, `By role` / `By model` / `By node` breakdowns, and a collapsible member table), `Message space` (expandable cross-workgroup files under `<session>/shared/` grouped by directory), and `Task knowledge` (expandable session entries under `<session>/knowledge_base/`).

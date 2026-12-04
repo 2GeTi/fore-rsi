@@ -7,8 +7,8 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import Callable, Sequence
-from contextlib import AsyncExitStack, suppress
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -29,6 +29,7 @@ from fore_rsi.agent_runtimes import (
 from fore_rsi.agent_runtimes.base_runtime import MessageDeliveryMode, RuntimeForkSource
 from fore_rsi.agent_runtimes.tool_mcp import register_agent_tool
 from fore_rsi.config import AgentConfig
+from fore_rsi.workflow_runtimes.ephemeral_subagent import delegate_subagent
 
 if TYPE_CHECKING:
     from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -261,9 +262,13 @@ class BaseAgent:
         self.inbox: list[InboxMessage] = []
         self.last_dispatched_inbox: list[InboxMessage] = []
         self.step_tool_calls: StepToolCalls | None = None
+        self.subagent_condition = asyncio.Condition()
+        self.active_ephemeral_subagents = 0
         bound_tools = list(tools)
         if not any(tool.__name__ == list_team_members.__name__ for tool in bound_tools):
             bound_tools.append(register_agent_tool(list_team_members, caller=self))
+        if not any(tool.__name__ == delegate_subagent.__name__ for tool in bound_tools):
+            bound_tools.append(register_agent_tool(delegate_subagent, caller=self))
         self.agent_runtime = create_agent_runtime(
             agent_config,
             workflow_directory=workflow.session_directory,
@@ -273,6 +278,30 @@ class BaseAgent:
             tools=[*(self.observe_tool_submission(tool) for tool in bound_tools)],
         )
         self.agent_runtime.on_model_selection_changed = workflow.publish_agent_states
+
+    @asynccontextmanager
+    async def acquire_subagent_slot(self) -> AsyncIterator[None]:
+        """Enforce `max_subagents` dynamically across concurrent `delegate_subagent` calls."""
+        async with self.subagent_condition:
+            while True:
+                limit = self.agent_runtime.agent_config.max_subagents
+                if limit is not None and limit <= 0:
+                    raise ToolError(
+                        f"Subagents are disabled for {self.get_full_name()} (max_subagents=0)."
+                    )
+                effective_limit = (
+                    limit if limit is not None else AgentConfig.DEFAULT_MAX_SUBAGENTS
+                )
+                if self.active_ephemeral_subagents < effective_limit:
+                    self.active_ephemeral_subagents += 1
+                    break
+                await self.subagent_condition.wait()
+        try:
+            yield
+        finally:
+            async with self.subagent_condition:
+                self.active_ephemeral_subagents = max(0, self.active_ephemeral_subagents - 1)
+                self.subagent_condition.notify_all()
 
     # ------------------------------------------------------------------
     # Core workflow turn execution and step-tool submission loop

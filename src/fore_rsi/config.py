@@ -43,11 +43,12 @@ class AgentConfig:
 
     CONTEXT_WINDOW_TOKENS: ClassVar[int] = 1_000_000
     AUTO_COMPACT_PERCENT: ClassVar[int] = 80
+    DEFAULT_MAX_SUBAGENTS: ClassVar[int] = 5
 
     harness: str = "pi"
     model: str | None = None
     effort: ReasoningEffort | None = None
-    max_subagents: int | None = None
+    max_subagents: int | None = DEFAULT_MAX_SUBAGENTS
 
 
 @dataclass

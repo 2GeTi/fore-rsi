@@ -57,8 +57,8 @@ class AgentAllocation(BaseModel):
     max_subagents: NonNegativeInt | None = Field(
         default=None,
         description=(
-            "Optional maximum number of native CLI subagents each member of this allocation may run "
-            "concurrently (0 disables subagents; omit or use null when no subagent cap was requested)."
+            "Optional maximum number of concurrent subagents each member of this allocation may run "
+            "(defaults to 5 when omitted or null; 0 disables subagents)."
         ),
     )
 
@@ -70,6 +70,7 @@ class AgentCreationRequest:
     role: type[BaseAgent]
     settings: ModelSettings | None
     preferred_harnesses: tuple[CanonicalHarness, ...] = ()
+    preferred_exclude_family: str | None = None
 
 
 class AgentScheduler:
@@ -122,6 +123,7 @@ class AgentScheduler:
         focus_pane: bool | None = None,
         initial_state: AgentState | None = None,
         saved_agent_name: str | None = None,
+        preferred_exclude_family: str | None = None,
     ) -> AgentT:
         """Reserve an eligible role slot, construct the agent, and start its native runtime.
 
@@ -162,6 +164,7 @@ class AgentScheduler:
             agent_class,
             requested_settings,
             preferred_harnesses=preferred_harnesses,
+            preferred_exclude_family=preferred_exclude_family,
         )
 
         # Stage 1: wait for an available quota slot and reserve it atomically under the condition lock.
@@ -217,11 +220,13 @@ class AgentScheduler:
                     await self.scheduler_condition.wait()
                 _, settings = selected
                 slot_harness, model, effort = settings
-                slot_max_subagents = (
-                    agent_config.max_subagents
-                    if agent_config is not None and agent_config.max_subagents is not None
-                    else self.subagent_limits.get((agent_class, settings))
-                )
+                slot_key = (agent_class, settings)
+                if slot_key in self.subagent_limits:
+                    slot_max_subagents = self.subagent_limits[slot_key]
+                elif agent_config is not None and agent_config.max_subagents is not None:
+                    slot_max_subagents = agent_config.max_subagents
+                else:
+                    slot_max_subagents = AgentConfig.DEFAULT_MAX_SUBAGENTS
                 config = replace(
                     agent_config or workflow.default_agent_config,
                     harness=slot_harness,
@@ -428,7 +433,7 @@ class AgentScheduler:
             self.subagent_limits = updated_subagents
             for member, slot in (*self.active_agents.items(), *self.dormant_agents.items()):
                 if slot[0] not in self.entry_roles or slot[0].role_name in role_allocations:
-                    new_cap = updated_subagents.get(slot)
+                    new_cap = updated_subagents.get(slot, AgentConfig.DEFAULT_MAX_SUBAGENTS)
                     if member.agent_runtime.agent_config.max_subagents != new_cap:
                         member.agent_runtime.agent_config.max_subagents = new_cap
                         member.agent_runtime.refresh_agent_config()
@@ -555,7 +560,7 @@ class AgentScheduler:
             limit: Quota = (
                 0
                 if (settings[0], settings[1]) in self.exhausted_models
-                else self.quotas[role].get(settings, 0)
+                else self.quotas.get(role, {}).get(settings, 0)
             )
             if limit != "unlimited" and count > limit:
                 over_quota.add(slot)
@@ -588,7 +593,7 @@ class AgentScheduler:
             limit: Quota = (
                 0
                 if (settings[0], settings[1]) in self.exhausted_models
-                else self.quotas[role].get(settings, 0)
+                else self.quotas.get(role, {}).get(settings, 0)
             )
             if limit != "unlimited" and count > limit:
                 over_quota.add(slot)
@@ -601,33 +606,84 @@ class AgentScheduler:
             if slot is None or slot in over_quota:
                 return member
         if capacity is not None and len(idle_agents) > capacity:
-            return idle_agents[-1]
+            def retire_score(candidate: AgentT) -> tuple[float, int]:
+                slot = self.active_agents.get(candidate)
+                if slot is None:
+                    return (float("inf"), 0)
+                role, settings = slot
+                count = occupied[slot]
+                limit = self.quotas.get(role, {}).get(settings, 1)
+                ratio = float(count) if limit == "unlimited" else (count / max(1, int(limit)))
+                return (ratio, count)
+
+            return max(reversed(idle_agents), key=retire_score)
         return None
 
     def select_next_agent_to_start(self) -> tuple[AgentCreationRequest, ModelSettings] | None:
         """Return the earliest waiting request whose role/harness/model/effort slot has capacity.
 
-        Prefers free slots matching `request.preferred_harnesses` (ordered most-recently-used first)
-        so resumed members stay on their latest saved conversation whenever capacity allows, while
-        falling back to another configured harness with free capacity instead of deadlocking.
+        Ranks eligible free slots by saved-harness affinity first, then cross-family diversity
+        (`request.preferred_exclude_family`), then lowest occupancy ratio (`occupied / limit`) so
+        multi-model role allocations actively interleave across parallel Explorers and Checkers
+        instead of piling onto the first configured slot.
         """
         occupied = Counter(self.active_agents.values())
         for request in self.waiting_requests:
-            for preferred in request.preferred_harnesses:
-                for settings, limit in self.quotas[request.role].items():
-                    if (settings[0], settings[1]) in self.exhausted_models:
-                        continue
-                    if request.settings is not None and request.settings != settings:
-                        continue
-                    if settings[0] == preferred and (
-                        limit == "unlimited" or occupied[request.role, settings] < limit
-                    ):
-                        return request, settings
-            for settings, limit in self.quotas[request.role].items():
+            role_quotas = self.quotas.get(request.role, {})
+            pref_rank = {h: idx for idx, h in enumerate(request.preferred_harnesses)}
+            best_settings: ModelSettings | None = None
+            best_key: tuple[int, int, float, int, int] | None = None
+            for slot_idx, (settings, limit) in enumerate(role_quotas.items()):
                 if (settings[0], settings[1]) in self.exhausted_models:
                     continue
                 if request.settings is not None and request.settings != settings:
                     continue
-                if limit == "unlimited" or occupied[request.role, settings] < limit:
-                    return request, settings
+                cur = occupied[request.role, settings]
+                if limit != "unlimited" and cur >= limit:
+                    continue
+                harness_penalty = pref_rank.get(settings[0], len(pref_rank) + 1)
+                family_penalty = (
+                    1
+                    if request.preferred_exclude_family is not None
+                    and infer_model_family(settings[0], settings[1])
+                    == request.preferred_exclude_family
+                    else 0
+                )
+                occ_ratio = float(cur) if limit == "unlimited" else (cur / max(1, int(limit)))
+                candidate_key = (harness_penalty, family_penalty, occ_ratio, cur, slot_idx)
+                if best_key is None or candidate_key < best_key:
+                    best_key = candidate_key
+                    best_settings = settings
+            if best_settings is not None:
+                return request, best_settings
         return None
+
+
+def infer_model_family(harness: str, model: str | None) -> str:
+    """Classify `(harness, model)` into a coarse provider/architecture family for cross-model review."""
+    slug = (model or "").strip().lower()
+    if "/" in slug:
+        slug = slug.rpartition("/")[2]
+    if slug.startswith(("gpt-", "o1", "o3", "o4", "codex")):
+        return "openai"
+    if slug.startswith("claude"):
+        return "anthropic"
+    if slug.startswith(("gemini", "gemma")):
+        return "google"
+    if slug.startswith("qwen"):
+        return "qwen"
+    if slug.startswith("deepseek"):
+        return "deepseek"
+    if slug.startswith(("kimi", "moonshot")):
+        return "moonshot"
+    if slug.startswith(("glm", "chatglm")):
+        return "zhipu"
+    if slug.startswith("llama"):
+        return "meta"
+    norm = "antigravity" if harness == "agy" else harness.strip().lower()
+    return {
+        "codex": "openai",
+        "claude": "anthropic",
+        "claude_code": "anthropic",
+        "antigravity": "google",
+    }.get(norm, norm or "unknown")

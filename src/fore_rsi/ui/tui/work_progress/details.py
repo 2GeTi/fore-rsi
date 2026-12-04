@@ -784,6 +784,7 @@ class ProgressDetails(Vertical):
             if member.step in (
                 "study_framework",
                 "prepare_baseline",
+                "check_reference_adoption",
                 "select_direction",
                 "find_next_exploration",
                 "check_direction",

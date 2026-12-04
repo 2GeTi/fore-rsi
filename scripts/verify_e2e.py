@@ -113,6 +113,8 @@ async def verify_end_to_end(
     ):
         raise AssertionError("2-argument BaseWorkflow subclass did not receive bound cache/runtime paths.")
 
+    await verify_checker_pool_and_subagents()
+
     session_name = "e2e-session"
     output_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -4605,6 +4607,470 @@ def build_e2e_workflow_class() -> type:
             return mode
 
     return EndToEndWorkflow
+
+
+async def verify_checker_pool_and_subagents() -> None:
+    """Verify default 5 subagents, balanced multi-model slots, shared CheckerPool, and `delegate_subagent` MCP."""
+    from typing import Any
+
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    from fore_rsi.config import AgentConfig, WorkflowConfig
+    from fore_rsi.reporting.task_report import write_frontier_brief
+    from fore_rsi.rsi_workflows.default.agents.checker.agent import CheckerAgent
+    from fore_rsi.rsi_workflows.default.agents.explorer.agent import ExplorerAgent
+    from fore_rsi.rsi_workflows.default.subflows.checker_pool import CheckerPool
+    from fore_rsi.rsi_workflows.default.subflows.exploration_subflow import (
+        ExplorationSubflow,
+    )
+    from fore_rsi.rsi_workflows.default.workflow import DefaultWorkflow
+    from fore_rsi.ui.tui.work_progress.agent_team_graph import (
+        AgentTeamGraph,
+        build_agent_team_snapshot,
+    )
+    from fore_rsi.ui.tui.work_progress.app import WorkProgressApp
+    from fore_rsi.utils.paths import write_private_text
+    from fore_rsi.workflow_runtimes.agent_scheduler import (
+        AgentAllocation,
+        infer_model_family,
+    )
+    from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem
+    from fore_rsi.workflow_runtimes.task import (
+        AgentTeam,
+        ExperimentResources,
+        Resource,
+        TaskConstraints,
+        TaskSubmission,
+    )
+
+    if AgentConfig().max_subagents != 5:
+        raise AssertionError(
+            f"Expected default `AgentConfig.max_subagents == 5`, got {AgentConfig().max_subagents!r}"
+        )
+    if (
+        infer_model_family("codex", "gpt-5.4") != "openai"
+        or infer_model_family("claude", "claude-opus-4-6") != "anthropic"
+        or infer_model_family("agy", "gemini-4-neon") != "google"
+    ):
+        raise AssertionError("Unexpected `infer_model_family` classification.")
+
+    with tempfile.TemporaryDirectory(prefix="fore-rsi-pool-sub-") as tmp:
+        root = Path(tmp).resolve()
+        sess = root / "pool-session"
+        cache = root / "cache"
+        bin_dir = root / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+
+        shim_py = bin_dir / "claude_shim.py"
+        shim_py.write_text(
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['auth', 'status']:\n"
+            "    print(json.dumps({'loggedIn': True}))\n"
+            "    raise SystemExit(0)\n"
+            "prompt = sys.stdin.read().strip()\n"
+            "model = 'claude-sonnet-4-6'\n"
+            "if '--model' in args:\n"
+            "    model = args[args.index('--model') + 1]\n"
+            "print(json.dumps({\n"
+            "    'type': 'result',\n"
+            "    'subtype': 'success',\n"
+            "    'result': f'Subagent checked: {prompt[:40]}',\n"
+            "    'usage': {\n"
+            "        'input_tokens': 1200,\n"
+            "        'cache_read_input_tokens': 800,\n"
+            "        'cache_creation_input_tokens': 0,\n"
+            "        'output_tokens': 300,\n"
+            "    },\n"
+            "    'modelUsage': {\n"
+            "        model: {\n"
+            "            'inputTokens': 1200,\n"
+            "            'cacheReadInputTokens': 800,\n"
+            "            'cacheCreationInputTokens': 0,\n"
+            "            'outputTokens': 300,\n"
+            "        }\n"
+            "    },\n"
+            "}))\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            shim_exe = bin_dir / "claude.cmd"
+            shim_exe.write_text(
+                f'@"{sys.executable}" "{shim_py}" %*\r\n', encoding="utf-8"
+            )
+        else:
+            shim_exe = bin_dir / "claude"
+            shim_exe.write_text(
+                f"#!{sys.executable}\n" + shim_py.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            shim_exe.chmod(0o755)
+
+        wf = DefaultWorkflow(WorkflowConfig(), sess, cache_directory=cache)
+        wf.checker_pool = CheckerPool(wf, "w1")
+        wf.exploration = ExplorationSubflow(wf, "w1")
+        roles = {
+            "Explorer": [
+                AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=2),
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=2),
+            ],
+            "Checker": [
+                AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1),
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1),
+            ],
+        }
+        wf.task.publish_task(
+            TaskSubmission(
+                goal="Optimize QKV fused kernel throughput",
+                constraints=TaskConstraints(
+                    common_constraints={},
+                    resources=Resource(
+                        deployment_resources={},
+                        experiment_resources=ExperimentResources(units={}),
+                    ),
+                    stop_conditions=[],
+                    time_budget=None,
+                ),
+                agent_team=AgentTeam(
+                    roles=roles, watchdog_interval_seconds=None, team_comments=[]
+                ),
+                environment_variables={},
+                task_comments=[],
+            )
+        )
+        async with wf.agent_scheduler.role_quota_update(roles):
+            pass
+        if (
+            wf.exploration.explorer_workgroup_quota() != 4
+            or wf.checker_pool.checker_quota() != 2
+        ):
+            raise AssertionError(
+                f"Expected decoupled quotas (4 Explorers, 2 Checkers), got "
+                f"{wf.exploration.explorer_workgroup_quota()!r} / {wf.checker_pool.checker_quota()!r}"
+            )
+
+        class HeadlessExplorer(ExplorerAgent):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+
+                async def noop_start(*s_args: Any, **s_kwargs: Any) -> None:
+                    return None
+
+                async def noop_close(*s_args: Any, **s_kwargs: Any) -> None:
+                    return None
+
+                self.agent_runtime.start = noop_start  # type: ignore[method-assign]
+                self.agent_runtime.close = noop_close  # type: ignore[method-assign]
+
+        class HeadlessChecker(CheckerAgent):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self.reset_calls = 0
+
+                async def noop_start(*s_args: Any, **s_kwargs: Any) -> None:
+                    return None
+
+                async def noop_close(*s_args: Any, **s_kwargs: Any) -> None:
+                    return None
+
+                async def count_reset() -> None:
+                    self.reset_calls += 1
+
+                self.agent_runtime.start = noop_start  # type: ignore[method-assign]
+                self.agent_runtime.close = noop_close  # type: ignore[method-assign]
+                self.agent_runtime.reset_conversation = count_reset  # type: ignore[method-assign]
+
+        wf.agent_scheduler.quotas[HeadlessExplorer] = wf.agent_scheduler.quotas[ExplorerAgent]
+        wf.agent_scheduler.quotas[HeadlessChecker] = wf.agent_scheduler.quotas[CheckerAgent]
+
+        # Verify occupancy-balanced multi-model dispatch across 4 Explorer slots (2 Claude + 2 GPT).
+        spawned_explorers: list[HeadlessExplorer] = []
+        for idx in range(1, 5):
+            wg = await wf.workgroups.create(workspace_id="w1", workgroup_name=f"workgroup-{idx}")
+            ex = await wf.agent_scheduler.create_agent(
+                agent_class=HeadlessExplorer,
+                workgroup=wg,
+                workflow=wf,
+                workspace_id="w1",
+                is_entry_agent=False,
+            )
+            spawned_explorers.append(ex)
+        for ex in spawned_explorers:
+            ex_slot = wf.agent_scheduler.active_agents.pop(ex)
+            wf.agent_scheduler.active_agents[ex] = (ExplorerAgent, ex_slot[1])
+        wf.agent_scheduler.quotas.pop(HeadlessExplorer, None)
+        spawned_models = sorted(ex.agent_runtime.agent_config.model for ex in spawned_explorers)
+        if spawned_models != [
+            "claude-opus-4-6",
+            "claude-opus-4-6",
+            "gpt-5.4",
+            "gpt-5.4",
+        ]:
+            raise AssertionError(
+                f"Expected balanced 2x2 multi-model Explorer dispatch, got {spawned_models}"
+            )
+        if any(ex.agent_runtime.agent_config.max_subagents != 5 for ex in spawned_explorers):
+            raise AssertionError("Expected scheduled Explorers to inherit default `max_subagents=5`.")
+
+        wf.exploration_pool.add(
+            ExplorationItem(name="Baseline", description="Base", status="mature"),
+            task_revision_number=1,
+        )
+        id1 = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Fused QKV Kernel",
+                description="Fuse QKV projection and RoPE",
+                parent_exploration_ids=["0"],
+                workgroup_name="workgroup-1",
+                explorer_name=spawned_explorers[0].agent_name,
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        id2 = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Persistent MoE Dispatch",
+                description="Overlap MoE dispatch",
+                parent_exploration_ids=["0"],
+                workgroup_name="workgroup-2",
+                explorer_name=spawned_explorers[1].agent_name,
+                status="pending_confirmation",
+            ),
+            task_revision_number=1,
+        )
+        assert id1 is not None and id2 is not None
+
+        # Patch CheckerPool's spawned class to HeadlessChecker while exercising real scheduler + lease queue.
+        orig_create = wf.agent_scheduler.create_agent
+
+        async def create_headless_checker(**kwargs: Any) -> Any:
+            if kwargs.get("agent_class") is CheckerAgent:
+                wf.agent_scheduler.quotas[HeadlessChecker] = wf.agent_scheduler.quotas[CheckerAgent]
+                created = await orig_create(**{**kwargs, "agent_class": HeadlessChecker})
+                slot = wf.agent_scheduler.active_agents.pop(created)
+                wf.agent_scheduler.active_agents[created] = (CheckerAgent, slot[1])
+                return created
+            return await orig_create(**kwargs)
+
+        wf.agent_scheduler.create_agent = create_headless_checker  # type: ignore[method-assign]
+        try:
+            claude_ex = next(
+                ex for ex in spawned_explorers if ex.agent_runtime.agent_config.model == "claude-opus-4-6"
+            )
+            gpt_ex = next(
+                ex for ex in spawned_explorers if ex.agent_runtime.agent_config.model == "gpt-5.4"
+            )
+            second_claude_ex = next(
+                ex
+                for ex in spawned_explorers
+                if ex is not claude_ex and ex.agent_runtime.agent_config.model == "claude-opus-4-6"
+            )
+            async with (
+                wf.checker_pool.lease(claude_ex, item_id=id1) as ck_for_claude,
+                wf.checker_pool.lease(gpt_ex, item_id=id2) as ck_for_gpt,
+            ):
+                if (
+                    ck_for_claude.agent_runtime.agent_config.model != "gpt-5.4"
+                    or ck_for_gpt.agent_runtime.agent_config.model != "claude-opus-4-6"
+                    or wf.exploration_pool.get(id1).checker_name != ck_for_claude.agent_name
+                    or wf.exploration_pool.get(id2).checker_name != ck_for_gpt.agent_name
+                ):
+                    raise AssertionError(
+                        "Expected cross-model-family Checker pairing and `checker_name` stamping."
+                    )
+                waiter = asyncio.create_task(self_lease_once(wf.checker_pool, second_claude_ex))
+                await asyncio.sleep(0.03)
+                if waiter.done():
+                    raise AssertionError("3rd review lease should wait while 2/2 Checkers are busy.")
+            reused_ck_name = await waiter
+            if reused_ck_name not in (ck_for_claude.agent_name, ck_for_gpt.agent_name):
+                raise AssertionError(f"Expected 3rd review to reuse released Checker, got {reused_ck_name!r}")
+
+            # Scale Checker quota 2 -> 1 and reconcile idle members.
+            shrunk_roles = {
+                **roles,
+                "Checker": [
+                    AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)
+                ],
+            }
+            async with wf.agent_scheduler.role_quota_update(shrunk_roles):
+                pass
+            await wf.checker_pool.reconcile_idle_members()
+            if (
+                len(wf.checker_pool.members) != 1
+                or wf.checker_pool.members[0].agent_runtime.agent_config.model != "gpt-5.4"
+            ):
+                raise AssertionError(
+                    f"Expected surplus Claude Checker retired on scale-down, got {wf.checker_pool.members}"
+                )
+        finally:
+            wf.agent_scheduler.create_agent = orig_create  # type: ignore[method-assign]
+
+        # Exercise `query_explorations` and `delegate_subagent` end-to-end over loopback HTTP + stdio MCP.
+        import fore_rsi.agent_runtimes.tool_stdio as tool_stdio_mod
+
+        prev_claude_exe = os.environ.get("FORE_RSI_CLAUDE_EXECUTABLE")
+        os.environ["FORE_RSI_CLAUDE_EXECUTABLE"] = str(shim_exe)
+        claude_ex.current_exploration_item_id = id1
+        try:
+            async with wf.tool_mcp_host.serve():
+                mcp_server = claude_ex.agent_runtime.tool_mcp
+                address_file = wf.runtime_directory / "claude-ex.mcp-url"
+                await wf.tool_mcp_host.publish(mcp_server, address_file=address_file)
+                stdio_script = Path(tool_stdio_mod.__file__).resolve()
+                server_params = StdioServerParameters(
+                    command=sys.executable,
+                    args=["-I", "-S", str(stdio_script), str(address_file)],
+                )
+                async with (
+                    stdio_client(server_params) as (read_stream, write_stream),
+                    ClientSession(read_stream, write_stream) as mcp_session,
+                ):
+                    await mcp_session.initialize()
+                    tool_names = {t.name for t in (await mcp_session.list_tools()).tools}
+                    if "delegate_subagent" not in tool_names or "query_explorations" not in tool_names:
+                        raise AssertionError(f"Missing subagent/query tools on Explorer MCP: {tool_names}")
+
+                    q_res = await mcp_session.call_tool(
+                        "query_explorations",
+                        {"statuses": ["exploring"], "query": "QKV", "limit": 5},
+                    )
+                    q_payload = json.loads(q_res.content[0].text)
+                    if (
+                        q_payload["total"] != 1
+                        or q_payload["items"][0]["exploration_id"] != id1
+                    ):
+                        raise AssertionError(f"Unexpected `query_explorations` payload: {q_payload}")
+
+                    sub_res = await mcp_session.call_tool(
+                        "delegate_subagent",
+                        {
+                            "prompt": "Audit QKV register pressure",
+                            "harness": "claude",
+                            "model": "claude-sonnet-4-6",
+                            "effort": "medium",
+                            "working_directory": str(root),
+                            "read_only": True,
+                        },
+                    )
+                    if sub_res.is_error:
+                        raise AssertionError(f"`delegate_subagent` failed: {sub_res}")
+                    sub_payload = json.loads(sub_res.content[0].text)
+                    if (
+                        sub_payload["total_tokens"] != 2300
+                        or "Subagent checked: Audit QKV register pressure" not in sub_payload["output"]
+                        or not Path(sub_payload["transcript_path"]).is_file()
+                    ):
+                        raise AssertionError(f"Unexpected `delegate_subagent` output: {sub_payload}")
+
+                    claude_ex.agent_runtime.agent_config.max_subagents = 0
+                    disabled_res = await mcp_session.call_tool(
+                        "delegate_subagent",
+                        {"prompt": "Should reject when max_subagents=0", "harness": "claude"},
+                    )
+                    if not disabled_res.is_error or "max_subagents=0" not in disabled_res.content[0].text:
+                        raise AssertionError(
+                            f"Expected `max_subagents=0` to block `delegate_subagent`, got {disabled_res}"
+                        )
+                await wf.tool_mcp_host.unpublish(mcp_server)
+        finally:
+            claude_ex.current_exploration_item_id = None
+            if prev_claude_exe is None:
+                os.environ.pop("FORE_RSI_CLAUDE_EXECUTABLE", None)
+            else:
+                os.environ["FORE_RSI_CLAUDE_EXECUTABLE"] = prev_claude_exe
+
+        usage = wf.collect_usage()
+        if (
+            usage.total.total_tokens != 2300
+            or usage.by_role["Explorer"].total_tokens != 2300
+            or usage.by_node[id1].total_tokens != 2300
+            or usage.total.cost_usd <= 0.0
+        ):
+            raise AssertionError(f"Ephemeral subagent usage/node attribution missing: {usage}")
+
+        write_frontier_brief(
+            wf.exploration_pool,
+            "Optimize QKV fused kernel throughput",
+        )
+        brief_md = wf.frontier_brief_path.read_text(encoding="utf-8")
+        if "Frontier Brief" not in brief_md or "Fused QKV Kernel" not in brief_md:
+            raise AssertionError(f"Unexpected `frontier_brief.md` content:\n{brief_md}")
+
+        # Verify TUI `AgentTeamGraph` renders `Review pool` (`审核池`), `#1` Checker badge, and `<= 122` cols.
+        write_private_text(sess / "report.md", "# Report\n")
+        wf.exploration_pool.update(id1, checker_name="checker-1")
+        team_snap = build_agent_team_snapshot(
+            {
+                "members": [
+                    {
+                        "workgroup": "global",
+                        "agent": "coordinator",
+                        "role": "Coordinator",
+                        "state": "sleeping",
+                        "model": "gpt-5.4",
+                    },
+                    {
+                        "workgroup": "checkers",
+                        "agent": "checker-1",
+                        "role": "Checker",
+                        "state": "running",
+                        "step": "check_exploration",
+                        "model": "gpt-5.4",
+                        "effort": "high",
+                    },
+                    {
+                        "workgroup": "workgroup-1",
+                        "agent": "explorer-1",
+                        "role": "Explorer",
+                        "state": "sleeping",
+                        "model": "claude-opus-4-6",
+                        "effort": "high",
+                    },
+                ]
+            },
+            {
+                "checker_pool_agents": ["checker-1", "checker-2"],
+                "exploration_groups": [
+                    {
+                        "workgroup_name": "workgroup-1",
+                        "explorer_name": "explorer-1",
+                        "stage": "implement",
+                        "item_id": id1,
+                    }
+                ],
+            },
+            items=wf.exploration_pool.list(),
+            explorer_slots=(1, 4),
+        )
+        tui_app = WorkProgressApp(sess)
+        async with tui_app.run_test(size=(140, 30)) as pilot:
+            await pilot.pause()
+            team_graph = tui_app.query_one(AgentTeamGraph)
+            team_graph.show_team(team_snap, live=True)
+            en_text = str(team_graph.canvas_surface.render())
+            if (
+                team_graph.canvas_width > 122
+                or "Review pool 1/2" not in en_text
+                or f"Reviewing #{id1} code & spec…" not in en_text
+                or "Pending groups (×3)" not in en_text
+                or "checker  —" in en_text
+            ):
+                raise AssertionError(
+                    f"Unexpected `Review pool` TUI rendering (w={team_graph.canvas_width}):\n{en_text}"
+                )
+            tui_app.apply_language("zh")
+            team_graph.show_team(team_snap, live=True)
+            zh_text = str(team_graph.canvas_surface.render())
+            if "审核池 1/2" not in zh_text:
+                raise AssertionError(f"Expected Chinese `审核池 1/2` in TUI, got:\n{zh_text}")
+
+
+async def self_lease_once(pool: object, explorer: object) -> str:
+    """Acquire and immediately release one Checker lease, returning the leased `agent_name`."""
+    async with pool.lease(explorer) as checker:  # type: ignore[attr-defined]
+        return str(checker.agent_name)
 
 
 async def verify_outputs_and_tui(session_dir: Path) -> None:

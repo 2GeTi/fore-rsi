@@ -180,6 +180,7 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
 ├── report.md
 ├── report_assets/
 ├── explorations/
+│   ├── frontier_brief.md
 │   ├── lineage.sqlite3
 │   └── <id>-<name>/
 │       ├── progress.md
@@ -214,6 +215,7 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
     ├── workflow/
     │   ├── checkpoint.json
     │   └── drafts/
+    ├── ephemeral_subagents/
     └── harnesses/
         └── <harness>/
 ```
@@ -222,7 +224,7 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
 | --- | --- |
 | `report.md` | Live task report with exploration table, baseline `#0` comparisons, and chart embeds (`default` workflow) |
 | `report_assets/` | Generated PNG milestone and search charts (`default` workflow) |
-| `explorations/lineage.sqlite3` | SQLite database backing the exploration lineage graph, measurements, and live scheduling status (`default` workflow) |
+| `explorations/lineage.sqlite3` | SQLite database backing the exploration lineage graph, measurements, and live scheduling status, paired with the bounded `explorations/frontier_brief.md` summary (`default` workflow) |
 | `explorations/<id>-<name>/` | Per-exploration directory containing `progress.md`, `record.md`, `experiment_report.md`, `experiment_report.json`, per-item `artifacts/`, and `workspace.patch` when a retired workspace is reclaimed |
 | `shared/` | Cross-workgroup message space holding reusable `target_profile.md`, `experiment_runbook.md`, steady-state `profiles/`, and shared `benchmarks/` |
 | `workspaces/<id>-<name>/` | Isolated candidate checkouts and linked Git worktrees matching exploration IDs (`default` workflow) |
@@ -230,9 +232,10 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
 | `knowledge_base/` | Optional session-distilled `knowledge/` (verified domain mechanisms and falsified hypotheses) and `meta-knowledge/` (Watchdog and team process lessons), sharing the same 5-section Markdown layout as built-in workflow baselines |
 | `runtime/workflow.json` | Session name, workflow target, selected harness, bound `cache_dir`, recorded state, and host process PID and creation timestamp |
 | `runtime/workflow.log` | Default Python diagnostic log for the detached workflow host |
-| `runtime/usage.json` | Deduplicated LLM token counts, estimated USD cost by member/role/model, active runtime, and experiment compute summary |
+| `runtime/usage.json` | Deduplicated LLM token counts, estimated USD cost by member/role/model (including cross-harness `delegate_subagent` calls), active runtime, and experiment compute summary |
 | `runtime/task/` | Immutable `revision_<N>.json` declarations, `elapsed.json` active timer, and optional `stop.json` latch |
 | `runtime/workflow/` | Workflow-owned internal checkpoints (`checkpoint.json`) and transient `.md` submission `drafts/` |
+| `runtime/ephemeral_subagents/` | Per-invocation Markdown audit logs for headless cross-harness `delegate_subagent` runs |
 | `runtime/harnesses/<harness>/` | Per-member native CLI session bindings, IPC endpoints, role prompt files, and study markers |
 
 ### Shared reusable cache (`<cache-dir>/`)

@@ -58,6 +58,7 @@ class DefaultWorkflowCheckpoint(BaseModel):
     baseline_settled: bool = False
     baseline_attempts: int = 0
     watchdog: tuple[str, str, int] | None = None
+    checker_pool_agents: list[str] = Field(default_factory=list)
     experimenter_groups: list[ExperimenterGroupCheckpoint] = Field(default_factory=list)
     exploration_groups: list[ExplorationGroupCheckpoint] = Field(default_factory=list)
     requested_directions: list[str] = Field(default_factory=list)
@@ -183,6 +184,12 @@ def load_checkpoint(
                 agent_name,
                 max_watchdog_review_number(session_directory, agent_name),
             )
+        if (
+            workgroup_name == "checkers"
+            and agent_name.startswith("checker-")
+            and agent_name not in checkpoint.checker_pool_agents
+        ):
+            checkpoint.checker_pool_agents.append(agent_name)
 
     if checkpoint.watchdog is not None:
         wg_name, wd_name, saved_num = checkpoint.watchdog
