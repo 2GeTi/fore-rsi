@@ -263,6 +263,7 @@ def write_frontier_brief(
     mature_children_by_id: dict[str, list[str]] = {}
     active_children_by_id: dict[str, list[str]] = {}
     retired_children_count: Counter[str] = Counter()
+    rejected_children_count: Counter[str] = Counter()
     for node in resolved_items:
         cid = node.exploration_id
         if cid is None:
@@ -275,10 +276,17 @@ def write_frontier_brief(
                 active_children_by_id.setdefault(pid, []).append(tag)
             elif node.status == "retired":
                 retired_children_count[pid] += 1
+            elif node.status == "rejected":
+                rejected_children_count[pid] += 1
 
+    base_oriented: dict[ComparisonKey, float] = {
+        key: (base.value if key[3] == "higher" else -base.value)
+        for key, base in baselines_by_key.items()
+        if base is not None
+    }
     oriented_by_id: dict[str, dict[ComparisonKey, float]] = {}
-    gains_by_id: dict[str, list[tuple[float, str]]] = {}
-    headline_by_id: dict[str, list[str]] = {}
+    gains_by_key_by_id: dict[str, dict[ComparisonKey, tuple[float, str]]] = {}
+    headline_by_key_by_id: dict[str, dict[ComparisonKey, str]] = {}
     for key, obs_list in sorted(comparable.items()):
         condition, metric, unit, direction = key
         base = baselines_by_key.get(key)
@@ -299,9 +307,15 @@ def write_frontier_brief(
             )
             gain_str = f" ({format_improvement_percent(gain)})" if gain is not None else ""
             clause = f"{condition}/{metric}={val} {unit}{gain_str}".strip()
-            headline_by_id.setdefault(obs.exploration_id, []).append(clause)
+            headline_by_key_by_id.setdefault(obs.exploration_id, {})[key] = clause
             if gain is not None:
-                gains_by_id.setdefault(obs.exploration_id, []).append((gain, clause))
+                gains_by_key_by_id.setdefault(obs.exploration_id, {})[key] = (gain, clause)
+    gains_by_id: dict[str, list[tuple[float, str]]] = {
+        eid: list(by_key.values()) for eid, by_key in gains_by_key_by_id.items()
+    }
+    headline_by_id: dict[str, list[str]] = {
+        eid: list(by_key.values()) for eid, by_key in headline_by_key_by_id.items()
+    }
 
     mature_items = [
         item for item in resolved_items if item.status == "mature" and item.exploration_id is not None
@@ -323,8 +337,11 @@ def write_frontier_brief(
             v_vec = oriented_by_id.get(vid)
             if not v_vec or not (v_vec.keys() >= u_vec.keys()):
                 continue
-            if all(v_vec[k] >= u_vec[k] for k in u_vec) and (
-                any(v_vec[k] > u_vec[k] for k in u_vec) or len(v_vec) > len(u_vec)
+            extra_keys = v_vec.keys() - u_vec.keys()
+            if (
+                all(v_vec[k] >= u_vec[k] for k in u_vec)
+                and all(k not in base_oriented or v_vec[k] >= base_oriented[k] for k in extra_keys)
+                and (any(v_vec[k] > u_vec[k] for k in u_vec) or bool(extra_keys))
             ):
                 dominated = True
                 break
@@ -418,16 +435,23 @@ def write_frontier_brief(
                 *active_children_by_id.get(eid, ()),
             ]
             ret_cnt = retired_children_count.get(eid, 0)
-            if direct_children:
-                children_str = ", ".join(direct_children)
-                if ret_cnt:
-                    children_str += f" (+{ret_cnt} 未采纳)" if is_zh else f" (+{ret_cnt} retired)"
-            elif ret_cnt:
-                children_str = (
-                    f"叶节点 (+{ret_cnt} 未采纳)" if is_zh else f"leaf (+{ret_cnt} retired)"
+            rej_cnt = rejected_children_count.get(eid, 0)
+            settled_suffix_parts: list[str] = []
+            if ret_cnt:
+                settled_suffix_parts.append(
+                    f"+{ret_cnt} 未采纳" if is_zh else f"+{ret_cnt} retired"
                 )
+            if rej_cnt:
+                settled_suffix_parts.append(
+                    f"+{rej_cnt} 已驳回" if is_zh else f"+{rej_cnt} rejected"
+                )
+            settled_suffix = (
+                f" ({', '.join(settled_suffix_parts)})" if settled_suffix_parts else ""
+            )
+            if direct_children:
+                children_str = ", ".join(direct_children) + settled_suffix
             else:
-                children_str = "叶节点" if is_zh else "leaf"
+                children_str = ("叶节点" if is_zh else "leaf") + settled_suffix
 
             badges: list[str] = []
             if eid in pareto_non_dominated_ids:
@@ -462,13 +486,6 @@ def write_frontier_brief(
             )
         lines.append("")
 
-    active_statuses = {
-        "pending_confirmation",
-        "approved",
-        "exploring",
-        "queued_for_experiment",
-        "experimenting",
-    }
     active_items = [item for item in resolved_items if item.status in active_statuses]
     if active_items:
         lines.append("## 在途活跃分支" if is_zh else "## Live In-Flight Branches")

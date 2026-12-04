@@ -3287,6 +3287,16 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             ),
             task_revision_number=1,
         )
+        pareto_pool.add(
+            ExplorationItem(
+                exploration_id="24",
+                name="Rejected Direction",
+                description="Rejected direction on #3",
+                status="rejected",
+                parent_exploration_ids=["3"],
+            ),
+            task_revision_number=1,
+        )
         en_pareto_brief = write_frontier_brief(
             pareto_pool, "Optimize C1 and C16 throughput"
         ).read_text(encoding="utf-8")
@@ -3302,9 +3312,11 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             or "`#21` Balanced Dual Coalesce (parents: #1; children: #22[active] (+1 retired)) [Pareto]"
             not in en_pareto_brief
             or "`#2` C1 Spike 2 (parents: #0; children: leaf)" not in en_pareto_brief
+            or "`#3` C1 Spike 3 (parents: #0; children: leaf (+1 rejected))" not in en_pareto_brief
             or "2/2 metrics, avg +25%, min +25%" not in en_pareto_brief
             or "## 成熟节点（全量 22 个）" not in zh_pareto_brief
             or "（父节点: #1；子节点: #22[在途] (+1 未采纳)） [Pareto]" not in zh_pareto_brief
+            or "（父节点: #0；子节点: 叶节点 (+1 已驳回)）" not in zh_pareto_brief
             or "（父节点: #0；子节点: 叶节点）" not in zh_pareto_brief
         ):
             raise AssertionError(
