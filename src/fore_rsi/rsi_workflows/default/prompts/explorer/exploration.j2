@@ -15,7 +15,9 @@ Message space: `{{ shared_directory }}` | Pool records: `{{ pool_directory }}`
 {% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}Session meta-knowledge: `{{ knowledge_base.active_session_index_path("meta-knowledge") }}`
 {% endif %}{% if exploration_item.prior_stage_durations %}Completed stage durations (s): {{ exploration_item.prior_stage_durations | tojson }}
 {% endif %}{% if comparison_catalog %}Target comparison keys & `#0` baselines: {{ comparison_catalog | tojson }}
-{% endif %}
+{% endif %}{% if pace_telemetry is defined and pace_telemetry %}Session pace & spend: {{ pace_telemetry | tojson }}{% if node_spend is defined and node_spend %} | Current node spend: {{ node_spend | tojson }}{% endif %}
+{% endif %}{% if pace_telemetry is not defined or not pace_telemetry %}{% if node_spend is defined and node_spend %}Current node spend: {{ node_spend | tojson }}
+{% endif %}{% endif %}
 {% if exploration_item.exploration_id == "0" %}
 You are revising baseline `#0`'s evaluation specification ({{ feedback or 'see the working record' }}). Keep all source files in `{{ exploration_item.code_workspace_path }}` unmodified; update `experiment_spec` and `target_metrics` so the Experimenter can measure the starting revision cleanly.
 {% elif exploration_item.experiment_result is not none %}

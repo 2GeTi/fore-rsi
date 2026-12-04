@@ -182,6 +182,7 @@ class ExperimenterAgent(BaseAgent):
                 "report_markdown_path": report_markdown_path,
                 "resource_grant": resource_grant,
                 "leased_units": list(team.experiment_leases.get(exploration_item_id, ())),
+                "node_spend": self.workflow.node_spend_telemetry(exploration_item_id),
                 "resumed_interrupted": interrupted_run is not None,
                 "interrupted_note": (
                     interrupted_run.note if interrupted_run is not None and interrupted_run.note else None
@@ -201,6 +202,7 @@ class ExperimenterAgent(BaseAgent):
             "report_markdown_path": primary["report_markdown_path"],
             "resource_grant": primary["resource_grant"],
             "leased_units": primary["leased_units"],
+            "node_spend": primary["node_spend"],
             "resumed_interrupted": primary["resumed_interrupted"],
             "interrupted_note": primary["interrupted_note"],
             "batch_assignments": batch_entries if len(batch_entries) > 1 else [],

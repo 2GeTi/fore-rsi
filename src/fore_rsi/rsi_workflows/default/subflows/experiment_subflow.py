@@ -646,10 +646,6 @@ class ExperimentSubflow:
         if accept_additional:
             self.member_capacity_overrides[member] = True
             self.clear_member_deferrals(member)
-        elif self.member_running_ids(member) or any(
-            owner is member for owner in self.assigned_experiments.values()
-        ):
-            self.member_capacity_overrides[member] = False
         else:
             self.member_capacity_overrides.pop(member, None)
 
@@ -905,13 +901,6 @@ class ExperimentSubflow:
                 ):
                     continue
                 capacity_override = self.member_capacity_overrides.get(member)
-                has_existing_load = bool(self.member_running_ids(member)) or bool(existing_batch)
-                if (
-                    capacity_override is False
-                    and has_existing_load
-                    and item_id not in self.interrupted_runs
-                ):
-                    continue
                 pinned_for_item = self.interrupted_item_units(item_id, member)
                 warm_level = self.warm_affinity_level(item, member, usable_free, now)
                 warm_state = self.member_warm_states.get(member)
@@ -1014,7 +1003,10 @@ class ExperimentSubflow:
                 )
                 assignments.append((item_id, grant))
             self.workflow.save_checkpoint()
-            if not self.member_running_ids(member) and self.workflow.has_experiment_runbook():
+            if (
+                self.workflow.has_experiment_runbook()
+                and not member.agent_runtime.has_active_foreground_work()
+            ):
                 await member.reset_conversation_if_bloated()
             failure_reason = await member.run_experiments(assignments)
             self.consecutive_team_failures = 0
@@ -1055,6 +1047,11 @@ class ExperimentSubflow:
         member.turn_settled_ids.clear()
         try:
             if not self.workflow.task.should_stop:
+                if (
+                    self.workflow.has_experiment_runbook()
+                    and not member.agent_runtime.has_active_foreground_work()
+                ):
+                    await member.reset_conversation_if_bloated()
                 failure_reason = await member.check_experiments(due_ids)
                 self.consecutive_team_failures = 0
         except AgentQuotaExhaustedError as error:
@@ -1395,7 +1392,6 @@ class ExperimentSubflow:
             "your_leased_resources": list(self.member_leased_units(member)),
             "your_warm_state": self.describe_member_warm_state(member),
             "accepting_additional_concurrent": override is True,
-            "new_dispatches_paused": override is False,
             "free_resources": list(self.free_units()),
             "active_leases": self.resource_assignments(),
             "active_runs": self.describe_member_runs(member),
@@ -1558,8 +1554,10 @@ class ExperimentSubflow:
             self.assigned_experiments.pop(exploration_item_id, None)
             completion = self.team_experiments.pop(exploration_item_id)
         if owner is not None:
-            override = self.member_capacity_overrides.get(owner)
-            if override is False or (override is True and not self.member_running_ids(owner)):
+            if (
+                self.member_capacity_overrides.get(owner) is True
+                and not self.member_running_ids(owner)
+            ):
                 self.member_capacity_overrides.pop(owner, None)
             if cleanup_evidence is None:
                 all_failed = bool(report.measurements) and all(

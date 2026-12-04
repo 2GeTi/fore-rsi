@@ -264,6 +264,7 @@ class CheckerAgent(BaseAgent):
             experiment_report_path=report_path if report_path.is_file() else None,
             prior_retries=prior_retries,
             in_node_rounds=in_node_rounds,
+            node_spend=self.workflow.node_spend_telemetry(exploration_item_id),
             active_items=exploration_pool.active_items_summary(exclude_id=exploration_item_id),
             stop_conditions=revision.task_submission.constraints.stop_conditions,
             tool=name,

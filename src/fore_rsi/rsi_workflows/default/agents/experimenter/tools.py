@@ -51,16 +51,15 @@ async def set_experiment_capacity(
     *,
     experimenter: "ExperimenterAgent",
 ) -> dict[str, object]:
-    """Proactively advertise or pause capacity to take another concurrent experiment alongside active runs.
+    """Proactively advertise or withdraw spare headroom on your *already-leased* units, or publish warm tags.
 
-    By default, once you track a background experiment, the scheduler never stuffs new experiments
-    onto your already-leased units. Call `set_experiment_capacity(accept_additional=True, reason=...,
-    reusable_tags=[...])` when your active background work leaves sufficient headroom and/or keeps
-    ephemeral warm state (such as a loaded service, dataset, or daemon) that matching queued items
-    should reuse immediately while hot; the grant is consumed when the next item is dispatched so
-    you can reassess load on each launch. Call `set_experiment_capacity(accept_additional=False,
-    reason=...)` when your active run saturates the host or session and no new items should be
-    dispatched to you until an active run finishes.
+    Dedicated free units in `free_resources` are dispatched to idle Experimenters automatically as
+    soon as your turn settles—you do NOT need to call this tool to accept new items onto free pool
+    units. By default, the scheduler never stuffs additional experiments onto units you have already
+    leased. Call `set_experiment_capacity(accept_additional=True, reason=..., reusable_tags=[...])`
+    only when an active background run leaves sufficient spare headroom on your already-leased
+    unit(s) to multiplex another 1-unit item concurrently (or pass `accept_additional=False,
+    reusable_tags=[...]` to withdraw multiplexing on leased units while updating warm tags).
     """
     try:
         return experimenter.workflow.experiments.set_member_capacity(
