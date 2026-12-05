@@ -2,7 +2,7 @@
 
 [English](workflows.md) | 简体中文
 
-ForeRSI 将团队编排逻辑与底层原生 Agent CLI、会话存储解耦。工作流负责定义团队角色、工作组协作关系、推进各阶段的 MCP 工具以及结束条件。你可以直接使用内置的 `default` 或 `inference` 工作流，也可以通过 `fore_rsi` 公开 SDK 用 Python 编写自定义工作流。
+ForeRSI 将团队编排逻辑与底层原生 Agent CLI、会话存储解耦。工作流负责定义团队角色、工作组协作关系、推进各阶段的 MCP 工具以及结束条件。你可以直接使用内置的 `default`、`inference`、`meta_default` 或 `meta_inference` 工作流，也可以通过 `fore_rsi` 公开 SDK 用 Python 编写自定义工作流。
 
 日常任务编写与会话操作请参见[用户指南](guide_zh.md)，命令行参数与会话管理子命令请参见 [CLI 参考](cli_zh.md)。
 
@@ -101,6 +101,22 @@ fore-rsi --session sglang-throughput \
 - 三维目标锁定（模型 × 芯片 × 集群与负载状态）与消息空间：当尚未从兼容的 `--reference` 会话直接复用时，`workgroup-1` 的 `Explorer` 解析模型 `config.json` 与引擎热路径写入 `shared/target_profile.md`（各层精确张量形状、显存占用、硬件规格、通用框架开销、物理算力与带宽上限及待剖析的稳态阶段占比问题），首个常驻 `Experimenter` 采集实机芯片型号、`nvidia-smi topo -m` NVLink/PCIe 互连拓扑、NUMA 亲和性及热权重/热服务耗时基准写入 `shared/experiment_runbook.md`；零上下文启动的 `Explorer`、`Checker`、`Experimenter` 与 `Watchdog` 按需查阅上述共享文档，并可在消息空间沉淀稳态性能拆解（`shared/profiles/`）或可复用微基准脚本（`shared/benchmarks/`），全部可在 `Work progress` 的「消息空间」标签页直接展开查阅。
 - 内置推理知识库（`fore_rsi/rsi_workflows/inference/knowledge_base/`）：`InferenceWorkflow` 在 `KnowledgeBase` 中将涵盖 18 个技术门类的推理 `knowledge/`（注意力与循环状态、MoE 执行、投机解码、量化、多模态生成、多模型与 LoRA、算子设计与融合、编译与图运行时、并行与集合通信、异构硬件、引擎调度、KV 缓存、路由与准入、分离式推理、弹性扩缩容与放置、模型加载与存储、宿主机流式输出、测量剖析与仿真）以及推理专用 `meta-knowledge/`（三维协同定制、跨层架构所有权、推理生态与剖析器检索地图、稳态归因/热服务复用/防作弊规范）叠加在 `default/knowledge_base/` 之上，支持成员按需通过 `index.md` 检索并在运行期通过 `record_knowledge_entry` 持续向 `<session>/knowledge_base/` 沉淀新发现。
 - 热态快速评测与防作弊核验：`Experimenter` 在 `<cache-dir>/workflows/inference/`（或远端 GPU 宿主机共享目录）持久化复用 `HF_HOME`、`TRITON_CACHE_DIR`、`TORCHINDUCTOR_CACHE_DIR` 与 `FLASHINFER_WORKSPACE_BASE`，对算子与数值改动先用 5–20 秒单卡独立脚本验证加速比与精度一致性（记为 `status: "reference"`）再拉起完整模型服务，跨并发等级复用同一热服务并通过 `/flush_cache` 重置缓存，严格核对零错误请求、输出 Token 长度一致性与任务精度，并持续将正交 `mature` 分支合并收敛为一套统一的定制化推理代码库。
+
+## 内置 Meta 工作流（二层工作流演进）
+
+`MetaDefaultWorkflow`（`workflow_name = "meta_default"`）与 `MetaInferenceWorkflow`（`workflow_name = "meta_inference"`，以及通过 `build_meta_workflow_class` 动态包装任意 `DefaultWorkflow` 子类的 `meta_<plugin>`）在 `DefaultWorkflow` 与 `InferenceWorkflow` 之上实现了二层在线工作流共演化：
+
+```bash
+fore-rsi --session sglang-meta \
+  --workflow meta_inference \
+  --harness pi \
+  --model gpt-5.4 \
+  --task tasks/inference-optimization/sglang-throughput_zh.md
+```
+
+- 高样本效率三轮共演化（`MetaEvolutionSubflow`）：针对第一层实验高耗时特点，`meta` 工作组内的 `MetaArchitect` 与 `MetaChecker` 将工作流改版严格控制在最多 3 次以内（开跑前在 `explorer_quota_cap = 2` 轻量探测下生成初始版 `v1` -> 首波探测后基于真实轨迹完成主跃迁改版 `v2` 并放开全量并发 -> 中后期至多一次精调 `v3` 或提前判定 `converged=True`），轮次间隙将 `meta` 工作组静默挂起。
+- 结构化轨迹取证（`build_trajectory_digest` 与 `inspect_session_trajectories`）：`MetaArchitect` 与 `MetaChecker` 先读取 O(1) 会话轨迹摘要——角色/成员 Token 与美元开销、`compute_occupancy_ratio` 算力占用比、`multi_stage_screened_items` 快筛比例、Checker 驳回原因、退役/失败节点、`runtime/workflow.log` 工具拒单与步骤重试以及 `--reference` 历史会话摘要——再按需通过 `mode="transcript"` 检索特定成员或子代理对话片段。
+- 代码空间严格隔离（`MetaWorkflowStore`）：演进生成的 `workflow.py`（含 `evolved_prompt_context()`）、`prompts/` 模板覆盖层与 `knowledge_base/` 经整包校验（`validate_package`）后从 `<session>/meta_workflow/<slug>/` 热挂载至当前会话，结束后可直接通过 `--workflow <path>/workflow.py:<ClassName>` 独立运行；已安装的 ForeRSI `base` 源码全程保持只读不改，针对 `base` 运行时的改进建议通过 `propose_base_patch` 输出为 `<session>/meta_workflow/base_patches/` 下的标准 unified diff 补丁供人类审阅采纳。
 
 ## 构建自定义工作流
 
@@ -233,7 +249,7 @@ class ReviewWorkflow(BaseWorkflow):
 
 ### 本地模块直接运行
 
-在包含 `review_workflow.py` 的目录（或项目根目录）下，向 `--workflow` 传入 `module:ClassName`：
+在包含 `review_workflow.py` 的目录（或项目根目录）下，向 `--workflow` 传入 `module:ClassName` 或 `<path/to/file.py>:ClassName`：
 
 ```bash
 fore-rsi --session review-1 --workflow review_workflow:ReviewWorkflow

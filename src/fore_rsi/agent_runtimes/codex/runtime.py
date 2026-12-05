@@ -107,6 +107,7 @@ class CodexAgentRuntime(AgentRuntime):
         self.saved_thread_id: str | None = None
         self.pending_subagent_thread_ids: set[str] = set()
         self.launched_max_subagents: int | None = agent_config.max_subagents
+        self.launched_system_prompt: str | None = None
         self.config_restart_pending = False
 
     # -------------------------------------------------------------------------
@@ -254,6 +255,7 @@ class CodexAgentRuntime(AgentRuntime):
         if (effective_prompt := self.effective_system_prompt()) is not None:
             settings.extend(["-c", f"developer_instructions={json.dumps(effective_prompt)}"])
         self.launched_max_subagents = self.agent_config.max_subagents
+        self.launched_system_prompt = effective_prompt
         self.config_restart_pending = False
         await server.start(await self.ensure_installed(), settings)
         return server
@@ -297,10 +299,10 @@ class CodexAgentRuntime(AgentRuntime):
         ]
 
     def refresh_agent_config(self) -> None:
-        """Schedule an `app_server` restart on the next idle boundary when `max_subagents` changes."""
-        if (
-            self.app_server is not None
-            and self.launched_max_subagents != self.agent_config.max_subagents
+        """Schedule an `app_server` restart on the next idle boundary when subagent or prompt config changes."""
+        if self.app_server is not None and (
+            self.launched_max_subagents != self.agent_config.max_subagents
+            or self.launched_system_prompt != self.effective_system_prompt()
         ):
             self.config_restart_pending = True
 

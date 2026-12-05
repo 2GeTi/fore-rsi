@@ -1,0 +1,30 @@
+{# SPDX-License-Identifier: Apache-2.0
+   SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project -#}
+{% if checker_feedback %}
+Your previous `{{ stage }}` workflow evolution was rejected by `MetaChecker`:
+
+{{ checker_feedback }}
+
+Refine the files under `{{ meta_package_dir }}` to resolve every issue, then call `submit_workflow_evolution`.
+{% else %}
+Run online workflow evolution `v{{ target_revision }}` (`stage="{{ stage }}"`, revision `{{ target_revision }}/{{ max_meta_revisions }}`) while Layer 1 is live.
+
+### Live Session Forensics Digest
+
+```json
+{{ digest_json }}
+```
+
+### Evolution Objectives (`{{ stage }}`)
+
+1. Forensics first: zoom into the highest-friction or most informative member/subagent transcripts listed in `saved_transcripts` / `recent_ephemeral_subagents` via `inspect_session_trajectories(mode="transcript", workgroup=..., agent=..., grep=...)`, and check `query_explorations` or `{{ frontier_brief_path }}` as needed.
+2. Diagnose root workflow bottlenecks across Layer 1:
+   - Evaluation sample efficiency: are Explorers using cheap `screen` stages (`multi_stage_screened_items`) before long full-scale runs, and is `compute_occupancy_ratio` healthy rather than starving or wasting hardware?
+   - Review & tool friction: what caused `recent_rejected_directions`, `recent_retired_or_failed_items`, `recent_tool_rejections`, or `step_retry_events`?
+   - Knowledge & coordination gaps: what verified domain constraints, failure traps, or verification scripts belong in `{{ meta_package_dir }}/knowledge_base/` or compact `prompts/` overlays so every Explorer/Checker/Experimenter inherits them immediately?
+3. Apply focused updates inside `{{ meta_package_dir }}`:
+   - Edit `workflow.py`, `prompts/`, and/or `knowledge_base/` cleanly, removing any `v{{ current_revision }}` overlay text that proved unhelpful.
+   - If `v{{ current_revision }}` is already well-calibrated and trajectories show clean execution without structural friction, set `converged=true` instead of churning prompts.
+   - Optionally attach targeted `nudges` (`{"workgroup-1/explorer-1": "..."}`) or high-leverage `suggested_directions` for immediate online steering, and emit `propose_base_patch` if any finding belongs in ForeRSI's `base` runtime.
+4. Submit via `submit_workflow_evolution`.
+{% endif %}

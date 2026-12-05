@@ -10,13 +10,13 @@ from pathlib import Path
 from fore_rsi.config import Config
 
 NEW_SESSION_ONLY_OPTIONS = frozenset({
-    "--workflow",
     "--task",
     "--harness",
     "--reference",
 })
 
 RESUME_OVERRIDE_OPTIONS = frozenset({
+    "--workflow",
     "--cache-dir",
     "--model",
     "--effort",
@@ -93,8 +93,14 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             raise SystemExit(2)
 
     if "--workflow" in supplied_options:
-        from fore_rsi.rsi_workflows import validate_workflow_spec
+        from fore_rsi.rsi_workflows import (
+            canonicalize_workflow_spec,
+            validate_workflow_spec,
+        )
 
+        config.workflow.workflow_name = canonicalize_workflow_spec(
+            config.workflow.workflow_name
+        )
         try:
             validate_workflow_spec(config.workflow.workflow_name)
         except ValueError as error:

@@ -23,7 +23,7 @@ import time
 from contextlib import closing, suppress
 from importlib.metadata import distribution
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 from uuid import uuid4
 
 import psutil
@@ -89,6 +89,7 @@ async def verify_end_to_end(
     await verify_multi_gpu_experimenter_dispatch()
     await verify_scalable_pool_usage_and_reporting()
     await verify_checker_pool_and_subagents()
+    await verify_meta_workflow_evolution_and_forensics()
 
     session_name = "e2e-session"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1089,6 +1090,10 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         raise AssertionError("Failed to resolve built-in `DefaultWorkflow`.")
     if load_workflow_class("inference") is not fore_rsi.InferenceWorkflow:
         raise AssertionError("Failed to resolve built-in `InferenceWorkflow`.")
+    if load_workflow_class("meta_default") is not fore_rsi.MetaDefaultWorkflow:
+        raise AssertionError("Failed to resolve built-in `MetaDefaultWorkflow`.")
+    if load_workflow_class("meta-inference") is not fore_rsi.MetaInferenceWorkflow:
+        raise AssertionError("Failed to resolve `meta-inference` alias to `MetaInferenceWorkflow`.")
     verify_builtin_workflows_and_prompts()
     for harness_name in AGENT_ENTRY_POINTS:
         get_agent_runtime_class(harness_name)
@@ -3418,6 +3423,468 @@ def verify_builtin_workflows_and_prompts() -> None:
                     raise AssertionError(
                         f"{wf.workflow_name} `{write_key}` did not instruct agent to call `record_knowledge_entry`."
                     )
+
+
+async def verify_meta_workflow_evolution_and_forensics() -> None:
+    """Verify Layer-2 `meta_*` isolation, `<= 3` revisions, hot-mounting, forensics, and standalone reuse."""
+    import fore_rsi
+    from fore_rsi import (
+        AgentAllocation,
+        AgentConfig,
+        KnowledgeBase,
+        WorkflowConfig,
+        Workgroup,
+    )
+    from fore_rsi.reporting.task_report import write_task_report
+    from fore_rsi.rsi_workflows import load_workflow_class
+    from fore_rsi.rsi_workflows.default.subflows.exploration_subflow import (
+        ExplorationSubflow,
+    )
+    from fore_rsi.rsi_workflows.meta.agents import (
+        MetaArchitectAgent,
+        MetaCheckerAgent,
+        WorkflowEvolutionSubmission,
+    )
+    from fore_rsi.workflow_runtimes import (
+        ExplorationItem,
+        WorkflowRunner,
+        build_trajectory_digest,
+        inspect_session_trajectories,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="frsi-meta-") as tmp:
+        scratch = Path(tmp)
+        await run_meta_workflow_checks(
+            scratch,
+            fore_rsi=fore_rsi,
+            AgentAllocation=AgentAllocation,
+            AgentConfig=AgentConfig,
+            KnowledgeBase=KnowledgeBase,
+            Workgroup=Workgroup,
+            WorkflowConfig=WorkflowConfig,
+            write_task_report=write_task_report,
+            load_workflow_class=load_workflow_class,
+            ExplorationSubflow=ExplorationSubflow,
+            MetaArchitectAgent=MetaArchitectAgent,
+            MetaCheckerAgent=MetaCheckerAgent,
+            WorkflowEvolutionSubmission=WorkflowEvolutionSubmission,
+            ExplorationItem=ExplorationItem,
+            WorkflowRunner=WorkflowRunner,
+            build_trajectory_digest=build_trajectory_digest,
+            inspect_session_trajectories=inspect_session_trajectories,
+        )
+
+
+async def run_meta_workflow_checks(
+    scratch: Path,
+    *,
+    fore_rsi: Any,
+    AgentAllocation: Any,
+    AgentConfig: Any,
+    KnowledgeBase: Any,
+    Workgroup: Any,
+    WorkflowConfig: Any,
+    write_task_report: Any,
+    load_workflow_class: Any,
+    ExplorationSubflow: Any,
+    MetaArchitectAgent: Any,
+    MetaCheckerAgent: Any,
+    WorkflowEvolutionSubmission: Any,
+    ExplorationItem: Any,
+    WorkflowRunner: Any,
+    build_trajectory_digest: Any,
+    inspect_session_trajectories: Any,
+) -> None:
+    """Execute deterministic assertions across `MetaWorkflow`, `MetaWorkflowStore`, and `trajectory_digest`."""
+
+    meta_sess = scratch / "meta-session"
+    meta_wf = fore_rsi.MetaDefaultWorkflow(
+        WorkflowConfig(workflow_name="meta_default"),
+        meta_sess,
+        cache_directory=scratch / "cache",
+    )
+    meta_inf = fore_rsi.MetaInferenceWorkflow(
+        WorkflowConfig(workflow_name="meta_inference"),
+        scratch / "meta-inf-session",
+        cache_directory=scratch / "cache",
+    )
+    if (meta_sess / "meta_workflow").exists():
+        raise AssertionError("`MetaDefaultWorkflow` must not create disk files on read-only construction.")
+
+    sample_sub = WorkflowEvolutionSubmission(
+        summary="Add fast screening gate before full benchmark runs.",
+        changed_files=["workflow.py", "prompts/explorer/system.j2"],
+        nudges={"workgroup-1/explorer-1": "Screen on 1-GPU slice first."},
+        suggested_directions=["Fuse norm + projection"],
+    )
+    for mwf in (meta_wf, meta_inf):
+        meta_renders = (
+            mwf.render_meta_prompt("architect/system.j2"),
+            mwf.render_meta_prompt(
+                "architect/bootstrap.j2",
+                {"task_file_path": scratch / "task.md", "checker_feedback": None},
+            ),
+            mwf.render_meta_prompt(
+                "architect/evolve.j2",
+                {
+                    "stage": "probe",
+                    "current_revision": 1,
+                    "target_revision": 2,
+                    "task_file_path": scratch / "task.md",
+                    "digest_json": "{}",
+                    "checker_feedback": None,
+                },
+            ),
+            mwf.render_meta_prompt("checker/system.j2"),
+            mwf.render_meta_prompt(
+                "checker/check_evolution.j2",
+                {
+                    "stage": "probe",
+                    "target_revision": 2,
+                    "task_file_path": scratch / "task.md",
+                    "submission": sample_sub,
+                    "digest_json": "{}",
+                },
+            ),
+        )
+        if any(not text.strip() for text in meta_renders):
+            raise AssertionError(f"Empty rendered meta prompt in {mwf.workflow_name}.")
+        if (mwf.session_directory / "meta_workflow").exists():
+            raise AssertionError("`render_meta_prompt` must remain side-effect free before scaffolding.")
+
+    # Verify Probe Wave 1 Explorer concurrency cap (`4 -> 2 -> 4`, plus `"unlimited" -> 2`) and `effective_team_roles`.
+    derived_roles = meta_wf.effective_team_roles(
+        {
+            "Explorer": [
+                AgentAllocation(model="gpt-5.4", effort="high", quota=4),
+                AgentAllocation(model="claude-sonnet-4-6", effort="high", quota=0),
+            ],
+            "Checker": [AgentAllocation(model="gemini-4-neon", effort="high", quota=2)],
+        }
+    )
+    if (
+        [a.quota for a in derived_roles["MetaArchitect"]] != [1, 0]
+        or derived_roles["MetaArchitect"][0].model != "gpt-5.4"
+        or [a.quota for a in derived_roles["MetaChecker"]] != [1]
+        or derived_roles["MetaChecker"][0].model != "gemini-4-neon"
+    ):
+        raise AssertionError(f"Unexpected `effective_team_roles` derivation: {derived_roles}")
+
+    meta_wf.exploration = ExplorationSubflow(meta_wf, "")
+    async with meta_wf.agent_scheduler.role_quota_update(
+        {
+            "Explorer": [AgentAllocation(model="gpt-5.4", effort="high", quota=4)],
+            "Checker": [AgentAllocation(model="gpt-5.4", effort="high", quota=2)],
+        }
+    ):
+        pass
+    if meta_wf.exploration.explorer_workgroup_quota() != 4:
+        raise AssertionError("Expected unthrottled Explorer quota 4.")
+    meta_wf.set_explorer_quota_cap(2)
+    if meta_wf.exploration.explorer_workgroup_quota() != 2:
+        raise AssertionError("Expected Probe Wave 1 cap to clamp Explorer quota to 2.")
+    async with meta_wf.agent_scheduler.role_quota_update(
+        {
+            "Explorer": [AgentAllocation(model="gpt-5.4", effort="high", quota="unlimited")],
+            "Checker": [AgentAllocation(model="gpt-5.4", effort="high", quota=2)],
+        }
+    ):
+        pass
+    if meta_wf.exploration.explorer_workgroup_quota() != 2:
+        raise AssertionError("Expected Probe Wave 1 cap to clamp `'unlimited'` Explorer quota to 2.")
+    meta_wf.set_explorer_quota_cap(None)
+    if meta_wf.exploration.explorer_workgroup_quota() != "unlimited":
+        raise AssertionError("Expected lifting `explorer_quota_cap` to restore `'unlimited'` quota.")
+
+    # Scaffold `<session>/meta_workflow/evolved_default/`, test source-guard & broken template rejection, then evolve v1 -> v2 -> v3.
+    fake_source_root = scratch / "fake_fore_rsi_src"
+    fake_source_root.mkdir(parents=True, exist_ok=True)
+    guarded_py = fake_source_root / "guarded.py"
+    guarded_py.write_text("VALUE = 1\n", encoding="utf-8")
+    meta_wf.fore_rsi_source_root = fake_source_root
+    meta_wf.refresh_source_guard()
+    manifest = meta_wf.meta_store.ensure_scaffold()
+    guarded_py.write_text("VALUE = 2\n", encoding="utf-8")
+    try:
+        meta_wf.validate_candidate_package()
+    except ValueError as error:
+        if "guarded.py" not in str(error):
+            raise AssertionError(f"Expected dirty source guard failure on `guarded.py`, got: {error}") from error
+    else:
+        raise AssertionError("Expected base-source modification to fail `validate_candidate_package`.")
+    guarded_py.write_text("VALUE = 1\n", encoding="utf-8")
+    meta_wf.validate_candidate_package()
+
+    pkg_dir = meta_wf.meta_store.package_directory(manifest)
+    bad_tpl = pkg_dir / "prompts" / "explorer" / "system.j2"
+    bad_tpl.parent.mkdir(parents=True, exist_ok=True)
+    bad_tpl.write_text("{% if unclosed %}", encoding="utf-8")
+    try:
+        meta_wf.validate_candidate_package()
+    except ValueError as error:
+        if "Jinja2 template error" not in str(error):
+            raise AssertionError(f"Expected Jinja2 error message, got: {error}") from error
+    else:
+        raise AssertionError("Expected broken `.j2` overlay to fail `validate_candidate_package`.")
+
+    (pkg_dir / "workflow.py").write_text(
+        (pkg_dir / "workflow.py")
+        .read_text(encoding="utf-8")
+        .replace(
+            "return {}",
+            'return {"evolved_gate": "FAST_SCREEN_GATE_ACTIVE"}',
+        ),
+        encoding="utf-8",
+    )
+    bad_tpl.write_text(
+        '{% include "default/explorer/system.j2" %}\n\nEvolved policy: {{ evolved_gate }}\n',
+        encoding="utf-8",
+    )
+    kb_entry_file = (
+        pkg_dir / "knowledge_base" / "meta-knowledge" / "evaluation" / "fast-screen-gate.md"
+    )
+    kb_entry_file.parent.mkdir(parents=True, exist_ok=True)
+    kb_entry_file.write_text(
+        "# Fast Screen Gate Before Full Runs\n\n"
+        "Validate numerical parity and single-slice latency in a lightweight harness before "
+        "allocating multi-unit cluster evaluations.\n\n"
+        "## Motivation\n\n"
+        "Full-scale benchmark runs occupy scarce accelerators for tens of minutes per candidate, "
+        "so catching compilation, shape, or numerical regressions in a 10-second single-device "
+        "screen prevents wasted queue time across every workgroup.\n\n"
+        "## Principles and Judgment\n\n"
+        "Separate cheap correctness and directional throughput screening from final Comparable "
+        "acceptance runs.\n\n"
+        "## Practice\n\n"
+        "Run a single-condition `reference` screen first, then promote clean winners via "
+        "`advance_experiment`.\n\n"
+        "## Boundaries and Exceptions\n\n"
+        "Skip single-device screening only for changes that strictly target multi-node collective "
+        "routing.\n\n"
+        "## Examples and References\n\n"
+        "- Probe Wave 1 trajectory audit in `meta_workflow/changelog.md`.\n",
+        encoding="utf-8",
+    )
+    KnowledgeBase(pkg_dir).record(
+        "meta-knowledge",
+        "evaluation/fast-screen-gate.md",
+        "Run a fast single-slice reference screen before full benchmark runs.",
+        category_title="Evaluation Discipline",
+    )
+
+    manifest = meta_wf.meta_store.commit_revision(
+        manifest,
+        stage="bootstrap",
+        summary="Bootstrap v1 with fast screen gate.",
+        changed_files=[
+            "workflow.py",
+            "prompts/explorer/system.j2",
+            "knowledge_base/meta-knowledge/evaluation/fast-screen-gate.md",
+        ],
+    )
+    manifest = meta_wf.meta_store.commit_revision(
+        manifest,
+        stage="probe",
+        summary="Refine v2 after Probe Wave 1 trajectories.",
+        changed_files=["prompts/explorer/system.j2"],
+    )
+    manifest = meta_wf.meta_store.commit_revision(
+        manifest,
+        stage="co_evolve",
+        summary="Finalize v3 and converge.",
+        changed_files=["workflow.py"],
+    )
+    if manifest.revision != 3 or not manifest.converged:
+        raise AssertionError(f"Expected converged v3 manifest, got: {manifest}")
+    try:
+        meta_wf.meta_store.commit_revision(
+            manifest, stage="co_evolve", summary="v4 must fail", changed_files=[]
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected >3 meta revisions to be rejected.")
+
+    # Verify base patch isolation & traversal rejection.
+    try:
+        meta_wf.meta_store.record_base_patch(
+            manifest,
+            slug="bad-patch",
+            title="Invalid traversal",
+            target_files=["../outside.py"],
+            rationale_markdown="Should fail.",
+            unified_diff="--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected `..` patch target to be rejected.")
+
+    patch_rec = meta_wf.meta_store.record_base_patch(
+        manifest,
+        slug="scheduler-slot-telemetry",
+        title="Expose per-slot wait telemetry",
+        target_files=["src/fore_rsi/workflow_runtimes/agent_scheduler.py"],
+        rationale_markdown="Helps diagnose queue contention across heterogeneous allocations.",
+        unified_diff=(
+            "--- a/src/fore_rsi/workflow_runtimes/agent_scheduler.py\n"
+            "+++ b/src/fore_rsi/workflow_runtimes/agent_scheduler.py\n"
+            "@@ -1,3 +1,4 @@\n"
+            " # SPDX-License-Identifier: Apache-2.0\n"
+            "+# Proposed telemetry hook\n"
+        ),
+    )
+    if not (meta_wf.meta_store.directory / patch_rec.patch_file).is_file():
+        raise AssertionError("Expected `.patch` file under `meta_workflow/base_patches/`.")
+
+    # Hot-mount onto live `meta_wf` AND load standalone via `<file.py>:ClassName` + `resume --workflow`.
+    meta_wf.mount_evolved_package(manifest)
+    live_rendered = meta_wf.render_role_prompt(
+        "explorer/system.j2",
+        {
+            "exploration_database": meta_wf.exploration_pool.database_path,
+            "shared_cache": meta_wf.shared_cache,
+        },
+    )
+    if "FAST_SCREEN_GATE_ACTIVE" not in live_rendered:
+        raise AssertionError("Hot-mounted `meta_wf` did not apply overlay `.j2` + `evolved_prompt_context`.")
+    if not any(
+        entry.slug == "fast-screen-gate"
+        for entry in meta_wf.knowledge_base.list_builtin("meta-knowledge")
+    ):
+        raise AssertionError("Hot-mounted `meta_wf` did not prepend evolved `knowledge_base/` root.")
+
+    spec = meta_wf.meta_store.workflow_file_spec(manifest)
+    standalone_cls = load_workflow_class(spec)
+    standalone_wf = standalone_cls(
+        WorkflowConfig(workflow_name=spec),
+        scratch / "standalone-evolved-session",
+        cache_directory=scratch / "cache",
+    )
+    standalone_rendered = standalone_wf.render_role_prompt(
+        "explorer/system.j2",
+        {
+            "exploration_database": standalone_wf.exploration_pool.database_path,
+            "shared_cache": standalone_wf.shared_cache,
+        },
+    )
+    if "FAST_SCREEN_GATE_ACTIVE" not in standalone_rendered or not any(
+        entry.slug == "fast-screen-gate"
+        for entry in standalone_wf.knowledge_base.list_builtin("meta-knowledge")
+    ):
+        raise AssertionError("Standalone evolved workflow package did not preserve prompts and knowledge_base.")
+
+    # Verify trajectory digest log-friction parsing, report.md links, and `resume --workflow` override.
+    meta_wf.exploration_pool.add(
+        ExplorationItem(
+            exploration_id="0",
+            name="Baseline",
+            description="Reference baseline.",
+            status="mature",
+        ),
+        task_revision_number=1,
+    )
+    log_file = WorkflowRunner.host_log_path(meta_sess)
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log_file.write_text(
+        "2026-01-01 | WARNING | workgroup-1/explorer-1 tool submit_exploration_item rejected "
+        "(step=select_direction, attempt=1): Node name exceeded 28 cells\n",
+        encoding="utf-8",
+    )
+    digest = build_trajectory_digest(meta_sess)
+    friction = digest["tool_and_turn_friction"]
+    assert isinstance(friction, dict)
+    if friction.get("tool_rejection_counts") != {"submit_exploration_item@select_direction": 1}:
+        raise AssertionError(f"Unexpected trajectory digest friction summary: {friction}")
+
+    report_md = write_task_report(meta_wf.exploration_pool, "Optimize throughput").read_text(
+        encoding="utf-8"
+    )
+    if (
+        "meta_workflow/evolved_default/README.md" not in report_md
+        or "base_patches/index.md" not in report_md
+    ):
+        raise AssertionError(f"Expected `report.md` to link evolved workflow & base patches:\n{report_md}")
+
+    rec_path = WorkflowRunner.session_record_path(scratch, "resume-switch")
+    rec_path.parent.mkdir(parents=True, exist_ok=True)
+    rec_path.write_text(
+        json.dumps(
+            {
+                "session_name": "resume-switch",
+                "workflow_name": "default",
+                "workflow_spec": "default",
+                "harness": "pi",
+                "state": "stopped",
+            }
+        ),
+        encoding="utf-8",
+    )
+    _, resolved_spec, merged_cfg, _ = WorkflowRunner.resolve_saved_config(
+        rec_path,
+        WorkflowConfig(workflow_name=spec),
+        {"--workflow"},
+        default_cache_dir=scratch / "cache",
+    )
+    if resolved_spec != spec or merged_cfg.workflow_name != spec:
+        raise AssertionError("`resolve_saved_config` did not honor `--workflow` override on `resume`.")
+
+    # Verify `inspect_session_trajectories` MCP tool (`digest`, `ephemeral` transcript, and path guard).
+    ephemeral_log = WorkflowRunner.runtime_directory(meta_sess) / "ephemeral_subagents" / "probe-1.md"
+    ephemeral_log.parent.mkdir(parents=True, exist_ok=True)
+    ephemeral_log.write_text("# Subagent Probe\nKernel latency dropped from 42us to 27us.\n", encoding="utf-8")
+    meta_group = Workgroup("meta")
+    architect = MetaArchitectAgent(
+        "metaarchitect-1",
+        meta_group,
+        AgentConfig(harness="pi", model="gpt-5.4"),
+        workflow=meta_wf,
+    )
+    meta_checker = MetaCheckerAgent(
+        "metachecker-1",
+        meta_group,
+        AgentConfig(harness="pi", model="gpt-5.4"),
+        workflow=meta_wf,
+    )
+    if not architect.system_prompt or not meta_checker.system_prompt:
+        raise AssertionError("Expected non-empty system prompts on `MetaArchitect` and `MetaChecker`.")
+    digest_res = await inspect_session_trajectories(mode="digest", caller=architect)
+    transcript_res = await inspect_session_trajectories(
+        mode="transcript",
+        workgroup="ephemeral",
+        agent="probe-1",
+        grep="latency",
+        caller=architect,
+    )
+    if (
+        digest_res.get("session_directory") != str(meta_sess.resolve())
+        or not transcript_res.get("found")
+        or "27us" not in str(transcript_res.get("transcript"))
+    ):
+        raise AssertionError(f"Unexpected `inspect_session_trajectories` output: {transcript_res}")
+
+    # Verify read-only `--reference` session digest and `validate_saved_session` manifest check.
+    from fore_rsi.workflow_runtimes.base_workflow import ReferenceSession
+
+    ref_digest = build_trajectory_digest(
+        scratch / "standalone-evolved-session",
+        reference_sessions=(ReferenceSession(name="meta-ref", directory=meta_sess),),
+    )
+    ref_list = ref_digest.get("reference_sessions")
+    if not isinstance(ref_list, list) or len(ref_list) != 1 or ref_list[0].get("total_items") != 1:
+        raise AssertionError(f"Unexpected `--reference` digest summary: {ref_list}")
+
+    fore_rsi.MetaDefaultWorkflow.validate_saved_session(meta_sess)
+    corrupt_sess = scratch / "corrupt-meta-session"
+    corrupt_manifest = corrupt_sess / "meta_workflow" / "manifest.json"
+    corrupt_manifest.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_manifest.write_text("{broken json", encoding="utf-8")
+    try:
+        fore_rsi.MetaDefaultWorkflow.validate_saved_session(corrupt_sess)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected corrupted `meta_workflow/manifest.json` to fail `validate_saved_session`.")
 
 
 async def verify_scalable_pool_usage_and_reporting() -> None:
@@ -5999,8 +6466,6 @@ def build_e2e_workflow_class() -> type:
 
 async def verify_checker_pool_and_subagents() -> None:
     """Verify default 5 subagents, balanced multi-model slots, shared CheckerPool, and `delegate_subagent` MCP."""
-    from typing import Any
-
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 

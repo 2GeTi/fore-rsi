@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import inspect
+import re
 import sys
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -25,14 +26,19 @@ if TYPE_CHECKING:
     from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 WORKFLOW_ENTRY_POINT_GROUP = "fore_rsi.workflows"
+META_ALIAS_RE = re.compile(r"^meta-([A-Za-z0-9_-]+)$")
 
 BUILTIN_WORKFLOWS = {
     "default": "fore_rsi.rsi_workflows.default.workflow:DefaultWorkflow",
     "inference": "fore_rsi.rsi_workflows.inference.workflow:InferenceWorkflow",
+    "meta_default": "fore_rsi.rsi_workflows.meta.workflow:MetaDefaultWorkflow",
+    "meta_inference": "fore_rsi.rsi_workflows.meta.workflow:MetaInferenceWorkflow",
 }
 BUILTIN_STANDBY_SUPPORT = {
     "default": True,
     "inference": True,
+    "meta_default": True,
+    "meta_inference": True,
 }
 
 
@@ -49,34 +55,52 @@ def create_workflow_runner(
     """
     from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
 
+    canonical = canonicalize_workflow_spec(config.workflow.workflow_name)
+    config.workflow.workflow_name = canonical
     return WorkflowRunner(
-        workflow_class=load_workflow_class(config.workflow.workflow_name),
+        workflow_class=load_workflow_class(canonical),
         workflow_config=config.workflow,
         session_name=config.session,
         output_dir=config.output_dir,
         cache_dir=config.cache_dir,
         resume=resume,
         standby=standby,
-        workflow_spec=config.workflow.workflow_name,
+        workflow_spec=canonical,
     )
 
 
+def canonicalize_workflow_spec(workflow_spec: str) -> str:
+    """Normalize `meta-<name>` aliases to `meta_<name>` and resolve `<file.py>:ClassName` paths."""
+    spec = workflow_spec.strip()
+    if ":" in spec:
+        module_or_path, _, class_name = spec.rpartition(":")
+        if module_or_path.endswith(".py"):
+            resolved = Path(module_or_path).expanduser().resolve()
+            return f"{resolved}:{class_name}"
+        return spec
+    if match := META_ALIAS_RE.fullmatch(spec):
+        return f"meta_{match[1].replace('-', '_')}"
+    return spec
+
+
 def validate_workflow_spec(workflow_spec: str) -> None:
-    """Verify `workflow_spec` names a built-in, plugin, or `module:ClassName` workflow.
+    """Verify `workflow_spec` names a built-in, plugin, `module:ClassName`, or `file.py:ClassName` workflow.
 
     Called by `cli/validation.py` and `sessions/host.py` on the foreground launcher so built-in
     workflows succeed without importing full workflow and MCP runtime dependencies twice.
     """
-    if workflow_spec in BUILTIN_WORKFLOWS:
+    spec = canonicalize_workflow_spec(workflow_spec)
+    if spec in BUILTIN_WORKFLOWS:
         return
-    load_workflow_class(workflow_spec)
+    load_workflow_class(spec)
 
 
 def workflow_supports_standby(workflow_spec: str) -> bool:
     """Return `supports_standby` for `workflow_spec` without importing built-in workflow modules."""
-    if workflow_spec in BUILTIN_STANDBY_SUPPORT:
-        return BUILTIN_STANDBY_SUPPORT[workflow_spec]
-    return load_workflow_class(workflow_spec).supports_standby
+    spec = canonicalize_workflow_spec(workflow_spec)
+    if spec in BUILTIN_STANDBY_SUPPORT:
+        return BUILTIN_STANDBY_SUPPORT[spec]
+    return load_workflow_class(spec).supports_standby
 
 
 def validate_saved_workflow_session(workflow_spec: str, session_directory: Path) -> None:
@@ -85,39 +109,58 @@ def validate_saved_workflow_session(workflow_spec: str, session_directory: Path)
 
 
 def load_workflow_class(workflow_spec: str) -> type[BaseWorkflow]:
-    """Resolve `workflow_spec` by registered name or `module:ClassName` and verify `BaseWorkflow` contracts.
-
-    Called by `validate_workflow_spec` for custom/plugin targets and by `create_workflow_runner`
-    inside the detached host so invalid workflow specs fail before creating session state.
+    """Resolve `workflow_spec` by name, `module:ClassName`, or `file.py:ClassName` and verify contracts.
 
     Resolution order:
-        `module:ClassName` --> add cwd & project root to `sys.path` --> `pkgutil.resolve_name`
-        built-in name      --> `BUILTIN_WORKFLOWS[workflow_spec]`   --> `pkgutil.resolve_name`
-        plugin name        --> `entry_points(group="fore_rsi.workflows")` --> `plugin.load()`
+        `<file.py>:ClassName` --> `load_workflow_class_from_file`
+        `module:ClassName`    --> add cwd & project root to `sys.path` --> `pkgutil.resolve_name`
+        built-in name         --> `BUILTIN_WORKFLOWS[spec]`            --> `pkgutil.resolve_name`
+        `meta_<base>`         --> wrap `load_workflow_class(<base>)` via `build_meta_workflow_class`
+        plugin name           --> `entry_points(group="fore_rsi.workflows")` --> `plugin.load()`
             --> verify concrete `BaseWorkflow` subclass with non-empty `workflow_name`
     """
     from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
 
+    spec = canonicalize_workflow_spec(workflow_spec)
     target: object
-    # Stage 1: Resolve explicit `module:ClassName`, built-in alias, or installed entry point.
-    if ":" in workflow_spec:
-        ensure_project_import_paths()
-        try:
-            target = resolve_name(workflow_spec)
-        except (ImportError, AttributeError, ValueError) as error:
-            raise ValueError(f"Cannot load workflow {workflow_spec!r}: {error}") from error
-    elif workflow_spec in BUILTIN_WORKFLOWS:
-        target = resolve_name(BUILTIN_WORKFLOWS[workflow_spec])
+    # Stage 1: Resolve `<file.py>:ClassName`, `module:ClassName`, built-in alias, `meta_<base>`, or plugin.
+    if ":" in spec:
+        module_or_path, _, class_name = spec.rpartition(":")
+        if module_or_path.endswith(".py"):
+            from fore_rsi.rsi_workflows.meta.package_store import (
+                load_workflow_class_from_file,
+            )
+
+            target = load_workflow_class_from_file(Path(module_or_path), class_name)
+        else:
+            ensure_project_import_paths()
+            try:
+                target = resolve_name(spec)
+            except (ImportError, AttributeError, ValueError) as error:
+                raise ValueError(f"Cannot load workflow {workflow_spec!r}: {error}") from error
+    elif spec in BUILTIN_WORKFLOWS:
+        target = resolve_name(BUILTIN_WORKFLOWS[spec])
     else:
         plugins = {item.name: item for item in entry_points(group=WORKFLOW_ENTRY_POINT_GROUP)}
-        plugin = plugins.get(workflow_spec)
-        if plugin is None:
+        plugin = plugins.get(spec)
+        if plugin is not None:
+            target = plugin.load()
+        elif spec.startswith("meta_") and len(spec) > 5:
+            from fore_rsi.rsi_workflows.default.workflow import DefaultWorkflow
+            from fore_rsi.rsi_workflows.meta.workflow import build_meta_workflow_class
+
+            base_cls = load_workflow_class(spec.removeprefix("meta_"))
+            if not issubclass(base_cls, DefaultWorkflow):
+                raise ValueError(
+                    f"Meta-workflow {workflow_spec!r} requires a DefaultWorkflow-compatible base class."
+                )
+            target = build_meta_workflow_class(base_cls)
+        else:
             available = ", ".join(available_workflow_names())
             raise ValueError(
                 f"Unknown workflow {workflow_spec!r}. "
-                f"Available workflows: {available} (or pass module:ClassName)."
+                f"Available workflows: {available} (or pass module:ClassName or path/workflow.py:ClassName)."
             )
-        target = plugin.load()
 
     # Stage 2: Enforce concrete `BaseWorkflow` subclass and required `workflow_name` identifier.
     if not isinstance(target, type) or not issubclass(target, BaseWorkflow) or inspect.isabstract(target):

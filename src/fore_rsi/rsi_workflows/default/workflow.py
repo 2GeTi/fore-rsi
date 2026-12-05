@@ -11,11 +11,11 @@ and keeps `<session>/report.md` synchronized with live and terminal pool updates
 import asyncio
 import json
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from time import monotonic
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal
 
 from loguru import logger
 
@@ -31,6 +31,7 @@ from fore_rsi.reporting.task_report import write_task_report
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.prompt_renderer import render_prompt_from_dirs
 from fore_rsi.utils.terminal import run_terminal
+from fore_rsi.workflow_runtimes.agent_scheduler import AgentAllocation
 from fore_rsi.workflow_runtimes.base_agent import (
     TURN_RUNTIME_EXCEPTIONS,
     AgentState,
@@ -145,6 +146,7 @@ class DefaultWorkflow(BaseWorkflow):
         self.watchdog_wake_reasons: list[str] = []
         self.exploration_pool.on_update = self.request_report_refresh
         self.knowledge_base.on_update = self.request_report_refresh
+        self.explorer_quota_cap: int | None = None
         self.checker_pool: CheckerPool | None = None
         self.exploration: ExplorationSubflow
         self.experiments: ExperimentSubflow
@@ -203,11 +205,9 @@ class DefaultWorkflow(BaseWorkflow):
         if self.resume:
             self.prepare_resumed_identities()
             if (existing_revision := self.task.current_task) is not None:
-                team_roles = {
-                    role_name: allocations
-                    for role_name, allocations in existing_revision.task_submission.agent_team.roles.items()
-                    if role_name != CoordinatorAgent.role_name
-                }
+                team_roles = self.effective_team_roles(
+                    existing_revision.task_submission.agent_team.roles
+                )
                 async with self.agent_scheduler.role_quota_update(team_roles):
                     pass
 
@@ -271,21 +271,27 @@ class DefaultWorkflow(BaseWorkflow):
                 if start_revision is not None and not self.stop_requested.is_set():
                     self.task.start_clock()
                     self.on_usage_updated(self.collect_usage())
-                    workers.extend((
-                        self.subflow_tasks.create_task(self.relay_task_revisions(start_revision)),
-                        self.subflow_tasks.create_task(self.experiments.run()),
-                        self.subflow_tasks.create_task(run_watchdog_subflow(self, workspace_id)),
-                        self.subflow_tasks.create_task(self.publish_task_reports()),
-                    ))
-                    exploration = self.subflow_tasks.create_task(self.exploration.run())
-                    workers.append(exploration)
-                    await asyncio.wait(
-                        (exploration, task_stop_waiter, operator_stop_waiter),
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
+                    await self.before_exploration_start(workspace_id, start_revision)
                     if not self.task.should_stop and not self.stop_requested.is_set():
-                        exploration.result()
-                        completed = True
+                        workers.extend((
+                            self.subflow_tasks.create_task(self.relay_task_revisions(start_revision)),
+                            self.subflow_tasks.create_task(self.experiments.run()),
+                            self.subflow_tasks.create_task(run_watchdog_subflow(self, workspace_id)),
+                            self.subflow_tasks.create_task(self.publish_task_reports()),
+                            *(
+                                self.subflow_tasks.create_task(coro)
+                                for coro in self.extra_subflow_workers(workspace_id, start_revision)
+                            ),
+                        ))
+                        exploration = self.subflow_tasks.create_task(self.exploration.run())
+                        workers.append(exploration)
+                        await asyncio.wait(
+                            (exploration, task_stop_waiter, operator_stop_waiter),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if not self.task.should_stop and not self.stop_requested.is_set():
+                            exploration.result()
+                            completed = True
         except BaseException as error:
             self.shutting_down = True
             if (fault := first_recoverable_fault(error)) is not None:
@@ -826,19 +832,49 @@ class DefaultWorkflow(BaseWorkflow):
                 continue
             await self.deliver_agent_notice(member, formatted, sender=watchdog, steer=True)
 
+    def effective_team_roles(
+        self,
+        roles: Mapping[str, Sequence[AgentAllocation]],
+    ) -> dict[str, list[AgentAllocation]]:
+        """Return non-entry team role allocations derived from `TaskSubmission.agent_team.roles`."""
+        return {
+            role_name: list(allocations)
+            for role_name, allocations in roles.items()
+            if role_name != CoordinatorAgent.role_name
+        }
+
+    async def before_exploration_start(
+        self,
+        workspace_id: str,
+        start_revision: TaskRevision,
+    ) -> None:
+        """Hook awaited once `start_revision` is active before launching team subflows."""
+
+    def extra_subflow_workers(
+        self,
+        workspace_id: str,
+        start_revision: TaskRevision,
+    ) -> Sequence[Coroutine[Any, Any, object]]:
+        """Return additional background subflow coroutines to supervise alongside exploration."""
+        return ()
+
+    def active_prompts_dirs(self) -> tuple[Path, ...]:
+        """Return ordered Jinja2 prompt search roots active for this workflow instance."""
+        return self.prompts_dirs
+
     def render_role_prompt(
         self,
         template: str,
         context: Mapping[str, object] | None = None,
     ) -> str:
-        """Render role template `template` across `self.prompts_dirs` with workflow-scoped context.
+        """Render role template `template` across `self.active_prompts_dirs()` with workflow context.
 
         Called by `Coordinator`, `Explorer`, `Checker`, `Experimenter`, and `Watchdog` so domain
-        subclasses such as `InferenceWorkflow` override only the templates and context variables
-        that differ while inheriting shared role orchestration and fallback templates.
+        or meta-evolved workflows override only the templates and context variables that differ
+        while inheriting shared role orchestration and fallback templates.
         """
         merged_context = {**self.extra_prompt_context(), **(context or {})}
-        return render_prompt_from_dirs(template, self.prompts_dirs, merged_context)
+        return render_prompt_from_dirs(template, self.active_prompts_dirs(), merged_context)
 
     def extra_prompt_context(self) -> dict[str, object]:
         """Return workflow-scoped Jinja2 variables merged into every `render_role_prompt` call."""
@@ -871,9 +907,7 @@ class DefaultWorkflow(BaseWorkflow):
             wall_secs = 0
             unit_secs = 0
             for item in self.exploration_pool.list():
-                secs = sum(max(0, s) for s in item.prior_stage_durations) + (
-                    item.experiment_duration_seconds or 0
-                )
+                secs = item.total_experiment_seconds()
                 if secs > 0:
                     wall_secs += secs
                     unit_secs += secs * max(1, item.required_units)

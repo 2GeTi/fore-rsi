@@ -185,6 +185,10 @@ class AgentTeamGraph(ScrollView):
             (m for m in snapshot.members if m.role == "Watchdog"),
             key=lambda m: member_number_key(m.agent),
         )
+        meta_members = sorted(
+            (m for m in snapshot.members if m.workgroup == "meta"),
+            key=lambda m: (0 if m.role == "MetaArchitect" else 1, member_number_key(m.agent)),
+        )
         pool_checkers = sorted(
             (m for m in snapshot.members if m.role == "Checker" and m.workgroup == "checkers"),
             key=lambda m: member_number_key(m.agent),
@@ -230,6 +234,19 @@ class AgentTeamGraph(ScrollView):
                 completed=completed,
                 shared_model=shared_model,
                 watchdog_reviews=snapshot.watchdog_review_count,
+            )
+            self.place_card(card)
+            ctrl_y += card.height + TEAM_ROW_GAP
+
+        for meta_member in meta_members:
+            card = self.build_singleton_card(
+                meta_member,
+                x=CTRL_X,
+                y=ctrl_y,
+                width=CTRL_WIDTH,
+                live=live,
+                completed=completed,
+                shared_model=shared_model,
             )
             self.place_card(card)
             ctrl_y += card.height + TEAM_ROW_GAP
@@ -729,6 +746,8 @@ class AgentTeamGraph(ScrollView):
             return "全局"
         if workgroup == "watchdog":
             return "巡查"
+        if workgroup == "meta":
+            return "元演化"
         if workgroup == "checkers":
             return "审核池"
         if workgroup == "experiments":
@@ -798,6 +817,12 @@ class AgentTeamGraph(ScrollView):
                     else self.app.tr("Reviewing finish…")
                 ),
                 "review_workflow": self.app.tr("Cross-branch review…"),
+                "bootstrap_workflow": self.app.tr("Bootstrapping workflow…"),
+                "evolve_workflow_probe": self.app.tr("Evolving workflow…"),
+                "evolve_workflow_co_evolve": self.app.tr("Evolving workflow…"),
+                "check_evolution_bootstrap": self.app.tr("Auditing workflow…"),
+                "check_evolution_probe": self.app.tr("Auditing workflow…"),
+                "check_evolution_co_evolve": self.app.tr("Auditing workflow…"),
             }
             label = step_map.get(step, self.app.tr("Running…"))
             if member.active_subagents > 0:

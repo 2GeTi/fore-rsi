@@ -309,7 +309,15 @@ def discover_saved_members(session_directory: Path) -> set[tuple[str, str]]:
 
 def agent_sort_key(agent_name: str) -> tuple[int, str, int]:
     """Order `explorer` before `checker` within a workgroup and sort numbered suffixes numerically."""
-    role_rank = {"coordinator": 0, "watchdog": 1, "explorer": 2, "checker": 3, "experimenter": 4}
+    role_rank = {
+        "coordinator": 0,
+        "watchdog": 1,
+        "metaarchitect": 2,
+        "metachecker": 3,
+        "explorer": 4,
+        "checker": 5,
+        "experimenter": 6,
+    }
     if match := re.fullmatch(r"([a-z0-9_]+)-(\d+)", agent_name):
         prefix, number = match[1], int(match[2])
         return (role_rank.get(prefix, 9), prefix, number)

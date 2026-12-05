@@ -28,6 +28,13 @@ if TYPE_CHECKING:
     )
     from fore_rsi.rsi_workflows.default.workflow import DefaultWorkflow
     from fore_rsi.rsi_workflows.inference.workflow import InferenceWorkflow
+    from fore_rsi.rsi_workflows.meta.agents import MetaArchitectAgent, MetaCheckerAgent
+    from fore_rsi.rsi_workflows.meta.package_store import MetaWorkflowStore
+    from fore_rsi.rsi_workflows.meta.workflow import (
+        MetaDefaultWorkflow,
+        MetaInferenceWorkflow,
+        build_meta_workflow_class,
+    )
     from fore_rsi.workflow_runtimes.agent_scheduler import (
         AgentAllocation,
         AgentScheduler,
@@ -51,6 +58,10 @@ if TYPE_CHECKING:
         validate_knowledge_tree,
     )
     from fore_rsi.workflow_runtimes.run_state import WorkflowState
+    from fore_rsi.workflow_runtimes.trajectory_digest import (
+        build_trajectory_digest,
+        inspect_session_trajectories,
+    )
     from fore_rsi.workflow_runtimes.workgroup import Workgroup, Workgroups
 
 LAZY_EXPORTS = {
@@ -70,6 +81,11 @@ LAZY_EXPORTS = {
     "KnowledgeEntry": "fore_rsi.workflow_runtimes.knowledge_base:KnowledgeEntry",
     "KnowledgeKind": "fore_rsi.workflow_runtimes.knowledge_base:KnowledgeKind",
     "MemberUsage": "fore_rsi.agent_runtimes.usage:MemberUsage",
+    "MetaArchitectAgent": "fore_rsi.rsi_workflows.meta.agents:MetaArchitectAgent",
+    "MetaCheckerAgent": "fore_rsi.rsi_workflows.meta.agents:MetaCheckerAgent",
+    "MetaDefaultWorkflow": "fore_rsi.rsi_workflows.meta.workflow:MetaDefaultWorkflow",
+    "MetaInferenceWorkflow": "fore_rsi.rsi_workflows.meta.workflow:MetaInferenceWorkflow",
+    "MetaWorkflowStore": "fore_rsi.rsi_workflows.meta.package_store:MetaWorkflowStore",
     "ModelPricing": "fore_rsi.agent_runtimes.pricing:ModelPricing",
     "PricingTier": "fore_rsi.agent_runtimes.pricing:PricingTier",
     "Quota": "fore_rsi.workflow_runtimes.agent_scheduler:Quota",
@@ -81,7 +97,10 @@ LAZY_EXPORTS = {
     "Workgroups": "fore_rsi.workflow_runtimes.workgroup:Workgroups",
     "WorkflowConfig": "fore_rsi.config:WorkflowConfig",
     "WorkflowState": "fore_rsi.workflow_runtimes.run_state:WorkflowState",
+    "build_meta_workflow_class": "fore_rsi.rsi_workflows.meta.workflow:build_meta_workflow_class",
+    "build_trajectory_digest": "fore_rsi.workflow_runtimes.trajectory_digest:build_trajectory_digest",
     "collect_session_usage": "fore_rsi.agent_runtimes.usage:collect_session_usage",
+    "inspect_session_trajectories": "fore_rsi.workflow_runtimes.trajectory_digest:inspect_session_trajectories",
     "knowledge_template_path": "fore_rsi.workflow_runtimes.knowledge_base:knowledge_template_path",
     "query_explorations": "fore_rsi.workflow_runtimes.exploration_pool:query_explorations",
     "record_knowledge_entry": "fore_rsi.workflow_runtimes.knowledge_base:record_knowledge_entry",
@@ -107,6 +126,11 @@ __all__ = [
     "KnowledgeEntry",
     "KnowledgeKind",
     "MemberUsage",
+    "MetaArchitectAgent",
+    "MetaCheckerAgent",
+    "MetaDefaultWorkflow",
+    "MetaInferenceWorkflow",
+    "MetaWorkflowStore",
     "ModelPricing",
     "PricingTier",
     "Quota",
@@ -118,7 +142,10 @@ __all__ = [
     "WorkflowState",
     "Workgroup",
     "Workgroups",
+    "build_meta_workflow_class",
+    "build_trajectory_digest",
     "collect_session_usage",
+    "inspect_session_trajectories",
     "knowledge_template_path",
     "query_explorations",
     "record_knowledge_entry",

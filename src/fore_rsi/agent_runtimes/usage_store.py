@@ -58,6 +58,8 @@ BUILTIN_ROLE_NAMES: dict[str, str] = {
     "checker": "Checker",
     "experimenter": "Experimenter",
     "watchdog": "Watchdog",
+    "metaarchitect": "MetaArchitect",
+    "metachecker": "MetaChecker",
 }
 
 MAX_CACHED_TRANSCRIPTS = 16_384
@@ -443,17 +445,19 @@ def infer_role_name(agent_name: str, role_lookup: Mapping[str, str]) -> str:
 
 
 def workgroup_rank(workgroup_name: str) -> int:
-    """Order `global` (`0`), `watchdog` (`1`), `checkers` (`2`), `experiments` (`3`), then `workgroup-N`."""
+    """Order `global` (`0`), `watchdog` (`1`), `meta` (`2`), `checkers` (`3`), `experiments` (`4`), then `workgroup-N`."""
     if workgroup_name == WorkflowConfig.GLOBAL_WORKGROUP_NAME:
         return 0
     if workgroup_name == "watchdog":
         return 1
-    if workgroup_name == "checkers":
+    if workgroup_name == "meta":
         return 2
-    if workgroup_name == "experiments":
+    if workgroup_name == "checkers":
         return 3
+    if workgroup_name == "experiments":
+        return 4
     if match := re.fullmatch(r"workgroup-(\d+)", workgroup_name):
-        return 3 + int(match[1])
+        return 4 + int(match[1])
     return 999_999
 
 

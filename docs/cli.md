@@ -8,7 +8,7 @@ Reference for `fore-rsi` commands, options, exit codes, and session files. For t
 
 ```text
 fore-rsi [SESSION_OPTIONS] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
-fore-rsi [SESSION_OPTIONS] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [LOGGING_OPTIONS] resume
+fore-rsi [SESSION_OPTIONS] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [LOGGING_OPTIONS] resume
 fore-rsi [LOGGING_OPTIONS] [--output-dir PATH] list
 fore-rsi [LOGGING_OPTIONS] [--output-dir PATH] stop --session NAME
 fore-rsi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME
@@ -56,11 +56,12 @@ Resume an existing workflow session from its saved task revisions, active elapse
 # Resume the default session or a named session
 fore-rsi resume --session sglang-throughput
 
-# Optionally override entry model/effort or retry budgets when resuming
+# Optionally override workflow, entry model/effort, or retry budgets when resuming
 fore-rsi resume --session sglang-throughput --model gpt-5.4 --effort high
+fore-rsi resume --session sglang-throughput --workflow outputs/sglang-throughput/meta_workflow/evolved_inference/workflow.py:EvolvedInferenceWorkflow
 ```
 
-- Requires an interactive terminal and an existing saved session (`default` when `--session` is omitted); exits with code `2` if the session does not exist or if `--workflow`, `--task`, `--harness`, or `--reference` is supplied.
+- Requires an interactive terminal and an existing saved session (`default` when `--session` is omitted); exits with code `2` if the session does not exist or if `--task`, `--harness`, or `--reference` is supplied.
 - Reattaches directly when the session is already `running`, or verifies backend CLI authentication and resumes execution when `stopped`, `interrupted`, `failed`, or `completed`.
 - Continues in-flight exploration workgroups, candidate checkouts, and queued/interrupted experiments automatically when no task-wide stop was latched (having Experimenters inspect and clean up interrupted test resources on restart), or opens in interactive Coordinator mode when a prior `time_budget`, `token_budget`, `cost_budget`, `stop_conditions`, or user `stop_workflow` (`operator`) latch or `completed` state awaits updated user instructions.
 
@@ -137,11 +138,11 @@ fore-rsi delete --session sglang-throughput
 
 ### Workflow options
 
-`--workflow`, `--task`, `--harness`, and `--reference` apply only when starting a new session (`run` or default launch). `--model`, `--effort`, `--max-attempts`, `--max-rounds-without-progress`, and `--cache-dir` also work with `resume` to override saved settings. Passing workflow options or `--cache-dir` with `list`, `stop`, or `delete` exits with code `2`.
+`--task`, `--harness`, and `--reference` apply only when starting a new session (`run` or default launch). `--workflow`, `--model`, `--effort`, `--max-attempts`, `--max-rounds-without-progress`, and `--cache-dir` also work with `resume` to override saved settings. Passing workflow options or `--cache-dir` with `list`, `stop`, or `delete` exits with code `2`.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--workflow NAME \| MODULE:CLASS` | `default` | Built-in workflow name (`default` or `inference`), installed `fore_rsi.workflows` entry-point plugin, or Python `module:ClassName` import target resolved from the working directory or project root |
+| `--workflow NAME \| MODULE:CLASS \| FILE.py:CLASS` | `default` | Built-in workflow (`default`, `inference`, `meta_default`, or `meta_inference`; `meta-default` and `meta-inference` aliases are also accepted), installed `fore_rsi.workflows` plugin (including `meta_<plugin>`), Python `module:ClassName` target, or `<path/to/file.py>:ClassName` workflow module |
 | `--task PATH` | None | Markdown task file resolved relative to the current working directory and sent automatically to the entry agent at startup |
 | `--reference SESSION [SESSION ...]` | None | One or more existing prior session names exposed read-only (`report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, `shared/`) so the new team can selectively adopt compatible `mature` frontier nodes and `knowledge_base/` entries as its starting point or inspect code and findings without mutating earlier sessions. Accepts space-separated names (`--reference s1 s2`) or repeated `--reference` flags |
 | `--harness {pi,codex,claude,agy}` | `pi` | Default native agent CLI runtime for the entry agent and roles without an explicit `harness` allocation (`antigravity` is also accepted as an alias) |
@@ -205,6 +206,16 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
 │   └── meta-knowledge/
 │       ├── index.md
 │       └── <category>/<slug>.md
+├── meta_workflow/
+│   ├── manifest.json
+│   ├── changelog.md
+│   ├── <workflow_slug>/
+│   │   ├── workflow.py
+│   │   ├── prompts/
+│   │   └── knowledge_base/
+│   └── base_patches/
+│       ├── index.md
+│       └── <slug>.{patch,md}
 └── runtime/
     ├── workflow.json
     ├── workflow.log
