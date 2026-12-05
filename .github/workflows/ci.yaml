@@ -113,6 +113,7 @@ jobs:
         run: |
           set -euo pipefail
           uv build --wheel --out-dir dist
+          uvx twine check --strict dist/*.whl
           WHEEL=$(ls "$GITHUB_WORKSPACE"/dist/*.whl)
           cd "$RUNNER_TEMP"
           uv run --isolated --no-project --python 3.13 --with "$WHEEL" \

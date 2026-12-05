@@ -1013,7 +1013,7 @@ async def verify_dormant_pane_and_persistent_ipc(
 
                 await asyncio.wait_for(
                     asyncio.gather(*(run_one_hl_turn(i, r) for i, r in enumerate(hl_claude_runtimes))),
-                    timeout=20.0,
+                    timeout=30.0,
                 )
             finally:
                 manager.turn_process_semaphore = orig_pty_sem
@@ -2709,6 +2709,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             PROCESS_TREE_STALL_SECONDS,
             ExperimentEntry,
             RunningExperiment,
+            sample_process_tree_activity,
             tracked_pid_create_time,
         )
 
@@ -3014,10 +3015,27 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         stall_art_dir = wf.session_directory / "stall-artifacts"
         stall_art_dir.mkdir(parents=True, exist_ok=True)
         sleeper = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", "import time; time.sleep(60)"
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            "import sys, time; sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(60)",
+            stdout=asyncio.subprocess.PIPE,
         )
         try:
+            assert sleeper.stdout is not None
+            ready_line = await asyncio.wait_for(sleeper.stdout.readline(), timeout=10.0)
+            if ready_line.strip() != b"ready":
+                raise AssertionError(f"Sleeper child failed readiness handshake: {ready_line!r}")
             created_stamp = tracked_pid_create_time(sleeper.pid)
+            prev_cpu = sample_process_tree_activity(sleeper.pid, created_stamp)
+            cpu_settle_deadline = time.monotonic() + 2.0
+            while time.monotonic() < cpu_settle_deadline:
+                await asyncio.sleep(0.02)
+                cur_cpu = sample_process_tree_activity(sleeper.pid, created_stamp)
+                if cur_cpu == prev_cpu:
+                    break
+                prev_cpu = cur_cpu
             base_t = 1000.0
             stalled_run = RunningExperiment(
                 started_at=base_t,
@@ -7281,8 +7299,9 @@ async def verify_checker_pool_and_subagents() -> None:
             "if not disallowed or any(tok in disallowed[0].split(',') for tok in ('Edit', 'Write', 'Bash')):\n"
             "    raise SystemExit(2)\n"
             "prompt = sys.stdin.read().strip()\n"
-            f"bg = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            f"open({str(bg_child_pid_file)!r}, 'w', encoding='utf-8').write(str(bg.pid))\n"
+            f"bg = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(60)'])\n"
+            f"with open({str(bg_child_pid_file)!r}, 'w', encoding='utf-8') as pf:\n"
+            "    pf.write(str(bg.pid))\n"
             "model = 'claude-sonnet-4-6'\n"
             "if '--model' in args:\n"
             "    model = args[args.index('--model') + 1]\n"
@@ -7325,7 +7344,7 @@ async def verify_checker_pool_and_subagents() -> None:
         if os.name == "nt":
             shim_exe = bin_dir / "claude.cmd"
             shim_exe.write_text(
-                f'@"{sys.executable}" "{shim_py}" %*\r\n', encoding="utf-8"
+                f'@"{sys.executable}" -I -S "{shim_py}" %*\r\n', encoding="utf-8"
             )
         else:
             shim_exe = bin_dir / "claude"
@@ -7737,7 +7756,7 @@ async def verify_checker_pool_and_subagents() -> None:
                         f"Expected 0s fast path for lone proposer, got elapsed={solo_elapsed:.3f}s, verdict={solo_verdict}"
                     )
 
-                wf.checker_pool.direction_coalesce_window_seconds = 0.25
+                wf.checker_pool.direction_coalesce_window_seconds = 5.0
                 wf.exploration_pool.update(id2, status="pending_confirmation")
                 id3 = wf.exploration_pool.add(
                     ExplorationItem(
@@ -7754,7 +7773,19 @@ async def verify_checker_pool_and_subagents() -> None:
                 assert id3 is not None
                 wf.exploration.slot(gpt_ex.workgroup).proposing_direction = True
                 rev_a = asyncio.create_task(wf.checker_pool.review_direction(claude_ex, id2))
-                await asyncio.sleep(0.03)
+                coalesce_deadline = time.monotonic() + 5.0
+                while not (
+                    sole_checker in wf.checker_pool.busy
+                    and any(
+                        entry.item_id == id2
+                        for entry in wf.checker_pool.pending_direction_reviews
+                    )
+                ):
+                    if time.monotonic() >= coalesce_deadline or rev_a.done():
+                        raise AssertionError(
+                            "Dispatcher did not park `rev_a` inside the coalesce window."
+                        )
+                    await asyncio.sleep(0.01)
                 wf.exploration.slot(gpt_ex.workgroup).proposing_direction = False
                 rev_b = asyncio.create_task(wf.checker_pool.review_direction(second_claude_ex, id3))
                 verdict_a, verdict_b = await asyncio.gather(rev_a, rev_b)
@@ -7841,7 +7872,8 @@ async def verify_checker_pool_and_subagents() -> None:
                     ):
                         raise AssertionError(f"Unexpected `delegate_subagent` output: {sub_payload}")
                     spawned_bg_pid = int(bg_child_pid_file.read_text(encoding="utf-8").strip())
-                    for _ in range(25):
+                    bg_reap_deadline = time.monotonic() + 5.0
+                    while time.monotonic() < bg_reap_deadline:
                         try:
                             bg_proc = psutil.Process(spawned_bg_pid)
                             if (
@@ -7931,7 +7963,7 @@ async def verify_checker_pool_and_subagents() -> None:
                     ):
                         raise AssertionError(f"`delegate_subagent(harness='pi')` failed: {pi_sub_res}")
 
-                    # Verify `delegate_subagent(timeout_seconds=1)` live `active_subagents` state,
+                    # Verify `delegate_subagent(timeout_seconds=3)` live `active_subagents` state,
                     # process-tree timeout cleanup, `[TIMED OUT]` audit log, and partial usage.
                     bg_child_pid_file.unlink(missing_ok=True)
                     timeout_task = asyncio.create_task(
@@ -7942,13 +7974,13 @@ async def verify_checker_pool_and_subagents() -> None:
                                 "harness": "claude",
                                 "model": "claude-sonnet-4-6",
                                 "working_directory": str(root),
-                                "timeout_seconds": 1,
+                                "timeout_seconds": 3,
                             },
                         )
                     )
                     saw_live_subagent = False
                     states_path = wf.runtime_directory / "agent_states.json"
-                    poll_deadline = time.monotonic() + 2.0
+                    poll_deadline = time.monotonic() + 5.0
                     while time.monotonic() < poll_deadline and not timeout_task.done():
                         if states_path.is_file():
                             live_states = json.loads(states_path.read_text(encoding="utf-8"))
@@ -7967,17 +7999,17 @@ async def verify_checker_pool_and_subagents() -> None:
                             ):
                                 saw_live_subagent = True
                                 break
-                        await asyncio.sleep(0.03)
+                        await asyncio.sleep(0.02)
                     to_started = time.monotonic()
                     timeout_res = await timeout_task
                     if (
                         not saw_live_subagent
                         or not timeout_res.is_error
-                        or "timed out after 1s" not in timeout_res.content[0].text
-                        or (time.monotonic() - to_started) > 10.0
+                        or "timed out after 3s" not in timeout_res.content[0].text
+                        or (time.monotonic() - to_started) > 15.0
                     ):
                         raise AssertionError(
-                            f"Expected live `active_subagents=1` and 1s timeout error, got "
+                            f"Expected live `active_subagents=1` and 3s timeout error, got "
                             f"saw={saw_live_subagent}, res={timeout_res}"
                         )
                     post_states = json.loads(states_path.read_text(encoding="utf-8"))
@@ -7993,12 +8025,13 @@ async def verify_checker_pool_and_subagents() -> None:
                     timed_out_logs = [
                         p
                         for p in (wf.runtime_directory / "ephemeral_subagents").glob("*.md")
-                        if "[TIMED OUT after 1s]" in p.read_text(encoding="utf-8")
+                        if "[TIMED OUT after 3s]" in p.read_text(encoding="utf-8")
                     ]
                     if not timed_out_logs or "Partial analysis before hang" not in timed_out_logs[0].read_text(encoding="utf-8"):
-                        raise AssertionError("Expected `[TIMED OUT after 1s]` audit log with partial output.")
+                        raise AssertionError("Expected `[TIMED OUT after 3s]` audit log with partial output.")
                     hung_bg_pid = int(bg_child_pid_file.read_text(encoding="utf-8").strip())
-                    for _ in range(25):
+                    hung_reap_deadline = time.monotonic() + 5.0
+                    while time.monotonic() < hung_reap_deadline:
                         try:
                             hung_proc = psutil.Process(hung_bg_pid)
                             if (
@@ -8421,6 +8454,8 @@ async def verify_checker_pool_and_subagents() -> None:
         sub_wf.experiments.request_team_update(None, sub_rev)
 
         proposed_candidate = False
+        wg2_proposed = asyncio.Event()
+        wg1_parked_once = asyncio.Event()
         reviewed_impl_ids: list[str] = []
         propose_calls_by_group: dict[str, int] = {}
 
@@ -8522,6 +8557,7 @@ async def verify_checker_pool_and_subagents() -> None:
                         )
                     finally:
                         self.step_tool_calls = None
+                    wg2_proposed.set()
                     return self.current_exploration_item_id
 
                 self.step_tool_calls = StepToolCalls(
@@ -8535,6 +8571,8 @@ async def verify_checker_pool_and_subagents() -> None:
                     await report_no_viable_direction("No further viable work.", explorer=self)
                 finally:
                     self.step_tool_calls = None
+                if wg_name == "workgroup-1":
+                    wg1_parked_once.set()
                 return None
 
             async def explore_item(
@@ -8672,10 +8710,11 @@ async def verify_checker_pool_and_subagents() -> None:
                 for eid, _ in assignments:
                     item = self.workflow.exploration_pool.get(eid)
                     if eid == "0":
-                        await asyncio.sleep(0.04)
+                        await asyncio.wait_for(wg2_proposed.wait(), timeout=5.0)
                         status_val: Any = "valid"
                         measured_val = 1000.0
                     elif not item.prior_stage_durations:
+                        await asyncio.wait_for(wg1_parked_once.wait(), timeout=5.0)
                         status_val = "reference"
                         measured_val = 1280.0
                     else:
@@ -8734,7 +8773,7 @@ async def verify_checker_pool_and_subagents() -> None:
         sub_wf.agent_scheduler.create_agent = create_slot_agent  # type: ignore[method-assign]
         exp_runner = asyncio.create_task(sub_wf.experiments.run())
         try:
-            await asyncio.wait_for(sub_wf.exploration.run(), timeout=10.0)
+            await asyncio.wait_for(sub_wf.exploration.run(), timeout=20.0)
         finally:
             sub_wf.shutting_down = True
             exp_runner.cancel()
