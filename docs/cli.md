@@ -83,6 +83,7 @@ fore-rsi list
 | `stopped` | Workflow stopped cleanly via `fore-rsi stop`, `Ctrl+C`, a Coordinator stop/pause request, an elapsed time, token, or cost budget, a confirmed stop condition, or a resumable quota/network pause |
 | `failed` | Workflow host exited with an unhandled exception |
 | `interrupted` | Saved state is `running`, but the recorded host process exited or its PID was reused without recording shutdown |
+| `incompatible` | Saved session record or store uses a superseded or corrupted schema; remove it with `fore-rsi delete --session NAME` |
 | `unknown` | Host PID or creation timestamp is missing, or the OS denied process inspection |
 | `—` | No `runtime/workflow.json` record or saved state exists for this session |
 

@@ -81,9 +81,12 @@ async def main(args: Sequence[str] | None = None) -> None:
             "or choose a new session name."
         )
     if saved and config.session_action is None:
-        conflicts = WorkflowRunner.conflicting_new_session_options(
-            record, config.workflow, supplied_option_names(arguments)
-        )
+        try:
+            conflicts = WorkflowRunner.conflicting_new_session_options(
+                record, config.workflow, supplied_option_names(arguments)
+            )
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            usage_error(str(error))
         if conflicts:
             flags = ", ".join(conflicts)
             usage_error(
@@ -99,18 +102,24 @@ async def main(args: Sequence[str] | None = None) -> None:
             live = await resume_existing_workflow(config, terminal, arguments, standby=False)
         except ValueError as error:
             usage_error(str(error))
+        except RuntimeError as error:
+            raise SystemExit(f"fore-rsi: {error}") from None
         focus_progress = False
     elif saved:
         try:
             live = await resume_existing_workflow(config, terminal, arguments, standby=True)
         except ValueError as error:
             usage_error(str(error))
+        except RuntimeError as error:
+            raise SystemExit(f"fore-rsi: {error}") from None
         focus_progress = True
     else:
         try:
             await run_new_workflow(config, terminal, arguments)
         except ValueError as error:
             usage_error(str(error))
+        except RuntimeError as error:
+            raise SystemExit(f"fore-rsi: {error}") from None
         live = True
         focus_progress = False
 

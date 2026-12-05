@@ -129,9 +129,7 @@ class ExplorationSubmission(BaseModel):
     @field_validator("name")
     @classmethod
     def validate_card_name(cls, value: str) -> str:
-        """Enforce `<= 28` display cells on new submissions so node cards never truncate."""
-        if cls is ExplorationItem:
-            return value
+        """Enforce `<= 28` display cells on node names so graph cards never truncate."""
         width = cell_len(value)
         if width > MAX_EXPLORATION_NAME_CELLS:
             raise ValueError(
@@ -903,8 +901,6 @@ class ExplorationPool:
             with self.connection() as database, database:
                 database.execute("BEGIN")
                 items = self.read_items(database)
-                if not database.execute("SELECT 1 FROM sqlite_master WHERE name = 'session_progress'").fetchone():
-                    return items, SessionProgress()
                 row = database.execute("SELECT * FROM session_progress").fetchone()
                 slots = None if row["explorer_quota"] is None else (row["active_explorers"], row["explorer_quota"])
                 return items, SessionProgress(slots, row["experiment_blocker"], frozenset(json.loads(row["blocked_experiments"])))
@@ -1251,9 +1247,8 @@ async def query_explorations(
 def read_submission[Submission: BaseModel](path: Path, model: type[Submission]) -> Submission:
     """Validate a JSON deliverable file at `path` against `model`, rejecting symlinks and formatting errors.
 
-    Called by Explorer and Experimenter submission handlers (`submit_exploration_item`,
-    `submit_exploration_update`, `submit_next_action`, `read_experiment_report`) so
-    rejected JSON returns actionable field-level `ValueError` diagnostics to the agent.
+    Called by `ExperimentSubflow` when validating external `experiment_report.json` files so
+    rejected JSON returns actionable field-level `ValueError` diagnostics to the caller.
     """
     try:
         require_record_file(path)

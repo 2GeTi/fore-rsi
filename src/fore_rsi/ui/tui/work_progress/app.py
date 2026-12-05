@@ -30,7 +30,6 @@ from fore_rsi.agent_runtimes.usage import (
     collect_session_usage,
     format_token_count,
     format_usd,
-    usage_record_path,
 )
 from fore_rsi.config import (
     UiLanguage,
@@ -220,7 +219,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.active_graph_mode: Literal["lineage", "team"] = "lineage"
         self.user_selected_graph_tab = False
         self.graph_tabs_ready = False
-        self.usage_path = usage_record_path(self.session_directory)
         self.entry_archive_path = (
             Path(sys.argv[0]).resolve()
             if sys.argv and sys.argv[0].endswith(".pyz")
@@ -262,7 +260,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.selected: GraphNode | None = None
         self.details_visible = True
         self.split_ratio = 0.42
-        self.user_resized_split = False
         self.applied_split_key: tuple[int, bool, int] | None = None
 
     # -------------------------------------------------------------------------
@@ -1246,7 +1243,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         available = max(1, panels.content_size.height - 1)
         minimum = min(6, available // 2)
         upper = max(minimum, min(available - minimum, screen_y - panels.content_region.y))
-        self.user_resized_split = True
         self.split_ratio = upper / available
         self.apply_split()
 

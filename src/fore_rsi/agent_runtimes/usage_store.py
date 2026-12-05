@@ -222,7 +222,7 @@ class MemberUsage:
         raw_usage = raw.get("usage")
         usage = TokenUsage.from_dict(raw_usage) if isinstance(raw_usage, Mapping) else TokenUsage()
         raw_harness = str(raw.get("harness") or "").strip()
-        harness = {"antigravity": "agy", "claude_code": "claude"}.get(raw_harness, raw_harness)
+        harness = "agy" if raw_harness == "antigravity" else raw_harness
         return cls(
             workgroup=str(raw.get("workgroup") or ""),
             agent=str(raw.get("agent") or ""),

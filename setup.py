@@ -58,12 +58,11 @@ setup(
     distclass=DataDistribution,
     data_files=[("libexec/fore-rsi", [
         "terminal/src/integration/assets/pi/herdr-agent-state.ts",
-        # Saved terminal panes may still replay these extension paths from an earlier installation.
+        # Companion runtime scripts mirrored by `stage_runtime_asset` with `libexec/` fallback.
         "src/fore_rsi/agent_runtimes/pi/tool_mcp.ts",
         "src/fore_rsi/agent_runtimes/pi/ipc.ts",
         "src/fore_rsi/agent_runtimes/pi/context_window.ts",
         "src/fore_rsi/agent_runtimes/pi/login.ts",
-        "src/fore_rsi/agent_runtimes/pi/pi_fork.py",
         "src/fore_rsi/agent_runtimes/tool_stdio.py",
         "src/fore_rsi/agent_runtimes/antigravity/agy_launch.py",
         "src/fore_rsi/agent_runtimes/antigravity/native_status.py",

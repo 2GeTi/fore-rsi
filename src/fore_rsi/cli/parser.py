@@ -16,7 +16,7 @@ from fore_rsi.config import Config
 def parse_args(args: Sequence[str] | None = None) -> Config:
     """Parse CLI tokens, handle `--help` / `--version`, and return a validated `Config`.
 
-    Called by `fore_rsi.main.main` and `fore_rsi.sessions.host.run_interactive_host`.
+    Called by `fore_rsi.main.main`.
     Exits with status 0 for `--help` or `--version`, and status 2 for invalid flag combinations.
     """
     arguments = coalesce_repeated_option(

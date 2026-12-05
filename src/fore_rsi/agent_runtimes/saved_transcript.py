@@ -7,11 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
-import signal
 import subprocess
-import sys
 import tempfile
 from collections.abc import Collection
 from collections.abc import Set as AbstractSet
@@ -23,8 +20,7 @@ from fore_rsi.agent_runtimes import (
     get_agent_runtime_class,
 )
 from fore_rsi.agent_runtimes.usage_store import decode_member_entry, workgroup_rank
-from fore_rsi.config import Config, WorkflowConfig
-from fore_rsi.sessions.manager import get_workflow_session_directory
+from fore_rsi.config import WorkflowConfig
 from fore_rsi.utils.terminal import (
     call_terminal_rpc,
     ensure_terminal_pane,
@@ -32,12 +28,12 @@ from fore_rsi.utils.terminal import (
 )
 
 __all__ = [
+    "discover_saved_members",
     "format_dormant_member_transcript",
     "mount_saved_member_panes",
     "preview_pane_key",
     "remove_preview_pane",
     "render_saved_member_transcript",
-    "run_saved_transcript_pane",
     "workgroup_order",
 ]
 
@@ -49,7 +45,6 @@ async def mount_saved_member_panes(
     session_directory: Path,
     workspace_id: str,
     *,
-    archive: Path | None = None,
     paused_members: AbstractSet[tuple[str, str]] | None = None,
     skip_members: Collection[tuple[str, str]] = (),
 ) -> None:
@@ -62,7 +57,7 @@ async def mount_saved_member_panes(
     `AgentRuntime.get_pane()` if the member resumes later.
 
     Preview mount flow:
-        scan `<session>/harnesses/*` for saved `(workgroup, agent)` pairs
+        scan `<session>/runtime/harnesses/*` for saved `(workgroup, agent)` pairs
             --> sort by `(int(workgroup_order), workgroup, agent)`
             --> skip `skip_members` (e.g. live standby Coordinator)
             --> `ensure_terminal_pane(key="preview-<group>-<agent>", tokens={group, order, member, state})`
@@ -75,7 +70,7 @@ async def mount_saved_member_panes(
         members,
         key=lambda pair: (int(workgroup_order(pair[0])), pair[0], agent_sort_key(pair[1])),
     )
-    cwd = archive.parent if archive is not None else Path(tempfile.gettempdir())
+    cwd = Path(tempfile.gettempdir())
 
     async def mount_member(workgroup_name: str, agent_name: str) -> None:
         tokens = {
@@ -169,21 +164,6 @@ def format_dormant_member_transcript(
     return f"{header}\n\n\x1b[2m(No saved transcript)\x1b[0m\n"
 
 
-def run_saved_transcript_pane(
-    session_name: str,
-    workgroup_name: str,
-    agent_name: str,
-) -> None:
-    """Render `(workgroup_name, agent_name)`'s saved transcript to stdout and wait until closed."""
-    os.chdir(tempfile.gettempdir())
-    session_directory = get_workflow_session_directory(session_name)
-    sys.stdout.write(
-        format_dormant_member_transcript(session_directory, workgroup_name, agent_name)
-    )
-    sys.stdout.flush()
-    asyncio.run(wait_until_terminated())
-
-
 def render_saved_member_transcript(
     session_directory: Path,
     workgroup_name: str,
@@ -227,14 +207,6 @@ def render_saved_member_transcript(
         elif runtime_cls.harness_name == "pi":
             member_dir = runtime_cls.member_file_path(session_directory, workgroup_name, agent_name)
             record = member_dir / "session.jsonl"
-            fork_meta = member_dir / "fork.json"
-            if not record.is_file() and fork_meta.is_file():
-                try:
-                    rel = json.loads(fork_meta.read_text(encoding="utf-8")).get("record_file")
-                    if isinstance(rel, str) and rel:
-                        record = member_dir / rel
-                except (OSError, ValueError):
-                    pass
             if record.is_file() and (text := format_jsonl_messages(record)):
                 return text
             if member_dir.is_dir():
@@ -390,24 +362,3 @@ def extract_content_text(content: object) -> str:
                     parts.append(text.strip())
         return "\n".join(parts)
     return ""
-
-
-async def wait_until_terminated() -> None:
-    """Block quietly until the terminal server sends `SIGINT` or `SIGTERM`."""
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop.set)
-        except (NotImplementedError, RuntimeError):
-            pass
-    await stop.wait()
-
-
-if __name__ == "__main__":
-    _, session_arg, group_arg, member_arg = sys.argv
-    run_saved_transcript_pane(
-        session_arg or Config.DEFAULT_SESSION_NAME,
-        group_arg,
-        member_arg,
-    )

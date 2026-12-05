@@ -24,9 +24,8 @@ from websockets.exceptions import WebSocketException
 from fore_rsi.agent_runtimes import (
     AgentTool,
     create_agent_runtime,
-    get_agent_runtime_class,
 )
-from fore_rsi.agent_runtimes.base_runtime import MessageDeliveryMode, RuntimeForkSource
+from fore_rsi.agent_runtimes.base_runtime import MessageDeliveryMode
 from fore_rsi.agent_runtimes.tool_mcp import register_agent_tool
 from fore_rsi.config import AgentConfig
 from fore_rsi.workflow_runtimes.ephemeral_subagent import delegate_subagent
@@ -53,23 +52,7 @@ class InboxMessage(TypedDict):
     """Workflow notice queued for native delivery on an agent's next turn."""
 
     sender: str
-    received_at: str
     message: str
-
-
-@dataclass(frozen=True)
-class ForkSnapshot:
-    """Immutable conversation checkpoint captured from a settled `BaseAgent`."""
-
-    role: type["BaseAgent"]
-    runtime_source: RuntimeForkSource
-
-    def is_available(self) -> bool:
-        """Return whether the underlying backend snapshot still exists on disk or in its index."""
-        runtime_class = get_agent_runtime_class(self.runtime_source.harness_name)
-        return runtime_class.has_fork_snapshot(
-            self.runtime_source.workflow_directory, self.runtime_source.identifier
-        )
 
 
 @dataclass(frozen=True)
@@ -331,7 +314,7 @@ class BaseAgent:
     ) -> bool:
         """Dispatch `prompt` and wait until `expected` MCP tool calls succeed or attempts run out.
 
-        Called by role methods (`propose_direction`, `explore_item`, `run_experiment`, etc.).
+        Called by role methods (`propose_direction`, `explore_item`, `run_experiments`, etc.).
         Pass `retry_prompt` when a missing report must be collected without repeating side effects.
 
         Step submission & fault-recovery loop:
@@ -378,9 +361,7 @@ class BaseAgent:
                     self.model_verified = True
                     prompt_accepted = True
                 except TURN_RUNTIME_EXCEPTIONS as error:
-                    accepted_this_attempt = sent_this_attempt and getattr(
-                        self.agent_runtime, "last_prompt_accepted", True
-                    )
+                    accepted_this_attempt = sent_this_attempt and self.agent_runtime.last_prompt_accepted
                     if sent_this_attempt and not accepted_this_attempt and self.last_dispatched_inbox:
                         self.restore_dispatched_inbox()
                     if accepted_this_attempt:
@@ -471,9 +452,7 @@ class BaseAgent:
                     self.model_verified = True
                     return
                 except TURN_RUNTIME_EXCEPTIONS as error:
-                    accepted_this_attempt = sent_this_attempt and getattr(
-                        self.agent_runtime, "last_prompt_accepted", True
-                    )
+                    accepted_this_attempt = sent_this_attempt and self.agent_runtime.last_prompt_accepted
                     if sent_this_attempt and not accepted_this_attempt and self.last_dispatched_inbox:
                         self.restore_dispatched_inbox()
                     if accepted_this_attempt:
@@ -567,7 +546,7 @@ class BaseAgent:
                 if (
                     self.base_workflow.shutting_down
                     or self.state in (AgentState.RETIRED, AgentState.FAILED)
-                    or getattr(self.agent_runtime, "closed", False)
+                    or self.agent_runtime.closed
                 ):
                     raise reconnect_error from error
                 logger.warning("{} reconnect attempt failed: {}", self.get_full_name(), reconnect_error)
@@ -710,7 +689,7 @@ class BaseAgent:
             raise ToolError("The submission for this step has already been accepted.")
 
     # ------------------------------------------------------------------
-    # Agent lifecycle transitions (`set_state`, `snapshot_fork_source`, `close`)
+    # Agent lifecycle transitions (`set_state`, `reset_conversation`, `close`)
     # ------------------------------------------------------------------
 
     async def set_state(self, state: AgentState) -> None:
@@ -719,21 +698,6 @@ class BaseAgent:
             self.state = state
             self.base_workflow.publish_agent_states()
             await self.agent_runtime.publish_agent_state_to_pane(state.value)
-
-    async def snapshot_fork_source(self) -> ForkSnapshot:
-        """Capture an immutable `ForkSnapshot` at a settled turn boundary while keeping `self` active.
-
-        Called by workflows after an agent completes shared study or baseline turns (or when
-        reopening a saved conversation at `READY`) so peer workgroups can fork that context
-        while this agent continues working in its own pane.
-        """
-        settled = self.state == AgentState.SLEEPING or (
-            self.state == AgentState.READY and self.agent_runtime.has_saved_conversation()
-        )
-        if not settled:
-            raise RuntimeError("Wait for the agent's turn to settle before snapshotting its conversation.")
-        runtime_source = await self.agent_runtime.snapshot_fork_source()
-        return ForkSnapshot(role=type(self), runtime_source=runtime_source)
 
     def latest_prompt_tokens(self) -> int:
         """Return the active native conversation's latest single-call prompt size in tokens, or `0`."""
@@ -832,7 +796,6 @@ class BaseAgent:
         self.inbox.append(
             {
                 "sender": "workflow" if sender is None else sender.get_full_name(),
-                "received_at": datetime.now(UTC).isoformat(timespec="seconds"),
                 "message": message,
             }
         )

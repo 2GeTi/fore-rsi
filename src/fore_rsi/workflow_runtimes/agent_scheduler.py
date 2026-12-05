@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, Field, NonNegativeInt
 
 from fore_rsi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
-from fore_rsi.agent_runtimes.base_runtime import RuntimeForkSource
 from fore_rsi.config import AgentConfig, AgentHarness, CanonicalHarness, ReasoningEffort
 from fore_rsi.workflow_runtimes.base_agent import (
     TURN_RUNTIME_EXCEPTIONS,
@@ -21,13 +20,11 @@ from fore_rsi.workflow_runtimes.base_agent import (
     AgentState,
     AgentTurnError,
     BaseAgent,
-    ForkSnapshot,
     classify_turn_error,
 )
 from fore_rsi.workflow_runtimes.types import RequiredText
 
 if TYPE_CHECKING:
-    from fore_rsi.agent_runtimes.base_runtime import AgentRuntime
     from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
     from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
@@ -35,9 +32,6 @@ if TYPE_CHECKING:
 type Quota = int | Literal["unlimited"]
 type ModelSettings = tuple[CanonicalHarness, str | None, ReasoningEffort | None]
 type Slot = tuple[type[BaseAgent], ModelSettings]
-type SchedulerForkSource = (
-    "AgentRuntime | RuntimeForkSource | Mapping[str, ForkSnapshot] | None"
-)
 
 
 class AgentAllocation(BaseModel):
@@ -82,7 +76,7 @@ class AgentScheduler:
     Slot lifecycle:
         create_agent() --> enqueue AgentCreationRequest --> wait under scheduler_condition
                        --> reserve (role, (harness, model, effort)) slot --> release condition lock
-                       --> resolve harness-matching ForkSnapshot (if any) --> start AgentRuntime
+                       --> start AgentRuntime
                            +-- startup succeeds --> slot held until close
                            +-- startup fails    --> mark FAILED & release slot immediately
     """
@@ -116,7 +110,6 @@ class AgentScheduler:
         agent_class: type[AgentT],
         workgroup: "Workgroup",
         agent_config: AgentConfig | None = None,
-        fork_source: SchedulerForkSource = None,
         workflow: "BaseWorkflow",
         workspace_id: str,
         is_entry_agent: bool,
@@ -136,7 +129,7 @@ class AgentScheduler:
                 wait for eligible `(harness, model, effort)` quota slot --> bind `agent_name`
                 --> construct `agent_class` --> register in `workgroup.agents` & `active_agents`
             [Stage 2: outside lock]
-                resolve `fork_source` when no saved conversation exists --> `agent_runtime.start(...)`
+                `agent_runtime.start(...)`
                 +-- [startup error] --> mark `FAILED`, release slot reservation, classify turn error
         """
         requested_settings: ModelSettings | None = (
@@ -276,25 +269,12 @@ class AgentScheduler:
         try:
             if self.on_capacity_change is not None:
                 self.on_capacity_change()
-            had_saved = agent.agent_runtime.has_saved_conversation()
-            effective_fork: AgentRuntime | RuntimeForkSource | None = None
-            if not had_saved:
-                if isinstance(fork_source, Mapping):
-                    matched = fork_source.get(agent.agent_runtime.harness_name)
-                    if matched is not None and issubclass(agent_class, matched.role):
-                        effective_fork = matched.runtime_source
-                elif isinstance(fork_source, RuntimeForkSource):
-                    if fork_source.harness_name == agent.agent_runtime.harness_name:
-                        effective_fork = fork_source
-                elif fork_source is not None and type(fork_source) is type(agent.agent_runtime):
-                    effective_fork = fork_source
             await agent.agent_runtime.start(
                 workspace_id,
                 initial_state=agent.state.value,
                 is_entry=is_entry_agent,
                 focus_pane=focus_pane,
                 system_prompt=agent.system_prompt,
-                fork_source=effective_fork,
             )
             workflow.publish_agent_states()
         except BaseException as error:
@@ -337,7 +317,7 @@ class AgentScheduler:
 
     async def reactivate_agent(self, agent: BaseAgent) -> bool:
         """Re-admit a dormant `agent` into `active_agents` when its `(role, settings)` slot has free quota."""
-        if agent.state == AgentState.FAILED or getattr(agent.agent_runtime, "closed", False):
+        if agent.state == AgentState.FAILED or agent.agent_runtime.closed:
             await self.release(agent)
             return False
         async with self.scheduler_condition:
@@ -684,6 +664,5 @@ def infer_model_family(harness: str, model: str | None) -> str:
     return {
         "codex": "openai",
         "claude": "anthropic",
-        "claude_code": "anthropic",
         "antigravity": "google",
     }.get(norm, norm or "unknown")

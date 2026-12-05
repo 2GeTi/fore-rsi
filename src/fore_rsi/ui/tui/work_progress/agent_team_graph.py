@@ -75,13 +75,17 @@ class AgentMemberSnapshot:
     step: str | None = None
     model: str | None = None
     effort: str | None = None
-    item_id: str | None = None
     item_ids: tuple[str, ...] = ()
     group_stage: str | None = None
     leased_units: tuple[str, ...] = ()
     monitoring_gpu: bool = False
     active_subagents: int = 0
     max_subagents: int | None = None
+
+    @property
+    def item_id(self) -> str | None:
+        """Return the primary active `#ID` node for single-item callers, or `None`."""
+        return self.item_ids[0] if self.item_ids else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,7 +117,7 @@ class AgentTeamGraph(ScrollView):
 
     Zones fit side-by-side inside a standard 120-col pane without horizontal scrolling:
         Zone 0 (`Control & oversight`, x=2, w=32)  : `coordinator`, `watchdog-1`, & shared `Review pool`
-        Zone 1 (`Exploration groups`, x=37, w=40)  : `workgroup-k` cards (`explorer-k`, or paired `+ checker-k`)
+        Zone 1 (`Exploration groups`, x=37, w=40)  : `workgroup-k` cards (`explorer-k`)
         Bus    (`x=77..82`, w=6)                   : live `#ID` wires for actively running experiments
         Zone 2 (`Experiment pool`, x=83, w=35)     : resident `experimenter-1..M` workers & GPU leases
 
@@ -301,11 +305,8 @@ class AgentTeamGraph(ScrollView):
                 busy_exp_count += 1
             self.place_card(exp_card)
             exp_mid = node_midpoint(exp_y, exp_card.height)
-            active_exp_ids = exp_member.item_ids or (
-                (exp_member.item_id,) if exp_member.item_id is not None else ()
-            )
-            if live and active_exp_ids:
-                for eid in active_exp_ids:
+            if live and exp_member.item_ids:
+                for eid in exp_member.item_ids:
                     for src_mid in wg_mid_by_item.get(eid, ()):
                         live_links.append((src_mid, exp_mid))
             exp_y += exp_card.height + TEAM_ROW_GAP
@@ -493,7 +494,7 @@ class AgentTeamGraph(ScrollView):
         )
         muted = eff_state in ("paused", "sleeping") and not working
         group_badge = self.localize_group_badge(member.workgroup)
-        item_badge = f"#{member.item_id}" if (working and member.item_id is not None) else ""
+        item_badge = " ".join(f"#{eid}" for eid in member.item_ids) if working else ""
         member_model = format_member_model(member)
         model_tag = member_model if (member_model and member_model != shared_model) else ""
 
@@ -633,7 +634,7 @@ class AgentTeamGraph(ScrollView):
     ) -> TeamPlacedCard:
         """Build an Experimenter card showing its model, compute leases, and active runs."""
         eff_state = effective_member_state(member.state, live=live, completed=completed)
-        active_ids = member.item_ids or ((member.item_id,) if member.item_id is not None else ())
+        active_ids = member.item_ids
         turn_active = live and eff_state in ("running", "queued")
         gpu_active = live and member.monitoring_gpu and bool(active_ids)
         working = turn_active or gpu_active
@@ -691,9 +692,9 @@ class AgentTeamGraph(ScrollView):
         )
 
     def paint_pending_slots_box(self, x: int, y: int, width: int, count: int) -> None:
-        """Render a compact 3-row dashed card for staggered pending workgroup slots."""
+        """Render a compact 3-row dashed card for pending workgroup slots."""
         title = self.app.tr("Pending groups (×{count})").format(count=count)
-        sub = self.app.tr("Forks once current direction settles")
+        sub = self.app.tr("Starts once baseline #0 is registered")
         lbl = f"┄ {title} "
         fill = max(0, width - 2 - Text(lbl).cell_len)
         top = Text("╭" + lbl + ("┄" * fill) + "╮", style="dim", no_wrap=True)
@@ -743,14 +744,15 @@ class AgentTeamGraph(ScrollView):
         *,
         queued_ids: tuple[str, ...] = (),
     ) -> str:
-        """Translate `(role, eff_state, step, group_stage, item_id)` into a concise status label."""
+        """Translate `(role, eff_state, step, group_stage, item_ids)` into a concise status label."""
         step = member.step or ""
-        active_ids = member.item_ids or ((member.item_id,) if member.item_id is not None else ())
+        active_ids = member.item_ids
         item_tag = ", ".join(f"#{eid}" for eid in active_ids) if active_ids else ""
         if eff_state == "running":
             step_map = {
                 "parse_task": self.app.tr("Parsing task…"),
                 "handle_team_inbox": self.app.tr("Handling escalation…"),
+                "resume_guidance": self.app.tr("Confirming resume plan…"),
                 "study_framework": (
                     self.app.tr("Preparing cluster & runbook…")
                     if member.role == "Experimenter"
@@ -763,14 +765,8 @@ class AgentTeamGraph(ScrollView):
                 "prepare_baseline": self.app.tr("Preparing #0 baseline…"),
                 "check_reference_adoption": self.app.tr("Reviewing reference adoption…"),
                 "select_direction": self.app.tr("Selecting direction…"),
-                "find_next_exploration": self.app.tr("Selecting direction…"),
                 "check_direction": self.app.tr("Reviewing direction…"),
                 "exploration": (
-                    self.app.tr("Implementing {item}…").format(item=item_tag)
-                    if item_tag
-                    else self.app.tr("Implementing…")
-                ),
-                "explore": (
                     self.app.tr("Implementing {item}…").format(item=item_tag)
                     if item_tag
                     else self.app.tr("Implementing…")
@@ -1083,7 +1079,7 @@ def build_agent_team_snapshot(
             if prior is None or recency_key > prior[0]:
                 target_map[item.checker_name] = (recency_key, eid)
 
-    def resolve_exp_leases(agent_name: str) -> tuple[str | None, tuple[str, ...], tuple[str, ...], bool]:
+    def resolve_exp_leases(agent_name: str) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
         ids = tuple(
             sorted(
                 experimenter_items.get(agent_name, ()),
@@ -1091,7 +1087,7 @@ def build_agent_team_snapshot(
             )
         )
         units = tuple(experimenter_units.get(agent_name, ()))
-        return (ids[0] if ids else None, ids, units, bool(ids))
+        return (ids, units, bool(ids))
 
     members: list[AgentMemberSnapshot] = []
     seen: set[tuple[str, str]] = set()
@@ -1111,24 +1107,29 @@ def build_agent_team_snapshot(
             continue
         seen.add((wg, ag))
         stage, wg_item_id = group_meta.get(wg, (None, None))
-        exp_item_id, exp_item_ids, units, monitoring_gpu = resolve_exp_leases(ag)
+        exp_item_ids, units, monitoring_gpu = resolve_exp_leases(ag)
         step_name = str(raw["step"]) if raw.get("step") else None
+        raw_ids = raw.get("item_ids")
+        live_item_ids = (
+            tuple(str(nid) for nid in raw_ids if nid is not None and str(nid))
+            if isinstance(raw_ids, list)
+            else ()
+        )
         if role == "Experimenter":
-            item_id = exp_item_id
+            member_item_ids = exp_item_ids or live_item_ids
         elif role == "Checker" and wg == "checkers":
-            live_item_id = str(raw["item_id"]) if raw.get("item_id") is not None else None
             if state not in ("running", "queued") or step_name == "check_reference_adoption":
-                item_id = None
-            elif live_item_id is not None:
-                item_id = live_item_id
+                member_item_ids = ()
+            elif live_item_ids:
+                member_item_ids = live_item_ids
             elif step_name in ("check_exploration", "check_progress", "check_finish"):
                 ck_match = checker_active_items.get(ag) or checker_pending_items.get(ag)
-                item_id = ck_match[1] if ck_match is not None else None
+                member_item_ids = (ck_match[1],) if ck_match is not None else ()
             else:
                 ck_match = checker_pending_items.get(ag) or checker_active_items.get(ag)
-                item_id = ck_match[1] if ck_match is not None else None
+                member_item_ids = (ck_match[1],) if ck_match is not None else ()
         else:
-            item_id = wg_item_id
+            member_item_ids = (wg_item_id,) if wg_item_id is not None else live_item_ids
         members.append(
             AgentMemberSnapshot(
                 workgroup=wg,
@@ -1138,8 +1139,7 @@ def build_agent_team_snapshot(
                 step=step_name,
                 model=str(raw["model"]) if raw.get("model") else None,
                 effort=str(raw["effort"]) if raw.get("effort") else None,
-                item_id=item_id,
-                item_ids=exp_item_ids if role == "Experimenter" else (),
+                item_ids=member_item_ids,
                 group_stage=stage,
                 leased_units=units if role == "Experimenter" else (),
                 monitoring_gpu=monitoring_gpu if role == "Experimenter" else False,
@@ -1162,15 +1162,19 @@ def build_agent_team_snapshot(
             if (wg, ag) in seen:
                 continue
             stage, wg_item_id = group_meta.get(wg, (None, None))
-            exp_item_id, exp_item_ids, units, monitoring_gpu = resolve_exp_leases(ag)
+            exp_item_ids, units, monitoring_gpu = resolve_exp_leases(ag)
+            saved_item_ids = (
+                exp_item_ids
+                if role == "Experimenter"
+                else ((wg_item_id,) if wg_item_id is not None else ())
+            )
             members.append(
                 AgentMemberSnapshot(
                     workgroup=wg,
                     agent=ag,
                     role=role,
                     state=live_default or fallback_state,
-                    item_id=exp_item_id if role == "Experimenter" else wg_item_id,
-                    item_ids=exp_item_ids if role == "Experimenter" else (),
+                    item_ids=saved_item_ids,
                     group_stage=stage,
                     leased_units=units if role == "Experimenter" else (),
                     monitoring_gpu=monitoring_gpu if role == "Experimenter" else False,

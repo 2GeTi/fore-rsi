@@ -21,7 +21,7 @@ __all__ = [
 USER_REQUEST_OPEN = "<USER_REQUEST>"
 USER_REQUEST_CLOSE = "</USER_REQUEST>"
 MCP_TOOL_PREFIX_PATTERN = re.compile(
-    r"^(?:mcp__.+?__|mcp_(?:frsi_[0-9a-f]+|fore_rsi_[0-9a-f]+|[^_]+)_)"
+    r"^(?:mcp__.+?__|mcp_(?:frsi_[0-9a-f]+|[^_]+)_)"
 )
 
 

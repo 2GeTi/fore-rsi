@@ -5,9 +5,7 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
-from contextlib import suppress
 from pathlib import Path
 
 from fore_rsi.agent_runtimes.pricing import ModelPricing, int_field
@@ -32,7 +30,6 @@ __all__ = [
 
 
 def collect_pi_members(
-    session_dir: Path,
     harnesses_root: Path,
     role_lookup: Mapping[str, str],
     pricing_overrides: Mapping[str, ModelPricing],
@@ -40,11 +37,9 @@ def collect_pi_members(
     pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
 ) -> list[MemberUsage]:
     """Scan `runtime/harnesses/pi/member-*` directories across archived and active `.jsonl` files."""
-    del session_dir
     pi_dir = harnesses_root / "pi"
     if not pi_dir.is_dir():
         return []
-    seed_id_cache: dict[Path, set[str]] = {}
     results: list[MemberUsage] = []
     for entry in sorted(pi_dir.iterdir()):
         if not entry.is_dir():
@@ -60,7 +55,6 @@ def collect_pi_members(
             role_lookup,
             pricing_overrides,
             pricing_sig=pricing_sig,
-            seed_id_cache=seed_id_cache,
         )
         if member is not None:
             results.append(member)
@@ -75,22 +69,18 @@ def collect_single_pi_member(
     pricing_overrides: Mapping[str, ModelPricing],
     *,
     pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
-    seed_id_cache: dict[Path, set[str]],
 ) -> MemberUsage | None:
-    """Scan one Pi member directory (`archive-*.jsonl` + `session.jsonl`) with seed deduplication."""
+    """Scan one Pi member directory (`archive-*.jsonl` + `session.jsonl`)."""
     if not entry.is_dir():
         return None
     role = infer_role_name(agent, role_lookup)
-    transcripts, seed_ids = resolve_pi_transcripts(entry, seed_id_cache)
+    transcripts = resolve_pi_transcripts(entry)
     if not transcripts:
         return None
     cache_key = (
         "pi",
         entry,
         tuple((tp, stat_sig(tp)) for tp in transcripts),
-        stat_sig(entry / "fork.json"),
-        stat_sig(entry / "archived-seeds.txt"),
-        len(seed_ids),
         role,
         pricing_sig,
     )
@@ -103,8 +93,6 @@ def collect_single_pi_member(
     for transcript in transcripts:
         for idx, record in enumerate(iter_jsonl_dicts(transcript, slim_pi_record)):
             entry_id = str(record.get("id") or f"line-{idx}")
-            if entry_id in seed_ids:
-                continue
             msg = record.get("message")
             if (
                 isinstance(msg, dict)
@@ -169,73 +157,18 @@ def latest_pi_prompt_tokens(member_dir: Path) -> int:
 
 
 def resolve_active_pi_transcript(member_dir: Path) -> Path | None:
-    """Return the currently bound Pi `.jsonl` transcript, ignoring `archive-*.jsonl` rotations."""
+    """Return the currently bound Pi `session.jsonl`, ignoring `archive-*.jsonl` rotations."""
     if not member_dir.is_dir():
-        return None
-    fork_file = member_dir / "fork.json"
-    if fork_file.is_file():
-        with suppress(OSError, ValueError):
-            fork_meta = json.loads(fork_file.read_text(encoding="utf-8"))
-            if (
-                isinstance(fork_meta, dict)
-                and isinstance(rec_name := fork_meta.get("record_file"), str)
-                and rec_name
-            ):
-                candidate = member_dir / rec_name
-                if candidate.is_file():
-                    return candidate
         return None
     session_file = member_dir / "session.jsonl"
     return session_file if session_file.is_file() else None
 
 
-def resolve_pi_transcripts(
-    member_dir: Path,
-    seed_id_cache: dict[Path, set[str]],
-) -> tuple[tuple[Path, ...], set[str]]:
-    """Locate all archived and active `.jsonl` transcripts for a Pi member plus `seed_entry_ids`."""
-    seed_ids: set[str] = set()
-    explicit_record: Path | None = None
-    fork_file = member_dir / "fork.json"
-    if fork_file.is_file():
-        try:
-            fork_meta = json.loads(fork_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            fork_meta = {}
-        if isinstance(fork_meta, dict):
-            if isinstance(raw_seed := fork_meta.get("seed"), str) and raw_seed:
-                seed_path = Path(raw_seed)
-                if seed_path not in seed_id_cache:
-                    seed_id_cache[seed_path] = read_pi_entry_ids(seed_path)
-                seed_ids = seed_id_cache[seed_path]
-            if isinstance(rec_name := fork_meta.get("record_file"), str) and rec_name:
-                candidate = member_dir / rec_name
-                if candidate.is_file():
-                    explicit_record = candidate
-
-    seeds_file = member_dir / "archived-seeds.txt"
-    if seeds_file.is_file():
-        with suppress(OSError):
-            for raw_seed in seeds_file.read_text(encoding="utf-8").splitlines():
-                if raw_seed.strip():
-                    seed_path = Path(raw_seed.strip())
-                    if seed_path not in seed_id_cache:
-                        seed_id_cache[seed_path] = read_pi_entry_ids(seed_path)
-                    seed_ids = seed_ids | seed_id_cache[seed_path]
-
-    transcripts: list[Path] = [p for p in sorted(member_dir.glob("*.jsonl")) if p.is_file()]
-    if explicit_record is not None and explicit_record not in transcripts:
-        transcripts.append(explicit_record)
-    return (tuple(transcripts), seed_ids)
-
-
-def read_pi_entry_ids(path: Path) -> set[str]:
-    """Return all `id` strings recorded in a Pi seed `.jsonl` transcript."""
-    return {
-        str(record["id"])
-        for record in iter_jsonl_dicts(path, slim_pi_record)
-        if isinstance(record.get("id"), str) and record["id"]
-    }
+def resolve_pi_transcripts(member_dir: Path) -> tuple[Path, ...]:
+    """Locate all archived and active `.jsonl` transcripts for a Pi member."""
+    if not member_dir.is_dir():
+        return ()
+    return tuple(p for p in sorted(member_dir.glob("*.jsonl")) if p.is_file())
 
 
 def slim_pi_record(parsed: dict[str, object]) -> dict[str, object] | None:

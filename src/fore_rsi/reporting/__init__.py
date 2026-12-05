@@ -180,7 +180,7 @@ def improvement_percent(
 ) -> float | None:
     """Compute signed percentage gain of a `"valid"` `result` over `baseline` (positive = better).
 
-    Consumed by Markdown/CSV reports, Matplotlib progress charts, and `WorkProgressApp`. Returns
+    Consumed by Markdown reports, Matplotlib progress charts, and `WorkProgressApp`. Returns
     `None` for failed/reference runs or when `baseline` is missing or zero.
     """
     return relative_improvement_percent(result, baseline.value if baseline is not None else None)

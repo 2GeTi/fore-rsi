@@ -58,18 +58,15 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
 
 
 def run_embedded_page() -> None:
-    """Run `WorkProgressApp` or a read-only `--transcript` member viewer inside a terminal pane.
+    """Run `WorkProgressApp` inside a ForeRSI terminal pane.
 
     Invoked either via `python -P -m fore_rsi.ui.tui.work_progress.work_progress_runner ...`
     or from the macOS `work-progress-pane.pyz` `__main__.py` bootstrap. Clears
     `TEXTUAL_ALLOW_SIGNALS` so `Ctrl+C` is handled by the enclosing ForeRSI terminal client.
     """
-    if len(sys.argv) == 5 and sys.argv[1] == "--transcript":
-        from fore_rsi.agent_runtimes.saved_transcript import run_saved_transcript_pane
+    import sqlite3
 
-        _, _, session_name, workgroup_name, agent_name = sys.argv
-        run_saved_transcript_pane(session_name, workgroup_name, agent_name)
-        return
+    from pydantic import ValidationError
 
     from fore_rsi.ui.tui.work_progress.app import WorkProgressApp
 
@@ -80,6 +77,12 @@ def run_embedded_page() -> None:
     while True:
         try:
             result = WorkProgressApp(session_dir).run()
+        except (ValidationError, sqlite3.Error, ValueError, KeyError, IndexError):
+            logger.exception(
+                "Session {!r} uses an incompatible or corrupted format; stopping viewer.",
+                session_name,
+            )
+            break
         except Exception:  # noqa: BLE001
             logger.exception("Work progress viewer crashed; restarting in place.")
             time.sleep(1.0)

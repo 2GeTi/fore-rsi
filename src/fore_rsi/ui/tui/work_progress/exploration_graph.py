@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from graphlib import TopologicalSorter
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, Protocol
 
 from rich.text import Text
 from textual import events
@@ -1087,16 +1087,22 @@ class RenderedCard:
     painted_tick: int | None = None
 
 
-class CanvasSurfaceProxy:
-    """Compatibility helper returning the joined `Text` canvas for headless assertions."""
+class HasCanvasRows(Protocol):
+    """Canvas widget exposing pre-built `canvas_rows` for headless snapshot rendering."""
 
-    def __init__(self, owner: ExplorationGraph | object) -> None:
+    canvas_rows: list[Text]
+
+
+class CanvasSurfaceProxy:
+    """Return the joined `Text` canvas for headless assertions."""
+
+    def __init__(self, owner: HasCanvasRows) -> None:
         """Bind `owner` so `.render()` exposes its current `canvas_rows` as a single `Text`."""
         self.owner = owner
 
     def render(self) -> Text:
         """Join `owner.canvas_rows` with newlines without soft-wrapping."""
-        rows: list[Text] = getattr(self.owner, "canvas_rows", [])
+        rows = self.owner.canvas_rows
         return Text("\n", no_wrap=True).join(rows) if rows else Text(no_wrap=True)
 
 
@@ -1717,7 +1723,6 @@ def bake_comet_box(
     else:
         border_style = color
 
-    top_template: list[tuple[str, str | None]] = [(tl, None)]
     inner_top_w = width - 2
     left_label = f"{horiz} {header_left} " if header_left else ""
     right_label = f" {header_right} {horiz}" if header_right else ""
@@ -1763,7 +1768,6 @@ def bake_comet_box(
         row.append(c_last[0], style=c_last[1])
         return row
 
-    _ = top_template
     static_inner = list(interior_builder(None))
     while len(static_inner) < height - 2:
         static_inner.append(Text(" " * (width - 2), no_wrap=True))

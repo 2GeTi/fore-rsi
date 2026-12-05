@@ -18,6 +18,8 @@ from fore_rsi.utils.terminal import run_terminal
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
 from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
 
+EXPECTED_SESSIONS_COLUMNS = frozenset({"session_name", "output_dir"})
+
 # ------------------------------------------------------------------
 # Top-level session commands (`list`, `stop`, `delete`)
 # ------------------------------------------------------------------
@@ -92,7 +94,9 @@ async def delete_session(name: str, output_dir: Path) -> None:
     if bound_output_dir is not None:
         output_dir = bound_output_dir
     session_dir = WorkflowRunner.session_directory(output_dir, name)
-    workflow_state = await stop_workflow_and_terminal(name, output_dir, session)
+    workflow_state = await stop_workflow_and_terminal(
+        name, output_dir, session, best_effort=True
+    )
     if (
         session is None
         and workflow_state is None
@@ -209,6 +213,12 @@ def open_session_index() -> Iterator[sqlite3.Connection]:
             "CREATE TABLE IF NOT EXISTS sessions ("
             "session_name TEXT PRIMARY KEY NOT NULL, output_dir TEXT NOT NULL)"
         )
+        columns = {row[1] for row in index.execute("PRAGMA table_info(sessions)")}
+        if columns != EXPECTED_SESSIONS_COLUMNS:
+            raise RuntimeError(
+                f"Session index at {index_path} uses an incompatible schema; "
+                f"remove {index_path} and retry."
+            )
         yield index
 
 
@@ -222,10 +232,16 @@ async def find_terminal_session(name: str) -> dict[str, object] | None:
 
 
 async def stop_workflow_and_terminal(
-    name: str, output_dir: Path, session: dict[str, object] | None,
+    name: str,
+    output_dir: Path,
+    session: dict[str, object] | None,
+    *,
+    best_effort: bool = False,
 ) -> WorkflowState | None:
     """Stop the workflow host first so agent panes close cleanly before stopping the terminal server."""
-    workflow_state = await WorkflowRunner.stop_workflow_session(name, output_dir)
+    workflow_state = await WorkflowRunner.stop_workflow_session(
+        name, output_dir, best_effort=best_effort
+    )
     if session is not None and (
         session["running"] or session.get("connection_error") is not None
     ):

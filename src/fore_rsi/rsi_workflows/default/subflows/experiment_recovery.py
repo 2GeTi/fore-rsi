@@ -38,7 +38,6 @@ from .experiment_leases import (
     reusable_member_units,
 )
 from .experiment_tracking import (
-    DEFAULT_CHECK_INTERVAL_SECONDS,
     MIN_CHECK_INTERVAL_SECONDS,
     RunningExperiment,
     derive_resource_units,
@@ -367,7 +366,6 @@ def adopt_interrupted_runs(subflow: ExperimentSubflow) -> None:
                 owner=owner,
                 started_at=now,
                 next_check_at=now + MIN_CHECK_INTERVAL_SECONDS,
-                check_interval_seconds=DEFAULT_CHECK_INTERVAL_SECONDS,
                 note=adopted_note,
                 pid=saved.pid,
                 pid_created_at=saved.pid_created_at,

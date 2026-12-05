@@ -48,7 +48,6 @@ __all__ = [
     "KnowledgeBase",
     "KnowledgeEntry",
     "KnowledgeKind",
-    "knowledge_entry_template",
     "knowledge_template_path",
     "record_knowledge_entry",
     "validate_knowledge_markdown",
@@ -368,16 +367,6 @@ def knowledge_template_path(
         raise ValueError(f"Invalid template language {language!r}; expected 'en' or 'zh'.")
     suffix = "_zh" if language == "zh" else ""
     return TEMPLATES_DIR / f"{kind}{suffix}.md"
-
-
-def knowledge_entry_template(
-    kind: KnowledgeKind,
-    *,
-    language: Literal["en", "zh"] = "en",
-) -> str:
-    """Read and return the canonical Markdown entry template for `kind` in `"en"` or `"zh"`."""
-    raw = knowledge_template_path(kind, language=language).read_text(encoding="utf-8")
-    return HTML_COMMENT_RE.sub("", raw.lstrip("\ufeff")).lstrip()
 
 
 def validate_knowledge_tree(

@@ -235,21 +235,12 @@ class PaneActivationManager:
                 ):
                     if self.closed or not self.runtimes_by_pane:
                         return
-                    raw_event = envelope.get("event")
-                    event_type = (
-                        raw_event.get("type")
-                        if isinstance(raw_event, dict)
-                        else (raw_event if isinstance(raw_event, str) else None)
-                    )
+                    event_type = envelope.get("event")
                     data = envelope.get("data")
-                    pane_id = str(
-                        (data.get("pane_id") if isinstance(data, dict) else None)
-                        or envelope.get("pane_id")
-                        or ""
-                    )
-                    if event_type in ("pane_focused", "pane.focused") and pane_id:
+                    pane_id = str(data.get("pane_id") or "") if isinstance(data, dict) else ""
+                    if event_type == "pane_focused" and pane_id:
                         await self.handle_pane_focused(pane_id)
-                    elif event_type in ("pane_closed", "pane.closed") and pane_id:
+                    elif event_type == "pane_closed" and pane_id:
                         self.viewed_pane_ids.discard(pane_id)
                         self.last_viewed_at.pop(pane_id, None)
             except asyncio.CancelledError:

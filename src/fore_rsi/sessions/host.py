@@ -137,7 +137,11 @@ async def resume_existing_workflow(
                                                        --> return True
     """
     from fore_rsi.agent_runtimes import get_agent_runtime_class
-    from fore_rsi.rsi_workflows import validate_workflow_spec, workflow_supports_standby
+    from fore_rsi.rsi_workflows import (
+        validate_saved_workflow_session,
+        validate_workflow_spec,
+        workflow_supports_standby,
+    )
 
     name = cast(str, config.session)
     supplied_options = supplied_option_names(arguments)
@@ -179,6 +183,7 @@ async def resume_existing_workflow(
         if isinstance(saved_wd := session.get("working_directory"), str) and Path(saved_wd).is_dir():
             os.chdir(saved_wd)
         validate_workflow_spec(workflow_spec)
+        validate_saved_workflow_session(workflow_spec, session_dir)
         runtime_class = get_agent_runtime_class(merged_workflow.harness_or_default)
 
         setup_logging(replace(config.logging, file=None))
@@ -204,7 +209,6 @@ async def resume_existing_workflow(
                     name,
                     session_dir,
                     workspace_id,
-                    archive=terminal.progress_archive,
                     paused_members=paused,
                 )
                 return False
@@ -385,12 +389,9 @@ async def run_interactive_host(
     from fore_rsi.rsi_workflows import create_workflow_runner
 
     serialized_config = os.environ.pop(HOST_CONFIG_ENV_VAR, None)
-    if serialized_config:
-        config = deserialize_host_config(serialized_config)
-    else:
-        from fore_rsi.cli.parser import parse_args
-
-        config = parse_args(arguments)
+    if not serialized_config:
+        raise RuntimeError(f"Missing {HOST_CONFIG_ENV_VAR} in detached workflow host.")
+    config = deserialize_host_config(serialized_config)
     if config.session is None:
         config.session = Config.DEFAULT_SESSION_NAME
     config.output_dir = resolve_session_storage(

@@ -146,6 +146,19 @@ class DefaultWorkflow(BaseWorkflow):
         self.exploration: ExplorationSubflow
         self.experiments: ExperimentSubflow
 
+    @classmethod
+    def validate_saved_session(cls, session_directory: Path) -> None:
+        """Verify base session stores and `DefaultWorkflowCheckpoint` compatibility."""
+        super().validate_saved_session(session_directory)
+        try:
+            load_checkpoint(session_directory)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise ValueError(
+                f"Session {session_directory.name!r} uses an incompatible or corrupted saved format "
+                f"and cannot be opened ({error}); delete it with "
+                f"'fore-rsi delete --session {session_directory.name}' or choose a new session name."
+            ) from error
+
     async def run(self, workspace_id: str) -> WorkflowState:
         """Execute `BaseWorkflow.run` and write the final `report.md` snapshot after all agents close."""
         paused_by_fault = False
@@ -212,16 +225,11 @@ class DefaultWorkflow(BaseWorkflow):
             from fore_rsi.agent_runtimes.saved_transcript import (
                 mount_saved_member_panes,
             )
-            from fore_rsi.ui.tui.work_progress.work_progress_runtime import (
-                prepare_progress_runtime,
-            )
 
-            archive = await prepare_progress_runtime(self.session_directory.name)
             await mount_saved_member_panes(
                 self.session_directory.name,
                 self.session_directory,
                 workspace_id,
-                archive=archive,
                 paused_members=self.paused_checkpoint_members(),
                 skip_members=((coordinator.workgroup.workgroup_name, coordinator.agent_name),),
             )

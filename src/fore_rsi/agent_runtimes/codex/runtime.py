@@ -15,8 +15,6 @@ from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Self
-from uuid import uuid4
 
 from mcp.server.mcpserver.exceptions import ToolError
 from websockets.exceptions import WebSocketException
@@ -30,7 +28,6 @@ from fore_rsi.agent_runtimes.authentication import (
 from fore_rsi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
-    RuntimeForkSource,
 )
 from fore_rsi.agent_runtimes.codex.app_server import CodexAppServer, CodexAppServerError
 from fore_rsi.agent_runtimes.codex.threads import (
@@ -58,17 +55,14 @@ class CodexAgentRuntime(AgentRuntime):
 
     ForeRSI spawns a dedicated authenticated loopback `codex app-server` per active member so
     MCP role tools, developer instructions, and turn events stay isolated to that member. Once
-    the thread is created (or resumed/forked) and named on the server, the visible pane attaches
-    via `codex --remote <ws_url> resume <thread_id>`.
+    the thread is created or resumed and named on the server, the visible pane attaches via
+    `codex --remote <ws_url> resume <thread_id>`.
 
     Member startup & turn lifecycle:
-        AgentRuntime.open_runtime():
-            +-- fresh / resume --> open_conversation()
-            +-- fork_source    --> fork_from(seed) --> open_conversation(seed_id=...)
-            open_conversation:
-                --> launch `CodexAppServer` with `-c mcp_servers.fore_rsi.*` and developer instructions
-                --> server.open_member() --> register thread in SQLite index
-                --> name thread & persist empty history
+        AgentRuntime.open_runtime() --> open_conversation()
+            --> launch `CodexAppServer` with `-c mcp_servers.fore_rsi.*` and developer instructions
+            --> server.open_member() --> register thread in SQLite index
+            --> name thread & persist empty history
             --> attach TUI pane (`codex --remote ... resume <thread_id>`)
         send_message(mode) --> register_input(client_id) --> `thread/queue/add` or `turn/start`
         wait_for_settle()  --> wait until `CodexAppServer` clears all `pending_inputs`
@@ -221,23 +215,20 @@ class CodexAgentRuntime(AgentRuntime):
             raise SystemExit(CANCELLED_SIGN_IN)
 
     # -------------------------------------------------------------------------
-    # Core member lifecycle (thread open/fork, dispatch, app-server teardown)
+    # Core member lifecycle (thread open, dispatch, app-server teardown)
     # -------------------------------------------------------------------------
 
-    async def open_conversation(self, *, seed_id: str | None = None) -> None:
-        """Start the member-private app-server, then create, resume, or fork its Codex thread.
+    async def open_conversation(self) -> None:
+        """Start the member-private app-server, then create or resume its Codex thread.
 
-        Called by `AgentRuntime.open_runtime()` (`seed_id=None`) and `fork_from()`
-        (`seed_id=<uuid>`) while `self.lifecycle` is held. `stop_agent_runtime` closes the server
-        on close, reconnect, and failed-start rollback. Shielding `bind_conversation` guarantees a
-        newly allocated native thread ID is always recorded in `open_thread_index()` even if
-        startup is cancelled mid-flight.
+        Called by `AgentRuntime.open_runtime()` while `self.lifecycle` is held.
+        `stop_agent_runtime` closes the server on close, reconnect, and failed-start rollback.
+        Shielding `bind_conversation` guarantees a newly allocated native thread ID is always
+        recorded in `open_thread_index()` even if startup is cancelled mid-flight.
         """
         server = await self.start_app_server()
         existing = member_thread_id(self.workflow_directory, self.get_agent_file_path(".id"))
-        if seed_id is not None and existing is not None:
-            raise FileExistsError(f"Codex member {self.session_display_name} already has a thread.")
-        opening = asyncio.create_task(self.bind_conversation(server, existing, seed_id))
+        opening = asyncio.create_task(self.bind_conversation(server, existing))
         try:
             await asyncio.shield(opening)
         except asyncio.CancelledError:
@@ -280,70 +271,6 @@ class CodexAgentRuntime(AgentRuntime):
                 "features.multi_agent_v2=false",
             ]
         return ["-c", f"agents.max_threads={limit}"]
-
-    async def capture_fork_snapshot(self) -> RuntimeForkSource:
-        """Fork this settled Codex thread into an immutable snapshot thread registered for cleanup."""
-        server = self.app_server
-        if server is None or server.pending_inputs or self.thread is None:
-            raise RuntimeError("Finish the Codex member's pending turns before snapshotting its thread.")
-        record = self.harness_directory / f"snapshot-{uuid4().hex}.id"
-
-        async def allocate_snapshot() -> None:
-            snapshot_thread = await server.open_member(
-                thread_id=None,
-                seed_id=self.thread.id,
-                model=self.agent_config.model,
-                effort=self.agent_config.effort,
-                bind_active=False,
-            )
-            try:
-                snapshot_thread.register(self.workflow_directory, record)
-            except Exception:
-                await server.request("thread/delete", {"threadId": snapshot_thread.id})
-                raise
-            await server.prepare_thread(snapshot_thread, f"{self.session_display_name}/snapshot")
-
-        task = asyncio.create_task(allocate_snapshot())
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await task
-            raise
-        return RuntimeForkSource(self.harness_name, self.workflow_directory, str(record.resolve()))
-
-    @classmethod
-    def has_fork_snapshot(cls, workflow_directory: Path, identifier: str) -> bool:
-        """Return whether `identifier` points to a registered Codex snapshot `.id` file."""
-        harness_dir = cls.harness_dir(workflow_directory).resolve()
-        record = Path(identifier).resolve()
-        if not record.is_relative_to(harness_dir) or not record.is_file():
-            return False
-        try:
-            return member_thread_id(workflow_directory, record) is not None
-        except ValueError:
-            return False
-
-    async def fork_from(self, seed: Self | RuntimeForkSource) -> None:
-        """Fork `seed`'s settled thread onto this child's `CodexAppServer` without disturbing `seed`.
-
-        Called by `AgentRuntime.open_runtime()` when `fork_source` is given.
-        """
-        if isinstance(seed, RuntimeForkSource):
-            record = Path(seed.identifier)
-            seed_id = member_thread_id(self.workflow_directory, record)
-            if seed_id is None:
-                raise RuntimeError(f"Codex snapshot {record} has no saved conversation.")
-        else:
-            if self.harness_directory.resolve() != seed.harness_directory.resolve():
-                raise ValueError("Codex fork requires a seed from the same workflow.")
-            if seed.app_server is not None:
-                raise RuntimeError("Close or snapshot the Codex member before forking its thread.")
-            seed_id = member_thread_id(seed.workflow_directory, seed.get_agent_file_path(".id"))
-            if seed_id is None:
-                raise RuntimeError(
-                    f"Codex seed {seed.workgroup_name}/{seed.agent_name} has no saved conversation."
-                )
-        await self.open_conversation(seed_id=seed_id)
 
     def build_launch_command(
         self,
@@ -615,7 +542,6 @@ class CodexAgentRuntime(AgentRuntime):
         self,
         server: CodexAppServer,
         existing: str | None,
-        seed_id: str | None,
     ) -> None:
         """Open and register the native thread, then persist it before attaching the TUI pane.
 
@@ -627,7 +553,6 @@ class CodexAgentRuntime(AgentRuntime):
         """
         thread = await server.open_member(
             thread_id=existing,
-            seed_id=seed_id,
             model=self.agent_config.model,
             effort=self.agent_config.effort,
         )

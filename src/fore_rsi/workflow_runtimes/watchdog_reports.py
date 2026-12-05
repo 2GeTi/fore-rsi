@@ -43,9 +43,7 @@ class WatchdogReports:
         if report_path.resolve() != report_path or report_path.parent != self.directory:
             raise ValueError(f"Invalid Watchdog review path: {report_path}")
         published = set(self.published_names())
-        if report_path.name in published or any(
-            entry.startswith(f"{member_name}-review-{number}/") for entry in published
-        ):
+        if report_path.name in published:
             raise FileExistsError(
                 f"Watchdog review #{number} for {member_name} has already been published: {report_path}"
             )
@@ -61,13 +59,7 @@ class WatchdogReports:
         if not report_path.is_absolute():
             raise ValueError("Submit the absolute path of the report you wrote.")
         path = report_path.resolve()
-        target_matches = True
-        if review_target is not None:
-            resolved_target = review_target.resolve()
-            if resolved_target.suffix.lower() == ".md":
-                target_matches = path == resolved_target
-            else:
-                target_matches = path.is_relative_to(resolved_target)
+        target_matches = review_target is None or path == review_target.resolve()
         if not (
             target_matches
             and path.is_relative_to(self.directory)
@@ -108,6 +100,9 @@ class WatchdogReports:
         if self.index.resolve().parent != self.directory:
             raise ValueError("The report index must belong to this session's watchdog directory.")
         try:
-            return json.loads(self.index.read_text(encoding="utf-8"))
+            loaded = json.loads(self.index.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return []
+        if not isinstance(loaded, list) or not all(isinstance(item, str) for item in loaded):
+            raise ValueError(f"Watchdog report index must be a list of strings: {self.index}")
+        return loaded

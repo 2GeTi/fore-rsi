@@ -11,9 +11,8 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
-from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar, Literal, Self
+from typing import ClassVar, Literal
 from urllib.parse import quote
 
 from loguru import logger
@@ -46,17 +45,7 @@ __all__ = [
     "AGENT_STATE_METADATA_KEY",
     "AgentRuntime",
     "MessageDeliveryMode",
-    "RuntimeForkSource",
 ]
-
-
-@dataclass(frozen=True)
-class RuntimeForkSource:
-    """Immutable on-disk or server-side conversation checkpoint for native CLI forks."""
-
-    harness_name: str
-    workflow_directory: Path
-    identifier: str
 
 
 class AgentRuntime(ABC):
@@ -70,7 +59,6 @@ class AgentRuntime(ABC):
     """
 
     harness_name: ClassVar[str]
-    supports_conversation_reset: ClassVar[bool] = True
     supports_ephemeral_subagent: ClassVar[bool] = False
     can_attach_pane_mid_turn: ClassVar[bool] = False
     TERMINAL_READY_TIMEOUT_MS: ClassVar[int] = 90_000
@@ -120,6 +108,7 @@ class AgentRuntime(ABC):
         self.dormant = False
         self.headless_active = False
         self.turn_in_progress = False
+        self.awaiting_background_tasks = False
         self.current_pane_state = "ready"
         self.step_completed = False
         self.step_completed_at: float | None = None
@@ -139,13 +128,11 @@ class AgentRuntime(ABC):
         is_entry: bool = False,
         focus_pane: bool | None = None,
         system_prompt: str | None = None,
-        fork_source: Self | RuntimeForkSource | None = None,
     ) -> None:
         """Open this member's native conversation, launch its pane, and wait until dispatch-ready.
 
         Called by `AgentScheduler.create_agent` once a role/model slot is granted. Serialized by
-        `self.lifecycle`; refuses to run after `close()`. Runs `open_runtime()` as a single atomic
-        transition so persistent fork/session files created before pane launch are never re-forked.
+        `self.lifecycle`; refuses to run after `close()`.
         """
         async with self.lifecycle:
             if self.closed:
@@ -156,7 +143,6 @@ class AgentRuntime(ABC):
                 is_entry=is_entry,
                 focus_pane=focus_pane,
                 system_prompt=system_prompt,
-                fork_source=fork_source,
             )
 
     async def open_runtime(
@@ -167,7 +153,6 @@ class AgentRuntime(ABC):
         is_entry: bool,
         focus_pane: bool | None,
         system_prompt: str | None,
-        fork_source: Self | RuntimeForkSource | None,
     ) -> None:
         """Acquire the MCP route, native conversation, and pane while `self.lifecycle` is held.
 
@@ -176,14 +161,12 @@ class AgentRuntime(ABC):
         published MCP routes before re-raising.
 
         Startup sequence:
-            remove_failed_pane & ensure_installed
-                --> tool_mcp_host.publish (.mcp-url)
-                --> fork_source is None?
-                    +-- True  --> open_conversation()
-                    +-- False --> fork_from(fork_source)
-                --> build_launch_command --> launch_agent_pane (shielded)
-                --> [focus_pane / is_entry] focus pane for interactive trust/hook prompts
-                --> wait_for_terminal_ready --> wait_for_dispatch_ready --> READY
+            remove_failed_pane
+                +-- !is_entry & !focus_pane --> publish MCP + prepare_dormant_identity + mount_dormant_pane
+                +-- interactive start       --> ensure_installed --> publish MCP --> open_conversation()
+                                                --> build_launch_command --> launch_agent_pane (shielded)
+                                                --> [focus_pane / is_entry] focus pane
+                                                --> wait_for_terminal_ready --> wait_for_dispatch_ready
                     (on any BaseException --> rollback_failed_start --> re-raise)
         """
         if self.terminal_id is not None and not self.dormant:
@@ -193,23 +176,10 @@ class AgentRuntime(ABC):
         self.current_pane_state = initial_state
         if system_prompt is not None:
             self.system_prompt_text = system_prompt
-        if isinstance(fork_source, RuntimeForkSource):
-            if fork_source.harness_name != self.harness_name:
-                raise TypeError("A conversation can only be forked by the same harness.")
-            if fork_source.workflow_directory.resolve() != self.workflow_directory.resolve():
-                raise ValueError("A fork snapshot must belong to the same workflow.")
-        elif fork_source is not None:
-            if type(fork_source) is not type(self):
-                raise TypeError("A conversation can only be forked by the same harness.")
-            if (
-                fork_source.lifecycle.locked()
-                or (fork_source.terminal_id is not None and not fork_source.dormant)
-            ):
-                raise RuntimeError("A fork source must be an immutable snapshot or a closed session.")
 
-        # Step 1: Remove any pane left by an aborted startup and publish loopback MCP tools.
+        # Step 1: Remove any pane left by an aborted startup and mount non-entry members dormant.
         await self.remove_failed_pane()
-        if not is_entry and not focus_pane and fork_source is None:
+        if not is_entry and not focus_pane:
             try:
                 await self.tool_mcp_host.publish(
                     self.tool_mcp,
@@ -236,11 +206,8 @@ class AgentRuntime(ABC):
                 address_file=self.get_agent_file_path(".mcp-url"),
             )
 
-            # Step 3: Initialize or resume the conversation, or branch from a settled fork seed.
-            if fork_source is None:
-                await self.open_conversation()
-            else:
-                await self.fork_from(fork_source)
+            # Step 3: Initialize or resume the member's native conversation.
+            await self.open_conversation()
 
             # Step 4: Build the replayable CLI command and claim the terminal pane under a
             # cancellation shield so `pane_id` and `terminal_id` are bound atomically.
@@ -574,32 +541,6 @@ class AgentRuntime(ABC):
                     await self.interrupt_completed_turn()
                 await asyncio.sleep(5.0)
 
-    async def snapshot_fork_source(self) -> RuntimeForkSource:
-        """Capture an immutable fork checkpoint while keeping this live conversation active.
-
-        Called by `BaseAgent.snapshot_fork_source` between settled turns. Waits for any manual
-        operator turn inside `self.lifecycle`, then holds `self.message_lock` so no workflow
-        dispatch or teardown races `capture_fork_snapshot()`.
-        """
-        await self.ensure_turn_ready()
-        try:
-            async with self.lifecycle:
-                if self.terminal_id is None:
-                    raise RuntimeError("Cannot snapshot a runtime that is not running.")
-                if not self.dormant and not self.headless_active:
-                    await self.wait_for_operator_turn()
-                async with self.message_lock:
-                    return await self.capture_fork_snapshot()
-        finally:
-            self.turn_in_progress = False
-            if not self.is_entry_pane and self.current_pane_state in {
-                "sleeping",
-                "paused",
-                "retired",
-                "failed",
-            }:
-                get_pane_activation_manager(self.terminal_session_name).notify_member_idle(self)
-
     async def close(self, *, fast: bool = False) -> None:
         """Stop the running agent process and unpublish its MCP route while keeping saved transcripts.
 
@@ -682,14 +623,8 @@ class AgentRuntime(ABC):
                 is_entry=self.is_entry_pane,
                 focus_pane=False,
                 system_prompt=self.system_prompt_text,
-                fork_source=None,
             )
             return True
-
-    @classmethod
-    def has_fork_snapshot(cls, workflow_directory: Path, identifier: str) -> bool:
-        """Return whether `identifier` still resolves to a valid fork snapshot for `workflow_directory`."""
-        return False
 
     @classmethod
     async def can_open_standby(cls, *, model: str | None = None) -> bool:
@@ -750,11 +685,7 @@ class AgentRuntime(ABC):
                 self.on_model_selection_changed()
 
     def conversation_files(self) -> tuple[Path, ...]:
-        """Return resolved on-disk transcript files owned by this member, or `()` if unavailable.
-
-        Consumed by Watchdog inspection tools to audit member transcripts without mixing in
-        sibling members or parent fork seeds.
-        """
+        """Return resolved on-disk transcript files owned by this member, or `()` if unavailable."""
         return ()
 
     @classmethod
@@ -792,29 +723,9 @@ class AgentRuntime(ABC):
     async def open_conversation(self) -> None:
         """Prepare a fresh or resumed native conversation before launching the member's pane.
 
-        Called by `open_runtime()` when `fork_source is None` while `self.lifecycle` is held and MCP tools
-        are already published. Backends that open conversations directly via CLI flags may leave
-        this as a no-op.
+        Called by `open_runtime()` while `self.lifecycle` is held and MCP tools are already
+        published. Backends that open conversations directly via CLI flags may leave this as a no-op.
         """
-
-    @abstractmethod
-    async def capture_fork_snapshot(self) -> RuntimeForkSource:
-        """Materialize an immutable `RuntimeForkSource` from this settled live runtime.
-
-        Called by `snapshot_fork_source()` while both `self.lifecycle` and `self.message_lock`
-        are held. Implementations must leave this member's active conversation and pane intact.
-        """
-        ...
-
-    @abstractmethod
-    async def fork_from(self, seed: Self | RuntimeForkSource) -> None:
-        """Branch an independent child conversation from a snapshot or closed `seed` of the same harness.
-
-        Called by `open_runtime()` when `fork_source` is provided while `self.lifecycle` is held and the
-        child's own MCP tools are published. Implementations must preserve `seed`'s transcript
-        untouched and bind the child to its own conversation ID and tool endpoint.
-        """
-        ...
 
     @abstractmethod
     def build_launch_command(
@@ -827,7 +738,7 @@ class AgentRuntime(ABC):
 
         Called by `open_runtime()` after conversation preparation. Because the terminal server replays
         this command if a pane is restarted, arguments must reference stable discovery files rather
-        than ephemeral ports or single-use fork flags.
+        than ephemeral ports.
         """
         ...
 

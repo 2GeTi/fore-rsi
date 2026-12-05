@@ -609,14 +609,9 @@ async def verify_dormant_pane_and_persistent_ipc(
             if os.name != "nt":
                 import select
 
-                from ptyprocess import PtyProcessUnicode as PtyProcess
-
-                from fore_rsi.agent_runtimes.antigravity.native_fork import (
-                    close_fork_pty,
-                )
                 from fore_rsi.ui.tui.tui_runner import sanitized_terminal_env
 
-                client_pty = PtyProcess.spawn(
+                master_fd, client_proc = spawn_unix_pty(
                     terminal_command(["client", "--fore-rsi"], session_name),
                     env={**sanitized_terminal_env(), "TERM": "xterm-256color"},
                     dimensions=(30, 100),
@@ -624,12 +619,13 @@ async def verify_dormant_pane_and_persistent_ipc(
                 try:
                     attach_deadline = time.monotonic() + 5.0
                     while time.monotonic() < attach_deadline:
-                        with suppress(OSError, EOFError):
-                            while client_pty.isalive():
-                                rlist, _, _ = select.select([client_pty.fileno()], [], [], 0)
+                        with suppress(OSError):
+                            while client_proc.poll() is None:
+                                rlist, _, _ = select.select([master_fd], [], [], 0)
                                 if not rlist:
                                     break
-                                client_pty.read(65536)
+                                if not os.read(master_fd, 65536):
+                                    break
                         snap = await call_terminal_rpc(session_name, "session.snapshot")
                         if snap and snap.get("snapshot", {}).get("attached_clients", 0) >= 1:
                             break
@@ -638,7 +634,7 @@ async def verify_dormant_pane_and_persistent_ipc(
                     if manager.attached_clients < 1:
                         raise AssertionError("Expected `attached_clients >= 1` while terminal client is attached.")
                 finally:
-                    close_fork_pty(client_pty)
+                    close_unix_pty(master_fd, client_proc)
                 detach_deadline = time.monotonic() + 5.0
                 while manager.attached_clients != 0 and time.monotonic() < detach_deadline:
                     await asyncio.sleep(0.05)
@@ -1157,9 +1153,6 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     if resolve_agy_model_args("gemini-4-neon", "high") != ["--model", "gemini-4-neon-high"]:
         raise AssertionError("Expected `gemini-4-neon` + `high` to resolve to `gemini-4-neon-high`.")
     if os.name != "nt":
-        from ptyprocess import PtyProcessUnicode as PtyProcess
-
-        from fore_rsi.agent_runtimes.antigravity.native_fork import close_fork_pty
         from fore_rsi.agent_runtimes.antigravity.native_status import stage_agy_script
 
         launcher_path = stage_agy_script("agy_launch.py")
@@ -1186,7 +1179,7 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
                 "}), encoding='utf-8')\n"
                 "time.sleep(30)\n"
             )
-            fork_pty = PtyProcess.spawn(
+            launch_fd, launch_proc = spawn_unix_pty(
                 [
                     sys.executable,
                     "-I",
@@ -1211,13 +1204,13 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
                     probe["herdr_agent"] is not None
                     or not probe["clocal"]
                     or probe["ctty_open"]
-                    or probe["sid"] == fork_pty.pid
+                    or probe["sid"] == launch_proc.pid
                 ):
                     raise AssertionError(f"macOS `agy_launch.py` PTY isolation failed: {probe!r}")
             finally:
-                close_fork_pty(fork_pty)
+                close_unix_pty(launch_fd, launch_proc)
             if psutil.pid_exists(int(probe["pid"])):
-                raise AssertionError("`close_fork_pty` leaked detached child process.")
+                raise AssertionError("`close_unix_pty` leaked detached child process.")
     expected_step = ExpectedToolCalls(step="parse_task", tools=frozenset({"submit_task"}))
     sample_calls = StepToolCalls(expected_step, attempt_number=1, tool_errors=[("submit_task", "missing goals")])
     nudge = build_step_retry_prompt(expected_step, sample_calls)
@@ -1383,22 +1376,22 @@ async def verify_agy_post_error_retry_state_machine() -> None:
             raise AssertionError("`interrupt_completed_turn()` did not settle idle completed turn in memory.")
 
         # Verify `remove_workflow_storage` cleans `.db`/`.db-wal`/`.pb`, `brain/<uuid>`,
-        # `member-*.seed-id`, `checkpoint.json` `retired_records`, `conversation_summaries.db`,
+        # `member-*.history-ids`, `checkpoint.json` `retired_records`, `conversation_summaries.db`,
         # and `mcp/frsi_*` while leaving unrelated conversations untouched.
         from fore_rsi.utils.paths import write_private_text
 
         member_cid = str(uuid4())
-        seed_cid = str(uuid4())
+        history_cid = str(uuid4())
         retired_cid = str(uuid4())
         keep_cid = str(uuid4())
         write_private_text(runtime.id_file, member_cid + "\n")
-        write_private_text(runtime.id_file.with_suffix(".seed-id"), seed_cid + "\n")
+        write_private_text(runtime.id_file.with_suffix(".history-ids"), history_cid + "\n")
         write_private_text(runtime.harness_directory / "mcp-name", "frsi_testcleanup\n")
         agy_store = Path.home() / ".gemini" / "antigravity-cli"
         conv_dir = agy_store / "conversations"
         conv_dir.mkdir(parents=True, exist_ok=True)
         (agy_store / "mcp" / "frsi_testcleanup").mkdir(parents=True, exist_ok=True)
-        for cid in (member_cid, seed_cid, retired_cid, keep_cid):
+        for cid in (member_cid, history_cid, retired_cid, keep_cid):
             write_private_text(conv_dir / f"{cid}.db", "sqlite-stub")
             write_private_text(conv_dir / f"{cid}.db-wal", "wal-stub")
             write_private_text(
@@ -1416,13 +1409,13 @@ async def verify_agy_post_error_retry_state_machine() -> None:
             conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY)")
             conn.execute("CREATE TABLE conversations_fts (conversation_id TEXT)")
             conn.execute("CREATE TABLE conversation_parents (conversation_id TEXT, parent_id TEXT)")
-            for cid in (member_cid, seed_cid, retired_cid, keep_cid):
+            for cid in (member_cid, history_cid, retired_cid, keep_cid):
                 conn.execute("INSERT INTO conversation_summaries VALUES (?)", (cid,))
                 conn.execute("INSERT INTO conversations_fts VALUES (?)", (cid,))
-            conn.execute("INSERT INTO conversation_parents VALUES (?, ?)", (member_cid, seed_cid))
+            conn.execute("INSERT INTO conversation_parents VALUES (?, ?)", (member_cid, history_cid))
 
         await AntigravityAgentRuntime.remove_workflow_storage(Path(tmp))
-        for removed_cid in (member_cid, seed_cid, retired_cid):
+        for removed_cid in (member_cid, history_cid, retired_cid):
             if (
                 (conv_dir / f"{removed_cid}.db").exists()
                 or (conv_dir / f"{removed_cid}.db-wal").exists()
@@ -1440,11 +1433,10 @@ async def verify_agy_post_error_retry_state_machine() -> None:
 
 
 async def verify_submit_and_failure_reporting() -> None:
-    """Verify `.md`-draft Explorer/Experimenter submissions, paired-Checker lookup, and `stop_reason`."""
+    """Verify `.md`-draft Explorer/Experimenter submissions, incompatible-session lifecycle, and `stop_reason`."""
     import fore_rsi
     from fore_rsi import WorkflowConfig
-    from fore_rsi.config import AgentConfig
-    from fore_rsi.rsi_workflows.default.agents.checker.agent import CheckerAgent
+    from fore_rsi.config import AgentConfig, Config
     from fore_rsi.rsi_workflows.default.agents.explorer.agent import ExplorerAgent
     from fore_rsi.rsi_workflows.default.agents.explorer.tools import (
         submit_exploration_item,
@@ -1501,11 +1493,7 @@ async def verify_submit_and_failure_reporting() -> None:
         ex_agent = ExplorerAgent(
             "explorer-1", wg, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf
         )
-        ck_agent = CheckerAgent(
-            "checker-1", wg, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf
-        )
         wg.agents[ex_agent.agent_name] = ex_agent
-        wg.agents[ck_agent.agent_name] = ck_agent
         baseline_checkout = wf.workspaces_directory / "0-baseline"
         write_private_text(baseline_checkout / "main.py", "print(1)\n")
         record_draft_path = scratch / "baseline-record.md"
@@ -1541,12 +1529,65 @@ async def verify_submit_and_failure_reporting() -> None:
             saved is None
             or saved.workgroup_name != "workgroup-1"
             or saved.explorer_name != "explorer-1"
-            or saved.checker_name != "checker-1"
+            or saved.checker_name is not None
             or saved.experiment_spec != "Run baseline benchmark."
             or len(saved.target_metrics) != 1
         ):
             raise AssertionError(
-                f"Expected `submit_exploration_item` to record workgroup/explorer/checker/spec, got {saved}"
+                f"Expected `submit_exploration_item` to record workgroup/explorer/spec, got {saved}"
+            )
+
+        # Verify incompatible saved sessions surface `incompatible` in `fore-rsi list`, fail fast on
+        # `resume` and `--reference` without booting terminal servers, and clean up via `fore-rsi delete`.
+        from fore_rsi.sessions import bind_session_storage, resume_existing_workflow
+        from fore_rsi.ui.tui.tui_runner import TuiRunner
+        from fore_rsi.workflow_runtimes import WorkflowRunner
+
+        incompat_out = scratch / "incompat-outputs"
+        incompat_dir = WorkflowRunner.session_directory(incompat_out, "incompat-sess")
+        bind_session_storage("incompat-sess", incompat_out)
+        write_private_text(
+            WorkflowRunner.session_record_path(incompat_out, "incompat-sess"),
+            json.dumps(
+                {
+                    "session_name": "incompat-sess",
+                    "workflow_name": "default",
+                    "state": "stopped",
+                    "harness": "pi",
+                    "cache_dir": str(scratch / "cache"),
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            incompat_dir / "runtime" / "workflow" / "checkpoint.json",
+            json.dumps({"checker_name": "checker-1"}) + "\n",
+        )
+        list_incompat = run_cli(["list", "--output-dir", str(incompat_out)])
+        if list_incompat.returncode != 0 or "incompatible" not in list_incompat.stdout:
+            raise AssertionError(
+                f"Expected `fore-rsi list` to report `incompatible`, got: {list_incompat.stdout!r}"
+            )
+        try:
+            WorkflowRunner.resolve_reference_sessions(("incompat-sess",), incompat_out)
+            raise AssertionError("Expected `resolve_reference_sessions` to reject incompatible session.")
+        except ValueError:
+            pass
+        try:
+            await resume_existing_workflow(
+                Config(session="incompat-sess", session_action="resume", output_dir=incompat_out),
+                TuiRunner("incompat-sess"),
+                ["resume", "--session", "incompat-sess"],
+                standby=False,
+            )
+            raise AssertionError("Expected `resume_existing_workflow` to reject incompatible checkpoint.")
+        except ValueError as err:
+            if "checker_name" not in str(err):
+                raise AssertionError(f"Expected offending field in incompatible checkpoint error: {err}") from err
+        del_incompat = run_cli(["delete", "--session", "incompat-sess", "--output-dir", str(incompat_out)])
+        if del_incompat.returncode != 0 or incompat_dir.exists():
+            raise AssertionError(
+                f"Expected `fore-rsi delete` to clean up incompatible session: {del_incompat.stderr!r}"
             )
         write_private_text(record_draft_path, "Refined baseline request.")
         write_private_text(spec_draft_path, "Measure c=16 output_throughput.")
@@ -2147,7 +2188,7 @@ async def verify_submit_and_failure_reporting() -> None:
             or watchdog_budget is None
             or watchdog_budget.get("time_budget_seconds") != 300
             or watchdog_budget.get("cost_budget_usd") != 10.0
-            or wf.task.remaining_time_budget_seconds is None
+            or watchdog_budget.get("remaining_seconds") is None
         ):
             raise AssertionError(
                 f"Unexpected pace/node/budget telemetry: pace={pace!r}, node={cand_spend!r}, budget={watchdog_budget!r}"
@@ -2991,7 +3032,6 @@ def verify_builtin_workflows_and_prompts() -> None:
     from fore_rsi.rsi_workflows import available_workflow_names
     from fore_rsi.workflow_runtimes import ExplorationItem
     from fore_rsi.workflow_runtimes.knowledge_base import (
-        knowledge_entry_template,
         knowledge_template_path,
         validate_knowledge_markdown,
         validate_knowledge_tree,
@@ -3005,7 +3045,7 @@ def verify_builtin_workflows_and_prompts() -> None:
     for kind in ("knowledge", "meta-knowledge"):
         for lang in ("en", "zh"):
             tpl_path = knowledge_template_path(kind, language=lang)  # type: ignore[arg-type]
-            if not tpl_path.is_file() or not knowledge_entry_template(kind, language=lang).startswith("# "):  # type: ignore[arg-type]
+            if not tpl_path.is_file() or "\n# " not in tpl_path.read_text(encoding="utf-8"):
                 raise AssertionError(f"Missing or malformed packaged knowledge template: {tpl_path}")
 
     with tempfile.TemporaryDirectory(prefix="frsi-prompts-") as tmp:
@@ -3382,7 +3422,6 @@ def verify_builtin_workflows_and_prompts() -> None:
 
 async def verify_scalable_pool_usage_and_reporting() -> None:
     """Verify SQLite WAL + RAM cache coherence, multi-transcript usage, chart caching, and frontier briefs."""
-    from fore_rsi.agent_runtimes.codex.usage import CODEX_SEED_CACHE
     from fore_rsi.agent_runtimes.usage import (
         MEMBER_USAGE_CACHE,
         collect_session_usage,
@@ -3847,24 +3886,28 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
         claude_single = collect_single_member_usage(
             sess, workgroup="checkers", agent="checker-2", harness="claude"
         )
-        # Verify Codex snapshot seed caching + O(1) member-scoped Antigravity turn accounting.
+        # Verify Codex `reset_conversation` history rotation + O(1) member-scoped Antigravity turn accounting.
         codex_dir = harnesses / "codex"
         from fore_rsi.agent_runtimes.codex.threads import (
             CodexThread,
+            archive_member_thread,
             member_record_files,
             member_subagent_files,
+            open_thread_index,
             register_subagent_thread,
         )
 
-        snap_tid = "00000000-0000-0000-0000-000000000901"
+        hist_tid = "00000000-0000-0000-0000-000000000901"
         mem_tid = "00000000-0000-0000-0000-000000000902"
         sub_tid = "00000000-0000-0000-0000-000000000903"
         codex_home = sess / "codex_home"
         codex_day = codex_home / "sessions" / "2026" / "12" / "04"
-        codex_snap_rollout = codex_day / f"rollout-2026-12-04T00-00-01-{snap_tid}.jsonl"
+        codex_hist_rollout = codex_day / f"rollout-2026-12-04T00-00-01-{hist_tid}.jsonl"
         write_private_text(
-            codex_snap_rollout,
-            json.dumps(
+            codex_hist_rollout,
+            json.dumps({"type": "turn_context", "payload": {"model": "gpt-5.4"}})
+            + "\n"
+            + json.dumps(
                 {
                     "timestamp": "2026-12-04T00:00:01Z",
                     "type": "event_msg",
@@ -3887,8 +3930,7 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
         codex_member_rollout = codex_day / f"rollout-2026-12-04T00-00-02-{mem_tid}.jsonl"
         write_private_text(
             codex_member_rollout,
-            codex_snap_rollout.read_text(encoding="utf-8")
-            + json.dumps({"type": "turn_context", "payload": {"model": "gpt-5.4"}})
+            json.dumps({"type": "turn_context", "payload": {"model": "gpt-5.4"}})
             + "\n"
             + json.dumps(
                 {
@@ -3898,11 +3940,11 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
                         "type": "token_count",
                         "info": {
                             "total_token_usage": {
-                                "input_tokens": 1400,
+                                "input_tokens": 500,
                                 "cached_input_tokens": 0,
                                 "cache_write_input_tokens": 0,
-                                "output_tokens": 300,
-                                "total_tokens": 1700,
+                                "output_tokens": 200,
+                                "total_tokens": 700,
                             }
                         },
                     },
@@ -3936,21 +3978,7 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             + "\n",
         )
         codex_stem = encode_member_stem("workgroup-1", "explorer-1")
-        CodexThread(snap_tid, codex_snap_rollout, codex_home, codex_home, None).register(
-            sess, codex_dir / "snapshot-seed.id"
-        )
-        parent_codex_thread = CodexThread(mem_tid, codex_member_rollout, codex_home, codex_home, None)
-        parent_codex_thread.register(sess, codex_dir / f"{codex_stem}.id")
-        register_subagent_thread(
-            sess, codex_dir / f"{codex_stem}.id", sub_tid, parent_codex_thread
-        )
-        if member_record_files(sess, codex_dir / f"{codex_stem}.id") != (codex_member_rollout,):
-            raise AssertionError("Expected `member_record_files` to exclude child subagent rollouts.")
-        if member_subagent_files(sess, codex_dir / f"{codex_stem}.id") != (codex_sub_rollout,):
-            raise AssertionError("Expected `member_subagent_files` to return child subagent rollouts.")
-        codex_single = collect_single_member_usage(
-            sess, workgroup="workgroup-1", agent="explorer-1", harness="codex"
-        )
+        codex_record = codex_dir / f"{codex_stem}.id"
         agy_dir = harnesses / "agy"
         agy_cid_1 = "00000000-0000-0000-0000-000000000911"
         agy_cid_2 = "00000000-0000-0000-0000-000000000912"
@@ -3975,6 +4003,29 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             / "transcript.jsonl"
         )
         try:
+            CodexThread(hist_tid, codex_hist_rollout, codex_home, codex_home, None).register(
+                sess, codex_record
+            )
+            archive_member_thread(sess, codex_record)
+            parent_codex_thread = CodexThread(
+                mem_tid, codex_member_rollout, codex_home, codex_home, None
+            )
+            parent_codex_thread.register(sess, codex_record)
+            register_subagent_thread(sess, codex_record, sub_tid, parent_codex_thread)
+            if member_record_files(sess, codex_record) != (
+                codex_hist_rollout,
+                codex_member_rollout,
+            ):
+                raise AssertionError(
+                    "Expected `member_record_files` to return rotated + active parent rollouts only."
+                )
+            if member_subagent_files(sess, codex_record) != (codex_sub_rollout,):
+                raise AssertionError(
+                    "Expected `member_subagent_files` to return child subagent rollouts."
+                )
+            codex_single = collect_single_member_usage(
+                sess, workgroup="workgroup-1", agent="explorer-1", harness="codex"
+            )
             write_private_text(
                 agy_tp_1,
                 json.dumps(
@@ -4032,6 +4083,10 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             )
             full_usage = collect_session_usage(sess)
         finally:
+            with open_thread_index() as index:
+                index.execute("DELETE FROM codex_threads WHERE workflow = ?", (str(sess),))
+                index.execute("DELETE FROM codex_thread_history WHERE workflow = ?", (str(sess),))
+                index.execute("DELETE FROM codex_subagent_threads WHERE workflow = ?", (str(sess),))
             shutil.rmtree(agy_tp_1.parents[2], ignore_errors=True)
             shutil.rmtree(agy_tp_2.parents[2], ignore_errors=True)
         if (
@@ -4042,7 +4097,6 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             or codex_single is None
             or codex_single.usage.total_tokens != (1200 + 500)
             or set(codex_single.by_model) != {"gpt-5.4", "gpt-5.4-mini"}
-            or not CODEX_SEED_CACHE
             or agy_single_1 is None
             or agy_single_1.usage.total_tokens != 1000
             or agy_single_1_cached is not agy_single_1
@@ -4285,7 +4339,7 @@ def build_e2e_workflow_class() -> type:
             async with self.agent_scheduler.role_quota_update(roles):
                 pass
 
-            # Verify cross-harness saved-member recency ordering, legacy snapshot migration, and checkpoint scan.
+            # Verify cross-harness saved-member recency ordering and checkpoint scan.
             claude_rt = get_agent_runtime_class("claude")
             agy_rt = get_agent_runtime_class("antigravity")
             claude_session = claude_rt.member_file_path(
@@ -4296,7 +4350,13 @@ def build_e2e_workflow_class() -> type:
             )
             write_private_text(
                 claude_session,
-                '{"id": "00000000-0000-0000-0000-000000000002", "native_profile": true}\n',
+                json.dumps(
+                    {
+                        "id": "00000000-0000-0000-0000-000000000002",
+                        "native_profile": str(self.runtime_directory),
+                    }
+                )
+                + "\n",
             )
             write_private_text(agy_explorer_id, "00000000-0000-0000-0000-000000000022\n")
             os.utime(claude_session, (100.0, 100.0))
@@ -4333,30 +4393,6 @@ def build_e2e_workflow_class() -> type:
                 or scanned.watchdog != ("watchdog", "watchdog-3", 0)
             ):
                 raise AssertionError(f"Multi-harness checkpoint scan failed: {scanned}")
-
-            from fore_rsi.agent_runtimes.base_runtime import RuntimeForkSource
-            from fore_rsi.workflow_runtimes import ForkSnapshot, Workgroup
-
-            exp_snap = ForkSnapshot(
-                role=SampleExplorer,
-                runtime_source=RuntimeForkSource("claude", self.session_directory, "snap-exp"),
-            )
-            chk_snap = ForkSnapshot(
-                role=SampleChecker,
-                runtime_source=RuntimeForkSource("claude", self.session_directory, "snap-chk"),
-            )
-            role_wg = Workgroup(
-                "workgroup-role-fork",
-                fork_source={
-                    SampleExplorer: {"claude": exp_snap},
-                    SampleChecker: {"claude": chk_snap},
-                },
-            )
-            if (
-                role_wg.resolve_role_fork_source(SampleExplorer) != {"claude": exp_snap}
-                or role_wg.resolve_role_fork_source(SampleChecker) != {"claude": chk_snap}
-            ):
-                raise AssertionError("Per-role `Workgroup.fork_source` did not isolate same-harness roles.")
 
             self.task = task
             self.stop_requested = asyncio.Event()
@@ -4651,7 +4687,7 @@ def build_e2e_workflow_class() -> type:
             claude_session_file = checker_peer.agent_runtime.get_agent_file_path(".session")
             write_private_text(
                 claude_session_file,
-                json.dumps({"id": claude_uuid, "native_profile": True}) + "\n",
+                json.dumps({"id": claude_uuid, "native_profile": str(self.runtime_directory)}) + "\n",
             )
 
             exp_peer = TeamProbeAgent(
@@ -5593,7 +5629,7 @@ def build_e2e_workflow_class() -> type:
             if self.task.recorded_stop is None or self.task.recorded_stop.cause != "operator":
                 raise AssertionError(f"Expected operator TaskStop, got {self.task.recorded_stop}")
 
-            # Verify cross-harness token usage deduplication (streaming + fork seeds), built-in Gemini 4 / Qwen
+            # Verify cross-harness streaming token deduplication, built-in Gemini 4 / Qwen
             # official pricing, and `pricing.toml` custom overrides.
             from fore_rsi.agent_runtimes.usage import resolve_model_pricing
             from fore_rsi.config import user_pricing_path
@@ -5614,62 +5650,54 @@ def build_e2e_workflow_class() -> type:
                     raise AssertionError(
                         f"Expected `{built_in_slug}` input rate {expected_in}, got {resolved}"
                     )
-            claude_seed_jsonl = (
-                claude_rt.harness_dir(self.session_directory)
-                / "snapshots"
-                / "seed-1"
-                / "00000000-0000-0000-0000-000000000001.jsonl"
+            explorer1_turn_row = json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg_exp1_1",
+                        "role": "assistant",
+                        "model": "claude-opus-5-5",
+                        "usage": {
+                            "input_tokens": 100_000,
+                            "cache_read_input_tokens": 0,
+                            "cache_creation_input_tokens": 0,
+                            "output_tokens": 5_000,
+                        },
+                    },
+                }
+            )
+            claude_exp1_member = claude_rt.member_file_path(
+                self.session_directory, "workgroup-1", "explorer-1", ".session"
             )
             write_private_text(
-                claude_seed_jsonl,
+                claude_exp1_member,
                 json.dumps(
                     {
-                        "type": "assistant",
-                        "message": {
-                            "id": "msg_seed_1",
-                            "role": "assistant",
-                            "model": "claude-opus-5-5",
-                            "usage": {
-                                "input_tokens": 100_000,
-                                "cache_read_input_tokens": 0,
-                                "cache_creation_input_tokens": 0,
-                                "output_tokens": 5_000,
-                            },
-                        },
+                        "id": "00000000-0000-0000-0000-000000000001",
+                        "native_profile": str(self.runtime_directory),
                     }
                 )
                 + "\n",
             )
-            claude_seed_member = claude_rt.member_file_path(
-                self.session_directory, "workgroup-1", "explorer-1", ".session"
-            )
             write_private_text(
-                claude_seed_member,
-                json.dumps(
-                    {"id": "00000000-0000-0000-0000-000000000001", "native_profile": True}
-                )
-                + "\n",
-            )
-            write_private_text(
-                claude_seed_member.parent
+                claude_exp1_member.parent
                 / "projects"
                 / "agents"
-                / claude_seed_member.stem
+                / claude_exp1_member.stem
                 / "00000000-0000-0000-0000-000000000001.jsonl",
-                claude_seed_jsonl.read_text(encoding="utf-8"),
+                explorer1_turn_row + "\n",
             )
             write_private_text(
                 claude_session,
                 json.dumps(
                     {
                         "id": "00000000-0000-0000-0000-000000000002",
-                        "native_profile": True,
-                        "fork_transcript": str(claude_seed_jsonl),
+                        "native_profile": str(self.runtime_directory),
                     }
                 )
                 + "\n",
             )
-            # Include the copied `msg_seed_1` plus two streaming rows sharing `msg_child_1` on `gpt-5.4` (>272K tier).
+            # Write two streaming rows sharing `msg_child_1` on `gpt-5.4` (>272K tier) to verify deduplication.
             child_turn_row = json.dumps(
                 {
                     "type": "assistant",
@@ -5692,11 +5720,7 @@ def build_e2e_workflow_class() -> type:
                 / "agents"
                 / claude_session.stem
                 / "00000000-0000-0000-0000-000000000002.jsonl",
-                claude_seed_jsonl.read_text(encoding="utf-8")
-                + child_turn_row
-                + "\n"
-                + child_turn_row
-                + "\n",
+                child_turn_row + "\n" + child_turn_row + "\n",
             )
 
             pi_rt = get_agent_runtime_class("pi")
@@ -7321,7 +7345,12 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             app.team_snapshot = AgentTeamSnapshot(
                 members=(
                     AgentMemberSnapshot(
-                        "workgroup-1", "explorer-1", "Explorer", "running", step="exploration", item_id="1"
+                        "workgroup-1",
+                        "explorer-1",
+                        "Explorer",
+                        "running",
+                        step="exploration",
+                        item_ids=("1",),
                     ),
                     AgentMemberSnapshot(
                         "workgroup-2", "explorer-2", "Explorer", "running", step="select_direction"
@@ -7513,6 +7542,63 @@ def terminate_sandbox_processes(sandbox_id: str) -> None:
             proc.kill()
     if alive:
         psutil.wait_procs(alive, timeout=1.0)
+
+
+def spawn_unix_pty(
+    argv: list[str], *, env: dict[str, str], dimensions: tuple[int, int] = (24, 80)
+) -> tuple[int, subprocess.Popen[bytes]]:
+    """Spawn `argv` inside a fresh POSIX PTY session with a controlling terminal."""
+    import fcntl
+    import pty
+    import struct
+    import termios
+
+    master_fd, slave_fd = pty.openpty()
+    rows, cols = dimensions
+    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    ctty_exec = (
+        "import fcntl, os, sys, termios; "
+        "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
+        "os.execvp(sys.argv[1], sys.argv[1:])"
+    )
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", ctty_exec, *argv],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except BaseException:
+        os.close(master_fd)
+        raise
+    finally:
+        os.close(slave_fd)
+    return master_fd, proc
+
+
+def close_unix_pty(master_fd: int, proc: subprocess.Popen[bytes]) -> None:
+    """Close `master_fd` and terminate `proc` plus any detached descendants."""
+    targets: list[psutil.Process] = []
+    with suppress(psutil.Error):
+        parent = psutil.Process(proc.pid)
+        targets = [*parent.children(recursive=True), parent]
+    with suppress(OSError):
+        os.close(master_fd)
+    for target in targets:
+        with suppress(psutil.Error):
+            target.terminate()
+    if targets:
+        _, alive = psutil.wait_procs(targets, timeout=1.5)
+        for target in alive:
+            with suppress(psutil.Error):
+                target.kill()
+        if alive:
+            psutil.wait_procs(alive, timeout=1.0)
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=1.0)
 
 
 def run_cli(arguments: list[str]) -> subprocess.CompletedProcess[str]:

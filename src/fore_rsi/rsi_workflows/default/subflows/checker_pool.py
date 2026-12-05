@@ -55,16 +55,15 @@ class CheckerPool:
 
     Lease and batch-review lifecycle:
         `review_direction(explorer, item_id)`
-            +-- paired workgroup Checker present --> single-item `paired.review_direction(item_id)`
-            +-- shared `CheckerPool`             --> enqueue `PendingDirectionReview` & wake dispatcher
-                    --> `acquire_checker(preferred_family)` (accumulates arrivals while busy)
-                    --> coalesce up to `DIRECTION_COALESCE_WINDOW_SECONDS` ONLY while
-                        `len < MAX_DIRECTION_BATCH_SIZE` and sibling proposers are still in flight
-                    --> `execute_direction_batch` (`checker.review_directions`, resolving each
-                        caller's Future immediately upon `submit_direction_check`) --> `release_checker`
+            --> enqueue `PendingDirectionReview` & wake dispatcher
+            --> `acquire_checker(preferred_family)` (accumulates arrivals while busy)
+            --> coalesce up to `DIRECTION_COALESCE_WINDOW_SECONDS` ONLY while
+                `len < MAX_DIRECTION_BATCH_SIZE` and sibling proposers are still in flight
+            --> `execute_direction_batch` (`checker.review_directions`, resolving each
+                caller's Future immediately upon `submit_direction_check`) --> `release_checker`
         `async with checker_pool.lease(explorer, item_id=...) as checker:`
             --> `acquire_checker(explorer_family)` --> stamp `checker_name` --> yield `checker`
-            --> `finally`: discard on `FAILED`, else reset conversation (when supported) & wake waiters
+            --> `finally`: discard on `FAILED`, else reset conversation & wake waiters
     """
 
     def __init__(
@@ -97,19 +96,6 @@ class CheckerPool:
         item_id: str,
     ) -> tuple[bool, str] | None:
         """Coalesce concurrent direction proposals into bounded batches and return `item_id`'s verdict."""
-        paired = next(
-            (
-                agent
-                for agent in explorer.workgroup.agents.values()
-                if isinstance(agent, CheckerAgent)
-                and agent.state not in (AgentState.RETIRED, AgentState.FAILED)
-            ),
-            None,
-        )
-        if paired is not None:
-            self.bind_item_checker(item_id, paired.agent_name)
-            return await paired.review_direction(item_id)
-
         exp_cfg = explorer.agent_runtime.agent_config
         exp_model = explorer.agent_runtime.model_selection()[0] or exp_cfg.model
         explorer_family = infer_model_family(exp_cfg.harness, exp_model)
@@ -162,21 +148,6 @@ class CheckerPool:
         item_id: str | None = None,
     ) -> AsyncIterator[CheckerAgent]:
         """Acquire a healthy `CheckerAgent` for one review step and release/reset it on exit."""
-        paired = next(
-            (
-                agent
-                for agent in explorer.workgroup.agents.values()
-                if isinstance(agent, CheckerAgent)
-                and agent.state not in (AgentState.RETIRED, AgentState.FAILED)
-            ),
-            None,
-        )
-        if paired is not None:
-            if item_id is not None:
-                self.bind_item_checker(item_id, paired.agent_name)
-            yield paired
-            return
-
         exp_cfg = explorer.agent_runtime.agent_config
         exp_model = explorer.agent_runtime.model_selection()[0] or exp_cfg.model
         explorer_family = infer_model_family(exp_cfg.harness, exp_model)
@@ -304,9 +275,7 @@ class CheckerPool:
                 self.condition.notify_all()
             return
 
-        if not self.workflow.shutting_down and getattr(
-            checker.agent_runtime, "supports_conversation_reset", False
-        ):
+        if not self.workflow.shutting_down:
             with suppress(OSError, RuntimeError):
                 await checker.reset_conversation()
 

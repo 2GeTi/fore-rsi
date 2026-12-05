@@ -6,14 +6,12 @@
 from __future__ import annotations
 
 import sqlite3
-from collections import OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 
 from fore_rsi.agent_runtimes.pricing import ModelPricing, int_field
 from fore_rsi.agent_runtimes.usage_store import (
-    JSONL_CACHE_LOCK,
     MemberAccumulator,
     MemberUsage,
     decode_member_entry,
@@ -25,14 +23,10 @@ from fore_rsi.agent_runtimes.usage_store import (
 )
 
 __all__ = [
-    "CODEX_SEED_CACHE",
     "collect_codex_members",
-    "collect_codex_seed_events",
     "collect_single_codex_member",
     "latest_codex_prompt_tokens",
 ]
-
-CODEX_SEED_CACHE: OrderedDict[tuple[object, ...], frozenset[tuple[str, int]]] = OrderedDict()
 
 
 def collect_codex_members(
@@ -47,7 +41,6 @@ def collect_codex_members(
     codex_dir = harnesses_root / "codex"
     if not codex_dir.is_dir():
         return []
-    seed_events = collect_codex_seed_events(session_dir, codex_dir)
     member_stems: dict[str, tuple[str, str]] = {}
     for entry in codex_dir.iterdir():
         if not entry.is_file():
@@ -72,7 +65,6 @@ def collect_codex_members(
             role_lookup,
             pricing_overrides,
             pricing_sig=pricing_sig,
-            seed_events=seed_events,
         )
         if member is not None:
             results.append(member)
@@ -89,7 +81,6 @@ def collect_single_codex_member(
     pricing_overrides: Mapping[str, ModelPricing],
     *,
     pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
-    seed_events: Iterable[tuple[str, int]] | None = None,
 ) -> MemberUsage | None:
     """Scan all archived and active rollout files for one Codex member."""
     if not codex_dir.is_dir():
@@ -110,11 +101,6 @@ def collect_single_codex_member(
     rollouts = [*parent_list, *subagent_list]
     if not rollouts:
         return None
-    resolved_seeds = (
-        frozenset(seed_events)
-        if seed_events is not None
-        else collect_codex_seed_events(session_dir, codex_dir)
-    )
 
     role = infer_role_name(agent, role_lookup)
     cache_key = (
@@ -122,7 +108,6 @@ def collect_single_codex_member(
         entry,
         stat_sig(entry),
         tuple((p, stat_sig(p)) for p in rollouts),
-        len(resolved_seeds),
         role,
         pricing_sig,
     )
@@ -174,9 +159,6 @@ def collect_single_codex_member(
                     prev_counts = cur
                     continue
                 seen_events.add(sig)
-                if sig in resolved_seeds:
-                    prev_counts = cur
-                    continue
                 if cur[4] < prev_counts[4] and isinstance(
                     last := info.get("last_token_usage"), dict
                 ):
@@ -254,35 +236,6 @@ def latest_codex_prompt_tokens(session_dir: Path, codex_dir: Path, stem: str) ->
     return max(0, latest)
 
 
-def collect_codex_seed_events(session_dir: Path, codex_dir: Path) -> frozenset[tuple[str, int]]:
-    """Collect cached `(timestamp, total_tokens)` signatures from Codex `snapshot-*.id` rollouts."""
-    snaps = tuple(sorted(codex_dir.glob("snapshot-*.id")))
-    if not snaps:
-        return frozenset()
-    cache_key = (session_dir, tuple((snap, stat_sig(snap)) for snap in snaps))
-    with JSONL_CACHE_LOCK:
-        if (cached := CODEX_SEED_CACHE.get(cache_key)) is not None:
-            CODEX_SEED_CACHE.move_to_end(cache_key)
-            return cached
-
-    seed_events: set[tuple[str, int]] = set()
-    from fore_rsi.agent_runtimes.codex.threads import member_record_files
-
-    for snap in snaps:
-        for rollout in member_record_files(session_dir, snap):
-            if rollout.suffix == ".jsonl":
-                for record in iter_jsonl_dicts(rollout, slim_codex_record):
-                    if (sig := codex_token_signature(record)) is not None:
-                        seed_events.add(sig)
-    frozen = frozenset(seed_events)
-    with JSONL_CACHE_LOCK:
-        CODEX_SEED_CACHE[cache_key] = frozen
-        CODEX_SEED_CACHE.move_to_end(cache_key)
-        while len(CODEX_SEED_CACHE) > 256:
-            CODEX_SEED_CACHE.popitem(last=False)
-    return frozen
-
-
 def discover_codex_history_members(session_dir: Path) -> tuple[str, ...]:
     """Return `member-*.id` names recorded in Codex history/subagent tables for `session_dir`."""
     from fore_rsi.agent_runtimes.codex.threads import open_thread_index
@@ -295,20 +248,6 @@ def discover_codex_history_members(session_dir: Path) -> tuple[str, ...]:
         ).fetchall()
         return tuple(str(row[0]) for row in rows if row and isinstance(row[0], str))
     return ()
-
-
-def codex_token_signature(record: Mapping[str, object]) -> tuple[str, int] | None:
-    """Return `(timestamp, total_tokens)` for a Codex `token_count` event, or `None`."""
-    payload = record.get("payload")
-    if (
-        record.get("type") == "event_msg"
-        and isinstance(payload, dict)
-        and payload.get("type") == "token_count"
-        and isinstance(info := payload.get("info"), dict)
-        and isinstance(tot := info.get("total_token_usage"), dict)
-    ):
-        return (str(record.get("timestamp") or ""), int_field(tot, "total_tokens"))
-    return None
 
 
 def slim_codex_record(parsed: dict[str, object]) -> dict[str, object] | None:

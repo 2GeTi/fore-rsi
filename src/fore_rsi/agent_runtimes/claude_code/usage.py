@@ -30,15 +30,13 @@ __all__ = [
 
 
 def collect_claude_members(
-    session_dir: Path,
     harnesses_root: Path,
     role_lookup: Mapping[str, str],
     pricing_overrides: Mapping[str, ModelPricing],
     *,
     pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
 ) -> list[MemberUsage]:
-    """Scan `runtime/harnesses/claude` active and archived member transcripts with stream/fork dedup."""
-    del session_dir
+    """Scan `runtime/harnesses/claude` active and archived member transcripts with stream dedup."""
     claude_dir = harnesses_root / "claude"
     if not claude_dir.is_dir():
         return []
@@ -60,7 +58,6 @@ def collect_claude_members(
             if parsed is not None and parsed[2] is None:
                 stems.setdefault(proj_dir.name, (parsed[0], parsed[1]))
 
-    seed_msg_cache: dict[Path, set[str]] = {}
     results: list[MemberUsage] = []
     for member_stem in sorted(stems):
         workgroup, agent = stems[member_stem]
@@ -72,7 +69,6 @@ def collect_claude_members(
             role_lookup,
             pricing_overrides,
             pricing_sig=pricing_sig,
-            seed_msg_cache=seed_msg_cache,
         )
         if member is not None:
             results.append(member)
@@ -88,7 +84,6 @@ def collect_single_claude_member(
     pricing_overrides: Mapping[str, ModelPricing],
     *,
     pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
-    seed_msg_cache: dict[Path, set[str]],
 ) -> MemberUsage | None:
     """Scan all rotated `<uuid>.jsonl`, `.history-sessions`, and subagent transcripts for one Claude member."""
     if not claude_dir.is_dir():
@@ -108,14 +103,6 @@ def collect_single_claude_member(
             raw_binding = json.loads(entry.read_text(encoding="utf-8"))
             if isinstance(raw_binding, dict):
                 bindings.append(raw_binding)
-
-    seed_msg_ids: set[str] = set()
-    for binding in bindings:
-        if isinstance(fork_src := binding.get("fork_transcript"), str) and fork_src:
-            seed_path = Path(fork_src)
-            if seed_path not in seed_msg_cache:
-                seed_msg_cache[seed_path] = read_claude_message_ids(seed_path)
-            seed_msg_ids |= seed_msg_cache[seed_path]
 
     agent_proj_dir = claude_dir / "projects" / "agents" / member_stem
     seen_root_paths: set[Path] = set()
@@ -162,7 +149,6 @@ def collect_single_claude_member(
         stat_sig(history_entry),
         tuple((p, stat_sig(p)) for p in root_transcripts),
         tuple((p, stat_sig(p)) for p in subagent_transcripts),
-        len(seed_msg_ids),
         role,
         pricing_sig,
     )
@@ -172,17 +158,13 @@ def collect_single_claude_member(
 
     # Claude streams multiple JSONL rows per API response sharing `message.id`; retain the last row.
     responses: dict[tuple[str, str], tuple[dict[str, object], dict[str, object]]] = {}
-    for tpath, exclude_seed in (
-        *((root_path, True) for root_path in root_transcripts),
-        *((sub_path, False) for sub_path in subagent_transcripts),
-    ):
+    for tpath in (*root_transcripts, *subagent_transcripts):
         for idx, record in enumerate(iter_jsonl_dicts(tpath, slim_claude_record)):
             msg = record.get("message")
             if not isinstance(msg, dict) or not isinstance(msg.get("usage"), dict):
                 continue
             msg_id = str(msg.get("id") or record.get("uuid") or f"{tpath.name}:line-{idx}")
-            if not (exclude_seed and msg_id in seed_msg_ids):
-                responses[(tpath.name, msg_id)] = (record, msg)
+            responses[(tpath.name, msg_id)] = (record, msg)
 
     acc = MemberAccumulator(workgroup, agent, role, "claude")
     for record, msg in responses.values():
@@ -239,18 +221,6 @@ def latest_claude_prompt_tokens(claude_dir: Path, stem: str) -> int:
                 + int_field(usage, "cache_creation_input_tokens")
             )
     return max(0, latest)
-
-
-def read_claude_message_ids(path: Path) -> set[str]:
-    """Return all assistant `message.id` (or `uuid`) strings recorded in a Claude seed `.jsonl`."""
-    ids: set[str] = set()
-    for record in iter_jsonl_dicts(path, slim_claude_record):
-        msg = record.get("message")
-        if isinstance(msg, dict) and isinstance(msg.get("id"), str) and msg["id"]:
-            ids.add(msg["id"])
-        elif isinstance(record.get("uuid"), str) and record["uuid"]:
-            ids.add(record["uuid"])
-    return ids
 
 
 def slim_claude_record(parsed: dict[str, object]) -> dict[str, object] | None:

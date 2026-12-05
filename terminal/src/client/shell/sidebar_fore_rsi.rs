@@ -94,7 +94,7 @@ struct Member<'a> {
 
 impl<'a> Member<'a> {
     fn token(self, key: &str) -> Option<&'a str> {
-        token(&self.pane.tokens, key).or_else(|| token(&self.agent?.tokens, key))
+        token(&self.pane.tokens, key)
     }
 }
 
@@ -221,51 +221,28 @@ fn token<'a>(tokens: &'a [(String, String)], key: &str) -> Option<&'a str> {
 pub(in crate::client::shell) fn has_workflow_agent_panes(snapshot: &ClientShellSnapshot) -> bool {
     snapshot.panes.iter().any(|pane| {
         token(&pane.tokens, GROUP_TOKEN).is_some() || token(&pane.tokens, MEMBER_TOKEN).is_some()
-    }) || snapshot.agents.iter().any(|agent| {
-        token(&agent.tokens, GROUP_TOKEN).is_some() || token(&agent.tokens, MEMBER_TOKEN).is_some()
     })
 }
 
 /// Return whether any workflow-managed pane owns a live agent in an active execution state.
 pub(in crate::client::shell) fn has_active_workflow_agents(snapshot: &ClientShellSnapshot) -> bool {
     snapshot.panes.iter().any(|pane| {
-        let Some(agent) = snapshot
+        if !snapshot
             .agents
             .iter()
-            .find(|agent| agent.pane_id == pane.pane_id)
-        else {
+            .any(|agent| agent.pane_id == pane.pane_id)
+        {
             return false;
-        };
+        }
         let is_workflow_member = token(&pane.tokens, GROUP_TOKEN).is_some()
-            || token(&pane.tokens, MEMBER_TOKEN).is_some()
-            || token(&agent.tokens, GROUP_TOKEN).is_some()
-            || token(&agent.tokens, MEMBER_TOKEN).is_some();
-        let state = token(&pane.tokens, AGENT_STATE_METADATA_KEY)
-            .or_else(|| token(&agent.tokens, AGENT_STATE_METADATA_KEY));
+            || token(&pane.tokens, MEMBER_TOKEN).is_some();
+        let state = token(&pane.tokens, AGENT_STATE_METADATA_KEY);
         is_workflow_member && matches!(state, Some("queued" | "running" | "sleeping" | "pausing"))
     })
 }
 
-fn progress_token<'a>(
-    snapshot: &'a ClientShellSnapshot,
-    pane: &'a ClientShellPane,
-    key: &str,
-) -> Option<&'a str> {
-    token(&pane.tokens, key).or_else(|| {
-        snapshot
-            .agents
-            .iter()
-            .find(|agent| agent.pane_id == pane.pane_id)
-            .and_then(|agent| token(&agent.tokens, key))
-    })
-}
-
-fn progress_flag<'a>(
-    snapshot: &'a ClientShellSnapshot,
-    pane: &'a ClientShellPane,
-    key: &str,
-) -> bool {
-    progress_token(snapshot, pane, key) == Some("1")
+fn progress_flag(pane: &ClientShellPane, key: &str) -> bool {
+    token(&pane.tokens, key) == Some("1")
 }
 
 /// Return the workflow lifecycle status token advertised by `Work progress`, if any.
@@ -273,7 +250,7 @@ pub(in crate::client::shell) fn workflow_status_token(
     snapshot: &ClientShellSnapshot,
 ) -> Option<&str> {
     let pane = progress_pane(snapshot)?;
-    progress_token(snapshot, pane, WORKFLOW_STATUS_TOKEN).filter(|value| !value.is_empty())
+    token(&pane.tokens, WORKFLOW_STATUS_TOKEN).filter(|value| !value.is_empty())
 }
 
 /// Return `<session_dir>` and active control flags advertised by `Work progress`.
@@ -281,10 +258,10 @@ pub(in crate::client::shell) fn session_controls(
     snapshot: &ClientShellSnapshot,
 ) -> Option<ForeRsiControlBar<'_>> {
     let pane = progress_pane(snapshot)?;
-    let session_dir = progress_token(snapshot, pane, SESSION_DIR_TOKEN)?;
-    let can_resume = progress_flag(snapshot, pane, CAN_RESUME_TOKEN);
-    let can_pause = progress_flag(snapshot, pane, CAN_PAUSE_TOKEN);
-    let can_finish = progress_flag(snapshot, pane, CAN_FINISH_TOKEN);
+    let session_dir = token(&pane.tokens, SESSION_DIR_TOKEN)?;
+    let can_resume = progress_flag(pane, CAN_RESUME_TOKEN);
+    let can_pause = progress_flag(pane, CAN_PAUSE_TOKEN);
+    let can_finish = progress_flag(pane, CAN_FINISH_TOKEN);
     if !can_resume {
         RESUMING_SESSION.with(|slot| {
             *slot.borrow_mut() = None;
@@ -463,17 +440,6 @@ pub(in crate::client::shell) fn progress_pane(
         .panes
         .iter()
         .find(|pane| token(&pane.tokens, VIEW_TOKEN) == Some("progress"))
-        .or_else(|| {
-            // Older endpoints expose tokens on detected agents only.
-            let agent = snapshot
-                .agents
-                .iter()
-                .find(|agent| token(&agent.tokens, VIEW_TOKEN) == Some("progress"))?;
-            snapshot
-                .panes
-                .iter()
-                .find(|pane| pane.pane_id == agent.pane_id)
-        })
 }
 
 /// Identify the workspace hosting a ForeRSI workflow even if the progress pane is restarting.

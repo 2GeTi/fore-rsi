@@ -10,40 +10,25 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING
 
-from fore_rsi.workflow_runtimes.base_agent import AgentState, BaseAgent, ForkSnapshot
+from fore_rsi.workflow_runtimes.base_agent import AgentState, BaseAgent
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from fore_rsi.workflow_runtimes.agent_scheduler import SchedulerForkSource
     from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
 
 
-type PerRoleForkSources = Mapping[type[BaseAgent], Mapping[str, ForkSnapshot]]
-type WorkgroupForkSource = (
-    BaseAgent | ForkSnapshot | Mapping[str, ForkSnapshot] | PerRoleForkSources | None
-)
-
-
 class Workgroup:
-    """Own the collaborating agent instances belonging to one logical workgroup.
-
-    When `fork_source` is set (to a `ForkSnapshot`, a per-harness `Mapping[str, ForkSnapshot]`,
-    a per-role `Mapping[type[BaseAgent], Mapping[str, ForkSnapshot]]`, or a closed `BaseAgent`),
-    starting a member of the matching role and harness forks its native conversation from that
-    snapshot; other roles or harnesses open fresh conversations.
-    """
+    """Own the collaborating agent instances belonging to one logical workgroup."""
 
     def __init__(
         self,
         workgroup_name: str,
         *,
-        fork_source: WorkgroupForkSource = None,
         saved_agent_names: Mapping[str, str] | None = None,
     ) -> None:
-        """Bind `workgroup_name`, optional `fork_source`, and saved resume member names."""
+        """Bind `workgroup_name` and optional saved resume member names."""
         self.workgroup_name = workgroup_name
-        self.fork_source = fork_source
         self.saved_agent_names: dict[str, str] = dict(saved_agent_names or {})
         self.agents: dict[str, BaseAgent] = {}
         self.retired_records: dict[str, tuple[Path, ...]] = {}
@@ -70,12 +55,10 @@ class Workgroup:
         try:
             async with asyncio.TaskGroup() as startup:
                 for role in agents:
-                    fork_runtime = self.resolve_role_fork_source(role)
                     task = startup.create_task(
                         workflow.agent_scheduler.create_agent(
                             agent_class=role,
                             workgroup=self,
-                            fork_source=fork_runtime,
                             workflow=workflow,
                             workspace_id=workspace_id,
                             is_entry_agent=False,
@@ -174,24 +157,6 @@ class Workgroup:
                 raise result
         return failed
 
-    def resolve_role_fork_source(self, role: type[BaseAgent]) -> SchedulerForkSource:
-        """Select the fork source matching `role` from `self.fork_source`."""
-        source = self.fork_source
-        if isinstance(source, Mapping):
-            if any(isinstance(key, type) and issubclass(key, BaseAgent) for key in source):
-                if role in source:
-                    return source[role]  # type: ignore[index, return-value]
-                for role_key, role_sources in source.items():
-                    if isinstance(role_key, type) and issubclass(role, role_key):
-                        return role_sources  # type: ignore[return-value]
-                return None
-            return source  # type: ignore[return-value]
-        if isinstance(source, ForkSnapshot):
-            return source.runtime_source if issubclass(role, source.role) else None
-        if isinstance(source, role):
-            return source.agent_runtime
-        return None
-
 
 class Workgroups(Mapping[str, Workgroup]):
     """Registry of named workgroups owned by a `BaseWorkflow` instance."""
@@ -218,7 +183,6 @@ class Workgroups(Mapping[str, Workgroup]):
         workspace_id: str,
         workgroup_name: str | None = None,
         agents: Sequence[type[BaseAgent]] = (),
-        fork_source: WorkgroupForkSource = None,
         saved_agent_names: Mapping[str, str] | None = None,
     ) -> Workgroup:
         """Register a new `Workgroup` (`workgroup-N` by default) and start any requested `agents`."""
@@ -233,7 +197,6 @@ class Workgroups(Mapping[str, Workgroup]):
 
         workgroup = Workgroup(
             workgroup_name,
-            fork_source=fork_source,
             saved_agent_names=saved_agent_names,
         )
         self.workgroups_by_name[workgroup_name] = workgroup
