@@ -1429,6 +1429,28 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         assert!(light_str.contains("a=d,d=I,"), "{light_str:?}");
         assert_ne!(light_bytes, kitty_bytes);
         state.config.palette.sidebar_bg = prev_sidebar_bg;
+        // Surface invalidation on resize (`pane_surface = None`) must keep Kitty brand placement
+        // without double-drawing cell half-blocks underneath, and endpoint errors must delete it.
+        let saved_surface = state.pane_surface.take();
+        let unavail_composed = state
+            .compose(106, 24)
+            .expect("compose unavailable with kitty brand logo");
+        let unavail_rows = rendered_lines(&unavail_composed.frame);
+        let unavail_row1_sidebar: String =
+            unavail_rows[1].chars().take(sidebar_content_w).collect();
+        assert!(
+            unavail_row1_sidebar.trim().is_empty(),
+            "{unavail_row1_sidebar:?}"
+        );
+        state.endpoint_error = Some("connection lost".to_owned());
+        let err_composed = state
+            .compose(106, 24)
+            .expect("compose endpoint error clears kitty brand placement");
+        let err_graphics =
+            String::from_utf8_lossy(&err_composed.graphics.into_inline_bytes()).into_owned();
+        assert!(err_graphics.contains("a=d,d=i,"), "{err_graphics:?}");
+        state.endpoint_error = None;
+        state.pane_surface = saved_surface;
         state.set_kitty_graphics_enabled(false);
         state.set_graphics_cell_size(1, 1);
         let _ = state.compose(106, 24).expect("restore cell fallback");

@@ -891,7 +891,7 @@ class AgentTeamGraph(ScrollView):
                     stage = manifest.resolved_active_stage()
                     if stage == "probing":
                         return self.app.tr("Standby · probing (v{revision}/{limit})").format(
-                            revision=max(1, manifest.revision),
+                            revision=manifest.revision,
                             limit=manifest.max_revisions,
                         )
                     if stage == "observing":

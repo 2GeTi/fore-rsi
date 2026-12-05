@@ -275,6 +275,9 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Bootstrapping initial workflow v1 alongside #0 warm-up…": (
         "正在与 #0 基线预热并发初始化 v1 工作流…"
     ),
+    "Collecting Probe Wave 1 trajectories before evolving v1…": (
+        "正在采集首波探测轨迹，完成后演进 v1 工作流…"
+    ),
     "at {count} nodes": "节点数 {count}",
     "{count} nudges": "{count} 条在线提醒",
     "{count} directions": "{count} 个建议方向",

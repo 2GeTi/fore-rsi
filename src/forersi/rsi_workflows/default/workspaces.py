@@ -237,9 +237,30 @@ def read_bounded_markdown(path: Path | None, *, max_chars: int = 8_000) -> str |
     """
     if path is None or max_chars <= 0:
         return None
+    head_budget = max(200, max_chars // 3)
+    tail_budget = max(200, max_chars - head_budget)
     try:
         if path.is_symlink() or not path.is_file():
             return None
+        file_size = path.stat().st_size
+        max_full_bytes = max(65_536, max_chars * 8)
+        if file_size > max_full_bytes:
+            head_bytes = (head_budget + 256) * 4
+            tail_bytes = (tail_budget + 256) * 4
+            with path.open("rb") as fh:
+                raw_head = fh.read(head_bytes)
+                fh.seek(max(0, file_size - tail_bytes))
+                raw_tail = fh.read(tail_bytes)
+            head_txt = raw_head.decode("utf-8", errors="replace").lstrip()[:head_budget].rstrip()
+            tail_txt = raw_tail.decode("utf-8", errors="replace").rstrip()[-tail_budget:].lstrip()
+            if not head_txt and not tail_txt:
+                return None
+            approx_omitted = max(1, file_size - len(head_txt.encode("utf-8")) - len(tail_txt.encode("utf-8")))
+            return (
+                f"{head_txt}\n\n"
+                f"... [truncated ~{approx_omitted} bytes; inspect `{path}` on disk if needed] ...\n\n"
+                f"{tail_txt}"
+            )
         text = path.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return None
@@ -247,8 +268,6 @@ def read_bounded_markdown(path: Path | None, *, max_chars: int = 8_000) -> str |
         return None
     if len(text) <= max_chars:
         return text
-    head_budget = max(200, max_chars // 3)
-    tail_budget = max(200, max_chars - head_budget)
     omitted = max(0, len(text) - head_budget - tail_budget)
     return (
         f"{text[:head_budget].rstrip()}\n\n"

@@ -20,7 +20,11 @@ fn restore_mode_bar(
 }
 
 impl ClientShellState {
-    fn compose_unavailable(&mut self, cols: u16, rows: u16) -> FrameData {
+    fn compose_unavailable(
+        &mut self,
+        cols: u16,
+        rows: u16,
+    ) -> crate::client::frame_output::ComposedFrame {
         if self.config.fore_rsi {
             self.fore_rsi_language_is_zh = render::sidebar_fore_rsi::ui_language_is_chinese();
         }
@@ -57,6 +61,7 @@ impl ClientShellState {
                 && self.endpoint_status(&self.active_endpoint_id)
                     == Some(ClientEndpointStatus::Online)
         });
+        let kitty_brand_logo = self.kitty_brand_logo_active();
         let sidebar_is_light = self.sidebar_is_light();
         let mut render_state = render::ShellRenderState {
             machine_diagnostics: &self.machine_diagnostics,
@@ -71,7 +76,7 @@ impl ClientShellState {
             reveal_focused_workspace: &mut self.reveal_focused_workspace,
             reveal_focused_tab: &mut self.reveal_focused_tab,
             sidebar_collapsed: false,
-            kitty_brand_logo: false,
+            kitty_brand_logo,
             sidebar_is_light,
             sidebar_section_split: self.sidebar_section_split,
             tab_drag_insert_index: None,
@@ -118,7 +123,11 @@ impl ClientShellState {
             );
         }
         if !self.config.mouse_capture {
-            self.hits = ShellHitMap::default();
+            let sidebar_brand = self.hits.sidebar_brand;
+            self.hits = ShellHitMap {
+                sidebar_brand,
+                ..ShellHitMap::default()
+            };
         }
         let message = self.endpoint_error.clone().unwrap_or_else(|| {
             let status = self
@@ -157,6 +166,7 @@ impl ClientShellState {
             &self.config.keybinds,
             &self.config.palette,
         );
+        let mut occlusion = crate::kitty_graphics::surface::Occlusion::default();
         if let Some(notice) = &self.visible_endpoint_notice {
             self.hits.notification_toast = endpoint_notices::render_notice(
                 &mut buffer,
@@ -165,8 +175,11 @@ impl ClientShellState {
                 1,
                 &self.config.palette,
             );
+            occlusion.cover(self.hits.notification_toast);
         }
-        FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, None, &[])
+        let frame = FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, None, &[]);
+        let graphics = self.compose_graphics(layout, &occlusion);
+        crate::client::frame_output::ComposedFrame { frame, graphics }
     }
 
     pub(crate) fn compose(
@@ -196,7 +209,7 @@ impl ClientShellState {
                     && self.navigation_target_valid(&pending.target)
             });
         if self.snapshot.is_none() || self.pane_surface.is_none() {
-            return Some(self.compose_unavailable(cols, rows).into());
+            return Some(self.compose_unavailable(cols, rows));
         }
         let snapshot = self.snapshot.as_deref()?;
         // Do not compose a retained surface while waiting for its matching snapshot or

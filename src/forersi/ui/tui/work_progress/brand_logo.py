@@ -157,7 +157,7 @@ def render_empty_brand_state(
         append_centered_message(out, message, canvas_width=canvas_width)
         return out
 
-    inline = Text(no_wrap=True)
+    inline = Text(no_wrap=True, overflow="ellipsis")
     inline_cells = 10 + (3 + cell_len(message) if message else 0)
     if canvas_width > inline_cells:
         inline.append(" " * ((canvas_width - inline_cells) // 2))
@@ -176,7 +176,7 @@ def render_halfblock_rows(
     palette: dict[str, str],
 ) -> Text:
     """Convert pairs of subpixel rows into `▀`/`▄` cells with transparent outer edges."""
-    out = Text(no_wrap=True)
+    out = Text(no_wrap=True, overflow="ellipsis")
     left_pad = " " * max(0, (canvas_width - columns) // 2)
     for row_idx in range(len(subpixel_rows) // 2):
         if row_idx:
@@ -196,7 +196,7 @@ def render_halfblock_rows(
 
 def render_mini_lockup(*, canvas_width: int, palette: dict[str, str]) -> Text:
     """Render the 3-row 7x5 half-block hexagon paired horizontally with `ForeRSI`."""
-    out = Text(no_wrap=True)
+    out = Text(no_wrap=True, overflow="ellipsis")
     left_pad = " " * max(0, (canvas_width - (MINI_ICON_WIDTH + 8)) // 2)
     for row_idx in range(len(MINI_HEX_SUBPIXEL_ROWS) // 2):
         if row_idx:
