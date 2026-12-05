@@ -169,12 +169,18 @@ jobs:
           - target: macos-arm64
             runner: macos-15
             deployment_target: "11.0"
+            archflags: "-arch arm64"
+            wheel_plat: macosx_11_0_arm64
           - target: macos-x86_64
             runner: macos-15-intel
             deployment_target: "10.15"
+            archflags: "-arch x86_64"
+            wheel_plat: macosx_10_15_x86_64
           - target: windows-x86_64
             runner: windows-latest
             deployment_target: ""
+            archflags: ""
+            wheel_plat: win_amd64
     steps:
       - uses: actions/checkout@v6
 
@@ -209,12 +215,20 @@ jobs:
         shell: bash
         env:
           DEPLOYMENT_TARGET: ${{ matrix.deployment_target }}
+          MATRIX_ARCHFLAGS: ${{ matrix.archflags }}
+          EXPECTED_WHEEL_PLAT: ${{ matrix.wheel_plat }}
         run: |
           set -euo pipefail
           [ -z "$DEPLOYMENT_TARGET" ] || export MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET"
+          [ -z "$MATRIX_ARCHFLAGS" ] || export ARCHFLAGS="$MATRIX_ARCHFLAGS"
           VERSION=$(uv run --no-project python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
           uv build --wheel --out-dir dist
-          WHEEL=$(ls "$GITHUB_WORKSPACE"/dist/*.whl)
+          WHEEL="$GITHUB_WORKSPACE/dist/forersi-${VERSION}-py3-none-${EXPECTED_WHEEL_PLAT}.whl"
+          if [ ! -f "$WHEEL" ]; then
+            echo "Expected wheel $WHEEL was not produced:" >&2
+            ls -la "$GITHUB_WORKSPACE/dist" >&2
+            exit 1
+          fi
           cd "$RUNNER_TEMP"
           uv run --isolated --no-project --python 3.13 --with "$WHEEL" \
             python -P "$GITHUB_WORKSPACE/scripts/verify_e2e.py" --expect-version "$VERSION"

@@ -4,6 +4,7 @@
 """Build ForeRSI's private terminal as part of its Python distribution."""
 
 import os
+import platform
 import re
 import tomllib
 from collections.abc import Sequence
@@ -46,8 +47,14 @@ class PlatformWheel(bdist_wheel):
 
     def get_tag(self) -> tuple[str, str, str]:
         """Return the platform-specific, Python-ABI-independent wheel tag."""
-        _, _, platform = super().get_tag()
-        return "py3", "none", platform
+        _, _, wheel_platform = super().get_tag()
+        if wheel_platform.endswith("_universal2"):
+            # Cargo builds `forersi-terminal` for the single host CPU, never a fat universal2
+            # Mach-O binary, even when invoked under a universal2 CPython interpreter.
+            host_arch = platform.machine().lower()
+            if host_arch in ("arm64", "x86_64"):
+                wheel_platform = f"{wheel_platform.removesuffix('_universal2')}_{host_arch}"
+        return "py3", "none", wheel_platform
 
 
 def build_pypi_readme(readme_path: Path, version: str) -> str:
