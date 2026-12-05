@@ -175,6 +175,9 @@ async def submit_exploration_item(
         status = "pending_confirmation"
 
     # Stage 2: Reserve or auto-allocate `<session>/workspaces/<id>-<name>` and register the node in SQLite.
+    subflow = getattr(explorer.workflow, "exploration", None)
+    slot = subflow.slots.get(explorer.workgroup) if subflow is not None else None
+    round_started_at = slot.round_started_at if slot is not None else None
     exploration_item = ExplorationItem(
         **(
             item.model_dump()
@@ -182,6 +185,9 @@ async def submit_exploration_item(
                 "code_workspace_path": str(checkout) if checkout is not None else None,
                 "workgroup_name": explorer.workgroup.workgroup_name,
                 "explorer_name": explorer.agent_name,
+                "started_at_seconds": round(round_started_at, 3)
+                if round_started_at is not None
+                else None,
             }
         ),
         status=status,
@@ -202,6 +208,8 @@ async def submit_exploration_item(
             rollback.pop_all()
     except (OSError, ValueError) as error:
         raise ToolError(str(error)) from error
+    if slot is not None:
+        slot.round_started_at = None
     explorer.current_exploration_item_id = exploration_item_id
     exploration_record_path = exploration_pool.exploration_record_path(exploration_item_id, name=item.name)
     return {

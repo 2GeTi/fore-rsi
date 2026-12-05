@@ -19,10 +19,13 @@ from collections import OrderedDict, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from fore_rsi.utils.text import contains_cjk
-from fore_rsi.workflow_runtimes.exploration_pool import format_seconds
+from fore_rsi.workflow_runtimes.exploration_pool import (
+    format_compact_duration,
+    format_seconds,
+)
 
 from . import (
     BASELINE_ID,
@@ -40,7 +43,16 @@ if TYPE_CHECKING:
     from matplotlib.figure import Figure
     from matplotlib.transforms import Bbox
 
-__all__ = ["ChartSessionMeta", "render_progress_charts"]
+type ChartXAxis = Literal["auto", "time", "step"]
+type ResolvedXAxis = Literal["time", "step"]
+
+__all__ = [
+    "ChartSessionMeta",
+    "ChartXAxis",
+    "has_meaningful_time_axis",
+    "render_alternate_axis_charts",
+    "render_progress_charts",
+]
 
 # Palette for Milestone Roadmap (`*-milestones.png`)
 PAPER_BG = "#ffffff"
@@ -120,6 +132,9 @@ class MilestoneStop:
     label: str
     parent_ids: tuple[str, ...]
     is_baseline: bool = False
+    measured_at_seconds: float | None = None
+    node_duration_seconds: int | None = None
+    reused_from: str | None = None
 
 
 def render_progress_charts(
@@ -132,36 +147,115 @@ def render_progress_charts(
     baseline: MeasuredBaseline | None,
     *,
     meta: ChartSessionMeta | None = None,
+    x_axis: ChartXAxis = "auto",
 ) -> tuple[str, str]:
     """Render `<stem>-milestones.png` and `<stem>-search.png` into `directory`.
 
-    Called by `reporting.task_report.render_comparisons`. Uses isolated headless `Figure`
-    instances (`FigureCanvasAgg`) without touching global `pyplot` state.
+    Called by `reporting.task_report.render_comparisons`. Supports `x_axis="auto"` (step-spaced
+    milestone roadmap with `@ runtime` tick sub-labels + active-time search trajectory when session
+    timestamps exist, falling back to completed evaluation steps otherwise), as well as explicit
+    `x_axis="time"` and `x_axis="step"` for both templates.
 
     Rendering pipeline:
-        resolve CJK + sans-serif font stack --> build `ChartScale` (`×` gain vs raw fallback)
+        resolve CJK + sans-serif font stack --> resolve `milestones_axis` & `search_axis`
+            --> build `ChartScale` (`×` gain vs raw fallback)
             --> `render_milestones_chart()` (`<stem>-milestones.png`)
             --> `render_search_chart()`     (`<stem>-search.png`)
             --> return `(milestones_filename, search_filename)`
     """
     effective_meta = meta or infer_fallback_meta(title, observations)
-    milestones_name = f"{stem}-milestones.png"
-    search_name = f"{stem}-search.png"
+    has_time = has_meaningful_time_axis(observations, baseline, effective_meta)
+    if x_axis == "auto":
+        milestones_axis: ResolvedXAxis = "step"
+        search_axis: ResolvedXAxis = "time" if has_time else "step"
+    else:
+        milestones_axis = x_axis
+        search_axis = x_axis
+    return render_chart_pair(
+        directory,
+        milestones_name=f"{stem}-milestones.png",
+        search_name=f"{stem}-search.png",
+        title=title,
+        direction=direction,
+        observations=observations,
+        baseline_index=baseline_index,
+        baseline=baseline,
+        meta=effective_meta,
+        milestones_axis=milestones_axis,
+        search_axis=search_axis,
+    )
+
+
+def render_alternate_axis_charts(
+    directory: Path,
+    stem: str,
+    title: str,
+    direction: str,
+    observations: list[Observation],
+    baseline_index: int | None,
+    baseline: MeasuredBaseline | None,
+    *,
+    meta: ChartSessionMeta | None = None,
+) -> tuple[str, str] | None:
+    """Render `<stem>-time-milestones.png` and `<stem>-step-search.png` when session timing exists.
+
+    Complements `render_progress_charts(..., x_axis="auto")` (`step` milestones + `time` search)
+    so `report.md` exposes both `time` and `step` X-axis views for both templates without rendering
+    duplicate charts when timestamps are absent.
+    """
+    effective_meta = meta or infer_fallback_meta(title, observations)
+    if not has_meaningful_time_axis(observations, baseline, effective_meta):
+        return None
+    return render_chart_pair(
+        directory,
+        milestones_name=f"{stem}-time-milestones.png",
+        search_name=f"{stem}-step-search.png",
+        title=title,
+        direction=direction,
+        observations=observations,
+        baseline_index=baseline_index,
+        baseline=baseline,
+        meta=effective_meta,
+        milestones_axis="time",
+        search_axis="step",
+    )
+
+
+def render_chart_pair(
+    directory: Path,
+    *,
+    milestones_name: str,
+    search_name: str,
+    title: str,
+    direction: str,
+    observations: list[Observation],
+    baseline_index: int | None,
+    baseline: MeasuredBaseline | None,
+    meta: ChartSessionMeta,
+    milestones_axis: ResolvedXAxis,
+    search_axis: ResolvedXAxis,
+) -> tuple[str, str]:
+    """Render or restore from cache one `(milestones_name, search_name)` PNG pair."""
     milestones_path = directory / milestones_name
     search_path = directory / search_name
 
     base_sig = build_chart_series_key(
-        title, direction, observations, baseline_index, baseline, effective_meta
+        title, direction, observations, baseline_index, baseline, meta
     )
-    milestones_key = ("milestones", base_sig)
+    time_cap = round(meta.active_seconds) if meta.active_seconds is not None else None
+    milestones_key = (
+        "milestones",
+        milestones_axis,
+        time_cap if milestones_axis == "time" else None,
+        base_sig,
+    )
     search_key = (
         "search",
+        search_axis,
         base_sig,
-        effective_meta.total_explorations,
-        effective_meta.total_turns,
-        round(effective_meta.active_seconds)
-        if effective_meta.active_seconds is not None
-        else None,
+        meta.total_explorations,
+        meta.total_turns,
+        time_cap,
     )
     cached_milestones = lookup_cached_chart_png(milestones_key)
     cached_search = lookup_cached_chart_png(search_key)
@@ -173,7 +267,7 @@ def render_progress_charts(
     from matplotlib import rc_context
 
     families = resolve_chart_fonts()
-    scale = build_chart_scale(direction, observations, baseline, effective_meta)
+    scale = build_chart_scale(direction, observations, baseline, meta)
     with rc_context(
         {
             "font.family": "sans-serif",
@@ -192,7 +286,8 @@ def render_progress_charts(
                 baseline_index,
                 baseline,
                 scale,
-                effective_meta,
+                meta,
+                x_axis=milestones_axis,
             )
             store_cached_chart_png(milestones_key, milestones_path.read_bytes())
 
@@ -206,7 +301,8 @@ def render_progress_charts(
                 observations,
                 baseline,
                 scale,
-                effective_meta,
+                meta,
+                x_axis=search_axis,
             )
             store_cached_chart_png(search_key, search_path.read_bytes())
     return milestones_name, search_name
@@ -226,15 +322,17 @@ def render_milestones_chart(
     baseline: MeasuredBaseline | None,
     scale: ChartScale,
     meta: ChartSessionMeta,
+    *,
+    x_axis: ResolvedXAxis = "step",
 ) -> None:
-    """Render the phase-banded milestone progression roadmap into `path`.
+    """Render the phase-banded milestone progression roadmap into `path` (`step` or `time` X-axis).
 
     Layout stages:
-        `select_milestone_chain()` --> allocate `(13.8, 6.2)` `Figure`
-            --> compute Y headroom & draw vertical phase bands (`build_phase_bands()`)
+        `select_milestone_chain()` (in true completion order) --> allocate `(13.8, 6.2)` `Figure`
+            --> resolve step or active-time X coordinates & draw domain-neutral phase bands
             --> plot progressive curve + markers + right-hand evolution ray
-            --> solve collision-free two-tier `AnnotationBbox` callouts (`place_milestone_callouts`)
-            --> expand `ylim` if any callout approaches top/bottom border --> write PNG
+            --> solve collision-free two-tier `AnnotationBbox` callouts with per-node durations
+            --> format step (`#ID + @time`) or runtime X ticks --> write PNG
     """
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -242,7 +340,7 @@ def render_milestones_chart(
 
     figure = Figure(figsize=(13.8, 6.2), dpi=200, facecolor=PAPER_BG)
     canvas = FigureCanvasAgg(figure)
-    axis = figure.add_axes((0.068, 0.135, 0.905, 0.725))
+    axis = figure.add_axes((0.068, 0.165, 0.905, 0.695))
     axis.set_facecolor(PAPER_BG)
 
     stops = select_milestone_chain(observations, baseline, baseline_index, scale, meta)
@@ -260,7 +358,6 @@ def render_milestones_chart(
         figure.clear()
         return
 
-    xs = list(range(len(stops)))
     ys = [stop.y for stop in stops]
     y_min_data, y_max_data = min(ys), max(ys)
     span = max(y_max_data - y_min_data, 0.28 if scale.use_multiplier else max(abs(y_max_data) * 0.15, 1.0))
@@ -274,13 +371,46 @@ def render_milestones_chart(
     high_bound = max(y_max_data, proj_y) + span * 0.42
     axis.set_ylim(low_bound, high_bound)
 
-    x_left = -0.58
-    tail_span = max(1.15, len(stops) * 0.20)
-    x_right = (len(stops) - 1) + tail_span
+    use_time_axis = x_axis == "time"
+    if use_time_axis:
+        raw_secs = resolve_milestone_seconds(stops)
+        max_secs = max([*raw_secs, meta.active_seconds or 0.0, 1.0])
+        unit_suffix, divisor, x_label = choose_time_axis_scale(max_secs, is_zh=meta.is_zh)
+        xs = [sec / divisor for sec in raw_secs]
+        base_span_x = max((xs[-1] - xs[0]) if len(xs) > 1 else 0.0, (meta.active_seconds or 0.0) / divisor, 1.0 / divisor)
+        min_gap = base_span_x * 0.02
+        for idx in range(1, len(xs)):
+            xs[idx] = max(xs[idx], xs[idx - 1] + min_gap)
+        span_x = max(xs[-1] - xs[0], base_span_x, 0.4)
+        x_left = min(0.0, xs[0]) - span_x * 0.08
+        active_end_x = max(xs[-1], (meta.active_seconds or 0.0) / divisor)
+        tail_span = max(span_x * 0.22, 0.25)
+        x_right = active_end_x + tail_span
+        tail_boundary = active_end_x + tail_span * 0.22
+    else:
+        unit_suffix = ""
+        xs = [float(idx) for idx in range(len(stops))]
+        x_left = -0.58
+        tail_span = max(1.15, len(stops) * 0.20)
+        x_right = (len(stops) - 1) + tail_span
+        tail_boundary = (len(stops) - 1) + 0.50
+        x_label = (
+            "演进里程碑步序（按实测突破达成顺序）"
+            if meta.is_zh
+            else "Milestone step (in breakthrough completion order)"
+        )
+
     axis.set_xlim(x_left, x_right)
 
     # Stage 1: Vertical pastel engineering phase bands + rightmost evolution/frontier zone.
-    bands = build_phase_bands(stops, meta, x_left=x_left, x_right=x_right)
+    bands = build_phase_bands(
+        stops,
+        xs,
+        meta,
+        x_left=x_left,
+        tail_boundary=tail_boundary,
+        x_right=x_right,
+    )
     for idx, (b_start, b_end, b_title, b_color) in enumerate(bands):
         axis.axvspan(b_start, b_end, facecolor=b_color, alpha=1.0, zorder=0)
         if idx > 0:
@@ -319,7 +449,6 @@ def render_milestones_chart(
     )
 
     # Dashed frontier continuation into the rightmost mint band.
-    tail_boundary = bands[-1][0]
     tail_x = x_right - tail_span * 0.07
     axis.plot(
         [xs[-1], tail_x],
@@ -351,14 +480,40 @@ def render_milestones_chart(
     # Stage 3: Place curvature-aware, collision-checked two-tier callouts on every milestone.
     canvas.draw()
     renderer = canvas.get_renderer()
-    place_milestone_callouts(axis, renderer, xs, ys, stops, scale)
+    place_milestone_callouts(
+        axis,
+        renderer,
+        xs,
+        ys,
+        stops,
+        scale,
+        is_zh=meta.is_zh,
+        include_node_id=use_time_axis,
+    )
 
-    axis.set_xticks(xs, [f"#{stop.exploration_id}" for stop in stops])
+    if use_time_axis:
+        axis.xaxis.set_major_locator(MaxNLocator(nbins=8))
+        axis.xaxis.set_major_formatter(
+            FuncFormatter(lambda val, _: format_time_tick(val, unit_suffix))
+        )
+    else:
+        show_tick_times = any(
+            (stop.measured_at_seconds is not None and stop.measured_at_seconds > 0)
+            or bool(stop.reused_from and not stop.is_baseline)
+            for stop in stops
+        )
+        axis.set_xticks(
+            xs,
+            [
+                format_milestone_step_tick(stop, show_time=show_tick_times, is_zh=meta.is_zh)
+                for stop in stops
+            ],
+        )
     axis.set_xlabel(
-        "演进里程碑节点（按突破顺序）" if meta.is_zh else "Optimization milestones",
+        x_label,
         fontsize=10.2,
         color=INK_SLATE,
-        labelpad=9,
+        labelpad=7,
     )
     style_clean_axes(axis)
 
@@ -379,15 +534,21 @@ def render_search_chart(
     baseline: MeasuredBaseline | None,
     scale: ChartScale,
     meta: ChartSessionMeta,
+    *,
+    x_axis: ResolvedXAxis = "step",
 ) -> None:
     """Render the full evaluation scatter, step-frontier envelope, and leader callouts into `path`.
 
+    Supports both `x_axis="time"` (active session runtime in adaptive `s` / `min` / `h` units) and
+    `x_axis="step"` (completed evaluation steps in true completion order).
+
     Layout stages:
         partition observations (`valid`, numeric `reference`, floor `failed` / valueless)
+            --> resolve active-time or completion-step X coordinates (`resolve_search_coordinates`)
             --> draw subtle 2D grid and `#0` dashed baseline reference
             --> plot step-frontier envelope, candidate scatter cloud, and floor `×`/`●` rail
             --> highlight frontier jumps with hollow indigo rings + right-edge peak headline
-            --> solve collision-free leader-line callouts (`place_search_callouts`)
+            --> solve collision-free leader-line callouts with per-node durations
             --> draw centered legend & bottom session effort bar --> write PNG
     """
     from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -452,26 +613,45 @@ def render_search_chart(
     y_top = max_y + span * 0.36
     axis.set_ylim(y_bottom, y_top)
 
-    all_indices = [row.index for row in observations]
+    x_by_row, baseline_x, end_x, x_label, time_unit = resolve_search_coordinates(
+        observations,
+        baseline,
+        meta,
+        x_axis=x_axis,
+    )
+    all_xs = [x_by_row[id(row)] for row in observations]
     if baseline is not None:
-        all_indices.append(baseline.source.index)
-    max_x = max(max(all_indices, default=1), max(meta.total_explorations - 1, 1))
-    min_x = min(0, min(all_indices, default=0))
-    x_span = max(1, max_x - min_x)
-    x_right = max_x + max(0.8, x_span * 0.09)
-    axis.set_xlim(min_x - max(0.4, x_span * 0.025), x_right)
+        all_xs.append(baseline_x)
+    min_x = min(0.0, min(all_xs, default=0.0))
+    max_x = max(end_x, max(all_xs, default=1.0))
+    x_span = max(max_x - min_x, 0.25 if x_axis == "time" else 1.0)
+    x_right = max_x + (x_span * 0.09 if x_axis == "time" else max(0.8, x_span * 0.09))
+    x_left_pad = x_span * 0.03 if x_axis == "time" else max(0.4, x_span * 0.025)
+    axis.set_xlim(min_x - x_left_pad, x_right)
 
     if scale.use_multiplier:
         axis.yaxis.set_major_locator(MultipleLocator(choose_multiplier_tick_step(y_top - y_bottom, target_ticks=7)))
         axis.yaxis.set_major_formatter(FuncFormatter(lambda val, _: format_axis_multiplier(val)))
     else:
         axis.yaxis.set_major_locator(MaxNLocator(nbins=7))
-    axis.xaxis.set_major_locator(MaxNLocator(nbins=10, integer=True))
+    if x_axis == "time":
+        axis.xaxis.set_major_locator(MaxNLocator(nbins=9))
+        axis.xaxis.set_major_formatter(
+            FuncFormatter(lambda val, _: format_time_tick(val, time_unit))
+        )
+    else:
+        axis.xaxis.set_major_locator(MaxNLocator(nbins=10, integer=True))
     axis.grid(which="major", axis="both", color=SEARCH_GRID, lw=0.8, zorder=0.5)
 
     # Stage 1: Monotonic step-function frontier envelope (registered first in legend order).
     frontier_steps, step_xs, step_ys = compute_search_frontier(
-        valid_rows, baseline, scale, direction, end_x=max_x
+        valid_rows,
+        baseline,
+        scale,
+        direction,
+        x_by_row=x_by_row,
+        baseline_x=baseline_x,
+        end_x=max_x,
     )
     if len(step_xs) >= 2:
         axis.step(
@@ -488,7 +668,7 @@ def render_search_chart(
     non_base_valid = [row for row in valid_rows if row.exploration_id != BASELINE_ID]
     if non_base_valid:
         axis.scatter(
-            [row.index for row in non_base_valid],
+            [x_by_row[id(row)] for row in non_base_valid],
             [scale.to_y(row.measurement.value) for row in non_base_valid if row.measurement.value is not None],
             s=38,
             color=VALID_DOT,
@@ -499,7 +679,7 @@ def render_search_chart(
         )
     if ref_numeric:
         axis.scatter(
-            [row.index for row in ref_numeric],
+            [x_by_row[id(row)] for row in ref_numeric],
             [scale.to_y(row.measurement.value) for row in ref_numeric if row.measurement.value is not None],
             s=34,
             color=SCREENING_AMBER,
@@ -511,7 +691,7 @@ def render_search_chart(
         )
     if ref_valueless:
         axis.scatter(
-            [row.index for row in ref_valueless],
+            [x_by_row[id(row)] for row in ref_valueless],
             [floor_y] * len(ref_valueless),
             s=32,
             color=SCREENING_AMBER,
@@ -521,7 +701,7 @@ def render_search_chart(
         )
     if failed_rows:
         axis.scatter(
-            [row.index for row in failed_rows],
+            [x_by_row[id(row)] for row in failed_rows],
             [floor_y] * len(failed_rows),
             s=46,
             marker="x",
@@ -546,10 +726,20 @@ def render_search_chart(
             label=base_label,
             zorder=2.4,
         )
+        base_dur = (
+            baseline.source.node_duration_seconds
+            if baseline.source.exploration_id == BASELINE_ID
+            else None
+        )
+        base_dur_suffix = (
+            f" · {format_compact_duration(base_dur)}"
+            if base_dur is not None and base_dur > 0
+            else ""
+        )
         axis.text(
             x_right - x_span * 0.01,
             scale.baseline_y - span * 0.032,
-            f"{'基线 #0' if meta.is_zh else 'Baseline #0'} · {scale.badge_text(baseline.value)}",
+            f"{'基线 #0' if meta.is_zh else 'Baseline #0'} · {scale.badge_text(baseline.value)}{base_dur_suffix}",
             ha="right",
             va="top",
             fontsize=8.8,
@@ -571,10 +761,15 @@ def render_search_chart(
             zorder=5.8,
         )
         best_step = frontier_steps[-1]
+        best_dur_tag = (
+            f" · {format_compact_duration(best_step.node_duration_seconds)}"
+            if best_step.node_duration_seconds is not None and best_step.node_duration_seconds > 0
+            else ""
+        )
         peak_text = (
-            f"最优 #{best_step.exploration_id}  {scale.badge_text(best_step.raw_value)}"
+            f"最优 #{best_step.exploration_id}  {scale.badge_text(best_step.raw_value)}{best_dur_tag}"
             if meta.is_zh
-            else f"Best #{best_step.exploration_id}  {scale.badge_text(best_step.raw_value)}"
+            else f"Best #{best_step.exploration_id}  {scale.badge_text(best_step.raw_value)}{best_dur_tag}"
         )
         axis.text(
             step_xs[-1],
@@ -603,7 +798,7 @@ def render_search_chart(
 
     axis.set_ylabel(scale.y_label, fontsize=10.5, color=INK_SLATE, labelpad=8)
     axis.set_xlabel(
-        "探索节点序号" if meta.is_zh else "Exploration step",
+        x_label,
         fontsize=10.2,
         color=INK_SLATE,
         labelpad=7,
@@ -640,12 +835,13 @@ class FrontierJump:
     """One frontier-advancing jump along the search history step envelope."""
 
     exploration_id: str
-    x: int
+    x: float
     raw_value: float
     y: float
     gain_delta: float
     label: str
     is_baseline: bool = False
+    node_duration_seconds: int | None = None
 
 
 def select_milestone_chain(
@@ -655,14 +851,18 @@ def select_milestone_chain(
     scale: ChartScale,
     meta: ChartSessionMeta,
 ) -> list[MilestoneStop]:
-    """Extract a clean, monotonically non-regressing milestone sequence for `*-milestones.png`."""
-    valid = [
-        row
-        for row in observations
-        if row.measurement.status == "valid"
-        and row.measurement.value is not None
-        and row.exploration_id != BASELINE_ID
-    ]
+    """Extract a clean, monotonically non-regressing milestone sequence in completion order."""
+    valid = sorted(
+        (
+            row
+            for row in observations
+            if row.stage is None
+            and row.measurement.status == "valid"
+            and row.measurement.value is not None
+            and row.exploration_id != BASELINE_ID
+        ),
+        key=observation_completion_key,
+    )
     stops: list[MilestoneStop] = []
     current_best_y: float | None = None
 
@@ -673,6 +873,16 @@ def select_milestone_chain(
         )
         if not base_title:
             base_title = "初始基线" if meta.is_zh else "Baseline"
+        base_measured_at = (
+            baseline.source.measured_at_seconds
+            if baseline.source.exploration_id == BASELINE_ID
+            else 0.0
+        )
+        base_dur = (
+            baseline.source.node_duration_seconds
+            if baseline.source.exploration_id == BASELINE_ID
+            else None
+        )
         stops.append(
             MilestoneStop(
                 exploration_id=BASELINE_ID,
@@ -681,6 +891,11 @@ def select_milestone_chain(
                 label=shorten_item_label(base_title, max_units=11.8),
                 parent_ids=(),
                 is_baseline=True,
+                measured_at_seconds=base_measured_at,
+                node_duration_seconds=base_dur,
+                reused_from=baseline.source.reused_from
+                if baseline.source.exploration_id == BASELINE_ID
+                else None,
             )
         )
         current_best_y = base_y
@@ -705,7 +920,7 @@ def select_milestone_chain(
     )
 
     flat_streak = 0
-    for row in valid:
+    for pos, row in enumerate(valid):
         assert row.measurement.value is not None
         cand_y = scale.to_y(row.measurement.value)
         if current_best_y is None:
@@ -715,8 +930,8 @@ def select_milestone_chain(
             accept = row.adopted or not has_adopted_gain or all(
                 not is_better(scale.to_y(later.measurement.value), cand_y)
                 and not (later.adopted and abs(scale.to_y(later.measurement.value) - cand_y) <= 1e-6)
-                for later in valid
-                if later.index > row.index and later.measurement.value is not None
+                for later in valid[pos + 1 :]
+                if later.measurement.value is not None
             )
             if accept:
                 flat_streak = 0
@@ -739,6 +954,9 @@ def select_milestone_chain(
                         max_units=11.8,
                     ),
                     parent_ids=tuple(row.parent_ids),
+                    measured_at_seconds=row.measured_at_seconds,
+                    node_duration_seconds=row.node_duration_seconds,
+                    reused_from=row.reused_from,
                 )
             )
 
@@ -765,25 +983,28 @@ def compute_search_frontier(
     scale: ChartScale,
     direction: str,
     *,
-    end_x: int,
-) -> tuple[list[FrontierJump], list[int], list[float]]:
+    x_by_row: dict[int, float],
+    baseline_x: float,
+    end_x: float,
+) -> tuple[list[FrontierJump], list[float], list[float]]:
     """Compute frontier-advancing jumps and `(step_xs, step_ys)` for `*-search.png`."""
-    by_x: dict[int, list[tuple[float, float, Observation | None]]] = defaultdict(list)
+    by_x: dict[float, list[tuple[float, float, Observation | None]]] = defaultdict(list)
     if baseline is not None:
-        base_x = 0 if baseline.source.exploration_id == BASELINE_ID else baseline.source.index
-        by_x[base_x].append((scale.to_y(baseline.value), baseline.value, None))
+        by_x[baseline_x].append((scale.to_y(baseline.value), baseline.value, None))
 
-    for row in valid_rows:
+    for row in sorted(valid_rows, key=observation_completion_key):
         if row.exploration_id == BASELINE_ID or row.measurement.value is None:
             continue
-        by_x[row.index].append((scale.to_y(row.measurement.value), row.measurement.value, row))
+        by_x[x_by_row[id(row)]].append(
+            (scale.to_y(row.measurement.value), row.measurement.value, row)
+        )
 
     if not by_x:
         return [], [], []
 
     maximize = scale.use_multiplier or direction == "higher"
     jumps: list[FrontierJump] = []
-    step_xs: list[int] = []
+    step_xs: list[float] = []
     step_ys: list[float] = []
     best_y: float | None = None
 
@@ -803,6 +1024,11 @@ def compute_search_frontier(
             step_xs.append(x)
             step_ys.append(best_y)
             if top_row is None:
+                base_dur = (
+                    baseline.source.node_duration_seconds
+                    if baseline is not None and baseline.source.exploration_id == BASELINE_ID
+                    else None
+                )
                 jumps.append(
                     FrontierJump(
                         exploration_id=BASELINE_ID,
@@ -812,6 +1038,7 @@ def compute_search_frontier(
                         gain_delta=delta,
                         label="基线 #0" if scale.y_label and contains_cjk(scale.y_label) else "Baseline #0",
                         is_baseline=True,
+                        node_duration_seconds=base_dur,
                     )
                 )
             else:
@@ -828,6 +1055,7 @@ def compute_search_frontier(
                         y=top_y,
                         gain_delta=delta,
                         label=f"#{top_row.exploration_id} {short_name}",
+                        node_duration_seconds=top_row.node_duration_seconds,
                     )
                 )
 
@@ -849,12 +1077,13 @@ def select_ring_steps(frontier_steps: Sequence[FrontierJump]) -> list[FrontierJu
     y_end = frontier_steps[-1].y
     total_gain = max(abs(y_end - y_start), 1e-6)
     min_delta = total_gain * 0.025
-    x_total = max(1, frontier_steps[-1].x - frontier_steps[0].x)
+    x_total = max(1e-6, float(frontier_steps[-1].x - frontier_steps[0].x))
+    min_x_gap = x_total * 0.06
 
     kept: list[FrontierJump] = []
     for idx, step in enumerate(non_base):
         is_first_or_last = idx in (0, len(non_base) - 1)
-        far_enough = not kept or (step.x - kept[-1].x) >= max(2, round(x_total * 0.06))
+        far_enough = not kept or (step.x - kept[-1].x) >= min_x_gap
         if is_first_or_last or step.gain_delta >= min_delta or far_enough:
             kept.append(step)
     return kept
@@ -862,22 +1091,23 @@ def select_ring_steps(frontier_steps: Sequence[FrontierJump]) -> list[FrontierJu
 
 def build_phase_bands(
     stops: Sequence[MilestoneStop],
+    xs: Sequence[float],
     meta: ChartSessionMeta,
     *,
     x_left: float,
+    tail_boundary: float,
     x_right: float,
 ) -> list[tuple[float, float, str, str]]:
-    """Partition milestone stops into 1-3 coherent engineering bands plus a right-hand evolution band."""
+    """Partition milestone stops into 1-3 domain-neutral evolutionary bands plus the frontier band."""
     count = len(stops)
-    tail_boundary = (count - 1) + 0.50
     tail_title = (
-        ("持续进化" if meta.is_zh else "Evolving")
+        ("持续演进" if meta.is_zh else "Evolving")
         if meta.is_evolving
         else ("收敛交付" if meta.is_zh else "Delivered")
     )
 
     if count <= 2:
-        main_title = "基线与系统验证" if meta.is_zh else "Baseline & bring-up"
+        main_title = "基线与初始验证" if meta.is_zh else "Baseline & bring-up"
         return [
             (x_left, tail_boundary, main_title, BAND_BLUE_A),
             (tail_boundary, x_right, tail_title, BAND_MINT),
@@ -885,9 +1115,14 @@ def build_phase_bands(
 
     if count <= 5:
         split = max(1, count // 2)
-        b1_end = split - 0.5
-        t1 = "基线与早期突破" if meta.is_zh else "Baseline & bring-up"
-        t2 = infer_phase_title(stops[split:], meta.is_zh, default_zh="核心机制与合流", default_en="Core optimization & synthesis")
+        b1_end = (xs[split - 1] + xs[split]) * 0.5
+        t1 = "基线与早期突破" if meta.is_zh else "Baseline & early breakthroughs"
+        has_synthesis = any(len(stop.parent_ids) >= 2 for stop in stops[split:])
+        t2 = (
+            ("分支演进与多路合流" if meta.is_zh else "Branch breakthroughs & synthesis")
+            if has_synthesis
+            else ("核心机制突破" if meta.is_zh else "Core mechanism breakthroughs")
+        )
         return [
             (x_left, b1_end, t1, BAND_BLUE_A),
             (b1_end, tail_boundary, t2, BAND_BLUE_B),
@@ -897,50 +1132,22 @@ def build_phase_bands(
     s1 = max(2, round(count * 0.30))
     s2 = max(s1 + 2, round(count * 0.66))
     s2 = min(s2, count - 1)
-    b1_end = s1 - 0.5
-    b2_end = s2 - 0.5
-    t1 = "基线与系统打通" if meta.is_zh else "System bring-up & baseline"
-    t2 = infer_phase_title(
-        stops[s1:s2],
-        meta.is_zh,
-        default_zh="架构与核心机制探索",
-        default_en="Architecture & mechanism search",
+    b1_end = (xs[s1 - 1] + xs[s1]) * 0.5
+    b2_end = (xs[s2 - 1] + xs[s2]) * 0.5
+    t1 = "基线与初始验证" if meta.is_zh else "Baseline & bring-up"
+    t2 = "并行分支探索与突破" if meta.is_zh else "Parallel branch breakthroughs"
+    has_late_synthesis = any(len(stop.parent_ids) >= 2 for stop in stops[s2:])
+    t3 = (
+        ("多分支合流收敛" if meta.is_zh else "Multi-branch synthesis")
+        if has_late_synthesis
+        else ("深度迭代收敛" if meta.is_zh else "Deep iterative convergence")
     )
-    t3 = infer_phase_title(
-        stops[s2:],
-        meta.is_zh,
-        default_zh="算子融合与多路合流",
-        default_en="Kernel tuning & synthesis",
-    )
-    if t3 == t2:
-        t3 = "多路合流与精调" if meta.is_zh else "Multi-branch synthesis"
     return [
         (x_left, b1_end, t1, BAND_BLUE_A),
         (b1_end, b2_end, t2, BAND_BLUE_B),
         (b2_end, tail_boundary, t3, BAND_BLUE_A),
         (tail_boundary, x_right, tail_title, BAND_MINT),
     ]
-
-
-def infer_phase_title(
-    segment: Sequence[MilestoneStop],
-    is_zh: bool,
-    *,
-    default_zh: str,
-    default_en: str,
-) -> str:
-    """Infer a concise phase header from the milestone labels and merge structure in `segment`."""
-    joined = " ".join(stop.label.lower() for stop in segment)
-    synthesis_ratio = sum(len(stop.parent_ids) > 1 or "合流" in stop.label or "主干" in stop.label for stop in segment)
-    if synthesis_ratio > len(segment) // 2:
-        return "多路合流与精调" if is_zh else "Multi-branch synthesis"
-    if any(k in joined for k in ("算子", "内核", "融合", "量化", "kernel", "fused", "fusion", "triton", "cuda", "quant")):
-        return "算子与内核深度定制" if is_zh else "Kernel & operator optimization"
-    if any(k in joined for k in ("并行", "通信", "重叠", "流水", "parallel", "comm", "overlap", "pipeline")):
-        return "并行与流水调度" if is_zh else "Parallelism & scheduling"
-    if any(k in joined for k in ("缓存", "显存", "调度", "分块", "mtp", "推测", "cache", "kv", "schedul", "speculat")):
-        return "调度、缓存与推测解码" if is_zh else "Scheduling, cache & decoding"
-    return default_zh if is_zh else default_en
 
 
 # ---------------------------------------------------------------------------
@@ -951,10 +1158,13 @@ def infer_phase_title(
 def place_milestone_callouts(
     axis: Axes,
     renderer: RendererBase,
-    xs: Sequence[int],
+    xs: Sequence[float],
     ys: Sequence[float],
     stops: Sequence[MilestoneStop],
     scale: ChartScale,
+    *,
+    is_zh: bool = False,
+    include_node_id: bool = False,
 ) -> None:
     """Attach alternating, non-overlapping two-tier callouts to every milestone in `*-milestones.png`."""
     from matplotlib.offsetbox import AnnotationBbox, TextArea, VPacker
@@ -975,13 +1185,13 @@ def place_milestone_callouts(
     safe_top = axes_bbox.y1 - axes_bbox.height * 0.11
     safe_bottom = axes_bbox.y0 + axes_bbox.height * 0.03
 
-    def build_ab(x: int, y: float, badge: str, label: str, dx: float, dy: float) -> AnnotationBbox:
+    def build_ab(x: float, y: float, badge: str, label: str, dx: float, dy: float) -> AnnotationBbox:
         packer = VPacker(
             children=[
                 TextArea(
                     badge,
                     textprops={
-                        "fontsize": 11.2,
+                        "fontsize": 10.8,
                         "fontweight": FONT_SEMIBOLD,
                         "color": ROADMAP_TEAL,
                         "ha": "center",
@@ -1001,6 +1211,17 @@ def place_milestone_callouts(
             pad=0,
             sep=2.2,
         )
+        arrow = (
+            {
+                "arrowstyle": "-",
+                "color": "#94a3b8",
+                "lw": 0.85,
+                "shrinkA": 0,
+                "shrinkB": 5,
+            }
+            if abs(dx) >= 18.0
+            else None
+        )
         return AnnotationBbox(
             packer,
             (x, y),
@@ -1009,13 +1230,22 @@ def place_milestone_callouts(
             boxcoords="offset points",
             box_alignment=(0.5, 0.0 if dy > 0 else 1.0),
             frameon=False,
+            arrowprops=arrow,
             pad=0.1,
             zorder=6,
         )
 
     y_span = max(max(ys) - min(ys), 1e-6)
     for idx, (x, y, stop) in enumerate(zip(xs, ys, stops)):
-        badge = scale.badge_text(stop.raw_value)
+        badge = format_stop_badge(stop, scale, is_zh=is_zh)
+        if include_node_id:
+            merge_note = ("（合流）" if is_zh else " (merge) ") if len(stop.parent_ids) >= 2 else " "
+            prefix = f"#{stop.exploration_id}{merge_note}"
+            callout_label = (
+                stop.label if stop.label.startswith(f"#{stop.exploration_id}") else f"{prefix}{stop.label}"
+            )
+        else:
+            callout_label = stop.label
         if idx == 0 or idx == len(ys) - 1:
             prefer_above = True
         else:
@@ -1029,14 +1259,20 @@ def place_milestone_callouts(
 
         directions = [1, -1] if prefer_above else [-1, 1]
         magnitudes = (22, 36, 50, 64)
-        candidates = [(0.0, sign * mag) for mag in magnitudes for sign in directions]
+        dx_offsets = (0.0, 24.0, -24.0, 46.0, -46.0)
+        candidates = [
+            (dx, sign * mag)
+            for dx in dx_offsets
+            for mag in magnitudes
+            for sign in directions
+        ]
 
         best_offset: tuple[float, float] | None = None
         best_bbox: Bbox | None = None
         best_cost = float("inf")
 
         for dx, dy in candidates:
-            probe_ab = build_ab(x, y, badge, stop.label, dx, dy)
+            probe_ab = build_ab(x, y, badge, callout_label, dx, dy)
             axis.add_artist(probe_ab)
             bbox = probe_ab.get_window_extent(renderer).expanded(1.06, 1.12)
             cost = score_callout_bbox(
@@ -1046,7 +1282,11 @@ def place_milestone_callouts(
                 axes_bbox=axes_bbox,
                 safe_top=safe_top,
                 safe_bottom=safe_bottom,
-                distance_penalty=abs(dy) * 0.12 + (0.0 if (dy > 0) == prefer_above else 18.0),
+                distance_penalty=(
+                    abs(dy) * 0.12
+                    + abs(dx) * 0.10
+                    + (0.0 if (dy > 0) == prefer_above else 18.0)
+                ),
             )
             probe_ab.remove()
             if cost < best_cost:
@@ -1057,7 +1297,7 @@ def place_milestone_callouts(
                     break
 
         if best_offset is not None and best_bbox is not None:
-            axis.add_artist(build_ab(x, y, badge, stop.label, *best_offset))
+            axis.add_artist(build_ab(x, y, badge, callout_label, *best_offset))
             placed_boxes.append(best_bbox)
 
 
@@ -1065,7 +1305,7 @@ def place_search_callouts(
     axis: Axes,
     renderer: RendererBase,
     frontier_steps: Sequence[FrontierJump],
-    step_xs: Sequence[int],
+    step_xs: Sequence[float],
     step_ys: Sequence[float],
     scale: ChartScale,
     *,
@@ -1179,7 +1419,12 @@ def place_search_callouts(
         )
 
     for step in selected:
-        badge = scale.badge_text(step.raw_value)
+        base_badge = scale.badge_text(step.raw_value)
+        badge = (
+            f"{base_badge} · {format_compact_duration(step.node_duration_seconds)}"
+            if step.node_duration_seconds is not None and step.node_duration_seconds > 0
+            else base_badge
+        )
         best_offset: tuple[float, float] | None = None
         best_bbox: Bbox | None = None
         best_cost = float("inf")
@@ -1565,6 +1810,202 @@ def format_compact_number(value: float) -> str:
     return f"{value:.4g}"
 
 
+def has_meaningful_time_axis(
+    observations: Sequence[Observation],
+    baseline: MeasuredBaseline | None,
+    meta: ChartSessionMeta,
+) -> bool:
+    """Return True when non-baseline observations carry positive session elapsed timestamps."""
+    candidate_times = [
+        row.measured_at_seconds
+        for row in observations
+        if row.exploration_id != BASELINE_ID and row.measured_at_seconds is not None
+    ]
+    if not candidate_times:
+        return False
+    if max(candidate_times) > 0.0:
+        return True
+    return (meta.active_seconds or 0.0) > 0.0 and len(set(candidate_times)) > 1
+
+
+def observation_completion_key(row: Observation) -> tuple[int, float, int, int, int]:
+    """Sort key ordering evaluations strictly by true completion sequence rather than proposal ID."""
+    stage_rank = row.stage if row.stage is not None else 10**6
+    if row.exploration_id == BASELINE_ID:
+        return (-2, row.measured_at_seconds or 0.0, 0, row.index, stage_rank)
+    if row.reused_from is not None and row.measured_at_seconds is None:
+        return (-1, 0.0, 0, row.index, stage_rank)
+    if row.measured_at_seconds is not None or row.evaluation_step is not None:
+        return (
+            0,
+            row.measured_at_seconds if row.measured_at_seconds is not None else float("inf"),
+            row.evaluation_step if row.evaluation_step is not None else 10**9,
+            row.index,
+            stage_rank,
+        )
+    return (1, float("inf"), 10**9, row.index, stage_rank)
+
+
+def resolve_search_coordinates(
+    observations: Sequence[Observation],
+    baseline: MeasuredBaseline | None,
+    meta: ChartSessionMeta,
+    *,
+    x_axis: ResolvedXAxis,
+) -> tuple[dict[int, float], float, float, str, str]:
+    """Map every `Observation` to its `time` or `step` X coordinate, returning `(x_by_row, base_x, end_x, label, unit)`."""
+    ordered = sorted(observations, key=observation_completion_key)
+    if x_axis == "time":
+        raw_by_event: dict[tuple[str, int | None], float] = {}
+        running_fallback = 0.0
+        for row in ordered:
+            event_key = (row.exploration_id, row.stage)
+            if event_key in raw_by_event:
+                continue
+            if row.measured_at_seconds is not None:
+                sec = max(0.0, float(row.measured_at_seconds))
+                running_fallback = max(running_fallback, sec)
+            elif row.exploration_id == BASELINE_ID or row.reused_from is not None:
+                sec = 0.0
+            else:
+                running_fallback += max(float(row.node_duration_seconds or 0), 1.0)
+                sec = running_fallback
+            raw_by_event[event_key] = sec
+
+        base_sec = 0.0
+        if baseline is not None and baseline.source.exploration_id == BASELINE_ID:
+            base_sec = raw_by_event.get(
+                (BASELINE_ID, baseline.source.stage),
+                baseline.source.measured_at_seconds or 0.0,
+            )
+        max_secs = max(
+            [*raw_by_event.values(), base_sec, meta.active_seconds or 0.0, 1.0]
+        )
+        unit_suffix, divisor, axis_label = choose_time_axis_scale(max_secs, is_zh=meta.is_zh)
+        x_by_row = {
+            id(row): raw_by_event[(row.exploration_id, row.stage)] / divisor
+            for row in observations
+        }
+        base_x = base_sec / divisor
+        end_x = max(
+            max(x_by_row.values(), default=0.0),
+            base_x,
+            (meta.active_seconds or 0.0) / divisor,
+        )
+        return x_by_row, base_x, end_x, axis_label, unit_suffix
+
+    has_completion_metadata = any(
+        row.evaluation_step is not None
+        or row.measured_at_seconds is not None
+        or row.stage is not None
+        for row in observations
+    )
+    step_by_event: dict[tuple[str, int | None], float] = {}
+    next_step = 1
+    for row in ordered:
+        event_key = (row.exploration_id, row.stage)
+        if event_key in step_by_event:
+            continue
+        if row.exploration_id == BASELINE_ID:
+            step_by_event[event_key] = 0.0
+        elif has_completion_metadata:
+            if row.evaluation_step is not None and row.evaluation_step >= next_step:
+                step_val = float(row.evaluation_step)
+                next_step = row.evaluation_step + 1
+            elif row.reused_from is not None and row.measured_at_seconds is None:
+                step_val = 0.0
+            else:
+                step_val = float(next_step)
+                next_step += 1
+            step_by_event[event_key] = step_val
+        else:
+            step_by_event[event_key] = float(row.index)
+
+    x_by_row = {id(row): step_by_event[(row.exploration_id, row.stage)] for row in observations}
+    base_x = (
+        0.0
+        if baseline is None or baseline.source.exploration_id == BASELINE_ID
+        else x_by_row.get(id(baseline.source), float(baseline.source.index))
+    )
+    max_step = max(
+        max(x_by_row.values(), default=1.0),
+        base_x,
+        1.0 if has_completion_metadata else float(max(meta.total_explorations - 1, 1)),
+    )
+    axis_label = (
+        "实验评测步数（按完成顺序）"
+        if meta.is_zh
+        else "Evaluation step (in completion order)"
+    )
+    return x_by_row, base_x, max_step, axis_label, ""
+
+
+def resolve_milestone_seconds(stops: Sequence[MilestoneStop]) -> list[float]:
+    """Resolve monotonically non-decreasing active-runtime seconds along `stops`."""
+    out: list[float] = []
+    running = 0.0
+    for stop in stops:
+        if stop.measured_at_seconds is not None:
+            sec = max(running, float(stop.measured_at_seconds))
+        elif stop.is_baseline or stop.reused_from:
+            sec = running
+        else:
+            sec = running + float(max(stop.node_duration_seconds or 0, 1))
+        running = sec
+        out.append(sec)
+    return out
+
+
+def choose_time_axis_scale(max_seconds: float, *, is_zh: bool) -> tuple[str, float, str]:
+    """Select `(unit_suffix, divisor, axis_label)` (`s`, `m`, or `h`) for `max_seconds`."""
+    if max_seconds < 120.0:
+        return ("s", 1.0, "会话累计活跃耗时（秒）" if is_zh else "Active runtime (s)")
+    if max_seconds < 7200.0:
+        return ("m", 60.0, "会话累计活跃耗时（分钟）" if is_zh else "Active runtime (min)")
+    return ("h", 3600.0, "会话累计活跃耗时（小时）" if is_zh else "Active runtime (h)")
+
+
+def format_time_tick(value: float, unit_suffix: str) -> str:
+    """Format an X-axis runtime tick (`0m`, `15m`, `1.5h`, `30s`) without negative zero."""
+    if abs(value) < 1e-6:
+        return f"0{unit_suffix}"
+    if value < 0:
+        return ""
+    if abs(value - round(value)) < 1e-4:
+        return f"{round(value)}{unit_suffix}"
+    return f"{value:.1f}".rstrip("0").rstrip(".") + unit_suffix
+
+
+def format_milestone_step_tick(
+    stop: MilestoneStop,
+    *,
+    show_time: bool,
+    is_zh: bool,
+) -> str:
+    """Format a step-mode milestone tick (`#27 (merge)\\n@1.8h` or `#5\\n@12m`)."""
+    merge_tag = ("（合流）" if is_zh else " (merge)") if len(stop.parent_ids) >= 2 else ""
+    head = f"#{stop.exploration_id}{merge_tag}"
+    if not show_time:
+        return head
+    if stop.reused_from and not stop.is_baseline:
+        sub = "复用" if is_zh else "ref"
+        return f"{head}\n{sub}"
+    if stop.measured_at_seconds is not None:
+        stamp = format_compact_duration(round(stop.measured_at_seconds))
+        return f"{head}\n@{stamp}"
+    return head
+
+
+def format_stop_badge(stop: MilestoneStop, scale: ChartScale, *, is_zh: bool) -> str:
+    """Format milestone callout Tier-1 badge combining metric gain and per-node duration."""
+    base = scale.badge_text(stop.raw_value)
+    if stop.node_duration_seconds is not None and stop.node_duration_seconds > 0:
+        return f"{base} · {format_compact_duration(stop.node_duration_seconds)}"
+    if stop.reused_from and not stop.is_baseline:
+        return f"{base} · {'复用' if is_zh else 'ref'}"
+    return base
+
+
 def infer_fallback_meta(title: str, observations: Sequence[Observation]) -> ChartSessionMeta:
     """Build fallback `ChartSessionMeta` when `render_progress_charts` is called without `meta`."""
     parts = [part.strip() for part in title.split("·")]
@@ -1615,11 +2056,24 @@ def build_chart_series_key(
             tuple(obs.parent_ids),
             obs.ancestor_ids,
             obs.item_name,
+            round(obs.measured_at_seconds, 2) if obs.measured_at_seconds is not None else None,
+            obs.evaluation_step,
+            obs.node_duration_seconds,
+            obs.reused_from,
+            obs.stage,
         )
         for obs in observations
     )
     baseline_tuple = (
-        (baseline.value, baseline.source.exploration_id, baseline.source.measurement.status)
+        (
+            baseline.value,
+            baseline.source.exploration_id,
+            baseline.source.measurement.status,
+            round(baseline.source.measured_at_seconds, 2)
+            if baseline.source.measured_at_seconds is not None
+            else None,
+            baseline.source.node_duration_seconds,
+        )
         if baseline is not None
         else None
     )

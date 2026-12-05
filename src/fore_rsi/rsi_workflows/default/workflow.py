@@ -111,7 +111,10 @@ class DefaultWorkflow(BaseWorkflow):
         self.target_profile_path = (self.shared_directory / self.TARGET_PROFILE_FILENAME).resolve()
         self.runbook_path = (self.shared_directory / self.RUNBOOK_FILENAME).resolve()
         self.task = Task(self.session_directory, auto_start_clock=False)
-        self.exploration_pool = ExplorationPool(self.session_directory)
+        self.exploration_pool = ExplorationPool(
+            self.session_directory,
+            elapsed_clock=lambda: self.task.elapsed_seconds,
+        )
         self.frontier_brief_path = (
             self.exploration_pool.directory / FRONTIER_BRIEF_FILENAME
         ).resolve()

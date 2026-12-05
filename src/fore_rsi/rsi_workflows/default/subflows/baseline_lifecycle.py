@@ -86,6 +86,8 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
                 subflow.managed_groups.append(baseline_group)
             slot = subflow.slot(baseline_group)
             slot.dormant = False
+            if slot.round_started_at is None:
+                slot.round_started_at = workflow.task.elapsed_seconds
             if slot.checkpoint is None and workflow.exploration_pool.is_empty():
                 subflow.record_group_stage(baseline_group, "select_direction")
 

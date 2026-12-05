@@ -163,24 +163,31 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
             )
         )
 
-    # Section 4: Per-exploration node cost and token breakdown (with session overhead row).
+    # Section 4: Per-exploration node cost, duration, and token breakdown (with session overhead row).
     if summary.by_node:
         if parts:
             parts.append(Text(""))
-        item_names = {
-            item.exploration_id: (
-                app.tr("Baseline") if item.exploration_id == BASELINE_ID else item.name
-            )
+        live_elapsed = summary.active_seconds if app.show_live_progress else None
+        items_by_id = {
+            item.exploration_id: item
             for item in app.items
             if item.exploration_id is not None
         }
-        node_rows: list[tuple[str, TokenUsage]] = [
-            (
-                f"#{node_id} {item_names[node_id]}" if node_id in item_names else f"#{node_id}",
-                node_usage,
-            )
-            for node_id, node_usage in summary.by_node.items()
-        ]
+        node_durations: dict[str, str] = {}
+        node_rows: list[tuple[str, TokenUsage]] = []
+        for node_id, node_usage in summary.by_node.items():
+            matched_item = items_by_id.get(node_id)
+            if matched_item is not None:
+                title = app.tr("Baseline") if node_id == BASELINE_ID else matched_item.name
+                label = f"#{node_id} {title}".strip()
+                dur_secs = matched_item.node_duration_seconds(live_elapsed)
+                if dur_secs is not None and dur_secs > 0:
+                    node_durations[label] = format_seconds(dur_secs)
+                elif matched_item.reused_from:
+                    node_durations[label] = app.tr("Reused")
+            else:
+                label = f"#{node_id}"
+            node_rows.append((label, node_usage))
         overhead = session_overhead_usage(summary)
         if overhead.total_tokens > 0 or overhead.cost_usd > 0.0:
             node_rows.append((app.tr("Session overhead"), overhead))
@@ -192,6 +199,7 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
                     app.tr("Node"),
                     node_rows,
                     total=tot,
+                    durations=node_durations,
                 ),
                 max_width=TABLE_MAX_WIDTH,
                 indent="  ",
@@ -214,8 +222,9 @@ def build_usage_table(
     *,
     total: TokenUsage,
     show_rates: bool = False,
+    durations: dict[str, str] | None = None,
 ) -> Table:
-    """Render a calm 6-column usage breakdown combining input tokens and cache-hit rate."""
+    """Render a calm usage breakdown combining share, calls, optional node duration, and cost."""
     app = details.app
     use_cost_share = total.fully_priced and total.cost_usd > 0.0
     sorted_rows = sorted(
@@ -237,6 +246,8 @@ def build_usage_table(
     if show_rates:
         table.add_column(app.tr("Rate ($/1M)"), justify="right")
     table.add_column(app.tr("Share"), width=15)
+    if durations is not None:
+        table.add_column(app.tr("Duration"), justify="right")
     if not show_rates:
         table.add_column(app.tr("Calls"), justify="right")
     table.add_column(app.tr("Input (cached)"), justify="right")
@@ -268,6 +279,8 @@ def build_usage_table(
                 else Text("—", style="dim")
             )
         row_cells.append(share_cell)
+        if durations is not None:
+            row_cells.append(Text(durations.get(name, "—"), style="dim"))
         if not show_rates:
             row_cells.append(Text(str(u.turns), style="dim"))
         row_cells.extend(

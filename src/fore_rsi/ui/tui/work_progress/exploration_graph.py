@@ -32,7 +32,10 @@ from fore_rsi.reporting import (
     improvement_percent,
 )
 from fore_rsi.workflow_runtimes.experiment_report import ExperimentMetricResult
-from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem
+from fore_rsi.workflow_runtimes.exploration_pool import (
+    ExplorationItem,
+    format_compact_duration,
+)
 
 from .i18n import (
     ACTIVE_STATUSES,
@@ -365,6 +368,7 @@ class ExplorationGraph(ScrollView):
                 item,
                 None if self.app.inactive_exploration_label(status, item) else status,
                 reused_label=self.app.tr("Reused"),
+                active_seconds=self.app.usage_summary.active_seconds if live else None,
             )
             lineage_tag, lineage_style = self.lineage_badge(
                 key, item, status_label=status_label, glyph=glyph
@@ -1253,35 +1257,20 @@ def count_default_body_rows(item: ExplorationItem | None) -> int:
     return 1
 
 
-def format_compact_duration(seconds: int) -> str:
-    """Format duration seconds compactly (`42s`, `7m20s`, `23m`, `1h12m`) for card headers."""
-    total = max(0, int(seconds))
-    if total < 60:
-        return f"{total}s"
-    if total < 600:
-        mins, secs = divmod(total, 60)
-        return f"{mins}m{secs:02d}s" if secs else f"{mins}m"
-    if total < 3600:
-        return f"{round(total / 60)}m"
-    hours, rem = divmod(round(total / 60), 60)
-    return f"{hours}h{rem:02d}m" if rem else f"{hours}h"
-
-
 def format_status_with_duration(
     status_label: str,
     item: ExplorationItem | None,
     status: DisplayStatus | None,
     *,
     reused_label: str = "",
+    active_seconds: float | None = None,
 ) -> str:
-    """Append node experiment duration (`· 23m`) or reference-reuse marker onto `status_label`."""
+    """Append total node duration (`· 23m`) or reference-reuse marker onto `status_label`."""
     if item is None:
         return status_label
-    completed = sum(s for s in item.prior_stage_durations if s > 0) + (
-        item.experiment_duration_seconds or 0
-    )
-    if completed > 0:
-        return f"{status_label} · {format_compact_duration(completed)}"
+    node_secs = item.node_duration_seconds(active_seconds)
+    if node_secs is not None and node_secs > 0:
+        return f"{status_label} · {format_compact_duration(node_secs)}"
     if status == "experimenting" and item.estimated_seconds:
         return f"{status_label} · ~{format_compact_duration(item.estimated_seconds)}"
     if item.reused_from and reused_label:

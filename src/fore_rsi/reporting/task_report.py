@@ -52,7 +52,11 @@ from . import (
     improvement_percent,
 )
 from .frontier_brief import write_frontier_brief
-from .progress_charts import ChartSessionMeta, render_progress_charts
+from .progress_charts import (
+    ChartSessionMeta,
+    render_alternate_axis_charts,
+    render_progress_charts,
+)
 
 __all__ = ["write_task_report"]
 
@@ -97,7 +101,11 @@ def write_task_report(
     items = pool.list()
     if usage is None:
         usage = collect_session_usage(directory, items=items)
-    baseline_index, groups = group_measurements(items)
+    baseline_index, groups = group_measurements(
+        items,
+        include_stage_history=True,
+        current_elapsed_seconds=usage.active_seconds,
+    )
     groups = comparable_groups(items, groups)
     is_zh = contains_cjk(goal)
     paused = bool(outcome)
@@ -107,6 +115,7 @@ def write_task_report(
         assert exploration_id is not None  # Pool snapshots only expose registered items.
         location = pool.item_directory(exploration_id, item.name).relative_to(directory)
         progress_url = quote((location / PROGRESS_FILENAME).as_posix())
+        node_dur = item.node_duration_seconds(usage.active_seconds)
         explorations.append(
             {
                 "id": exploration_id,
@@ -123,6 +132,12 @@ def write_task_report(
                     is_zh=is_zh,
                     paused=paused and item.status in ACTIVE_EXPLORATION_STATUSES,
                 ),
+                "duration": format_report_node_duration(
+                    item,
+                    node_duration_seconds=node_dur,
+                    is_zh=is_zh,
+                ),
+                "duration_seconds": node_dur,
                 "reused_from": item.reused_from,
                 "branch_stop_reason": item.branch_stop_reason,
                 "cleanup_pending": item.cleanup_pending,
@@ -281,9 +296,21 @@ def render_comparisons(
             baseline,
             meta=chart_meta,
         )
+        alt_charts = render_alternate_axis_charts(
+            staging,
+            stem,
+            f"{title} · {objective}",
+            direction,
+            observations,
+            baseline_index,
+            baseline,
+            meta=chart_meta,
+        )
 
         results = {}
         for row in observations:
+            if row.stage is not None:
+                continue
             measurement = row.measurement
             improvement = (
                 None
@@ -311,6 +338,16 @@ def render_comparisons(
                 "results": results,
                 "milestones_url": (REPORT_ASSETS_DIRECTORY / milestones).as_posix(),
                 "search_url": (REPORT_ASSETS_DIRECTORY / search).as_posix(),
+                "milestones_time_url": (
+                    (REPORT_ASSETS_DIRECTORY / alt_charts[0]).as_posix()
+                    if alt_charts is not None
+                    else None
+                ),
+                "search_step_url": (
+                    (REPORT_ASSETS_DIRECTORY / alt_charts[1]).as_posix()
+                    if alt_charts is not None
+                    else None
+                ),
             }
         )
     return sections
@@ -439,7 +476,12 @@ def build_efficiency_cost_context(
                     f"估算 API 成本：{cost_str}" if is_zh else f"Estimated API cost: {cost_str}"
                 )
 
-    def format_usage_row(label: str, row_usage: TokenUsage) -> dict[str, str]:
+    def format_usage_row(
+        label: str,
+        row_usage: TokenUsage,
+        *,
+        duration_label: str = "—",
+    ) -> dict[str, str]:
         cost_cell = (
             format_usd(row_usage.cost_usd, partial=row_usage.unpriced_tokens > 0)
             if row_usage.has_cost
@@ -447,6 +489,7 @@ def build_efficiency_cost_context(
         )
         return {
             "label": label,
+            "duration": duration_label,
             "turns": str(row_usage.turns),
             "input": format_token_count(row_usage.input_tokens),
             "cache_read": format_token_count(row_usage.cache_read_tokens),
@@ -473,10 +516,21 @@ def build_efficiency_cost_context(
             for entry in explorations
             if entry.get("id") is not None
         }
+        durations_by_id = {
+            str(entry["id"]): str(entry.get("duration") or "—")
+            for entry in explorations
+            if entry.get("id") is not None
+        }
         for node_id, node_usage in usage.by_node.items():
             node_name = names_by_id.get(node_id, "")
             label = f"#{node_id} {node_name}".strip()
-            node_rows.append(format_usage_row(label, node_usage))
+            node_rows.append(
+                format_usage_row(
+                    label,
+                    node_usage,
+                    duration_label=durations_by_id.get(node_id, "—"),
+                )
+            )
         overhead = session_overhead_usage(usage)
         if overhead.total_tokens > 0 or overhead.cost_usd > 0.0:
             node_rows.append(
@@ -496,6 +550,31 @@ def format_report_status(status: str, *, is_zh: bool, paused: bool = False) -> s
     if paused:
         return f"{label}（已暂停）" if is_zh else f"{label} (paused)"
     return label
+
+
+def format_report_node_duration(
+    item: ExplorationItem,
+    *,
+    node_duration_seconds: int | None,
+    is_zh: bool,
+) -> str:
+    """Format total node duration (with benchmark share when distinct) for `report.md` tables."""
+    exp_secs = item.total_experiment_seconds()
+    if node_duration_seconds is not None and node_duration_seconds > 0:
+        total_lbl = format_seconds(node_duration_seconds)
+        if exp_secs > 0 and node_duration_seconds > exp_secs + 5:
+            exp_lbl = format_seconds(exp_secs)
+            return f"{total_lbl}（实验 {exp_lbl}）" if is_zh else f"{total_lbl} (exp {exp_lbl})"
+        return total_lbl
+    if (
+        node_duration_seconds == 0
+        and item.started_at_seconds is not None
+        and not item.reused_from
+    ):
+        return "<1s"
+    if item.reused_from:
+        return "复用" if is_zh else "Reused"
+    return "—"
 
 
 def experiment_outcome(item: ExplorationItem, *, is_zh: bool = False, paused: bool = False) -> str:

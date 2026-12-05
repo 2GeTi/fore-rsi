@@ -119,12 +119,14 @@ class WorkgroupSlot:
     rounds_without_progress: int = 0
     continuing_direction: bool = False
     proposing_direction: bool = False
+    round_started_at: float | None = None
 
     def reset_round_counters(self) -> None:
         """Clear per-node review, abort, and stall-streak counters when a branch finishes or retires."""
         self.finish_review_attempts = 0
         self.consecutive_aborted_rounds = 0
         self.rounds_without_progress = 0
+        self.round_started_at = None
 
     def clear_pause(self) -> None:
         """Clear transient pause error and scheduled retry timestamp."""
@@ -247,6 +249,9 @@ class ExplorationSubflow:
         allow_context_reset: bool = True,
     ) -> ExplorationStepResult:
         """Run direction selection and implementation for one `Workgroup` round."""
+        slot = self.slot(group)
+        if slot.round_started_at is None:
+            slot.round_started_at = self.workflow.task.elapsed_seconds
         self.record_group_stage(
             group,
             "select_direction",
@@ -380,6 +385,8 @@ class ExplorationSubflow:
                         f"Consider this requested direction: {pending_suggestion}"
                     )
                     pending_suggestion = None
+                if slot.round_started_at is None:
+                    slot.round_started_at = self.workflow.task.elapsed_seconds
                 slot.proposing_direction = True
                 try:
                     exploration_item_id = await explorer.propose_direction(

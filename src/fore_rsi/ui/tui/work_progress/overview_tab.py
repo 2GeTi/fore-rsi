@@ -533,6 +533,8 @@ def append_overview_branch_rows(
 
         status_text = app.exploration_status_label(status, item)
         inactive = app.inactive_exploration_label(status, item)
+        live_elapsed = app.usage_summary.active_seconds if app.show_live_progress else None
+        node_secs = item.node_duration_seconds(live_elapsed)
         if status == "experimenting" and item.estimated_seconds and not has_body:
             template = "estimated {duration}" if inactive else "Running · est. {duration}"
             timing = app.tr(template).format(duration=format_seconds(item.estimated_seconds))
@@ -547,6 +549,8 @@ def append_overview_branch_rows(
                 stage=len(item.prior_stage_durations) + 1
             )
         meta_parts.append(status_text)
+        if node_secs is not None and node_secs > 0:
+            meta_parts.append(format_seconds(node_secs))
 
         row.append("   " + " · ".join(meta_parts), style="dim")
         blocks.append(MaxWidthBlock(row, max_width=TABLE_MAX_WIDTH))
