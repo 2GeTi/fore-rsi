@@ -9,6 +9,7 @@ resetting conversations between reviews and consulting `explorations/frontier_br
 diffs, `record.md`, and `artifacts/` on demand.
 """
 
+import asyncio
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
@@ -21,10 +22,14 @@ from forersi.agent_runtimes.tool_mcp import (
 from forersi.config import AgentConfig
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
-from forersi.workflow_runtimes.experiment_report import EXPERIMENT_REPORT_FILENAME
+from forersi.workflow_runtimes.experiment_report import (
+    EXPERIMENT_REPORT_FILENAME,
+    EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+)
 from forersi.workflow_runtimes.exploration_pool import query_explorations
 from forersi.workflow_runtimes.workgroup import Workgroup
 
+from ...workspaces import read_bounded_markdown, summarize_workspace_diff
 from .tools import (
     ExplorationCheck,
     FinishCheck,
@@ -143,18 +148,22 @@ class CheckerAgent(BaseAgent):
             "target_metrics",
         }
         batch_entries: list[dict[str, object]] = []
+        per_record_budget = max(2_000, 8_000 // len(batch_ids))
         for item_id in batch_ids:
             item = exploration_pool.get(item_id)
+            record_path = exploration_pool.exploration_record_path(item_id, name=item.name)
             batch_entries.append({
                 "exploration_id": item_id,
                 "name": item.name,
                 "exploration_item": item.model_dump_json(include=include_fields, exclude_none=True),
-                "exploration_record_path": exploration_pool.exploration_record_path(
-                    item_id, name=item.name
-                ),
+                "exploration_record_path": record_path,
+                "record_excerpt": read_bounded_markdown(record_path, max_chars=per_record_budget),
             })
 
         primary = batch_entries[0]
+        frontier_brief_excerpt = read_bounded_markdown(
+            self.workflow.frontier_brief_path, max_chars=6_000
+        )
         active_items = [
             entry
             for entry in exploration_pool.active_items_summary()
@@ -169,6 +178,8 @@ class CheckerAgent(BaseAgent):
                 {
                     "exploration_item": primary["exploration_item"],
                     "exploration_record_path": primary["exploration_record_path"],
+                    "record_excerpt": primary["record_excerpt"],
+                    "frontier_brief_excerpt": frontier_brief_excerpt,
                     "batch_items": batch_entries if len(batch_entries) > 1 else [],
                     "batch_item_ids": list(batch_ids),
                     "active_items": active_items,
@@ -412,17 +423,35 @@ class CheckerAgent(BaseAgent):
         prior_retries = len(tuple(item_dir.glob("experiment_report.attempt-*.json")))
         in_node_rounds = len(exploration_item.prior_stage_durations) + prior_retries
         name = tool.__name__
+        record_path = exploration_pool.exploration_record_path(
+            exploration_item_id, name=exploration_item.name,
+        )
         report_path = item_dir / EXPERIMENT_REPORT_FILENAME
+        report_md_path = item_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME
+        workspace_diff_excerpt = (
+            await asyncio.to_thread(
+                summarize_workspace_diff, exploration_item.code_workspace_path
+            )
+            if step == "check_exploration" and exploration_item_id != "0"
+            else None
+        )
+        experiment_report_excerpt = (
+            read_bounded_markdown(report_md_path, max_chars=6_000)
+            if step in ("check_progress", "check_finish")
+            else None
+        )
         context.update(
             exploration_item=exploration_item.model_dump_json(include={
                 "exploration_id", "name", "description", "parent_exploration_ids", "code_workspace_path",
-                "experiment_spec", "experiment_commands", "estimated_seconds", "prior_stage_durations",
-                "experiment_duration_seconds", "required_units", "target_metrics",
+                "reused_from", "experiment_spec", "experiment_commands", "estimated_seconds",
+                "prior_stage_durations", "prior_stage_evaluations", "experiment_duration_seconds",
+                "required_units", "target_metrics", "experiment_summary", "measurements",
             }, exclude_none=True),
-            exploration_record_path=exploration_pool.exploration_record_path(
-                exploration_item_id, name=exploration_item.name,
-            ),
+            exploration_record_path=record_path,
             experiment_report_path=report_path if report_path.is_file() else None,
+            record_excerpt=read_bounded_markdown(record_path, max_chars=8_000),
+            workspace_diff_excerpt=workspace_diff_excerpt,
+            experiment_report_excerpt=experiment_report_excerpt,
             prior_retries=prior_retries,
             in_node_rounds=in_node_rounds,
             node_spend=self.workflow.node_spend_telemetry(exploration_item_id),

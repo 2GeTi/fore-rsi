@@ -18,6 +18,8 @@ from forersi.workflow_runtimes.trajectory_digest import inspect_session_trajecto
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
     from forersi.workflow_runtimes.task import TaskRevision
     from forersi.workflow_runtimes.workgroup import Workgroup
@@ -119,6 +121,7 @@ class MetaArchitectAgent(BaseAgent):
         stage: MetaRevisionStage,
         task_revision: "TaskRevision",
         digest_json: str,
+        digest_path: "Path | None" = None,
         checker_feedback: str | None = None,
     ) -> WorkflowEvolutionSubmission | None:
         """Evolve `v2` (`probe`) or `v3` (`co_evolve`) using live session trajectory forensics."""
@@ -132,6 +135,7 @@ class MetaArchitectAgent(BaseAgent):
                 "target_revision": min(manifest.max_revisions, manifest.revision + 1),
                 "task_file_path": task_revision.revision_file_path.resolve(),
                 "digest_json": digest_json,
+                "digest_path": digest_path,
                 "checker_feedback": checker_feedback,
             },
         )
@@ -183,6 +187,7 @@ class MetaCheckerAgent(BaseAgent):
         task_revision: "TaskRevision",
         submission: WorkflowEvolutionSubmission,
         digest_json: str,
+        digest_path: "Path | None" = None,
     ) -> tuple[bool, str] | None:
         """Review `submission` and return `(approved, feedback)` once `submit_meta_check` succeeds."""
         self.latest_decision = None
@@ -195,6 +200,7 @@ class MetaCheckerAgent(BaseAgent):
                 "task_file_path": task_revision.revision_file_path.resolve(),
                 "submission": submission,
                 "digest_json": digest_json,
+                "digest_path": digest_path,
             },
         )
         expected = ExpectedToolCalls(

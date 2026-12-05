@@ -324,8 +324,7 @@ class CodexAgentRuntime(AgentRuntime):
     async def reset_conversation(self) -> bool:
         """Archive the active Codex thread and reset so the next turn starts a fresh thread."""
         async with self.lifecycle, self.message_lock:
-            if not self.dormant:
-                await self.suspend_to_dormant_pane()
+            await self.prepare_for_conversation_reset()
             archived = archive_member_thread(
                 self.workflow_directory, self.get_agent_file_path(".id")
             )

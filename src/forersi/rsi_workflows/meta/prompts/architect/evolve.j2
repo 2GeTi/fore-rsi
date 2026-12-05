@@ -10,7 +10,9 @@ Refine the files under `{{ meta_package_dir }}` to resolve every issue, then cal
 Run online workflow evolution `v{{ target_revision }}` (`stage="{{ stage }}"`, revision `{{ target_revision }}/{{ max_meta_revisions }}`) while Layer 1 is live.
 
 ### Live Session Forensics Digest
-
+{% if digest_path is defined and digest_path %}
+Full forensics digest file (read on demand for full member/subagent lists and reference breakdowns): `{{ digest_path }}`
+{% endif %}
 ```json
 {{ digest_json }}
 ```

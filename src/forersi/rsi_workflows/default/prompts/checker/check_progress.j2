@@ -9,8 +9,18 @@ Check whether finalizing this node now is justified (`approved`) and whether it 
 Completed experiment rounds on this node: `{{ in_node_rounds | default(0) }}`{% if node_spend is defined and node_spend %} | Node usage: {{ node_spend | tojson }}{% endif %}{% if pace_telemetry is defined and pace_telemetry %} | Session resource telemetry: {{ pace_telemetry | tojson }}{% endif %}
 
 Requested publication: `publish={{ publish | tojson }}`.
+{% if record_excerpt is defined and record_excerpt %}
 
-Verify the source diff, evaluation setup, and artifacts from `{{ exploration_record_path }}`{% if experiment_report_path is defined and experiment_report_path %}, `{{ experiment_report_path }}`,{% endif %} and `progress.md` against `{{ shared_directory }}` and prior work{% if knowledge_base.active_session_index_path("knowledge") %} (`{{ knowledge_base.active_session_index_path("knowledge") }}`){% endif %}:
+Working record (`{{ exploration_record_path }}`):
+{{ record_excerpt }}
+{% endif %}
+{% if experiment_report_excerpt is defined and experiment_report_excerpt %}
+
+Latest experiment report (`experiment_report.md`):
+{{ experiment_report_excerpt }}
+{% endif %}
+
+Verify the source diff, evaluation setup, and artifacts using any inline snapshots above (reading `{{ exploration_record_path }}`{% if experiment_report_path is defined and experiment_report_path %}, `{{ experiment_report_path }}`,{% endif %} `progress.md`, `{{ shared_directory }}`, prior work{% if knowledge_base.active_session_index_path("knowledge") %}, or `{{ knowledge_base.active_session_index_path("knowledge") }}`{% endif %} on demand only when truncated or cross-checking specifics):
 - Block premature exits and false "saturation" claims (`approved=false`, `made_progress=false`):
   - Baseline `#0`: if `#0` failed or OOMed under default flags while valid CLI/runtime flags on the unedited source can run it, require `retry_experiment` on `#0`.
   - Candidate nodes: if the Explorer abandons a sound mechanism over a fixable bug, untriggered path, or diagnosable secondary bottleneck—or labels an incomplete prototype as direction saturation—require in-place iteration (`retry_experiment` / `advance_experiment`) or accurate attribution.

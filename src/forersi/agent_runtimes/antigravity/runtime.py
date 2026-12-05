@@ -531,8 +531,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Archive the active `.id` into `.history-ids` so the next turn opens a clean session."""
         async with self.lifecycle, self.message_lock:
             current_id = self.native_session_id()
-            if not self.dormant:
-                await self.suspend_to_dormant_pane()
+            await self.prepare_for_conversation_reset()
             archived = False
             if current_id is not None:
                 history_file = self.get_agent_file_path(".history-ids")
@@ -1451,7 +1450,9 @@ class AntigravityAgentRuntime(AgentRuntime):
             mcp_path.unlink(missing_ok=True)
 
         effective_prompt = self.effective_system_prompt(system_prompt)
-        rule_path = agents_root / "rules" / "forersi-role.md"
+        rules_dir = agents_root / "rules"
+        (rules_dir / "fore-rsi-role.md").unlink(missing_ok=True)
+        rule_path = rules_dir / "forersi-role.md"
         if effective_prompt:
             write_private_text(
                 rule_path,

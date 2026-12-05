@@ -114,9 +114,9 @@ forersi --session sglang-meta \
   --task tasks/inference-optimization/sglang-throughput_zh.md
 ```
 
-- 高样本效率三轮共演化（`MetaEvolutionSubflow`）：针对第一层实验高耗时特点，`meta` 工作组内的 `MetaArchitect` 与 `MetaChecker` 将工作流改版严格控制在最多 3 次以内（在 `explorer_quota_cap = 2` 轻量探测下与 `#0` 基线预热并发生成初始版 `v1` -> 首波探测后基于真实轨迹完成主跃迁改版 `v2` 并放开全量并发 -> 中后期至多一次精调 `v3` 或提前判定 `converged=True`），实时持久化 `active_stage` 阶段状态并在轮次间隙将 `meta` 工作组静默挂起。
-- 结构化轨迹取证（`build_trajectory_digest` 与 `inspect_session_trajectories`）：`MetaArchitect` 与 `MetaChecker` 先读取 O(1) 会话轨迹摘要——角色/成员 Token 与美元开销、`compute_occupancy_ratio` 算力占用比、`multi_stage_screened_items` 快筛比例、Checker 驳回原因、退役/失败节点、`runtime/workflow.log` 工具拒单与步骤重试以及 `--reference` 历史会话摘要——再按需通过 `mode="transcript"` 检索特定成员或子代理对话片段。
-- 代码空间严格隔离（`MetaWorkflowStore`）：演进生成的 `workflow.py`（含 `evolved_prompt_context()`）、`prompts/` 模板覆盖层、`knowledge_base/` 与 `revisions/v1..v3/` 快照经整包校验（`validate_package`）后从 `<session>/meta_workflow/<slug>/` 热挂载至当前会话，可在 `Work progress -> 工作流演进` 标签页实时查阅，并在结束后直接通过 `--workflow <session>/meta_workflow` 独立运行；已安装的 ForeRSI `base` 源码全程保持只读不改，针对 `base` 运行时的改进建议通过 `propose_base_patch` 输出为 `<session>/meta_workflow/base_patches/` 下的标准 unified diff 补丁供人类审阅采纳。
+- 高样本效率在线共演化（`MetaEvolutionSubflow`）：针对第一层实验高耗时特点，`meta` 工作组内的 `MetaArchitect` 与 `MetaChecker` 将工作流改版严格控制在最多 3 次以内（通用 `meta_default` 或附带 `--reference` 的会话在 `explorer_quota_cap = 2` 轻量探测下并发生成初始版 `v1`，而自带领域提示词与知识库的专用工作流如 `meta_inference` 在无历史参考时直接进入 `explorer_quota_cap = 2` 探测并跳过零证据冷启动改版 -> 首波探测后基于真实轨迹完成主跃迁改版并放开全量并发 -> 中后期至多一次精调或提前判定 `converged=True`），实时持久化 `active_stage` 阶段状态并在轮次间隙将 `meta` 工作组静默挂起。
+- 结构化轨迹取证（`build_trajectory_digest` 与 `inspect_session_trajectories`）：`MetaArchitect` 与 `MetaChecker` 先读取精简头条指标与按需落盘的 `<session>/meta_workflow/latest_digest.json`——角色/成员 Token 与美元开销、`compute_occupancy_ratio` 算力占用比、`multi_stage_screened_items` 快筛比例、Checker 驳回原因、退役/失败节点、`runtime/workflow.log` 工具拒单与步骤重试以及 `--reference` 历史会话摘要——再按需通过 `mode="transcript"` 检索特定成员或子代理对话片段。
+- 代码空间严格隔离（`MetaWorkflowStore`）：演进生成的 `workflow.py`（含 `evolved_prompt_context()`）、`prompts/` 模板覆盖层、`knowledge_base/` 与只读 `revisions/v1..v3/` 快照须经 `MetaChecker` 显式审批与整包校验（`validate_package`）后从已提交快照热挂载至第一层（未获批的工作树改动会自动回滚），可在 `Work progress -> 工作流演进` 标签页实时查阅，并在结束后直接通过 `--workflow <session>/meta_workflow` 独立运行；已安装的 ForeRSI `base` 源码全程保持只读不改，针对 `base` 运行时的改进建议通过 `propose_base_patch` 输出为 `<session>/meta_workflow/base_patches/` 下的标准 unified diff 补丁供人类审阅采纳。
 
 ## 构建自定义工作流
 

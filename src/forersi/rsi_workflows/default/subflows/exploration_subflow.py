@@ -485,7 +485,9 @@ class ExplorationSubflow:
                 if not await self.ensure_group_members(group):
                     return "task_stopped"
                 if slot.direction_feedback is None:
-                    await group.member(ExplorerAgent).reset_conversation_if_bloated()
+                    # Start every independent round from clean zero context: settled nodes already
+                    # persist durable state in `frontier_brief.md`, `shared/`, `record.md`, and KB.
+                    await group.member(ExplorerAgent).reset_conversation()
                 selected = await self.select_direction(group, slot.current_round_spec())
             if isinstance(selected, (NewExplorationRound, NoViableDirectionFound)):
                 await self.reclaim_workspaces_if_needed()
@@ -1040,7 +1042,7 @@ class ExplorationSubflow:
                     self.baseline_attempts += 1
                 if action == "advance_experiment":
                     pool.advance_experiment_stage(exploration_item_id)
-                    await explorer.reset_conversation_if_bloated(max_prompt_tokens=120_000)
+                    await explorer.reset_conversation_if_bloated()
                 return InNodeContinuation(
                     feedback=None if action == "advance_experiment" else conclusion
                 )

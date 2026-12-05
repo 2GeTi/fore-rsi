@@ -2942,7 +2942,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                     f"Expected one-shot multiplex onto `gpu0` after `accept_additional=True`, got entry={team.entries.get(mux_item_id)}, capacity={team.member_capacity}"
                 )
 
-            # Drain all active background runs on `exp1`, then verify `95k` rotates at the `90k` wave boundary.
+            # Drain all active background runs on `exp1`, then verify `50k` rotates at the `45k` drained-wave boundary.
             team.entries.pop("hold-3", None)
             for active_id in (bg_base_id, free_follow_id, pipeline_rot_id, mux_item_id):
                 team.finish_measurement(
@@ -2955,7 +2955,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                         estimated_seconds=60,
                     ),
                 )
-            append_exp1_prompt_tokens(95_000)
+            append_exp1_prompt_tokens(50_000)
             team.queue_exploration_item_for_experiment(drained_wave_id)
             async with asyncio.TaskGroup() as tg:
                 team.dispatch_to_idle_experimenters(tg)
@@ -3804,12 +3804,16 @@ async def run_meta_workflow_checks(
     if not (meta_wf.meta_store.directory / patch_rec.patch_file).is_file():
         raise AssertionError("Expected `.patch` file under `meta_workflow/base_patches/`.")
 
-    # Hot-mount onto live `meta_wf` (`apply_evolved_revision`) AND load standalone via `<file.py>:ClassName`.
+    # Hot-mount onto live `meta_wf` (`apply_evolved_revision`), verify immutable snapshot isolation + rollback,
+    # verify specialized `meta_inference` cold-bootstrap skip, and load standalone via `<file.py>:ClassName`.
     await meta_wf.apply_evolved_revision(manifest, sample_sub)
     if list(meta_wf.exploration.requested_directions) != ["Fuse norm + projection"]:
         raise AssertionError(
             f"Expected `apply_evolved_revision` to enqueue `suggested_directions`, got {list(meta_wf.exploration.requested_directions)}"
         )
+    # Unapproved working-tree edits inside `<slug>/prompts/` must NOT leak onto live Layer-1 renders,
+    # and `restore_working_package()` must roll `<slug>/` back to `revisions/v3/` cleanly.
+    bad_tpl.write_text("{% if broken_unapproved_working_edit %}", encoding="utf-8")
     live_rendered = meta_wf.render_role_prompt(
         "explorer/system.j2",
         {
@@ -3818,7 +3822,42 @@ async def run_meta_workflow_checks(
         },
     )
     if "FAST_SCREEN_GATE_ACTIVE" not in live_rendered:
-        raise AssertionError("Hot-mounted `meta_wf` did not apply overlay `.j2` + `evolved_prompt_context`.")
+        raise AssertionError("Hot-mounted `meta_wf` did not isolate Layer 1 onto `revisions/v3/` snapshot.")
+    meta_wf.meta_store.restore_working_package(manifest)
+    if "broken_unapproved_working_edit" in bad_tpl.read_text(encoding="utf-8"):
+        raise AssertionError("Expected `restore_working_package` to roll back unapproved `<slug>/` edits.")
+
+    from forersi.rsi_workflows.default.workspaces import (
+        read_bounded_markdown,
+        summarize_workspace_diff,
+    )
+
+    long_md = scratch / "bounded-check.md"
+    long_md.write_text("HEADER_ANCHOR\n" + ("x" * 2000) + "\nTAIL_ANCHOR\n", encoding="utf-8")
+    excerpt = read_bounded_markdown(long_md, max_chars=600)
+    if (
+        excerpt is None
+        or "HEADER_ANCHOR" not in excerpt
+        or "TAIL_ANCHOR" not in excerpt
+        or "truncated" not in excerpt
+    ):
+        raise AssertionError(f"Unexpected `read_bounded_markdown` truncation output: {excerpt!r}")
+    git_ws = scratch / "diff-check-ws"
+
+    def prepare_and_summarize_git_ws() -> str | None:
+        git_ws.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q"], cwd=git_ws, check=True)
+        subprocess.run(["git", "config", "user.email", "e2e@example.com"], cwd=git_ws, check=True)
+        subprocess.run(["git", "config", "user.name", "E2E"], cwd=git_ws, check=True)
+        (git_ws / "kernel.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "kernel.py"], cwd=git_ws, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=git_ws, check=True)
+        (git_ws / "kernel.py").write_text("def run():\n    return 2\n", encoding="utf-8")
+        return summarize_workspace_diff(git_ws)
+
+    diff_summary = await asyncio.to_thread(prepare_and_summarize_git_ws)
+    if diff_summary is None or "+    return 2" not in diff_summary or "git status --short" not in diff_summary:
+        raise AssertionError(f"Expected `summarize_workspace_diff` to capture status and diff, got: {diff_summary!r}")
     if not any(
         entry.slug == "fast-screen-gate"
         for entry in meta_wf.knowledge_base.list_builtin("meta-knowledge")
@@ -4023,9 +4062,30 @@ async def run_meta_workflow_checks(
     if (
         meta_inf.explorer_quota_cap != 2
         or inf_manifest is None
-        or inf_manifest.active_stage != "bootstrapping"
+        or inf_manifest.active_stage != "probing"
+        or meta_inf.meta_subflow is None
+        or meta_inf.meta_subflow.needs_cold_bootstrap(inf_manifest)
     ):
-        raise AssertionError(f"Expected non-blocking `extra_subflow_workers` to prime probe cap & stage: {inf_manifest}")
+        raise AssertionError(
+            f"Expected cold `meta_inference` `extra_subflow_workers` to skip zero-evidence bootstrap into `probing` (`cap=2`): {inf_manifest}"
+        )
+
+    cold_def = forersi.MetaDefaultWorkflow(
+        WorkflowConfig(workflow_name="meta_default"),
+        scratch / "meta-def-cold-session",
+        cache_directory=scratch / "cache",
+    )
+    for coro in cold_def.extra_subflow_workers("", rev1):
+        coro.close()
+    cold_def_manifest = cold_def.meta_store.read_manifest()
+    if (
+        cold_def.explorer_quota_cap != 2
+        or cold_def_manifest is None
+        or cold_def_manifest.active_stage != "bootstrapping"
+    ):
+        raise AssertionError(
+            f"Expected cold `meta_default` `extra_subflow_workers` to prime `bootstrapping` (`cap=2`): {cold_def_manifest}"
+        )
 
     # Verify `wait_for_probe_evidence` ignores `--reference` (`reused_from`) and pre-`v1` items until a post-`v1` candidate settles.
     assert meta_inf.meta_subflow is not None
