@@ -13,6 +13,16 @@ from pathlib import Path
 from fore_rsi.sessions.manager import open_session_index
 from fore_rsi.utils.paths import write_private_text
 
+__all__ = [
+    "CodexThread",
+    "archive_member_thread",
+    "member_record_files",
+    "member_subagent_files",
+    "member_thread_id",
+    "open_thread_index",
+    "register_subagent_thread",
+]
+
 
 @dataclass(frozen=True)
 class CodexThread:
@@ -119,8 +129,34 @@ def archive_member_thread(workflow: Path, record: Path) -> bool:
     return True
 
 
+def register_subagent_thread(
+    workflow: Path,
+    record: Path,
+    subagent_thread_id: str,
+    parent: CodexThread,
+) -> None:
+    """Record a native child subagent `thread_id` under `(workflow, record.name)` for usage and cleanup."""
+    clean_id = subagent_thread_id.strip()
+    if not clean_id or clean_id == parent.id:
+        return
+    with open_thread_index() as index:
+        index.execute(
+            "INSERT OR IGNORE INTO codex_subagent_threads "
+            "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                str(workflow),
+                record.name,
+                clean_id,
+                str(parent.home),
+                str(parent.sqlite_home),
+                parent.log_dir,
+            ),
+        )
+
+
 def member_record_files(workflow: Path, record: Path) -> tuple[Path, ...]:
-    """Return all historical and active rollout files for `(workflow, record)`."""
+    """Return all historical and active rollout files owned directly by `(workflow, record)`."""
     with open_thread_index() as index:
         history_rows = index.execute(
             "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_thread_history "
@@ -164,6 +200,29 @@ def member_record_files(workflow: Path, record: Path) -> tuple[Path, ...]:
     return tuple(files)
 
 
+def member_subagent_files(workflow: Path, record: Path) -> tuple[Path, ...]:
+    """Return native child subagent rollout files recorded under `(workflow, record.name)`."""
+    with open_thread_index() as index:
+        subagent_rows = index.execute(
+            "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_subagent_threads "
+            "WHERE workflow = ? AND member = ? ORDER BY rowid ASC",
+            (str(workflow), record.name),
+        ).fetchall()
+    files: list[Path] = []
+    for thread_id, codex_home, sqlite_home, log_dir in subagent_rows:
+        home = Path(codex_home)
+        for path in CodexThread(
+            id=thread_id,
+            rollout=home / "sessions" / f"rollout-{thread_id}.jsonl",
+            home=home,
+            sqlite_home=Path(sqlite_home),
+            log_dir=log_dir,
+        ).record_files():
+            if path not in files:
+                files.append(path)
+    return tuple(files)
+
+
 @contextmanager
 def open_thread_index() -> Iterator[sqlite3.Connection]:
     """Open a SQLite transaction on `codex_threads` inside the user's ForeRSI session index.
@@ -181,6 +240,11 @@ def open_thread_index() -> Iterator[sqlite3.Connection]:
         )
         index.execute(
             "CREATE TABLE IF NOT EXISTS codex_thread_history ("
+            "workflow TEXT NOT NULL, member TEXT NOT NULL, thread_id TEXT UNIQUE NOT NULL, "
+            "codex_home TEXT NOT NULL, sqlite_home TEXT NOT NULL, log_dir TEXT)"
+        )
+        index.execute(
+            "CREATE TABLE IF NOT EXISTS codex_subagent_threads ("
             "workflow TEXT NOT NULL, member TEXT NOT NULL, thread_id TEXT UNIQUE NOT NULL, "
             "codex_home TEXT NOT NULL, sqlite_home TEXT NOT NULL, log_dir TEXT)"
         )

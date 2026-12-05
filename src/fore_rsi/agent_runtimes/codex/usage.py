@@ -94,10 +94,20 @@ def collect_single_codex_member(
     """Scan all archived and active rollout files for one Codex member."""
     if not codex_dir.is_dir():
         return None
-    from fore_rsi.agent_runtimes.codex.threads import member_record_files
+    from fore_rsi.agent_runtimes.codex.threads import (
+        member_record_files,
+        member_subagent_files,
+    )
 
     entry = codex_dir / f"{member_stem}.id"
-    rollouts = [p for p in member_record_files(session_dir, entry) if p.suffix == ".jsonl"]
+    parent_list = [p for p in member_record_files(session_dir, entry) if p.suffix == ".jsonl"]
+    parent_rollouts = set(parent_list)
+    subagent_list = [
+        p
+        for p in member_subagent_files(session_dir, entry)
+        if p.suffix == ".jsonl" and p not in parent_rollouts
+    ]
+    rollouts = [*parent_list, *subagent_list]
     if not rollouts:
         return None
     resolved_seeds = (
@@ -121,11 +131,14 @@ def collect_single_codex_member(
         return cached_member
 
     acc = MemberAccumulator(workgroup, agent, role, "codex")
-    current_model: str | None = None
-    seen_events: set[tuple[str, int]] = set()
+    parent_model: str | None = None
+    parent_seen_events: set[tuple[str, int]] = set()
     for rollout in rollouts:
-        # Reset cumulative baseline per rollout file so rotated threads (`reset_conversation`) sum cleanly,
+        # Reset cumulative baseline per rollout file so rotated and subagent threads sum cleanly,
         # while `seen_events` advances `prev_counts` across revert rollouts sharing earlier events.
+        is_parent = rollout in parent_rollouts
+        seen_events = parent_seen_events if is_parent else set()
+        current_model = parent_model
         prev_counts = (0, 0, 0, 0, 0)
         for record in iter_jsonl_dicts(rollout, slim_codex_record):
             rec_type, payload = record.get("type"), record.get("payload")
@@ -136,9 +149,13 @@ def collect_single_codex_member(
                 prov = base_inst.get("provenance") if isinstance(base_inst, dict) else None
                 if isinstance(prov, dict) and isinstance(prov.get("model"), str):
                     current_model = prov["model"]
+                    if is_parent:
+                        parent_model = current_model
             elif rec_type == "turn_context":
                 if isinstance(payload.get("model"), str) and payload["model"]:
                     current_model = payload["model"]
+                    if is_parent:
+                        parent_model = current_model
             elif rec_type == "event_msg" and payload.get("type") == "token_count":
                 info = payload.get("info")
                 if not isinstance(info, dict) or not isinstance(
@@ -267,13 +284,14 @@ def collect_codex_seed_events(session_dir: Path, codex_dir: Path) -> frozenset[t
 
 
 def discover_codex_history_members(session_dir: Path) -> tuple[str, ...]:
-    """Return `member-*.id` names recorded in `codex_thread_history` for `session_dir` if present."""
+    """Return `member-*.id` names recorded in Codex history/subagent tables for `session_dir`."""
     from fore_rsi.agent_runtimes.codex.threads import open_thread_index
 
     with suppress(OSError, sqlite3.Error), open_thread_index() as index:
         rows = index.execute(
-            "SELECT DISTINCT member FROM codex_thread_history WHERE workflow = ?",
-            (str(session_dir),),
+            "SELECT DISTINCT member FROM codex_thread_history WHERE workflow = ? "
+            "UNION SELECT DISTINCT member FROM codex_subagent_threads WHERE workflow = ?",
+            (str(session_dir), str(session_dir)),
         ).fetchall()
         return tuple(str(row[0]) for row in rows if row and isinstance(row[0], str))
     return ()

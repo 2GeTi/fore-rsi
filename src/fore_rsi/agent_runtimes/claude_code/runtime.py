@@ -1110,13 +1110,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         cwd: Path,
         model: str | None = None,
         effort: ReasoningEffort | None = None,
-        read_only: bool = False,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     ) -> EphemeralSubagentResult:
         """Execute `claude -p --output-format json --no-session-persistence`."""
         disallowed = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion", "Task", "Agent"]
-        if read_only:
-            disallowed.extend(["Edit", "Write", "NotebookEdit", "Bash"])
         cmd = [
             str(executable),
             "-p",

@@ -844,11 +844,58 @@ async def verify_dormant_pane_and_persistent_ipc(
                 "asyncio.run(main())\n",
                 encoding="utf-8",
             )
+            agy_hl_cid = "00000000-0000-0000-0000-000000000777"
+            agy_hl_log = headless_bin / "agy_hl_calls.jsonl"
+            agy_hl_py = headless_bin / "agy_hl.py"
+            agy_hl_py.write_text(
+                "import json, os, subprocess, sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['models']:\n"
+                "    print('gemini-4-hydrogen-low\\tGemini 4 Hydrogen (Low)')\n"
+                "    raise SystemExit(0)\n"
+                "prompt = ''\n"
+                "conv_arg = None\n"
+                "for arg in args:\n"
+                "    if arg.startswith('--print='):\n"
+                "        prompt = arg.split('=', 1)[1]\n"
+                "    elif arg.startswith('--conversation='):\n"
+                "        conv_arg = arg.split('=', 1)[1]\n"
+                "if '--output-format' not in args or args[args.index('--output-format') + 1] != 'stream-json':\n"
+                "    raise SystemExit(2)\n"
+                f"cid = conv_arg or {agy_hl_cid!r}\n"
+                f"with Path({str(agy_hl_log)!r}).open('a', encoding='utf-8') as lf:\n"
+                "    lf.write(json.dumps({'conv_arg': conv_arg, 'prompt': prompt}) + '\\n')\n"
+                "add_dirs = [args[i + 1] for i, a in enumerate(args[:-1]) if a == '--add-dir']\n"
+                "ws_dir = Path(add_dirs[-1])\n"
+                "hooks = json.loads((ws_dir / '.agents' / 'hooks.json').read_text(encoding='utf-8'))['fore-rsi']\n"
+                "hook_cmd = hooks['PreInvocation'][0]['command']\n"
+                "shell_argv = ['cmd', '/c', hook_cmd] if os.name == 'nt' else ['sh', '-c', hook_cmd]\n"
+                "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreInvocation', 'conversationId': cid}), text=True, capture_output=True, check=True)\n"
+                "deny_ask = json.loads(subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreToolUse', 'conversationId': cid, 'toolCall': {'name': 'ask_permission'}}), text=True, capture_output=True, check=True).stdout)\n"
+                "if deny_ask.get('decision') != 'deny':\n"
+                "    raise SystemExit(3)\n"
+                "store = Path.home() / '.gemini' / 'antigravity-cli'\n"
+                "(store / 'conversations').mkdir(parents=True, exist_ok=True)\n"
+                "(store / 'conversations' / f'{cid}.db').write_bytes(b'headless-agy')\n"
+                "tp = store / 'brain' / cid / '.system_generated' / 'logs' / 'transcript.jsonl'\n"
+                "tp.parent.mkdir(parents=True, exist_ok=True)\n"
+                "with tp.open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps({'type': 'USER_INPUT', 'content': f'<USER_REQUEST>{prompt}</USER_REQUEST>'}) + '\\n')\n"
+                "    fh.write(json.dumps({'type': 'PLANNER_RESPONSE', 'step_index': 1, 'created_at': f't-{prompt}', 'model': 'gemini-4-hydrogen-low', 'input_tokens': 60, 'output_tokens': 15, 'content': f'Agy headless: {prompt}'}) + '\\n')\n"
+                "print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'model': 'gemini-4-hydrogen-low'}}), flush=True)\n"
+                "print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 1, 'state': 'DONE', 'step_type': 'agent_response'}}), flush=True)\n"
+                "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'Stop', 'conversationId': cid, 'terminationReason': 'NO_TOOL_CALL', 'fullyIdle': True}), text=True, capture_output=True, check=True)\n"
+                "print(json.dumps({'event': 'result', 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'response': f'Agy headless: {prompt}'}}), flush=True)\n",
+                encoding="utf-8",
+            )
             if os.name == "nt":
                 claude_hl_exe = headless_bin / "claude.cmd"
                 claude_hl_exe.write_text(f'@"{sys.executable}" "{claude_hl_py}" %*\r\n', encoding="utf-8")
                 pi_hl_exe = headless_bin / "pi.cmd"
                 pi_hl_exe.write_text(f'@"{sys.executable}" "{pi_hl_py}" %*\r\n', encoding="utf-8")
+                agy_hl_exe = headless_bin / "agy.cmd"
+                agy_hl_exe.write_text(f'@"{sys.executable}" "{agy_hl_py}" %*\r\n', encoding="utf-8")
             else:
                 claude_hl_exe = headless_bin / "claude"
                 claude_hl_exe.write_text(f"#!{sys.executable}\n" + claude_hl_py.read_text(encoding="utf-8"), encoding="utf-8")
@@ -856,6 +903,13 @@ async def verify_dormant_pane_and_persistent_ipc(
                 pi_hl_exe = headless_bin / "pi"
                 pi_hl_exe.write_text(f"#!{sys.executable}\n" + pi_hl_py.read_text(encoding="utf-8"), encoding="utf-8")
                 pi_hl_exe.chmod(0o755)
+                agy_hl_exe = headless_bin / "agy"
+                agy_hl_exe.write_text(f"#!{sys.executable}\n" + agy_hl_py.read_text(encoding="utf-8"), encoding="utf-8")
+                agy_hl_exe.chmod(0o755)
+
+            from fore_rsi.agent_runtimes.antigravity.runtime import (
+                AntigravityAgentRuntime,
+            )
 
             prev_claude_env = os.environ.get("FORE_RSI_CLAUDE_EXECUTABLE")
             prev_path_env = os.environ.get("PATH", "")
@@ -870,9 +924,46 @@ async def verify_dormant_pane_and_persistent_ipc(
                 agent_name="explorer-hl-pi",
                 tool_mcp_host=mcp_host,
             )
+            hl_agy_rt = AntigravityAgentRuntime(
+                AgentConfig(harness="agy", model="gemini-4-hydrogen", effort="low"),
+                rt_session_dir,
+                workgroup_name="workgroup-hl-agy",
+                agent_name="explorer-hl-agy",
+                tool_mcp_host=mcp_host,
+            )
             try:
                 os.environ["FORE_RSI_CLAUDE_EXECUTABLE"] = str(claude_hl_exe)
                 os.environ["PATH"] = f"{headless_bin}{os.pathsep}{prev_path_env}"
+
+                await hl_agy_rt.start(workspace_id, initial_state="sleeping", is_entry=False, system_prompt="AgyHL")
+                await hl_agy_rt.send_message("Turn 1 headless Agy", mode="queue")
+                if (
+                    not hl_agy_rt.headless_active
+                    or hl_agy_rt in manager.turn_permit_holders
+                    or hl_agy_rt not in manager.headless_permit_holders
+                ):
+                    raise AssertionError("Expected `AntigravityAgentRuntime` background turn to run headlessly without PTY permit.")
+                await hl_agy_rt.wait_for_settle()
+                await hl_agy_rt.send_message("Turn 2 headless Agy", mode="queue")
+                await hl_agy_rt.wait_for_settle()
+                agy_calls = [
+                    json.loads(line)
+                    for line in agy_hl_log.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                if (
+                    len(agy_calls) != 2
+                    or agy_calls[0]["conv_arg"] is not None
+                    or agy_calls[1]["conv_arg"] != agy_hl_cid
+                    or hl_agy_rt.native_session_id() != agy_hl_cid
+                ):
+                    raise AssertionError(f"Expected 2-turn headless `agy` session continuity, got {agy_calls}")
+                await hl_agy_rt.publish_agent_state_to_pane("sleeping")
+                hl_agy_deadline = time.monotonic() + 5.0
+                while not hl_agy_rt.dormant and time.monotonic() < hl_agy_deadline:
+                    await asyncio.sleep(0.05)
+                if not hl_agy_rt.dormant or not hl_agy_rt.conversation_files():
+                    raise AssertionError("Expected headless `AntigravityAgentRuntime` to persist `transcript.jsonl` and suspend dormant.")
 
                 await hl_pi_rt.start(workspace_id, initial_state="sleeping", is_entry=False, system_prompt="PiHL")
                 await hl_pi_rt.send_message("Run headless Pi probe", mode="queue")
@@ -920,8 +1011,10 @@ async def verify_dormant_pane_and_persistent_ipc(
                 else:
                     os.environ["FORE_RSI_CLAUDE_EXECUTABLE"] = prev_claude_env
                 os.environ["PATH"] = prev_path_env
+                await hl_agy_rt.close(fast=True)
                 await hl_pi_rt.close(fast=True)
                 await asyncio.gather(*(r.close(fast=True) for r in hl_claude_runtimes), return_exceptions=True)
+                await AntigravityAgentRuntime.remove_workflow_storage(rt_session_dir)
                 await ClaudeCodeAgentRuntime.remove_workflow_storage(rt_session_dir)
                 shutil.rmtree(hl_pi_rt.session_directory, ignore_errors=True)
         finally:
@@ -3756,10 +3849,16 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
         )
         # Verify Codex snapshot seed caching + O(1) member-scoped Antigravity turn accounting.
         codex_dir = harnesses / "codex"
-        from fore_rsi.agent_runtimes.codex.threads import CodexThread
+        from fore_rsi.agent_runtimes.codex.threads import (
+            CodexThread,
+            member_record_files,
+            member_subagent_files,
+            register_subagent_thread,
+        )
 
         snap_tid = "00000000-0000-0000-0000-000000000901"
         mem_tid = "00000000-0000-0000-0000-000000000902"
+        sub_tid = "00000000-0000-0000-0000-000000000903"
         codex_home = sess / "codex_home"
         codex_day = codex_home / "sessions" / "2026" / "12" / "04"
         codex_snap_rollout = codex_day / f"rollout-2026-12-04T00-00-01-{snap_tid}.jsonl"
@@ -3811,13 +3910,44 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             )
             + "\n",
         )
+        codex_sub_rollout = codex_day / f"rollout-2026-12-04T00-00-03-{sub_tid}.jsonl"
+        write_private_text(
+            codex_sub_rollout,
+            json.dumps({"type": "turn_context", "payload": {"model": "gpt-5.4-mini"}})
+            + "\n"
+            + json.dumps(
+                {
+                    "timestamp": "2026-12-04T00:00:03Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {
+                                "input_tokens": 400,
+                                "cached_input_tokens": 0,
+                                "cache_write_input_tokens": 0,
+                                "output_tokens": 100,
+                                "total_tokens": 500,
+                            }
+                        },
+                    },
+                }
+            )
+            + "\n",
+        )
         codex_stem = encode_member_stem("workgroup-1", "explorer-1")
         CodexThread(snap_tid, codex_snap_rollout, codex_home, codex_home, None).register(
             sess, codex_dir / "snapshot-seed.id"
         )
-        CodexThread(mem_tid, codex_member_rollout, codex_home, codex_home, None).register(
-            sess, codex_dir / f"{codex_stem}.id"
+        parent_codex_thread = CodexThread(mem_tid, codex_member_rollout, codex_home, codex_home, None)
+        parent_codex_thread.register(sess, codex_dir / f"{codex_stem}.id")
+        register_subagent_thread(
+            sess, codex_dir / f"{codex_stem}.id", sub_tid, parent_codex_thread
         )
+        if member_record_files(sess, codex_dir / f"{codex_stem}.id") != (codex_member_rollout,):
+            raise AssertionError("Expected `member_record_files` to exclude child subagent rollouts.")
+        if member_subagent_files(sess, codex_dir / f"{codex_stem}.id") != (codex_sub_rollout,):
+            raise AssertionError("Expected `member_subagent_files` to return child subagent rollouts.")
         codex_single = collect_single_member_usage(
             sess, workgroup="workgroup-1", agent="explorer-1", harness="codex"
         )
@@ -3910,7 +4040,8 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             or claude_single is None
             or claude_single.usage.total_tokens != (1600 + 2600)
             or codex_single is None
-            or codex_single.usage.total_tokens != 1200
+            or codex_single.usage.total_tokens != (1200 + 500)
+            or set(codex_single.by_model) != {"gpt-5.4", "gpt-5.4-mini"}
             or not CODEX_SEED_CACHE
             or agy_single_1 is None
             or agy_single_1.usage.total_tokens != 1000
@@ -3918,7 +4049,7 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             or not MEMBER_USAGE_CACHE
             or agy_single_2 is None
             or agy_single_2.usage.total_tokens != 1500
-            or full_usage.total.total_tokens != (6200 + 4200 + 1200 + 1000 + 1500)
+            or full_usage.total.total_tokens != (6200 + 4200 + 1700 + 1000 + 1500)
         ):
             raise AssertionError(
                 "Expected O(1) multi-transcript monotonic usage across all harnesses, got "
@@ -5732,6 +5863,9 @@ async def verify_checker_pool_and_subagents() -> None:
             "if args[:2] == ['auth', 'status']:\n"
             "    print(json.dumps({'loggedIn': True}))\n"
             "    raise SystemExit(0)\n"
+            "disallowed = [a.split('=', 1)[1] for a in args if a.startswith('--disallowedTools=')]\n"
+            "if not disallowed or any(tok in disallowed[0].split(',') for tok in ('Edit', 'Write', 'Bash')):\n"
+            "    raise SystemExit(2)\n"
             "prompt = sys.stdin.read().strip()\n"
             f"bg = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
             f"open({str(bg_child_pid_file)!r}, 'w', encoding='utf-8').write(str(bg.pid))\n"
@@ -5800,33 +5934,76 @@ async def verify_checker_pool_and_subagents() -> None:
             "for arg in args:\n"
             "    if arg.startswith('--print='):\n"
             "        prompt = arg.split('=', 1)[1]\n"
-            "if '--sandbox' not in args or '--model' not in args:\n"
+            "if '--sandbox' in args or '--model' not in args:\n"
             "    raise SystemExit(2)\n"
             "resolved_model = args[args.index('--model') + 1]\n"
             "if resolved_model != 'gemini-4-hydrogen-low':\n"
             "    raise SystemExit(3)\n"
             "ws_dir = Path(args[args.index('--add-dir') + 1])\n"
             "hooks = json.loads((ws_dir / '.agents' / 'hooks.json').read_text(encoding='utf-8'))['fore-rsi-ephemeral']\n"
+            "matcher_tokens = set(hooks['PreToolUse'][0]['matcher'].split('|'))\n"
+            "if 'write_file' in matcher_tokens or 'run_command' in matcher_tokens or not {'ask_permission', 'browser_subagent'} <= matcher_tokens:\n"
+            "    raise SystemExit(4)\n"
             "hook_cmd = hooks['SessionStart'][0]['command']\n"
             f"cid = {ephemeral_agy_cid!r}\n"
             "shell_argv = ['cmd', '/c', hook_cmd] if os.name == 'nt' else ['sh', '-c', hook_cmd]\n"
             "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'SessionStart', 'conversationId': cid}), text=True, capture_output=True, check=True)\n"
-            "deny_out = subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreToolUse', 'conversationId': cid, 'toolCall': {'name': 'write_file'}}), text=True, capture_output=True, check=True).stdout\n"
+            "deny_out = subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreToolUse', 'conversationId': cid, 'toolCall': {'name': 'ask_permission'}}), text=True, capture_output=True, check=True).stdout\n"
             "if json.loads(deny_out).get('decision') != 'deny':\n"
-            "    raise SystemExit(4)\n"
+            "    raise SystemExit(5)\n"
             "store = Path.home() / '.gemini' / 'antigravity-cli'\n"
             "(store / 'conversations').mkdir(parents=True, exist_ok=True)\n"
             "(store / 'conversations' / f'{cid}.db').write_bytes(b'ephemeral')\n"
-            "tp = store / 'brain' / cid / '.system_generated' / 'logs' / 'transcript.jsonl'\n"
-            "tp.parent.mkdir(parents=True, exist_ok=True)\n"
-            "tp.write_text(json.dumps({'type': 'PLANNER_RESPONSE', 'step_index': 1, 'created_at': '2026-12-05T00:00:00Z', 'model': resolved_model, 'input_tokens': 500, 'cache_read_tokens': 200, 'cache_write_tokens': 100, 'output_tokens': 100, 'content': f'Agy subagent checked: {prompt}'}) + '\\n', encoding='utf-8')\n"
-            "print(json.dumps({'conversation_id': cid, 'status': 'SUCCESS', 'response': f'Agy subagent checked: {prompt}', 'usage': {'input_tokens': 500, 'cache_read_tokens': 200, 'output_tokens': 90, 'thinking_tokens': 10, 'total_tokens': 800}}))\n",
+            "if 'JSON_FALLBACK' not in prompt:\n"
+            "    tp = store / 'brain' / cid / '.system_generated' / 'logs' / 'transcript.jsonl'\n"
+            "    tp.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    tp.write_text(json.dumps({'type': 'PLANNER_RESPONSE', 'step_index': 1, 'created_at': '2026-12-05T00:00:00Z', 'model': resolved_model, 'input_tokens': 500, 'cache_read_tokens': 200, 'cache_write_tokens': 100, 'output_tokens': 100, 'content': f'Agy subagent checked: {prompt}'}) + '\\n', encoding='utf-8')\n"
+            "print(json.dumps({'conversation_id': cid, 'model': resolved_model, 'status': 'SUCCESS', 'response': f'Agy subagent checked: {prompt}', 'usage': {'input_tokens': 500, 'cache_read_tokens': 200, 'cache_write_tokens': 100, 'output_tokens': 100, 'thinking_tokens': 45, 'total_tokens': 600}}))\n",
+            encoding="utf-8",
+        )
+        codex_shim_py = bin_dir / "codex_shim.py"
+        codex_shim_py.write_text(
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "if args[:1] != ['exec'] or '--ephemeral' not in args or '-s' not in args:\n"
+            "    raise SystemExit(2)\n"
+            "if args[args.index('-s') + 1] != 'danger-full-access':\n"
+            "    raise SystemExit(3)\n"
+            "prompt = sys.stdin.read().strip()\n"
+            "model = args[args.index('-m') + 1] if '-m' in args else 'gpt-5.4-mini'\n"
+            "out_file = Path(args[args.index('-o') + 1])\n"
+            "out_file.write_text(f'Codex subagent checked: {prompt}', encoding='utf-8')\n"
+            "print(json.dumps({'type': 'turn.completed', 'model': model, 'usage': {'input_tokens': 600, 'cached_input_tokens': 100, 'cache_write_input_tokens': 0, 'output_tokens': 100}}))\n",
+            encoding="utf-8",
+        )
+        pi_shim_py = bin_dir / "pi_shim.py"
+        pi_shim_py.write_text(
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['auth', 'check']:\n"
+            "    print(json.dumps({'status': 'ready'}))\n"
+            "    raise SystemExit(0)\n"
+            "if '--list-models' in args:\n"
+            "    print('openai/gpt-5.4-mini')\n"
+            "    raise SystemExit(0)\n"
+            "excluded = set(args[args.index('--exclude-tools') + 1].split(','))\n"
+            "if any(tok in excluded for tok in ('write', 'edit', 'bash')) or '--' not in args:\n"
+            "    raise SystemExit(2)\n"
+            "prompt = args[args.index('--') + 1]\n"
+            "print(json.dumps({'message': {'role': 'assistant', 'provider': 'openai', 'model': 'gpt-5.4-mini', 'content': f'Pi subagent checked: {prompt}', 'usage': {'input': 300, 'cacheRead': 100, 'cacheWrite': 0, 'output': 50}}}))\n",
             encoding="utf-8",
         )
         if os.name == "nt":
             agy_shim_exe = bin_dir / "agy.cmd"
             agy_shim_exe.write_text(
                 f'@"{sys.executable}" "{agy_shim_py}" %*\r\n', encoding="utf-8"
+            )
+            (bin_dir / "codex.cmd").write_text(
+                f'@"{sys.executable}" "{codex_shim_py}" %*\r\n', encoding="utf-8"
+            )
+            (bin_dir / "pi.cmd").write_text(
+                f'@"{sys.executable}" "{pi_shim_py}" %*\r\n', encoding="utf-8"
             )
         else:
             agy_shim_exe = bin_dir / "agy"
@@ -5835,6 +6012,13 @@ async def verify_checker_pool_and_subagents() -> None:
                 encoding="utf-8",
             )
             agy_shim_exe.chmod(0o755)
+            for name, py_script in (("codex", codex_shim_py), ("pi", pi_shim_py)):
+                exe_path = bin_dir / name
+                exe_path.write_text(
+                    f"#!{sys.executable}\n" + py_script.read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+                exe_path.chmod(0o755)
 
         wf = DefaultWorkflow(WorkflowConfig(), sess, cache_directory=cache)
         wf.checker_pool = CheckerPool(wf, "w1")
@@ -6180,8 +6364,10 @@ async def verify_checker_pool_and_subagents() -> None:
         import fore_rsi.agent_runtimes.tool_stdio as tool_stdio_mod
 
         prev_claude_exe = os.environ.get("FORE_RSI_CLAUDE_EXECUTABLE")
+        prev_openai_key = os.environ.get("OPENAI_API_KEY")
         prev_path = os.environ.get("PATH", "")
         os.environ["FORE_RSI_CLAUDE_EXECUTABLE"] = str(shim_exe)
+        os.environ["OPENAI_API_KEY"] = "sk-e2e-offline"
         os.environ["PATH"] = f"{bin_dir}{os.pathsep}{prev_path}" if prev_path else str(bin_dir)
         claude_ex.current_exploration_item_id = id1
         try:
@@ -6223,7 +6409,6 @@ async def verify_checker_pool_and_subagents() -> None:
                             "model": "claude-sonnet-4-6",
                             "effort": "medium",
                             "working_directory": str(root),
-                            "read_only": True,
                         },
                     )
                     sub_elapsed = time.monotonic() - sub_started
@@ -6263,7 +6448,6 @@ async def verify_checker_pool_and_subagents() -> None:
                             "model": "gemini-4-hydrogen",
                             "effort": "low",
                             "working_directory": str(root),
-                            "read_only": True,
                         },
                     )
                     if agy_sub_res.is_error:
@@ -6282,6 +6466,53 @@ async def verify_checker_pool_and_subagents() -> None:
                         raise AssertionError(
                             f"Unexpected `delegate_subagent(harness='agy')` result or residual state: {agy_payload}"
                         )
+
+                    agy_json_res = await mcp_session.call_tool(
+                        "delegate_subagent",
+                        {
+                            "prompt": "JSON_FALLBACK check token math",
+                            "harness": "agy",
+                            "model": "gemini-4-hydrogen",
+                            "effort": "low",
+                            "working_directory": str(root),
+                        },
+                    )
+                    if agy_json_res.is_error or json.loads(agy_json_res.content[0].text)["total_tokens"] != 900:
+                        raise AssertionError(
+                            f"Expected disjoint 900 tokens on `agy` stdout JSON fallback, got: {agy_json_res}"
+                        )
+
+                    codex_sub_res = await mcp_session.call_tool(
+                        "delegate_subagent",
+                        {
+                            "prompt": "Benchmark warp tile",
+                            "harness": "codex",
+                            "model": "gpt-5.4-mini",
+                            "effort": "medium",
+                            "working_directory": str(root),
+                        },
+                    )
+                    if (
+                        codex_sub_res.is_error
+                        or json.loads(codex_sub_res.content[0].text)["total_tokens"] != 700
+                    ):
+                        raise AssertionError(f"`delegate_subagent(harness='codex')` failed: {codex_sub_res}")
+
+                    pi_sub_res = await mcp_session.call_tool(
+                        "delegate_subagent",
+                        {
+                            "prompt": "- Verify kernel numerics",
+                            "harness": "pi",
+                            "model": "openai/gpt-5.4-mini",
+                            "effort": "low",
+                            "working_directory": str(root),
+                        },
+                    )
+                    if (
+                        pi_sub_res.is_error
+                        or json.loads(pi_sub_res.content[0].text)["total_tokens"] != 450
+                    ):
+                        raise AssertionError(f"`delegate_subagent(harness='pi')` failed: {pi_sub_res}")
 
                     # Verify `delegate_subagent(timeout_seconds=1)` live `active_subagents` state,
                     # process-tree timeout cleanup, `[TIMED OUT]` audit log, and partial usage.
@@ -6377,6 +6608,10 @@ async def verify_checker_pool_and_subagents() -> None:
         finally:
             claude_ex.current_exploration_item_id = None
             os.environ["PATH"] = prev_path
+            if prev_openai_key is None:
+                os.environ.pop("OPENAI_API_KEY", None)
+            else:
+                os.environ["OPENAI_API_KEY"] = prev_openai_key
             if prev_claude_exe is None:
                 os.environ.pop("FORE_RSI_CLAUDE_EXECUTABLE", None)
             else:
@@ -6384,9 +6619,9 @@ async def verify_checker_pool_and_subagents() -> None:
 
         usage = wf.collect_usage()
         if (
-            usage.total.total_tokens != 3350
-            or usage.by_role["Explorer"].total_tokens != 3350
-            or usage.by_node[id1].total_tokens != 3350
+            usage.total.total_tokens != 5400
+            or usage.by_role["Explorer"].total_tokens != 5400
+            or usage.by_node[id1].total_tokens != 5400
             or usage.total.cost_usd <= 0.0
         ):
             raise AssertionError(f"Ephemeral subagent usage/node attribution missing: {usage}")

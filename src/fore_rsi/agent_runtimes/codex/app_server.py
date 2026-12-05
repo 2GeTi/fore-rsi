@@ -62,6 +62,7 @@ class CodexAppServer:
         on_prompt_accepted: Callable[[], None] | None = None,
         on_model_selection: Callable[[object, object], None] | None = None,
         on_subagent_changed: Callable[[], None] | None = None,
+        on_subagent_thread: Callable[[str], None] | None = None,
     ) -> None:
         """Allocate a fresh capability token and empty RPC/turn tracking tables."""
         self.codex_home: Path
@@ -69,6 +70,7 @@ class CodexAppServer:
         self.on_prompt_accepted = on_prompt_accepted
         self.on_model_selection = on_model_selection
         self.on_subagent_changed = on_subagent_changed
+        self.on_subagent_thread = on_subagent_thread
         self.token = token_urlsafe(32)
         self.url: str | None = None
         self.process: asyncio.subprocess.Process | None = None
@@ -84,12 +86,22 @@ class CodexAppServer:
         self.in_flight_items: set[str] = set()
         self.active_subagent_turns: set[tuple[str, str]] = set()
         self.collab_running_threads: set[str] = set()
+        self.known_subagent_threads: set[str] = set()
         self.settled = asyncio.Condition()
         self.turn_failure: CodexAppServerError | None = None
 
     def active_subagents_count(self) -> int:
         """Return the number of distinct child subagent threads currently running inside this server."""
         return len({tid for tid, _ in self.active_subagent_turns} | self.collab_running_threads)
+
+    def note_subagent_thread(self, child_tid: str) -> None:
+        """Invoke `on_subagent_thread` the first time a child subagent `thread_id` is observed."""
+        clean = child_tid.strip()
+        if not clean or clean == self.thread_id or clean in self.known_subagent_threads:
+            return
+        self.known_subagent_threads.add(clean)
+        if self.on_subagent_thread is not None:
+            self.on_subagent_thread(clean)
 
     # -------------------------------------------------------------------------
     # Server startup, thread opening, message submission, and teardown
@@ -444,10 +456,12 @@ class CodexAppServer:
             if self.thread_id is not None and isinstance(event_tid, str) and event_tid:
                 before = self.active_subagents_count()
                 if method == "turn/started":
+                    self.note_subagent_thread(event_tid)
                     turn = parameters.get("turn")
                     tid_turn = str(turn.get("id") or "turn") if isinstance(turn, dict) else "turn"
                     self.active_subagent_turns.add((event_tid, tid_turn))
                 elif method == "turn/completed":
+                    self.note_subagent_thread(event_tid)
                     turn = parameters.get("turn")
                     tid_turn = str(turn.get("id") or "turn") if isinstance(turn, dict) else "turn"
                     self.active_subagent_turns.discard((event_tid, tid_turn))
@@ -543,6 +557,12 @@ class CodexAppServer:
 
     def sync_collab_agent_states(self, item: dict[str, Any]) -> None:
         """Update `collab_running_threads` from a `collabAgentToolCall` item's `agentsStates` map."""
+        if isinstance(new_tid := item.get("newThreadId"), str) and new_tid:
+            self.note_subagent_thread(new_tid)
+        if isinstance(receivers := item.get("receiverThreadIds"), list):
+            for rec_tid in receivers:
+                if isinstance(rec_tid, str) and rec_tid:
+                    self.note_subagent_thread(rec_tid)
         states = item.get("agentsStates")
         if not isinstance(states, dict):
             return
@@ -550,6 +570,7 @@ class CodexAppServer:
         for child_tid, raw_state in states.items():
             if not isinstance(child_tid, str) or not child_tid or not isinstance(raw_state, dict):
                 continue
+            self.note_subagent_thread(child_tid)
             status = raw_state.get("status")
             if status in ("pendingInit", "running"):
                 self.collab_running_threads.add(child_tid)

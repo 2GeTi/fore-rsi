@@ -9,6 +9,7 @@ import os
 import platform
 import sqlite3
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import replace
 from itertools import groupby
 from operator import itemgetter
@@ -38,6 +39,7 @@ from fore_rsi.agent_runtimes.codex.threads import (
     member_record_files,
     member_thread_id,
     open_thread_index,
+    register_subagent_thread,
 )
 from fore_rsi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
@@ -109,6 +111,7 @@ class CodexAgentRuntime(AgentRuntime):
         self.app_server: CodexAppServer | None = None
         self.thread: CodexThread | None = None
         self.saved_thread_id: str | None = None
+        self.pending_subagent_thread_ids: set[str] = set()
         self.launched_max_subagents: int | None = agent_config.max_subagents
         self.config_restart_pending = False
 
@@ -250,6 +253,7 @@ class CodexAgentRuntime(AgentRuntime):
             on_prompt_accepted=self.mark_prompt_accepted,
             on_model_selection=self.record_model_selection,
             on_subagent_changed=self.notify_subagent_activity,
+            on_subagent_thread=self.record_subagent_thread,
         )
         settings = [
             *self.NON_INTERACTIVE_SETTINGS,
@@ -514,6 +518,19 @@ class CodexAgentRuntime(AgentRuntime):
         if self.on_model_selection_changed is not None:
             self.on_model_selection_changed()
 
+    def record_subagent_thread(self, subagent_thread_id: str) -> None:
+        """Persist a native child subagent `thread_id` under this member for usage and cleanup."""
+        if self.thread is None:
+            self.pending_subagent_thread_ids.add(subagent_thread_id)
+            return
+        with suppress(OSError, sqlite3.Error):
+            register_subagent_thread(
+                self.workflow_directory,
+                self.get_agent_file_path(".id"),
+                subagent_thread_id,
+                self.thread,
+            )
+
     def conversation_files(self) -> tuple[Path, ...]:
         """Return rollout files belonging exclusively to this member's Codex thread(s)."""
         if self.thread is not None:
@@ -527,6 +544,11 @@ class CodexAgentRuntime(AgentRuntime):
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
         """Delete native Codex threads owned by `workflow_directory` in reverse creation order."""
         with open_thread_index() as index:
+            subagent_records = index.execute(
+                "SELECT codex_home, sqlite_home, log_dir, thread_id FROM codex_subagent_threads "
+                "WHERE workflow = ? ORDER BY rowid DESC",
+                (str(workflow_directory),),
+            ).fetchall()
             active_records = index.execute(
                 "SELECT codex_home, sqlite_home, log_dir, thread_id FROM codex_threads "
                 "WHERE workflow = ? ORDER BY rowid DESC",
@@ -537,7 +559,10 @@ class CodexAgentRuntime(AgentRuntime):
                 "WHERE workflow = ? ORDER BY rowid DESC",
                 (str(workflow_directory),),
             ).fetchall()
-        records = [*active_records, *history_records]
+        records = sorted(
+            [*subagent_records, *active_records, *history_records],
+            key=lambda row: (row[0], row[1], row[2] or ""),
+        )
         if not records:
             return
         executable = cls.find_executable()
@@ -549,6 +574,10 @@ class CodexAgentRuntime(AgentRuntime):
                 )
                 index.execute(
                     "DELETE FROM codex_thread_history WHERE workflow = ?",
+                    (str(workflow_directory),),
+                )
+                index.execute(
+                    "DELETE FROM codex_subagent_threads WHERE workflow = ?",
                     (str(workflow_directory),),
                 )
             return
@@ -571,6 +600,9 @@ class CodexAgentRuntime(AgentRuntime):
                         )
                         index.execute(
                             "DELETE FROM codex_thread_history WHERE thread_id = ?", (thread_id,)
+                        )
+                        index.execute(
+                            "DELETE FROM codex_subagent_threads WHERE thread_id = ?", (thread_id,)
                         )
             finally:
                 await server.close()
@@ -608,6 +640,11 @@ class CodexAgentRuntime(AgentRuntime):
         else:
             write_private_text(self.get_agent_file_path(".id"), f"{thread.id}\n")
         self.thread = thread
+        if self.pending_subagent_thread_ids:
+            queued_ids = tuple(self.pending_subagent_thread_ids)
+            self.pending_subagent_thread_ids.clear()
+            for child_tid in queued_ids:
+                self.record_subagent_thread(child_tid)
         await server.prepare_thread(thread, self.session_display_name)
 
     def tool_mcp_args(self) -> list[str]:
@@ -661,7 +698,6 @@ class CodexAgentRuntime(AgentRuntime):
         cwd: Path,
         model: str | None = None,
         effort: ReasoningEffort | None = None,
-        read_only: bool = False,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     ) -> EphemeralSubagentResult:
         """Execute `codex exec --ephemeral --json` without persisting host threads."""
@@ -676,7 +712,7 @@ class CodexAgentRuntime(AgentRuntime):
                 "-C",
                 str(cwd),
                 "-s",
-                "read-only" if read_only else "danger-full-access",
+                "danger-full-access",
                 "-o",
                 str(last_msg_file),
                 "-c",

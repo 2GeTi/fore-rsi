@@ -102,6 +102,7 @@ class AgentRuntime(ABC):
         self.agent_config = agent_config
         self.live_model_selection: tuple[str, str | None] | None = None
         self.on_model_selection_changed: Callable[[], None] | None = None
+        self.ephemeral_subagent_count: Callable[[], int] | None = None
         self.tool_mcp_host = tool_mcp_host
         self.tools = tuple(tools)
         self.tool_mcp = create_tool_mcp(self.tools)
@@ -581,13 +582,23 @@ class AgentRuntime(ABC):
         dispatch or teardown races `capture_fork_snapshot()`.
         """
         await self.ensure_turn_ready()
-        async with self.lifecycle:
-            if self.terminal_id is None:
-                raise RuntimeError("Cannot snapshot a runtime that is not running.")
-            if not self.dormant and not self.headless_active:
-                await self.wait_for_operator_turn()
-            async with self.message_lock:
-                return await self.capture_fork_snapshot()
+        try:
+            async with self.lifecycle:
+                if self.terminal_id is None:
+                    raise RuntimeError("Cannot snapshot a runtime that is not running.")
+                if not self.dormant and not self.headless_active:
+                    await self.wait_for_operator_turn()
+                async with self.message_lock:
+                    return await self.capture_fork_snapshot()
+        finally:
+            self.turn_in_progress = False
+            if not self.is_entry_pane and self.current_pane_state in {
+                "sleeping",
+                "paused",
+                "retired",
+                "failed",
+            }:
+                get_pane_activation_manager(self.terminal_session_name).notify_member_idle(self)
 
     async def close(self, *, fast: bool = False) -> None:
         """Stop the running agent process and unpublish its MCP route while keeping saved transcripts.
@@ -840,11 +851,12 @@ class AgentRuntime(ABC):
             policy = (
                 f"Subagent policy: Delegate parallel research, coding, or verification subtasks "
                 f"to native CLI subagents or `delegate_subagent` (`max_subagents={limit}` "
-                f"concurrent). You are explicitly authorized to select subagent models and effort "
-                f"by subtask complexity rather than defaulting to `inherit`—keep core architecture, "
-                f"direction trade-offs, and causal attribution on your lead or flagship tier, use "
-                f"capable fast coding tiers for searches, checks, and implementation/debug loops, "
-                f"and avoid ultra-light tiers on nontrivial code."
+                f"concurrent; use `delegate_subagent` for cross-backend calls or when your CLI "
+                f"lacks a native subagent tool or exact model/effort selector). Select subagent "
+                f"models and effort by subtask complexity rather than defaulting to `inherit`—"
+                f"keep core architecture, direction trade-offs, and causal attribution on your "
+                f"lead or flagship tier, use capable fast coding tiers for searches, checks, and "
+                f"implementation/debug loops, and avoid ultra-light tiers on nontrivial code."
             )
         return f"{base.rstrip()}\n\n{policy}" if base and base.strip() else policy
 
@@ -1230,7 +1242,6 @@ class AgentRuntime(ABC):
         cwd: Path,
         model: str | None = None,
         effort: ReasoningEffort | None = None,
-        read_only: bool = False,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     ) -> EphemeralSubagentResult:
         """Execute a one-shot headless non-interactive subagent turn without persisting sessions."""
