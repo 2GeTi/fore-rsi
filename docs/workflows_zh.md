@@ -14,7 +14,7 @@ ForeRSI 将团队编排逻辑与底层原生 Agent CLI、会话存储解耦。�
 | --- | --- | --- |
 | 工作流编排层 | `BaseWorkflow`、`SharedCache`、`WorkflowRunner`、`Workgroups`、`Workgroup`、`AgentScheduler`、`BaseAgent`、`ExpectedToolCalls`、`register_agent_tool` | 管理角色注册、按配额项解耦的后端/模型/推理强度并发上限、工作组生命周期、成员间消息传递、按步骤校验的 MCP 工具提交、跨会话复用缓存以及工作流运行状态。 |
 | 原生 Agent 运行时 | `AgentRuntime` 各后端实现（`pi`、`codex`、`claude`、`agy`）、`ToolMcpHost`、`collect_session_usage`、`TokenUsage`、`ModelPricing` | 检查并准备所选 CLI 与登录凭据，在内置终端（`fore-rsi-terminal`）中分配独立窗格，挂载单成员专属的本地回环 MCP 端点，投递排队消息或实时引导消息，检测轮次结束，在轮次边界干净轮转膨胀对话，并跨后端去重统计 Token 用量与估算美元成本。 |
-| 会话存储与视图 | `Task`、`ExplorationPool`、`ExperimentReport`、`WatchdogReports`、`KnowledgeBase`、`SharedDocs`、`write_task_report`、`Work progress` 终端界面 | 在 `<output-dir>/<session>/` 下持久化 `runtime/workflow.json`、`runtime/usage.json`、任务版本历史、SQLite 探索谱系图、单条目 Markdown 记录、跨节点共享架构与剖析目录 `shared/`、结构化会话 `knowledge_base/`（`knowledge/` 与 `meta-knowledge/`）、实时更新的 `report.md` 汇总表与趋势图以及交互式进度界面，并在 `<cache-dir>/` 下共享可复用的仓库、编译缓存与环境。 |
+| 会话存储与视图 | `Task`、`ExplorationPool`、`ExperimentReport`、`WatchdogReports`、`KnowledgeBase`、`SharedDocs`、`MetaWorkflowStore`、`write_task_report`、`Work progress` 终端界面 | 在 `<output-dir>/<session>/` 下持久化 `runtime/workflow.json`、`runtime/usage.json`、任务版本历史、SQLite 探索谱系图、单条目 Markdown 记录、跨节点共享架构与剖析目录 `shared/`、结构化会话 `knowledge_base/`（`knowledge/` 与 `meta-knowledge/`）、会话级演进工作流产物 `meta_workflow/`、实时更新的 `report.md` 汇总表与趋势图以及交互式进度界面，并在 `<cache-dir>/` 下共享可复用的仓库、编译缓存与环境。 |
 
 ### 生命周期归属
 
@@ -114,9 +114,9 @@ fore-rsi --session sglang-meta \
   --task tasks/inference-optimization/sglang-throughput_zh.md
 ```
 
-- 高样本效率三轮共演化（`MetaEvolutionSubflow`）：针对第一层实验高耗时特点，`meta` 工作组内的 `MetaArchitect` 与 `MetaChecker` 将工作流改版严格控制在最多 3 次以内（开跑前在 `explorer_quota_cap = 2` 轻量探测下生成初始版 `v1` -> 首波探测后基于真实轨迹完成主跃迁改版 `v2` 并放开全量并发 -> 中后期至多一次精调 `v3` 或提前判定 `converged=True`），轮次间隙将 `meta` 工作组静默挂起。
+- 高样本效率三轮共演化（`MetaEvolutionSubflow`）：针对第一层实验高耗时特点，`meta` 工作组内的 `MetaArchitect` 与 `MetaChecker` 将工作流改版严格控制在最多 3 次以内（在 `explorer_quota_cap = 2` 轻量探测下与 `#0` 基线预热并发生成初始版 `v1` -> 首波探测后基于真实轨迹完成主跃迁改版 `v2` 并放开全量并发 -> 中后期至多一次精调 `v3` 或提前判定 `converged=True`），实时持久化 `active_stage` 阶段状态并在轮次间隙将 `meta` 工作组静默挂起。
 - 结构化轨迹取证（`build_trajectory_digest` 与 `inspect_session_trajectories`）：`MetaArchitect` 与 `MetaChecker` 先读取 O(1) 会话轨迹摘要——角色/成员 Token 与美元开销、`compute_occupancy_ratio` 算力占用比、`multi_stage_screened_items` 快筛比例、Checker 驳回原因、退役/失败节点、`runtime/workflow.log` 工具拒单与步骤重试以及 `--reference` 历史会话摘要——再按需通过 `mode="transcript"` 检索特定成员或子代理对话片段。
-- 代码空间严格隔离（`MetaWorkflowStore`）：演进生成的 `workflow.py`（含 `evolved_prompt_context()`）、`prompts/` 模板覆盖层与 `knowledge_base/` 经整包校验（`validate_package`）后从 `<session>/meta_workflow/<slug>/` 热挂载至当前会话，结束后可直接通过 `--workflow <path>/workflow.py:<ClassName>` 独立运行；已安装的 ForeRSI `base` 源码全程保持只读不改，针对 `base` 运行时的改进建议通过 `propose_base_patch` 输出为 `<session>/meta_workflow/base_patches/` 下的标准 unified diff 补丁供人类审阅采纳。
+- 代码空间严格隔离（`MetaWorkflowStore`）：演进生成的 `workflow.py`（含 `evolved_prompt_context()`）、`prompts/` 模板覆盖层、`knowledge_base/` 与 `revisions/v1..v3/` 快照经整包校验（`validate_package`）后从 `<session>/meta_workflow/<slug>/` 热挂载至当前会话，可在 `Work progress -> 工作流演进` 标签页实时查阅，并在结束后直接通过 `--workflow <session>/meta_workflow` 独立运行；已安装的 ForeRSI `base` 源码全程保持只读不改，针对 `base` 运行时的改进建议通过 `propose_base_patch` 输出为 `<session>/meta_workflow/base_patches/` 下的标准 unified diff 补丁供人类审阅采纳。
 
 ## 构建自定义工作流
 

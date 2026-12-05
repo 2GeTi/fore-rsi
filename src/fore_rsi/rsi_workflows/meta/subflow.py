@@ -3,10 +3,10 @@
 
 """Three-round online workflow evolution subflow (`bootstrap -> probe -> co_evolve`).
 
-`MetaEvolutionSubflow` drives Layer-2 RSI (`<= 3` revisions) while Layer 1 runs continuously:
+`MetaEvolutionSubflow` drives Layer-2 RSI (`<= 3` revisions) concurrently with Layer-1 execution:
   1. `bootstrap` (`v1`): calibrates `<session>/meta_workflow/<slug>/` from the task file and any
-     `--reference` sessions before exploration begins, capping Explorer concurrency to
-     `PROBE_EXPLORER_CAP` (`2`) for lightweight initial probing.
+     `--reference` sessions concurrently with `#0` baseline warm-up while capping Explorer
+     concurrency to `PROBE_EXPLORER_CAP` (`2`) for lightweight initial probing.
   2. `probe` (`v2`): wakes as soon as Probe Wave 1 produces settled/screened trajectories or
      tool/review friction, runs `MetaArchitect` -> `MetaChecker` with full trajectory forensics,
      hot-mounts `v2` live across active Layer-1 agents, and lifts `explorer_quota_cap` to unleash
@@ -32,6 +32,10 @@ from fore_rsi.workflow_runtimes.base_agent import (
     AgentTransientTurnError,
     extract_quota_errors,
 )
+from fore_rsi.workflow_runtimes.meta_workflow_store import (
+    MetaActiveStage,
+    MetaRevisionStage,
+)
 from fore_rsi.workflow_runtimes.trajectory_digest import (
     build_trajectory_digest,
     summarize_log_friction,
@@ -44,9 +48,9 @@ from .agents import (
     MetaCheckerAgent,
     WorkflowEvolutionSubmission,
 )
-from .package_store import MetaRevisionStage
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
     from fore_rsi.workflow_runtimes.task import TaskRevision
@@ -69,16 +73,17 @@ class MetaEvolutionSubflow:
     """Coordinate bounded `v1 -> v2 -> v3` online workflow evolution alongside Layer-1 execution.
 
     Evolution lifecycle:
-        `bootstrap_before_exploration()`
-            +-- `revision == 0` --> cap Explorer quota (`2`) --> `MetaArchitect` -> `MetaChecker`
-            |                       --> commit & hot-mount `v1` --> park `meta` dormant
+        `prepare_for_launch()` (synchronous, `< 1ms`)
+            +-- `revision == 0` --> scaffold `<slug>/`, mark `bootstrapping`, cap Explorer quota (`2`)
             +-- `revision >= 1` --> restore `v1..v3` overlay on resume (`cap=2` iff `revision==1` & !converged)
-        `run()` (concurrent with Layer 1)
+        `run(start_revision)` (supervised concurrently with `#0`, `ExplorationSubflow`, & stop waiters)
+            --> [`revision == 0`] `run_round("bootstrap")` --> commit & hot-mount `v1` (`probing`)
             --> [`revision == 1` & !converged] `wait_for_probe_evidence()`
-                --> `run_round("probe")` --> commit & hot-mount `v2` --> lift Explorer cap (`None`)
-                --> park `meta` dormant
+                --> mark `evolving_probe` --> `run_round("probe")` --> lift Explorer cap (`None`)
+                --> commit & hot-mount `v2` (`observing` or `converged`) --> park `meta` dormant
             --> [`revision == 2` & !converged] `wait_for_coevolve_evidence()`
-                --> `run_round("co_evolve")` --> commit `v3` (or `mark_converged`) --> park `meta` dormant
+                --> mark `evolving_coevolve` --> `run_round("co_evolve")`
+                --> commit `v3` (or `mark_converged`) --> park `meta` dormant
     """
 
     POLL_INTERVAL_SECONDS: ClassVar[float] = 5.0
@@ -90,44 +95,79 @@ class MetaEvolutionSubflow:
         self.workspace_id = workspace_id
         self.workgroup: Workgroup | None = None
 
-    async def bootstrap_before_exploration(self, start_revision: TaskRevision) -> None:
-        """Prepare `v1` before Layer-1 exploration starts, or remount saved `v1..v3` on resume."""
+    def prepare_for_launch(self) -> None:
+        """Scaffold or remount `<session>/meta_workflow/` and install probe caps before Layer 1 starts."""
         manifest = self.workflow.meta_store.ensure_scaffold()
         if manifest.revision >= 1:
             cap = PROBE_EXPLORER_CAP if (manifest.revision == 1 and not manifest.converged) else None
+            stage: MetaActiveStage = (
+                "converged"
+                if manifest.converged or manifest.revision >= manifest.max_revisions
+                else ("probing" if manifest.revision == 1 else "observing")
+            )
+            self.workflow.meta_store.set_active_stage(manifest, stage)
             self.workflow.set_explorer_quota_cap(cap)
             self.workflow.mount_evolved_package(manifest)
             return
 
+        self.workflow.meta_store.set_active_stage(manifest, "bootstrapping")
         self.workflow.set_explorer_quota_cap(PROBE_EXPLORER_CAP)
-        submission = await self.run_round(stage="bootstrap", task_revision=start_revision)
-        if submission is None:
-            self.workflow.set_explorer_quota_cap(None)
-            return
-        updated = self.workflow.meta_store.commit_revision(
-            manifest,
-            stage="bootstrap",
-            summary=submission.summary,
-            changed_files=submission.changed_files,
-            converged=submission.converged,
-            nudges_count=len(submission.nudges),
-            suggested_directions_count=len(submission.suggested_directions),
-        )
-        if updated.converged:
-            self.workflow.set_explorer_quota_cap(None)
-        await self.workflow.apply_evolved_revision(updated, submission)
 
-    async def run(self) -> None:
-        """Monitor live Layer-1 trajectories and execute Round 2 (`probe`) and Round 3 (`co_evolve`)."""
+    async def run(self, start_revision: TaskRevision | None = None) -> None:
+        """Drive `v1` (`bootstrap`), `v2` (`probe`), and `v3` (`co_evolve`) concurrently with Layer 1."""
         try:
+            pre_v1_progress: dict[str, tuple[str, int]] = {}
+            pre_v1_friction = 0
+            # Stage 1: Bootstrap initial `v1` concurrently with `#0` baseline warm-up on cold starts.
+            manifest = self.workflow.meta_store.ensure_scaffold()
+            if manifest.revision == 0 and not manifest.converged and not self.should_stop():
+                revision = self.workflow.task.current_task or start_revision
+                if revision is None:
+                    return
+                self.publish_stage("bootstrapping")
+                submission = await self.run_round(stage="bootstrap", task_revision=revision)
+                if submission is None:
+                    self.workflow.set_explorer_quota_cap(None)
+                    if not self.should_stop():
+                        self.publish_stage("converged")
+                    return
+                pool_items = self.workflow.exploration_pool.list()
+                pre_v1_progress = {
+                    item.exploration_id: (item.status, len(item.prior_stage_durations))
+                    for item in pool_items
+                    if item.exploration_id is not None and item.exploration_id != BASELINE_ID
+                }
+                _, pre_v1_friction, _ = self.evidence_counters()
+                manifest = self.workflow.meta_store.ensure_scaffold()
+                manifest = self.workflow.meta_store.commit_revision(
+                    manifest,
+                    stage="bootstrap",
+                    summary=submission.summary,
+                    changed_files=submission.changed_files,
+                    converged=submission.converged,
+                    nudges_count=len(submission.nudges),
+                    suggested_directions_count=len(submission.suggested_directions),
+                    pool_item_count=len(pool_items),
+                )
+                if manifest.converged:
+                    self.workflow.set_explorer_quota_cap(None)
+                await self.workflow.apply_evolved_revision(manifest, submission)
+                self.workflow.save_checkpoint()
+
+            # Stage 2: Observe Probe Wave 1, then evolve `v2` and lift the Explorer concurrency cap.
             manifest = self.workflow.meta_store.ensure_scaffold()
             if manifest.revision == 1 and not manifest.converged and not self.should_stop():
-                await self.wait_for_probe_evidence()
+                self.publish_stage("probing")
+                await self.wait_for_probe_evidence(
+                    pre_v1_progress=pre_v1_progress,
+                    friction_watermark=pre_v1_friction,
+                )
                 if self.should_stop():
                     return
                 revision = self.workflow.task.current_task
                 if revision is None:
                     return
+                self.publish_stage("evolving_probe")
                 submission = await self.run_round(stage="probe", task_revision=revision)
                 self.workflow.set_explorer_quota_cap(None)
                 if submission is not None:
@@ -145,11 +185,17 @@ class MetaEvolutionSubflow:
                             converged=submission.converged,
                             nudges_count=len(submission.nudges),
                             suggested_directions_count=len(submission.suggested_directions),
+                            pool_item_count=len(self.workflow.exploration_pool.list()),
                         )
                     await self.workflow.apply_evolved_revision(manifest, submission)
+                    self.workflow.save_checkpoint()
+                elif not self.should_stop():
+                    self.publish_stage("observing")
 
+            # Stage 3: Observe post-`v2` frontier progress, apply at most one `v3` refinement, and park.
             manifest = self.workflow.meta_store.ensure_scaffold()
             if manifest.revision == 2 and not manifest.converged and not self.should_stop():
+                self.publish_stage("observing")
                 settled_watermark, friction_watermark, watchdog_watermark = self.evidence_counters()
                 await self.wait_for_coevolve_evidence(
                     settled_watermark=settled_watermark,
@@ -161,6 +207,7 @@ class MetaEvolutionSubflow:
                 revision = self.workflow.task.current_task
                 if revision is None:
                     return
+                self.publish_stage("evolving_coevolve")
                 submission = await self.run_round(stage="co_evolve", task_revision=revision)
                 if submission is not None:
                     manifest = self.workflow.meta_store.ensure_scaffold()
@@ -177,9 +224,26 @@ class MetaEvolutionSubflow:
                             converged=True,
                             nudges_count=len(submission.nudges),
                             suggested_directions_count=len(submission.suggested_directions),
+                            pool_item_count=len(self.workflow.exploration_pool.list()),
                         )
                     await self.workflow.apply_evolved_revision(manifest, submission)
+                    self.workflow.save_checkpoint()
+                elif not self.should_stop():
+                    self.publish_stage("observing")
         finally:
+            if not self.workflow.storage_abandoned:
+                manifest_final = self.workflow.meta_store.read_manifest()
+                if manifest_final is not None and manifest_final.is_evolving_round:
+                    fallback_stage: MetaActiveStage = (
+                        "converged"
+                        if manifest_final.converged
+                        else (
+                            "bootstrapping"
+                            if manifest_final.revision == 0
+                            else ("probing" if manifest_final.revision == 1 else "observing")
+                        )
+                    )
+                    self.workflow.meta_store.set_active_stage(manifest_final, fallback_stage)
             if (
                 self.workgroup is not None
                 and self.workgroup.agents
@@ -187,6 +251,13 @@ class MetaEvolutionSubflow:
             ):
                 with suppress(Exception):
                     await self.workgroup.park_members()
+
+    def publish_stage(self, stage: MetaActiveStage) -> None:
+        """Persist `manifest.active_stage` and trigger a live report refresh."""
+        manifest = self.workflow.meta_store.ensure_scaffold()
+        if manifest.active_stage != stage:
+            self.workflow.meta_store.set_active_stage(manifest, stage)
+            self.workflow.request_report_refresh()
 
     async def run_round(
         self,
@@ -279,11 +350,11 @@ class MetaEvolutionSubflow:
 
     async def ensure_active_meta_workgroup(self) -> Workgroup | None:
         """Create or reactivate the `meta` workgroup with live `MetaArchitect` and `MetaChecker`."""
-        saved_names = (
-            discover_meta_saved_names(self.workflow.session_directory)
-            if self.workflow.resume
-            else None
-        )
+        saved_names: dict[str, str] | None = None
+        if self.workflow.resume:
+            saved_names = dict(self.workflow.checkpoint.meta_members) or discover_meta_saved_names(
+                self.workflow.session_directory
+            )
         group = self.workgroup or self.workflow.workgroups.workgroups_by_name.get(
             META_WORKGROUP_NAME
         )
@@ -307,10 +378,17 @@ class MetaEvolutionSubflow:
             if not self.workflow.agent_scheduler.has_healthy_quota(missing):
                 return None
             await group.start_members(self.workflow, missing, workspace_id=self.workspace_id)
+            self.workflow.save_checkpoint()
         return group
 
-    async def wait_for_probe_evidence(self) -> None:
-        """Block until Probe Wave 1 produces real candidate/screening trajectories or friction."""
+    async def wait_for_probe_evidence(
+        self,
+        *,
+        pre_v1_progress: Mapping[str, tuple[str, int]] | None = None,
+        friction_watermark: int = 0,
+    ) -> None:
+        """Block until Probe Wave 1 produces post-`v1` candidate/screening trajectories or friction."""
+        prior_progress = pre_v1_progress or {}
         baseline_settled_at: float | None = None
         while not self.should_stop():
             items = self.workflow.exploration_pool.list()
@@ -321,11 +399,15 @@ class MetaEvolutionSubflow:
             if baseline_done and baseline_settled_at is None:
                 baseline_settled_at = monotonic()
             non_baseline_evidence = any(
-                item.exploration_id != BASELINE_ID
+                item.exploration_id is not None
+                and item.exploration_id != BASELINE_ID
+                and not item.reused_from
                 and (
                     item.status in ("mature", "retired", "rejected")
                     or len(item.prior_stage_durations) >= 1
                 )
+                and (item.status, len(item.prior_stage_durations))
+                != prior_progress.get(item.exploration_id)
                 for item in items
             )
             _, friction_count, _ = self.evidence_counters()
@@ -333,7 +415,11 @@ class MetaEvolutionSubflow:
                 baseline_settled_at is not None
                 and (monotonic() - baseline_settled_at) >= self.workflow.probe_window_seconds
             )
-            if (baseline_done and non_baseline_evidence) or friction_count >= 2 or window_elapsed:
+            if (
+                (baseline_done and non_baseline_evidence)
+                or (friction_count - friction_watermark) >= 2
+                or window_elapsed
+            ):
                 return
             await self.wait_on_meta_wake()
 

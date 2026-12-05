@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Layer-2 (`meta_*`) workflow evolution package, prompts, and isolated package store."""
+"""Layer-2 (`meta_*`) online workflow evolution roles, subflow, and prompt templates."""
 
 from pathlib import Path
 

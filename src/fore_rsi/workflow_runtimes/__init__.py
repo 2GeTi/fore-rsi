@@ -54,6 +54,15 @@ if TYPE_CHECKING:
         validate_knowledge_markdown,
         validate_knowledge_tree,
     )
+    from fore_rsi.workflow_runtimes.meta_workflow_store import (
+        META_WORKFLOW_DIR_NAME,
+        BasePatchRecord,
+        MetaActiveStage,
+        MetaRevisionRecord,
+        MetaRevisionStage,
+        MetaWorkflowManifest,
+        MetaWorkflowStore,
+    )
     from fore_rsi.workflow_runtimes.run_state import WorkflowState
     from fore_rsi.workflow_runtimes.shared_docs import (
         SHARED_DIR_NAME,
@@ -86,6 +95,7 @@ LAZY_EXPORTS = {
     "AgentScheduler": "fore_rsi.workflow_runtimes.agent_scheduler:AgentScheduler",
     "AgentState": "fore_rsi.workflow_runtimes.base_agent:AgentState",
     "BaseAgent": "fore_rsi.workflow_runtimes.base_agent:BaseAgent",
+    "BasePatchRecord": "fore_rsi.workflow_runtimes.meta_workflow_store:BasePatchRecord",
     "BaseWorkflow": "fore_rsi.workflow_runtimes.base_workflow:BaseWorkflow",
     "ExpectedToolCalls": "fore_rsi.workflow_runtimes.base_agent:ExpectedToolCalls",
     "ExperimentMetricResult": "fore_rsi.workflow_runtimes.experiment_report:ExperimentMetricResult",
@@ -98,7 +108,13 @@ LAZY_EXPORTS = {
     "KnowledgeBase": "fore_rsi.workflow_runtimes.knowledge_base:KnowledgeBase",
     "KnowledgeEntry": "fore_rsi.workflow_runtimes.knowledge_base:KnowledgeEntry",
     "KnowledgeKind": "fore_rsi.workflow_runtimes.knowledge_base:KnowledgeKind",
+    "META_WORKFLOW_DIR_NAME": "fore_rsi.workflow_runtimes.meta_workflow_store:META_WORKFLOW_DIR_NAME",
     "MemberUsage": "fore_rsi.agent_runtimes.usage:MemberUsage",
+    "MetaActiveStage": "fore_rsi.workflow_runtimes.meta_workflow_store:MetaActiveStage",
+    "MetaRevisionRecord": "fore_rsi.workflow_runtimes.meta_workflow_store:MetaRevisionRecord",
+    "MetaRevisionStage": "fore_rsi.workflow_runtimes.meta_workflow_store:MetaRevisionStage",
+    "MetaWorkflowManifest": "fore_rsi.workflow_runtimes.meta_workflow_store:MetaWorkflowManifest",
+    "MetaWorkflowStore": "fore_rsi.workflow_runtimes.meta_workflow_store:MetaWorkflowStore",
     "MetricTarget": "fore_rsi.workflow_runtimes.experiment_report:MetricTarget",
     "ModelPricing": "fore_rsi.agent_runtimes.usage:ModelPricing",
     "PricingTier": "fore_rsi.agent_runtimes.usage:PricingTier",
@@ -136,11 +152,13 @@ LAZY_EXPORTS = {
 
 __all__ = [
     "ACTIVE_EXPLORATION_STATUSES",
+    "META_WORKFLOW_DIR_NAME",
     "SHARED_DIR_NAME",
     "AgentAllocation",
     "AgentScheduler",
     "AgentState",
     "BaseAgent",
+    "BasePatchRecord",
     "BaseWorkflow",
     "ExpectedToolCalls",
     "ExperimentMetricResult",
@@ -154,6 +172,11 @@ __all__ = [
     "KnowledgeEntry",
     "KnowledgeKind",
     "MemberUsage",
+    "MetaActiveStage",
+    "MetaRevisionRecord",
+    "MetaRevisionStage",
+    "MetaWorkflowManifest",
+    "MetaWorkflowStore",
     "MetricTarget",
     "ModelPricing",
     "PricingTier",

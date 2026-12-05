@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Coroutine, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -31,6 +32,13 @@ from fore_rsi.utils.prompt_renderer import merge_prompts, render_prompt_from_dir
 from fore_rsi.workflow_runtimes.agent_scheduler import AgentAllocation
 from fore_rsi.workflow_runtimes.base_agent import BaseAgent
 from fore_rsi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
+from fore_rsi.workflow_runtimes.meta_workflow_store import (
+    MAX_META_REVISIONS,
+    MetaWorkflowManifest,
+    MetaWorkflowStore,
+    SourceStatMap,
+    snapshot_source_tree_stats,
+)
 from fore_rsi.workflow_runtimes.task import TaskRevision
 
 from . import PROMPTS_DIR as META_PROMPTS_DIR
@@ -38,13 +46,6 @@ from .agents import (
     MetaArchitectAgent,
     MetaCheckerAgent,
     WorkflowEvolutionSubmission,
-)
-from .package_store import (
-    MAX_META_REVISIONS,
-    MetaWorkflowManifest,
-    MetaWorkflowStore,
-    SourceStatMap,
-    snapshot_source_tree_stats,
 )
 from .subflow import PROBE_EXPLORER_CAP, MetaEvolutionSubflow
 
@@ -102,6 +103,17 @@ class MetaWorkflowMixin(DefaultWorkflow):
                 f"'fore-rsi delete --session {session_directory.name}' or choose a new session name."
             ) from error
 
+    def paused_checkpoint_members(self) -> set[tuple[str, str]]:
+        """Exclude `meta` members from standby `PAUSED` badges once evolution has converged."""
+        paused = super().paused_checkpoint_members()
+        with suppress(OSError, ValueError, KeyError, TypeError):
+            manifest = self.meta_store.read_manifest()
+            if manifest is not None and (
+                manifest.converged or manifest.resolved_active_stage() == "converged"
+            ):
+                paused = {entry for entry in paused if entry[0] != "meta"}
+        return paused
+
     def effective_team_roles(
         self,
         roles: Mapping[str, Sequence[AgentAllocation]],
@@ -130,28 +142,20 @@ class MetaWorkflowMixin(DefaultWorkflow):
         return self.meta_store.validate_package(
             manifest,
             fallback_prompts_dirs=super().active_prompts_dirs(),
+            required_base_cls=DefaultWorkflow,
             fore_rsi_source_root=self.fore_rsi_source_root,
             baseline_source_stats=self.baseline_source_stats,
         )
-
-    async def before_exploration_start(
-        self,
-        workspace_id: str,
-        start_revision: TaskRevision,
-    ) -> None:
-        """Run `v1` bootstrap (or remount saved `v1..v3` on resume) before Layer-1 subflows start."""
-        self.meta_subflow = MetaEvolutionSubflow(self, workspace_id)
-        await self.meta_subflow.bootstrap_before_exploration(start_revision)
 
     def extra_subflow_workers(
         self,
         workspace_id: str,
         start_revision: TaskRevision,
     ) -> Sequence[Coroutine[Any, Any, object]]:
-        """Schedule `MetaEvolutionSubflow.run()` (`v2` probe -> `v3` co-evolve) alongside Layer 1."""
-        if self.meta_subflow is None:
-            self.meta_subflow = MetaEvolutionSubflow(self, workspace_id)
-        return (self.meta_subflow.run(),)
+        """Prime probe caps or saved `v1..v3` overlays, then supervise `MetaEvolutionSubflow.run`."""
+        self.meta_subflow = MetaEvolutionSubflow(self, workspace_id)
+        self.meta_subflow.prepare_for_launch()
+        return (self.meta_subflow.run(start_revision),)
 
     def set_explorer_quota_cap(self, cap: int | None) -> None:
         """Update `self.explorer_quota_cap` and wake `ExplorationSubflow` capacity observers."""
@@ -169,6 +173,7 @@ class MetaWorkflowMixin(DefaultWorkflow):
         loaded_cls = self.meta_store.validate_package(
             manifest,
             fallback_prompts_dirs=super().active_prompts_dirs(),
+            required_base_cls=DefaultWorkflow,
         )
         pkg_dir = self.meta_store.package_directory(manifest)
         prompts_dir = (pkg_dir / "prompts").resolve()

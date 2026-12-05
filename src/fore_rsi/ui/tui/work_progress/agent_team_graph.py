@@ -238,18 +238,41 @@ class AgentTeamGraph(ScrollView):
             self.place_card(card)
             ctrl_y += card.height + TEAM_ROW_GAP
 
-        for meta_member in meta_members:
-            card = self.build_singleton_card(
-                meta_member,
-                x=CTRL_X,
-                y=ctrl_y,
-                width=CTRL_WIDTH,
-                live=live,
-                completed=completed,
-                shared_model=shared_model,
+        if meta_members:
+            busy_meta_count = sum(
+                1
+                for m in meta_members
+                if live
+                and effective_member_state(m.state, live=live, completed=completed)
+                in ("running", "queued")
             )
-            self.place_card(card)
-            ctrl_y += card.height + TEAM_ROW_GAP
+            meta_manifest = getattr(self.app, "meta_manifest", None)
+            if meta_manifest is not None and meta_manifest.revision > 0:
+                meta_suffix = f"v{meta_manifest.revision}/{meta_manifest.max_revisions}" + (
+                    " ✓" if meta_manifest.converged else ""
+                )
+            else:
+                meta_suffix = f"{busy_meta_count}/{len(meta_members)}"
+            meta_hdr = Text(
+                f"{self.app.tr('Workflow evolution')} · {meta_suffix}",
+                style="bold dim",
+                no_wrap=True,
+            )
+            meta_hdr.truncate(CTRL_WIDTH, overflow="ellipsis", pad=True)
+            self.box_lines[CTRL_X, ctrl_y] = (CTRL_WIDTH, meta_hdr)
+            ctrl_y += 1
+            for meta_member in meta_members:
+                card = self.build_singleton_card(
+                    meta_member,
+                    x=CTRL_X,
+                    y=ctrl_y,
+                    width=CTRL_WIDTH,
+                    live=live,
+                    completed=completed,
+                    shared_model=shared_model,
+                )
+                self.place_card(card)
+                ctrl_y += card.height + TEAM_ROW_GAP
 
         if pool_checkers:
             busy_ck_count = sum(
@@ -429,9 +452,9 @@ class AgentTeamGraph(ScrollView):
         live: bool,
         completed: bool,
         shared_model: str,
-        watchdog_reviews: int,
+        watchdog_reviews: int = 0,
     ) -> TeamPlacedCard:
-        """Build a four-row Coordinator or Watchdog card with its model in the border."""
+        """Build a four-row Coordinator, Watchdog, or Meta-evolution card with its model in the border."""
         eff_state = effective_member_state(member.state, live=live, completed=completed)
         working = live and eff_state in ("running", "queued")
         color = (
@@ -439,11 +462,11 @@ class AgentTeamGraph(ScrollView):
             if eff_state == "failed"
             else (
                 COLOR_LAVENDER
-                if member.role == "Coordinator"
+                if member.role == "Coordinator" or (member.workgroup == "meta" and working)
                 else (COLOR_SKY if working else "default")
             )
         )
-        muted = eff_state in ("paused", "sleeping") and not working
+        muted = eff_state in ("paused", "sleeping", "retired") and not working
         group_badge = self.localize_group_badge(member.workgroup)
         member_model = format_member_model(member)
         model_badge = Text(member_model if member_model != shared_model else "", no_wrap=True)
@@ -459,7 +482,14 @@ class AgentTeamGraph(ScrollView):
             reviews_note = self.app.tr("{count} reviews").format(count=watchdog_reviews)
             status_text = f"{status_text} · {reviews_note}"
 
-        base_glyph = "✕" if eff_state == "failed" else "○"
+        manifest = getattr(self.app, "meta_manifest", None) if member.workgroup == "meta" else None
+        meta_converged = bool(
+            manifest is not None
+            and not working
+            and eff_state != "failed"
+            and (manifest.converged or manifest.resolved_active_stage() == "converged")
+        )
+        base_glyph = "✕" if eff_state == "failed" else ("✓" if meta_converged else "○")
         status_style = (
             "dim"
             if muted
@@ -837,6 +867,15 @@ class AgentTeamGraph(ScrollView):
                 return f"{label} · {sub_note}"
             return label
 
+        if member.workgroup == "meta" and eff_state != "failed":
+            manifest = getattr(self.app, "meta_manifest", None)
+            if manifest is not None and (
+                manifest.converged or manifest.resolved_active_stage() == "converged"
+            ):
+                return self.app.tr("Converged (v{revision})").format(
+                    revision=manifest.revision
+                )
+
         if eff_state != "paused":
             if member.role == "Explorer" and member.group_stage == "await_experiment" and item_tag:
                 if member.item_id in queued_ids:
@@ -846,6 +885,20 @@ class AgentTeamGraph(ScrollView):
                 if member.monitoring_gpu:
                     return self.app.tr("Running {item}…").format(item=item_tag)
                 return self.app.tr("Monitoring {item}").format(item=item_tag)
+            if member.workgroup == "meta" and eff_state in ("sleeping", "retired", "ready"):
+                manifest = getattr(self.app, "meta_manifest", None)
+                if manifest is not None:
+                    stage = manifest.resolved_active_stage()
+                    if stage == "probing":
+                        return self.app.tr("Standby · probing (v{revision}/{limit})").format(
+                            revision=max(1, manifest.revision),
+                            limit=manifest.max_revisions,
+                        )
+                    if stage == "observing":
+                        return self.app.tr("Standby · observing (v{revision}/{limit})").format(
+                            revision=manifest.revision,
+                            limit=manifest.max_revisions,
+                        )
 
         state_labels = {
             "ready": "Ready",
@@ -1036,6 +1089,10 @@ def build_agent_team_snapshot(
             saved_members["global", str(coord_name)] = ("Coordinator", "paused")
         if isinstance(wd := raw_checkpoint.get("watchdog"), list) and len(wd) >= 2:
             saved_members[str(wd[0]), str(wd[1])] = ("Watchdog", "paused")
+        if isinstance(meta_map := raw_checkpoint.get("meta_members"), Mapping):
+            for role_key, ag_name in meta_map.items():
+                if ag_name:
+                    saved_members["meta", str(ag_name)] = (str(role_key), "paused")
         if isinstance(ck_pool := raw_checkpoint.get("checker_pool_agents"), list):
             for ck_name in ck_pool:
                 if ck_name:

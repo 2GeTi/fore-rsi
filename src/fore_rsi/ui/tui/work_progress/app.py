@@ -60,6 +60,10 @@ from fore_rsi.workflow_runtimes.knowledge_base import (
     KnowledgeBase,
     KnowledgeEntry,
 )
+from fore_rsi.workflow_runtimes.meta_workflow_store import (
+    MetaWorkflowManifest,
+    MetaWorkflowStore,
+)
 from fore_rsi.workflow_runtimes.run_state import WorkflowState
 from fore_rsi.workflow_runtimes.shared_docs import SharedDocEntry, SharedDocs
 from fore_rsi.workflow_runtimes.task import (
@@ -78,7 +82,12 @@ from .agent_team_graph import (
     build_agent_team_snapshot,
 )
 from .details import SESSION_TABS, ProgressDetails
-from .exploration_graph import ExplorationGraph, GraphNode, nodes_equal
+from .exploration_graph import (
+    ExplorationGraph,
+    GraphNode,
+    MetaWorkflowNode,
+    nodes_equal,
+)
 from .i18n import (
     ACTIVE_STATUSES,
     COLOR_AMBER,
@@ -249,6 +258,11 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.meta_knowledge_entries: list[KnowledgeEntry] = []
         self.shared_docs = SharedDocs(self.session_directory)
         self.shared_entries: list[SharedDocEntry] = []
+        self.meta_store = MetaWorkflowStore(self.session_directory)
+        self.meta_manifest_sig: tuple[int, int] | None = None
+        self.meta_manifest: MetaWorkflowManifest | None = None
+        self.meta_package_files: list[tuple[str, Path]] = []
+        self.meta_revision_files: dict[int, list[tuple[str, Path]]] = {}
         self.language_path = ui_language_path()
         self.language_mtime_ns: int | None = None
         self.language = self.poll_language_file()
@@ -390,8 +404,13 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             knowledge_entries,
             meta_knowledge_entries,
             shared_entries,
+            next_meta_sig,
+            meta_manifest,
+            meta_package_files,
+            meta_revision_files,
             team_snapshot,
         ) = await asyncio.to_thread(self.poll_disk_snapshot)
+        self.meta_manifest_sig = next_meta_sig
         state = (
             None
             if workflow is None
@@ -419,6 +438,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             knowledge_entries,
             meta_knowledge_entries,
             shared_entries,
+            meta_manifest,
+            meta_package_files,
+            meta_revision_files,
             team_snapshot,
         ) != (
             self.task_goal,
@@ -436,6 +458,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             self.knowledge_entries,
             self.meta_knowledge_entries,
             self.shared_entries,
+            self.meta_manifest,
+            self.meta_package_files,
+            self.meta_revision_files,
             self.team_snapshot,
         ):
             (
@@ -451,6 +476,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 self.knowledge_entries,
                 self.meta_knowledge_entries,
                 self.shared_entries,
+                self.meta_manifest,
+                self.meta_package_files,
+                self.meta_revision_files,
                 self.team_snapshot,
             ) = (
                 task_goal,
@@ -465,6 +493,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 knowledge_entries,
                 meta_knowledge_entries,
                 shared_entries,
+                meta_manifest,
+                meta_package_files,
+                meta_revision_files,
                 team_snapshot,
             )
             changed = True
@@ -484,7 +515,10 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             self.stopping_mode = None
             changed = True
 
-        if changed or (self.selected is None and (self.items or self.report_paths)):
+        if changed or (
+            self.selected is None
+            and (self.items or self.report_paths or self.meta_manifest is not None)
+        ):
             self.redraw()
         await self.sync_sidebar_resume_metadata()
         if self.details_visible:
@@ -504,6 +538,10 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         list[KnowledgeEntry],
         list[KnowledgeEntry],
         list[SharedDocEntry],
+        tuple[int, int] | None,
+        MetaWorkflowManifest | None,
+        list[tuple[str, Path]],
+        dict[int, list[tuple[str, Path]]],
         AgentTeamSnapshot,
     ]:
         """Execute all synchronous session disk reads inside a single background thread."""
@@ -526,6 +564,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         knowledge_entries = self.knowledge_base.list_session(KNOWLEDGE_KIND)
         meta_knowledge_entries = self.knowledge_base.list_session(META_KNOWLEDGE_KIND)
         shared_entries = self.shared_docs.list_entries()
+        next_meta_sig, meta_manifest, meta_package_files, meta_revision_files = (
+            self.read_meta_snapshot()
+        )
         team_snapshot = self.read_team_snapshot(len(paths))
 
         raw_state = None if workflow is None else str(workflow.get("state", WorkflowState.UNKNOWN))
@@ -551,8 +592,44 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             knowledge_entries,
             meta_knowledge_entries,
             shared_entries,
+            next_meta_sig,
+            meta_manifest,
+            meta_package_files,
+            meta_revision_files,
             team_snapshot,
         )
+
+    def read_meta_snapshot(
+        self,
+    ) -> tuple[
+        tuple[int, int] | None,
+        MetaWorkflowManifest | None,
+        list[tuple[str, Path]],
+        dict[int, list[tuple[str, Path]]],
+    ]:
+        """Read `<session>/meta_workflow/manifest.json` and active/revision file lists when modified."""
+        sig = file_stat_signature(self.meta_store.manifest_path)
+        if sig is None:
+            return (None, None, [], {})
+        if sig == self.meta_manifest_sig:
+            return (sig, self.meta_manifest, self.meta_package_files, self.meta_revision_files)
+        try:
+            manifest = self.meta_store.read_manifest()
+        except (OSError, ValueError, KeyError, TypeError):
+            return (
+                self.meta_manifest_sig,
+                self.meta_manifest,
+                self.meta_package_files,
+                self.meta_revision_files,
+            )
+        if manifest is None:
+            return (None, None, [], {})
+        pkg_files = self.meta_store.list_package_files(manifest)
+        rev_files = {
+            record.revision: self.meta_store.list_package_files(manifest, revision=record.revision)
+            for record in manifest.history
+        }
+        return (sig, manifest, pkg_files, rev_files)
 
     def read_team_snapshot(self, watchdog_count: int) -> AgentTeamSnapshot:
         """Read `runtime/agent_states.json` + `checkpoint.json` + pool into `AgentTeamSnapshot`."""
@@ -632,15 +709,38 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         visible = [item for item in self.items if item.exploration_id not in hidden]
         if selection is None:
             selection = self.selected
-        if not isinstance(selection, Path) or selection not in self.report_paths:
+        if isinstance(selection, Path) and selection in self.report_paths:
+            pass
+        elif isinstance(selection, MetaWorkflowNode) and self.meta_manifest is not None:
+            max_rev = max(
+                1,
+                self.meta_manifest.revision
+                + (1 if self.show_live_progress and self.meta_manifest.is_evolving_round else 0),
+            )
+            if selection.revision > max_rev:
+                selection = MetaWorkflowNode(max_rev)
+        else:
             old_id = selection.exploration_id if isinstance(selection, ExplorationItem) else None
             selection = next((item for item in visible if item.exploration_id == old_id), None)
             if selection is None:
-                selection = visible[0] if visible else next(iter(self.report_paths), None)
+                selection = (
+                    visible[0]
+                    if visible
+                    else (
+                        next(iter(self.report_paths), None)
+                        or (
+                            MetaWorkflowNode(max(1, self.meta_manifest.revision))
+                            if self.meta_manifest is not None
+                            else None
+                        )
+                    )
+                )
         if not nodes_equal(selection, self.selected):
             self.details.reset_node_state()
         self.selected = selection
-        has_graph_nodes = bool(visible or self.report_paths)
+        has_graph_nodes = bool(
+            visible or self.report_paths or self.meta_manifest is not None
+        )
         has_team_nodes = bool(
             self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
         )
@@ -656,7 +756,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             with graph_tabs.prevent(Tabs.TabActivated):
                 graph_tabs.active = target_graph_tab
 
-        self.graph.show_items(self.items, selection, hidden, self.report_paths)
+        self.graph.show_items(
+            self.items, selection, hidden, self.report_paths, self.meta_manifest
+        )
         self.team_graph.show_team(
             self.team_snapshot,
             live=self.show_live_progress,
@@ -727,7 +829,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             if self.display_status(item) == self.hidden_status
         }
         has_graph_nodes = bool(
-            any(item.exploration_id not in hidden for item in self.items) or self.report_paths
+            any(item.exploration_id not in hidden for item in self.items)
+            or self.report_paths
+            or self.meta_manifest is not None
         )
         has_team_nodes = bool(
             self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
@@ -801,6 +905,26 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.details.show_selection()
         await self.details.refresh_file()
 
+    async def action_toggle_meta_file(self, rel_path: str) -> None:
+        """Expand or collapse one generated file under `<session>/meta_workflow/<slug>/`."""
+        if rel_path in self.details.expanded_meta_files:
+            self.details.expanded_meta_files.remove(rel_path)
+            self.details.show_selection()
+            return
+        self.details.expanded_meta_files.add(rel_path)
+        self.details.show_selection()
+        await self.details.refresh_file()
+
+    async def action_toggle_base_patch(self, slug: str) -> None:
+        """Expand or collapse one proposed base patch under `<session>/meta_workflow/base_patches/`."""
+        if slug in self.details.expanded_base_patches:
+            self.details.expanded_base_patches.remove(slug)
+            self.details.show_selection()
+            return
+        self.details.expanded_base_patches.add(slug)
+        self.details.show_selection()
+        await self.details.refresh_file()
+
     def action_toggle_members(self) -> None:
         """Expand or collapse per-member token/cost breakdown rows inside `Cost & usage`."""
         self.details.members_expanded = not self.details.members_expanded
@@ -846,6 +970,31 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.details.show_selection()
         if not self.details_visible:
             await self.action_toggle_details()
+
+    async def action_show_workflow(self) -> None:
+        """Open the session-wide `Workflow` evolution tab when clicked in `#masthead` or `Overview`."""
+        if self.meta_manifest is None:
+            return
+        self.details.tab = "workflow-tab"
+        self.details.pinned_session_tab = True
+        self.apply_split()
+        self.details.show_selection()
+        if not self.details_visible:
+            await self.action_toggle_details()
+        else:
+            await self.details.refresh_file()
+
+    async def action_select_meta_revision(self, revision: int) -> None:
+        """Select `Workflow v<revision>` in `Lineage` and inspect its snapshot in `Workflow`."""
+        if self.meta_manifest is None:
+            return
+        target = MetaWorkflowNode(revision)
+        self.selected = target
+        self.graph.update_selection(target)
+        self.details.tab = "workflow-tab"
+        self.details.pinned_session_tab = True
+        self.details.show_selection()
+        await self.details.refresh_file()
 
     # -------------------------------------------------------------------------
     # Single-row status + filter masthead, blocker diagnostics, and filtering
@@ -1049,7 +1198,14 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             label = f"{self.tr('Exploration groups')} {active}/{quota_text}"
             if quota == 0:
                 label += f" ({self.tr('New explorations paused' if active else 'Paused')})"
+            elif self.is_meta_probe_capped(quota):
+                label += f" ({self.tr('probe')})"
             segments.append(Text(label, style="bold"))
+
+        if self.meta_manifest is not None:
+            wf_badge, wf_tip = self.format_meta_masthead_badge(self.meta_manifest)
+            segments.append(wf_badge)
+            details.append(wf_tip)
 
         if self.show_live_progress and self.session_progress.experiment_blocker:
             title = self.tr("Experiment team blocked")
@@ -1069,6 +1225,35 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         status.update(line)
         status.tooltip = Text("\n\n".join(details)) if details else None
         self.update_cost_badge()
+
+    def is_meta_probe_capped(self, quota: int | str) -> bool:
+        """Return whether `quota` is currently throttled by Layer-2 Probe Wave 1 (`cap=2`)."""
+        manifest = self.meta_manifest
+        return bool(
+            manifest is not None
+            and not manifest.converged
+            and manifest.revision <= 1
+            and quota == 2
+        )
+
+    def format_meta_masthead_badge(self, manifest: MetaWorkflowManifest) -> tuple[Text, str]:
+        """Build the clickable `Workflow v1..v3` status pill and tooltip for `#masthead`."""
+        from .workflow_tab import format_meta_stage_summary
+
+        click = {"@click": "app.show_workflow"}
+        stage_text, stage_color = format_meta_stage_summary(
+            self, manifest, live=self.show_live_progress
+        )
+        badge = Text(no_wrap=True)
+        badge.append(stage_text, Style(color=stage_color, bold=True, meta=click))
+        if patch_count := len(manifest.base_patches):
+            tpl = "{count} patch" if patch_count == 1 else "{count} patches"
+            badge.append(
+                f" · {self.tr(tpl).format(count=patch_count)}",
+                Style(dim=True, meta=click),
+            )
+        tip = self.tr("Click to inspect evolved workflow code, revisions, and base patches")
+        return (badge, tip)
 
     def update_cost_badge(self) -> None:
         """Render the right-aligned clickable `#session-cost` summary in `#masthead`."""
@@ -1267,6 +1452,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             ("lineage-graph-tab", "Lineage"),
             ("team-graph-tab", "Agent team"),
             ("overview-tab", "Overview"),
+            ("workflow-tab", "Workflow"),
             ("cost-tab", "Cost & usage"),
             ("shared-tab", "Message space"),
             ("knowledge-tab", "Task knowledge"),

@@ -98,10 +98,10 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             validate_workflow_spec,
         )
 
-        config.workflow.workflow_name = canonicalize_workflow_spec(
-            config.workflow.workflow_name
-        )
         try:
+            config.workflow.workflow_name = canonicalize_workflow_spec(
+                config.workflow.workflow_name
+            )
             validate_workflow_spec(config.workflow.workflow_name)
         except ValueError as error:
             print(f"fore-rsi: {error}", file=sys.stderr)

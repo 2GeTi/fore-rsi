@@ -43,6 +43,7 @@ from .i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
     COLOR_GREEN,
+    COLOR_LAVENDER,
     COLOR_ROSE,
     COLOR_SKY,
     STATUS_STYLES,
@@ -87,7 +88,8 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
     app = details.app
     items: list[ExplorationItem] = app.items
     goal = clean_goal_display(app.task_goal)
-    if not goal and not items:
+    meta_manifest = app.meta_manifest
+    if not goal and not items and meta_manifest is None:
         return Text(app.empty_message(), style="dim")
 
     parts: list[RenderableType] = []
@@ -144,6 +146,30 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                     style=Style(color=COLOR_BLUE, meta={"@click": "app.toggle_goal"}),
                 )
             )
+
+    # Section 2b: Concise Layer-2 workflow evolution link (shown only on `meta_*` sessions).
+    if meta_manifest is not None:
+        from .workflow_tab import format_meta_stage_summary
+
+        if parts:
+            parts.append(Text(""))
+        stage_text, stage_color = format_meta_stage_summary(
+            app, meta_manifest, live=app.show_live_progress
+        )
+        wf_line = Text("  ")
+        wf_line.append(stage_text, style=f"bold {stage_color}")
+        wf_line.append(f"  ({meta_manifest.workflow_slug})", style="dim")
+        if patch_n := len(meta_manifest.base_patches):
+            patch_tpl = "{count} patch" if patch_n == 1 else "{count} patches"
+            wf_line.append(
+                f" · {app.tr(patch_tpl).format(count=patch_n)}",
+                style=COLOR_LAVENDER,
+            )
+        wf_line.append(
+            f"  ▸ {app.tr('Inspect workflow →')}",
+            style=Style(color=COLOR_BLUE, meta={"@click": "app.show_workflow"}),
+        )
+        parts.append(MaxWidthBlock(wf_line, max_width=PROSE_MAX_WIDTH))
 
     # Section 3: Condition-grouped benchmark tables (shown when numeric measurements exist).
     active_conditions = active_benchmark_conditions(details)
@@ -423,6 +449,12 @@ def active_prenode_activities(details: ProgressDetails) -> list[tuple[str, str]]
             "select_direction",
             "check_direction",
             "resume_guidance",
+            "bootstrap_workflow",
+            "evolve_workflow_probe",
+            "evolve_workflow_co_evolve",
+            "check_evolution_bootstrap",
+            "check_evolution_probe",
+            "check_evolution_co_evolve",
         ):
             wg_label = app.team_graph.localize_group_badge(member.workgroup)
             actor = f"{wg_label} ({member.agent})"

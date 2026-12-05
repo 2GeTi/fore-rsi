@@ -21,6 +21,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import ContentSwitcher, Tab, Tabs
 
 from fore_rsi.reporting import BASELINE_ID
+from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem
 from fore_rsi.workflow_runtimes.knowledge_base import HTML_COMMENT_RE
 
 from .cost_tab import render_cost_view
@@ -36,12 +37,13 @@ from .detail_widgets import (
     section_heading,
     summarize_lead_text,
 )
+from .exploration_graph import MetaWorkflowNode
 from .i18n import COLOR_BLUE
 from .node_tabs import render_experiments_view, render_proposal_view
 from .overview_tab import OVERVIEW_NOTE_CELLS, render_overview_view
+from .workflow_tab import active_meta_package_view, render_workflow_view
 
 if TYPE_CHECKING:
-    from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem
     from fore_rsi.workflow_runtimes.knowledge_base import KnowledgeEntry
     from fore_rsi.workflow_runtimes.shared_docs import SharedDocEntry
 
@@ -50,9 +52,10 @@ __all__ = [
     "ProgressDetails",
 ]
 
-SESSION_TABS = ("overview-tab", "cost-tab", "shared-tab", "knowledge-tab")
+SESSION_TABS = ("overview-tab", "workflow-tab", "cost-tab", "shared-tab", "knowledge-tab")
 TAB_PANES: dict[str, tuple[str, str]] = {
     "overview-tab": ("overview-pane", "overview-body"),
+    "workflow-tab": ("workflow-pane", "workflow-body"),
     "cost-tab": ("cost-pane", "cost-body"),
     "shared-tab": ("shared-pane", "shared-body"),
     "knowledge-tab": ("knowledge-pane", "knowledge-body"),
@@ -85,6 +88,8 @@ class ProgressDetails(Vertical):
         self.members_expanded = False
         self.expanded_knowledge_keys: set[str] = set()
         self.expanded_shared_keys: set[str] = set()
+        self.expanded_meta_files: set[str] = set()
+        self.expanded_base_patches: set[str] = set()
         self.file_cache: dict[Path, tuple[int, int, str, Markdown | None]] = {}
         self.markdown_cache: dict[str, Markdown] = {}
         self.pane_signatures: dict[str, object] = {}
@@ -95,6 +100,7 @@ class ProgressDetails(Vertical):
         with Horizontal(id="detail-bar"):
             tabs = Tabs(
                 Tab(self.app.tr("Overview"), id="overview-tab"),
+                Tab(self.app.tr("Workflow"), id="workflow-tab"),
                 Tab(self.app.tr("Cost & usage"), id="cost-tab"),
                 Tab(self.app.tr("Message space"), id="shared-tab"),
                 Tab(self.app.tr("Task knowledge"), id="knowledge-tab"),
@@ -147,11 +153,14 @@ class ProgressDetails(Vertical):
         """Update visible tabs and active tab selection to match `self.app.selected`."""
         selected = self.app.selected
         is_watchdog = isinstance(selected, Path)
-        has_item = selected is not None and not is_watchdog
+        is_meta_node = isinstance(selected, MetaWorkflowNode)
+        has_item = isinstance(selected, ExplorationItem)
+        has_meta = self.app.meta_manifest is not None
         has_shared = bool(self.app.shared_entries)
         has_knowledge = bool(self.app.knowledge_entries or self.app.meta_knowledge_entries)
 
         self.query_one("#overview-tab", Tab).display = True
+        self.query_one("#workflow-tab", Tab).display = has_meta
         self.query_one("#cost-tab", Tab).display = True
         self.query_one("#shared-tab", Tab).display = has_shared
         self.query_one("#knowledge-tab", Tab).display = has_knowledge
@@ -160,14 +169,21 @@ class ProgressDetails(Vertical):
         self.query_one("#watchdog-tab", Tab).display = is_watchdog
 
         if node_clicked:
-            self.pinned_session_tab = False
-            self.tab = (
-                "watchdog-tab"
-                if is_watchdog
-                else (self.node_tab if has_item else "overview-tab")
-            )
+            if is_watchdog:
+                self.pinned_session_tab = False
+                self.tab = "watchdog-tab"
+            elif is_meta_node and has_meta:
+                self.pinned_session_tab = True
+                self.tab = "workflow-tab"
+            elif has_item:
+                self.pinned_session_tab = False
+                self.tab = self.node_tab
+            else:
+                self.pinned_session_tab = True
+                self.tab = "overview-tab"
         elif self.pinned_session_tab and (
             self.tab == "cost-tab"
+            or (self.tab == "workflow-tab" and has_meta)
             or (self.tab == "shared-tab" and has_shared)
             or (self.tab == "knowledge-tab" and has_knowledge)
         ):
@@ -178,6 +194,7 @@ class ProgressDetails(Vertical):
         ):
             if (
                 self.tab not in ("overview-tab", "cost-tab")
+                and not (self.tab == "workflow-tab" and has_meta)
                 and not (self.tab == "shared-tab" and has_shared)
                 and not (self.tab == "knowledge-tab" and has_knowledge)
             ):
@@ -229,11 +246,51 @@ class ProgressDetails(Vertical):
                 self.app.has_task_report,
                 self.app.session_progress,
                 self.app.team_snapshot.members,
+                self.app.meta_manifest,
                 tuple(self.app.items),
                 baseline_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
                 self.update_pane_if_changed(pane_id, body_id, sig, render_overview_view(self))
+            return
+
+        # Mode 1a-meta: Session-wide `Workflow` (`<session>/meta_workflow/`).
+        if self.tab == "workflow-tab":
+            manifest = self.app.meta_manifest
+            active_files, active_pkg_dir, snapshot_rev = active_meta_package_view(self.app)
+            pkg_file_sigs = tuple(
+                (rel, self.file_cache.get(path, (0, 0))[0])
+                for rel, path in active_files
+                if rel in self.expanded_meta_files
+            )
+            patch_sigs = (
+                tuple(
+                    (
+                        patch.slug,
+                        self.file_cache.get(self.app.meta_store.directory / patch.rationale_file, (0, 0))[0],
+                        self.file_cache.get(self.app.meta_store.directory / patch.patch_file, (0, 0))[0],
+                    )
+                    for patch in manifest.base_patches
+                    if patch.slug in self.expanded_base_patches
+                )
+                if manifest is not None
+                else ()
+            )
+            sig = (
+                lang,
+                manifest,
+                self.app.show_live_progress,
+                selected if isinstance(selected, MetaWorkflowNode) else None,
+                snapshot_rev,
+                active_pkg_dir,
+                tuple(active_files),
+                frozenset(self.expanded_meta_files),
+                frozenset(self.expanded_base_patches),
+                pkg_file_sigs,
+                patch_sigs,
+            )
+            if self.pane_signatures.get(pane_id) != sig:
+                self.update_pane_if_changed(pane_id, body_id, sig, render_workflow_view(self))
             return
 
         # Mode 1b: Session-wide `Cost & usage` breakdown (`<session>/runtime/usage.json`).
@@ -329,10 +386,10 @@ class ProgressDetails(Vertical):
             return
 
         # Mode 3: Exploration node (`Proposal` or `Experiments` tab).
-        item = selected
-        if item is None:
+        if not isinstance(selected, ExplorationItem):
             self.update_pane_if_changed(pane_id, body_id, (lang, None), Text(""))
             return
+        item = selected
 
         status_label = self.app.exploration_status_label(self.app.display_status(item), item)
         blocker = self.app.item_blocker(item)
@@ -633,6 +690,9 @@ class ProgressDetails(Vertical):
             else:
                 lexer = {
                     ".py": "python",
+                    ".j2": "jinja",
+                    ".jinja": "jinja",
+                    ".jinja2": "jinja",
                     ".sh": "bash",
                     ".bash": "bash",
                     ".cu": "cpp",
@@ -659,7 +719,10 @@ class ProgressDetails(Vertical):
             return (True, str(exc))
 
     async def refresh_file(self) -> None:
-        """Load expanded shared/knowledge/record entries or Watchdog Markdown when changed."""
+        """Load expanded workflow/shared/knowledge/record entries or Watchdog Markdown when changed."""
+        if self.tab == "workflow-tab":
+            await self.refresh_expanded_meta_files()
+            return
         if self.tab == "shared-tab":
             await self.refresh_expanded_shared_files()
             return
@@ -670,8 +733,7 @@ class ProgressDetails(Vertical):
         if (
             self.tab == "proposal-tab"
             and self.record_expanded
-            and selected is not None
-            and not isinstance(selected, Path)
+            and isinstance(selected, ExplorationItem)
         ):
             record_path = self.item_record_path(selected)
             if record_path is not None:
@@ -691,6 +753,33 @@ class ProgressDetails(Vertical):
             return
         if changed or error != self.read_error:
             self.read_error = error
+            self.show_selection()
+
+    async def refresh_expanded_meta_files(self) -> None:
+        """Load and cache any expanded `Workflow` package files or `base_patches` when changed."""
+        manifest = self.app.meta_manifest
+        if manifest is None:
+            return
+        store = self.app.meta_store
+        meta_root = store.directory.resolve()
+        active_files, _, _ = active_meta_package_view(self.app)
+        updated = False
+        for rel_file, file_path in active_files:
+            if rel_file not in self.expanded_meta_files:
+                continue
+            changed, _ = await self.cache_markdown_file(file_path, meta_root)
+            updated = updated or changed
+        for patch in manifest.base_patches:
+            if patch.slug not in self.expanded_base_patches:
+                continue
+            r_changed, _ = await self.cache_markdown_file(
+                store.directory / patch.rationale_file, meta_root
+            )
+            d_changed, _ = await self.cache_markdown_file(
+                store.directory / patch.patch_file, meta_root
+            )
+            updated = updated or r_changed or d_changed
+        if updated and self.tab == "workflow-tab":
             self.show_selection()
 
     async def refresh_expanded_shared_files(self) -> None:
