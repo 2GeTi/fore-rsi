@@ -1934,7 +1934,7 @@ async def verify_submit_and_failure_reporting() -> None:
         if (
             next_round != NewExplorationRound()
             or wf.exploration_pool.get(diagnostic_id).status != "retired"
-            or wf.exploration.rounds_without_progress[wg] != 1
+            or wf.exploration.slot(wg).rounds_without_progress != 1
             or "Routine retirement after Explorer self-check" not in diagnostic_record
         ):
             raise AssertionError("A routine diagnostic should retire as no progress after Explorer self-check.")
@@ -2098,13 +2098,17 @@ async def verify_submit_and_failure_reporting() -> None:
                 "tool": "submit_exploration_check",
             },
         )
+        from fore_rsi.rsi_workflows.default.subflows.experiment_leases import (
+            watchdog_snapshot,
+        )
+
         rendered_wd = wf.render_role_prompt(
             "watchdog/review.j2",
             {
                 "revision": 2,
                 "task_file": wf.task.current_revision_file,
                 "pool": wf.exploration_pool,
-                "experiment_runtime": wf.experiments.watchdog_snapshot(),
+                "experiment_runtime": watchdog_snapshot(wf.experiments),
                 "usage_summary": pace,
                 "budget_status": watchdog_budget,
                 "reports": [],
@@ -2326,6 +2330,15 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             )
             team.queue_exploration_item_for_experiment(cid)
 
+        from fore_rsi.rsi_workflows.default.subflows.experiment_leases import (
+            describe_member_runs,
+            describe_peer_runs,
+            free_units,
+            ordered_waiting_ids,
+            unit_warm_level,
+            watchdog_snapshot,
+        )
+
         # Wave 1: 2 Experimenters receive 2 items each in one turn, saturating all 4 GPUs at once.
         async with asyncio.TaskGroup() as tg:
             team.dispatch_to_idle_experimenters(tg)
@@ -2333,8 +2346,8 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             raise AssertionError(
                 f"Expected 2x2 parallel batch across 4 GPUs, got {exp1.dispatched_batches} / {exp2.dispatched_batches}"
             )
-        if len(team.describe_peer_runs(exp2)) != 2:
-            raise AssertionError(f"Expected peer_active_runs visibility, got {team.describe_peer_runs(exp2)}")
+        if len(describe_peer_runs(team, exp2)) != 2:
+            raise AssertionError(f"Expected peer_active_runs visibility, got {describe_peer_runs(team, exp2)}")
 
         # Item 4 finished (`gpu3` free), while items 1, 2, 3 occupy `gpu0..gpu2`.
         # Wave 2 must hold `gpu3` for 3-GPU coalescing on item 5 rather than letting item 6 steal it.
@@ -2360,7 +2373,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         if (
             team.experiment_leases.get("5") != ("gpu0", "gpu2", "gpu3")
             or team.experiment_leases.get("2") != ("gpu1",)
-            or team.free_units() != ()
+            or free_units(team) != ()
         ):
             raise AssertionError(
                 f"Expected 3-GPU item #5 + 1-GPU item #2 to saturate all 4 GPUs, got leases={team.experiment_leases}"
@@ -2404,7 +2417,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         if (
             submitted_oob != {"exploration_id": "2"}
             or "2" in team.running_experiments
-            or team.free_units() != ("gpu1",)
+            or free_units(team) != ("gpu1",)
             or await exp2.check_experiments(("2",)) is not None
         ):
             raise AssertionError("Out-of-step `submit_experiment_report` did not release gpu1 cleanly.")
@@ -2496,8 +2509,8 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         team.assigned_experiments.pop(cold_long_id, None)
         team.experiment_leases.pop(cold_long_id, None)
 
-        ranked_before = team.ordered_waiting_ids(
-            active_warm_members=[exp1, exp2], free_pool=team.free_units()
+        ranked_before = ordered_waiting_ids(
+            team, active_warm_members=[exp1, exp2], free_pool=free_units(team)
         )
         if ranked_before != (hot_reuse_id, critical_synth_id, fast_screen_id, cold_long_id):
             raise AssertionError(
@@ -2524,8 +2537,8 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
 
         # Verify `MAX_FAST_LANE_BYPASSES` promotes an aged item ahead of newer fast-lane items.
         team.fast_lane_bypasses[cold_long_id] = 3
-        ranked_aged = team.ordered_waiting_ids(
-            active_warm_members=[exp1, exp2], free_pool=team.free_units()
+        ranked_aged = ordered_waiting_ids(
+            team, active_warm_members=[exp1, exp2], free_pool=free_units(team)
         )
         if ranked_aged[0] != cold_long_id:
             raise AssertionError(
@@ -2535,7 +2548,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         # Verify unit-scoped warm affinity: unrelated unit `gpu3` scores 0, and overwriting `gpu1`
         # with an unrelated run evicts `#2`'s hot direct-child affinity on `gpu1`.
         hot_item = wf.exploration_pool.get(hot_reuse_id)
-        if team.unit_warm_level(hot_item, "gpu3", {"gpu3"}, time.monotonic()) >= 2:
+        if unit_warm_level(team, hot_item, "gpu3", {"gpu3"}, time.monotonic()) >= 2:
             raise AssertionError("Unrelated unit `gpu3` should not score hot lineage affinity >= 2.")
         team.finish_measurement(
             first_picked,
@@ -2559,7 +2572,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                 estimated_seconds=1200,
             ),
         )
-        if team.unit_warm_level(hot_item, "gpu1", {"gpu1"}, time.monotonic()) != 0:
+        if unit_warm_level(team, hot_item, "gpu1", {"gpu1"}, time.monotonic()) != 0:
             raise AssertionError(
                 f"Expected cold unrelated run on `gpu1` to overwrite `#2` warm lineage, got {team.unit_warm_states.get('gpu1')!r}"
             )
@@ -2659,7 +2672,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                 team.dispatch_to_idle_experimenters(tg)
             if team.experiment_leases.get(bg_base_id) != ("gpu0",) or bg_base_id not in team.running_experiments:
                 raise AssertionError(f"Expected `{bg_base_id}` running on `gpu0`, got {team.experiment_leases}")
-            if not team.describe_member_runs(exp1)[0].get("experiment_commands"):
+            if not describe_member_runs(team, exp1)[0].get("experiment_commands"):
                 raise AssertionError("Expected `experiment_commands` in `describe_member_runs` for post-rotation recovery.")
 
             cap_false = team.set_member_capacity(exp1, False, "gpu0 saturated")
@@ -2807,9 +2820,9 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             wf.exploration_pool.update(bg_base_id, estimated_seconds=1)
             wf.experiments.running_experiments[bg_base_id] = stalled_run
             try:
-                member_snap = wf.experiments.describe_member_runs(exp1)
-                peer_snap = wf.experiments.describe_peer_runs(exp2)
-                wd_snap = wf.experiments.watchdog_snapshot()
+                member_snap = describe_member_runs(wf.experiments, exp1)
+                peer_snap = describe_peer_runs(wf.experiments, exp2)
+                wd_snap = watchdog_snapshot(wf.experiments)
                 if (
                     stalled_run.overrun_woken
                     or stalled_run.stall_wake_count != 0
@@ -3276,10 +3289,9 @@ def verify_builtin_workflows_and_prompts() -> None:
 
 async def verify_scalable_pool_usage_and_reporting() -> None:
     """Verify SQLite WAL + RAM cache coherence, multi-transcript usage, chart caching, and frontier briefs."""
+    from fore_rsi.agent_runtimes.codex.usage import CODEX_SEED_CACHE
     from fore_rsi.agent_runtimes.usage import (
-        CODEX_SEED_CACHE,
         MEMBER_USAGE_CACHE,
-        SUPPORTS_ARCHIVED_MEMBER_USAGE,
         collect_session_usage,
         collect_single_member_usage,
         encode_member_stem,
@@ -3298,9 +3310,6 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
         ExplorationPool,
         query_explorations,
     )
-
-    if not SUPPORTS_ARCHIVED_MEMBER_USAGE:
-        raise AssertionError("Expected `SUPPORTS_ARCHIVED_MEMBER_USAGE = True`.")
 
     with tempfile.TemporaryDirectory(prefix="frsi-scale-pool-") as tmp:
         sess = (Path(tmp) / "scale-session").resolve()
@@ -6093,10 +6102,10 @@ async def verify_checker_pool_and_subagents() -> None:
                     task_revision_number=1,
                 )
                 assert id3 is not None
-                wf.exploration.proposing_direction_groups.add(gpt_ex.workgroup)
+                wf.exploration.slot(gpt_ex.workgroup).proposing_direction = True
                 rev_a = asyncio.create_task(wf.checker_pool.review_direction(claude_ex, id2))
                 await asyncio.sleep(0.03)
-                wf.exploration.proposing_direction_groups.clear()
+                wf.exploration.slot(gpt_ex.workgroup).proposing_direction = False
                 rev_b = asyncio.create_task(wf.checker_pool.review_direction(second_claude_ex, id3))
                 verdict_a, verdict_b = await asyncio.gather(rev_a, rev_b)
                 if (
@@ -6111,7 +6120,7 @@ async def verify_checker_pool_and_subagents() -> None:
                         f"Unexpected coalesced batch review outcome: prompts={len(batch_prompts)}, a={verdict_a}, b={verdict_b}"
                     )
             finally:
-                wf.exploration.proposing_direction_groups.clear()
+                wf.exploration.slot(gpt_ex.workgroup).proposing_direction = False
                 wf.exploration_pool.update(id2, status="pending_confirmation")
                 sole_checker.request_submission = orig_req_sub  # type: ignore[method-assign]
                 await wf.checker_pool.close()
@@ -6788,8 +6797,19 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
 
         from rich.console import Console
 
+        from fore_rsi.ui.tui.work_progress.cost_tab import render_cost_view
+        from fore_rsi.ui.tui.work_progress.node_tabs import (
+            render_experiments_view,
+            render_proposal_view,
+        )
+        from fore_rsi.ui.tui.work_progress.overview_tab import (
+            active_prenode_activities,
+            format_overview_metric_cell,
+            render_overview_view,
+        )
+
         overview_console = Console(file=io.StringIO(), width=120, record=True)
-        overview_console.print(app.details.render_overview_view())
+        overview_console.print(render_overview_view(app.details))
         overview_text = overview_console.export_text()
         if (
             "Maximize single-node output throughput under 256K context." not in overview_text
@@ -6810,8 +6830,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         # #0 (+20%) yet regressed vs its parent #1 (-4%), so its metric cell renders muted (`dim`), not green.
         c16_key = next(k for k in app.comparable_groups if k[0] == "agentx-256k-c16")
         c16_obs_map = {obs.exploration_id: obs for obs in app.comparable_groups[c16_key]}
-        regressed_cell = app.details.format_overview_metric_cell(
-            "3", c16_key, c16_obs_map["3"], item_map=c16_obs_map, best_col_gain=25.0
+        regressed_cell = format_overview_metric_cell(
+            app.details, "3", c16_key, c16_obs_map["3"], item_map=c16_obs_map, best_col_gain=25.0
         )
         regressed_styles = [str(span.style) for span in regressed_cell.spans]
         if any("#16a34a" in st for st in regressed_styles) or not all("dim" in st for st in regressed_styles):
@@ -6833,7 +6853,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         app.action_toggle_members()
         await pilot.pause()
         cost_console = Console(file=io.StringIO(), width=120, record=True)
-        cost_console.print(app.details.render_cost_view(app.usage_summary))
+        cost_console.print(render_cost_view(app.details, app.usage_summary))
         cost_text = cost_console.export_text()
         if (
             app.details.tab != "cost-tab"
@@ -6865,7 +6885,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
 
         node_header_console = Console(file=io.StringIO(), width=120, record=True)
         node_1 = next(item for item in app.items if item.exploration_id == "1")
-        node_header_console.print(app.details.render_proposal_view(node_1))
+        node_header_console.print(render_proposal_view(app.details, node_1))
         node_header_text = node_header_console.export_text()
         if (
             "Cost $0.69" not in node_header_text and "Cost $0.70" not in node_header_text
@@ -6874,7 +6894,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
 
         app.apply_language("zh")
         zh_cost_console = Console(file=io.StringIO(), width=120, record=True)
-        zh_cost_console.print(app.details.render_cost_view(app.usage_summary))
+        zh_cost_console.print(render_cost_view(app.details, app.usage_summary))
         zh_cost_text = zh_cost_console.export_text()
         if (
             "估算成本" not in zh_cost_text
@@ -6995,7 +7015,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             )
             app.team_graph.show_team(app.team_snapshot, live=True)
             live_team_text = str(app.team_graph.canvas_surface.render())
-            prenode = app.details.active_prenode_activities()
+            prenode = active_prenode_activities(app.details)
             if (
                 "Implementing #1…" not in live_team_text
                 or "Selecting direction…" not in live_team_text
@@ -7019,7 +7039,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         app.action_toggle_commands()
         await pilot.pause()
         console = Console(file=io.StringIO(), width=110, record=True)
-        console.print(app.details.render_experiments_view(app.selected))
+        console.print(render_experiments_view(app.details, app.selected))
         body_text = console.export_text()
         if (
             not app.details.spec_expanded
@@ -7043,7 +7063,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         await app.action_jump_to_node("3", "experiment")
         await pilot.pause()
         merged_console = Console(file=io.StringIO(), width=120, record=True)
-        merged_console.print(app.details.render_experiments_view(app.selected))
+        merged_console.print(render_experiments_view(app.details, app.selected))
         merged_text = merged_console.export_text()
         if (
             "vs #0" not in merged_text

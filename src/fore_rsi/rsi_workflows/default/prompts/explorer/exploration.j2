@@ -7,48 +7,39 @@ Explore item {{ exploration_item.exploration_id }}, **{{ exploration_item.name }
 
 {{ exploration_item.description }}
 Parents: {{ exploration_item.parent_exploration_ids | tojson }} | Ancestors: {{ ancestor_ids | tojson }}
-Writable workspace: `{{ exploration_item.code_workspace_path }}`
-Accepted record (read only): `{{ exploration_record_path }}`
-Session overview: `{{ overview_report_path }}` | Target profile: `{{ target_profile_path }}` | Runbook: `{{ runbook_path }}`
-Message space: `{{ shared_directory }}` | Pool records: `{{ pool_directory }}`
+Writable workspace: `{{ exploration_item.code_workspace_path }}` | Accepted record (read-only): `{{ exploration_record_path }}`
+Overview: `{{ overview_report_path }}` | Target profile: `{{ target_profile_path }}` | Runbook: `{{ runbook_path }}` | Message space: `{{ shared_directory }}` | Pool: `{{ pool_directory }}`
 {% block extra_context_paths %}{% endblock %}{% if knowledge_base.active_session_index_path("knowledge") %}Session domain knowledge: `{{ knowledge_base.active_session_index_path("knowledge") }}`
 {% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}Session meta-knowledge: `{{ knowledge_base.active_session_index_path("meta-knowledge") }}`
 {% endif %}{% if exploration_item.prior_stage_durations %}Completed stage durations (s): {{ exploration_item.prior_stage_durations | tojson }}
 {% endif %}{% if comparison_catalog %}Target comparison keys & `#0` baselines: {{ comparison_catalog | tojson }}
-{% endif %}{% if pace_telemetry is defined and pace_telemetry %}Session resource telemetry: {{ pace_telemetry | tojson }}{% if node_spend is defined and node_spend %} | Current node usage: {{ node_spend | tojson }}{% endif %}
-{% endif %}{% if pace_telemetry is not defined or not pace_telemetry %}{% if node_spend is defined and node_spend %}Current node usage: {{ node_spend | tojson }}
-{% endif %}{% endif %}
+{% endif %}{% if (pace_telemetry is defined and pace_telemetry) or (node_spend is defined and node_spend) %}{% if pace_telemetry is defined and pace_telemetry %}Session resource telemetry: {{ pace_telemetry | tojson }}{% endif %}{% if pace_telemetry is defined and pace_telemetry and node_spend is defined and node_spend %} | {% endif %}{% if node_spend is defined and node_spend %}Current node usage: {{ node_spend | tojson }}{% endif %}
+{% endif %}
 {% if exploration_item.exploration_id == "0" %}
-You are revising baseline `#0`'s evaluation specification ({{ feedback or 'see the working record' }}). Keep all source files in `{{ exploration_item.code_workspace_path }}` unmodified; update `experiment_spec` and `target_metrics` so the Experimenter can measure the starting revision cleanly.
+Revise baseline `#0`'s evaluation specification ({{ feedback or 'see the working record' }}) while keeping all source files in `{{ exploration_item.code_workspace_path }}` unmodified; update `experiment_spec` and `target_metrics` so the Experimenter can measure the starting revision cleanly.
 {% elif exploration_item.experiment_result is not none %}
-Revise this item's workspace or `experiment_spec` after an incomplete or failed run ({% if prior_retries is defined and prior_retries %}prior retries on this stage: {{ prior_retries }}; {% endif %}{{ feedback or 'see the working record' }}). Audit and exercise the complete modified execution path end-to-end in one local/dry-run pass (all branches, attributes, shapes, and multi-step transitions) rather than fixing one traceback line per hardware dispatch, then resubmit.
+Revise this item's workspace or `experiment_spec` after an incomplete or failed run ({% if prior_retries is defined and prior_retries %}prior retries on this stage: {{ prior_retries }}; {% endif %}{{ feedback or 'see the working record' }}). Exercise the full modified call chain end-to-end locally before resubmitting rather than fixing one traceback line per hardware dispatch.
 {% elif feedback %}
 Checker requested changes: {{ feedback }}
 Revise the work in `{{ exploration_item.code_workspace_path }}` on this same item.
 {% elif exploration_item.prior_stage_durations %}
-Continue iteration on this node after {{ exploration_item.prior_stage_durations | length }} stage(s) (`{{ exploration_item.prior_stage_durations | tojson }}`s; {{ feedback or 'see archived stage findings in the working record' }}). Read `{{ exploration_record_path }}`, advance the implementation, refactoring, or evaluation scope in `{{ exploration_item.code_workspace_path }}` (keeping `#0` unedited), run local pre-flight checks, and submit either the next stage's `experiment_spec` (`has_experiment: true`) or an unmeasured milestone (`has_experiment: false`).
+Continue iteration on this node after {{ exploration_item.prior_stage_durations | length }} stage(s) (`{{ exploration_item.prior_stage_durations | tojson }}`s; {{ feedback or 'see archived stage findings in the working record' }}). Read `{{ exploration_record_path }}`, advance the implementation or evaluation scope in `{{ exploration_item.code_workspace_path }}` (keeping `#0` unedited), run local pre-flight checks, and submit the next stage (`has_experiment: true` or `false`).
 {% else %}
-Read the approved proposal, workflow notices, and parent records:
-- `{{ exploration_item.code_workspace_path }}` is automatically provisioned from your primary parent's checkout (via a locked detached `git worktree` + uncommitted-file overlay for Git checkouts, or a Copy-on-Write directory clone otherwise). Edit directly inside `{{ exploration_item.code_workspace_path }}` without modifying parent checkouts or `#0`; only re-create a manual `git worktree` if switching to an external repository under `{{ shared_cache.repos_dir.resolve() }}`.
-- For a multi-parent synthesis, start from the approved base in this workspace. Integrate one verified contribution at a time and check it against the preceding configuration to isolate gains or conflicts. Preserve parent checkouts and reuse comparable parent and `#0` results for the final evaluation.
-- For pure diagnostic studies or experiments on an unmodified parent checkout, keep `{{ exploration_item.code_workspace_path }}` lightweight (helper scripts/configs only) and place reusable harnesses or team notes in `{{ shared_directory }}/` without mutating parent checkouts.
+Workspace rules:
+- `{{ exploration_item.code_workspace_path }}` is pre-provisioned from your primary parent checkout (`git worktree` + overlay or CoW clone). Edit only inside `{{ exploration_item.code_workspace_path }}` (re-creating a `git worktree` only when switching to another repo in `{{ shared_cache.repos_dir.resolve() }}`).
+- On multi-parent synthesis, integrate one parent contribution at a time against the base to isolate gains or conflicts while reusing comparable `#0` and parent measurements.
+- On pure diagnostic studies, keep `{{ exploration_item.code_workspace_path }}` to lightweight scripts/configs and place reusable harnesses in `{{ shared_directory }}/`.
 {% endif %}
 
 {% if exploration_item.exploration_id != "0" %}
-{% block implementation_and_eval_guidance %}Carry out the investigation or implementation, consulting `{{ target_profile_path }}`, codebase internals, `knowledge_base` entries, and external literature on demand. Verify modified code paths with fast standalone local checks (syntax, compilation, imports, boundary-shape/state unit tests, reusing `{{ shared_cache.build_dir.resolve() }}`) so elementary bugs never enter multi-minute shared hardware runs.
+{% block implementation_and_eval_guidance %}Verify modified code paths locally (syntax, compilation, imports, boundary-shape/state checks, reusing `{{ shared_cache.build_dir.resolve() }}`) before requesting shared hardware.
 
-Design proportional, multi-stage `experiment_spec` plans—leaving concrete `experiment_commands`, runtime estimation (`estimated_seconds`), device/port bindings, and warm reuse mechanics to the Experimenter:
-- Multi-stage in-node progression: a single node can drive either a focused mechanism or a large multi-stage system/architectural build by iterating in place via `advance_experiment`—checkpointing an unmeasured structural milestone (`has_experiment: false`) or running a fast targeted check (`status: "reference"`, leaving untested conditions unmeasured as `—`, and batching candidate parameter/threshold points into one short harness rather than serializing separate round-trips) with diagnostic counters first, diagnosing masked gains or secondary bottlenecks across stages rather than abandoning a sound design after one run, and advancing to broader benchmarks as the implementation matures. Once verified, you may publish a checkout directly as `mature` (`publish: true`, `adopted_conditions: []`)—whether after a decisive `reference` screen or as a clean zero-metric-delta architectural foundation for child branches and multi-parent synthesis.
-- Full multi-condition evaluations (`status: "valid"`): reserve for `#0`, multi-parent syntheses, major milestone trunks, or effects observable only under full load, without forcing single-device serial execution across independent conditions. Measure only this item whenever `#0` baselines are already recorded or running.{% endblock %}
+Design proportional `experiment_spec` plans (the Experimenter owns `experiment_commands`, `estimated_seconds`, device/port bindings, and warm reuse):
+- Multi-stage progression (`advance_experiment`): checkpoint unmeasured structural milestones (`has_experiment: false`) or run fast targeted checks (`status: "reference"`, batching parameter points into one short harness and leaving untested conditions unmeasured) before broader runs; verified checkouts—including fast-screened winners and zero-metric-delta foundations—can publish as `mature` (`publish: true`, `adopted_conditions: []`).
+- Full evaluations (`status: "valid"`): reserve for `#0`, multi-parent syntheses, major trunks, or full-load-only effects without forcing single-device serial execution across independent conditions.{% endblock %}
 {% endif %}
 
-Submit your work in two lightweight steps (write Markdown directly to `.md` files, no JSON escaping):
-1. Write concise implementation notes (`<= ~400 words`, new diffs, pre-flight outputs, and stage scope only—do not repeat parent history) directly to `{{ record_draft_path }}`.
-2. If an experiment run is needed, write the evaluation specification Markdown directly to `{{ spec_draft_path }}` specifying evaluation goals, entry point/flags or helper script, target conditions, metrics/counters, and correctness invariants (without hardcoding ports, device IDs, guessed durations, single-device serial execution across independent conditions, or local copies of multi-MB traces). Leave `{{ spec_draft_path }}` unwritten if no experiment run is needed.
-3. Call `{{ tool }}` with:
-   - `exploration_id`: `{{ exploration_item.exploration_id | tojson }}`.
-   - `has_experiment`: `true` if `{{ spec_draft_path }}` was written for measurement, or `false` when no experiment run is needed.
-   - `required_units` (optional): concurrent units needed from `experiment_resources.units` (defaults to `{{ exploration_item.required_units }}`).
-   - `evaluation_mode` (optional): `"screen"` for a fast targeted single-unit `reference` probe (fast-tracked when isolated), or `"full"` for a full `valid` evaluation.
-   - `target_metrics` (optional): updated `[{"condition": ..., "metric": ..., "unit": ..., "direction": "higher" | "lower"}, ...]` targets for full task comparisons.
-   - `parent_notes` (optional): reusable ancestor observations (`[{"exploration_id": ..., "note": ..., "evidence": ...}]`) inherited on Checker approval.
+Submit in two steps (no JSON-escaped Markdown):
+1. Write concise implementation notes (`<= ~400 words`: new diffs, local preflight outputs, and stage scope) to `{{ record_draft_path }}`.
+2. If measurement is needed, write `{{ spec_draft_path }}` (goals, entry point/flags, target conditions, metrics/counters, and invariants—no hardcoded ports, device IDs, or guessed durations); otherwise leave `{{ spec_draft_path }}` unwritten.
+3. Call `{{ tool }}(exploration_id={{ exploration_item.exploration_id | tojson }}, has_experiment=..., required_units=..., evaluation_mode=..., target_metrics=..., parent_notes=...)` (`evaluation_mode`: `"screen"` for a fast 1-unit `reference` probe or `"full"` for a `valid` run).

@@ -29,9 +29,9 @@ Trace the complete execution and cleanup path across owning modules before editi
   and built-in workflows (`DefaultWorkflow` and its universal `knowledge_base/` in `rsi_workflows/default/`,
   `InferenceWorkflow` and its inference playbooks/prompts in `rsi_workflows/inference/`).
 - `src/fore_rsi/agent_runtimes/`: Thin adapters over native agent CLIs (`pi`, `codex`, `claude_code`, `antigravity`),
-  authentication and installation checks, cross-harness token usage and model pricing (`usage.py`, `pricing.py`), and
-  the loopback MCP tool host (`tool_mcp.py`, `tool_stdio.py`). Keep harness-specific flags, transcripts, and turn hooks
-  inside each adapter.
+  authentication and installation checks, cross-harness token usage and model pricing (`usage.py`, `usage_store.py`,
+  `pricing.py`, and per-adapter `<adapter>/usage.py`), and the loopback MCP tool host (`tool_mcp.py`, `tool_stdio.py`).
+  Keep harness-specific flags, transcripts, and turn hooks inside each adapter.
 - `src/fore_rsi/reporting/`: Live `report.md` and `explorations/frontier_brief.md` rendering, baseline comparisons,
   and progress charts.
 - `src/fore_rsi/ui/tui/`: Terminal workspace orchestration (`TuiRunner`) and the Textual `Work progress` viewer.

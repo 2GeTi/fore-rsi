@@ -993,7 +993,7 @@ class DefaultWorkflow(BaseWorkflow):
         if self.storage_abandoned or self.task.current_task is None:
             return
         if completed:
-            self.exploration.group_states.clear()
+            self.exploration.clear_group_states()
             self.experiments.interrupted_runs.clear()
             reclaim_retired_workspaces(
                 self.exploration_pool,
@@ -1031,7 +1031,7 @@ class DefaultWorkflow(BaseWorkflow):
                 self.exploration_pool.update(
                     item.exploration_id, status=status, branch_stop_reason=reason,
                 )
-        self.exploration.group_states.clear()
+        self.exploration.clear_group_states()
         reclaim_retired_workspaces(
             self.exploration_pool,
             self.workspaces_directory,

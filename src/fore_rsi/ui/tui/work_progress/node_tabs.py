@@ -1,0 +1,706 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Selected exploration node `Proposal` and `Experiments` tab renderers for `ProgressDetails`."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from rich.console import Group, RenderableType
+from rich.style import Style
+from rich.table import Table
+from rich.text import Text
+
+from fore_rsi.agent_runtimes.usage import format_token_count, format_usd
+from fore_rsi.reporting import (
+    BASELINE_ID,
+    comparison_key,
+    format_improvement_percent,
+    relative_improvement_percent,
+)
+from fore_rsi.workflow_runtimes.exploration_pool import format_seconds
+
+from .detail_widgets import (
+    PROSE_MAX_WIDTH,
+    TABLE_MAX_WIDTH,
+    DisclosureBody,
+    MaxWidthBlock,
+    format_overview_number,
+    section_heading,
+    split_balanced_chunks,
+)
+from .exploration_graph import STATUS_GLYPHS
+from .i18n import (
+    COLOR_AMBER,
+    COLOR_BLUE,
+    COLOR_GREEN,
+    COLOR_LAVENDER,
+    COLOR_ROSE,
+    COLOR_SKY,
+    STATUS_STYLES,
+    compact_metric_unit,
+)
+
+if TYPE_CHECKING:
+    from fore_rsi.workflow_runtimes.experiment_report import ExperimentMetricResult
+    from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem
+
+    from .details import ProgressDetails
+
+__all__ = [
+    "render_experiments_view",
+    "render_proposal_view",
+]
+
+LONG_EXPERIMENT_RESULT_CHARS = 480
+
+
+def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> RenderableType:
+    """Format node banner, calm conclusions/blockers, editorial proposal, and disclosures."""
+    app = details.app
+    parts: list[RenderableType] = [*render_node_header_block(details, item), Text("")]
+
+    # Section 1: Outcome, adoption, or blocker callouts inside a quiet vertical rail.
+    callout = Text()
+    if item.analysis_summary:
+        summary_style = (
+            f"bold {COLOR_GREEN}" if item.adopted_conditions else f"bold {COLOR_BLUE}"
+        )
+        append_meta_line(
+            callout,
+            app.tr("Conclusion"),
+            " ".join(item.analysis_summary.split()),
+            label_style=summary_style,
+            value_style="",
+        )
+    if item.adopted_conditions:
+        append_meta_line(
+            callout,
+            app.tr("Adopted conditions"),
+            ", ".join(item.adopted_conditions),
+            label_style="dim",
+            value_style=COLOR_GREEN,
+        )
+    if item.branch_stop_reason:
+        append_meta_line(
+            callout,
+            app.tr("Branch stop reason"),
+            " ".join(item.branch_stop_reason.split()),
+            label_style=f"bold {COLOR_AMBER}",
+            value_style="",
+        )
+    if blocker := app.item_blocker(item):
+        append_meta_line(
+            callout,
+            app.tr("Blocked"),
+            blocker,
+            label_style=f"bold {COLOR_LAVENDER}",
+            value_style=COLOR_LAVENDER,
+        )
+    if callout:
+        parts.append(DisclosureBody(MaxWidthBlock(callout, max_width=PROSE_MAX_WIDTH)))
+        parts.append(Text(""))
+
+    # Section 2: Plain-language proposal summary constrained to comfortable reading width.
+    parts.append(
+        MaxWidthBlock(details.cached_markdown(item.description), max_width=PROSE_MAX_WIDTH)
+    )
+
+    # Section 3: Grouped collapsible engineering details (`Experiment request`, `Commands`, `Technical record`).
+    disclosures: list[list[RenderableType]] = []
+    if item.experiment_spec:
+        disclosures.append(render_collapsible_spec(details, item.experiment_spec))
+    if item.experiment_commands:
+        disclosures.append(render_collapsible_commands(details, item.experiment_commands))
+    if record_group := render_collapsible_record(details, item):
+        disclosures.append(record_group)
+    append_disclosure_groups(parts, disclosures)
+    return Group(*parts)
+
+
+def render_experiments_view(details: ProgressDetails, item: ExplorationItem) -> RenderableType:
+    """Format node banner, calm outcome summary, metric table, and progressive disclosures."""
+    app = details.app
+    parts: list[RenderableType] = [*render_node_header_block(details, item), Text("")]
+    status = app.display_status(item)
+    inactive = app.inactive_exploration_label(status, item)
+
+    # Section 1: Calm normal-weight outcome summary (never multi-line bold walls).
+    if item.experiment_summary:
+        summary_line = Text()
+        summary_line.append(f"{app.tr('Outcome')}  ", style=f"bold {COLOR_BLUE}")
+        summary_line.append(" ".join(item.experiment_summary.split()))
+        parts.append(MaxWidthBlock(summary_line, max_width=PROSE_MAX_WIDTH))
+    elif status == "experimenting" and not inactive:
+        parts.append(Text(app.tr("Experiment running…"), style=f"bold {COLOR_SKY}"))
+    elif status == "queued_for_experiment" and not inactive:
+        parts.append(Text(app.tr("Queued for experiment"), style=f"bold {COLOR_AMBER}"))
+    elif not item.measurements and not item.experiment_result:
+        parts.append(Text(app.tr("No experiment result yet"), style="dim"))
+
+    # Section 2: Condition-grouped measurements constrained to comfortable width.
+    if item.measurements:
+        parts.append(Text(""))
+        parts.extend(render_measurements(details, item))
+
+    # Section 3 & 4: Experiment notes (inline when short or unmeasured, collapsible when lengthy) + disclosures.
+    disclosures: list[list[RenderableType]] = []
+    if item.experiment_result:
+        collapse_notes = bool(item.measurements) and (
+            len(item.experiment_result) > LONG_EXPERIMENT_RESULT_CHARS
+            or item.experiment_result.count("\n") >= 10
+        )
+        if collapse_notes:
+            disclosures.append(render_collapsible_result(details, item.experiment_result))
+        else:
+            parts.append(Text(""))
+            parts.append(section_heading(app.tr("Experiment details")))
+            parts.append(
+                MaxWidthBlock(
+                    details.cached_markdown(item.experiment_result),
+                    max_width=PROSE_MAX_WIDTH,
+                    indent="  ",
+                )
+            )
+
+    if item.experiment_commands:
+        disclosures.append(render_collapsible_commands(details, item.experiment_commands))
+    if item.experiment_spec:
+        disclosures.append(render_collapsible_spec(details, item.experiment_spec))
+    append_disclosure_groups(parts, disclosures)
+
+    return Group(*parts) if parts else Text(app.tr("No experiment result yet"), style="dim")
+
+
+def render_node_header_block(
+    details: ProgressDetails,
+    item: ExplorationItem,
+) -> list[RenderableType]:
+    """Build the 2-line node banner: `#ID  Title · Status` + team & metadata subtitle."""
+    app = details.app
+    status = app.display_status(item)
+    _, color = STATUS_STYLES[status]
+    glyph = STATUS_GLYPHS.get(status, "◦")
+    status_style = (
+        "dim" if status in ("retired", "rejected") else (color if color != "default" else "")
+    )
+
+    header = Text()
+    header.append(f"#{item.exploration_id}", style=f"bold {COLOR_BLUE}")
+    if item.name:
+        header.append(f"  {item.name}", style="bold")
+    header.append(f"   {glyph} {app.exploration_status_label(status, item)}", style=status_style)
+
+    subtitle_parts: list[str] = []
+    if item.reused_from:
+        subtitle_parts.append(app.tr("Reused {source}").format(source=item.reused_from))
+    elif item.workgroup_name or item.explorer_name:
+        wg_label = localize_workgroup(details, item.workgroup_name) if item.workgroup_name else ""
+        members = " / ".join(m for m in (item.explorer_name, item.checker_name) if m)
+        owner_text = f"{wg_label} ({members})" if (wg_label and members) else (wg_label or members)
+        subtitle_parts.append(f"{app.tr('Team')} {owner_text}")
+    if item.experimenter_name:
+        subtitle_parts.append(f"{app.tr('Experimenter')} {item.experimenter_name}")
+    if item.parent_exploration_ids:
+        parent_ids = ", ".join("#" + parent_id for parent_id in item.parent_exploration_ids)
+        subtitle_parts.append(f"{app.tr('Parents')} {parent_ids}")
+    if timing := format_experiment_timing(details, item):
+        subtitle_parts.append(f"{app.tr('Duration')} {timing}")
+    if (
+        item.exploration_id is not None
+        and (node_usage := app.usage_summary.by_node.get(item.exploration_id)) is not None
+        and (node_usage.total_tokens > 0 or node_usage.cost_usd > 0.0)
+    ):
+        cost_bits: list[str] = []
+        if node_usage.has_cost:
+            cost_bits.append(
+                format_usd(node_usage.cost_usd, partial=node_usage.unpriced_tokens > 0)
+            )
+        detail_bits = [
+            app.tr("{turns} calls").format(turns=node_usage.turns),
+            app.tr("{tokens} tok").format(tokens=format_token_count(node_usage.total_tokens)),
+        ]
+        lead = (
+            f"{cost_bits[0]} ({' · '.join(detail_bits)})"
+            if cost_bits
+            else " · ".join(detail_bits)
+        )
+        subtitle_parts.append(f"{app.tr('Cost')} {lead}")
+    if item.code_workspace_path:
+        subtitle_parts.append(compact_workspace_path(details, item.code_workspace_path))
+
+    out: list[RenderableType] = [MaxWidthBlock(header, max_width=TABLE_MAX_WIDTH)]
+    if subtitle_parts:
+        out.append(
+            MaxWidthBlock(
+                Text("  ·  ".join(subtitle_parts), style="dim"),
+                max_width=TABLE_MAX_WIDTH,
+            )
+        )
+    return out
+
+
+def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list[RenderableType]:
+    """Build condition-grouped `Measurements` tables comparing against `#0` and direct parents."""
+    app = details.app
+    items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
+    direct_parents = list(dict.fromkeys(item.parent_exploration_ids))
+    non_baseline_parents = [pid for pid in direct_parents if pid != BASELINE_ID]
+
+    if item.exploration_id == BASELINE_ID:
+        has_external_control = any(
+            (base := app.baselines.get(comparison_key(r))) is not None
+            and base.source.exploration_id != BASELINE_ID
+            for r in item.measurements
+        )
+        reference_targets: list[str] = [BASELINE_ID] if has_external_control else []
+    else:
+        reference_targets = [BASELINE_ID, *non_baseline_parents]
+
+    by_condition: dict[str, list[ExperimentMetricResult]] = defaultdict(list)
+    control_entries: list[tuple[str, str, list]] = []
+    for result in item.measurements:
+        by_condition[result.condition].append(result)
+        if result.parents:
+            short_unit = compact_metric_unit(result.unit)
+            control_entries.append(
+                (
+                    result.condition,
+                    f"{result.metric} ({short_unit or result.unit})",
+                    result.parents,
+                )
+            )
+
+    avail_width = details.available_content_width()
+    max_ref_cols = max(2, (avail_width - 48) // 20)
+    ref_chunks: list[list[str]] = (
+        split_balanced_chunks(reference_targets, max_ref_cols) if reference_targets else [[]]
+    )
+    multi_condition = len(by_condition) > 1 or len(item.measurements) > 1
+
+    blocks: list[RenderableType] = [section_heading(app.tr("Measurements"))]
+    for chunk_idx, ref_chunk in enumerate(ref_chunks):
+        if chunk_idx > 0:
+            blocks.append(Text(""))
+        table = Table(
+            expand=False,
+            padding=(0, 2) if len(ref_chunk) >= 3 else (0, 3),
+            border_style="dim",
+            header_style="bold dim",
+            pad_edge=False,
+            box=None,
+        )
+        table.add_column(
+            app.tr("Metric"),
+            min_width=24,
+            max_width=max(36, avail_width - 14 - len(ref_chunk) * 18),
+            no_wrap=True,
+            overflow="ellipsis",
+        )
+        table.add_column(app.tr("Measured value"), justify="right", no_wrap=True)
+        for pid in ref_chunk:
+            table.add_column(
+                format_reference_column_header(details, item, pid, items_by_id=items_by_id),
+                justify="right",
+                no_wrap=True,
+            )
+
+        blank_row = [Text("") for _ in range(2 + len(ref_chunk))]
+        for group_idx, (condition, group_results) in enumerate(by_condition.items()):
+            if multi_condition:
+                if group_idx > 0:
+                    table.add_row(*blank_row)
+                cond_row = [
+                    Text(f"◆ {condition}", style=f"bold {COLOR_BLUE}"),
+                    *[Text("") for _ in range(1 + len(ref_chunk))],
+                ]
+                table.add_row(*cond_row)
+            for result in group_results:
+                metric_cell = format_measurement_metric_cell(
+                    condition, result, multi_condition=multi_condition
+                )
+                value_cell = format_measured_value_cell(details, result)
+                ref_cells = [
+                    format_reference_comparison_cell(
+                        details,
+                        item,
+                        result,
+                        pid,
+                        items_by_id=items_by_id,
+                    )
+                    for pid in ref_chunk
+                ]
+                table.add_row(metric_cell, value_cell, *ref_cells)
+
+        blocks.append(MaxWidthBlock(table, max_width=avail_width, indent="  "))
+
+    if control_entries:
+        blocks.append(Text(""))
+        blocks.extend(render_collapsible_controls(details, control_entries))
+    return blocks
+
+
+def format_reference_column_header(
+    details: ProgressDetails,
+    item: ExplorationItem,
+    pid: str,
+    *,
+    items_by_id: dict[str, ExplorationItem],
+) -> Text:
+    """Format a clickable column header (`较 #0`, `较 #29`) jumping to `#pid`."""
+    app = details.app
+    if item.exploration_id == BASELINE_ID:
+        return Text(app.tr("Control baseline"), style="bold dim", no_wrap=True)
+    label = app.tr("vs #{id}").format(id=pid)
+    if pid in items_by_id:
+        return Text(
+            label,
+            style=Style(
+                color=COLOR_BLUE,
+                bold=True,
+                meta={"@click": f"app.jump_to_node({pid!r}, 'experiment')"},
+            ),
+            no_wrap=True,
+        )
+    return Text(label, style="bold dim", no_wrap=True)
+
+
+def format_measurement_metric_cell(
+    condition: str,
+    result: ExperimentMetricResult,
+    *,
+    multi_condition: bool,
+) -> Text:
+    """Format `<metric> (<short_unit>) ↑/↓` for one row of the `Measurements` table."""
+    arrow = "↑" if result.direction == "higher" else "↓"
+    short_unit = compact_metric_unit(result.unit)
+    metric_cell = Text()
+    if multi_condition:
+        metric_cell.append("  ")
+    else:
+        metric_cell.append(f"{condition} · ", style=COLOR_BLUE)
+    metric_cell.append(result.metric)
+    if short_unit:
+        metric_cell.append(f" ({short_unit}) ", style="dim")
+    else:
+        metric_cell.append(" ")
+    metric_cell.append(arrow, style=COLOR_SKY)
+    return metric_cell
+
+
+def format_measured_value_cell(details: ProgressDetails, result: ExperimentMetricResult) -> Text:
+    """Format the current node's own measured value with semantic status styling."""
+    app = details.app
+    if result.status == "failed":
+        status_label = app.tr("Failed")
+        val_str = (
+            status_label
+            if result.value is None
+            else f"{format_overview_number(result.value)} ({status_label})"
+        )
+        return Text(val_str, style=COLOR_ROSE, no_wrap=True)
+    if result.status == "reference":
+        status_label = app.tr("Reference only")
+        val_str = (
+            status_label
+            if result.value is None
+            else f"{format_overview_number(result.value)} ({status_label})"
+        )
+        return Text(val_str, style=COLOR_AMBER, no_wrap=True)
+    return Text(
+        "—" if result.value is None else format_overview_number(result.value),
+        style="bold",
+        no_wrap=True,
+    )
+
+
+def format_reference_comparison_cell(
+    details: ProgressDetails,
+    item: ExplorationItem,
+    result: ExperimentMetricResult,
+    pid: str,
+    *,
+    items_by_id: dict[str, ExplorationItem],
+) -> Text:
+    """Format `+gain% (ref_val)` comparing `result` against `#0` or direct parent `#pid`."""
+    app = details.app
+    key = comparison_key(result)
+    if item.exploration_id == BASELINE_ID:
+        baseline = app.baselines.get(key)
+        if baseline is not None and baseline.source.exploration_id != BASELINE_ID:
+            tag = app.tr("control #{source}").format(source=baseline.source.exploration_id)
+            return Text(
+                f"{format_overview_number(baseline.value)} ({tag})",
+                style="dim",
+                no_wrap=True,
+            )
+        return Text("—", style="dim", no_wrap=True)
+
+    ref_value: float | None = None
+    ref_status = "missing"
+    ref_note = ""
+
+    # Priority 1: Explicit same-run control recorded on `result.parents` for `#pid`.
+    control = next((c for c in result.parents if c.exploration_id == pid), None)
+    if control is not None:
+        ref_value = control.value
+        ref_status = "valid"
+    elif pid == BASELINE_ID:
+        baseline = app.baselines.get(key)
+        if baseline is not None:
+            ref_value = baseline.value
+            ref_status = "valid"
+            if baseline.source.exploration_id != BASELINE_ID:
+                ref_note = f"#{baseline.source.exploration_id}"
+        elif (base_item := items_by_id.get(BASELINE_ID)) is not None and any(
+            comparison_key(m) == key and m.status == "failed" for m in base_item.measurements
+        ):
+            ref_status = "failed"
+    elif (parent_item := items_by_id.get(pid)) is not None:
+        matches = [m for m in parent_item.measurements if comparison_key(m) == key]
+        valid_match = next(
+            (m for m in matches if m.status == "valid" and m.value is not None),
+            None,
+        )
+        ref_match = next(
+            (m for m in matches if m.status == "reference" and m.value is not None),
+            None,
+        )
+        if valid_match is not None:
+            ref_value = valid_match.value
+            ref_status = "valid"
+        elif ref_match is not None:
+            ref_value = ref_match.value
+            ref_status = "reference"
+        elif any(m.status == "failed" for m in matches):
+            ref_status = "failed"
+
+    if ref_status == "missing" or (ref_status != "failed" and ref_value is None):
+        return Text("—", style="dim", no_wrap=True)
+    if ref_status == "failed":
+        return Text(app.tr("Failed"), style=f"dim {COLOR_ROSE}", no_wrap=True)
+    assert ref_value is not None
+    ref_str = format_overview_number(ref_value)
+    if ref_status == "reference":
+        return Text(f"({ref_str} {app.tr('ref')})", style="dim", no_wrap=True)
+    if ref_note:
+        ref_str = f"{ref_str}·{ref_note}"
+
+    gain = relative_improvement_percent(result, ref_value)
+    if gain is None:
+        return Text(f"({ref_str})", style="dim", no_wrap=True)
+    gain_label = format_improvement_percent(gain)
+    if gain > 0.05:
+        return Text.assemble(
+            (gain_label, f"bold {COLOR_GREEN}"),
+            (f" ({ref_str})", "dim"),
+            no_wrap=True,
+        )
+    if gain < -0.05:
+        return Text.assemble(
+            (gain_label, COLOR_ROSE),
+            (f" ({ref_str})", "dim"),
+            no_wrap=True,
+        )
+    return Text.assemble(("0%", "dim"), (f" ({ref_str})", "dim"), no_wrap=True)
+
+
+def render_collapsible_result(details: ProgressDetails, result_md: str) -> list[RenderableType]:
+    """Render a clickable toggle for lengthy Markdown `experiment_result` notes."""
+    header = details.collapsible_header(
+        details.app.tr("Experiment details"),
+        expanded=details.result_expanded,
+        action="app.toggle_experiment_result",
+    )
+    return (
+        [
+            header,
+            DisclosureBody(
+                MaxWidthBlock(details.cached_markdown(result_md), max_width=PROSE_MAX_WIDTH)
+            ),
+        ]
+        if details.result_expanded
+        else [header]
+    )
+
+
+def render_collapsible_spec(details: ProgressDetails, spec: str) -> list[RenderableType]:
+    """Render a minimal clickable toggle and optional guide-railed Markdown experiment spec."""
+    header = details.collapsible_header(
+        details.app.tr("Experiment request"),
+        expanded=details.spec_expanded,
+        action="app.toggle_spec",
+    )
+    return (
+        [
+            header,
+            DisclosureBody(MaxWidthBlock(details.cached_markdown(spec), max_width=PROSE_MAX_WIDTH)),
+        ]
+        if details.spec_expanded
+        else [header]
+    )
+
+
+def render_collapsible_commands(
+    details: ProgressDetails,
+    commands: list[str],
+) -> list[RenderableType]:
+    """Render a minimal clickable toggle and optional guide-railed shell command list."""
+    header = details.collapsible_header(
+        details.app.tr("Commands"),
+        expanded=details.commands_expanded,
+        action="app.toggle_commands",
+        badge=str(len(commands)),
+    )
+    if not details.commands_expanded:
+        return [header]
+
+    cmd_text = Text()
+    for idx, command in enumerate(commands):
+        if idx:
+            cmd_text.append("\n\n")
+        lines = command.strip().splitlines()
+        for line_idx, line in enumerate(lines):
+            if line_idx == 0:
+                cmd_text.append("$ ", style=f"bold {COLOR_BLUE}")
+            else:
+                cmd_text.append("  ")
+            cmd_text.append(line)
+            if line_idx + 1 < len(lines):
+                cmd_text.append("\n")
+    return [header, DisclosureBody(MaxWidthBlock(cmd_text, max_width=TABLE_MAX_WIDTH))]
+
+
+def render_collapsible_record(
+    details: ProgressDetails,
+    item: ExplorationItem,
+) -> list[RenderableType]:
+    """Render a clickable toggle for the node's detailed `record.md` engineering notes."""
+    record_path = details.item_record_path(item)
+    if record_path is None or (
+        record_path not in details.file_cache and not record_path.is_file()
+    ):
+        return []
+    header = details.collapsible_header(
+        details.app.tr("Technical record"),
+        expanded=details.record_expanded,
+        action="app.toggle_record",
+    )
+    if not details.record_expanded:
+        return [header]
+    cached = details.file_cache.get(record_path)
+    body: RenderableType = (
+        cached[3]
+        if cached is not None and cached[3] is not None
+        else Text(details.app.tr("Loading report…"), style="dim")
+    )
+    return [header, DisclosureBody(MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH))]
+
+
+def render_collapsible_controls(
+    details: ProgressDetails,
+    control_entries: list[tuple[str, str, list]],
+) -> list[RenderableType]:
+    """Render a clickable toggle for measured parent control baselines."""
+    total = sum(len(parents) for _, _, parents in control_entries)
+    header = details.collapsible_header(
+        details.app.tr("Parent controls"),
+        expanded=details.controls_expanded,
+        action="app.toggle_controls",
+        badge=str(total),
+    )
+    if not details.controls_expanded:
+        return [header]
+
+    body = Text()
+    for idx, (condition, metric_label, parents) in enumerate(control_entries):
+        if idx:
+            body.append("\n")
+        body.append(f"{condition} · {metric_label}\n", style="bold")
+        for parent in parents:
+            body.append(f"  #{parent.exploration_id}: ", style=f"bold {COLOR_BLUE}")
+            body.append(f"{parent.value}")
+            body.append(f" · {parent.evidence}\n", style="dim")
+    return [header, DisclosureBody(MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH))]
+
+
+def localize_workgroup(details: ProgressDetails, workgroup_name: str) -> str:
+    """Localize `workgroup-N` to `工作组-N` in Chinese mode, matching the left sidebar."""
+    if details.app.language == "zh" and workgroup_name.startswith("workgroup-"):
+        suffix = workgroup_name.removeprefix("workgroup-")
+        if suffix:
+            return f"工作组-{suffix}"
+    return workgroup_name
+
+
+def compact_workspace_path(details: ProgressDetails, raw_path: str) -> str:
+    """Shorten `raw_path` relative to `session_directory` or `~` for quiet metadata display."""
+    try:
+        resolved = Path(raw_path).resolve()
+    except OSError:
+        return raw_path
+    if resolved.is_relative_to(details.app.session_directory):
+        return str(resolved.relative_to(details.app.session_directory))
+    home = Path.home().resolve()
+    if resolved.is_relative_to(home):
+        return f"~/{resolved.relative_to(home)}"
+    return raw_path
+
+
+def format_experiment_timing(details: ProgressDetails, item: ExplorationItem) -> str | None:
+    """Return localized concrete estimated/actual/prior durations when recorded."""
+    app = details.app
+    parts: list[str] = []
+    if item.estimated_seconds is not None:
+        parts.append(
+            app.tr("estimated {duration}").format(duration=format_seconds(item.estimated_seconds))
+        )
+    if item.experiment_duration_seconds is not None:
+        parts.append(
+            app.tr("actual {duration}").format(
+                duration=format_seconds(item.experiment_duration_seconds)
+            )
+        )
+    if item.prior_stage_durations:
+        recorded = [format_seconds(s) for s in item.prior_stage_durations if s > 0]
+        if recorded:
+            parts.append(app.tr("prior stages: {stages}").format(stages=" → ".join(recorded)))
+        else:
+            parts.append(
+                app.tr("prior stages: {count}").format(count=len(item.prior_stage_durations))
+            )
+    return " · ".join(parts) if parts else None
+
+
+def append_meta_line(
+    target: Text,
+    label: str,
+    value: str,
+    *,
+    label_style: str,
+    value_style: str,
+) -> None:
+    """Append one aligned `label  value` metadata line onto `target`."""
+    if target:
+        target.append("\n")
+    target.append(f"{label}  ", style=label_style)
+    target.append(value, style=value_style)
+
+
+def append_disclosure_groups(
+    parts: list[RenderableType],
+    groups: list[list[RenderableType]],
+) -> None:
+    """Append collapsible groups compactly, adding spacing only around expanded bodies."""
+    non_empty = [group for group in groups if group]
+    if not non_empty:
+        return
+    if parts:
+        parts.append(Text(""))
+    for idx, group in enumerate(non_empty):
+        parts.extend(group)
+        if len(group) > 1 and idx + 1 < len(non_empty):
+            parts.append(Text(""))

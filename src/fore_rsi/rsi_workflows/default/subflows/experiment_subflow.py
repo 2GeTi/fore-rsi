@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Coordinate the Experimenter team, shared resource pool leases, and measurement execution.
+"""Coordinate the Experimenter team, measurement dispatch, and experiment report settlement.
 
 When the task enables `Experimenter` allocations, `ExperimentSubflow` reuses an existing
 `shared/experiment_runbook.md` (or prepares one once on the first resident `Experimenter`),
 starts resident `Experimenter`s from clean zero-context conversations up to the configured
-quota, manages `experiment_resources.units` as a shared free pool with dynamic per-experiment
-leases, and dispatches approved experiments with baseline `#0` priority and multi-unit
-anti-starvation coalescing. When `Experimenter` is omitted, items wait in `external_experiments`
-for operator reports relayed via the Coordinator.
+quota, delegates shared-pool resource lease exclusivity and warm lineage ranking to
+`experiment_leases.py` and checkpoint/fault recovery to `experiment_recovery.py`, and dispatches
+approved experiments with baseline `#0` priority and multi-unit anti-starvation coalescing.
+When `Experimenter` is omitted, items wait in `external_experiments` for operator reports
+relayed via the Coordinator.
 """
 
 import asyncio
 from collections import deque
-from collections.abc import Collection, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,7 +39,6 @@ from fore_rsi.workflow_runtimes.experiment_report import (
     ExperimentReportSubmission,
 )
 from fore_rsi.workflow_runtimes.exploration_pool import (
-    ExplorationItem,
     format_seconds,
     read_submission,
 )
@@ -53,6 +52,40 @@ from ..checkpoint import (
     ExperimentQueueHint,
     InterruptedRunCheckpoint,
     QueuePriority,
+)
+from .experiment_leases import (
+    cleanup_blocked_units,
+    clear_member_deferrals,
+    describe_member_runs,
+    describe_member_warm_state,
+    describe_peer_runs,
+    detach_member_warm_ownership,
+    free_units,
+    free_units_excluding,
+    interrupted_item_units,
+    member_leased_units,
+    member_warm_affinity,
+    ordered_waiting_ids,
+    queued_experiment_summaries,
+    record_fast_lane_dispatch,
+    record_unit_warm_state,
+    resolve_queue_blocker,
+    resource_assignments,
+    reusable_member_units,
+    unblock_satisfied_deferrals,
+    unit_warm_level,
+    validate_lease_units,
+)
+from .experiment_recovery import (
+    adopt_interrupted_runs,
+    failover_exhausted_experimenter,
+    record_fast_shutdown_interruption,
+    recover_transient_experimenter,
+    requeue_saved_experiment,
+    restore_from_checkpoint,
+    settle_abandoned_member_affinities,
+    settle_failed_member_runs,
+    snapshot_interrupted_runs,
 )
 from .experiment_tracking import (
     DEFAULT_CHECK_INTERVAL_SECONDS,
@@ -73,8 +106,6 @@ if TYPE_CHECKING:
 
     from ..workflow import DefaultWorkflow
 
-MAX_FAST_LANE_BYPASSES = 3
-WARM_REUSE_WINDOW_SECONDS = 900.0
 CONTINUOUS_PIPELINE_RESET_TOKENS = 180_000
 EXPERIMENTS_WORKGROUP_NAME = "experiments"
 
@@ -82,7 +113,7 @@ type ExperimentTrackingState = Literal["running", "waiting_for_capacity"]
 
 
 class ExperimentSubflow:
-    """Own resident Experimenters, shared-pool per-experiment leases, and multiplexed tracking.
+    """Own resident Experimenters, per-experiment lease state, and multiplexed run tracking.
 
     Subflow lifecycle:
         [first task / quota or resource revision]
@@ -180,14 +211,14 @@ class ExperimentSubflow:
                             and not self.awaiting_cleanup
                             and not self.busy_members
                         ):
-                            self.clear_all_deferrals()
+                            self.deferred_by.clear()
 
                         # Invariant: Even while new measurement claims are paused for a team resize,
                         # idle Experimenters still check draining background runs and answer peers.
                         if self.can_start_measurements or self.assigned_experiments:
                             self.dispatch_to_idle_experimenters(tasks)
 
-                        blocker = self.resolve_queue_blocker()
+                        blocker = resolve_queue_blocker(self)
                         self.exploration_pool.set_experiment_blocker(
                             blocker, set(self.unassigned_waiting_ids)
                         )
@@ -198,15 +229,15 @@ class ExperimentSubflow:
             self.exploration_pool.set_experiment_blocker(None, set())
             if self.workflow.is_resumable_shutdown:
                 had_deferred = bool(self.deferred_by)
-                self.clear_all_deferrals()
+                self.deferred_by.clear()
                 had_running = bool(self.running_experiments)
                 for item_id, run in tuple(self.running_experiments.items()):
-                    self.record_fast_shutdown_interruption(item_id, run)
+                    record_fast_shutdown_interruption(self, item_id, run)
                 if had_running or had_deferred:
                     self.workflow.save_checkpoint()
 
     # ------------------------------------------------------------------
-    # Team sizing and shared resource pool lease management
+    # Team sizing and MCP lease / capacity controls
     # ------------------------------------------------------------------
 
     async def prepare_experiment_team(self, revision: "TaskRevision") -> None:
@@ -214,7 +245,7 @@ class ExperimentSubflow:
 
         Team preparation flow:
             refresh `resource_units` & prune obsolete unit IDs from cleanup holds
-                --> `resize_team` (retire surplus/failed, seed & fork up to `team_size`)
+                --> `resize_team` (retire surplus/failed, seed & start up to `team_size`)
                 --> `adopt_interrupted_runs` (re-attach live PIDs & pin interrupted leases)
                 --> clear `deferred_by` & `pending_team_revision` --> wake dispatch
         """
@@ -243,13 +274,18 @@ class ExperimentSubflow:
             await self.resize_team(revision, team_size)
             if self.workflow.task.should_stop or self.pending_team_revision is not revision:
                 return
-            self.adopt_interrupted_runs()
+            adopt_interrupted_runs(self)
             for member in tuple(self.members):
                 if member.state == AgentState.FAILED:
-                    self.settle_failed_member_runs(member)
+                    settle_failed_member_runs(self, member)
             if self.pending_team_revision is revision:
-                has_failed_member = any(member.state == AgentState.FAILED for member in self.members)
-                if has_failed_member and self.consecutive_team_failures < self.workflow.config.max_attempts:
+                has_failed_member = any(
+                    member.state == AgentState.FAILED for member in self.members
+                )
+                if (
+                    has_failed_member
+                    and self.consecutive_team_failures < self.workflow.config.max_attempts
+                ):
                     self.consecutive_team_failures += 1
                     self.pending_team_revision = self.workflow.task.current_task
                     self.dispatch_requested.set()
@@ -257,7 +293,7 @@ class ExperimentSubflow:
                 if has_failed_member:
                     raise AgentTransientTurnError("Experimenter startup failed repeatedly.")
                 self.consecutive_team_failures = 0
-                self.clear_all_deferrals()
+                self.deferred_by.clear()
                 self.pending_team_revision = None
                 self.workflow.save_checkpoint()
                 self.dispatch_requested.set()
@@ -286,9 +322,7 @@ class ExperimentSubflow:
         """
         scheduler = self.workflow.agent_scheduler
         while self.pending_team_revision is revision:
-            retiring = scheduler.select_agent_to_retire(
-                self.members, capacity=team_size
-            )
+            retiring = scheduler.select_agent_to_retire(self.members, capacity=team_size)
             if retiring is None:
                 break
             group = retiring.workgroup
@@ -299,7 +333,10 @@ class ExperimentSubflow:
             ) in scheduler.exhausted_models
             if retiring.state == AgentState.FAILED or model_exhausted:
                 await group.discard_member(retiring)
-                if not group.agents and group.workgroup_name != self.workflow.config.GLOBAL_WORKGROUP_NAME:
+                if (
+                    not group.agents
+                    and group.workgroup_name != self.workflow.config.GLOBAL_WORKGROUP_NAME
+                ):
                     self.retain_retired_group_records(group)
                     self.workflow.workgroups.workgroups_by_name.pop(group.workgroup_name, None)
             else:
@@ -308,10 +345,10 @@ class ExperimentSubflow:
                     self.dormant_members.append(retiring)
             self.members.remove(retiring)
             self.member_capacity_overrides.pop(retiring, None)
-            self.detach_member_warm_ownership(retiring)
-            self.clear_member_deferrals(retiring)
-            self.settle_abandoned_member_affinities(
-                retiring, "Experimenter retired before resuming interrupted measurement."
+            detach_member_warm_ownership(self, retiring)
+            clear_member_deferrals(self, retiring)
+            settle_abandoned_member_affinities(
+                self, retiring, "Experimenter retired before resuming interrupted measurement."
             )
             self.workflow.save_checkpoint()
 
@@ -376,178 +413,6 @@ class ExperimentSubflow:
             if not started_any:
                 return
 
-    def adopt_interrupted_runs(self) -> None:
-        """Bind resumed `interrupted_runs` to live Experimenters, re-attach live PIDs, and pin leases.
-
-        Called by `prepare_experiment_team` after `resize_team` so active processes and cleanup
-        holds preserve their hardware units exclusively:
-            +-- cleanup hold / unstarted owner  --> lock `experiment_leases` in `awaiting_cleanup`
-            +-- owner restarted & PID alive     --> re-attach `RunningExperiment` & lock `experiment_leases`
-            +-- owner restarted & PID dead/none --> keep head-queued with owner affinity & saved units
-        """
-        if not self.interrupted_runs:
-            return
-        members_by_id: dict[str, ExperimenterAgent] = {}
-        for member in self.members:
-            if member.state not in (AgentState.RETIRED, AgentState.FAILED):
-                members_by_id[member.get_full_name()] = member
-                members_by_id[member.agent_name] = member
-
-        claimed_units: set[str] = self.cleanup_blocked_units() | {
-            unit
-            for item_id, units in self.experiment_leases.items()
-            if item_id not in self.interrupted_runs
-            for unit in units
-            if unit in self.resource_units
-        }
-
-        # Order (0) unstarted-owner / cleanup holds first, (1) explicit saved-unit runs second,
-        # and (2) unit-less fallback runs last so fallbacks never steal saved or cleanup units.
-        ordered_runs = sorted(
-            self.interrupted_runs.items(),
-            key=lambda entry: (
-                0
-                if (
-                    entry[0] in self.awaiting_cleanup
-                    or (entry[1].owner is not None and entry[1].owner not in members_by_id)
-                )
-                else (1 if entry[1].units else 2)
-            ),
-        )
-        for item_id, saved in ordered_runs:
-            if item_id not in self.team_experiments:
-                self.interrupted_runs.pop(item_id, None)
-                continue
-            if item_id in self.awaiting_cleanup:
-                valid_cleanup = tuple(
-                    unit
-                    for unit in dict.fromkeys(saved.units)
-                    if unit in self.resource_units and unit not in (claimed_units - set(self.experiment_leases.get(item_id, ())))
-                )
-                if valid_cleanup:
-                    self.experiment_leases[item_id] = valid_cleanup
-                    claimed_units.update(valid_cleanup)
-                else:
-                    self.experiment_leases.pop(item_id, None)
-                self.interrupted_runs.pop(item_id, None)
-                continue
-
-            pid_alive = (
-                saved.pid is not None
-                and is_tracked_pid_running(saved.pid, saved.pid_created_at)
-            )
-            owner = members_by_id.get(saved.owner) if saved.owner is not None else None
-            if saved.owner is None and members_by_id:
-                owner = next(iter(members_by_id.values()))
-
-            owner_leased = set(self.reusable_member_units(owner)) if owner is not None else set()
-            blocked_cleanup = self.cleanup_blocked_units()
-            valid_units = tuple(
-                unit
-                for unit in dict.fromkeys(saved.units)
-                if unit in self.resource_units
-                and (unit not in claimed_units or (unit in owner_leased and unit not in blocked_cleanup))
-            )
-
-            if owner is None and (saved.owner is not None or pid_alive):
-                if valid_units:
-                    self.experiment_leases[item_id] = valid_units
-                    claimed_units.update(valid_units)
-                pid_info = f" (PID {saved.pid})" if saved.pid is not None else ""
-                note_info = f": {saved.note}" if saved.note else ""
-                owner_label = saved.owner or "Prior Experimenter"
-                self.finish_measurement(
-                    item_id,
-                    ExperimentReport(
-                        f"No experiment report was received.\n\n"
-                        f"{owner_label}{pid_info} could not be resumed{note_info}.\n"
-                        "Resource cleanup is unconfirmed.",
-                        "Interrupted (cleanup unconfirmed)",
-                        resources_released=False,
-                    ),
-                )
-                self.interrupted_runs.pop(item_id, None)
-                continue
-
-            if owner is None:
-                self.interrupted_runs.pop(item_id, None)
-                continue
-
-            if pid_alive:
-                assert saved.pid is not None
-                leased_now = valid_units
-                if not leased_now:
-                    fallback = next(
-                        (unit for unit in self.resource_units if unit not in claimed_units),
-                        None,
-                    )
-                    if fallback is not None:
-                        leased_now = (fallback,)
-                    elif owner_leased:
-                        leased_now = (next(iter(owner_leased)),)
-                if not leased_now:
-                    note_info = f": {saved.note}" if saved.note else ""
-                    self.finish_measurement(
-                        item_id,
-                        ExperimentReport(
-                            f"No experiment report was received.\n\n"
-                            f"Running PID {saved.pid} has no available resource unit after pool update{note_info}.\n"
-                            "Resource cleanup is unconfirmed.",
-                            "Interrupted (cleanup unconfirmed)",
-                            resources_released=False,
-                        ),
-                    )
-                    self.interrupted_runs.pop(item_id, None)
-                    continue
-                now = monotonic()
-                adopted_item = self.exploration_pool.get(item_id)
-                adopted_note = saved.note or "Re-attached running process on session resume"
-                self.assigned_experiments[item_id] = owner
-                self.experiment_leases[item_id] = leased_now
-                claimed_units.update(leased_now)
-                self.running_experiments[item_id] = RunningExperiment(
-                    exploration_id=item_id,
-                    owner=owner,
-                    started_at=now,
-                    next_check_at=now + MIN_CHECK_INTERVAL_SECONDS,
-                    check_interval_seconds=DEFAULT_CHECK_INTERVAL_SECONDS,
-                    note=adopted_note,
-                    pid=saved.pid,
-                    pid_created_at=saved.pid_created_at,
-                    pid_exited=False,
-                    units=leased_now,
-                )
-                adopted_lineage = frozenset({item_id, *adopted_item.parent_exploration_ids})
-                for unit in leased_now:
-                    self.unit_warm_states[unit] = UnitWarmState(
-                        owner=owner,
-                        last_item_id=item_id,
-                        lineage_ids=adopted_lineage,
-                        note=adopted_note,
-                        updated_at=now,
-                    )
-                self.interrupted_runs.pop(item_id, None)
-                self.exploration_pool.update(
-                    item_id,
-                    status="experimenting",
-                    experiment_summary=None,
-                    branch_stop_reason=None,
-                )
-                self.tracking_changed.set()
-                continue
-
-            saved.owner = owner.get_full_name()
-            saved.units = list(valid_units)
-            claimed_units.update(valid_units)
-            item = self.exploration_pool.get(item_id)
-            if item.status == "experimenting":
-                self.exploration_pool.update(
-                    item_id,
-                    status="queued_for_experiment",
-                    experiment_summary=None if item.experiment_result is None else item.experiment_summary,
-                    branch_stop_reason=None,
-                )
-
     def set_member_resources(
         self,
         member: ExperimenterAgent,
@@ -556,11 +421,7 @@ class ExperimentSubflow:
         *,
         exploration_id: str | None = None,
     ) -> dict[str, object]:
-        """Atomically expand, shrink, or swap the resource lease for an active experiment (`set_experiment_resources`).
-
-        Claims free units directly from `self.resource_units` without peer messaging while
-        guaranteeing cross-member exclusivity across `self.experiment_leases`.
-        """
+        """Atomically expand, shrink, or swap the resource lease for an active experiment (`set_experiment_resources`)."""
         if (stop_reason := self.workflow.task.stop_reason) is not None:
             raise ValueError(stop_reason)
         if member not in self.members or member.state in (AgentState.RETIRED, AgentState.FAILED):
@@ -578,8 +439,8 @@ class ExperimentSubflow:
             )
 
         target_id = self.resolve_owned_experiment_id(member, exploration_id)
-        requested = self.validate_lease_units(
-            member, target_id, resource_ids, allow_new_free_units=True
+        requested = validate_lease_units(
+            self, member, target_id, resource_ids, allow_new_free_units=True
         )
         prior_units = self.experiment_leases.get(target_id, ())
         self.experiment_leases[target_id] = requested
@@ -588,22 +449,20 @@ class ExperimentSubflow:
             active_run.units = requested
             added_units = set(requested) - set(prior_units)
             if added_units:
-                now = monotonic()
                 target_item = self.exploration_pool.get(target_id)
-                lineage = frozenset({target_id, *target_item.parent_exploration_ids})
-                for unit in added_units:
-                    self.unit_warm_states[unit] = UnitWarmState(
-                        owner=member,
-                        last_item_id=target_id,
-                        lineage_ids=lineage,
-                        note=active_run.note or reason,
-                        updated_at=now,
-                    )
+                record_unit_warm_state(
+                    self,
+                    added_units,
+                    owner=member,
+                    item_id=target_id,
+                    parent_ids=target_item.parent_exploration_ids,
+                    note=active_run.note or reason,
+                )
 
         notice = f"{member.get_full_name()} leased {', '.join(requested)} for item {target_id}. {reason}"
         self.exploration_pool.append_record(target_id, f"\n{notice}\n")
         if set(prior_units) - set(requested):
-            self.unblock_satisfied_deferrals(released_owner=member)
+            unblock_satisfied_deferrals(self, released_owner=member)
         self.workflow.save_checkpoint()
         self.dispatch_requested.set()
         if hasattr(self.workflow, "exploration"):
@@ -611,8 +470,8 @@ class ExperimentSubflow:
         return {
             "exploration_id": target_id,
             "leased_resources": list(requested),
-            "free_resources": list(self.free_units()),
-            "active_leases": self.resource_assignments(),
+            "free_resources": list(free_units(self)),
+            "active_leases": resource_assignments(self),
         }
 
     def set_member_capacity(
@@ -623,12 +482,7 @@ class ExperimentSubflow:
         *,
         pause_member: bool = False,
     ) -> dict[str, object]:
-        """Record an Experimenter's leased-unit multiplexing opt-in or host-saturation pause.
-
-        Separates leased-unit multiplexing (`accept_additional=True`) from whole-member dispatch
-        holds (`pause_member=True`) so `accept_additional=False` never blocks automatic dispatch
-        onto dedicated free pool units while preserving host-saturation brakes when needed.
-        """
+        """Record an Experimenter's leased-unit multiplexing opt-in or host-saturation pause."""
         if (stop_reason := self.workflow.task.stop_reason) is not None:
             raise ValueError(stop_reason)
         if member not in self.members or member.state in (AgentState.RETIRED, AgentState.FAILED):
@@ -641,7 +495,7 @@ class ExperimentSubflow:
         )
         if accept_additional:
             self.member_capacity_overrides[member] = True
-            self.clear_member_deferrals(member)
+            clear_member_deferrals(self, member)
         elif pause_member and has_active_load:
             self.member_capacity_overrides[member] = False
         else:
@@ -655,12 +509,14 @@ class ExperimentSubflow:
             "accept_additional": override is True,
             "new_dispatches_paused": override is False,
             "reason": reason,
-            "free_resources": list(self.free_units()),
+            "free_resources": list(free_units(self)),
             "queued_count": len(self.unassigned_waiting_ids),
         }
 
     def request_team_update(
-        self, previous: "TaskRevision | None", revision: "TaskRevision",
+        self,
+        previous: "TaskRevision | None",
+        revision: "TaskRevision",
     ) -> None:
         """Schedule team resizing and pool refresh when `submit_task` changes quotas or `experiment_resources`."""
         submission = revision.task_submission
@@ -668,7 +524,10 @@ class ExperimentSubflow:
         if previous is not None and not has_failed:
             previous_submission = previous.task_submission
             role = ExperimenterAgent.role_name
-            same_roles = submission.agent_team.roles.get(role) == previous_submission.agent_team.roles.get(role)
+            same_roles = (
+                submission.agent_team.roles.get(role)
+                == previous_submission.agent_team.roles.get(role)
+            )
             same_resources = (
                 submission.constraints.resources.experiment_resources
                 == previous_submission.constraints.resources.experiment_resources
@@ -686,10 +545,7 @@ class ExperimentSubflow:
             self.workflow.exploration.dispatch_requested.set()
 
     def validate_execution_mode(self, submission: "TaskSubmission") -> None:
-        """Reject removing `Experimenter` from `agent_team.roles` while `team_experiments` is non-empty.
-
-        Called by `submit_task` before committing a new task revision.
-        """
+        """Reject removing `Experimenter` from `agent_team.roles` while `team_experiments` is non-empty."""
         team_measures = submission.agent_team.roles.get(ExperimenterAgent.role_name)
         if not team_measures and self.team_experiments:
             raise ValueError(
@@ -714,7 +570,7 @@ class ExperimentSubflow:
 
         Routing flow:
             `Experimenter` role present --> `team_experiments` queue --> wake Experimenter dispatch
-            `Experimenter` role omitted --> `external_experiments` map --> record `experiment_report.json` path
+            `Experimenter` role omitted --> `external_experiments` map --> record report file paths
         """
         if self.workflow.task.should_stop:
             return None
@@ -732,7 +588,9 @@ class ExperimentSubflow:
 
         revision = self.workflow.task.current_task
         assert revision is not None
-        team_measures = bool(revision.task_submission.agent_team.roles.get(ExperimenterAgent.role_name))
+        team_measures = bool(
+            revision.task_submission.agent_team.roles.get(ExperimenterAgent.role_name)
+        )
         owner = "Experimenter queue" if team_measures else "External operator"
         units_line = (
             f"Required resource units: {exploration_item.required_units}\n\n"
@@ -746,15 +604,16 @@ class ExperimentSubflow:
         )
         if not team_measures:
             path = self.exploration_pool.item_file(
-                exploration_item_id, EXPERIMENT_REPORT_FILENAME, name=exploration_item.name,
+                exploration_item_id,
+                EXPERIMENT_REPORT_FILENAME,
+                name=exploration_item.name,
             )
             md_path = path.with_name(EXPERIMENT_REPORT_MARKDOWN_FILENAME)
-            record += (
-                f"\nExternal report Markdown: `{md_path}`\n"
-                f"External report file: `{path}`\n"
-            )
+            record += f"\nExternal report Markdown: `{md_path}`\nExternal report file: `{path}`\n"
         self.exploration_pool.update(
-            exploration_item_id, status="queued_for_experiment", record_entry=record,
+            exploration_item_id,
+            status="queued_for_experiment",
+            record_entry=record,
         )
         if priority is not None or evaluation_mode is not None:
             self.queue_hints[exploration_item_id] = ExperimentQueueHint(
@@ -765,7 +624,6 @@ class ExperimentSubflow:
             self.queue_hints.pop(exploration_item_id, None)
         completion = asyncio.get_running_loop().create_future()
         if team_measures:
-            # Prioritize baseline `#0` (and its command-fix retries) ahead of queued candidates.
             if exploration_item_id == BASELINE_ID:
                 self.team_experiments = {
                     exploration_item_id: completion,
@@ -858,7 +716,7 @@ class ExperimentSubflow:
             return
 
         total_units = len(self.resource_units)
-        healthy_pool_size = total_units - len(self.cleanup_blocked_units())
+        healthy_pool_size = total_units - len(cleanup_blocked_units(self))
         active_non_cleanup = len(self.assigned_experiments)
         reserved_free_count = 0
         batches: dict[ExperimenterAgent, list[str]] = {}
@@ -866,12 +724,13 @@ class ExperimentSubflow:
         considered: set[str] = set()
 
         while available_members and not self.workflow.task.should_stop:
-            free = self.free_units()
+            free = free_units(self)
             usable_free = free[reserved_free_count:] if reserved_free_count < len(free) else ()
             item_id = next(
                 (
                     cid
-                    for cid in self.ordered_waiting_ids(
+                    for cid in ordered_waiting_ids(
+                        self,
                         active_warm_members=available_members,
                         free_pool=usable_free,
                         now=now,
@@ -890,7 +749,7 @@ class ExperimentSubflow:
             ordered_candidates = sorted(
                 available_members,
                 key=lambda m: (
-                    -self.member_warm_affinity(item, m, usable_free, now),
+                    -member_warm_affinity(self, item, m, usable_free, now),
                     len(self.member_running_ids(m)) + len(batches.get(m, ())),
                     member_order[m],
                 ),
@@ -902,7 +761,7 @@ class ExperimentSubflow:
             warm_free_entries = [
                 (-lvl, idx, unit)
                 for idx, unit in enumerate(usable_free)
-                if (lvl := self.unit_warm_level(item, unit, free_set, now)) >= 1
+                if (lvl := unit_warm_level(self, item, unit, free_set, now)) >= 1
             ]
             warm_free_entries.sort()
             preferred_warm = tuple(unit for _, _, unit in warm_free_entries)
@@ -924,7 +783,7 @@ class ExperimentSubflow:
                     and item_id not in self.interrupted_runs
                 ):
                     continue
-                pinned_for_item = self.interrupted_item_units(item_id, member)
+                pinned_for_item = interrupted_item_units(self, item_id, member)
                 member_warm = tuple(
                     unit
                     for unit in preferred_warm
@@ -947,7 +806,7 @@ class ExperimentSubflow:
                     and reserved_free_count == 0
                     and capacity_override is True
                 ):
-                    own_units = self.reusable_member_units(member)
+                    own_units = reusable_member_units(self, member)
                     accessible = tuple(dict.fromkeys((*combined_free, *own_units)))
                     if accessible:
                         matched_member = member
@@ -956,7 +815,7 @@ class ExperimentSubflow:
                         break
 
             if matched_member is not None:
-                self.record_fast_lane_dispatch(item_id)
+                record_fast_lane_dispatch(self, item_id)
                 if self.member_capacity_overrides.get(matched_member) is True:
                     self.member_capacity_overrides.pop(matched_member, None)
                 if used_multiplex:
@@ -984,7 +843,9 @@ class ExperimentSubflow:
             self.workflow.exploration.dispatch_requested.set()
 
     async def measure_exploration_items(
-        self, member: ExperimenterAgent, exploration_item_ids: tuple[str, ...],
+        self,
+        member: ExperimenterAgent,
+        exploration_item_ids: tuple[str, ...],
     ) -> None:
         """Start or complete one or more concurrently assigned items on `member`.
 
@@ -1005,7 +866,7 @@ class ExperimentSubflow:
                         self.experiment_leases.pop(item_id, None)
                         self.dispatch_started_at.pop(item_id, None)
                 return
-            free = self.free_units()
+            free = free_units(self)
             assignments: list[tuple[str, str]] = []
             for item_id in exploration_item_ids:
                 leased = self.experiment_leases.get(item_id, ())
@@ -1014,7 +875,9 @@ class ExperimentSubflow:
                     f"Leased for item {item_id}: {', '.join(leased)} "
                     f"(free shared pool: {', '.join(free) or 'none'})."
                 )
-                record_note = f"{member.get_full_name()} leased {', '.join(leased)} for item {item_id}."
+                record_note = (
+                    f"{member.get_full_name()} leased {', '.join(leased)} for item {item_id}."
+                )
                 self.exploration_pool.update(
                     item_id,
                     status="experimenting",
@@ -1042,9 +905,9 @@ class ExperimentSubflow:
             failure_reason = await member.run_experiments(assignments)
             self.consecutive_team_failures = 0
         except AgentQuotaExhaustedError as error:
-            await self.failover_exhausted_experimenter(member, error)
+            await failover_exhausted_experimenter(self, member, error)
         except AgentTransientTurnError as error:
-            await self.recover_transient_experimenter(member, error)
+            await recover_transient_experimenter(self, member, error)
         except BaseException as error:
             if first_recoverable_fault(error) is not None:
                 self.workflow.shutting_down = True
@@ -1058,20 +921,22 @@ class ExperimentSubflow:
                     and item_id not in self.awaiting_cleanup
                 ):
                     if self.workflow.is_resumable_shutdown:
-                        self.record_fast_shutdown_interruption(item_id, owner=member)
+                        record_fast_shutdown_interruption(self, item_id, owner=member)
                     else:
                         self.interrupted_runs.pop(item_id, None)
                         self.finish_measurement(
                             item_id,
                             member.unsettled_report(failure_reason or "Measurement interrupted."),
                         )
-            self.settle_failed_member_runs(member)
+            settle_failed_member_runs(self, member)
             self.workflow.save_checkpoint()
             if not self.workflow.shutting_down:
                 self.dispatch_requested.set()
 
     async def check_member_experiments(
-        self, member: ExperimenterAgent, due_ids: tuple[str, ...],
+        self,
+        member: ExperimenterAgent,
+        due_ids: tuple[str, ...],
     ) -> None:
         """Run a status-check turn on `member` for due or exited background experiments."""
         failure_reason: str | None = None
@@ -1081,9 +946,9 @@ class ExperimentSubflow:
                 failure_reason = await member.check_experiments(due_ids)
                 self.consecutive_team_failures = 0
         except AgentQuotaExhaustedError as error:
-            await self.failover_exhausted_experimenter(member, error)
+            await failover_exhausted_experimenter(self, member, error)
         except AgentTransientTurnError as error:
-            await self.recover_transient_experimenter(member, error)
+            await recover_transient_experimenter(self, member, error)
         except BaseException as error:
             if first_recoverable_fault(error) is not None:
                 self.workflow.shutting_down = True
@@ -1092,9 +957,13 @@ class ExperimentSubflow:
             self.busy_members.discard(member)
             for item_id in due_ids:
                 run = self.running_experiments.get(item_id)
-                if run is not None and run.owner is member and item_id not in member.turn_settled_ids:
+                if (
+                    run is not None
+                    and run.owner is member
+                    and item_id not in member.turn_settled_ids
+                ):
                     if self.workflow.is_resumable_shutdown:
-                        self.record_fast_shutdown_interruption(item_id, run)
+                        record_fast_shutdown_interruption(self, item_id, run)
                     else:
                         self.finish_measurement(
                             item_id,
@@ -1102,7 +971,7 @@ class ExperimentSubflow:
                                 failure_reason or "Experiment status check did not settle."
                             ),
                         )
-            self.settle_failed_member_runs(member)
+            settle_failed_member_runs(self, member)
             self.workflow.save_checkpoint()
             if not self.workflow.shutting_down:
                 self.dispatch_requested.set()
@@ -1152,17 +1021,17 @@ class ExperimentSubflow:
             )
 
         if pid is not None and pid < 0:
-            raise ValueError("pid must be a positive OS process ID (or 0 / omitted when no local PID applies).")
+            raise ValueError(
+                "pid must be a positive OS process ID (or 0 / omitted when no local PID applies)."
+            )
         tracked_pid: int | None = None
         pid_created_at: float | None = None
         pid_exited = False
-        previous_pid_exited = False
         if pid is not None and pid > 0:
             tracked_pid = pid
             pid_created_at = tracked_pid_create_time(pid)
             pid_exited = not is_tracked_pid_running(pid, pid_created_at)
         elif pid is None and existing is not None and existing.pid is not None:
-            # Use an exited PID to suppress the warning without carrying it into scheduling.
             previous_pid_exited = existing.pid_exited or not is_tracked_pid_running(
                 existing.pid,
                 existing.pid_created_at,
@@ -1175,7 +1044,8 @@ class ExperimentSubflow:
         started_at = existing.started_at if existing is not None else now
         remaining_estimate = (
             max(0.0, resolved_estimate - (now - started_at))
-            if resolved_estimate is not None else None
+            if resolved_estimate is not None
+            else None
         )
 
         # Stage: When a local wrapper PID is tracked (`watch_running_experiments` polls OS exit every
@@ -1205,7 +1075,8 @@ class ExperimentSubflow:
         calls = member.active_step_calls
         can_expand = member.allow_resource_changes and (calls is None or calls.attempt_number == 1)
         if resource_ids is not None:
-            leased_units = self.validate_lease_units(
+            leased_units = validate_lease_units(
+                self,
                 member,
                 exploration_id,
                 resource_ids,
@@ -1219,9 +1090,7 @@ class ExperimentSubflow:
                 )
 
         same_pid = (
-            existing is not None
-            and tracked_pid is not None
-            and tracked_pid == existing.pid
+            existing is not None and tracked_pid is not None and tracked_pid == existing.pid
         )
         overrun_deadline = (
             started_at
@@ -1254,7 +1123,7 @@ class ExperimentSubflow:
         self.interrupted_runs.pop(exploration_id, None)
         self.fast_lane_bypasses.pop(exploration_id, None)
         if set(current_lease) - set(leased_units):
-            self.unblock_satisfied_deferrals(released_owner=member)
+            unblock_satisfied_deferrals(self, released_owner=member)
 
         record_entry = None
         commands_changed = resolved_commands != item.experiment_commands
@@ -1279,15 +1148,15 @@ class ExperimentSubflow:
                 cmd_block = "\n".join(resolved_commands)
                 entry_lines.append(f"\n```sh\n{cmd_block}\n```")
             record_entry = "\n".join(entry_lines) + "\n"
-        lineage = frozenset({exploration_id, *item.parent_exploration_ids})
-        for unit in leased_units:
-            self.unit_warm_states[unit] = UnitWarmState(
-                owner=member,
-                last_item_id=exploration_id,
-                lineage_ids=lineage,
-                note=note,
-                updated_at=now,
-            )
+        record_unit_warm_state(
+            self,
+            leased_units,
+            owner=member,
+            item_id=exploration_id,
+            parent_ids=item.parent_exploration_ids,
+            note=note,
+            now=now,
+        )
         self.exploration_pool.update(
             exploration_id,
             status="experimenting",
@@ -1306,7 +1175,7 @@ class ExperimentSubflow:
             "exploration_id": exploration_id,
             "state": "running",
             "leased_resources": list(leased_units),
-            "free_resources": list(self.free_units()),
+            "free_resources": list(free_units(self)),
             "pid": tracked_pid,
             "pid_running": (not pid_exited) if tracked_pid is not None else None,
             "next_check_in_seconds": round(max(0.0, next_check_at - now), 1),
@@ -1380,7 +1249,7 @@ class ExperimentSubflow:
         self.exploration_pool.update(exploration_id, **pool_updates)
         member.turn_settled_ids.add(exploration_id)
         if prior_interrupted is not None and prior_interrupted.units:
-            self.unblock_satisfied_deferrals(exclude_item_id=exploration_id)
+            unblock_satisfied_deferrals(self, exclude_item_id=exploration_id)
         self.workflow.save_checkpoint()
         self.dispatch_requested.set()
         if hasattr(self.workflow, "exploration"):
@@ -1389,86 +1258,22 @@ class ExperimentSubflow:
             "exploration_id": exploration_id,
             "state": "waiting_for_capacity",
             "required_units": eff_req,
-            "free_resources": list(self.free_units()),
+            "free_resources": list(free_units(self)),
         }
-
-    def queued_experiment_summaries(
-        self,
-        member: ExperimenterAgent | None = None,
-        *,
-        exclude_id: str | None = None,
-    ) -> list[dict[str, object]]:
-        """Return concise metadata for unassigned queued items in dispatch priority order."""
-        entries: list[dict[str, object]] = []
-        active_members = [
-            m
-            for m in self.members
-            if m not in self.busy_members and m.state not in (AgentState.RETIRED, AgentState.FAILED)
-        ]
-        ordered = self.ordered_waiting_ids(
-            active_warm_members=active_members or ([member] if member is not None else ()),
-            free_pool=self.free_units(),
-        )
-        for item_id in ordered:
-            if item_id == exclude_id:
-                continue
-            item = self.exploration_pool.get(item_id)
-            hint = self.queue_hints.get(item_id)
-            row: dict[str, object] = {
-                "exploration_id": item_id,
-                "name": item.name,
-                "parents": list(item.parent_exploration_ids),
-                "priority": hint.priority if hint is not None else "normal",
-                "required_units": item.required_units,
-                "prior_stages": len(item.prior_stage_durations),
-            }
-            if hint is not None and hint.evaluation_mode is not None:
-                row["evaluation_mode"] = hint.evaluation_mode
-            if item.estimated_seconds is not None:
-                row["estimated_seconds"] = item.estimated_seconds
-            if item.experiment_spec:
-                row["spec_preview"] = " ".join(item.experiment_spec.split())[:140]
-            if member is not None:
-                row["deferred_on_you"] = member in self.deferred_by.get(item_id, ())
-            entries.append(row)
-        return entries
 
     def list_member_experiments(self, member: ExperimenterAgent) -> dict[str, object]:
         """Return live status of shared free resources, active leases, `member`'s runs, peer runs, and queue."""
         override = self.member_capacity_overrides.get(member)
         return {
-            "your_leased_resources": list(self.member_leased_units(member)),
-            "your_warm_state": self.describe_member_warm_state(member),
+            "your_leased_resources": list(member_leased_units(self, member)),
+            "your_warm_state": describe_member_warm_state(self, member),
             "accepting_additional_concurrent": override is True,
             "new_dispatches_paused": override is False,
-            "free_resources": list(self.free_units()),
-            "active_leases": self.resource_assignments(),
-            "active_runs": self.describe_member_runs(member),
-            "peer_active_runs": self.describe_peer_runs(member),
-            "queued_items": self.queued_experiment_summaries(member),
-        }
-
-    def watchdog_snapshot(self) -> dict[str, object]:
-        """Return read-only running-experiment durations, resource leases, and queue depth for Watchdog audits."""
-        now = monotonic()
-        running = []
-        for item_id, run in self.running_experiments.items():
-            item = self.exploration_pool.get(item_id)
-            running.append({
-                "exploration_id": item_id,
-                "name": item.name,
-                "owner": run.owner.get_full_name(),
-                "estimated_seconds": item.estimated_seconds,
-                "units": list(self.experiment_leases.get(item_id, run.units)),
-                "elapsed_seconds": int(max(0.0, now - run.started_at)),
-                "wake_reason": run.wake_reason,
-                "note": run.note,
-            })
-        return {
-            "free_resources": list(self.free_units()),
-            "active_leases": self.resource_assignments(),
-            "running_experiments": running,
-            "queued_experiments": self.queued_experiment_summaries(),
+            "free_resources": list(free_units(self)),
+            "active_leases": resource_assignments(self),
+            "active_runs": describe_member_runs(self, member),
+            "peer_active_runs": describe_peer_runs(self, member),
+            "queued_items": queued_experiment_summaries(self, member),
         }
 
     def finish_measurement(
@@ -1584,7 +1389,7 @@ class ExperimentSubflow:
                 locked_units = (
                     held_units
                     if had_known_units
-                    else self.free_units_excluding(exploration_item_id)
+                    else free_units_excluding(self, exploration_item_id)
                 )
                 if locked_units:
                     self.experiment_leases[exploration_item_id] = locked_units
@@ -1612,20 +1417,19 @@ class ExperimentSubflow:
                 all_failed = bool(report.measurements) and all(
                     m.status == "failed" for m in report.measurements
                 )
-                now = monotonic()
-                lineage = frozenset({exploration_item_id, *item.parent_exploration_ids})
-                for unit in held_units:
-                    if all_failed:
+                if all_failed:
+                    for unit in held_units:
                         self.unit_warm_states.pop(unit, None)
-                    else:
-                        self.unit_warm_states[unit] = UnitWarmState(
-                            owner=owner,
-                            last_item_id=exploration_item_id,
-                            lineage_ids=lineage,
-                            note=report.summary or "",
-                            updated_at=now,
-                        )
-        self.unblock_satisfied_deferrals(released_owner=owner)
+                else:
+                    record_unit_warm_state(
+                        self,
+                        held_units,
+                        owner=owner,
+                        item_id=exploration_item_id,
+                        parent_ids=item.parent_exploration_ids,
+                        note=report.summary or "",
+                    )
+        unblock_satisfied_deferrals(self, released_owner=owner)
         if not completion.done():
             completion.set_result(exploration_item_id)
         self.dispatch_requested.set()
@@ -1633,7 +1437,9 @@ class ExperimentSubflow:
             self.workflow.exploration.dispatch_requested.set()
 
     def record_member_report(
-        self, member: ExperimenterAgent, exploration_id: str | None = None,
+        self,
+        member: ExperimenterAgent,
+        exploration_id: str | None = None,
     ) -> str:
         """Validate `<item>/experiment_report.json` and commit measurement completion (`submit_experiment_report`)."""
         target_id = self.resolve_owned_experiment_id(member, exploration_id)
@@ -1678,10 +1484,7 @@ class ExperimentSubflow:
         )
 
     def stop_pending_experiments(self, reason: str) -> None:
-        """Cancel unstarted `queued_for_experiment` items and flag active background runs on task stop.
-
-        Called by `DefaultWorkflow.finalize_progress` after subflow tasks are cancelled.
-        """
+        """Cancel unstarted `queued_for_experiment` items and flag active background runs on task stop."""
         for item_id, run in tuple(self.running_experiments.items()):
             self.finish_measurement(
                 item_id,
@@ -1719,12 +1522,16 @@ class ExperimentSubflow:
                 self.interrupted_runs.pop(item_id, None)
                 self.team_experiments.pop(item_id)
                 completion.cancel()
-                self.exploration_pool.append_record(item_id, "\nStopped before measurement started.\n")
+                self.exploration_pool.append_record(
+                    item_id, "\nStopped before measurement started.\n"
+                )
                 status = "mature" if item_id == BASELINE_ID else "retired"
                 self.exploration_pool.update(
                     item_id,
                     status=status,
-                    experiment_summary=None if item.experiment_result is None else item.experiment_summary,
+                    experiment_summary=(
+                        None if item.experiment_result is None else item.experiment_summary
+                    ),
                     branch_stop_reason=reason,
                 )
             else:
@@ -1744,389 +1551,33 @@ class ExperimentSubflow:
             self.exploration_pool.update(item_id, branch_stop_reason=reason)
 
     # ------------------------------------------------------------------
-    # Checkpoint recovery, shared-pool lease queries, and startup helpers
+    # Checkpoint persistence, member ownership queries, and startup
     # ------------------------------------------------------------------
 
     def restore_from_checkpoint(self, checkpoint: DefaultWorkflowCheckpoint) -> None:
         """Restore prioritized resident Experimenter group names and `interrupted_runs`."""
-        if self.workflow.task.current_task is not None:
-            self.resource_units = derive_resource_units(
-                self.workflow.task.current_task.task_submission
-            )
-        self.interrupted_runs = {
-            item_id: entry.model_copy(deep=True)
-            for item_id, entry in checkpoint.interrupted_runs.items()
-        }
-        self.queue_hints = {
-            item_id: hint.model_copy(deep=True)
-            for item_id, hint in checkpoint.experiment_queue_hints.items()
-        }
-        priority_owners = {
-            entry.owner for entry in self.interrupted_runs.values() if entry.owner is not None
-        }
-        ordered_groups = sorted(
-            (entry.model_copy(deep=True) for entry in checkpoint.experimenter_groups),
-            key=lambda entry: 0
-            if (
-                entry.experimenter_name in priority_owners
-                or f"{entry.workgroup_name}/{entry.experimenter_name}" in priority_owners
-            )
-            else 1,
-        )
-        self.saved_experimenter_groups = deque(ordered_groups)
+        restore_from_checkpoint(self, checkpoint)
 
     def requeue_saved_experiment(self, exploration_item_id: str) -> asyncio.Future[str]:
-        """Re-enqueue or settle a `queued_for_experiment` or `experimenting` item on session resume.
-
-        Resume routing for `experimenting` items (never deleting `experiment_report.json`):
-            +-- valid `experiment_report.json` & tracked PID not running --> `finish_measurement`
-            +-- tracked PID still alive                                  --> keep `experimenting`; re-attach in `adopt_interrupted_runs`
-            +-- dead or absent PID                                       --> head-queue with owner affinity & saved units
-        """
-        item = self.exploration_pool.get(exploration_item_id)
-        revision = self.workflow.task.current_task
-        assert revision is not None
-        if not self.resource_units:
-            self.resource_units = derive_resource_units(revision.task_submission)
-        team_measures = bool(
-            revision.task_submission.agent_team.roles.get(ExperimenterAgent.role_name)
-        )
-        completion = asyncio.get_running_loop().create_future()
-        saved_run = self.interrupted_runs.get(exploration_item_id)
-        if item.cleanup_pending and item.experiment_result is not None:
-            if item.branch_stop_reason is not None:
-                self.exploration_pool.update(exploration_item_id, branch_stop_reason=None)
-            if team_measures:
-                self.awaiting_cleanup.add(exploration_item_id)
-                self.team_experiments[exploration_item_id] = completion
-                self.interrupted_runs.pop(exploration_item_id, None)
-                if saved_run is None:
-                    unclaimed = self.free_units_excluding(exploration_item_id)
-                    if unclaimed:
-                        self.experiment_leases[exploration_item_id] = unclaimed
-                elif saved_run.units:
-                    valid = tuple(unit for unit in saved_run.units if unit in self.resource_units)
-                    if valid:
-                        self.experiment_leases[exploration_item_id] = valid
-            else:
-                self.external_experiments[exploration_item_id] = completion
-            self.dispatch_requested.set()
-            return completion
-
-        was_running = item.status == "experimenting"
-        if was_running:
-            pid_alive = (
-                saved_run is not None
-                and saved_run.pid is not None
-                and is_tracked_pid_running(saved_run.pid, saved_run.pid_created_at)
-            )
-            report_path = self.exploration_pool.item_file(
-                exploration_item_id, EXPERIMENT_REPORT_FILENAME, name=item.name
-            )
-            if report_path.is_file():
-                try:
-                    report = self.read_experiment_report(exploration_item_id)
-                except (OSError, ValueError) as error:
-                    if saved_run is None:
-                        saved_run = InterruptedRunCheckpoint()
-                        self.interrupted_runs[exploration_item_id] = saved_run
-                    validation_note = (
-                        f"existing {EXPERIMENT_REPORT_FILENAME} failed validation ({error})"
-                    )
-                    saved_run.note = (
-                        f"{saved_run.note}; {validation_note}" if saved_run.note else validation_note
-                    )
-                else:
-                    if not pid_alive:
-                        if team_measures:
-                            self.team_experiments[exploration_item_id] = completion
-                        else:
-                            self.external_experiments[exploration_item_id] = completion
-                        self.finish_measurement(exploration_item_id, report)
-                        return completion
-                    assert saved_run is not None and saved_run.pid is not None
-                    live_note = (
-                        f"{EXPERIMENT_REPORT_FILENAME} is present on disk while PID {saved_run.pid} "
-                        "is still running; verify cleanup before submitting"
-                    )
-                    saved_run.note = (
-                        f"{saved_run.note}; {live_note}" if saved_run.note else live_note
-                    )
-
-            if team_measures:
-                if saved_run is None:
-                    saved_run = InterruptedRunCheckpoint()
-                    self.interrupted_runs[exploration_item_id] = saved_run
-                if pid_alive:
-                    if item.branch_stop_reason is not None:
-                        self.exploration_pool.update(exploration_item_id, branch_stop_reason=None)
-                else:
-                    self.exploration_pool.update(
-                        exploration_item_id,
-                        status="queued_for_experiment",
-                        cleanup_pending=False,
-                        experiment_result=None,
-                        experiment_summary=None,
-                        measurements=[],
-                        branch_stop_reason=None,
-                    )
-            elif item.branch_stop_reason is not None:
-                self.exploration_pool.update(exploration_item_id, branch_stop_reason=None)
-        else:
-            self.interrupted_runs.pop(exploration_item_id, None)
-            if item.branch_stop_reason is not None or (
-                item.experiment_result is None and item.experiment_summary is not None
-            ):
-                self.exploration_pool.update(
-                    exploration_item_id,
-                    branch_stop_reason=None,
-                    experiment_summary=None if item.experiment_result is None else item.experiment_summary,
-                )
-
-        if team_measures:
-            if exploration_item_id == BASELINE_ID:
-                self.team_experiments = {
-                    exploration_item_id: completion,
-                    **self.team_experiments,
-                }
-            elif was_running:
-                head = {
-                    item_id: fut
-                    for item_id, fut in self.team_experiments.items()
-                    if item_id == BASELINE_ID or item_id in self.interrupted_runs
-                }
-                tail = {
-                    item_id: fut
-                    for item_id, fut in self.team_experiments.items()
-                    if item_id not in head
-                }
-                self.team_experiments = {**head, exploration_item_id: completion, **tail}
-            else:
-                self.team_experiments[exploration_item_id] = completion
-        else:
-            self.external_experiments[exploration_item_id] = completion
-        self.dispatch_requested.set()
-        return completion
-
-    def record_fast_shutdown_interruption(
-        self,
-        exploration_item_id: str,
-        run: RunningExperiment | None = None,
-        *,
-        owner: ExperimenterAgent | None = None,
-    ) -> None:
-        """Record owner, leased units, and tracked process metadata when a session stops fast."""
-        self.running_experiments.pop(exploration_item_id, None)
-        assigned_owner = self.assigned_experiments.pop(exploration_item_id, None)
-        leased_units = self.experiment_leases.pop(exploration_item_id, ())
-        effective_owner = (
-            run.owner if run is not None else (owner if owner is not None else assigned_owner)
-        )
-        prior = self.interrupted_runs.get(exploration_item_id)
-        units: tuple[str, ...] = ()
-        if leased_units:
-            units = leased_units
-        elif run is not None and run.units:
-            units = run.units
-        elif prior is not None and prior.units:
-            units = tuple(prior.units)
-
-        note = run.note if run is not None else (prior.note if prior is not None else "")
-        pid = run.pid if run is not None else (prior.pid if prior is not None else None)
-        pid_created_at = (
-            run.pid_created_at
-            if run is not None
-            else (prior.pid_created_at if prior is not None else None)
-        )
-        owner_name = (
-            effective_owner.get_full_name()
-            if effective_owner is not None
-            else (prior.owner if prior is not None else None)
-        )
-        self.interrupted_runs[exploration_item_id] = InterruptedRunCheckpoint(
-            owner=owner_name,
-            units=list(units),
-            pid=pid,
-            pid_created_at=pid_created_at,
-            note=note,
-        )
-        pid_part = f"PID {pid}, " if pid is not None else ""
-        summary_text = f"{pid_part}{note}".strip(", ")
-        detail = f" ({summary_text})" if summary_text else ""
-        record_note = (
-            f"\nSession stopped while measurement was in progress{detail}; "
-            "Experimenter will inspect and resume on restart.\n"
-        )
-        item = self.exploration_pool.get(exploration_item_id)
-        if item.experiment_result is None:
-            self.exploration_pool.update(
-                exploration_item_id,
-                experiment_summary=None,
-                record_entry=record_note,
-            )
-        else:
-            self.exploration_pool.append_record(exploration_item_id, record_note)
+        """Re-enqueue or settle a `queued_for_experiment` or `experimenting` item on session resume."""
+        return requeue_saved_experiment(self, exploration_item_id)
 
     def snapshot_interrupted_runs(self) -> dict[str, InterruptedRunCheckpoint]:
         """Serialize resumable interrupted, live, and cleanup-pending leases for `checkpoint.json`."""
-        snapshot: dict[str, InterruptedRunCheckpoint] = {
-            item_id: entry.model_copy(deep=True)
-            for item_id, entry in self.interrupted_runs.items()
+        return snapshot_interrupted_runs(self)
+
+    def snapshot_queue_hints(self) -> dict[str, ExperimentQueueHint]:
+        """Serialize active queued-item scheduling hints for `checkpoint.json`."""
+        return {
+            item_id: hint.model_copy(deep=True)
+            for item_id, hint in self.queue_hints.items()
+            if item_id in self.team_experiments and item_id not in self.awaiting_cleanup
         }
-        for item_id, run in self.running_experiments.items():
-            snapshot[item_id] = InterruptedRunCheckpoint(
-                owner=run.owner.get_full_name(),
-                units=list(self.experiment_leases.get(item_id, run.units)),
-                pid=run.pid,
-                pid_created_at=run.pid_created_at,
-                note=run.note,
-            )
-        for item_id, owner in self.assigned_experiments.items():
-            if item_id in snapshot:
-                continue
-            snapshot[item_id] = InterruptedRunCheckpoint(
-                owner=owner.get_full_name(),
-                units=list(self.experiment_leases.get(item_id, ())),
-            )
-        for item_id in self.awaiting_cleanup:
-            if item_id not in snapshot and self.experiment_leases.get(item_id):
-                snapshot[item_id] = InterruptedRunCheckpoint(
-                    units=list(self.experiment_leases[item_id]),
-                )
-        return dict(sorted(snapshot.items()))
-
-    async def failover_exhausted_experimenter(
-        self, member: ExperimenterAgent, error: AgentQuotaExhaustedError
-    ) -> None:
-        """Fail over an exhausted Experimenter to remaining healthy model slots while preserving active runs."""
-        if not await self.workflow.agent_scheduler.report_quota_exhausted(member):
-            self.workflow.shutting_down = True
-            raise error
-
-        identities = {member.get_full_name(), member.agent_name}
-        for item_id, run in tuple(self.running_experiments.items()):
-            if run.owner is member:
-                self.record_fast_shutdown_interruption(item_id, run, owner=member)
-                if item_id in self.interrupted_runs:
-                    self.interrupted_runs[item_id].owner = None
-        for item_id, assigned_owner in tuple(self.assigned_experiments.items()):
-            if assigned_owner is member and item_id not in self.awaiting_cleanup:
-                self.record_fast_shutdown_interruption(item_id, owner=member)
-                if item_id in self.interrupted_runs:
-                    self.interrupted_runs[item_id].owner = None
-        for saved in self.interrupted_runs.values():
-            if saved.owner in identities:
-                saved.owner = None
-
-        self.busy_members.discard(member)
-        self.member_capacity_overrides.pop(member, None)
-        self.detach_member_warm_ownership(member)
-        self.clear_member_deferrals(member)
-        if member in self.members:
-            self.members.remove(member)
-        group = member.workgroup
-        if group.saved_agent_names.get(ExperimenterAgent.role_name) == member.agent_name:
-            group.saved_agent_names.pop(ExperimenterAgent.role_name, None)
-        await group.discard_member(member)
-        if not group.agents and group.workgroup_name != self.workflow.config.GLOBAL_WORKGROUP_NAME:
-            self.retain_retired_group_records(group)
-            self.workflow.workgroups.workgroups_by_name.pop(group.workgroup_name, None)
-        if self.pending_team_revision is None:
-            self.pending_team_revision = self.workflow.task.current_task
-        self.workflow.save_checkpoint()
-        self.dispatch_requested.set()
-        logger.warning(
-            "Model quota exhausted on {}; failing over to remaining healthy Experimenter slots: {}",
-            member.get_full_name(),
-            error,
-        )
-
-    async def recover_transient_experimenter(
-        self, member: ExperimenterAgent, error: AgentTransientTurnError
-    ) -> None:
-        """Preserve active runs in `interrupted_runs` and restart `member`, or pause on repeated outages."""
-        if self.consecutive_team_failures >= self.workflow.config.max_attempts:
-            self.workflow.shutting_down = True
-            raise error
-        self.consecutive_team_failures += 1
-
-        for item_id, run in tuple(self.running_experiments.items()):
-            if run.owner is member:
-                self.record_fast_shutdown_interruption(item_id, run, owner=member)
-        for item_id, assigned_owner in tuple(self.assigned_experiments.items()):
-            if assigned_owner is member and item_id not in self.awaiting_cleanup:
-                self.record_fast_shutdown_interruption(item_id, owner=member)
-
-        self.busy_members.discard(member)
-        self.member_capacity_overrides.pop(member, None)
-        self.detach_member_warm_ownership(member)
-        self.clear_member_deferrals(member)
-        if member in self.members:
-            self.members.remove(member)
-        group = member.workgroup
-        saved_entry = ExperimenterGroupCheckpoint(
-            workgroup_name=group.workgroup_name,
-            experimenter_name=member.agent_name,
-        )
-        await group.discard_member(member)
-        if not group.agents and group.workgroup_name != self.workflow.config.GLOBAL_WORKGROUP_NAME:
-            self.retain_retired_group_records(group)
-            self.workflow.workgroups.workgroups_by_name.pop(group.workgroup_name, None)
-        if saved_entry not in self.saved_experimenter_groups:
-            self.saved_experimenter_groups.appendleft(saved_entry)
-        if self.pending_team_revision is None:
-            self.pending_team_revision = self.workflow.task.current_task
-        self.workflow.save_checkpoint()
-        self.dispatch_requested.set()
-        logger.warning(
-            "Transient runtime failure on {} (recovery {}/{}); preserving active runs and reopening saved session: {}",
-            member.get_full_name(),
-            self.consecutive_team_failures,
-            self.workflow.config.max_attempts,
-            error,
-        )
-
-    def settle_failed_member_runs(self, member: ExperimenterAgent) -> None:
-        """Convert any remaining background or affine interrupted runs on a `FAILED` Experimenter into cleanup holds."""
-        if member.state != AgentState.FAILED or self.workflow.shutting_down:
-            return
-        self.member_capacity_overrides.pop(member, None)
-        self.detach_member_warm_ownership(member)
-        for item_id, run in tuple(self.running_experiments.items()):
-            if run.owner is member:
-                self.finish_measurement(
-                    item_id,
-                    member.unsettled_report(
-                        f"Experimenter failed while background experiment was active ({run.note})."
-                    ),
-                )
-        self.settle_abandoned_member_affinities(
-            member, "Experimenter failed before resuming interrupted measurement."
-        )
-        if self.pending_team_revision is None:
-            self.pending_team_revision = self.workflow.task.current_task
-
-    def settle_abandoned_member_affinities(
-        self, member: ExperimenterAgent, reason: str,
-    ) -> None:
-        """Convert unassigned `interrupted_runs` pinned to `member` into `cleanup_pending` holds."""
-        identities = {member.get_full_name(), member.agent_name}
-        for item_id, saved in tuple(self.interrupted_runs.items()):
-            if (
-                saved.owner in identities
-                and item_id in self.team_experiments
-                and item_id not in self.assigned_experiments
-                and item_id not in self.awaiting_cleanup
-            ):
-                if saved.units:
-                    valid = tuple(unit for unit in saved.units if unit in self.resource_units)
-                    if valid:
-                        self.experiment_leases[item_id] = valid
-                self.finish_measurement(item_id, member.unsettled_report(reason))
-                self.interrupted_runs.pop(item_id, None)
 
     def accepts_experiment_member(
-        self, exploration_item_id: str, member: ExperimenterAgent,
+        self,
+        exploration_item_id: str,
+        member: ExperimenterAgent,
     ) -> bool:
         """Return whether `member` may claim `exploration_item_id` under interrupted-run owner affinity."""
         saved = self.interrupted_runs.get(exploration_item_id)
@@ -2135,7 +1586,9 @@ class ExperimentSubflow:
         return saved.owner in (member.get_full_name(), member.agent_name)
 
     def resolve_owned_experiment_id(
-        self, member: ExperimenterAgent, exploration_id: str | None,
+        self,
+        member: ExperimenterAgent,
+        exploration_id: str | None,
     ) -> str:
         """Resolve and validate `exploration_id` among `member`'s active non-cleanup assignments."""
         owned = [
@@ -2158,144 +1611,6 @@ class ExperimentSubflow:
             )
         return exploration_id
 
-    def free_units(self) -> tuple[str, ...]:
-        """Return configured resource unit IDs not currently leased or reserved by an interrupted run."""
-        return self.free_units_excluding(None)
-
-    def free_units_excluding(self, exclude_item_id: str | None) -> tuple[str, ...]:
-        """Return configured unit IDs free when ignoring `exclude_item_id`'s own lease/interrupted pin."""
-        claimed: set[str] = {
-            unit
-            for item_id, units in self.experiment_leases.items()
-            if item_id != exclude_item_id
-            for unit in units
-        }
-        for item_id, saved in self.interrupted_runs.items():
-            if item_id != exclude_item_id and item_id in self.team_experiments:
-                claimed.update(saved.units)
-        return tuple(unit for unit in self.resource_units if unit not in claimed)
-
-    def member_leased_units(self, member: ExperimenterAgent) -> tuple[str, ...]:
-        """Return valid unit IDs currently leased across all assignments owned by `member`."""
-        units: list[str] = []
-        for item_id, owner in self.assigned_experiments.items():
-            if owner is member:
-                units.extend(self.experiment_leases.get(item_id, ()))
-        return tuple(unit for unit in dict.fromkeys(units) if unit in self.resource_units)
-
-    def reusable_member_units(self, member: ExperimenterAgent) -> tuple[str, ...]:
-        """Return valid unit IDs leased by `member`'s active runs and free of cleanup holds."""
-        blocked = self.cleanup_blocked_units()
-        return tuple(
-            unit
-            for unit in self.member_leased_units(member)
-            if unit not in blocked
-        )
-
-    def cleanup_blocked_units(self) -> set[str]:
-        """Return valid unit IDs locked by unconfirmed `awaiting_cleanup` holds."""
-        return {
-            unit
-            for item_id in self.awaiting_cleanup
-            for unit in self.experiment_leases.get(item_id, ())
-            if unit in self.resource_units
-        }
-
-    def cleanup_unit_blocker(self, unit: str) -> str | None:
-        """Return the `awaiting_cleanup` item ID locking `unit`, or `None`."""
-        for item_id in self.awaiting_cleanup:
-            if unit in self.experiment_leases.get(item_id, ()):
-                return item_id
-        return None
-
-    def interrupted_unit_blocker(
-        self, unit: str, requester: ExperimenterAgent, target_id: str,
-    ) -> str | None:
-        """Return the interrupted item ID reserving `unit` for another member/item, or `None`."""
-        identities = {requester.get_full_name(), requester.agent_name}
-        for item_id, saved in self.interrupted_runs.items():
-            if item_id == target_id or item_id not in self.team_experiments:
-                continue
-            if unit in saved.units and saved.owner not in identities:
-                return item_id
-        return None
-
-    def other_member_leasing_unit(
-        self, unit: str, requester: ExperimenterAgent,
-    ) -> ExperimenterAgent | None:
-        """Return another active `ExperimenterAgent` currently leasing `unit`, or `None`."""
-        for item_id, owner in self.assigned_experiments.items():
-            if owner is not requester and unit in self.experiment_leases.get(item_id, ()):
-                return owner
-        return None
-
-    def interrupted_item_units(
-        self, item_id: str, member: ExperimenterAgent,
-    ) -> tuple[str, ...]:
-        """Return valid, unblocked saved units for `item_id` when resumed by `member`."""
-        saved = self.interrupted_runs.get(item_id)
-        if saved is None or not saved.units:
-            return ()
-        blocked = self.cleanup_blocked_units()
-        return tuple(
-            unit
-            for unit in dict.fromkeys(saved.units)
-            if unit in self.resource_units
-            and unit not in blocked
-            and self.other_member_leasing_unit(unit, member) is None
-            and self.interrupted_unit_blocker(unit, member, item_id) is None
-        )
-
-    def validate_lease_units(
-        self,
-        member: ExperimenterAgent,
-        target_id: str,
-        resource_ids: list[str],
-        *,
-        allow_new_free_units: bool,
-    ) -> tuple[str, ...]:
-        """Validate `resource_ids` for `target_id` on `member` against shared-pool exclusivity."""
-        requested = tuple(dict.fromkeys(resource_ids))
-        if not requested:
-            raise ValueError(
-                "resource_ids cannot be empty for an active experiment. "
-                "Call track_experiment(..., state='waiting_for_capacity') to defer an unstarted item."
-            )
-        allowed_existing = set(self.experiment_leases.get(target_id, ())) | set(
-            self.reusable_member_units(member)
-        )
-        for unit in requested:
-            if unit not in self.resource_units:
-                raise ValueError(
-                    f"Unknown resource {unit!r}. Choose from {', '.join(self.resource_units)}."
-                )
-            if (
-                unit not in self.experiment_leases.get(target_id, ())
-                and (blocker_item := self.cleanup_unit_blocker(unit)) is not None
-            ):
-                raise ValueError(
-                    f"{unit} is held by unsettled experiment #{blocker_item} awaiting cleanup confirmation."
-                )
-            if (interrupted_item := self.interrupted_unit_blocker(unit, member, target_id)) is not None:
-                raise ValueError(
-                    f"{unit} is reserved for interrupted experiment #{interrupted_item} until inspected."
-                )
-            if (other_owner := self.other_member_leasing_unit(unit, member)) is not None:
-                raise ValueError(
-                    f"{unit} is currently leased by {other_owner.get_full_name()}. "
-                    f"Free shared-pool units: {list(self.free_units()) or 'none'}."
-                )
-            if not allow_new_free_units and allowed_existing and unit not in allowed_existing:
-                raise ValueError(
-                    f"Cannot expand lease to {unit!r} during a settle-only retry turn; "
-                    f"keep within {sorted(allowed_existing)}."
-                )
-        return requested
-
-    def effective_required_units(self, item_id: str) -> int:
-        """Return the positive unit count declared on `item_id` in `ExplorationPool`."""
-        return max(1, self.exploration_pool.get(item_id).required_units)
-
     def member_running_ids(self, member: ExperimenterAgent) -> tuple[str, ...]:
         """Return exploration IDs currently tracked in `running_experiments` for `member`."""
         return tuple(
@@ -2305,7 +1620,9 @@ class ExperimentSubflow:
     def item_artifacts_and_estimate(self, item_id: str) -> tuple[Path, int | None]:
         """Return the resolved `artifacts/` directory and `estimated_seconds` for `item_id`."""
         item = self.exploration_pool.get(item_id)
-        artifacts_dir = (self.exploration_pool.item_directory(item_id, item.name) / "artifacts").resolve()
+        artifacts_dir = (
+            self.exploration_pool.item_directory(item_id, item.name) / "artifacts"
+        ).resolve()
         return artifacts_dir, item.estimated_seconds
 
     def due_running_ids(self, member: ExperimenterAgent) -> tuple[str, ...]:
@@ -2321,113 +1638,6 @@ class ExperimentSubflow:
                 due.append(item_id)
         return tuple(due)
 
-    def describe_member_runs(
-        self, member: ExperimenterAgent, *, exclude_id: str | None = None,
-    ) -> list[dict[str, object]]:
-        """Build read-only snapshots of `member`'s active background runs for prompts and `list_experiments`."""
-        now = monotonic()
-        entries: list[dict[str, object]] = []
-        for item_id, run in self.running_experiments.items():
-            if run.owner is not member or item_id == exclude_id:
-                continue
-            item = self.exploration_pool.get(item_id)
-            artifacts_dir = (self.exploration_pool.item_directory(item_id, item.name) / "artifacts").resolve()
-            entries.append({
-                "exploration_id": item_id,
-                "name": item.name,
-                "estimated_seconds": item.estimated_seconds,
-                "elapsed_seconds": int(max(0.0, now - run.started_at)),
-                "pid": run.pid,
-                "pid_running": run.is_pid_alive(),
-                "wake_reason": run.wake_reason,
-                "seconds_until_check": int(max(0.0, run.next_check_at - now)),
-                "units": list(self.experiment_leases.get(item_id, run.units)),
-                "experiment_commands": list(item.experiment_commands),
-                "note": run.note,
-                "code_workspace_path": item.code_workspace_path,
-                "artifacts_directory": str(artifacts_dir),
-                "exploration_record_path": str(
-                    self.exploration_pool.exploration_record_path(item_id, name=item.name)
-                ),
-                "report_path": str(
-                    self.exploration_pool.item_file(item_id, EXPERIMENT_REPORT_FILENAME, name=item.name)
-                ),
-                "report_markdown_path": str(
-                    self.exploration_pool.item_file(
-                        item_id, EXPERIMENT_REPORT_MARKDOWN_FILENAME, name=item.name
-                    )
-                ),
-            })
-        return entries
-
-    def describe_peer_runs(self, member: ExperimenterAgent) -> list[dict[str, object]]:
-        """Build read-only placement snapshots of peer Experimenters' active or launching runs."""
-        now = monotonic()
-        entries: list[dict[str, object]] = []
-        for item_id, run in self.running_experiments.items():
-            if run.owner is member:
-                continue
-            item = self.exploration_pool.get(item_id)
-            entries.append({
-                "owner": run.owner.get_full_name(),
-                "exploration_id": item_id,
-                "name": item.name,
-                "state": "running",
-                "units": list(self.experiment_leases.get(item_id, run.units)),
-                "elapsed_seconds": int(max(0.0, now - run.started_at)),
-                "estimated_seconds": item.estimated_seconds,
-                "note": run.note,
-            })
-        for item_id, owner in self.assigned_experiments.items():
-            if owner is member or item_id in self.running_experiments or item_id in self.awaiting_cleanup:
-                continue
-            item = self.exploration_pool.get(item_id)
-            started = self.dispatch_started_at.get(item_id, now)
-            entries.append({
-                "owner": owner.get_full_name(),
-                "exploration_id": item_id,
-                "name": item.name,
-                "state": "launching",
-                "units": list(self.experiment_leases.get(item_id, ())),
-                "elapsed_seconds": int(max(0.0, now - started)),
-                "estimated_seconds": item.estimated_seconds,
-                "note": "launching in parallel turn",
-            })
-        return entries
-
-    def unblock_satisfied_deferrals(
-        self,
-        *,
-        released_owner: ExperimenterAgent | None = None,
-        exclude_item_id: str | None = None,
-    ) -> None:
-        """Wake `waiting_for_capacity` items whose `required_units` now fit in `free_units`."""
-        if released_owner is not None:
-            self.clear_member_deferrals(released_owner)
-        free_count = len(self.free_units())
-        if free_count <= 0:
-            return
-        total_units = max(1, len(self.resource_units))
-        for item_id in tuple(self.deferred_by):
-            if item_id == exclude_item_id:
-                continue
-            raw_need = self.effective_required_units(item_id)
-            needed = 1 if raw_need > total_units else raw_need
-            if free_count >= needed:
-                del self.deferred_by[item_id]
-
-    def clear_member_deferrals(self, member: ExperimenterAgent) -> None:
-        """Clear `waiting_for_capacity` deferrals recorded by `member` after capacity frees up."""
-        for item_id in tuple(self.deferred_by):
-            members = self.deferred_by[item_id]
-            members.discard(member)
-            if not members:
-                del self.deferred_by[item_id]
-
-    def clear_all_deferrals(self) -> None:
-        """Clear all `waiting_for_capacity` deferrals."""
-        self.deferred_by.clear()
-
     @property
     def can_start_measurements(self) -> bool:
         """Return True when resident Experimenters may start new queued measurements."""
@@ -2437,284 +1647,28 @@ class ExperimentSubflow:
             and self.pending_team_revision is None
         )
 
-    def detach_member_warm_ownership(self, member: ExperimenterAgent) -> None:
-        """Clear `owner` references to a retired/failed `member` while keeping unit cache warmth."""
-        for warm in self.unit_warm_states.values():
-            if warm.owner is member:
-                warm.owner = None
-
-    def snapshot_queue_hints(self) -> dict[str, ExperimentQueueHint]:
-        """Serialize active queued-item scheduling hints for `checkpoint.json`."""
-        return {
-            item_id: hint.model_copy(deep=True)
-            for item_id, hint in self.queue_hints.items()
-            if item_id in self.team_experiments and item_id not in self.awaiting_cleanup
-        }
-
-    def describe_member_warm_state(
-        self, member: ExperimenterAgent,
-    ) -> list[dict[str, object]] | None:
-        """Return fresh per-unit warm lineage snapshots last touched by `member`, or `None`."""
-        now = monotonic()
-        leased_by_member = set(self.member_leased_units(member))
-        snapshots: list[dict[str, object]] = []
-        for unit, warm in self.unit_warm_states.items():
-            if warm.owner is not member or unit not in self.resource_units:
-                continue
-            age = now - warm.updated_at
-            if unit not in leased_by_member and age > WARM_REUSE_WINDOW_SECONDS:
-                continue
-            snapshots.append({
-                "unit": unit,
-                "last_exploration_id": warm.last_item_id,
-                "age_seconds": int(max(0.0, age)),
-                "note": warm.note,
-            })
-        return snapshots or None
-
-    def unit_warm_level(
-        self,
-        item: ExplorationItem,
-        unit: str,
-        free_set: set[str],
-        now: float,
-    ) -> int:
-        """Return lineage warm-reuse level (`0..3`) between `item` and physical `unit`."""
-        warm = self.unit_warm_states.get(unit)
-        if warm is None or unit not in self.resource_units:
-            return 0
-        if unit in free_set and (now - warm.updated_at) > WARM_REUSE_WINDOW_SECONDS:
-            return 0
-        if item.exploration_id is not None and item.exploration_id == warm.last_item_id:
-            return 3
-        if (
-            warm.last_item_id is not None
-            and warm.last_item_id != BASELINE_ID
-            and warm.last_item_id in item.parent_exploration_ids
-        ):
-            return 2
-        shared_parents = (frozenset(item.parent_exploration_ids) - {BASELINE_ID}) & (
-            warm.lineage_ids - {BASELINE_ID}
-        )
-        return 1 if shared_parents else 0
-
-    def member_warm_affinity(
-        self,
-        item: ExplorationItem,
-        member: ExperimenterAgent,
-        free_pool: Collection[str],
-        now: float,
-    ) -> int:
-        """Score how strongly `member` owns a currently accessible warm unit matching `item`."""
-        free_set = set(free_pool)
-        accessible = free_set | set(self.member_leased_units(member))
-        best = 0
-        for unit in accessible:
-            warm = self.unit_warm_states.get(unit)
-            if warm is None or warm.owner is not member:
-                continue
-            best = max(best, self.unit_warm_level(item, unit, free_set, now))
-        return best
-
-    def item_dispatch_key(
-        self,
-        item: ExplorationItem,
-        *,
-        active_warm_members: Sequence[ExperimenterAgent] = (),
-        free_pool: Collection[str] = (),
-        now: float | None = None,
-    ) -> tuple[int, int, int, int, int, int]:
-        """Return deterministic dispatch tuple `(starved_gate, -hot_unit, -hot_owner, tier, mode, est)`.
-
-        Orders `#0`/resumed items first in `ordered_waiting_ids`, then:
-            1. `starved_gate`: promotes runnable items bypassed `>= MAX_FAST_LANE_BYPASSES` times
-            2. `-hot_unit` / `-hot_owner`: grabs ephemeral warm state (`advance_experiment` on the
-               same node `3`, or direct child `2`) while its physical unit is still free in `free_pool`
-            3. `tier`: compounds high-leverage work (`high` priority, multi-parent syntheses, and
-               fast stage screens `0`; targeted `"screen"` checks, stage promotions, and coalescing
-               multi-unit runs `1`; normal full evaluations `2`; `low` priority `3`)
-            4. `mode` / `est`: runs fast screens ahead of full benchmarks before FIFO tie-breaking
-        """
-        stamp = monotonic() if now is None else now
-        item_id = item.exploration_id or ""
-        bypasses = self.fast_lane_bypasses.get(item_id, 0)
-        starved_gate = 0 if bypasses >= MAX_FAST_LANE_BYPASSES else 1
-
-        free_set = set(free_pool)
-        best_free_unit = max(
-            (self.unit_warm_level(item, u, free_set, stamp) for u in free_pool),
-            default=0,
-        )
-        hot_unit = best_free_unit if best_free_unit >= 2 else 0
-        idle_set = set(active_warm_members)
-        hot_owner = (
-            1
-            if hot_unit >= 2
-            and any(
-                (st := self.unit_warm_states.get(u)) is not None
-                and st.owner in idle_set
-                and self.unit_warm_level(item, u, free_set, stamp) == best_free_unit
-                for u in free_pool
-            )
-            else 0
-        )
-
-        hint = self.queue_hints.get(item_id)
-        priority = hint.priority if hint is not None else "normal"
-        eval_mode = hint.evaluation_mode if hint is not None else None
-        is_synthesis = len(item.parent_exploration_ids) > 1
-        is_stage_promo = any(s > 0 for s in item.prior_stage_durations)
-        is_coalescing = item_id in self.deferred_by or (
-            max(1, item.required_units) > 1 and bypasses >= 1
-        )
-        is_screen = eval_mode == "screen"
-        if priority == "high" or is_synthesis or (is_stage_promo and is_screen):
-            tier = 0
-        elif is_screen or is_stage_promo or is_coalescing:
-            tier = 1
-        elif priority == "low":
-            tier = 3
-        else:
-            tier = 2
-
-        mode_rank = 0 if is_screen else (1 if eval_mode is None else 2)
-        est_rank = item.estimated_seconds if item.estimated_seconds is not None else 300
-        return (starved_gate, -hot_unit, -hot_owner, tier, mode_rank, est_rank)
-
-    def ordered_waiting_ids(
-        self,
-        *,
-        active_warm_members: Sequence[ExperimenterAgent] = (),
-        free_pool: Collection[str] = (),
-        now: float | None = None,
-    ) -> tuple[str, ...]:
-        """Order unassigned queued IDs by `#0`/resumed head, dispatch tuple, and FIFO arrival."""
-        stamp = monotonic() if now is None else now
-        head: list[str] = []
-        candidates: list[tuple[tuple[int, int, int, int, int, int], int, str]] = []
-        for queue_index, item_id in enumerate(self.team_experiments):
-            if item_id in self.assigned_experiments or item_id in self.awaiting_cleanup:
-                continue
-            if item_id == BASELINE_ID or item_id in self.interrupted_runs:
-                head.append(item_id)
-                continue
-            item = self.exploration_pool.get(item_id)
-            key = self.item_dispatch_key(
-                item,
-                active_warm_members=active_warm_members,
-                free_pool=free_pool,
-                now=stamp,
-            )
-            candidates.append((key, queue_index, item_id))
-        candidates.sort()
-        return (*head, *(entry[2] for entry in candidates))
-
     @property
     def unassigned_waiting_ids(self) -> tuple[str, ...]:
         """Return unassigned queued IDs ordered against currently available Experimenters and free units."""
         active_members = [
             m
             for m in self.members
-            if m not in self.busy_members and m.state not in (AgentState.RETIRED, AgentState.FAILED)
+            if m not in self.busy_members
+            and m.state not in (AgentState.RETIRED, AgentState.FAILED)
         ]
-        return self.ordered_waiting_ids(
+        return ordered_waiting_ids(
+            self,
             active_warm_members=active_members,
-            free_pool=self.free_units(),
+            free_pool=free_units(self),
         )
-
-    def record_fast_lane_dispatch(self, dispatched_id: str) -> None:
-        """Increment anti-starvation counters only on older runnable items bypassed by `dispatched_id`."""
-        self.fast_lane_bypasses.pop(dispatched_id, None)
-        if dispatched_id == BASELINE_ID or dispatched_id in self.interrupted_runs:
-            return
-        total_units = max(1, len(self.resource_units))
-        healthy_pool_size = max(1, total_units - len(self.cleanup_blocked_units()))
-        free_pool = self.free_units()
-        now = monotonic()
-        active_members = [
-            m
-            for m in self.members
-            if m not in self.busy_members and m.state not in (AgentState.RETIRED, AgentState.FAILED)
-        ]
-        dispatched_key = self.item_dispatch_key(
-            self.exploration_pool.get(dispatched_id),
-            active_warm_members=active_members,
-            free_pool=free_pool,
-            now=now,
-        )
-        for older_id in self.team_experiments:
-            if older_id == dispatched_id:
-                break
-            if (
-                older_id in self.assigned_experiments
-                or older_id in self.awaiting_cleanup
-                or older_id == BASELINE_ID
-                or older_id in self.interrupted_runs
-            ):
-                continue
-            older_item = self.exploration_pool.get(older_id)
-            raw_need = max(1, older_item.required_units)
-            older_need = 1 if raw_need > total_units else raw_need
-            if older_need > healthy_pool_size:
-                continue
-            older_key = self.item_dispatch_key(
-                older_item,
-                active_warm_members=active_members,
-                free_pool=free_pool,
-                now=now,
-            )
-            if dispatched_key < older_key:
-                self.fast_lane_bypasses[older_id] = self.fast_lane_bypasses.get(older_id, 0) + 1
-
-    def resolve_queue_blocker(self) -> str | None:
-        """Return an operator-visible blocker banner when queued items are stalled on cleanup holds."""
-        waiting = self.unassigned_waiting_ids
-        if (
-            not waiting
-            or self.pending_team_revision is not None
-            or self.external_experiments
-            or self.busy_members
-            or self.assigned_experiments
-        ):
-            return None
-        if not self.members:
-            return None
-        live_members = [
-            member
-            for member in self.members
-            if member.state not in (AgentState.RETIRED, AgentState.FAILED)
-        ]
-        if not live_members:
-            return "All Experimenter agents failed; run `fore-rsi resume` or revise the task to recover."
-        if self.awaiting_cleanup:
-            hold_list = ", ".join(f"#{cid}" for cid in sorted(self.awaiting_cleanup))
-            return (
-                f"Item {waiting[0]} is waiting for resources held by unconfirmed cleanup ({hold_list}). "
-                "Verify cleanup and ask the Coordinator to call confirm_experiment_cleanup."
-            )
-        return None
-
-    def resource_assignments(self) -> dict[str, tuple[str, ...]]:
-        """Return `{owner_or_hold: leased_unit_ids}` across resident members and cleanup holds."""
-        assignments: dict[str, tuple[str, ...]] = {
-            member.get_full_name(): self.member_leased_units(member)
-            for member in self.members
-        }
-        for item_id in sorted(self.awaiting_cleanup):
-            units = tuple(
-                unit
-                for unit in self.experiment_leases.get(item_id, ())
-                if unit in self.resource_units
-            )
-            if units:
-                assignments[f"cleanup-pending #{item_id}"] = units
-        return assignments
 
     def read_experiment_report(self, exploration_item_id: str) -> ExperimentReport:
         """Read and validate `experiment_report.json` (+ `experiment_report.md`) and cited evidence."""
         item = self.exploration_pool.get(exploration_item_id)
         path = self.exploration_pool.item_file(
-            exploration_item_id, EXPERIMENT_REPORT_FILENAME, name=item.name,
+            exploration_item_id,
+            EXPERIMENT_REPORT_FILENAME,
+            name=item.name,
         )
         report = read_submission(path, ExperimentReportSubmission).report_for(
             exploration_item_id,
@@ -2822,7 +1776,10 @@ class ExperimentSubflow:
                     if extract_quota_errors(error):
                         nonlocal failed_by_quota
                         failed_by_quota = True
-                        if group.saved_agent_names.get(ExperimenterAgent.role_name) == member.agent_name:
+                        if (
+                            group.saved_agent_names.get(ExperimenterAgent.role_name)
+                            == member.agent_name
+                        ):
                             group.saved_agent_names.pop(ExperimenterAgent.role_name, None)
                     await group.discard_member(member)
                     raise

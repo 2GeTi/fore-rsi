@@ -36,11 +36,6 @@ from fore_rsi.agent_runtimes.base_runtime import (
 )
 from fore_rsi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
 from fore_rsi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
-from fore_rsi.agent_runtimes.usage import (
-    AGY_SUBAGENT_CREATED_RE,
-    discover_agy_descendant_ids,
-    find_agy_transcript,
-)
 from fore_rsi.config import AgentConfig, WorkflowConfig
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.terminal import run_terminal
@@ -52,6 +47,11 @@ from .native_status import (
     stage_agy_script,
     status_line_environment,
     status_line_settings,
+)
+from .usage import (
+    AGY_SUBAGENT_CREATED_RE,
+    discover_agy_descendant_ids,
+    find_agy_transcript,
 )
 
 PLACEHOLDER_PREFIXES = (
