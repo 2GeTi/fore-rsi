@@ -205,8 +205,13 @@ async def run_terminal(
         await close_terminal_rpc_session(arguments[-1])
 
     command = terminal_command(arguments, session)
-    stdout_stream = asyncio.subprocess.PIPE if capture_output else asyncio.subprocess.DEVNULL
-    stderr_stream = asyncio.subprocess.PIPE if capture_output else asyncio.subprocess.DEVNULL
+    # On Windows, `server start` spawns a detached daemon whose `CreateProcessW` inherits open pipe
+    # handles (`bInheritHandles=TRUE`), which would block `process.communicate()` until daemon exit.
+    pipe_output = capture_output and not (
+        os.name == "nt" and len(arguments) >= 2 and list(arguments[:2]) == ["server", "start"]
+    )
+    stdout_stream = asyncio.subprocess.PIPE if pipe_output else asyncio.subprocess.DEVNULL
+    stderr_stream = asyncio.subprocess.PIPE if pipe_output else asyncio.subprocess.DEVNULL
     process = await asyncio.create_subprocess_exec(
         *command,
         env=env,
@@ -227,8 +232,16 @@ async def run_terminal(
     result = subprocess.CompletedProcess(
         command,
         await process.wait(),
-        stdout.decode("utf-8", errors="replace") if stdout is not None else None,
-        stderr.decode("utf-8", errors="replace") if stderr is not None else None,
+        (
+            stdout.decode("utf-8", errors="replace")
+            if stdout is not None
+            else ("" if capture_output else None)
+        ),
+        (
+            stderr.decode("utf-8", errors="replace")
+            if stderr is not None
+            else ("" if capture_output else None)
+        ),
     )
     result.check_returncode()
     return result
