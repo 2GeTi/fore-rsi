@@ -11,6 +11,7 @@ directly to the Explorer LLM; candidate workspace claim and reclamation policies
 """
 
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -55,6 +56,16 @@ type NextAction = Literal[
 ]
 
 MAX_MARKDOWN_DRAFT_BYTES = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class ConclusionDecision:
+    """Validated Explorer conclusion decision returned by `submit_next_action`."""
+
+    action: NextAction
+    summary: str
+    publish: bool
+    routine_retirement: bool = False
 
 
 class ParentNote(BaseModel):
@@ -155,7 +166,7 @@ async def submit_exploration_item(
             parent = items_by_id.get(parent_id)
             if parent is None:
                 raise ToolError(f"Parent {parent_id!r} is not in this exploration pool.")
-            # Parallel branches may fork from `#0`'s clean read-only checkout while `#0` is being measured.
+            # Parallel branches may fork checkouts from `#0`'s clean read-only tree while `#0` runs.
             if parent.status == "mature" or parent_id == BASELINE_ID:
                 continue
             # Allow continuations to build on a retired parent that completed analysis or experiments.
@@ -474,7 +485,12 @@ async def submit_next_action(
         )
     except (OSError, ValidationError, ValueError) as error:
         raise ToolError(str(error)) from error
-    explorer.next_action = action, analysis_summary, publish, routine_retirement
+    explorer.next_action = ConclusionDecision(
+        action=action,
+        summary=analysis_summary,
+        publish=publish,
+        routine_retirement=routine_retirement,
+    )
     return {"action": action}
 
 

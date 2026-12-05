@@ -25,7 +25,7 @@ from fore_rsi.workflow_runtimes.knowledge_base import record_knowledge_entry
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import (
-    NextAction,
+    ConclusionDecision,
     report_no_viable_direction,
     submit_exploration_item,
     submit_exploration_update,
@@ -69,7 +69,7 @@ class ExplorerAgent(BaseAgent):
         self.spec_draft_path: Path | None = None
         self.submitted_parent_entries: dict[str, str] = {}
         self.submitted_evaluation_mode: EvaluationMode | None = None
-        self.next_action: tuple[NextAction, str, bool, bool] | None = None
+        self.next_action: ConclusionDecision | None = None
         self.staged_reference_adoption: ReferenceAdoptionPlan | None = None
         tools: list[AgentTool] = [
             submit_exploration_item,
@@ -145,7 +145,7 @@ class ExplorerAgent(BaseAgent):
     ) -> None:
         """Prepare the starting `#0` checkout or stage compatible `--reference` nodes for review.
 
-        Called on `workgroup-1`'s Explorer by `ExplorationSubflow.initialize_empty_pool`.
+        Called on `workgroup-1`'s Explorer by `initialize_empty_pool`.
         """
         self.workspaces_directory.mkdir(parents=True, exist_ok=True)
         self.staged_reference_adoption = None
@@ -223,8 +223,8 @@ class ExplorerAgent(BaseAgent):
 
     async def conclude_exploration(
         self, exploration_item_id: str, feedback: str | None
-    ) -> tuple[NextAction, str, bool, bool] | None:
-        """Submit `(action, analysis_summary, publish, routine_retirement)` after analyzing the item.
+    ) -> ConclusionDecision | None:
+        """Submit `ConclusionDecision` after analyzing the item's recorded evidence.
 
         Called by `ExplorationSubflow.conclude_item`. Re-binds `current_exploration_item_id`
         explicitly because a group resuming after a quota pause may have recreated its Explorer.

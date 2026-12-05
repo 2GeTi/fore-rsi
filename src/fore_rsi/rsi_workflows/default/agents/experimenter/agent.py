@@ -34,6 +34,7 @@ from fore_rsi.workflow_runtimes.knowledge_base import record_knowledge_entry
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import (
+    confirm_experiment_cleanup,
     list_experiments,
     set_experiment_capacity,
     set_experiment_resources,
@@ -54,23 +55,28 @@ class ExperimenterAgent(BaseAgent):
     """
 
     role_name = "Experimenter"
+    settlement_tool_names = frozenset({track_experiment.__name__, submit_experiment_report.__name__})
     dispatch_tools = ExpectedToolCalls(
         step="run_experiment",
-        tools=frozenset({track_experiment.__name__, submit_experiment_report.__name__}),
+        tools=settlement_tool_names,
         require_all=False,
     )
     check_tools = ExpectedToolCalls(
         step="check_experiments",
-        tools=frozenset({track_experiment.__name__, submit_experiment_report.__name__}),
+        tools=settlement_tool_names,
+        require_all=False,
+    )
+    settle_tools = ExpectedToolCalls(
+        step="settle_experiments",
+        tools=settlement_tool_names,
         require_all=False,
     )
 
     def __init__(
         self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: "DefaultWorkflow",
     ) -> None:
-        """Bind per-experiment lease, background-tracking, status-query, and report MCP tools to `self`."""
+        """Bind per-experiment lease, tracking, cleanup, query, and report MCP tools to `self`."""
         self.workflow = workflow
-        self.allow_resource_changes = False
         self.turn_settled_ids: set[str] = set()
         self.current_usage_node_ids: tuple[str, ...] = ()
         tools = [
@@ -81,6 +87,7 @@ class ExperimenterAgent(BaseAgent):
                     set_experiment_capacity,
                     track_experiment,
                     list_experiments,
+                    confirm_experiment_cleanup,
                     submit_experiment_report,
                 )
             ),
@@ -94,7 +101,7 @@ class ExperimenterAgent(BaseAgent):
         ])
 
     # ------------------------------------------------------------------
-    # Seed study, launch, status-check, and teammate-reply turns
+    # Seed study, launch, and status-check turns
     # ------------------------------------------------------------------
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
@@ -161,6 +168,7 @@ class ExperimenterAgent(BaseAgent):
         batch_entries: list[dict[str, object]] = []
         for exploration_item_id, resource_grant in assignments:
             exploration_item = exploration_pool.get(exploration_item_id)
+            entry = team.entries.get(exploration_item_id)
             report_path = exploration_pool.item_file(
                 exploration_item_id, EXPERIMENT_REPORT_FILENAME, name=exploration_item.name,
             )
@@ -171,7 +179,7 @@ class ExperimenterAgent(BaseAgent):
                 exploration_pool.ancestor_ids(exploration_item_id),
                 key=lambda key: (0, int(key)) if key.isdecimal() else (1, key),
             )
-            interrupted_run = team.interrupted_runs.get(exploration_item_id)
+            resume_pin = entry.resume_pin if entry is not None else None
             artifacts_directory = (
                 exploration_pool.item_directory(exploration_item_id, exploration_item.name)
                 / "artifacts"
@@ -186,11 +194,11 @@ class ExperimenterAgent(BaseAgent):
                 "report_path": report_path,
                 "report_markdown_path": report_markdown_path,
                 "resource_grant": resource_grant,
-                "leased_units": list(team.experiment_leases.get(exploration_item_id, ())),
+                "leased_units": list(entry.leased_units) if entry is not None else [],
                 "node_spend": self.workflow.node_spend_telemetry(exploration_item_id),
-                "resumed_interrupted": interrupted_run is not None,
+                "resumed_interrupted": resume_pin is not None,
                 "interrupted_note": (
-                    interrupted_run.note if interrupted_run is not None and interrupted_run.note else None
+                    resume_pin.note if resume_pin is not None and resume_pin.note else None
                 ),
             })
 
@@ -235,7 +243,9 @@ class ExperimenterAgent(BaseAgent):
             return [
                 eid
                 for eid, _ in assignments
-                if eid in team.assigned_experiments and eid not in self.turn_settled_ids
+                if (entry := team.entries.get(eid)) is not None
+                and entry.is_active_assignment
+                and eid not in self.turn_settled_ids
             ]
 
         def build_settle_prompt(remaining_ids: list[str]) -> str:
@@ -259,12 +269,12 @@ class ExperimenterAgent(BaseAgent):
                 if not remaining:
                     return None
                 previous_remaining = len(remaining)
-                self.allow_resource_changes = first_turn
+                expected = self.dispatch_tools if first_turn else self.settle_tools
                 first_turn = False
                 settle_prompt = build_settle_prompt(remaining)
                 submitted = await self.request_submission(
                     current_prompt,
-                    self.dispatch_tools,
+                    expected,
                     max_attempts=limit - attempts_used,
                     retry_prompt=settle_prompt,
                     is_step_complete=lambda: not unsettled_ids(),
@@ -280,7 +290,6 @@ class ExperimenterAgent(BaseAgent):
                         break
                 current_prompt = build_settle_prompt(remaining)
         finally:
-            self.allow_resource_changes = False
             self.current_usage_node_ids = ()
         return "Report or tracking submission attempts exhausted."
 
@@ -311,7 +320,8 @@ class ExperimenterAgent(BaseAgent):
         await self.agent_runtime.wait_for_operator_turn()
         now = monotonic()
         for item_id in due_ids:
-            run = team.running_experiments.get(item_id)
+            entry = team.entries.get(item_id)
+            run = entry.running if entry is not None and entry.phase == "running" else None
             if run is None or (not run.pid_exited and now < run.next_check_at):
                 self.turn_settled_ids.add(item_id)
         all_runs = describe_member_runs(team, self)
@@ -338,21 +348,26 @@ class ExperimenterAgent(BaseAgent):
             "track_tool": track_tool,
         })
 
+        def unsettled_due_ids() -> list[str]:
+            return [
+                item_id
+                for item_id in due_ids
+                if (entry := team.entries.get(item_id)) is not None
+                and entry.phase == "running"
+                and item_id not in self.turn_settled_ids
+            ]
+
         limit = max(1, self.workflow_config.max_attempts)
         attempts_used = 0
         first_turn = True
         self.current_usage_node_ids = tuple(dict.fromkeys(due_ids))
         try:
             while attempts_used < limit:
-                remaining = [
-                    item_id
-                    for item_id in due_ids
-                    if item_id in team.running_experiments and item_id not in self.turn_settled_ids
-                ]
+                remaining = unsettled_due_ids()
                 if not remaining:
                     return None
                 previous_remaining = len(remaining)
-                self.allow_resource_changes = first_turn
+                expected = self.check_tools if first_turn else self.settle_tools
                 first_turn = False
                 retry_prompt = (
                     f"Account for due experiment(s) {remaining} without starting duplicate jobs: "
@@ -362,19 +377,12 @@ class ExperimenterAgent(BaseAgent):
                 )
                 submitted = await self.request_submission(
                     current_prompt,
-                    self.check_tools,
+                    expected,
                     max_attempts=limit - attempts_used,
                     retry_prompt=retry_prompt,
-                    is_step_complete=lambda: all(
-                        item_id not in team.running_experiments or item_id in self.turn_settled_ids
-                        for item_id in due_ids
-                    ),
+                    is_step_complete=lambda: not unsettled_due_ids(),
                 )
-                remaining = [
-                    item_id
-                    for item_id in due_ids
-                    if item_id in team.running_experiments and item_id not in self.turn_settled_ids
-                ]
+                remaining = unsettled_due_ids()
                 if not remaining:
                     return None
                 if len(remaining) < previous_remaining:
@@ -392,7 +400,6 @@ class ExperimenterAgent(BaseAgent):
                     f"`{track_tool}(exploration_id=..., state='running', note=..., pid=..., check_after_seconds=...)`."
                 )
         finally:
-            self.allow_resource_changes = False
             self.current_usage_node_ids = ()
         return "Experiment status-check attempts exhausted."
 

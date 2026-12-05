@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Background experiment process-tree liveness, stall sampling, and per-unit warm state."""
+"""Cohesive per-experiment state (`ExperimentEntry`), PID/stall tracking, and warm unit state."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import asyncio
+from collections.abc import Collection
+from dataclasses import dataclass, field
 from pathlib import Path
 from stat import S_ISREG
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import psutil
+
+from ..checkpoint import ExperimentQueueHint, InterruptedRunCheckpoint
 
 if TYPE_CHECKING:
     from fore_rsi.workflow_runtimes.task import TaskSubmission
@@ -26,6 +30,10 @@ __all__ = [
     "PID_POLL_INTERVAL_SECONDS",
     "PID_STALL_CHECK_INTERVAL_SECONDS",
     "PROCESS_TREE_STALL_SECONDS",
+    "ExperimentEntry",
+    "ExperimentMode",
+    "ExperimentPhase",
+    "MemberCapacityMode",
     "RunningExperiment",
     "UnitWarmState",
     "derive_resource_units",
@@ -44,21 +52,21 @@ MIN_CHECK_INTERVAL_SECONDS = 5.0
 MAX_CHECK_INTERVAL_SECONDS = 1800.0
 PID_POLL_INTERVAL_SECONDS = 2.0
 
+type ExperimentMode = Literal["team", "external"]
+type ExperimentPhase = Literal["queued", "launching", "running", "cleanup_pending"]
+type MemberCapacityMode = Literal["normal", "multiplex_once", "paused"]
+
 
 @dataclass
 class RunningExperiment:
-    """Live tracking record for one background experiment owned by a resident Experimenter."""
+    """Live OS process, stall-sampling, and reminder-timer state for a detached background run."""
 
-    exploration_id: str
-    owner: ExperimenterAgent
     started_at: float
     next_check_at: float
     note: str = ""
     pid: int | None = None
     pid_created_at: float | None = None
     pid_exited: bool = False
-    # Units leased by this run until it settles.
-    units: tuple[str, ...] = ()
     last_sampled_at: float = 0.0
     last_activity_at: float = 0.0
     last_activity_signature: tuple[object, ...] | None = None
@@ -140,6 +148,192 @@ class RunningExperiment:
             self.last_activity_at = now
             self.wake_reason = "stalled_process_tree"
             self.next_check_at = min(self.next_check_at, now)
+
+
+@dataclass
+class ExperimentEntry:
+    """Single source of truth for one queued, active, or cleanup-held experiment in `ExperimentSubflow`.
+
+    Phase transitions (`mode="team"`):
+        `queued` (+ optional `resume_pin`)
+            --> `assign_launch(owner, units, now)`      --> `launching`
+            --> `start_running(owner, units, run)`      --> `running`
+            +-- `defer_to_queue(member)`                --> `queued` (`leased_units=()`)
+            +-- `suspend_for_resume(...)`               --> `queued` (`resume_pin` populated)
+            +-- `hold_for_cleanup(units)`               --> `cleanup_pending` (`owner=None`)
+            +-- `resources_released=True`               --> removed from `ExperimentSubflow.entries`
+    """
+
+    exploration_id: str
+    completion: asyncio.Future[str]
+    mode: ExperimentMode = "team"
+    phase: ExperimentPhase = "queued"
+    owner: ExperimenterAgent | None = None
+    leased_units: tuple[str, ...] = ()
+    started_at: float | None = None
+    running: RunningExperiment | None = None
+    resume_pin: InterruptedRunCheckpoint | None = None
+    hint: ExperimentQueueHint = field(default_factory=ExperimentQueueHint)
+    deferred_by: set[ExperimenterAgent] = field(default_factory=set)
+    bypasses: int = 0
+
+    @property
+    def is_team_waiting(self) -> bool:
+        """Return True when waiting in the team dispatch queue (`mode='team'`, `phase='queued'`)."""
+        return self.mode == "team" and self.phase == "queued"
+
+    @property
+    def is_active_assignment(self) -> bool:
+        """Return True while leased to an active Experimenter (`launching` or `running`)."""
+        return self.mode == "team" and self.phase in ("launching", "running")
+
+    def claimed_units(self, valid_units: Collection[str]) -> tuple[str, ...]:
+        """Return configured resource unit IDs currently leased or resume-pinned by this entry."""
+        if self.mode != "team":
+            return ()
+        raw: Collection[str]
+        if self.leased_units:
+            raw = self.leased_units
+        elif self.phase == "queued" and self.resume_pin is not None:
+            raw = self.resume_pin.units
+        else:
+            return ()
+        return tuple(unit for unit in dict.fromkeys(raw) if unit in valid_units)
+
+    def assign_launch(
+        self,
+        owner: ExperimenterAgent,
+        units: tuple[str, ...],
+        now: float,
+    ) -> None:
+        """Transition a `queued` entry to `launching` on `owner` with initial `units`."""
+        self.mode = "team"
+        self.phase = "launching"
+        self.owner = owner
+        self.leased_units = units
+        self.started_at = now
+        self.running = None
+        self.bypasses = 0
+
+    def cancel_unstarted_launch(self) -> None:
+        """Roll a `launching` entry back to `queued` when dispatch aborts before the LLM turn runs."""
+        self.phase = "queued"
+        self.owner = None
+        self.leased_units = ()
+        self.started_at = None
+        self.running = None
+
+    def start_running(
+        self,
+        owner: ExperimenterAgent,
+        units: tuple[str, ...],
+        run: RunningExperiment,
+    ) -> None:
+        """Transition an entry to detached background execution (`phase='running'`)."""
+        self.mode = "team"
+        self.phase = "running"
+        self.owner = owner
+        self.leased_units = units
+        self.started_at = run.started_at
+        self.running = run
+        self.resume_pin = None
+        self.bypasses = 0
+
+    def defer_to_queue(self, member: ExperimenterAgent) -> InterruptedRunCheckpoint | None:
+        """Release pre-leased units back to the shared pool and record `member`'s capacity deferral."""
+        prior_pin = self.resume_pin
+        self.phase = "queued"
+        self.owner = None
+        self.leased_units = ()
+        self.started_at = None
+        self.running = None
+        self.resume_pin = None
+        self.deferred_by.add(member)
+        return prior_pin
+
+    def hold_for_cleanup(self, locked_units: tuple[str, ...]) -> None:
+        """Lock `locked_units` under `phase='cleanup_pending'` until host cleanup is confirmed."""
+        self.phase = "cleanup_pending"
+        self.owner = None
+        self.leased_units = locked_units
+        self.running = None
+        self.resume_pin = None
+        self.deferred_by.clear()
+
+    def suspend_for_resume(
+        self,
+        *,
+        fallback_owner: ExperimenterAgent | None = None,
+        clear_owner: bool = False,
+    ) -> InterruptedRunCheckpoint:
+        """Park an in-flight `launching`/`running` entry back to `queued` with a durable `resume_pin`."""
+        effective_owner = self.owner or fallback_owner
+        if clear_owner:
+            owner_name = None
+        elif effective_owner is not None:
+            owner_name = effective_owner.get_full_name()
+        elif self.resume_pin is not None:
+            owner_name = self.resume_pin.owner
+        else:
+            owner_name = None
+
+        units = list(
+            self.leased_units
+            or (self.resume_pin.units if self.resume_pin is not None else ())
+        )
+        pid = (
+            self.running.pid
+            if self.running is not None
+            else (self.resume_pin.pid if self.resume_pin is not None else None)
+        )
+        pid_created_at = (
+            self.running.pid_created_at
+            if self.running is not None
+            else (self.resume_pin.pid_created_at if self.resume_pin is not None else None)
+        )
+        note = (
+            self.running.note
+            if self.running is not None
+            else (self.resume_pin.note if self.resume_pin is not None else "")
+        )
+        pin = InterruptedRunCheckpoint(
+            owner=owner_name,
+            units=units,
+            pid=pid,
+            pid_created_at=pid_created_at,
+            note=note,
+        )
+        self.phase = "queued"
+        self.owner = None
+        self.leased_units = ()
+        self.started_at = None
+        self.running = None
+        self.resume_pin = pin
+        return pin
+
+    def to_interrupted_checkpoint(self) -> InterruptedRunCheckpoint | None:
+        """Project active leases, background PIDs, cleanup holds, or resume pins for `checkpoint.json`."""
+        if self.mode != "team":
+            return None
+        if self.phase == "running" and self.running is not None and self.owner is not None:
+            return InterruptedRunCheckpoint(
+                owner=self.owner.get_full_name(),
+                units=list(self.leased_units),
+                pid=self.running.pid,
+                pid_created_at=self.running.pid_created_at,
+                note=self.running.note,
+            )
+        if self.phase == "launching" and self.owner is not None:
+            return InterruptedRunCheckpoint(
+                owner=self.owner.get_full_name(),
+                units=list(self.leased_units),
+                note=self.resume_pin.note if self.resume_pin is not None else "",
+            )
+        if self.phase == "cleanup_pending" and self.leased_units:
+            return InterruptedRunCheckpoint(units=list(self.leased_units))
+        if self.phase == "queued" and self.resume_pin is not None:
+            return self.resume_pin.model_copy(deep=True)
+        return None
 
 
 @dataclass
