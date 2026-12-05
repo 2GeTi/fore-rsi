@@ -44,7 +44,6 @@ async def run_agy_ephemeral_subagent(
     model: str | None,
     model_args: Sequence[str],
     environment: Mapping[str, str],
-    read_only: bool = False,
     timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
 ) -> EphemeralSubagentResult:
     """Execute `agy --print --output-format json` and remove transient host conversation files.
@@ -53,9 +52,9 @@ async def run_agy_ephemeral_subagent(
 
     Execution & cleanup flow:
         stage `.agents/hooks.json` (`SessionStart` records `conversationId`; `PreToolUse` denies
-            interactive/nested tools + write/command tools when `read_only=True`)
+            interactive prompt forms and nested subagent/workflow tools)
             --> `run_headless_cli` (`agy --print=<prompt> --output-format json`)
-            --> merge stdout JSON + transient `transcript.jsonl` (`model` & token counts)
+            --> merge stdout JSON + transient `transcript.jsonl` (`model` & disjoint token counts)
             --> `finally`: `delete_agy_conversations` removes `.db`/`.pb`, `brain/<uuid>`, & SQLite rows
     """
     session_ids: set[str] = set()
@@ -70,16 +69,17 @@ async def run_agy_ephemeral_subagent(
         hook_command = agy_python_command("FORE_RSI_AGY_TURN_HOOK")
         denied_tools = [
             "ask_question",
+            "ask_permission",
+            "ask_custom_permission",
             "ask_user",
             "ask_user_question",
             "invoke_subagent",
             "define_subagent",
+            "browser_subagent",
             "swarm",
             "run_workflow",
             "schedule",
         ]
-        if read_only:
-            denied_tools.extend(["write_file", "edit_file", "run_command", "manage_task"])
         hooks_config = {
             "fore-rsi-ephemeral": {
                 "SessionStart": [{"type": "command", "command": hook_command, "timeout": 10}],
@@ -94,6 +94,7 @@ async def run_agy_ephemeral_subagent(
         write_private_text(agents_dir / "hooks.json", json.dumps(hooks_config) + "\n")
 
         settings: dict[str, object] = {
+            "agentMode": "",
             "artifactReviewPolicy": "always-proceed",
             "allowNonWorkspaceAccess": True,
         }
@@ -129,10 +130,8 @@ async def run_agy_ephemeral_subagent(
             str(ephemeral_ws),
             "--settings",
             str(settings_path),
+            *model_args,
         ]
-        if read_only:
-            cmd.append("--sandbox")
-        cmd.extend(model_args)
 
         try:
             stdout, stderr, code, timed_out = await run_headless_cli(
@@ -217,6 +216,21 @@ def parse_agy_ephemeral_output(
     """Parse `agy --print --output-format json` stdout and any transient `transcript.jsonl`."""
     raw_text = stdout.strip()
     parsed: dict[str, object] | None = None
+    stream_init_model: str | None = None
+    for raw_line in raw_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped.startswith("{"):
+            continue
+        with suppress(ValueError):
+            loaded_line = json.loads(stripped)
+            if (
+                isinstance(loaded_line, dict)
+                and loaded_line.get("event") == "init"
+                and isinstance(init_obj := loaded_line.get("init"), dict)
+                and isinstance(raw_model := init_obj.get("model"), str)
+                and raw_model.strip()
+            ):
+                stream_init_model = raw_model.strip()
     for candidate in (raw_text, *(reversed(raw_text.splitlines()))):
         stripped = candidate.strip()
         if not stripped.startswith("{"):
@@ -226,7 +240,10 @@ def parse_agy_ephemeral_output(
         except ValueError:
             continue
         if isinstance(loaded, dict):
-            parsed = loaded
+            if loaded.get("event") == "result" and isinstance(loaded.get("result"), dict):
+                parsed = loaded["result"]
+            else:
+                parsed = loaded
             break
 
     json_cid: str | None = None
@@ -269,16 +286,21 @@ def parse_agy_ephemeral_output(
         detected_model = str(parsed["model"]).strip()
     elif tp_model:
         detected_model = tp_model
+    elif stream_init_model:
+        detected_model = stream_init_model
 
     usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
     assert isinstance(usage, dict)
-    inp = int_field(usage, "input_tokens") if "input_tokens" in usage else tp_in
-    cr = int_field(usage, "cache_read_tokens") if "cache_read_tokens" in usage else tp_cr
-    cw = int_field(usage, "cache_write_tokens") if "cache_write_tokens" in usage else tp_cw
-    if "output_tokens" in usage or "thinking_tokens" in usage:
-        out = int_field(usage, "output_tokens") + int_field(usage, "thinking_tokens")
+    if (tp_in + tp_cr + tp_cw + tp_out) > 0:
+        inp, cr, cw, out = tp_in, tp_cr, tp_cw, tp_out
     else:
-        out = tp_out
+        # Both `transcript.jsonl` and `agy --print` JSON report non-cached `input_tokens`
+        # disjoint from `cache_read_tokens` / `cache_write_tokens`, and `output_tokens`
+        # already includes `thinking_tokens`.
+        inp = int_field(usage, "input_tokens")
+        cr = int_field(usage, "cache_read_tokens")
+        cw = int_field(usage, "cache_write_tokens")
+        out = int_field(usage, "output_tokens")
 
     raw_cost = float_field(parsed, "total_cost_usd", float_field(usage, "cost_usd"))
     response_raw = parsed.get("response") if "response" in parsed else parsed.get("result")

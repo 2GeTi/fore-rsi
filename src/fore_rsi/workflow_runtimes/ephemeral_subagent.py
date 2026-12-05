@@ -48,17 +48,17 @@ async def delegate_subagent(
     model: str | None = None,
     effort: ReasoningEffort | None = None,
     working_directory: str | None = None,
-    read_only: bool = False,
     timeout_seconds: int = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     *,
     caller: "BaseAgent",
 ) -> dict[str, object]:
     """Run an isolated one-shot ephemeral subagent on `agy`, `codex`, `claude`, or `pi`.
 
-    Prefer your own CLI's built-in subagent tool for same-backend delegation. Use
-    `delegate_subagent` when a subtask needs another CLI backend or model outside your harness's
-    native subagent catalog, passing `model` and `effort` matched to the subtask. Counts toward
-    `max_subagents`, kills hung runs after `timeout_seconds`, and attributes token/cost usage.
+    Prefer your own CLI's built-in subagent tool when it already supports the target backend,
+    model, and effort. Use `delegate_subagent` when a subtask needs another CLI backend, when your
+    CLI has no native subagent tool (such as `pi`), or when targeting an exact `model` and `effort`
+    outside native tier aliases. Counts toward `max_subagents`, kills hung runs after
+    `timeout_seconds`, and attributes token/cost usage.
     """
     if timeout_seconds < 1:
         raise ToolError("timeout_seconds must be at least 1 second.")
@@ -96,7 +96,6 @@ async def delegate_subagent(
             cwd=cwd,
             model=clean_model,
             effort=effort,
-            read_only=read_only,
             timeout_seconds=float(timeout_seconds),
         )
 

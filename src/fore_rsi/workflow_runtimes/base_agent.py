@@ -278,6 +278,7 @@ class BaseAgent:
             tools=[*(self.observe_tool_submission(tool) for tool in bound_tools)],
         )
         self.agent_runtime.on_model_selection_changed = workflow.publish_agent_states
+        self.agent_runtime.ephemeral_subagent_count = lambda: self.active_ephemeral_subagents
 
     def active_subagent_count(self) -> int:
         """Return total live ephemeral + native CLI subagents running under this member."""

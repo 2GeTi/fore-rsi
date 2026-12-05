@@ -809,7 +809,6 @@ class PiAgentRuntime(AgentRuntime):
         cwd: Path,
         model: str | None = None,
         effort: ReasoningEffort | None = None,
-        read_only: bool = False,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     ) -> EphemeralSubagentResult:
         """Execute `pi -p --mode json --no-session --no-approve --no-mcp`."""
@@ -824,8 +823,6 @@ class PiAgentRuntime(AgentRuntime):
             "exit_plan_mode",
             "subagent",
         ]
-        if read_only:
-            excluded.extend(["write", "edit", "bash"])
         cmd = [
             str(executable),
             "-p",
@@ -842,7 +839,7 @@ class PiAgentRuntime(AgentRuntime):
             cmd.extend(["--model", model])
         if effort is not None:
             cmd.extend(["--thinking", effort])
-        cmd.append(prompt)
+        cmd.extend(["--", prompt])
         stdout, stderr, code, timed_out = await run_headless_cli(
             cmd, cwd=cwd, stdin_text=None, timeout_seconds=timeout_seconds
         )

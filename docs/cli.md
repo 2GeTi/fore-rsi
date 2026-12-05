@@ -232,10 +232,10 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
 | `knowledge_base/` | Optional session-distilled `knowledge/` (verified domain mechanisms and falsified hypotheses) and `meta-knowledge/` (Watchdog and team process lessons), sharing the same 5-section Markdown layout as built-in workflow baselines |
 | `runtime/workflow.json` | Session name, workflow target, selected harness, bound `cache_dir`, recorded state, and host process PID and creation timestamp |
 | `runtime/workflow.log` | Default Python diagnostic log for the detached workflow host |
-| `runtime/usage.json` | Deduplicated LLM token counts, estimated USD cost by member/role/model (including cross-harness `delegate_subagent` calls), active runtime, and experiment compute summary |
+| `runtime/usage.json` | Deduplicated LLM token counts, estimated USD cost by member/role/model (including native subagents and `delegate_subagent` calls), active runtime, and experiment compute summary |
 | `runtime/task/` | Immutable `revision_<N>.json` declarations, `elapsed.json` active timer, and optional `stop.json` latch |
 | `runtime/workflow/` | Workflow-owned internal checkpoints (`checkpoint.json`) and transient `.md` submission `drafts/` |
-| `runtime/ephemeral_subagents/` | Per-invocation Markdown audit logs for headless cross-harness `delegate_subagent` runs |
+| `runtime/ephemeral_subagents/` | Per-invocation Markdown audit logs for headless `delegate_subagent` runs |
 | `runtime/harnesses/<harness>/` | Per-member native CLI session bindings, IPC endpoints, role prompt files, and study markers |
 
 ### Shared reusable cache (`<cache-dir>/`)

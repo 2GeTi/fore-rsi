@@ -66,14 +66,14 @@ fore-rsi --session my-task --harness claude --model sonnet --effort high
 | `pi`（默认） | Pi (`pi`) | 通过 `pi auth login` 登录提供商订阅或配置 API Key | 读取 `PI_CODING_AGENT_DIR` 或 `~/.pi/agent`，不改动个人默认配置 |
 | `codex` | OpenAI Codex (`codex`) | ChatGPT 浏览器登录、设备码登录、OpenAI API Key 或自定义 `model_provider` | 复用已有 Codex 配置，项目 hook 变更时弹出原生审核提示 |
 | `claude` | Claude Code (`claude`) | Claude 订阅（`--claudeai`）、Anthropic Console（`--console`）或云厂商配置 | 支持通过 `FORE_RSI_CLAUDE_EXECUTABLE` 指定封装启动脚本 |
-| `agy` | Google Antigravity (`agy`) | Google / Gemini Enterprise 账号登录、`GEMINI_API_KEY` 或 ADC（`AGY_ADC_AUTH=true`） | 兼容 `antigravity` 别名；在未授权目录首次启动前会引导确认工作区信任 |
+| `agy` | Google Antigravity (`agy`) | Google / Gemini Enterprise 账号登录、`GEMINI_API_KEY` 或 ADC（`AGY_ADC_AUTH=true`） | 兼容 `antigravity` 别名；首次目录信任确认直接在入口 Coordinator 窗格内完成 |
 
 ### 各后端使用说明
 
 - Pi（`--harness pi`）：未检测到可用模型凭据，或 `--model` 指定的提供商尚未配置认证时，ForeRSI 会在启动前打开 Pi 提供商选择界面并调用 `pi auth login` 完成配置。
 - Codex（`--harness codex`）：各成员沿用你现有的 Codex 配置与 hook 授权记录；遇到新增或变更的项目 hook 时，在原生界面确认即可。若自定义 `model_provider` 声明了必需的环境变量（`env_key`）但当前环境未设置，ForeRSI 会在启动前直接提示缺失的变量名。
 - Claude Code（`--harness claude`）：默认启动 `claude`；若使用会将参数转发给 Claude Code 的封装命令，可将 `FORE_RSI_CLAUDE_EXECUTABLE` 设为该命令在 `PATH` 中的名称或绝对路径。工作流消息会直接注入成员会话，不占用底部输入框。如果在某个 Claude Code 窗格中按 `Esc` 手动中断了回合，Claude Code 会暂停接收插件派工；在该窗格手动发送一条消息后即可恢复自动派工。
-- Antigravity（`--harness agy`）：默认复用已登录的 Google 或 Gemini Enterprise 账号，未登录时运行 `agy acp --login` 引导登录；也可直接设置 `GEMINI_API_KEY`，或开启 `AGY_ADC_AUTH=true` 使用 [Google Cloud 应用默认凭据](https://antigravity.google/docs/install/#application-default-credentials-adc)（未配置时会引导执行 `gcloud auth application-default login`）。若当前工作目录尚未在 Antigravity 中完成信任确认，启动前会先打开一次 `agy`，确认信任后退出（输入 `/exit` 或连按两次 `Ctrl+D`）即可继续。进入会话后，每个成员窗格直接运行原生的 `agy` 交互式 CLI 界面，并保留你配置的状态栏。
+- Antigravity（`--harness agy`）：默认复用已登录的 Google 或 Gemini Enterprise 账号，未登录时运行 `agy acp --login` 引导登录；也可直接设置 `GEMINI_API_KEY`，或开启 `AGY_ADC_AUTH=true` 使用 [Google Cloud 应用默认凭据](https://antigravity.google/docs/install/#application-default-credentials-adc)（未配置时会引导执行 `gcloud auth application-default login`）。首次在目录中运行的信任确认直接在聚焦的入口 Coordinator 窗格内完成；未聚焦后台回合以无头模式执行，点击聚焦成员窗格时运行原生 `agy` 交互式界面并保留你配置的状态栏。
 
 ### 上下文窗口与自动压缩
 
@@ -94,7 +94,7 @@ ForeRSI 会根据所选模型的容量上限尽可能按最大窗口自动配置
 
 ### 调整团队规模、混搭后端与模型，或配置 Watchdog 巡查频率
 
-你可以随时让 Coordinator 增减各角色并发数、为不同角色（或同一角色的不同槽位）指定后端（`pi`、`codex`、`claude`、`agy`）、模型、推理强度及单成员并发子代理上限（`max_subagents`，默认 `5`，设为 `0` 可禁用子代理），或启用及调整 Watchdog 巡查周期。`Explorer` 与 `Checker` 配额相互独立伸缩——各探索工作组在评审时从共享 `Checker` 审核池按需租借审核员（配置异构模型时优先分配跨模型家族审核员）——为 `Explorer` 配置多个异构模型槽位时，调度器会按占用率均衡分配活跃分支，方便在核心瓶颈上让不同模型与机制并行赛马后再合入胜出方案。`codex`、`claude` 与 `pi` 的未聚焦后台回合默认以零 PTY 无头模式执行，在侧栏点击聚焦时原地切换为交互式 CLI。在 `max_subagents` 上限内，每个 Agent 可按子任务难度在本后端内置子代理中自主选择模型与推理强度，并在需要调用其他 CLI 后端时调用带 `timeout_seconds` 超时保护的 `delegate_subagent`（支持 `agy`、`codex`、`claude`、`pi`）。例如：
+你可以随时让 Coordinator 增减各角色并发数、为不同角色（或同一角色的不同槽位）指定后端（`pi`、`codex`、`claude`、`agy`）、模型、推理强度及单成员并发子代理上限（`max_subagents`，默认 `5`，设为 `0` 可禁用子代理），或启用及调整 Watchdog 巡查周期。`Explorer` 与 `Checker` 配额相互独立伸缩——各探索工作组在评审时从共享 `Checker` 审核池按需租借审核员（配置异构模型时优先分配跨模型家族审核员）——为 `Explorer` 配置多个异构模型槽位时，调度器会按占用率均衡分配活跃分支，方便在核心瓶颈上让不同模型与机制并行赛马后再合入胜出方案。全部四个后端（`pi`、`codex`、`claude` 与 `agy`）的未聚焦后台回合均以零 PTY 无头模式执行，在侧栏点击聚焦时原地切换为交互式 CLI。在 `max_subagents` 上限内，每个 Agent 可按子任务难度在本后端内置子代理中自主选择模型与推理强度，也可在需要跨后端调用、精确指定 `model` 与 `effort`、或所处 CLI 不自带子代理工具时调用带 `timeout_seconds` 超时保护的 `delegate_subagent`（支持 `agy`、`codex`、`claude`、`pi`）。例如：
 
 > 配置 3 个 Explorer 使用 claude 的 opus（每个最多 3 个子代理）、3 个 Explorer 使用 codex 的 gpt-5.4（均为 high 推理强度），2 个 Checker（1 个 claude opus、1 个 codex gpt-5.4），2 个 Experimenter 使用 pi 共用 4 张 GPU，并让 Watchdog 每 20 分钟巡查一次进展。
 
