@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 WORKFLOW_ENTRY_POINT_GROUP = "forersi.workflows"
+LEGACY_WORKFLOW_ENTRY_POINT_GROUP = "fore_rsi.workflows"
 META_ALIAS_RE = re.compile(r"^meta-([A-Za-z0-9_-]+)$")
 
 BUILTIN_WORKFLOWS = {
@@ -83,6 +84,9 @@ def canonicalize_workflow_spec(workflow_spec: str) -> str:
         if module_or_path.endswith(".py"):
             resolved = Path(module_or_path).expanduser().resolve()
             return f"{resolved}:{class_name}"
+        if module_or_path == "fore_rsi" or module_or_path.startswith("fore_rsi."):
+            remapped = "forersi" + module_or_path.removeprefix("fore_rsi")
+            return f"{remapped}:{class_name}"
         return spec
     if spec in BUILTIN_WORKFLOWS:
         return spec
@@ -168,7 +172,11 @@ def load_workflow_class(workflow_spec: str) -> type[BaseWorkflow]:
     elif spec in BUILTIN_WORKFLOWS:
         target = resolve_name(BUILTIN_WORKFLOWS[spec])
     else:
-        plugins = {item.name: item for item in entry_points(group=WORKFLOW_ENTRY_POINT_GROUP)}
+        plugins = {
+            item.name: item
+            for group in (LEGACY_WORKFLOW_ENTRY_POINT_GROUP, WORKFLOW_ENTRY_POINT_GROUP)
+            for item in entry_points(group=group)
+        }
         plugin = plugins.get(spec)
         if plugin is not None:
             target = plugin.load()
@@ -199,10 +207,11 @@ def load_workflow_class(workflow_spec: str) -> type[BaseWorkflow]:
 
 
 def available_workflow_names() -> list[str]:
-    """Return sorted names of built-in workflows and installed `forersi.workflows` entry points."""
+    """Return sorted names of built-in workflows and installed workflow entry points."""
     discovered = set(BUILTIN_WORKFLOWS)
-    for item in entry_points(group=WORKFLOW_ENTRY_POINT_GROUP):
-        discovered.add(item.name)
+    for group in (LEGACY_WORKFLOW_ENTRY_POINT_GROUP, WORKFLOW_ENTRY_POINT_GROUP):
+        for item in entry_points(group=group):
+            discovered.add(item.name)
     return sorted(discovered)
 
 

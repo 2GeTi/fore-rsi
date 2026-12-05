@@ -56,6 +56,37 @@ impl ClientShellState {
         };
     }
 
+    pub(crate) fn set_kitty_graphics_enabled(&mut self, enabled: bool) {
+        self.kitty_graphics_enabled = enabled;
+    }
+
+    pub(super) fn kitty_brand_logo_active(&self) -> bool {
+        self.config.fore_rsi
+            && self.kitty_graphics_enabled
+            && self.graphics_cell_size.width_px >= 4
+            && self.graphics_cell_size.height_px >= 8
+            && self.endpoint_error.is_none()
+    }
+
+    pub(super) fn sidebar_is_light(&self) -> bool {
+        use crate::terminal_theme::{HostAppearance, RgbColor};
+        use ratatui::style::Color;
+
+        if let Color::Rgb(r, g, b) = self.config.palette.sidebar_bg {
+            return RgbColor { r, g, b }.inferred_appearance() == HostAppearance::Light;
+        }
+        if let Some(bg) = self.host_background {
+            return bg.inferred_appearance() == HostAppearance::Light;
+        }
+        if let Some(appearance) = self.host_appearance {
+            return appearance == HostAppearance::Light;
+        }
+        if let Color::Rgb(r, g, b) = self.config.palette.panel_bg {
+            return RgbColor { r, g, b }.inferred_appearance() == HostAppearance::Light;
+        }
+        false
+    }
+
     pub(super) fn compose_graphics(
         &mut self,
         layout: ClientShellLayout,
@@ -73,12 +104,20 @@ impl ClientShellState {
             .popup
             .as_ref()
             .map(|popup| (popup.inner_rect.x, popup.inner_rect.y));
-        self.graphics.encode_output(
+        let mut chrome = Vec::new();
+        if self.kitty_brand_logo_active() && !self.hits.sidebar_brand.is_empty() {
+            chrome.push(render::sidebar_fore_rsi::brand_logo_placement(
+                self.hits.sidebar_brand,
+                self.sidebar_is_light(),
+            ));
+        }
+        self.graphics.encode_output_with_chrome(
             visibility,
             (layout.pane_surface.x, layout.pane_surface.y),
             popup_origin,
             self.graphics_cell_size,
             occlusion,
+            &chrome,
         )
     }
 }

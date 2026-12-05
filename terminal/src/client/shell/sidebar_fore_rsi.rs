@@ -53,6 +53,12 @@ const FINISHING_LABEL: &str = "↻ Terminating…";
 const FINISHING_LABEL_ZH: &str = "↻ 终止中…";
 const DETACH_LABEL: &str = "detach";
 const DETACH_LABEL_ZH: &str = "后台运行";
+const BRAND_HEADER_ROWS: u16 = 3;
+const FORE_RSI_LOGO_DARK_PNG: &[u8] = include_bytes!("../../../../docs/assets/forersi-dark.png");
+const FORE_RSI_LOGO_LIGHT_PNG: &[u8] = include_bytes!("../../../../docs/assets/forersi-light.png");
+const BRAND_HEX_SUBPIXELS: [&str; 6] = [
+    "..CCC..", ".CS.SC.", "CS.I.CN", ".NCCCN.", "..NNN..", ".......",
+];
 const DETACH_COMPACT_LABEL_ZH: &str = "后台";
 const MENU_LABEL: &str = "menu";
 const MENU_LABEL_ZH: &str = "菜单";
@@ -466,17 +472,79 @@ pub(in crate::client::shell) fn workflow_workspace_id(
         })
 }
 
-/// Pin progress and terminal creation above the scrollable tree and register their hit targets.
+/// Build the Kitty graphics placement descriptor for the ForeRSI sidebar brand header.
+pub(in crate::client::shell) fn brand_logo_placement(
+    area: Rect,
+    light_theme: bool,
+) -> crate::kitty_graphics::surface::ChromeGraphicPlacement {
+    let (png_bytes, data_fingerprint) = if light_theme {
+        (FORE_RSI_LOGO_LIGHT_PNG, 2)
+    } else {
+        (FORE_RSI_LOGO_DARK_PNG, 1)
+    };
+    crate::kitty_graphics::surface::ChromeGraphicPlacement {
+        id: "fore_rsi_brand_logo",
+        png_bytes,
+        data_fingerprint,
+        image_width: 1640,
+        image_height: 414,
+        source_x: 16,
+        source_y: 16,
+        source_width: 1608,
+        source_height: 382,
+        area: Rect::new(
+            area.x.saturating_add(1),
+            area.y,
+            area.width.saturating_sub(2),
+            area.height,
+        ),
+        max_rows: 2,
+    }
+}
+
+/// Pin the ForeRSI brand header, progress shortcut, and terminal creation above the scrollable tree.
 pub(super) fn render_progress_shortcuts(
     buffer: &mut Buffer,
-    area: Rect,
+    mut area: Rect,
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
     state: &ShellRenderState<'_>,
     hits: &mut ShellHitMap,
     workflow_sidebar: bool,
 ) -> Rect {
-    let Some(pane) = progress_pane(snapshot) else {
+    let pane = progress_pane(snapshot);
+    if config.fore_rsi && !state.sidebar_collapsed && area.width >= 16 && area.height >= 10 {
+        render_sidebar_background(
+            buffer,
+            Rect::new(area.x, area.y, area.width, BRAND_HEADER_ROWS),
+            &config.palette,
+        );
+        let brand_rect = Rect::new(area.x, area.y, area.width - 1, BRAND_HEADER_ROWS);
+        hits.sidebar_brand = brand_rect;
+        if !state.kitty_brand_logo {
+            render_brand_header_cells(buffer, brand_rect, &config.palette, state.sidebar_is_light);
+        }
+        if config.mouse_capture {
+            if let Some(progress) = pane {
+                if state.endpoints.len() > 1 {
+                    hits.endpoint_agents.push((
+                        brand_rect,
+                        state.active_endpoint_id.clone(),
+                        progress.pane_id.clone(),
+                    ));
+                } else {
+                    hits.agents.push((brand_rect, progress.pane_id.clone()));
+                }
+            }
+        }
+        area = Rect::new(
+            area.x,
+            area.y + BRAND_HEADER_ROWS,
+            area.width,
+            area.height - BRAND_HEADER_ROWS,
+        );
+    }
+    let Some(pane) = pane else {
         return area;
     };
     if area.width <= 1 || area.height <= 1 {
@@ -553,6 +621,101 @@ pub(super) fn render_progress_shortcuts(
         hits.agents.push((row, pane.pane_id.clone()));
     }
     Rect::new(area.x, area.y + height, area.width, area.height - height)
+}
+
+fn render_brand_header_cells(
+    buffer: &mut Buffer,
+    area: Rect,
+    palette: &Palette,
+    light_theme: bool,
+) {
+    use ratatui::style::Color;
+
+    let (navy, cobalt, sky, ice, fore_fg, r_fg, s_fg, i_fg) = if light_theme {
+        (
+            Color::Rgb(14, 30, 62),
+            Color::Rgb(34, 84, 210),
+            Color::Rgb(12, 164, 232),
+            Color::Rgb(148, 218, 252),
+            Color::Rgb(12, 24, 48),
+            Color::Rgb(28, 100, 236),
+            Color::Rgb(18, 132, 232),
+            Color::Rgb(8, 154, 216),
+        )
+    } else {
+        (
+            Color::Rgb(28, 56, 108),
+            Color::Rgb(62, 114, 228),
+            Color::Rgb(56, 189, 248),
+            Color::Rgb(224, 242, 254),
+            Color::Rgb(242, 245, 252),
+            Color::Rgb(88, 166, 255),
+            Color::Rgb(56, 189, 248),
+            Color::Rgb(34, 211, 238),
+        )
+    };
+    let map_px = |ch: u8| -> Option<Color> {
+        match ch {
+            b'N' => Some(navy),
+            b'C' => Some(cobalt),
+            b'S' => Some(sky),
+            b'I' => Some(ice),
+            _ => None,
+        }
+    };
+    let base_bg = palette.sidebar_bg;
+    let icon_x = area.x.saturating_add(1);
+    for row_idx in 0..3u16 {
+        let y = area.y.saturating_add(row_idx);
+        if y >= area.bottom() {
+            break;
+        }
+        let top = BRAND_HEX_SUBPIXELS[usize::from(row_idx) * 2].as_bytes();
+        let bottom = BRAND_HEX_SUBPIXELS[usize::from(row_idx) * 2 + 1].as_bytes();
+        for col_idx in 0..7u16 {
+            let x = icon_x.saturating_add(col_idx);
+            if x >= area.right() {
+                break;
+            }
+            let tc = map_px(top[usize::from(col_idx)]);
+            let bc = map_px(bottom[usize::from(col_idx)]);
+            match (tc, bc) {
+                (None, None) => {}
+                (Some(fg), None) => {
+                    buffer[(x, y)]
+                        .set_symbol("▀")
+                        .set_style(Style::default().fg(fg).bg(base_bg));
+                }
+                (None, Some(fg)) => {
+                    buffer[(x, y)]
+                        .set_symbol("▄")
+                        .set_style(Style::default().fg(fg).bg(base_bg));
+                }
+                (Some(fg), Some(bg)) => {
+                    buffer[(x, y)]
+                        .set_symbol("▀")
+                        .set_style(Style::default().fg(fg).bg(bg));
+                }
+            }
+        }
+    }
+    let wordmark_y = area.y.saturating_add(1);
+    if wordmark_y < area.bottom() {
+        let mut x = icon_x.saturating_add(8);
+        for (segment, fg) in [("Fore", fore_fg), ("R", r_fg), ("S", s_fg), ("I", i_fg)] {
+            x = put_segment(
+                buffer,
+                x,
+                wordmark_y,
+                area.right(),
+                segment,
+                Style::default()
+                    .fg(fg)
+                    .bg(base_bg)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+    }
 }
 
 /// Project each pane into its actual workspace and group once. The entry reference only

@@ -1054,7 +1054,7 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     if version_proc.returncode != 0 or reported_version != dist_version:
         raise AssertionError(f"`forersi --version` mismatch: {version_proc.stdout!r} vs {dist_version!r}")
     scripts_dir = Path(sys.executable).parent
-    for cli_name in ("forersi", "frsi"):
+    for cli_name in ("forersi", "fore-rsi", "frsi"):
         exe_name = f"{cli_name}.exe" if os.name == "nt" else cli_name
         cli_path = scripts_dir / exe_name
         if not cli_path.is_file():
@@ -1104,6 +1104,11 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
 
     if load_workflow_class("default") is not forersi.DefaultWorkflow:
         raise AssertionError("Failed to resolve built-in `DefaultWorkflow`.")
+    if (
+        load_workflow_class("fore_rsi.rsi_workflows.default.workflow:DefaultWorkflow")
+        is not forersi.DefaultWorkflow
+    ):
+        raise AssertionError("Failed to resolve legacy `fore_rsi.*` workflow spec.")
     if load_workflow_class("inference") is not forersi.InferenceWorkflow:
         raise AssertionError("Failed to resolve built-in `InferenceWorkflow`.")
     if load_workflow_class("meta_default") is not forersi.MetaDefaultWorkflow:
@@ -4104,6 +4109,7 @@ async def run_meta_workflow_checks(
         build_agent_team_snapshot,
     )
     from forersi.ui.tui.work_progress.app import WorkProgressApp
+    from forersi.ui.tui.work_progress.brand_logo import EmptyBrandState
     from forersi.ui.tui.work_progress.exploration_graph import MetaWorkflowNode
     from forersi.ui.tui.work_progress.overview_tab import active_prenode_activities
     from forersi.ui.tui.work_progress.workflow_tab import render_workflow_view
@@ -4131,6 +4137,20 @@ async def run_meta_workflow_checks(
         ):
             raise AssertionError(
                 f"Expected `Workflow v1..v3` in masthead & Lineage graph:\nmasthead={masthead_txt!r}\nlineage={lineage_txt!r}"
+            )
+        empty_brand = meta_app.query_one("#empty", EmptyBrandState)
+        if empty_brand.display:
+            raise AssertionError("Expected `#empty` hidden when lineage graph nodes exist.")
+
+        meta_app.team_snapshot = AgentTeamSnapshot()
+        meta_app.active_graph_mode = "team"
+        meta_app.user_selected_graph_tab = True
+        meta_app.redraw()
+        await pilot.pause()
+        empty_brand_plain = empty_brand.render().plain
+        if not empty_brand.display or "▀" not in empty_brand_plain:
+            raise AssertionError(
+                f"Expected `#empty` ForeRSI brand lockup when team graph is empty:\n{empty_brand_plain!r}"
             )
 
         meta_app.team_snapshot = AgentTeamSnapshot(
