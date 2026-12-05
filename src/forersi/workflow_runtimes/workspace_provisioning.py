@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
+from forersi.utils.paths import remove_directory_tree
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 
 __all__ = [
@@ -68,12 +69,12 @@ def provision_workspace_checkout(
         return True
 
     if dest.exists():
-        shutil.rmtree(dest, ignore_errors=True)
+        remove_directory_tree(dest, ignore_errors=True)
     dest.parent.mkdir(parents=True, exist_ok=True)
     if not (src / ".git").exists() and clone_cow_directory(src, dest):
         return True
     if dest.exists():
-        shutil.rmtree(dest, ignore_errors=True)
+        remove_directory_tree(dest, ignore_errors=True)
     shutil.copytree(
         src,
         dest,
@@ -108,7 +109,7 @@ def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
     try:
         with acquire_git_worktree_lock(common_dir):
             if dest.exists():
-                shutil.rmtree(dest, ignore_errors=True)
+                remove_directory_tree(dest, ignore_errors=True)
             dest.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run(
                 ["git", "-C", str(common_dir), "worktree", "prune"],
@@ -204,7 +205,7 @@ def remove_provisioned_workspace(
     common_dir = resolve_git_common_dir(dest_workspace)
     if common_dir is None and source_workspace is not None:
         common_dir = resolve_git_common_dir(source_workspace)
-    shutil.rmtree(dest_workspace, ignore_errors=True)
+    remove_directory_tree(dest_workspace, ignore_errors=True)
     if common_dir is not None:
         prune_git_common_dir(common_dir)
 

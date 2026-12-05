@@ -7,7 +7,6 @@ import asyncio
 import json
 import math
 import os
-import shutil
 from collections.abc import Callable, Collection, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -24,7 +23,11 @@ from forersi.config import (
     WorkflowConfig,
     user_state_dir,
 )
-from forersi.utils.paths import resolve_project_path, write_private_text
+from forersi.utils.paths import (
+    remove_directory_tree,
+    resolve_project_path,
+    write_private_text,
+)
 from forersi.workflow_runtimes.base_workflow import ReferenceSession
 from forersi.workflow_runtimes.run_state import WorkflowState
 
@@ -650,10 +653,7 @@ class WorkflowRunner:
                     runtime_classes.add(get_agent_runtime_class(harness_key))
         for runtime_class in runtime_classes:
             await runtime_class.remove_workflow_storage(session_dir)
-        try:
-            shutil.rmtree(session_dir)
-        except FileNotFoundError:
-            pass
+        remove_directory_tree(session_dir)
         cache_root = (
             Path(saved_cache_dir).expanduser().resolve()
             if isinstance(saved_cache_dir, str) and saved_cache_dir

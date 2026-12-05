@@ -3,6 +3,11 @@
 
 """Git-root path resolution and atomic owner-only (`0700`) UTF-8 file writes."""
 
+import os
+import shutil
+import stat
+from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -93,3 +98,43 @@ def stage_runtime_asset(source: Path, namespace: str) -> Path:
         except (ImportError, OSError):
             pass
         return source
+
+
+def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
+    """Recursively remove `path`, clearing read-only file bits (such as Windows `.git/objects`).
+
+    Called by `WorkflowRunner.delete_workflow_session`, `reclaim_retired_workspaces`, and
+    `workspace_provisioning` so read-only Git packfiles on Windows never trigger `PermissionError`
+    or survive best-effort `rmtree` passes. Missing `path` is treated as a no-op.
+    """
+
+    def handle_remove_error(
+        func: Callable[[str], object],
+        failed_path: str,
+        exc: BaseException,
+    ) -> None:
+        if isinstance(exc, FileNotFoundError):
+            return
+        if isinstance(exc, PermissionError):
+            with suppress(OSError):
+                os.chmod(failed_path, stat.S_IWRITE | stat.S_IREAD)
+            try:
+                func(failed_path)
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                if ignore_errors:
+                    return
+                raise
+        if ignore_errors:
+            return
+        raise exc
+
+    try:
+        shutil.rmtree(path, onexc=handle_remove_error)
+    except FileNotFoundError:
+        return
+    except OSError:
+        if not ignore_errors:
+            raise

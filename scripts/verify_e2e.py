@@ -371,6 +371,11 @@ async def verify_end_to_end(
             raise AssertionError(f"`forersi stop` failed to reconcile interrupted host: {stop_proc.stderr}")
 
         cached_repo = cache_dir.resolve() / "repos" / "demo-engine"
+        readonly_pack = (
+            session_dir / "workspaces" / "2-Batch Coalescer" / ".git-pack-sim" / "pack.idx"
+        )
+        write_private_text(readonly_pack, "idx\n")
+        readonly_pack.chmod(0o444)
         delete_proc = await asyncio.to_thread(
             run_cli, ["delete", "--session", session_name, "--output-dir", str(output_dir)]
         )
@@ -782,6 +787,7 @@ async def verify_dormant_pane_and_persistent_ipc(
             pi_hl_py = headless_bin / "pi_hl.py"
             pi_hl_py.write_text(
                 "import asyncio, json, os, sys\n"
+                "from contextlib import suppress\n"
                 "from pathlib import Path\n"
                 "args = sys.argv[1:]\n"
                 "if args[:2] == ['auth', 'check']:\n"
@@ -816,13 +822,15 @@ async def verify_dormant_pane_and_persistent_ipc(
                 "            clen = int(ln.split(':', 1)[1].strip())\n"
                 "    body = await reader.readexactly(clen) if clen else b''\n"
                 "    if auth != f'Bearer {tok}':\n"
-                "        writer.write(b'HTTP/1.1 403 Forbidden\\r\\nContent-Length: 0\\r\\n\\r\\n')\n"
+                "        writer.write(b'HTTP/1.1 403 Forbidden\\r\\nConnection: close\\r\\nContent-Length: 0\\r\\n\\r\\n')\n"
                 "        await writer.drain()\n"
                 "        writer.close()\n"
+                "        with suppress(Exception):\n"
+                "            await writer.wait_closed()\n"
                 "        return\n"
                 "    if method == 'GET' and path == '/state':\n"
                 "        payload = json.dumps({'record_file': str(rec), 'session_id': 'pi-hl-sid'}).encode()\n"
-                "        writer.write(b'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(payload)).encode() + b'\\r\\n\\r\\n' + payload)\n"
+                "        writer.write(b'HTTP/1.1 200 OK\\r\\nConnection: close\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(payload)).encode() + b'\\r\\n\\r\\n' + payload)\n"
                 "    elif method == 'POST' and path == '/message':\n"
                 "        msg = json.loads(body)['message']\n"
                 "        after = seq\n"
@@ -830,12 +838,14 @@ async def verify_dormant_pane_and_persistent_ipc(
                 "            fh.write(json.dumps({'id': f'p-{seq}', 'message': {'role': 'assistant', 'model': 'gpt-5.4', 'provider': 'openai', 'content': f'Pi headless: {msg}', 'usage': {'input': 40, 'output': 10, 'cacheRead': 0, 'cacheWrite': 0}}}) + '\\n')\n"
                 "        seq += 1\n"
                 "        payload = json.dumps({'after': after}).encode()\n"
-                "        writer.write(b'HTTP/1.1 202 Accepted\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(payload)).encode() + b'\\r\\n\\r\\n' + payload)\n"
+                "        writer.write(b'HTTP/1.1 202 Accepted\\r\\nConnection: close\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(payload)).encode() + b'\\r\\n\\r\\n' + payload)\n"
                 "    elif method == 'GET' and path.startswith('/settled'):\n"
                 "        payload = json.dumps({'settled_seq': seq, 'aborted': False}).encode()\n"
-                "        writer.write(b'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(payload)).encode() + b'\\r\\n\\r\\n' + payload)\n"
+                "        writer.write(b'HTTP/1.1 200 OK\\r\\nConnection: close\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(payload)).encode() + b'\\r\\n\\r\\n' + payload)\n"
                 "    await writer.drain()\n"
                 "    writer.close()\n"
+                "    with suppress(Exception):\n"
+                "        await writer.wait_closed()\n"
                 "async def main():\n"
                 "    srv = await (asyncio.start_unix_server(handle, path=sock) if sock else asyncio.start_server(handle, '127.0.0.1', port))\n"
                 "    async with srv:\n"

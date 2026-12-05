@@ -643,10 +643,10 @@ def compact_workspace_path(details: ProgressDetails, raw_path: str) -> str:
     except OSError:
         return raw_path
     if resolved.is_relative_to(details.app.session_directory):
-        return str(resolved.relative_to(details.app.session_directory))
+        return resolved.relative_to(details.app.session_directory).as_posix()
     home = Path.home().resolve()
     if resolved.is_relative_to(home):
-        return f"~/{resolved.relative_to(home)}"
+        return f"~/{resolved.relative_to(home).as_posix()}"
     return raw_path
 
 

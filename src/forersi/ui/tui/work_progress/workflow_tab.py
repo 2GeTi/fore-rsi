@@ -360,4 +360,4 @@ def display_relative_path(path: Path) -> str:
     try:
         return resolved.relative_to(Path.cwd().resolve()).as_posix()
     except ValueError:
-        return str(resolved)
+        return resolved.as_posix()
