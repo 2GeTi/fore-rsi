@@ -12,20 +12,20 @@ Source builds compile the built-in Rust terminal under `terminal/` and bundle it
 uv tool install --python 3.13 -e .
 ```
 
-Edits to Python modules under `src/fore_rsi/` take effect immediately on `fore-rsi` commands without activating a virtual environment. Re-run `uv tool install --python 3.13 --reinstall -e .` whenever `pyproject.toml`, `setup.py`, or Rust files under `terminal/` change. Additional installation options, including virtual-environment `pip install -e .` workflows, are covered in [README.md](README.md#install).
+Edits to Python modules under `src/forersi/` take effect immediately on `forersi` commands without activating a virtual environment. Re-run `uv tool install --python 3.13 --reinstall -e .` whenever `pyproject.toml`, `setup.py`, or Rust files under `terminal/` change. Additional installation options, including virtual-environment `pip install -e .` workflows, are covered in [README.md](README.md#install).
 
 ## Repository Layout
 
 | Path | Responsibility |
 | --- | --- |
-| `src/fore_rsi/__init__.py` | Lazy-loaded public SDK exports (`BaseWorkflow`, `SharedCache`, `BaseAgent`, `DefaultWorkflow`, `InferenceWorkflow`, `KnowledgeBase`, `Workgroup`, `Workgroups`, `AgentScheduler`, `ExpectedToolCalls`, `query_explorations`, `record_knowledge_entry`, `register_agent_tool`, and configuration/state types). |
-| `src/fore_rsi/cli/`, `main.py` | Command-line option parsing, validation, and top-level command dispatch. |
-| `src/fore_rsi/sessions/` | Detached workflow host startup and resume/standby orchestration (`host.py`), per-session locks, and SQLite-backed session storage bindings (`manager.py`: `list`, `stop`, `delete`). |
-| `src/fore_rsi/workflow_runtimes/` | Workflow-neutral runtime primitives: `BaseWorkflow`, `SharedCache`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`, `Task`, `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`, `MetaWorkflowStore`, and `trajectory_digest`. |
-| `src/fore_rsi/rsi_workflows/` | Workflow resolution (`fore_rsi.workflows` entry points, `<session>/meta_workflow` directories, `<file.py>[:ClassName]`, and `module:ClassName` targets) and built-in `default` (`DefaultWorkflow`), `inference` (`InferenceWorkflow`), and `meta` (`MetaDefaultWorkflow`, `MetaInferenceWorkflow`) workflows. See [docs/workflows.md](docs/workflows.md) for the architecture and extension API. |
-| `src/fore_rsi/agent_runtimes/` | Native agent CLI adapters (`pi`, `codex`, `claude_code`, `antigravity`), installation and authentication checks, cross-harness usage and pricing (`usage.py`, `usage_store.py`, `pricing.py`, and per-adapter `<adapter>/usage.py`), and the loopback MCP tool host ([tool_mcp.py](src/fore_rsi/agent_runtimes/tool_mcp.py), `tool_stdio.py`). |
-| `src/fore_rsi/reporting/` | Live `report.md` and `explorations/frontier_brief.md` generation, baseline comparison tables, and Matplotlib progress charts. |
-| `src/fore_rsi/ui/tui/` | Terminal workspace orchestration and the Textual `Work progress` viewer (lineage, agent team, overview, workflow evolution, cost, message space, and knowledge tabs). |
+| `src/forersi/__init__.py` | Lazy-loaded public SDK exports (`BaseWorkflow`, `SharedCache`, `BaseAgent`, `DefaultWorkflow`, `InferenceWorkflow`, `KnowledgeBase`, `Workgroup`, `Workgroups`, `AgentScheduler`, `ExpectedToolCalls`, `query_explorations`, `record_knowledge_entry`, `register_agent_tool`, and configuration/state types). |
+| `src/forersi/cli/`, `main.py` | Command-line option parsing, validation, and top-level command dispatch. |
+| `src/forersi/sessions/` | Detached workflow host startup and resume/standby orchestration (`host.py`), per-session locks, and SQLite-backed session storage bindings (`manager.py`: `list`, `stop`, `delete`). |
+| `src/forersi/workflow_runtimes/` | Workflow-neutral runtime primitives: `BaseWorkflow`, `SharedCache`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`, `Task`, `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`, `MetaWorkflowStore`, and `trajectory_digest`. |
+| `src/forersi/rsi_workflows/` | Workflow resolution (`forersi.workflows` entry points, `<session>/meta_workflow` directories, `<file.py>[:ClassName]`, and `module:ClassName` targets) and built-in `default` (`DefaultWorkflow`), `inference` (`InferenceWorkflow`), and `meta` (`MetaDefaultWorkflow`, `MetaInferenceWorkflow`) workflows. See [docs/workflows.md](docs/workflows.md) for the architecture and extension API. |
+| `src/forersi/agent_runtimes/` | Native agent CLI adapters (`pi`, `codex`, `claude_code`, `antigravity`), installation and authentication checks, cross-harness usage and pricing (`usage.py`, `usage_store.py`, `pricing.py`, and per-adapter `<adapter>/usage.py`), and the loopback MCP tool host ([tool_mcp.py](src/forersi/agent_runtimes/tool_mcp.py), `tool_stdio.py`). |
+| `src/forersi/reporting/` | Live `report.md` and `explorations/frontier_brief.md` generation, baseline comparison tables, and Matplotlib progress charts. |
+| `src/forersi/ui/tui/` | Terminal workspace orchestration and the Textual `Work progress` viewer (lineage, agent team, overview, workflow evolution, cost, message space, and knowledge tabs). |
 | `terminal/` | Built-in Rust terminal multiplexer and workspace server (`terminal/vendor/` contains vendored upstream crates and patches). |
 | `docs/`, `tasks/` | User and developer guides (`guide`, `cli`, `workflows`, `code-style`, `ci-cd`) and maintained task examples. |
 
@@ -33,9 +33,9 @@ Edits to Python modules under `src/fore_rsi/` take effect immediately on `fore-r
 
 Follow [docs/code-style.md](docs/code-style.md) for full module layout, core-logic-first ordering, function docstring, ASCII workflow diagram, and documentation rules:
 
-- Structure and comments: Keep only top-level entry points at `src/fore_rsi/` and group subsystem files into cohesive subpackages. Place primary classes and main orchestration methods at the top of each file and class ahead of helpers, document every public function and stage-owning helper clearly, and include ASCII flow diagrams (`-->`, `+--`, `+->`) on multi-stage workflow, subflow, and lifecycle functions.
-- Diagnostics and output streams: Use `from loguru import logger` for Python diagnostics. Application entry points configure sinks through [src/fore_rsi/logging.py](src/fore_rsi/logging.py); Loguru closes synchronous sinks at process exit, and independent processes write to separate log files. Keep explicit command outputs (such as `fore-rsi list` tables) on stdout, usage errors on stderr, and agent transcripts or experiment outputs in their respective session stores.
-- Version metadata: [pyproject.toml](pyproject.toml) is the single source of truth for the package version. The CLI reads the installed version via `importlib.metadata`, and [setup.py](setup.py) passes `FORE_RSI_VERSION` to the Cargo build.
+- Structure and comments: Keep only top-level entry points at `src/forersi/` and group subsystem files into cohesive subpackages. Place primary classes and main orchestration methods at the top of each file and class ahead of helpers, document every public function and stage-owning helper clearly, and include ASCII flow diagrams (`-->`, `+--`, `+->`) on multi-stage workflow, subflow, and lifecycle functions.
+- Diagnostics and output streams: Use `from loguru import logger` for Python diagnostics. Application entry points configure sinks through [src/forersi/logging.py](src/forersi/logging.py); Loguru closes synchronous sinks at process exit, and independent processes write to separate log files. Keep explicit command outputs (such as `forersi list` tables) on stdout, usage errors on stderr, and agent transcripts or experiment outputs in their respective session stores.
+- Version metadata: [pyproject.toml](pyproject.toml) is the single source of truth for the package version. The CLI reads the installed version via `importlib.metadata`, and [setup.py](setup.py) passes `FORERSI_VERSION` to the Cargo build.
 - Bilingual documentation: Update English and Simplified Chinese documentation together (`README.md` and `README_zh.md`, `CONTRIBUTING.md` and `CONTRIBUTING_zh.md`, `docs/*.md` and `docs/*_zh.md`). Organize content for final-state readers with headings, paragraphs, lists, code blocks, and tables; do not use bold emphasis or defensive caveat piling. Write natural technical prose in each language while keeping commands, flags, API symbols, and file paths aligned.
 - Repository hygiene: Keep credentials, API keys, private hostnames, personal absolute paths, and local runtime artifacts (`outputs/`, `cache/`, `build/`, `dist/`) out of Git history.
 
@@ -54,8 +54,8 @@ The configured hooks check whitespace and structured files (YAML, JSON, TOML), d
 Verify the installed CLI entry points and exercise the commands or workflows affected by your change:
 
 ```bash
-fore-rsi --help
-fore-rsi --version
+forersi --help
+forersi --version
 python scripts/verify_e2e.py
 ```
 
@@ -69,7 +69,7 @@ Build the source distribution (`.tar.gz`) and platform wheel (`.whl`) from the r
 uv build
 ```
 
-Artifacts are written to `dist/`. The platform wheel bundles the compiled `fore-rsi-terminal` executable and runtime assets; the source archive includes the Python and Rust inputs needed to rebuild from source. Before cutting a release, install the built wheel in a clean environment outside the source checkout and verify session startup and teardown.
+Artifacts are written to `dist/`. The platform wheel bundles the compiled `forersi-terminal` executable and runtime assets; the source archive includes the Python and Rust inputs needed to rebuild from source. Before cutting a release, install the built wheel in a clean environment outside the source checkout and verify session startup and teardown.
 
 ## Pull Requests
 

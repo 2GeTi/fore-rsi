@@ -12,20 +12,20 @@
 uv tool install --python 3.13 -e .
 ```
 
-安装完成后，修改 `src/fore_rsi/` 下的 Python 代码会直接作用于 `fore-rsi` 命令，无需手动激活虚拟环境。当修改了 `pyproject.toml`、`setup.py` 或 `terminal/` 下的 Rust 源码时，请重新执行 `uv tool install --python 3.13 --reinstall -e .`。使用虚拟环境配合 `pip install -e .` 等其他安装方式参见 [README_zh.md](README_zh.md#安装)。
+安装完成后，修改 `src/forersi/` 下的 Python 代码会直接作用于 `forersi` 命令，无需手动激活虚拟环境。当修改了 `pyproject.toml`、`setup.py` 或 `terminal/` 下的 Rust 源码时，请重新执行 `uv tool install --python 3.13 --reinstall -e .`。使用虚拟环境配合 `pip install -e .` 等其他安装方式参见 [README_zh.md](README_zh.md#安装)。
 
 ## 仓库目录与模块职责
 
 | 路径 | 职责说明 |
 | --- | --- |
-| `src/fore_rsi/__init__.py` | 按需延迟加载的公开 SDK 导出符号（`BaseWorkflow`、`SharedCache`、`BaseAgent`、`DefaultWorkflow`、`InferenceWorkflow`、`KnowledgeBase`、`Workgroup`、`Workgroups`、`AgentScheduler`、`ExpectedToolCalls`、`query_explorations`、`record_knowledge_entry`、`register_agent_tool` 及配置与状态类型）。 |
-| `src/fore_rsi/cli/`、`main.py` | 命令行参数解析、组合校验与顶层命令分发。 |
-| `src/fore_rsi/sessions/` | 独立工作流宿主进程启动与待命/恢复编排（`host.py`）、会话文件锁，以及基于 SQLite 的会话存储绑定管理（`manager.py`：`list`、`stop`、`delete`）。 |
-| `src/fore_rsi/workflow_runtimes/` | 与具体工作流无关的运行时底座：`BaseWorkflow`、`SharedCache`、`WorkflowRunner`、`BaseAgent`、`Workgroups`、`AgentScheduler`、`Task`、`ExplorationPool`、`ExperimentReport`、`WatchdogReports`、`KnowledgeBase`、`MetaWorkflowStore` 与 `trajectory_digest`。 |
-| `src/fore_rsi/rsi_workflows/` | 工作流发现与加载（支持 `fore_rsi.workflows` 插件入口点、`<session>/meta_workflow` 产物目录、`<file.py>[:ClassName]` 与 `module:ClassName` 路径）以及内置 `default`（`DefaultWorkflow`）、`inference`（`InferenceWorkflow`）与 `meta`（`MetaDefaultWorkflow`、`MetaInferenceWorkflow`）工作流。架构与扩展接口详见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
-| `src/fore_rsi/agent_runtimes/` | 原生 Agent CLI 适配层（`pi`、`codex`、`claude_code`、`antigravity`）、安装与登录凭据检查、跨后端用量统计与模型定价（`usage.py`、`usage_store.py`、`pricing.py` 及各适配器下的 `<adapter>/usage.py`），以及本地回环 MCP 工具宿主（[tool_mcp.py](src/fore_rsi/agent_runtimes/tool_mcp.py)、`tool_stdio.py`）。 |
-| `src/fore_rsi/reporting/` | 实时 `report.md` 与 `explorations/frontier_brief.md` 渲染、基线对比汇总表与 Matplotlib 趋势图生成。 |
-| `src/fore_rsi/ui/tui/` | 终端工作区编排以及基于 Textual 的 `Work progress` 进展界面（探索谱系、团队视图、概览、工作流演进、成本、消息空间与知识库标签页）。 |
+| `src/forersi/__init__.py` | 按需延迟加载的公开 SDK 导出符号（`BaseWorkflow`、`SharedCache`、`BaseAgent`、`DefaultWorkflow`、`InferenceWorkflow`、`KnowledgeBase`、`Workgroup`、`Workgroups`、`AgentScheduler`、`ExpectedToolCalls`、`query_explorations`、`record_knowledge_entry`、`register_agent_tool` 及配置与状态类型）。 |
+| `src/forersi/cli/`、`main.py` | 命令行参数解析、组合校验与顶层命令分发。 |
+| `src/forersi/sessions/` | 独立工作流宿主进程启动与待命/恢复编排（`host.py`）、会话文件锁，以及基于 SQLite 的会话存储绑定管理（`manager.py`：`list`、`stop`、`delete`）。 |
+| `src/forersi/workflow_runtimes/` | 与具体工作流无关的运行时底座：`BaseWorkflow`、`SharedCache`、`WorkflowRunner`、`BaseAgent`、`Workgroups`、`AgentScheduler`、`Task`、`ExplorationPool`、`ExperimentReport`、`WatchdogReports`、`KnowledgeBase`、`MetaWorkflowStore` 与 `trajectory_digest`。 |
+| `src/forersi/rsi_workflows/` | 工作流发现与加载（支持 `forersi.workflows` 插件入口点、`<session>/meta_workflow` 产物目录、`<file.py>[:ClassName]` 与 `module:ClassName` 路径）以及内置 `default`（`DefaultWorkflow`）、`inference`（`InferenceWorkflow`）与 `meta`（`MetaDefaultWorkflow`、`MetaInferenceWorkflow`）工作流。架构与扩展接口详见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
+| `src/forersi/agent_runtimes/` | 原生 Agent CLI 适配层（`pi`、`codex`、`claude_code`、`antigravity`）、安装与登录凭据检查、跨后端用量统计与模型定价（`usage.py`、`usage_store.py`、`pricing.py` 及各适配器下的 `<adapter>/usage.py`），以及本地回环 MCP 工具宿主（[tool_mcp.py](src/forersi/agent_runtimes/tool_mcp.py)、`tool_stdio.py`）。 |
+| `src/forersi/reporting/` | 实时 `report.md` 与 `explorations/frontier_brief.md` 渲染、基线对比汇总表与 Matplotlib 趋势图生成。 |
+| `src/forersi/ui/tui/` | 终端工作区编排以及基于 Textual 的 `Work progress` 进展界面（探索谱系、团队视图、概览、工作流演进、成本、消息空间与知识库标签页）。 |
 | `terminal/` | 内置 Rust 终端复用器与工作区服务端（`terminal/vendor/` 存放第三方上游依赖源码与补丁）。 |
 | `docs/`、`tasks/` | 用户与开发者文档（`guide`、`cli`、`workflows`、`code-style`、`ci-cd`）及维护的示例任务文件。 |
 
@@ -33,9 +33,9 @@ uv tool install --python 3.13 -e .
 
 完整的模块组织、核心逻辑前置、函数注释、ASCII 流程图与文档规范见 [docs/code-style_zh.md](docs/code-style_zh.md)：
 
-- 结构与注释：`src/fore_rsi/` 根下仅保留顶层入口，子系统模块按领域归入对应子包。每个文件与类内部将核心类、主入口与主编排方法置于最上方，辅助函数与子组件下沉在主干之后；为所有公开函数和阶段级辅助函数编写完整清晰的英文 docstring，并在多阶段工作流、子流程与启停生命周期函数中使用 ASCII 流程图（`-->`、`+--`、`+->`）标明阶段流转与回滚路径。
-- 诊断日志与输出流：Python 诊断日志统一使用 `from loguru import logger`。应用入口通过 [src/fore_rsi/logging.py](src/fore_rsi/logging.py) 配置日志输出，同步日志句柄由 Loguru 在进程退出时关闭，独立运行的进程各自使用独立的日志文件。命令正常输出（如 `fore-rsi list` 表格）写入 stdout，命令行用法错误写入 stderr，Agent 对话记录与实验产物保存在各自的会话存储模块中。
-- 版本元数据：[pyproject.toml](pyproject.toml) 是包版本号的唯一来源。CLI 通过 `importlib.metadata` 读取已安装版本，[setup.py](setup.py) 在构建时将 `FORE_RSI_VERSION` 注入 Cargo 编译环境。
+- 结构与注释：`src/forersi/` 根下仅保留顶层入口，子系统模块按领域归入对应子包。每个文件与类内部将核心类、主入口与主编排方法置于最上方，辅助函数与子组件下沉在主干之后；为所有公开函数和阶段级辅助函数编写完整清晰的英文 docstring，并在多阶段工作流、子流程与启停生命周期函数中使用 ASCII 流程图（`-->`、`+--`、`+->`）标明阶段流转与回滚路径。
+- 诊断日志与输出流：Python 诊断日志统一使用 `from loguru import logger`。应用入口通过 [src/forersi/logging.py](src/forersi/logging.py) 配置日志输出，同步日志句柄由 Loguru 在进程退出时关闭，独立运行的进程各自使用独立的日志文件。命令正常输出（如 `forersi list` 表格）写入 stdout，命令行用法错误写入 stderr，Agent 对话记录与实验产物保存在各自的会话存储模块中。
+- 版本元数据：[pyproject.toml](pyproject.toml) 是包版本号的唯一来源。CLI 通过 `importlib.metadata` 读取已安装版本，[setup.py](setup.py) 在构建时将 `FORERSI_VERSION` 注入 Cargo 编译环境。
 - 中英文文档同步：涉及用户可见行为、命令行参数、工作流 SDK 或开发流程的变更，需同步更新中英文文档（`README.md` 与 `README_zh.md`、`CONTRIBUTING.md` 与 `CONTRIBUTING_zh.md`、`docs/*.md` 与 `docs/*_zh.md`）。面向终态读者用标题、段落、列表、代码块与表格组织信息，不使用粗体强调标记，不堆砌防御性免责话术。中英文各自按母语技术文档习惯独立撰写，保持命令、参数、公开 API 名称与文件路径完全一致。
 - 仓库卫生：切勿提交凭据、API 密钥、私有服务器地址、个人绝对路径或本地运行产物（`outputs/`、`cache/`、`build/`、`dist/`）。
 
@@ -54,8 +54,8 @@ pre-commit run --all-files
 随后验证 CLI 入口，并实际运行受本次改动影响的会话命令或工作流路径：
 
 ```bash
-fore-rsi --help
-fore-rsi --version
+forersi --help
+forersi --version
 python scripts/verify_e2e.py
 ```
 
@@ -69,7 +69,7 @@ python scripts/verify_e2e.py
 uv build
 ```
 
-构建产物输出至 `dist/`。平台 wheel 内置编译完成的 `fore-rsi-terminal` 可执行文件及运行时资源；源码包包含重新完整编译所需的 Python 与 Rust 文件。正式发布前，请在源码目录之外的干净环境中安装生成的 wheel，验证会话启动与退出的完整链路。
+构建产物输出至 `dist/`。平台 wheel 内置编译完成的 `forersi-terminal` 可执行文件及运行时资源；源码包包含重新完整编译所需的 Python 与 Rust 文件。正式发布前，请在源码目录之外的干净环境中安装生成的 wheel，验证会话启动与退出的完整链路。
 
 ## 提交 Pull Request
 

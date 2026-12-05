@@ -3,7 +3,7 @@ requires = ["setuptools>=77", "setuptools-rust>=1.13,<2"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "fore-rsi"
+name = "forersi"
 version = "0.0.1"
 description = "An RSI framework for agent teams that explore, execute, and improve through feedback."
 readme = "README.md"
@@ -34,13 +34,14 @@ dependencies = [
 ]
 
 [project.scripts]
-fore-rsi = "fore_rsi.__main__:cli"
+forersi = "forersi.__main__:cli"
+frsi = "forersi.__main__:cli"
 
-[project.entry-points."fore_rsi.workflows"]
-default = "fore_rsi.rsi_workflows.default.workflow:DefaultWorkflow"
-inference = "fore_rsi.rsi_workflows.inference.workflow:InferenceWorkflow"
-meta_default = "fore_rsi.rsi_workflows.meta.workflow:MetaDefaultWorkflow"
-meta_inference = "fore_rsi.rsi_workflows.meta.workflow:MetaInferenceWorkflow"
+[project.entry-points."forersi.workflows"]
+default = "forersi.rsi_workflows.default.workflow:DefaultWorkflow"
+inference = "forersi.rsi_workflows.inference.workflow:InferenceWorkflow"
+meta_default = "forersi.rsi_workflows.meta.workflow:MetaDefaultWorkflow"
+meta_inference = "forersi.rsi_workflows.meta.workflow:MetaInferenceWorkflow"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -48,15 +49,15 @@ include-package-data = false
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["fore_rsi", "fore_rsi.*"]
+include = ["forersi", "forersi.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
 "*" = ["prompts/**/*.j2", "knowledge_base/**/*.md"]
-"fore_rsi.reporting" = ["templates/*.j2"]
-"fore_rsi.workflow_runtimes" = ["templates/knowledge_base/*.md"]
-"fore_rsi.agent_runtimes.pi" = ["context_window.ts", "ipc.ts", "login.ts", "tool_mcp.ts"]
-"fore_rsi.agent_runtimes.claude_code" = [
+"forersi.reporting" = ["templates/*.j2"]
+"forersi.workflow_runtimes" = ["templates/knowledge_base/*.md"]
+"forersi.agent_runtimes.pi" = ["context_window.ts", "ipc.ts", "login.ts", "tool_mcp.ts"]
+"forersi.agent_runtimes.claude_code" = [
     "turn_events/.claude-plugin/plugin.json",
     "turn_events/hooks/hooks.json",
     "turn_events/hooks/register.js",

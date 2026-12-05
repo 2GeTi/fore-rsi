@@ -100,7 +100,7 @@ impl Harness {
         fs::write(root.join("bin/ssh"), SSH).unwrap();
         fs::set_permissions(root.join("bin/ssh"), fs::Permissions::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink(
-            env!("CARGO_BIN_EXE_fore-rsi-terminal"),
+            env!("CARGO_BIN_EXE_forersi-terminal"),
             root.join("remote herdr"),
         )
         .unwrap();
@@ -130,7 +130,7 @@ exec "$TEST_REMOTE_HERDR" "$@"
         remote.set_nonblocking(true).unwrap();
         let local = UnixListener::bind(root.join("local.sock")).unwrap();
         local.set_nonblocking(true).unwrap();
-        let status = Command::new(env!("CARGO_BIN_EXE_fore-rsi-terminal"))
+        let status = Command::new(env!("CARGO_BIN_EXE_forersi-terminal"))
             .args(["status", "client", "--json"])
             .output()
             .unwrap();
@@ -145,7 +145,7 @@ exec "$TEST_REMOTE_HERDR" "$@"
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fore-rsi-terminal"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_forersi-terminal"));
         command
             .args(args)
             .env(
@@ -343,7 +343,7 @@ fn machine_api_bootstrap_falls_back_from_an_old_path_binary() {
     let harness = Harness::new();
     fs::create_dir_all(harness.root.join(".local/bin")).unwrap();
     std::os::unix::fs::symlink(
-        env!("CARGO_BIN_EXE_fore-rsi-terminal"),
+        env!("CARGO_BIN_EXE_forersi-terminal"),
         harness.root.join(".local/bin/herdr"),
     )
     .unwrap();
@@ -415,7 +415,7 @@ fn machine_api_recovers_a_stale_path_before_sending_a_mutation() {
     fs::remove_file(harness.root.join("remote bin/herdr")).unwrap();
     fs::create_dir_all(harness.root.join(".local/bin")).unwrap();
     std::os::unix::fs::symlink(
-        env!("CARGO_BIN_EXE_fore-rsi-terminal"),
+        env!("CARGO_BIN_EXE_forersi-terminal"),
         harness.root.join(".local/bin/herdr"),
     )
     .unwrap();

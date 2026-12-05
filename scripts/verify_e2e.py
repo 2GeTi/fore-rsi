@@ -4,7 +4,7 @@
 """Single end-to-end verifier for packaged ForeRSI distributions (zero LLM API calls).
 
 Re-executes inside a short-path disposable OS sandbox (`HOME`/`XDG_*`/`LOCALAPPDATA`) before
-importing `fore_rsi` so session locks, SQLite indices, and `fore-rsi-terminal` daemons never
+importing `forersi` so session locks, SQLite indices, and `forersi-terminal` daemons never
 touch host state, then exercises one complete ForeRSI session lifecycle from CLI to teardown.
 """
 
@@ -28,8 +28,8 @@ from uuid import uuid4
 
 import psutil
 
-SANDBOX_SENTINEL = "FORE_RSI_E2E_SANDBOX"
-SANDBOX_ID_ENV = "FORE_RSI_E2E_SANDBOX_ID"
+SANDBOX_SENTINEL = "FORERSI_E2E_SANDBOX"
+SANDBOX_ID_ENV = "FORERSI_E2E_SANDBOX_ID"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -38,17 +38,17 @@ def main(argv: list[str] | None = None) -> int:
     Execution flow:
         SANDBOX_SENTINEL unset --> create short-path temp sandbox --> isolate env --> re-exec
         inside sandbox         --> verify CLI/package provenance & fault classification
-                               --> start `fore-rsi-terminal` & prepare `Work progress` pane
+                               --> start `forersi-terminal` & prepare `Work progress` pane
                                --> run `WorkflowRunner` + `ToolMcpHost`/`tool_stdio.py` MCP
                                    (`record_candidate_report`, `stop_workflow`, `resume_workflow`)
                                    + `ExplorationPool` + `WatchdogReports` + `report.md`/charts
                                --> mount headless `WorkProgressApp` TUI & verify DAG/banner
-                               --> run `fore-rsi list` -> `fore-rsi stop` -> `fore-rsi delete`
+                               --> run `forersi list` -> `forersi stop` -> `forersi delete`
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--expect-version",
-        help="Require `fore-rsi --version` to match this exact version string.",
+        help="Require `forersi --version` to match this exact version string.",
     )
     args = parser.parse_args(argv)
 
@@ -75,13 +75,13 @@ async def verify_end_to_end(
     output_dir: Path, cache_dir: Path, *, expect_version: str | None
 ) -> None:
     """Exercise packaged CLI, terminal workspace, MCP bridge, SQLite pool, report, TUI, and cleanup."""
-    from fore_rsi import BaseWorkflow, WorkflowConfig, WorkflowState
-    from fore_rsi.config import user_config_dir, user_state_dir
-    from fore_rsi.sessions.manager import bind_session_storage, read_session_bindings
-    from fore_rsi.ui.tui.tui_runner import TuiRunner
-    from fore_rsi.utils.paths import write_private_text
-    from fore_rsi.utils.terminal import run_terminal
-    from fore_rsi.workflow_runtimes import WorkflowRunner
+    from forersi import BaseWorkflow, WorkflowConfig, WorkflowState
+    from forersi.config import user_config_dir, user_state_dir
+    from forersi.sessions.manager import bind_session_storage, read_session_bindings
+    from forersi.ui.tui.tui_runner import TuiRunner
+    from forersi.utils.paths import write_private_text
+    from forersi.utils.terminal import run_terminal
+    from forersi.workflow_runtimes import WorkflowRunner
 
     verify_cli_and_fault_contracts(expect_version=expect_version)
     await verify_agy_post_error_retry_state_machine()
@@ -103,10 +103,10 @@ async def verify_end_to_end(
         bind_session_storage(session_name, output_dir)
         workspace_id = await terminal.prepare()
 
-        # Verify Python and Rust `fore-rsi-terminal` unify runtime state under `user_state_dir()`.
+        # Verify Python and Rust `forersi-terminal` unify runtime state under `user_state_dir()`.
         if not (user_state_dir() / "sessions" / session_name).is_dir():
             raise AssertionError(
-                f"Expected fore-rsi-terminal session dir under {user_state_dir() / 'sessions'}."
+                f"Expected forersi-terminal session dir under {user_state_dir() / 'sessions'}."
             )
         if (user_config_dir() / "sessions").exists():
             raise AssertionError(f"Unexpected session state leaked into {user_config_dir()}.")
@@ -115,7 +115,7 @@ async def verify_end_to_end(
             ["pane", "list", "--workspace", workspace_id], session_name, capture_output=True
         )
         panes = json.loads(panes_res.stdout)["result"]["panes"]
-        if not any(dict(pane.get("tokens", ())).get("fore_rsi_view") == "progress" for pane in panes):
+        if not any(dict(pane.get("tokens", ())).get("forersi_view") == "progress" for pane in panes):
             raise AssertionError(f"Work progress pane missing in terminal workspace: {panes}")
 
         runner = WorkflowRunner(
@@ -134,7 +134,7 @@ async def verify_end_to_end(
         post_panes = json.loads(post_panes_res.stdout)["result"]["panes"]
         if not any(
             str(p.get("managed_key") or "").startswith("preview-")
-            and dict(p.get("tokens", ())).get("fore_rsi_state") == "paused"
+            and dict(p.get("tokens", ())).get("forersi_state") == "paused"
             for p in post_panes
         ):
             raise AssertionError(
@@ -145,20 +145,20 @@ async def verify_end_to_end(
 
         # Verify `--reference` resolves prior session(s) read-only, persists across resume,
         # enters prompts, and selectively adopts mature frontier nodes + knowledge into a new pool.
-        from fore_rsi.reporting.task_report import write_task_report
-        from fore_rsi.rsi_workflows import load_workflow_class
-        from fore_rsi.rsi_workflows.default.reference_adoption import (
+        from forersi.reporting.task_report import write_task_report
+        from forersi.rsi_workflows import load_workflow_class
+        from forersi.rsi_workflows.default.reference_adoption import (
             ReferenceAdoptionSubmission,
             ReferenceNodeSelection,
             commit_reference_adoption,
             format_adoption_plan_for_review,
             plan_reference_adoption,
         )
-        from fore_rsi.workflow_runtimes.exploration_pool import (
+        from forersi.workflow_runtimes.exploration_pool import (
             ExplorationItem,
             ExplorationPool,
         )
-        from fore_rsi.workflow_runtimes.task import TaskSubmission
+        from forersi.workflow_runtimes.task import TaskSubmission
 
         cached_repo = cache_dir.resolve() / "repos" / "demo-engine"
         src_pool = ExplorationPool(session_dir)
@@ -307,7 +307,7 @@ async def verify_end_to_end(
             or not ref_wf.knowledge_base.list_session("meta-knowledge")
         ):
             raise AssertionError(f"Reference adoption did not materialize expected state: {adopted_items!r}")
-        from fore_rsi.ui.tui.work_progress.exploration_graph import (
+        from forersi.ui.tui.work_progress.exploration_graph import (
             format_status_with_duration,
         )
 
@@ -343,11 +343,11 @@ async def verify_end_to_end(
             run_cli, ["delete", "--session", ref_session_name, "--output-dir", str(output_dir)]
         )
         if ref_del_proc.returncode != 0 or ref_session_dir.exists():
-            raise AssertionError(f"`fore-rsi delete` failed on {ref_session_name}: {ref_del_proc.stderr}")
+            raise AssertionError(f"`forersi delete` failed on {ref_session_name}: {ref_del_proc.stderr}")
 
         list_proc = await asyncio.to_thread(run_cli, ["list", "--output-dir", str(output_dir)])
         if list_proc.returncode != 0 or session_name not in list_proc.stdout:
-            raise AssertionError(f"`fore-rsi list` missing {session_name}: {list_proc.stdout}")
+            raise AssertionError(f"`forersi list` missing {session_name}: {list_proc.stdout}")
 
         record_file = WorkflowRunner.session_record_path(output_dir, session_name)
         saved_record = json.loads(record_file.read_text(encoding="utf-8"))
@@ -358,7 +358,7 @@ async def verify_end_to_end(
         ):
             raise AssertionError(f"Unexpected persisted session record: {saved_record!r}")
 
-        # Simulate a dead host PID in `runtime/workflow.json` and verify `fore-rsi stop` reconciles it.
+        # Simulate a dead host PID in `runtime/workflow.json` and verify `forersi stop` reconciles it.
         write_private_text(
             record_file,
             json.dumps({**saved_record, "state": "running", "pid": 99999999, "process_created_at": 1.0}) + "\n",
@@ -368,14 +368,14 @@ async def verify_end_to_end(
         )
         reconciled = json.loads(record_file.read_text(encoding="utf-8"))
         if stop_proc.returncode != 0 or reconciled.get("state") != WorkflowState.STOPPED:
-            raise AssertionError(f"`fore-rsi stop` failed to reconcile interrupted host: {stop_proc.stderr}")
+            raise AssertionError(f"`forersi stop` failed to reconcile interrupted host: {stop_proc.stderr}")
 
         cached_repo = cache_dir.resolve() / "repos" / "demo-engine"
         delete_proc = await asyncio.to_thread(
             run_cli, ["delete", "--session", session_name, "--output-dir", str(output_dir)]
         )
         if delete_proc.returncode != 0 or session_dir.exists() or session_name in read_session_bindings():
-            raise AssertionError(f"`fore-rsi delete` left residual session state: {delete_proc.stderr}")
+            raise AssertionError(f"`forersi delete` left residual session state: {delete_proc.stderr}")
         descendant_sub_id = "00000000-0000-0000-0000-000000000099"
         agy_cleanup_store = Path.home() / ".gemini" / "antigravity-cli"
         if (
@@ -383,9 +383,9 @@ async def verify_end_to_end(
             or (agy_cleanup_store / "conversations" / f"{descendant_sub_id}.db").exists()
             or (agy_cleanup_store / "brain" / descendant_sub_id).exists()
         ):
-            raise AssertionError("`fore-rsi delete` did not clean up descendant `agy` subagent storage.")
+            raise AssertionError("`forersi delete` did not clean up descendant `agy` subagent storage.")
         if not cached_repo.is_dir():
-            raise AssertionError("`fore-rsi delete` must preserve reusable assets in `--cache-dir`.")
+            raise AssertionError("`forersi delete` must preserve reusable assets in `--cache-dir`.")
         wt_list = (
             await asyncio.to_thread(
                 subprocess.run,
@@ -396,10 +396,10 @@ async def verify_end_to_end(
             )
         ).stdout
         if str(session_dir) in wt_list:
-            raise AssertionError(f"`fore-rsi delete` did not prune cached repo worktrees:\n{wt_list}")
+            raise AssertionError(f"`forersi delete` did not prune cached repo worktrees:\n{wt_list}")
 
         # Verify orphaned `WorkflowRunner` hosts self-stop without resurrecting deleted directories.
-        from fore_rsi.workflow_runtimes.task import Task
+        from forersi.workflow_runtimes.task import Task
 
         abandon_entered = asyncio.Event()
 
@@ -443,7 +443,7 @@ async def verify_end_to_end(
                 "Expected orphaned `WorkflowRunner` to exit without recreating its deleted session directory."
             )
 
-        # Verify detached `fore-rsi-terminal` servers self-exit without recreating `session.json`
+        # Verify detached `forersi-terminal` servers self-exit without recreating `session.json`
         # if their session socket (or socket directory on Unix) is unlinked externally.
         orphan_term_name = "orphan-sock-check"
         await run_terminal(["server", "start"], orphan_term_name, capture_output=True)
@@ -456,17 +456,17 @@ async def verify_end_to_end(
         else:
             shutil.rmtree(orphan_state_dir)
         deadline = time.monotonic() + 5.0
-        while find_sandbox_processes(os.environ.get(SANDBOX_ID_ENV, ""), needle="fore-rsi-terminal"):
+        while find_sandbox_processes(os.environ.get(SANDBOX_ID_ENV, ""), needle="forersi-terminal"):
             if time.monotonic() >= deadline:
                 raise AssertionError(
-                    "Detached `fore-rsi-terminal server` did not self-exit after its socket was removed."
+                    "Detached `forersi-terminal server` did not self-exit after its socket was removed."
                 )
             await asyncio.sleep(0.15)
         if (orphan_state_dir / "session.json").exists() or (
             os.name != "nt" and orphan_state_dir.exists()
         ):
             raise AssertionError(
-                "Unlinked `fore-rsi-terminal` server recreated its deleted session state on shutdown."
+                "Unlinked `forersi-terminal` server recreated its deleted session state on shutdown."
             )
         shutil.rmtree(orphan_state_dir, ignore_errors=True)
     finally:
@@ -486,20 +486,20 @@ async def verify_dormant_pane_and_persistent_ipc(
     tmp_root: Path,
 ) -> None:
     """Verify persistent socket RPCs and zero-PTY `dormant -> live -> dormant` pane transitions."""
-    from fore_rsi.utils.terminal import (
+    from forersi.utils.terminal import (
         call_terminal_rpc,
         ensure_terminal_pane,
         run_terminal,
     )
 
-    dormant_key = "fore-rsi.agent/workgroup-9/explorer-9"
+    dormant_key = "forersi.agent/workgroup-9/explorer-9"
     dormant_pane = await ensure_terminal_pane(
         session_name,
         key=dormant_key,
         working_directory=tmp_root,
         workspace_id=workspace_id,
         label="workgroup-9/explorer-9",
-        tokens={"fore_rsi_group": "workgroup-9", "fore_rsi_state": "sleeping"},
+        tokens={"forersi_group": "workgroup-9", "forersi_state": "sleeping"},
         dormant=True,
         dormant_text="\x1b[1;36mworkgroup-9/explorer-9\x1b[0m\n\nSaved turn summary\n",
     )
@@ -520,7 +520,7 @@ async def verify_dormant_pane_and_persistent_ipc(
         workspace_id=workspace_id,
         label="workgroup-9/explorer-9",
         command=[sys.executable, "-c", "import time; print('LIVE_OK', flush=True); time.sleep(30)"],
-        tokens={"fore_rsi_group": "workgroup-9", "fore_rsi_state": "running"},
+        tokens={"forersi_group": "workgroup-9", "forersi_state": "running"},
         dormant=False,
     )
     if (
@@ -538,7 +538,7 @@ async def verify_dormant_pane_and_persistent_ipc(
         working_directory=tmp_root,
         workspace_id=workspace_id,
         label="workgroup-9/explorer-9",
-        tokens={"fore_rsi_group": "workgroup-9", "fore_rsi_state": "sleeping"},
+        tokens={"forersi_group": "workgroup-9", "forersi_state": "sleeping"},
         dormant=True,
         dormant_text="\x1b[1;36mworkgroup-9/explorer-9\x1b[0m\n\nUpdated dormant summary\n",
     )
@@ -559,13 +559,13 @@ async def verify_dormant_pane_and_persistent_ipc(
 
     # Verify turn-permit retention across active turns, in-place `suspend_if_idle`, viewer-detach
     # eviction, and monotonic usage + storage cleanup across `reset_conversation()`.
-    from fore_rsi.agent_runtimes.claude_code.runtime import ClaudeCodeAgentRuntime
-    from fore_rsi.agent_runtimes.pane_activation import get_pane_activation_manager
-    from fore_rsi.agent_runtimes.pi.runtime import PiAgentRuntime
-    from fore_rsi.agent_runtimes.tool_mcp import ToolMcpHost
-    from fore_rsi.agent_runtimes.usage import collect_session_usage
-    from fore_rsi.config import AgentConfig
-    from fore_rsi.utils.terminal import terminal_command
+    from forersi.agent_runtimes.claude_code.runtime import ClaudeCodeAgentRuntime
+    from forersi.agent_runtimes.pane_activation import get_pane_activation_manager
+    from forersi.agent_runtimes.pi.runtime import PiAgentRuntime
+    from forersi.agent_runtimes.tool_mcp import ToolMcpHost
+    from forersi.agent_runtimes.usage import collect_session_usage
+    from forersi.config import AgentConfig
+    from forersi.utils.terminal import terminal_command
 
     rt_session_dir = tmp_root / session_name
     mcp_host = ToolMcpHost()
@@ -598,7 +598,7 @@ async def verify_dormant_pane_and_persistent_ipc(
                 workspace_id=workspace_id,
                 label="workgroup-8/explorer-8",
                 command=[sys.executable, "-c", "import time; time.sleep(30)"],
-                tokens={"fore_rsi_group": "workgroup-8", "fore_rsi_state": "running"},
+                tokens={"forersi_group": "workgroup-8", "forersi_state": "running"},
                 dormant=False,
             )
             pi_rt.dormant = False
@@ -610,10 +610,10 @@ async def verify_dormant_pane_and_persistent_ipc(
             if os.name != "nt":
                 import select
 
-                from fore_rsi.ui.tui.tui_runner import sanitized_terminal_env
+                from forersi.ui.tui.tui_runner import sanitized_terminal_env
 
                 master_fd, client_proc = spawn_unix_pty(
-                    terminal_command(["client", "--fore-rsi"], session_name),
+                    terminal_command(["client", "--forersi"], session_name),
                     env={**sanitized_terminal_env(), "TERM": "xterm-256color"},
                     dimensions=(30, 100),
                 )
@@ -659,7 +659,7 @@ async def verify_dormant_pane_and_persistent_ipc(
 
             # Verify `reset_conversation()` preserves monotonic usage, resets active prompt tokens,
             # and cleans archived Claude symlinks.
-            from fore_rsi.agent_runtimes.usage import latest_member_prompt_tokens
+            from forersi.agent_runtimes.usage import latest_member_prompt_tokens
 
             pi_rt.record_file.write_text(
                 json.dumps({"type": "session", "id": "pi-old-id"}) + "\n"
@@ -789,13 +789,13 @@ async def verify_dormant_pane_and_persistent_ipc(
                 "    raise SystemExit(0)\n"
                 "if '--mode' not in args or args[args.index('--mode') + 1] != 'rpc':\n"
                 "    raise SystemExit(2)\n"
-                "tok = Path(args[args.index('--fore-rsi-ipc-token-file') + 1]).read_text(encoding='utf-8').strip()\n"
+                "tok = Path(args[args.index('--forersi-ipc-token-file') + 1]).read_text(encoding='utf-8').strip()\n"
                 "rec = Path(args[args.index('--session') + 1]).resolve()\n"
                 "rec.parent.mkdir(parents=True, exist_ok=True)\n"
                 "if not rec.is_file():\n"
                 "    rec.write_text(json.dumps({'type': 'session', 'id': 'pi-hl-sid'}) + '\\n', encoding='utf-8')\n"
-                "sock = args[args.index('--fore-rsi-ipc-socket') + 1] if '--fore-rsi-ipc-socket' in args else None\n"
-                "port = int(args[args.index('--fore-rsi-ipc-port') + 1]) if '--fore-rsi-ipc-port' in args else None\n"
+                "sock = args[args.index('--forersi-ipc-socket') + 1] if '--forersi-ipc-socket' in args else None\n"
+                "port = int(args[args.index('--forersi-ipc-port') + 1]) if '--forersi-ipc-port' in args else None\n"
                 "seq = 0\n"
                 "async def handle(reader, writer):\n"
                 "    global seq\n"
@@ -865,7 +865,7 @@ async def verify_dormant_pane_and_persistent_ipc(
                 "    lf.write(json.dumps({'conv_arg': conv_arg, 'prompt': prompt}) + '\\n')\n"
                 "add_dirs = [args[i + 1] for i, a in enumerate(args[:-1]) if a == '--add-dir']\n"
                 "ws_dir = Path(add_dirs[-1])\n"
-                "hooks = json.loads((ws_dir / '.agents' / 'hooks.json').read_text(encoding='utf-8'))['fore-rsi']\n"
+                "hooks = json.loads((ws_dir / '.agents' / 'hooks.json').read_text(encoding='utf-8'))['forersi']\n"
                 "hook_cmd = hooks['PreInvocation'][0]['command']\n"
                 "shell_argv = ['cmd', '/c', hook_cmd] if os.name == 'nt' else ['sh', '-c', hook_cmd]\n"
                 "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreInvocation', 'conversationId': cid}), text=True, capture_output=True, check=True)\n"
@@ -904,11 +904,11 @@ async def verify_dormant_pane_and_persistent_ipc(
                 agy_hl_exe.write_text(f"#!{sys.executable}\n" + agy_hl_py.read_text(encoding="utf-8"), encoding="utf-8")
                 agy_hl_exe.chmod(0o755)
 
-            from fore_rsi.agent_runtimes.antigravity.runtime import (
+            from forersi.agent_runtimes.antigravity.runtime import (
                 AntigravityAgentRuntime,
             )
 
-            prev_claude_env = os.environ.get("FORE_RSI_CLAUDE_EXECUTABLE")
+            prev_claude_env = os.environ.get("FORERSI_CLAUDE_EXECUTABLE")
             prev_path_env = os.environ.get("PATH", "")
             orig_pty_sem = manager.turn_process_semaphore
             # Tighten PTY semaphore to 2 permits to prove 36 concurrent headless turns never touch PTY permits.
@@ -929,7 +929,7 @@ async def verify_dormant_pane_and_persistent_ipc(
                 tool_mcp_host=mcp_host,
             )
             try:
-                os.environ["FORE_RSI_CLAUDE_EXECUTABLE"] = str(claude_hl_exe)
+                os.environ["FORERSI_CLAUDE_EXECUTABLE"] = str(claude_hl_exe)
                 os.environ["PATH"] = f"{headless_bin}{os.pathsep}{prev_path_env}"
 
                 await hl_agy_rt.start(workspace_id, initial_state="sleeping", is_entry=False, system_prompt="AgyHL")
@@ -1004,9 +1004,9 @@ async def verify_dormant_pane_and_persistent_ipc(
             finally:
                 manager.turn_process_semaphore = orig_pty_sem
                 if prev_claude_env is None:
-                    os.environ.pop("FORE_RSI_CLAUDE_EXECUTABLE", None)
+                    os.environ.pop("FORERSI_CLAUDE_EXECUTABLE", None)
                 else:
-                    os.environ["FORE_RSI_CLAUDE_EXECUTABLE"] = prev_claude_env
+                    os.environ["FORERSI_CLAUDE_EXECUTABLE"] = prev_claude_env
                 os.environ["PATH"] = prev_path_env
                 await hl_agy_rt.close(fast=True)
                 await hl_pi_rt.close(fast=True)
@@ -1033,11 +1033,11 @@ async def verify_dormant_pane_and_persistent_ipc(
 
 def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     """Verify CLI version/validation, runtime entry points, and quota vs burst/network classification."""
-    import fore_rsi
-    from fore_rsi.agent_runtimes import AGENT_ENTRY_POINTS, get_agent_runtime_class
-    from fore_rsi.agent_runtimes.antigravity.runtime import resolve_agy_model_args
-    from fore_rsi.rsi_workflows import load_workflow_class
-    from fore_rsi.workflow_runtimes.base_agent import (
+    import forersi
+    from forersi.agent_runtimes import AGENT_ENTRY_POINTS, get_agent_runtime_class
+    from forersi.agent_runtimes.antigravity.runtime import resolve_agy_model_args
+    from forersi.rsi_workflows import load_workflow_class
+    from forersi.workflow_runtimes.base_agent import (
         AgentNonRetryableTurnError,
         AgentQuotaExhaustedError,
         AgentTransientTurnError,
@@ -1048,11 +1048,27 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         first_recoverable_fault,
     )
 
-    dist_version = distribution("fore-rsi").version
+    dist_version = distribution("forersi").version
     version_proc = run_cli(["--version"])
-    reported_version = version_proc.stdout.strip().removeprefix("fore-rsi ").strip()
+    reported_version = version_proc.stdout.strip().removeprefix("forersi ").strip()
     if version_proc.returncode != 0 or reported_version != dist_version:
-        raise AssertionError(f"`fore-rsi --version` mismatch: {version_proc.stdout!r} vs {dist_version!r}")
+        raise AssertionError(f"`forersi --version` mismatch: {version_proc.stdout!r} vs {dist_version!r}")
+    scripts_dir = Path(sys.executable).parent
+    for cli_name in ("forersi", "frsi"):
+        exe_name = f"{cli_name}.exe" if os.name == "nt" else cli_name
+        cli_path = scripts_dir / exe_name
+        if not cli_path.is_file():
+            raise AssertionError(f"Expected console script {cli_path} in Python environment.")
+        bin_proc = subprocess.run(
+            [str(cli_path), "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        if bin_proc.returncode != 0 or bin_proc.stdout.strip() != f"forersi {dist_version}":
+            raise AssertionError(f"`{cli_name} --version` failed: {bin_proc.stdout!r} / {bin_proc.stderr!r}")
     if expect_version is not None and reported_version != expect_version:
         raise AssertionError(f"Expected version {expect_version!r}, got {reported_version!r}")
     if run_cli(["list", "--task", "nonexistent.md"]).returncode != 2:
@@ -1066,8 +1082,8 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     if run_cli(["run", "--session", "same", "--reference", "same"]).returncode != 2:
         raise AssertionError("Expected exit status 2 when `--reference` points to `--session` itself.")
 
-    from fore_rsi.cli.parser import parse_args
-    from fore_rsi.utils.process import BACKGROUND_PROCESS_FLAGS
+    from forersi.cli.parser import parse_args
+    from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 
     expected_bg_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     if BACKGROUND_PROCESS_FLAGS != expected_bg_flags:
@@ -1086,13 +1102,13 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
             f"{parsed_repeat.workflow.references}, {parsed_comma.workflow.references}"
         )
 
-    if load_workflow_class("default") is not fore_rsi.DefaultWorkflow:
+    if load_workflow_class("default") is not forersi.DefaultWorkflow:
         raise AssertionError("Failed to resolve built-in `DefaultWorkflow`.")
-    if load_workflow_class("inference") is not fore_rsi.InferenceWorkflow:
+    if load_workflow_class("inference") is not forersi.InferenceWorkflow:
         raise AssertionError("Failed to resolve built-in `InferenceWorkflow`.")
-    if load_workflow_class("meta_default") is not fore_rsi.MetaDefaultWorkflow:
+    if load_workflow_class("meta_default") is not forersi.MetaDefaultWorkflow:
         raise AssertionError("Failed to resolve built-in `MetaDefaultWorkflow`.")
-    if load_workflow_class("meta-inference") is not fore_rsi.MetaInferenceWorkflow:
+    if load_workflow_class("meta-inference") is not forersi.MetaInferenceWorkflow:
         raise AssertionError("Failed to resolve `meta-inference` alias to `MetaInferenceWorkflow`.")
     verify_builtin_workflows_and_prompts()
     for harness_name in AGENT_ENTRY_POINTS:
@@ -1158,7 +1174,7 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     if resolve_agy_model_args("gemini-4-neon", "high") != ["--model", "gemini-4-neon-high"]:
         raise AssertionError("Expected `gemini-4-neon` + `high` to resolve to `gemini-4-neon-high`.")
     if os.name != "nt":
-        from fore_rsi.agent_runtimes.antigravity.native_status import stage_agy_script
+        from forersi.agent_runtimes.antigravity.native_status import stage_agy_script
 
         launcher_path = stage_agy_script("agy_launch.py")
         with tempfile.TemporaryDirectory(prefix="frsi-agy-pty-") as launch_tmp:
@@ -1225,12 +1241,12 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
 
 async def verify_agy_post_error_retry_state_machine() -> None:
     """Verify `AntigravityAgentRuntime` preserves `Stop` 404 errors and stays retry-dispatchable."""
-    from fore_rsi.agent_runtimes.antigravity.runtime import (
+    from forersi.agent_runtimes.antigravity.runtime import (
         SETTLED_COMPOSER_STATES,
         AntigravityAgentRuntime,
     )
-    from fore_rsi.agent_runtimes.tool_mcp import ToolMcpHost
-    from fore_rsi.config import AgentConfig
+    from forersi.agent_runtimes.tool_mcp import ToolMcpHost
+    from forersi.config import AgentConfig
 
     with tempfile.TemporaryDirectory(prefix="frsi-agy-err-") as tmp:
         runtime = AntigravityAgentRuntime(
@@ -1383,7 +1399,7 @@ async def verify_agy_post_error_retry_state_machine() -> None:
         # Verify `remove_workflow_storage` cleans `.db`/`.db-wal`/`.pb`, `brain/<uuid>`,
         # `member-*.history-ids`, `checkpoint.json` `retired_records`, `conversation_summaries.db`,
         # and `mcp/frsi_*` while leaving unrelated conversations untouched.
-        from fore_rsi.utils.paths import write_private_text
+        from forersi.utils.paths import write_private_text
 
         member_cid = str(uuid4())
         history_cid = str(uuid4())
@@ -1439,30 +1455,30 @@ async def verify_agy_post_error_retry_state_machine() -> None:
 
 async def verify_submit_and_failure_reporting() -> None:
     """Verify `.md`-draft Explorer/Experimenter submissions, incompatible-session lifecycle, and `stop_reason`."""
-    import fore_rsi
-    from fore_rsi import WorkflowConfig
-    from fore_rsi.config import AgentConfig, Config
-    from fore_rsi.rsi_workflows.default.agents.explorer.agent import ExplorerAgent
-    from fore_rsi.rsi_workflows.default.agents.explorer.tools import (
+    import forersi
+    from forersi import WorkflowConfig
+    from forersi.config import AgentConfig, Config
+    from forersi.rsi_workflows.default.agents.explorer.agent import ExplorerAgent
+    from forersi.rsi_workflows.default.agents.explorer.tools import (
         submit_exploration_item,
         submit_exploration_update,
         submit_next_action,
     )
-    from fore_rsi.rsi_workflows.default.checkpoint import (
+    from forersi.rsi_workflows.default.checkpoint import (
         DefaultWorkflowCheckpoint,
         ExplorationGroupCheckpoint,
     )
-    from fore_rsi.rsi_workflows.default.subflows.exploration_subflow import (
+    from forersi.rsi_workflows.default.subflows.exploration_subflow import (
         ExplorationSubflow,
     )
-    from fore_rsi.utils.paths import write_private_text
-    from fore_rsi.workflow_runtimes.base_agent import ExpectedToolCalls, StepToolCalls
-    from fore_rsi.workflow_runtimes.experiment_report import (
+    from forersi.utils.paths import write_private_text
+    from forersi.workflow_runtimes.base_agent import ExpectedToolCalls, StepToolCalls
+    from forersi.workflow_runtimes.experiment_report import (
         ExperimentMetricResult,
         ExperimentReportSubmission,
         MetricTarget,
     )
-    from fore_rsi.workflow_runtimes.task import (
+    from forersi.workflow_runtimes.task import (
         AgentTeam,
         ExperimentResources,
         Resource,
@@ -1472,7 +1488,7 @@ async def verify_submit_and_failure_reporting() -> None:
 
     with tempfile.TemporaryDirectory(prefix="frsi-submit-") as tmp:
         scratch = Path(tmp).resolve()
-        wf = fore_rsi.DefaultWorkflow(
+        wf = forersi.DefaultWorkflow(
             WorkflowConfig(workflow_name="default"),
             scratch / "session",
             cache_directory=scratch / "cache",
@@ -1542,11 +1558,11 @@ async def verify_submit_and_failure_reporting() -> None:
                 f"Expected `submit_exploration_item` to record workgroup/explorer/spec, got {saved}"
             )
 
-        # Verify incompatible saved sessions surface `incompatible` in `fore-rsi list`, fail fast on
-        # `resume` and `--reference` without booting terminal servers, and clean up via `fore-rsi delete`.
-        from fore_rsi.sessions import bind_session_storage, resume_existing_workflow
-        from fore_rsi.ui.tui.tui_runner import TuiRunner
-        from fore_rsi.workflow_runtimes import WorkflowRunner
+        # Verify incompatible saved sessions surface `incompatible` in `forersi list`, fail fast on
+        # `resume` and `--reference` without booting terminal servers, and clean up via `forersi delete`.
+        from forersi.sessions import bind_session_storage, resume_existing_workflow
+        from forersi.ui.tui.tui_runner import TuiRunner
+        from forersi.workflow_runtimes import WorkflowRunner
 
         incompat_out = scratch / "incompat-outputs"
         incompat_dir = WorkflowRunner.session_directory(incompat_out, "incompat-sess")
@@ -1571,7 +1587,7 @@ async def verify_submit_and_failure_reporting() -> None:
         list_incompat = run_cli(["list", "--output-dir", str(incompat_out)])
         if list_incompat.returncode != 0 or "incompatible" not in list_incompat.stdout:
             raise AssertionError(
-                f"Expected `fore-rsi list` to report `incompatible`, got: {list_incompat.stdout!r}"
+                f"Expected `forersi list` to report `incompatible`, got: {list_incompat.stdout!r}"
             )
         try:
             WorkflowRunner.resolve_reference_sessions(("incompat-sess",), incompat_out)
@@ -1592,7 +1608,7 @@ async def verify_submit_and_failure_reporting() -> None:
         del_incompat = run_cli(["delete", "--session", "incompat-sess", "--output-dir", str(incompat_out)])
         if del_incompat.returncode != 0 or incompat_dir.exists():
             raise AssertionError(
-                f"Expected `fore-rsi delete` to clean up incompatible session: {del_incompat.stderr!r}"
+                f"Expected `forersi delete` to clean up incompatible session: {del_incompat.stderr!r}"
             )
         write_private_text(record_draft_path, "Refined baseline request.")
         write_private_text(spec_draft_path, "Measure c=16 output_throughput.")
@@ -1828,14 +1844,14 @@ async def verify_submit_and_failure_reporting() -> None:
 
         # Verify Watchdog report publication + native nudge delivery (Coordinator wakeup, RUNNING steer
         # fallback to inbox when runtime is detached, and clean skip of retired/unknown targets).
-        from fore_rsi.rsi_workflows.default.agents.coordinator.agent import (
+        from forersi.rsi_workflows.default.agents.coordinator.agent import (
             CoordinatorAgent,
         )
-        from fore_rsi.rsi_workflows.default.agents.watchdog.agent import WatchdogAgent
-        from fore_rsi.rsi_workflows.default.agents.watchdog.tools import (
+        from forersi.rsi_workflows.default.agents.watchdog.agent import WatchdogAgent
+        from forersi.rsi_workflows.default.agents.watchdog.tools import (
             submit_watchdog_report,
         )
-        from fore_rsi.workflow_runtimes.base_agent import AgentState
+        from forersi.workflow_runtimes.base_agent import AgentState
 
         global_wg = wf.workgroups.global_workgroup
         coord_agent = CoordinatorAgent(
@@ -1899,21 +1915,21 @@ async def verify_submit_and_failure_reporting() -> None:
         # Verify legacy revision compatibility, unpriced-model `cost_budget` guard, and `budget` stop/resume.
         from mcp.server.mcpserver.exceptions import ToolError
 
-        from fore_rsi.agent_runtimes.pricing import resolve_model_pricing
-        from fore_rsi.rsi_workflows.default.agents.coordinator.tools import (
+        from forersi.agent_runtimes.pricing import resolve_model_pricing
+        from forersi.rsi_workflows.default.agents.coordinator.tools import (
             find_unpriced_budget_models,
             submit_task,
         )
-        from fore_rsi.rsi_workflows.default.subflows.experiment_subflow import (
+        from forersi.rsi_workflows.default.subflows.experiment_subflow import (
             ExperimentSubflow,
         )
-        from fore_rsi.rsi_workflows.default.subflows.exploration_subflow import (
+        from forersi.rsi_workflows.default.subflows.exploration_subflow import (
             ExplorationSubflow,
             NewExplorationRound,
         )
-        from fore_rsi.workflow_runtimes.agent_scheduler import AgentAllocation
-        from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem
-        from fore_rsi.workflow_runtimes.task import Task, TaskStop, read_task_stop
+        from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+        from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+        from forersi.workflow_runtimes.task import Task, TaskStop, read_task_stop
 
         for shorthand_alias in ("opus", "opusplan", "opus[1m]", "sonnet", "haiku"):
             if resolve_model_pricing(shorthand_alias) is None:
@@ -2034,9 +2050,9 @@ async def verify_submit_and_failure_reporting() -> None:
         if tok_latched is None or tok_latched.cause != "budget" or "520K / 500K tokens" not in tok_latched.reason:
             raise AssertionError(f"Expected `token_budget` to latch `budget` TaskStop, got {tok_latched!r}")
 
-        from fore_rsi.config import AgentConfig
-        from fore_rsi.reporting.task_report import write_task_report
-        from fore_rsi.rsi_workflows.default.agents.experimenter.agent import (
+        from forersi.config import AgentConfig
+        from forersi.reporting.task_report import write_task_report
+        from forersi.rsi_workflows.default.agents.experimenter.agent import (
             ExperimenterAgent,
         )
 
@@ -2163,7 +2179,7 @@ async def verify_submit_and_failure_reporting() -> None:
                 }
             )
         )
-        from fore_rsi.agent_runtimes.usage import SessionUsageSummary, TokenUsage
+        from forersi.agent_runtimes.usage import SessionUsageSummary, TokenUsage
 
         wf.node_usage_loaded = True
         wf.by_node_usage[cand_id] = TokenUsage(
@@ -2211,7 +2227,7 @@ async def verify_submit_and_failure_reporting() -> None:
             )
         from pydantic import ValidationError
 
-        from fore_rsi.workflow_runtimes.exploration_pool import ExplorationSubmission
+        from forersi.workflow_runtimes.exploration_pool import ExplorationSubmission
 
         try:
             ExplorationSubmission(
@@ -2248,7 +2264,7 @@ async def verify_submit_and_failure_reporting() -> None:
                 "tool": "submit_exploration_check",
             },
         )
-        from fore_rsi.rsi_workflows.default.subflows.experiment_leases import (
+        from forersi.rsi_workflows.default.subflows.experiment_leases import (
             watchdog_snapshot,
         )
 
@@ -2342,7 +2358,7 @@ async def verify_submit_and_failure_reporting() -> None:
             or "Running (est." in en_paused_report
         ):
             raise AssertionError(f"Unexpected English paused `report.md` statuses:\n{en_paused_report}")
-        fore_rsi.DefaultWorkflow.finalize_paused_session_stop(wf.session_directory, "Stopped from UI")
+        forersi.DefaultWorkflow.finalize_paused_session_stop(wf.session_directory, "Stopped from UI")
         final_stop = read_task_stop(wf.session_directory)
         if (
             wf.exploration_pool.get(cand_id).status != "retired"
@@ -2356,21 +2372,21 @@ async def verify_submit_and_failure_reporting() -> None:
 
 async def verify_multi_gpu_experimenter_dispatch() -> None:
     """Verify 2 Experimenters saturate 4 GPUs in one batch, avoid 60s PID churn, and coalesce 3-GPU runs."""
-    import fore_rsi
-    from fore_rsi import WorkflowConfig
-    from fore_rsi.config import AgentConfig
-    from fore_rsi.rsi_workflows.default.agents.experimenter.agent import (
+    import forersi
+    from forersi import WorkflowConfig
+    from forersi.config import AgentConfig
+    from forersi.rsi_workflows.default.agents.experimenter.agent import (
         ExperimenterAgent,
     )
-    from fore_rsi.rsi_workflows.default.subflows.experiment_subflow import (
+    from forersi.rsi_workflows.default.subflows.experiment_subflow import (
         ExperimentSubflow,
     )
-    from fore_rsi.rsi_workflows.default.subflows.exploration_subflow import (
+    from forersi.rsi_workflows.default.subflows.exploration_subflow import (
         ExplorationSubflow,
     )
-    from fore_rsi.utils.paths import write_private_text
-    from fore_rsi.workflow_runtimes import ExperimentReport, ExplorationItem
-    from fore_rsi.workflow_runtimes.task import (
+    from forersi.utils.paths import write_private_text
+    from forersi.workflow_runtimes import ExperimentReport, ExplorationItem
+    from forersi.workflow_runtimes.task import (
         AgentAllocation,
         AgentTeam,
         ExperimentResources,
@@ -2420,7 +2436,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
 
     with tempfile.TemporaryDirectory(prefix="frsi-multigpu-") as tmp:
         scratch = Path(tmp).resolve()
-        wf = fore_rsi.DefaultWorkflow(
+        wf = forersi.DefaultWorkflow(
             WorkflowConfig(workflow_name="default"),
             scratch / "session",
             cache_directory=scratch / "cache",
@@ -2481,7 +2497,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             )
             team.queue_exploration_item_for_experiment(cid)
 
-        from fore_rsi.rsi_workflows.default.subflows.experiment_leases import (
+        from forersi.rsi_workflows.default.subflows.experiment_leases import (
             describe_member_runs,
             describe_peer_runs,
             free_units,
@@ -2532,7 +2548,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
 
         # Out-of-band reactive background wakeup (`active_step_calls is None`) must allow both
         # `track_experiment` and `submit_experiment_report`, and skip redundant `check_experiments` polls.
-        from fore_rsi.rsi_workflows.default.agents.experimenter.tools import (
+        from forersi.rsi_workflows.default.agents.experimenter.tools import (
             confirm_experiment_cleanup,
             submit_experiment_report,
             track_experiment,
@@ -2662,7 +2678,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             critical_synth_id, priority="high", evaluation_mode="full"
         )
 
-        from fore_rsi.rsi_workflows.default.subflows.experiment_tracking import (
+        from forersi.rsi_workflows.default.subflows.experiment_tracking import (
             ACTIVITY_SAMPLE_INTERVAL_SECONDS,
             MIN_OVERRUN_CHECK_SECONDS,
             PROCESS_TREE_STALL_SECONDS,
@@ -2762,7 +2778,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         #    preserved (`< 180k`), whereas `185k` (`>= CONTINUOUS_PIPELINE_RESET_TOKENS`) safely
         #    rotates; once active runs drain to empty, `95k` rotates at the `90k` wave boundary.
         # 3) Multiplexing onto already-leased `gpu0` happens ONLY after `accept_additional=True`.
-        from fore_rsi.agent_runtimes.usage import latest_member_prompt_tokens
+        from forersi.agent_runtimes.usage import latest_member_prompt_tokens
 
         def append_exp1_prompt_tokens(prompt_tokens: int) -> None:
             exp1.agent_runtime.session_directory.mkdir(parents=True, exist_ok=True)
@@ -3071,11 +3087,11 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
 
 def verify_builtin_workflows_and_prompts() -> None:
     """Verify packaged `default` and `inference` workflows, knowledge base, and `StrictUndefined` prompts."""
-    import fore_rsi
-    from fore_rsi import WorkflowConfig
-    from fore_rsi.rsi_workflows import available_workflow_names
-    from fore_rsi.workflow_runtimes import ExplorationItem
-    from fore_rsi.workflow_runtimes.knowledge_base import (
+    import forersi
+    from forersi import WorkflowConfig
+    from forersi.rsi_workflows import available_workflow_names
+    from forersi.workflow_runtimes import ExplorationItem
+    from forersi.workflow_runtimes.knowledge_base import (
         knowledge_template_path,
         validate_knowledge_markdown,
         validate_knowledge_tree,
@@ -3084,7 +3100,7 @@ def verify_builtin_workflows_and_prompts() -> None:
     discovered = available_workflow_names()
     if "default" not in discovered or "inference" not in discovered:
         raise AssertionError(f"Expected built-in `default` and `inference` workflows, got: {discovered}")
-    if not issubclass(fore_rsi.InferenceWorkflow, fore_rsi.DefaultWorkflow):
+    if not issubclass(forersi.InferenceWorkflow, forersi.DefaultWorkflow):
         raise TypeError("`InferenceWorkflow` must subclass `DefaultWorkflow`.")
     for kind in ("knowledge", "meta-knowledge"):
         for lang in ("en", "zh"):
@@ -3094,12 +3110,12 @@ def verify_builtin_workflows_and_prompts() -> None:
 
     with tempfile.TemporaryDirectory(prefix="frsi-prompts-") as tmp:
         scratch = Path(tmp)
-        default_wf = fore_rsi.DefaultWorkflow(
+        default_wf = forersi.DefaultWorkflow(
             WorkflowConfig(workflow_name="default"),
             scratch / "default-session",
             cache_directory=scratch / "cache",
         )
-        inference_wf = fore_rsi.InferenceWorkflow(
+        inference_wf = forersi.InferenceWorkflow(
             WorkflowConfig(workflow_name="inference"),
             scratch / "inference-session",
             cache_directory=scratch / "cache",
@@ -3466,25 +3482,25 @@ def verify_builtin_workflows_and_prompts() -> None:
 
 async def verify_meta_workflow_evolution_and_forensics() -> None:
     """Verify Layer-2 `meta_*` isolation, `<= 3` revisions, hot-mounting, forensics, and standalone reuse."""
-    import fore_rsi
-    from fore_rsi import (
+    import forersi
+    from forersi import (
         AgentAllocation,
         AgentConfig,
         KnowledgeBase,
         WorkflowConfig,
         Workgroup,
     )
-    from fore_rsi.reporting.task_report import write_task_report
-    from fore_rsi.rsi_workflows import load_workflow_class
-    from fore_rsi.rsi_workflows.default.subflows.exploration_subflow import (
+    from forersi.reporting.task_report import write_task_report
+    from forersi.rsi_workflows import load_workflow_class
+    from forersi.rsi_workflows.default.subflows.exploration_subflow import (
         ExplorationSubflow,
     )
-    from fore_rsi.rsi_workflows.meta.agents import (
+    from forersi.rsi_workflows.meta.agents import (
         MetaArchitectAgent,
         MetaCheckerAgent,
         WorkflowEvolutionSubmission,
     )
-    from fore_rsi.workflow_runtimes import (
+    from forersi.workflow_runtimes import (
         ExplorationItem,
         WorkflowRunner,
         build_trajectory_digest,
@@ -3495,7 +3511,7 @@ async def verify_meta_workflow_evolution_and_forensics() -> None:
         scratch = Path(tmp)
         await run_meta_workflow_checks(
             scratch,
-            fore_rsi=fore_rsi,
+            forersi=forersi,
             AgentAllocation=AgentAllocation,
             AgentConfig=AgentConfig,
             KnowledgeBase=KnowledgeBase,
@@ -3517,7 +3533,7 @@ async def verify_meta_workflow_evolution_and_forensics() -> None:
 async def run_meta_workflow_checks(
     scratch: Path,
     *,
-    fore_rsi: Any,
+    forersi: Any,
     AgentAllocation: Any,
     AgentConfig: Any,
     KnowledgeBase: Any,
@@ -3537,12 +3553,12 @@ async def run_meta_workflow_checks(
     """Execute deterministic assertions across `MetaWorkflow`, `MetaWorkflowStore`, and `trajectory_digest`."""
 
     meta_sess = scratch / "meta-session"
-    meta_wf = fore_rsi.MetaDefaultWorkflow(
+    meta_wf = forersi.MetaDefaultWorkflow(
         WorkflowConfig(workflow_name="meta_default"),
         meta_sess,
         cache_directory=scratch / "cache",
     )
-    meta_inf = fore_rsi.MetaInferenceWorkflow(
+    meta_inf = forersi.MetaInferenceWorkflow(
         WorkflowConfig(workflow_name="meta_inference"),
         scratch / "meta-inf-session",
         cache_directory=scratch / "cache",
@@ -3636,11 +3652,11 @@ async def run_meta_workflow_checks(
         raise AssertionError("Expected lifting `explorer_quota_cap` to restore `'unlimited'` quota.")
 
     # Scaffold `<session>/meta_workflow/evolved_default/`, test source-guard & broken template rejection, then evolve v1 -> v2 -> v3.
-    fake_source_root = scratch / "fake_fore_rsi_src"
+    fake_source_root = scratch / "fake_forersi_src"
     fake_source_root.mkdir(parents=True, exist_ok=True)
     guarded_py = fake_source_root / "guarded.py"
     guarded_py.write_text("VALUE = 1\n", encoding="utf-8")
-    meta_wf.fore_rsi_source_root = fake_source_root
+    meta_wf.forersi_source_root = fake_source_root
     meta_wf.refresh_source_guard()
     manifest = meta_wf.meta_store.ensure_scaffold()
     guarded_py.write_text("VALUE = 2\n", encoding="utf-8")
@@ -3775,11 +3791,11 @@ async def run_meta_workflow_checks(
         manifest,
         slug="scheduler-slot-telemetry",
         title="Expose per-slot wait telemetry",
-        target_files=["src/fore_rsi/workflow_runtimes/agent_scheduler.py"],
+        target_files=["src/forersi/workflow_runtimes/agent_scheduler.py"],
         rationale_markdown="Helps diagnose queue contention across heterogeneous allocations.",
         unified_diff=(
-            "--- a/src/fore_rsi/workflow_runtimes/agent_scheduler.py\n"
-            "+++ b/src/fore_rsi/workflow_runtimes/agent_scheduler.py\n"
+            "--- a/src/forersi/workflow_runtimes/agent_scheduler.py\n"
+            "+++ b/src/forersi/workflow_runtimes/agent_scheduler.py\n"
             "@@ -1,3 +1,4 @@\n"
             " # SPDX-License-Identifier: Apache-2.0\n"
             "+# Proposed telemetry hook\n"
@@ -3919,7 +3935,7 @@ async def run_meta_workflow_checks(
         raise AssertionError(f"Unexpected `inspect_session_trajectories` output: {transcript_res}")
 
     # Verify read-only `--reference` session digest and `validate_saved_session` manifest check.
-    from fore_rsi.workflow_runtimes.base_workflow import ReferenceSession
+    from forersi.workflow_runtimes.base_workflow import ReferenceSession
 
     ref_digest = build_trajectory_digest(
         scratch / "standalone-evolved-session",
@@ -3929,13 +3945,13 @@ async def run_meta_workflow_checks(
     if not isinstance(ref_list, list) or len(ref_list) != 1 or ref_list[0].get("total_items") != 1:
         raise AssertionError(f"Unexpected `--reference` digest summary: {ref_list}")
 
-    fore_rsi.MetaDefaultWorkflow.validate_saved_session(meta_sess)
+    forersi.MetaDefaultWorkflow.validate_saved_session(meta_sess)
     corrupt_sess = scratch / "corrupt-meta-session"
     corrupt_manifest = corrupt_sess / "meta_workflow" / "manifest.json"
     corrupt_manifest.parent.mkdir(parents=True, exist_ok=True)
     corrupt_manifest.write_text("{broken json", encoding="utf-8")
     try:
-        fore_rsi.MetaDefaultWorkflow.validate_saved_session(corrupt_sess)
+        forersi.MetaDefaultWorkflow.validate_saved_session(corrupt_sess)
     except ValueError:
         pass
     else:
@@ -3947,7 +3963,7 @@ async def run_meta_workflow_checks(
         snap_wf = meta_wf.meta_store.revision_snapshot_directory(rev_idx) / "workflow.py"
         if not snap_wf.is_file():
             raise AssertionError(f"Missing archived revision snapshot: {snap_wf}")
-    from fore_rsi.workflow_runtimes.meta_workflow_store import (
+    from forersi.workflow_runtimes.meta_workflow_store import (
         resolve_workflow_path_spec,
     )
 
@@ -3973,15 +3989,15 @@ async def run_meta_workflow_checks(
         if loaded_dir_cls.__name__ != "EvolvedDefaultWorkflow":
             raise AssertionError(f"Expected {target_spec!r} to load `EvolvedDefaultWorkflow`, got {loaded_dir_cls}")
 
-    from fore_rsi.rsi_workflows.default.checkpoint import (
+    from forersi.rsi_workflows.default.checkpoint import (
         DefaultWorkflowCheckpoint,
         load_checkpoint,
         save_checkpoint,
     )
-    from fore_rsi.rsi_workflows.default.subflows.experiment_subflow import (
+    from forersi.rsi_workflows.default.subflows.experiment_subflow import (
         ExperimentSubflow,
     )
-    from fore_rsi.workflow_runtimes.task import TaskSubmission
+    from forersi.workflow_runtimes.task import TaskSubmission
 
     meta_inf.exploration = ExplorationSubflow(meta_inf, "")
     meta_inf.experiments = ExperimentSubflow(meta_inf, "")
@@ -4082,15 +4098,15 @@ async def run_meta_workflow_checks(
     from rich.console import Console
     from textual.widgets import Static, Tab
 
-    from fore_rsi.ui.tui.work_progress.agent_team_graph import (
+    from forersi.ui.tui.work_progress.agent_team_graph import (
         AgentMemberSnapshot,
         AgentTeamSnapshot,
         build_agent_team_snapshot,
     )
-    from fore_rsi.ui.tui.work_progress.app import WorkProgressApp
-    from fore_rsi.ui.tui.work_progress.exploration_graph import MetaWorkflowNode
-    from fore_rsi.ui.tui.work_progress.overview_tab import active_prenode_activities
-    from fore_rsi.ui.tui.work_progress.workflow_tab import render_workflow_view
+    from forersi.ui.tui.work_progress.app import WorkProgressApp
+    from forersi.ui.tui.work_progress.exploration_graph import MetaWorkflowNode
+    from forersi.ui.tui.work_progress.overview_tab import active_prenode_activities
+    from forersi.ui.tui.work_progress.workflow_tab import render_workflow_view
 
     ckpt_team = build_agent_team_snapshot(None, restored_ckpt.model_dump())
     if {m.agent for m in ckpt_team.members if m.workgroup == "meta"} != {
@@ -4219,21 +4235,21 @@ async def run_meta_workflow_checks(
 
 async def verify_scalable_pool_usage_and_reporting() -> None:
     """Verify SQLite WAL + RAM cache coherence, multi-transcript usage, chart caching, and frontier briefs."""
-    from fore_rsi.agent_runtimes.usage import (
+    from forersi.agent_runtimes.usage import (
         MEMBER_USAGE_CACHE,
         collect_session_usage,
         collect_single_member_usage,
         encode_member_stem,
     )
-    from fore_rsi.reporting import comparison_baseline, group_measurements
-    from fore_rsi.reporting.frontier_brief import write_frontier_brief
-    from fore_rsi.reporting.progress_charts import (
+    from forersi.reporting import comparison_baseline, group_measurements
+    from forersi.reporting.frontier_brief import write_frontier_brief
+    from forersi.reporting.progress_charts import (
         CHART_PNG_CACHE,
         render_progress_charts,
     )
-    from fore_rsi.reporting.task_report import write_task_report
-    from fore_rsi.utils.paths import write_private_text
-    from fore_rsi.workflow_runtimes import (
+    from forersi.reporting.task_report import write_task_report
+    from forersi.utils.paths import write_private_text
+    from forersi.workflow_runtimes import (
         ExperimentMetricResult,
         ExplorationItem,
         ExplorationPool,
@@ -4630,7 +4646,7 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
         ):
             raise AssertionError("Expected identical cached chart PNGs on repeated render.")
 
-        from fore_rsi.reporting.progress_charts import (
+        from forersi.reporting.progress_charts import (
             ChartSessionMeta,
             build_chart_scale,
             select_milestone_chain,
@@ -4856,7 +4872,7 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
         )
         # Verify Codex `reset_conversation` history rotation + O(1) member-scoped Antigravity turn accounting.
         codex_dir = harnesses / "codex"
-        from fore_rsi.agent_runtimes.codex.threads import (
+        from forersi.agent_runtimes.codex.threads import (
             CodexThread,
             archive_member_thread,
             member_record_files,
@@ -5086,26 +5102,26 @@ def build_e2e_workflow_class() -> type:
     from mcp.client.stdio import stdio_client
     from mcp.server.mcpserver.exceptions import ToolError
 
-    from fore_rsi import (
+    from forersi import (
         AgentAllocation,
         BaseAgent,
         BaseWorkflow,
         WorkflowState,
         register_agent_tool,
     )
-    from fore_rsi.agent_runtimes import (
+    from forersi.agent_runtimes import (
         find_saved_member_harnesses,
         get_agent_runtime_class,
     )
-    from fore_rsi.reporting.task_report import write_task_report
-    from fore_rsi.rsi_workflows.default.agents.coordinator.tools import (
+    from forersi.reporting.task_report import write_task_report
+    from forersi.rsi_workflows.default.agents.coordinator.tools import (
         resume_workflow,
         stop_workflow,
     )
-    from fore_rsi.rsi_workflows.default.checkpoint import load_checkpoint
-    from fore_rsi.utils.paths import write_private_text
-    from fore_rsi.utils.terminal import terminal_executable
-    from fore_rsi.workflow_runtimes import (
+    from forersi.rsi_workflows.default.checkpoint import load_checkpoint
+    from forersi.utils.paths import write_private_text
+    from forersi.utils.terminal import terminal_executable
+    from forersi.workflow_runtimes import (
         ExperimentMetricResult,
         ExperimentReport,
         ExplorationItem,
@@ -5116,8 +5132,8 @@ def build_e2e_workflow_class() -> type:
         record_knowledge_entry,
         validate_knowledge_tree,
     )
-    from fore_rsi.workflow_runtimes.experiment_report import ParentMetricValue
-    from fore_rsi.workflow_runtimes.task import (
+    from forersi.workflow_runtimes.experiment_report import ParentMetricValue
+    from forersi.workflow_runtimes.task import (
         AgentTeam,
         ExperimentResources,
         Resource,
@@ -5243,8 +5259,8 @@ def build_e2e_workflow_class() -> type:
 
             # Verify automatic model quota failover across active pools, `quota=0` standby fallbacks,
             # and single-model exhaustion when no healthy fallback remains.
-            from fore_rsi.config import AgentConfig
-            from fore_rsi.workflow_runtimes import Workgroup as SchedulerWorkgroup
+            from forersi.config import AgentConfig
+            from forersi.workflow_runtimes import Workgroup as SchedulerWorkgroup
 
             probe_wg = SchedulerWorkgroup("workgroup-quota-probe")
             exhausted_claude_exp = SampleExplorer(
@@ -5584,9 +5600,9 @@ def build_e2e_workflow_class() -> type:
             )
 
             knowledge_base = KnowledgeBase(self.session_directory)
-            from fore_rsi.agent_runtimes.codex.threads import CodexThread
-            from fore_rsi.workflow_runtimes.base_agent import AgentState, BaseAgent
-            from fore_rsi.workflow_runtimes.workgroup import Workgroup
+            from forersi.agent_runtimes.codex.threads import CodexThread
+            from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+            from forersi.workflow_runtimes.workgroup import Workgroup
 
             class TeamProbeAgent(BaseAgent):
                 role_name = "Explorer"
@@ -6002,7 +6018,7 @@ def build_e2e_workflow_class() -> type:
                     finally:
                         shutil.rmtree(orphan_assets_dir, ignore_errors=True)
 
-                    from fore_rsi.rsi_workflows.default.reference_adoption import (
+                    from forersi.rsi_workflows.default.reference_adoption import (
                         import_reference_knowledge,
                     )
 
@@ -6061,15 +6077,15 @@ def build_e2e_workflow_class() -> type:
                     # loopback HTTP `/turn` `PreToolUse` enforcement, and parent + subagent usage accounting.
                     import httpx2
 
-                    from fore_rsi.agent_runtimes.antigravity.runtime import (
+                    from forersi.agent_runtimes.antigravity.runtime import (
                         AntigravityAgentRuntime,
                     )
-                    from fore_rsi.agent_runtimes.claude_code.runtime import (
+                    from forersi.agent_runtimes.claude_code.runtime import (
                         ClaudeCodeAgentRuntime,
                     )
-                    from fore_rsi.agent_runtimes.codex.app_server import CodexAppServer
-                    from fore_rsi.agent_runtimes.codex.runtime import CodexAgentRuntime
-                    from fore_rsi.agent_runtimes.usage import collect_session_usage
+                    from forersi.agent_runtimes.codex.app_server import CodexAppServer
+                    from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
+                    from forersi.agent_runtimes.usage import collect_session_usage
 
                     agy_live = e2e_agent.agent_runtime
                     claude_live = checker_peer.agent_runtime
@@ -6367,7 +6383,7 @@ def build_e2e_workflow_class() -> type:
                         for cleanup_cid in (agy_uuid, peer_agy_id, sub1_id, sub2_id):
                             shutil.rmtree(agy_store / "brain" / cleanup_cid, ignore_errors=True)
 
-                    # Attach a descendant `agy` subagent to `watchdog-3` (`...0003`) so `fore-rsi delete`
+                    # Attach a descendant `agy` subagent to `watchdog-3` (`...0003`) so `forersi delete`
                     # verifies descendant subagent cleanup end-to-end without affecting token totals.
                     wd_parent_tp = (
                         agy_store
@@ -6413,7 +6429,7 @@ def build_e2e_workflow_class() -> type:
             }
             if catalog_sources.get("stress-c32") != "#0 (reference)":
                 raise AssertionError(f"Expected `#0 (reference)` fallback in catalog, got: {catalog_sources}")
-            from fore_rsi.rsi_workflows.default.workspaces import (
+            from forersi.rsi_workflows.default.workspaces import (
                 archive_retired_workspace,
                 reclaim_retired_workspaces,
             )
@@ -6435,7 +6451,7 @@ def build_e2e_workflow_class() -> type:
                     "-c",
                     "user.name=ForeRSI",
                     "-c",
-                    "user.email=e2e@fore-rsi.local",
+                    "user.email=e2e@forersi.local",
                     "-C",
                     str(cached_repo),
                     "commit",
@@ -6448,7 +6464,7 @@ def build_e2e_workflow_class() -> type:
 
             from pydantic import ValidationError
 
-            from fore_rsi.workflow_runtimes.exploration_pool import (
+            from forersi.workflow_runtimes.exploration_pool import (
                 ExplorationSubmission,
             )
 
@@ -6599,8 +6615,8 @@ def build_e2e_workflow_class() -> type:
 
             # Verify cross-harness streaming token deduplication, built-in Gemini 4 / Qwen
             # official pricing, and `pricing.toml` custom overrides.
-            from fore_rsi.agent_runtimes.usage import resolve_model_pricing
-            from fore_rsi.config import user_pricing_path
+            from forersi.agent_runtimes.usage import resolve_model_pricing
+            from forersi.config import user_pricing_path
 
             write_private_text(
                 user_pricing_path(),
@@ -6799,27 +6815,27 @@ async def verify_checker_pool_and_subagents() -> None:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
-    from fore_rsi.config import AgentConfig, WorkflowConfig
-    from fore_rsi.reporting.frontier_brief import write_frontier_brief
-    from fore_rsi.rsi_workflows.default.agents.checker.agent import CheckerAgent
-    from fore_rsi.rsi_workflows.default.agents.explorer.agent import ExplorerAgent
-    from fore_rsi.rsi_workflows.default.subflows.checker_pool import CheckerPool
-    from fore_rsi.rsi_workflows.default.subflows.exploration_subflow import (
+    from forersi.config import AgentConfig, WorkflowConfig
+    from forersi.reporting.frontier_brief import write_frontier_brief
+    from forersi.rsi_workflows.default.agents.checker.agent import CheckerAgent
+    from forersi.rsi_workflows.default.agents.explorer.agent import ExplorerAgent
+    from forersi.rsi_workflows.default.subflows.checker_pool import CheckerPool
+    from forersi.rsi_workflows.default.subflows.exploration_subflow import (
         ExplorationSubflow,
     )
-    from fore_rsi.rsi_workflows.default.workflow import DefaultWorkflow
-    from fore_rsi.ui.tui.work_progress.agent_team_graph import (
+    from forersi.rsi_workflows.default.workflow import DefaultWorkflow
+    from forersi.ui.tui.work_progress.agent_team_graph import (
         AgentTeamGraph,
         build_agent_team_snapshot,
     )
-    from fore_rsi.ui.tui.work_progress.app import WorkProgressApp
-    from fore_rsi.utils.paths import write_private_text
-    from fore_rsi.workflow_runtimes.agent_scheduler import (
+    from forersi.ui.tui.work_progress.app import WorkProgressApp
+    from forersi.utils.paths import write_private_text
+    from forersi.workflow_runtimes.agent_scheduler import (
         AgentAllocation,
         infer_model_family,
     )
-    from fore_rsi.workflow_runtimes.exploration_pool import ExplorationItem
-    from fore_rsi.workflow_runtimes.task import (
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+    from forersi.workflow_runtimes.task import (
         AgentTeam,
         ExperimentResources,
         Resource,
@@ -6838,7 +6854,7 @@ async def verify_checker_pool_and_subagents() -> None:
     ):
         raise AssertionError("Unexpected `infer_model_family` classification.")
 
-    with tempfile.TemporaryDirectory(prefix="fore-rsi-pool-sub-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="forersi-pool-sub-") as tmp:
         root = Path(tmp).resolve()
         sess = root / "pool-session"
         cache = root / "cache"
@@ -6930,7 +6946,7 @@ async def verify_checker_pool_and_subagents() -> None:
             "if resolved_model != 'gemini-4-hydrogen-low':\n"
             "    raise SystemExit(3)\n"
             "ws_dir = Path(args[args.index('--add-dir') + 1])\n"
-            "hooks = json.loads((ws_dir / '.agents' / 'hooks.json').read_text(encoding='utf-8'))['fore-rsi-ephemeral']\n"
+            "hooks = json.loads((ws_dir / '.agents' / 'hooks.json').read_text(encoding='utf-8'))['forersi-ephemeral']\n"
             "matcher_tokens = set(hooks['PreToolUse'][0]['matcher'].split('|'))\n"
             "if 'write_file' in matcher_tokens or 'run_command' in matcher_tokens or not {'ask_permission', 'browser_subagent'} <= matcher_tokens:\n"
             "    raise SystemExit(4)\n"
@@ -7224,10 +7240,10 @@ async def verify_checker_pool_and_subagents() -> None:
             #    in `submit_direction_check` and resolving approved vs duplicate-rejected verdicts independently.
             from mcp.server.mcpserver.exceptions import ToolError
 
-            from fore_rsi.rsi_workflows.default.agents.checker.tools import (
+            from forersi.rsi_workflows.default.agents.checker.tools import (
                 submit_direction_check,
             )
-            from fore_rsi.workflow_runtimes.base_agent import StepToolCalls
+            from forersi.workflow_runtimes.base_agent import StepToolCalls
 
             wf.checker_pool.direction_coalesce_window_seconds = 0.25
             sole_checker = wf.checker_pool.members[0]
@@ -7351,12 +7367,12 @@ async def verify_checker_pool_and_subagents() -> None:
             wf.agent_scheduler.create_agent = orig_create  # type: ignore[method-assign]
 
         # Exercise `query_explorations` and `delegate_subagent` end-to-end over loopback HTTP + stdio MCP.
-        import fore_rsi.agent_runtimes.tool_stdio as tool_stdio_mod
+        import forersi.agent_runtimes.tool_stdio as tool_stdio_mod
 
-        prev_claude_exe = os.environ.get("FORE_RSI_CLAUDE_EXECUTABLE")
+        prev_claude_exe = os.environ.get("FORERSI_CLAUDE_EXECUTABLE")
         prev_openai_key = os.environ.get("OPENAI_API_KEY")
         prev_path = os.environ.get("PATH", "")
-        os.environ["FORE_RSI_CLAUDE_EXECUTABLE"] = str(shim_exe)
+        os.environ["FORERSI_CLAUDE_EXECUTABLE"] = str(shim_exe)
         os.environ["OPENAI_API_KEY"] = "sk-e2e-offline"
         os.environ["PATH"] = f"{bin_dir}{os.pathsep}{prev_path}" if prev_path else str(bin_dir)
         claude_ex.current_exploration_item_id = id1
@@ -7603,9 +7619,9 @@ async def verify_checker_pool_and_subagents() -> None:
             else:
                 os.environ["OPENAI_API_KEY"] = prev_openai_key
             if prev_claude_exe is None:
-                os.environ.pop("FORE_RSI_CLAUDE_EXECUTABLE", None)
+                os.environ.pop("FORERSI_CLAUDE_EXECUTABLE", None)
             else:
-                os.environ["FORE_RSI_CLAUDE_EXECUTABLE"] = prev_claude_exe
+                os.environ["FORERSI_CLAUDE_EXECUTABLE"] = prev_claude_exe
 
         usage = wf.collect_usage()
         if (
@@ -7721,10 +7737,10 @@ async def verify_checker_pool_and_subagents() -> None:
         # Verify 20-way concurrent locked Git worktree + dirty-overlay provisioning (including
         # intra-repo symlinks), CoW directory cloning, automatic candidate checkout provisioning,
         # and risk-tiered fast-probe gating on the existing `wf` session.
-        from fore_rsi.rsi_workflows.default.subflows.experiment_subflow import (
+        from forersi.rsi_workflows.default.subflows.experiment_subflow import (
             ExperimentSubflow,
         )
-        from fore_rsi.workflow_runtimes.workspace_provisioning import (
+        from forersi.workflow_runtimes.workspace_provisioning import (
             provision_workspace_checkout,
             remove_provisioned_workspace,
         )
@@ -7842,7 +7858,7 @@ async def verify_checker_pool_and_subagents() -> None:
             claude_ex.submitted_evaluation_mode = "screen"
             return True
 
-        from fore_rsi.rsi_workflows.default.subflows.exploration_subflow import (
+        from forersi.rsi_workflows.default.subflows.exploration_subflow import (
             NewExplorationRound,
         )
 
@@ -7930,22 +7946,22 @@ async def verify_checker_pool_and_subagents() -> None:
         # Exercise `ExplorationSubflow.run()` + `ExperimentSubflow.run()` end-to-end across
         # `#0` setup, parallel `WorkgroupSlot` coroutines, `advance_experiment` in-node stage
         # promotion, unified `conclude_item`, and `NoViableDirectionFound` completion.
-        from fore_rsi.rsi_workflows.default.agents.experimenter import ExperimenterAgent
-        from fore_rsi.rsi_workflows.default.agents.experimenter.tools import (
+        from forersi.rsi_workflows.default.agents.experimenter import ExperimenterAgent
+        from forersi.rsi_workflows.default.agents.experimenter.tools import (
             submit_experiment_report,
         )
-        from fore_rsi.rsi_workflows.default.agents.explorer.tools import (
+        from forersi.rsi_workflows.default.agents.explorer.tools import (
             ConclusionDecision,
             report_no_viable_direction,
             submit_exploration_item,
             submit_exploration_update,
             submit_next_action,
         )
-        from fore_rsi.workflow_runtimes.base_agent import (
+        from forersi.workflow_runtimes.base_agent import (
             ExpectedToolCalls,
             StepToolCalls,
         )
-        from fore_rsi.workflow_runtimes.experiment_report import (
+        from forersi.workflow_runtimes.experiment_report import (
             ExperimentMetricResult,
             ExperimentReportSubmission,
             MetricTarget,
@@ -8342,10 +8358,10 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
     """Verify `report.md`, PNG progress charts, and headless `WorkProgressApp` operator-stop rendering."""
     from textual.widgets import Button, Static, Tabs
 
-    from fore_rsi.ui.tui.work_progress.agent_team_graph import AgentTeamGraph
-    from fore_rsi.ui.tui.work_progress.app import WorkProgressApp
-    from fore_rsi.ui.tui.work_progress.exploration_graph import ExplorationGraph
-    from fore_rsi.utils.paths import write_private_text
+    from forersi.ui.tui.work_progress.agent_team_graph import AgentTeamGraph
+    from forersi.ui.tui.work_progress.app import WorkProgressApp
+    from forersi.ui.tui.work_progress.exploration_graph import ExplorationGraph
+    from forersi.utils.paths import write_private_text
 
     top_level_names = {entry.name for entry in session_dir.iterdir()}
     expected_top_level = {
@@ -8485,14 +8501,14 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         ):
             raise AssertionError("Expected a compact lineage graph with links at the lower zoom limit.")
 
-        from fore_rsi.agent_runtimes.codex.app_server import CodexAppServer
+        from forersi.agent_runtimes.codex.app_server import CodexAppServer
 
         codex_srv = CodexAppServer()
         codex_srv.thread_id = "th-1"
         codex_srv.pending_inputs["c-1"] = "turn-wf"
         mcp_req = {
             "threadId": "th-1",
-            "serverName": "fore_rsi",
+            "serverName": "forersi",
             "_meta": {"codex_approval_kind": "mcp_tool_call"},
         }
         if (
@@ -8529,12 +8545,12 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
 
         from rich.console import Console
 
-        from fore_rsi.ui.tui.work_progress.cost_tab import render_cost_view
-        from fore_rsi.ui.tui.work_progress.node_tabs import (
+        from forersi.ui.tui.work_progress.cost_tab import render_cost_view
+        from forersi.ui.tui.work_progress.node_tabs import (
             render_experiments_view,
             render_proposal_view,
         )
-        from fore_rsi.ui.tui.work_progress.overview_tab import (
+        from forersi.ui.tui.work_progress.overview_tab import (
             active_prenode_activities,
             format_overview_metric_cell,
             render_overview_view,
@@ -8605,7 +8621,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "workgroup-2/explorer-2" not in cost_text
         ):
             raise AssertionError(f"Expected `Cost & usage` KPI, budgets, share bars, and members in TUI, got:\n{cost_text}")
-        from fore_rsi.workflow_runtimes.task import TaskStop
+        from forersi.workflow_runtimes.task import TaskStop
 
         saved_stop = app.task_stop
         app.task_stop = TaskStop("budget", "Task cost budget exhausted ($10.10 / $10.00).", 1)
@@ -8726,7 +8742,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             write_private_text(app.agent_states_path, prior_states_text)
         await app.refresh_items()
         await pilot.pause()
-        from fore_rsi.ui.tui.work_progress.agent_team_graph import (
+        from forersi.ui.tui.work_progress.agent_team_graph import (
             AgentMemberSnapshot,
             AgentTeamSnapshot,
         )
@@ -8819,7 +8835,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 "Expected only sidebar resume enabled after operator TaskStop."
             )
 
-        from fore_rsi.workflow_runtimes.run_state import WorkflowState
+        from forersi.workflow_runtimes.run_state import WorkflowState
 
         saved_stop2, saved_state2 = app.task_stop, app.workflow_state
         try:
@@ -8995,9 +9011,9 @@ def close_unix_pty(master_fd: int, proc: subprocess.Popen[bytes]) -> None:
 
 
 def run_cli(arguments: list[str]) -> subprocess.CompletedProcess[str]:
-    """Invoke `python -P -m fore_rsi <arguments>` in the active environment."""
+    """Invoke `python -P -m forersi <arguments>` in the active environment."""
     return subprocess.run(
-        [sys.executable, "-P", "-m", "fore_rsi", *arguments],
+        [sys.executable, "-P", "-m", "forersi", *arguments],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,

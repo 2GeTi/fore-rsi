@@ -11,7 +11,7 @@ ForeRSI 的自动化测试、持续集成（CI）与持续交付（CD）坚持�
 
 ## 核心原则
 
-- 只做端到端与关键跨进程边界：将发行包安装、`fore-rsi-terminal` 工作区启停、本地回环 MCP（`ToolMcpHost` + `tool_stdio.py`）、`ExplorationPool` SQLite/Markdown 持久化、`report.md` 报告生成与 `Work progress` 界面渲染收敛为一条完整闭环；不编写针对属性读取、字段透传、命令行参数映射或内部辅助函数的细碎小单测。
+- 只做端到端与关键跨进程边界：将发行包安装、`forersi-terminal` 工作区启停、本地回环 MCP（`ToolMcpHost` + `tool_stdio.py`）、`ExplorationPool` SQLite/Markdown 持久化、`report.md` 报告生成与 `Work progress` 界面渲染收敛为一条完整闭环；不编写针对属性读取、字段透传、命令行参数映射或内部辅助函数的细碎小单测。
 - 真实本地进程、零 Mock、零模型开销：基于真实 SQLite 文件、真实本地套接字、真实终端会话与真实构建产物执行验证，不使用 Mock 对象或 `monkeypatch` 替身，也不在自动化测试与 CI 中调用付费大模型 API。
 - 直接验证打包产物：可编辑安装（`-e .`）直接读取源码树，容易掩盖 `package-data` 或 `MANIFEST.in` 漏配。CI 与 CD 统一先构建 `.whl`（及 `.tar.gz`），再在仓库外的独立隔离环境中安装并验证。
 
@@ -23,12 +23,12 @@ ForeRSI 的自动化测试、持续集成（CI）与持续交付（CD）坚持�
 uv run --no-sync python scripts/verify_e2e.py
 ```
 
-脚本在导入 `fore_rsi` 前自动重入短路径临时沙盒（隔离 `HOME`、`XDG_*`、`APPDATA`、`LOCALAPPDATA`），不触碰宿主机已有会话与索引，随后一次跑完四步完整闭环：
+脚本在导入 `forersi` 前自动重入短路径临时沙盒（隔离 `HOME`、`XDG_*`、`APPDATA`、`LOCALAPPDATA`），不触碰宿主机已有会话与索引，随后一次跑完四步完整闭环：
 
-1. CLI 与包元数据校验：核对 `fore-rsi --version`、冲突参数退出状态码（`2`）、`DefaultWorkflow` 加载，以及全部 `AGENT_ENTRY_POINTS` 运行时适配类导入。
-2. 终端工作区启动：通过 `TuiRunner` 拉起后台 `fore-rsi-terminal` 服务，写入 `sessions.sqlite3` 绑定并挂载 `Work progress` 窗格。
-3. 工作流引擎、MCP 桥接、存储回滚与报告渲染：通过 `WorkflowRunner` 运行确定性的 `BaseWorkflow`，在 `ToolMcpHost` 发布 `@register_agent_tool` 工具并经随包分发的 `libexec/fore-rsi/tool_stdio.py` 子进程发起真实 MCP 调用——验证缺失证据文件返回错误且不污染 `ExplorationPool`，随后提交有效 `ExperimentReport` 指标与 `WatchdogReports` 报告，调用 `write_task_report` 生成 `report.md` 与 PNG 趋势图，并以无头模式挂载 `WorkProgressApp` 校验谱系图渲染。
-4. 会话停止与清理：依次执行 `fore-rsi list`、`fore-rsi stop` 与 `fore-rsi delete`，确认后台终端进程、会话产物目录、共享缓存仓库中的失效 git worktree 登记以及 `sessions.sqlite3` 记录全部清理干净，同时保留 `--cache-dir` 中的可复用缓存。
+1. CLI 与包元数据校验：核对 `forersi --version`、冲突参数退出状态码（`2`）、`DefaultWorkflow` 加载，以及全部 `AGENT_ENTRY_POINTS` 运行时适配类导入。
+2. 终端工作区启动：通过 `TuiRunner` 拉起后台 `forersi-terminal` 服务，写入 `sessions.sqlite3` 绑定并挂载 `Work progress` 窗格。
+3. 工作流引擎、MCP 桥接、存储回滚与报告渲染：通过 `WorkflowRunner` 运行确定性的 `BaseWorkflow`，在 `ToolMcpHost` 发布 `@register_agent_tool` 工具并经随包分发的 `libexec/forersi/tool_stdio.py` 子进程发起真实 MCP 调用——验证缺失证据文件返回错误且不污染 `ExplorationPool`，随后提交有效 `ExperimentReport` 指标与 `WatchdogReports` 报告，调用 `write_task_report` 生成 `report.md` 与 PNG 趋势图，并以无头模式挂载 `WorkProgressApp` 校验谱系图渲染。
+4. 会话停止与清理：依次执行 `forersi list`、`forersi stop` 与 `forersi delete`，确认后台终端进程、会话产物目录、共享缓存仓库中的失效 git worktree 登记以及 `sessions.sqlite3` 记录全部清理干净，同时保留 `--cache-dir` 中的可复用缓存。
 
 ## 持续集成（`ci.yaml`）
 
@@ -47,7 +47,7 @@ pull_request / push (develop, main)
 
 ## 持续交付（`release.yaml`）
 
-[setup.py](../setup.py) 通过 `Binding.Exec` 将 `fore-rsi-terminal` 编译为独立可执行文件，输出与 Python 小版本 ABI 解耦的平台包（`py3-none-<platform>`）。因此 CD 只需构建 5 个原生平台 wheel 与 1 个源码包（`sdist`），无需按 Python 版本做笛卡尔积编译。
+[setup.py](../setup.py) 通过 `Binding.Exec` 将 `forersi-terminal` 编译为独立可执行文件，输出与 Python 小版本 ABI 解耦的平台包（`py3-none-<platform>`）。因此 CD 只需构建 5 个原生平台 wheel 与 1 个源码包（`sdist`），无需按 Python 版本做笛卡尔积编译。
 
 [.github/workflows/release.yaml](../.github/workflows/release.yaml) 在推送 `v*` 标签（或手动触发 `workflow_dispatch` 演练）时运行：
 
@@ -68,5 +68,5 @@ pull_request / push (develop, main)
 | Linux ARM64 | `py3-none-manylinux_2_28_aarch64.whl` | ARM64 Linux 服务器及 GH200 / Grace Hopper 节点 |
 | macOS Apple Silicon | `py3-none-macosx_11_0_arm64.whl` | Apple Silicon macOS 工作站 |
 | macOS Intel | `py3-none-macosx_10_15_x86_64.whl` | Intel macOS 工作站 |
-| Windows x86_64 | `py3-none-win_amd64.whl` | Windows 10/11 x64 工作站（静态链接 CRT 的 `fore-rsi-terminal.exe`） |
-| 源码归档包 | `fore_rsi-<version>.tar.gz` | 配合 `uv` / `pip` 与 Rustup 的源码回退构建 |
+| Windows x86_64 | `py3-none-win_amd64.whl` | Windows 10/11 x64 工作站（静态链接 CRT 的 `forersi-terminal.exe`） |
+| 源码归档包 | `forersi-<version>.tar.gz` | 配合 `uv` / `pip` 与 Rustup 的源码回退构建 |

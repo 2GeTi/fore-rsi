@@ -66,7 +66,7 @@ jobs:
         if: steps.changes.outputs.e2e == 'true' || steps.changes.outputs.terminal == 'true'
         uses: actions/cache@v4
         with:
-          path: ~/.cache/fore-rsi/zig
+          path: ~/.cache/forersi/zig
           key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('terminal/crates/ghostty-vt/build.rs', 'terminal/scripts/ensure_zig.py') }}
 
       - name: Install pinned Rust toolchain
@@ -92,7 +92,7 @@ jobs:
           if [ "$TERMINAL" = "true" ]; then
             uvx pre-commit run --all-files --show-diff-on-failure
           else
-            SKIP=fore-rsi-terminal-format,fore-rsi-terminal-clippy uvx pre-commit run --all-files --show-diff-on-failure
+            SKIP=forersi-terminal-format,forersi-terminal-clippy uvx pre-commit run --all-files --show-diff-on-failure
           fi
 
       - name: Build wheel and run clean-room E2E

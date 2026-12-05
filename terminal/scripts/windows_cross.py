@@ -78,7 +78,7 @@ def lint() -> None:
             "cargo",
             "clippy",
             "--bin",
-            "fore-rsi-terminal",
+            "forersi-terminal",
             "--tests",
             "--locked",
             "--target",

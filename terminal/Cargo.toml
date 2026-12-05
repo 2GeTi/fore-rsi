@@ -1,5 +1,5 @@
 [package]
-name = "fore-rsi-terminal"
+name = "forersi-terminal"
 version = "0.9.5"
 edition = "2021"
 build = "build.rs"
@@ -23,7 +23,7 @@ include = [
 ]
 
 [[bin]]
-name = "fore-rsi-terminal"
+name = "forersi-terminal"
 path = "src/main.rs"
 
 [workspace]

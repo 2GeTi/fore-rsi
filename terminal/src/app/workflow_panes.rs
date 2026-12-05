@@ -29,7 +29,7 @@ impl App {
                         .get(&pane.attached_terminal_id)
                         .and_then(|terminal| terminal.managed_key.as_deref());
                     if key.is_some_and(|key| {
-                        key == WORK_PROGRESS_PANE_KEY || key.starts_with("fore-rsi.agent/")
+                        key == WORK_PROGRESS_PANE_KEY || key.starts_with("forersi.agent/")
                     }) {
                         has_workflow_pane = true;
                         targets.extend(self.public_pane_id(ws_idx, *pane_id));

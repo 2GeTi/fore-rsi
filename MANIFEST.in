@@ -6,9 +6,9 @@ include scripts/verify_e2e.py
 recursive-include docs *.md
 recursive-include docs/assets *.png *.svg
 recursive-include tasks *.md
-recursive-include src/fore_rsi/rsi_workflows *.md *.j2
-recursive-include src/fore_rsi/reporting/templates *.j2
-recursive-include src/fore_rsi/workflow_runtimes/templates *.md
+recursive-include src/forersi/rsi_workflows *.md *.j2
+recursive-include src/forersi/reporting/templates *.j2
+recursive-include src/forersi/workflow_runtimes/templates *.md
 include terminal/Cargo.toml terminal/Cargo.lock terminal/build.rs
 include terminal/rust-toolchain.toml terminal/.cargo/config.toml
 include terminal/scripts/ensure_zig.py
@@ -23,7 +23,7 @@ graft terminal/tests
 graft terminal/vendor
 
 # Rebuild native artifacts from source instead of distributing local caches.
-prune src/fore_rsi/agent_runtimes/pi/node_modules
+prune src/forersi/agent_runtimes/pi/node_modules
 prune terminal/vendor/libghostty-vt/.zig-cache
 prune terminal/vendor/libghostty-vt/zig-pkg
-global-exclude *.py[cod] .DS_Store fore-rsi-terminal fore-rsi-terminal.exe
+global-exclude *.py[cod] .DS_Store forersi-terminal forersi-terminal.exe

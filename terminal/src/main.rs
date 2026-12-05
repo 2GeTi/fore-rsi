@@ -577,25 +577,25 @@ fn main() -> io::Result<()> {
     if args.get(1).map(|s| s.as_str()) == Some("client") {
         let fore_rsi = match &args[2..] {
             [] => None,
-            [mode] if mode == "--fore-rsi" && session::explicit_session_requested() => {
+            [mode] if mode == "--forersi" && session::explicit_session_requested() => {
                 Some((false, true))
             }
             [mode, view]
-                if mode == "--fore-rsi"
+                if mode == "--forersi"
                     && view == "--progress"
                     && session::explicit_session_requested() =>
             {
                 Some((true, true))
             }
             [mode, archived]
-                if mode == "--fore-rsi"
+                if mode == "--forersi"
                     && archived == "--archived"
                     && session::explicit_session_requested() =>
             {
                 Some((false, false))
             }
             [mode, view, archived]
-                if mode == "--fore-rsi"
+                if mode == "--forersi"
                     && view == "--progress"
                     && archived == "--archived"
                     && session::explicit_session_requested() =>
@@ -604,7 +604,7 @@ fn main() -> io::Result<()> {
             }
             _ => {
                 eprintln!(
-                    "usage: fore-rsi-terminal [--session NAME] client [--fore-rsi [--progress] [--archived]] (ForeRSI requires --session NAME)"
+                    "usage: forersi-terminal [--session NAME] client [--forersi [--progress] [--archived]] (ForeRSI requires --session NAME)"
                 );
                 std::process::exit(2);
             }
@@ -765,7 +765,7 @@ fn main() -> io::Result<()> {
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
         platform::begin_cli_output();
-        match crate::build_info::FORE_RSI_VERSION {
+        match crate::build_info::FORERSI_VERSION {
             Some(version) => println!("ForeRSI terminal {version}"),
             None => println!("herdr {}", crate::build_info::version()),
         }

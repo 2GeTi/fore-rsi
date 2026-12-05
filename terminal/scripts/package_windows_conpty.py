@@ -383,7 +383,7 @@ def build_local_bundle(metadata_path: Path) -> None:
             elif (
                 message.get("reason") == "compiler-artifact"
                 and message["manifest_path"] == str(PROJECT_ROOT / "Cargo.toml")
-                and message["target"]["name"] == "fore-rsi-terminal"
+                and message["target"]["name"] == "forersi-terminal"
                 and "bin" in message["target"]["kind"]
             ):
                 executable = Path(message["executable"])
@@ -391,7 +391,7 @@ def build_local_bundle(metadata_path: Path) -> None:
     if status:
         raise SystemExit(status)
     if executable is None:
-        raise ValueError("cargo did not report the fore-rsi-terminal executable")
+        raise ValueError("cargo did not report the forersi-terminal executable")
 
     target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
     if not target.is_absolute():

@@ -31,27 +31,27 @@ repos:
 
   - repo: local
     hooks:
-      - id: fore-rsi-python-syntax
+      - id: forersi-python-syntax
         name: ForeRSI Python syntax
         entry: uv run --no-sync python -I -m compileall -q src scripts terminal/scripts
         language: system
         files: \.(py|pyi)$
         pass_filenames: false
 
-      - id: fore-rsi-ruff
+      - id: forersi-ruff
         name: ForeRSI Ruff lint
         entry: uvx ruff check
         language: system
         files: ^(src|scripts)/.*\.(py|pyi)$
 
-      - id: fore-rsi-terminal-format
+      - id: forersi-terminal-format
         name: ForeRSI terminal rustfmt
         entry: uv run --no-sync python -c 'import subprocess; raise SystemExit(subprocess.call(["cargo", "fmt", "--check"], cwd="terminal"))'
         language: system
         files: ^terminal/
         pass_filenames: false
 
-      - id: fore-rsi-terminal-clippy
+      - id: forersi-terminal-clippy
         name: ForeRSI terminal clippy
         entry: uv run --no-sync python -c 'import subprocess; raise SystemExit(subprocess.call(["cargo", "clippy", "--all-targets", "--locked", "--", "-D", "warnings"], cwd="terminal"))'
         language: system

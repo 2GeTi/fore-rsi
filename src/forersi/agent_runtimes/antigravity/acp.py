@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Antigravity authentication probe and transcript label formatting helpers."""
+
+import asyncio
+import re
+from collections.abc import Mapping
+from importlib.metadata import version
+from pathlib import Path
+from typing import cast
+
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+
+__all__ = [
+    "check_auth_method",
+    "extract_user_request",
+    "format_tool_label",
+]
+
+USER_REQUEST_OPEN = "<USER_REQUEST>"
+USER_REQUEST_CLOSE = "</USER_REQUEST>"
+MCP_TOOL_PREFIX_PATTERN = re.compile(
+    r"^(?:mcp__.+?__|mcp_(?:frsi_[0-9a-f]+|[^_]+)_)"
+)
+
+
+async def check_auth_method(
+    executable: Path,
+    environment: Mapping[str, str],
+    *,
+    method_id: str,
+) -> bool:
+    """Probe whether `agy acp` accepts `authenticate(method_id=...)` within 20 seconds.
+
+    Called by `AntigravityAgentRuntime.ensure_authenticated()` and `can_open_standby()` for
+    `AGY_ADC_AUTH=true` (`agent-platform`) and `GEMINI_API_KEY` (`gemini-api-key`) modes.
+
+    Auth probe flow:
+        strip `ANTIGRAVITY_*` env --> spawn `agy acp --stdio --process-per-session`
+            --> `connection.initialize` --> `connection.authenticate(method_id)` --> True | False
+    """
+    from acp import PROTOCOL_VERSION, Client, RequestError, schema, spawn_agent_process
+
+    clean_env = {
+        key: value
+        for key, value in environment.items()
+        if not key.startswith("ANTIGRAVITY_")
+    }
+    process = spawn_agent_process(
+        cast(Client, AuthProbeClient()),
+        str(executable),
+        "acp",
+        "--stdio",
+        "--process-per-session",
+        env=clean_env,
+        cwd=Path.cwd(),
+        transport_kwargs={
+            "stderr": asyncio.subprocess.DEVNULL,
+            "creationflags": BACKGROUND_PROCESS_FLAGS,
+        },
+    )
+    try:
+        async with asyncio.timeout(20), process as (connection, _):
+            await connection.initialize(
+                protocol_version=PROTOCOL_VERSION,
+                client_info=schema.Implementation(
+                    name="forersi", version=version("forersi")
+                ),
+            )
+            await connection.authenticate(method_id=method_id)
+            return True
+    except (OSError, RequestError, TimeoutError, RuntimeError):
+        return False
+
+
+def extract_user_request(content: str) -> str:
+    """Extract the inner prompt from `<USER_REQUEST>...</USER_REQUEST>`, or strip `content`."""
+    start = content.find(USER_REQUEST_OPEN)
+    if start != -1:
+        inner_start = start + len(USER_REQUEST_OPEN)
+        end = content.find(USER_REQUEST_CLOSE, inner_start)
+        if end != -1:
+            return content[inner_start:end].strip()
+    return content.strip()
+
+
+def format_tool_label(raw_name: str, *, mcp_server_name: str | None = None) -> str:
+    """Strip MCP server namespace prefixes (`mcp_<server>_`, `<server>:`) from `raw_name`."""
+    cleaned = raw_name.strip()
+    if mcp_server_name:
+        for prefix in (
+            f"mcp_{mcp_server_name}_",
+            f"mcp__{mcp_server_name}__",
+            f"{mcp_server_name}:",
+            f"{mcp_server_name}/",
+        ):
+            if cleaned.startswith(prefix):
+                return cleaned.removeprefix(prefix)
+    return MCP_TOOL_PREFIX_PATTERN.sub("", cleaned)
+
+
+class AuthProbeClient:
+    """No-op ACP `Client` receiver used strictly during `check_auth_method` handshakes."""
+
+    async def session_update(self, *_args: object, **_kwargs: object) -> None:
+        """Ignore telemetry notifications during auth probes."""

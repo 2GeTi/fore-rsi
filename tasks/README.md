@@ -2,14 +2,14 @@
 
 English | [简体中文](README_zh.md)
 
-Maintained task definitions that you can pass directly to `fore-rsi` with `--task`, or copy and adapt to your hardware and target repository. Each inference task follows the `inference` workflow thesis—one model × one chip × one specific cluster workload state, delivering one deeply customized inference codebase—by locking exact model weights and precision, target silicon and cluster experiment capacity, and concrete workload concurrencies.
+Maintained task definitions that you can pass directly to `forersi` with `--task`, or copy and adapt to your hardware and target repository. Each inference task follows the `inference` workflow thesis—one model × one chip × one specific cluster workload state, delivering one deeply customized inference codebase—by locking exact model weights and precision, target silicon and cluster experiment capacity, and concrete workload concurrencies.
 
 ## Run an example task
 
 From an interactive terminal in the ForeRSI root directory, start a named session with `--workflow inference` and `--task`:
 
 ```bash
-fore-rsi --session sglang-throughput \
+forersi --session sglang-throughput \
   --workflow inference \
   --harness pi \
   --model gpt-5.4 \

@@ -70,7 +70,7 @@ def cache_directory() -> Path:
         base = Path.home() / "Library/Caches"
     else:
         base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    return (base / "fore-rsi" / "zig").resolve()
+    return (base / "forersi" / "zig").resolve()
 
 
 def download_file(url: str, destination: Path) -> None:
@@ -156,7 +156,7 @@ def dependency_urls(vendor_dir: Path) -> list[str]:
 
 def prepare_dependencies(zig: Path, vendor_dir: Path, global_cache: Path) -> None:
     """Recursively prefetch Ghostty packages before Zig builds the vendored source."""
-    manifest = global_cache / "fore-rsi-dependencies.txt"
+    manifest = global_cache / "forersi-dependencies.txt"
     downloads = global_cache / "downloads"
     downloads.mkdir(parents=True, exist_ok=True)
     processed: set[str] = set()

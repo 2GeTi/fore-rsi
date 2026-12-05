@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Workflow-owned `.session` bindings and transcript symlinks for Claude Code conversations."""
+
+import json
+import os
+import shutil
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from forersi.utils.paths import write_private_text
+
+
+def prepare_claude_session(member: Path, profile: Path) -> tuple[list[str], str]:
+    """Prepare storage links and CLI session flags for a fresh or resumed Claude member.
+
+    Called by `ClaudeCodeAgentRuntime.build_launch_command()`. Returns
+    `(cli_arguments, conversation_uuid)`.
+
+    Session mode selection:
+        read or create `<member>.session`
+            +-- `<conversation>.jsonl` already exists --> `--resume <uuid>`
+            +-- brand-new member                      --> `--session-id <uuid>`
+    """
+    record = member.with_suffix(".session")
+    directory = session_directory(member)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        binding = json.loads(record.read_bytes())
+    except FileNotFoundError:
+        binding = {"id": str(uuid4()), "native_profile": str(profile)}
+        write_private_text(record, json.dumps(binding))
+
+    conversation = str(UUID(binding["id"]))
+    if "transcript_link" in binding:
+        bind_session_transcript(member, Path(binding["transcript_link"]))
+
+    if (directory / f"{conversation}.jsonl").is_file():
+        arguments = ["--resume", conversation]
+    else:
+        arguments = ["--session-id", conversation]
+    return arguments, conversation
+
+
+def bind_session_transcript(member: Path, native: Path) -> None:
+    """Symlink Claude's profile transcript path `native` to the workflow-owned `<uuid>.jsonl`.
+
+    Called by `ClaudeCodeAgentRuntime.on_turn_event` on `"session"` events and by
+    `prepare_claude_session` on resume. Persists `transcript_link` in `<member>.session`
+    before creating the symlink so `remove_workflow_storage` can always clean it up after crashes.
+    """
+    record = member.with_suffix(".session")
+    binding = json.loads(record.read_bytes())
+    conversation = str(UUID(binding["id"]))
+    directory = session_directory(member)
+    owned = directory / f"{conversation}.jsonl"
+    parent = native.parent.resolve()
+    profile = binding["native_profile"]
+    if (
+        native.name != owned.name
+        or not native.is_absolute()
+        or parent.parent != (Path(profile) / "projects").resolve()
+    ):
+        raise ValueError(f"Unexpected Claude transcript location for session {conversation}.")
+    if "transcript_link" not in binding:
+        binding["transcript_link"] = str(native)
+        write_private_text(record, json.dumps(binding))
+    elif Path(binding["transcript_link"]) != native:
+        raise ValueError(f"Claude changed the transcript location for session {conversation}.")
+
+    native.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if native.exists() and not native.is_symlink() and not owned.exists():
+        owned.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        shutil.move(str(native), str(owned))
+    try:
+        native.symlink_to(owned)
+    except FileExistsError:
+        if not native.is_symlink() or native.resolve() != owned.resolve():
+            raise
+    except OSError as error:
+        if os.name != "nt" or getattr(error, "winerror", None) != 1314:
+            raise
+        owned.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not owned.exists():
+            owned.write_bytes(b"")
+        if not native.exists():
+            os.link(owned, native)
+
+
+def session_directory(member: Path) -> Path:
+    """Return the workflow-owned project directory storing `<uuid>.jsonl` for `member`."""
+    return member.parent / "projects" / "agents" / member.stem
+
+
+def remove_project_link(link: Path, target: Path) -> None:
+    """Unlink `link` only if it is still a symlink resolving to `target`."""
+    if link.is_symlink() and link.resolve() == target.resolve():
+        link.unlink()

@@ -17,24 +17,24 @@ docs or source code unless the task itself modifies ForeRSI. Active development 
 
 Trace the complete execution and cleanup path across owning modules before editing:
 
-- `src/fore_rsi/cli/`, `main.py`: CLI argument parsing, validation, and top-level command dispatch. Keep argument
+- `src/forersi/cli/`, `main.py`: CLI argument parsing, validation, and top-level command dispatch. Keep argument
   parsing separate from runtime execution.
-- `src/fore_rsi/sessions/`: Detached workflow host startup and resume/standby orchestration (`host.py`), per-session
+- `src/forersi/sessions/`: Detached workflow host startup and resume/standby orchestration (`host.py`), per-session
   file locks, and SQLite-backed session storage bindings (`manager.py`: `list`, `stop`, `delete`).
-- `src/fore_rsi/workflow_runtimes/`: Workflow-neutral scheduling, workgroups, step tool tracking, shared reusable cache,
+- `src/forersi/workflow_runtimes/`: Workflow-neutral scheduling, workgroups, step tool tracking, shared reusable cache,
   and session stores (`BaseWorkflow`, `SharedCache`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`,
   `Task`, `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`). Do not place workflow-specific
   prompts or role policies here.
-- `src/fore_rsi/rsi_workflows/`: Workflow discovery (`fore_rsi.workflows` entry points and `module:ClassName` targets)
+- `src/forersi/rsi_workflows/`: Workflow discovery (`forersi.workflows` entry points and `module:ClassName` targets)
   and built-in workflows (`DefaultWorkflow` and its universal `knowledge_base/` in `rsi_workflows/default/`,
   `InferenceWorkflow` and its inference playbooks/prompts in `rsi_workflows/inference/`).
-- `src/fore_rsi/agent_runtimes/`: Thin adapters over native agent CLIs (`pi`, `codex`, `claude_code`, `antigravity`),
+- `src/forersi/agent_runtimes/`: Thin adapters over native agent CLIs (`pi`, `codex`, `claude_code`, `antigravity`),
   authentication and installation checks, cross-harness token usage and model pricing (`usage.py`, `usage_store.py`,
   `pricing.py`, and per-adapter `<adapter>/usage.py`), and the loopback MCP tool host (`tool_mcp.py`, `tool_stdio.py`).
   Keep harness-specific flags, transcripts, and turn hooks inside each adapter.
-- `src/fore_rsi/reporting/`: Live `report.md` and `explorations/frontier_brief.md` rendering, baseline comparisons,
+- `src/forersi/reporting/`: Live `report.md` and `explorations/frontier_brief.md` rendering, baseline comparisons,
   and progress charts.
-- `src/fore_rsi/ui/tui/`: Terminal workspace orchestration (`TuiRunner`) and the Textual `Work progress` viewer.
+- `src/forersi/ui/tui/`: Terminal workspace orchestration (`TuiRunner`) and the Textual `Work progress` viewer.
   Viewers read session stores without mutating workflow state.
 - `terminal/`: Built-in Rust terminal multiplexer and workspace server. `terminal/vendor/` holds vendored upstream
   crates and patches; do not place ForeRSI-specific logic in vendored trees.
@@ -44,7 +44,7 @@ Trace the complete execution and cleanup path across owning modules before editi
 - Give each lifecycle, resource, default, and state transition a single owner. Keep creation, publication, and
   teardown together unless ownership transfer is explicit in the API.
 - Keep `workflow_runtimes` workflow-neutral and `agent_runtimes` thin over native CLIs. Expose public SDK symbols
-  lazily through `src/fore_rsi/__init__.py`, and delete superseded code, fields, or helpers with no consumer.
+  lazily through `src/forersi/__init__.py`, and delete superseded code, fields, or helpers with no consumer.
 - Keep built-in role prompts grounded in first-principles reasoning rather than illustrative examples from discussion:
   never hard-code named optimization recipes, fixed trick catalogs, or a single analytical formula as exhaustive review
   or exploration criteria, as prescriptive examples anchor and narrow downstream agent creativity.
@@ -57,7 +57,7 @@ Trace the complete execution and cleanup path across owning modules before editi
 - Use `from loguru import logger` configured via `logging.py` for Python diagnostics. Keep normal command outputs on
   stdout and usage errors on stderr.
 - Keep only genuine top-level entry points and shared configuration (`main.py`, `__main__.py`, `config.py`,
-  `logging.py`, `__init__.py`) at `src/fore_rsi/`; group subsystem modules into cohesive subpackages (`cli/`,
+  `logging.py`, `__init__.py`) at `src/forersi/`; group subsystem modules into cohesive subpackages (`cli/`,
   `sessions/`, `workflow_runtimes/`, `rsi_workflows/`, `agent_runtimes/`, `reporting/`, `ui/tui/`).
 - Order every module and class from the primary flow downward: place state-owning classes and main entry/orchestration
   methods first so low-level helpers, SQL mappers, rollback routines, coordinate math, and auxiliary UI widgets never
@@ -73,12 +73,12 @@ Trace the complete execution and cleanup path across owning modules before editi
 ## Development Workflow
 
 - Editable installation from the repository root uses `uv tool install --python 3.13 -e .`. Python edits under
-  `src/fore_rsi/` apply immediately; re-run `uv tool install --python 3.13 --reinstall -e .` after changing
+  `src/forersi/` apply immediately; re-run `uv tool install --python 3.13 --reinstall -e .` after changing
   `pyproject.toml`, `setup.py`, or Rust files under `terminal/`.
 - Each workflow run binds its `--session` name to `<output-dir>/<session>/` (default `./outputs/<session>/`) in the
   user session index while sharing reusable assets across sessions under `--cache-dir` (default `./cache/`). Stopped or
-  completed sessions can be inspected via `fore-rsi --session <name>` or resumed via `fore-rsi resume --session <name>`;
-  pick a fresh session name for isolated test runs and clean up temporary sessions with `fore-rsi delete --session <name>`.
+  completed sessions can be inspected via `forersi --session <name>` or resumed via `forersi resume --session <name>`;
+  pick a fresh session name for isolated test runs and clean up temporary sessions with `forersi delete --session <name>`.
 - Base branches and pull requests on `develop` unless maintainers specify otherwise. Keep each PR focused on one
   responsibility, use English commit messages and tagged PR titles (`[Feature]`, `[Bugfix]`, `[Refactor]`, `[Docs]`),
   and never commit credentials, personal absolute paths, or local runtime outputs and caches (`outputs/`, `cache/`,
@@ -109,7 +109,7 @@ prose in each language.
 
 Follow [docs/ci-cd.md](docs/ci-cd.md) for testing and CI/CD discipline: keep verification coarse-grained, necessary, and
 concise. Compare sibling workflows and verification targets in the repository/monorepo before designing new automation.
-Verify one unified end-to-end session lifecycle (`fore-rsi` CLI, `fore-rsi-terminal` workspace, loopback MCP,
+Verify one unified end-to-end session lifecycle (`forersi` CLI, `forersi-terminal` workspace, loopback MCP,
 `ExplorationPool`, `report.md`, `Work progress`, and teardown) rather than splitting into multiple synthetic sessions or
 preflight file/symbol-existence checks. Keep routine CI on a single Linux job reusing warm caches (reserving multi-OS
 matrices for release CD), never invoke paid external LLM APIs in automated tests or CI, never add micro-unit tests or
@@ -127,7 +127,7 @@ Before reporting completion or committing, perform two full review passes over t
 Run the checks covering your changes and report the actual results:
 
 - `pre-commit run --all-files`
-- `fore-rsi --help` and `fore-rsi --version`
+- `forersi --help` and `forersi --version`
 - `python scripts/verify_e2e.py` (isolated end-to-end CLI, terminal workspace, MCP bridge, pool, report, and TUI check)
 - End-to-end execution of any additional CLI commands, workflow loading paths, or session actions affected by the change
 

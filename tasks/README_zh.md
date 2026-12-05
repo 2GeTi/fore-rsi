@@ -2,14 +2,14 @@
 
 [English](README.md) | 简体中文
 
-本目录提供可直接通过 `--task` 传给 `fore-rsi` 运行的任务说明文件，也可复制后按实际硬件环境与代码仓库做定制。推理优化任务围绕“一个模型 × 一个芯片 × 一个特定集群负载状态，交付一套极致定制化推理代码”展开，明确锁定目标模型与精度、部署芯片与集群实验资源以及目标并发负载。
+本目录提供可直接通过 `--task` 传给 `forersi` 运行的任务说明文件，也可复制后按实际硬件环境与代码仓库做定制。推理优化任务围绕“一个模型 × 一个芯片 × 一个特定集群负载状态，交付一套极致定制化推理代码”展开，明确锁定目标模型与精度、部署芯片与集群实验资源以及目标并发负载。
 
 ## 运行示例任务
 
 在交互式终端中进入 ForeRSI 根目录，指定会话名称并传入 `--workflow inference` 与任务文件：
 
 ```bash
-fore-rsi --session sglang-throughput \
+forersi --session sglang-throughput \
   --workflow inference \
   --harness pi \
   --model gpt-5.4 \

@@ -21,8 +21,8 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
 
 /// Select the owning product's directory for configuration and session data.
 pub fn app_dir_name() -> &'static str {
-    if crate::build_info::FORE_RSI_VERSION.is_some() {
-        "fore-rsi"
+    if crate::build_info::FORERSI_VERSION.is_some() {
+        "forersi"
     } else if cfg!(debug_assertions) {
         "herdr-dev"
     } else {

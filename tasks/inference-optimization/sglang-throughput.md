@@ -30,7 +30,7 @@ Write each exploration item's evaluation outputs into its dedicated `artifacts/`
 ```bash
 export MODEL_ID="Qwen/Qwen3.5-35B-A3B"
 export ARTIFACTS_DIR="${ARTIFACTS_DIR:?set to the exploration item's artifacts/ directory}"
-export WANDB_PROJECT="fore-rsi-inference"
+export WANDB_PROJECT="forersi-inference"
 export WANDB_GROUP="qwen35-sglang-a100-bf16"
 mkdir -p "$ARTIFACTS_DIR"
 ```
