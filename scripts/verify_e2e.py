@@ -3713,7 +3713,10 @@ async def run_meta_workflow_checks(
         raise AssertionError("Expected malformed hook signature to fail `validate_candidate_package`.")
 
     evolved_hooks_src = (
-        "\n    def validate_direction_submission(self, submission, record_markdown: str) -> None:\n"
+        "\n    def has_preflight_marker(self, spec: str) -> bool:\n"
+        "        return 'PREFLIGHT_OK' in spec\n\n"
+        "    def validate_direction_submission(self, submission, record_markdown: str) -> None:\n"
+        "        super().validate_direction_submission(submission, record_markdown)\n"
         "        if 'FORBIDDEN_KNOB' in submission.description:\n"
         "            raise ValueError('Evolved policy rejected FORBIDDEN_KNOB proposal.')\n\n"
         "    def validate_exploration_submission(\n"
@@ -3724,8 +3727,28 @@ async def run_meta_workflow_checks(
         "        experiment_spec: str | None,\n"
         "        evaluation_mode=None,\n"
         "    ) -> None:\n"
-        "        if experiment_spec and 'PREFLIGHT_OK' not in experiment_spec:\n"
-        "            raise ValueError('experiment_spec must include PREFLIGHT_OK check.')\n"
+        "        super().validate_exploration_submission(\n"
+        "            item,\n"
+        "            record_markdown=record_markdown,\n"
+        "            experiment_spec=experiment_spec,\n"
+        "            evaluation_mode=evaluation_mode,\n"
+        "        )\n"
+        "        if experiment_spec and not self.has_preflight_marker(experiment_spec):\n"
+        "            raise ValueError('experiment_spec must include PREFLIGHT_OK check.')\n\n"
+        "    def can_fast_track_screen(\n"
+        "        self,\n"
+        "        item,\n"
+        "        *,\n"
+        "        evaluation_mode=None,\n"
+        "        had_checker_feedback: bool = False,\n"
+        "    ) -> bool:\n"
+        "        if 'BLOCK_FAST_TRACK' in (item.experiment_spec or ''):\n"
+        "            return False\n"
+        "        return super().can_fast_track_screen(\n"
+        "            item,\n"
+        "            evaluation_mode=evaluation_mode,\n"
+        "            had_checker_feedback=had_checker_feedback,\n"
+        "        )\n"
     )
     (pkg_dir / "workflow.py").write_text(
         orig_wf_py.replace(
@@ -3982,6 +4005,8 @@ async def run_meta_workflow_checks(
             experiment_spec="python -m py_compile mod.py # PREFLIGHT_OK && python run_bench.py",
             evaluation_mode="screen",
         )
+        if wf_under_test.can_fast_track_screen(dummy_item, evaluation_mode="screen") is not False:
+            raise AssertionError("Expected `super().can_fast_track_screen` workspace/spec guards to run.")
 
     # Verify trajectory digest log-friction parsing, report.md links, and `resume --workflow` override.
     meta_wf.exploration_pool.add(

@@ -297,6 +297,10 @@ def render_revision_card(
         badges.append(
             app.tr("{count} directions").format(count=record.suggested_directions_count)
         )
+    if record.explorer_concurrency_cap is not None:
+        badges.append(
+            app.tr("cap {cap}").format(cap=record.explorer_concurrency_cap)
+        )
     badges.append(record.recorded_at)
     row.append("   " + " · ".join(badges), style="dim")
 

@@ -107,7 +107,7 @@ class MetaEvolutionSubflow:
         """
         return manifest.base_workflow_name == "default" or bool(self.workflow.reference_sessions)
 
-    def prepare_for_launch(self) -> None:
+    def prepare_for_launch(self, start_revision: TaskRevision | None = None) -> None:
         """Scaffold or remount `<session>/meta_workflow/` and install probe/evolved caps before Layer 1 starts."""
         manifest = self.workflow.meta_store.ensure_scaffold()
         if manifest.revision >= 1:
@@ -120,7 +120,11 @@ class MetaEvolutionSubflow:
             cap = (
                 manifest.explorer_concurrency_cap
                 if manifest.explorer_concurrency_cap is not None
-                else (self.workflow.initial_probe_explorer_cap() if stage == "probing" else None)
+                else (
+                    self.workflow.initial_probe_explorer_cap(start_revision)
+                    if stage == "probing"
+                    else None
+                )
             )
             self.workflow.meta_store.set_active_stage(manifest, stage)
             self.workflow.set_explorer_quota_cap(cap)
@@ -131,7 +135,9 @@ class MetaEvolutionSubflow:
             "bootstrapping" if self.needs_cold_bootstrap(manifest) else "probing"
         )
         self.workflow.meta_store.set_active_stage(manifest, initial_stage)
-        self.workflow.set_explorer_quota_cap(self.workflow.initial_probe_explorer_cap())
+        self.workflow.set_explorer_quota_cap(
+            self.workflow.initial_probe_explorer_cap(start_revision)
+        )
 
     async def run(self, start_revision: TaskRevision | None = None) -> None:
         """Drive `bootstrap` (when needed), `probe`, and `co_evolve` concurrently with Layer 1."""

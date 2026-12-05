@@ -103,6 +103,7 @@ class MetaWorkflowMixin(DefaultWorkflow):
         self.baseline_source_stats: SourceStatMap = {}
         self.evolved_prompts_dir: Path | None = None
         self.evolved_workflow_cls: type[DefaultWorkflow] | None = None
+        self.evolved_hook_delegate: DefaultWorkflow | None = None
         self.meta_wake = asyncio.Event()
         self.meta_subflow: MetaEvolutionSubflow | None = None
 
@@ -158,7 +159,7 @@ class MetaWorkflowMixin(DefaultWorkflow):
         return self.meta_store.validate_package(
             manifest,
             fallback_prompts_dirs=super().active_prompts_dirs(),
-            required_base_cls=DefaultWorkflow,
+            required_base_cls=self.base_workflow_cls,
             forersi_source_root=self.forersi_source_root,
             baseline_source_stats=self.baseline_source_stats,
         )
@@ -170,7 +171,7 @@ class MetaWorkflowMixin(DefaultWorkflow):
     ) -> Sequence[Coroutine[Any, Any, object]]:
         """Prime probe caps or saved `v1..v3` overlays, then supervise `MetaEvolutionSubflow.run`."""
         self.meta_subflow = MetaEvolutionSubflow(self, workspace_id)
-        self.meta_subflow.prepare_for_launch()
+        self.meta_subflow.prepare_for_launch(start_revision)
         return (self.meta_subflow.run(start_revision),)
 
     def set_explorer_quota_cap(self, cap: int | None) -> None:
@@ -239,12 +240,13 @@ class MetaWorkflowMixin(DefaultWorkflow):
         (surfaced in `summarize_log_friction` for the next meta round) and fall back to `default_fn`.
         """
         evolved_cls = self.evolved_workflow_cls
-        if evolved_cls is not None:
+        delegate = self.evolved_hook_delegate
+        if evolved_cls is not None and delegate is not None:
             candidate_fn = getattr(evolved_cls, hook_name, None)
             base_fn = getattr(self.base_workflow_cls, hook_name, None)
             if callable(candidate_fn) and candidate_fn is not base_fn:
                 try:
-                    return candidate_fn(self, *args, **kwargs)
+                    return getattr(delegate, hook_name)(*args, **kwargs)
                 except ValueError:
                     raise
                 except EVOLVED_HOOK_RUNTIME_ERRORS as error:
@@ -318,13 +320,16 @@ class MetaWorkflowMixin(DefaultWorkflow):
         loaded_cls = self.meta_store.validate_package(
             manifest,
             fallback_prompts_dirs=super().active_prompts_dirs(),
-            required_base_cls=DefaultWorkflow,
+            required_base_cls=self.base_workflow_cls,
             package_dir=pkg_dir,
         )
         prompts_dir = (pkg_dir / "prompts").resolve()
         kb_dir = (pkg_dir / KNOWLEDGE_BASE_DIR_NAME).resolve()
         self.evolved_prompts_dir = prompts_dir if prompts_dir.is_dir() else None
         self.evolved_workflow_cls = loaded_cls
+        delegate = object.__new__(loaded_cls)
+        delegate.__dict__ = self.__dict__
+        self.evolved_hook_delegate = delegate
 
         base_kb_roots = tuple(Path(p).resolve() for p in self.knowledge_base_dirs)
         if kb_dir.is_dir():
