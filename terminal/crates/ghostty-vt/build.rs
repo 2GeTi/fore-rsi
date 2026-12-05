@@ -154,8 +154,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_WINDOWS_LIBC");
 
     let optimize = env::var("LIBGHOSTTY_VT_OPTIMIZE").unwrap_or_else(|_| "ReleaseFast".into());
-    let simd = env_bool("LIBGHOSTTY_VT_SIMD").unwrap_or(true);
     let target = env::var("TARGET").expect("TARGET");
+    // Disable C++ simdutf by default on MSVC so Zig never invokes MSVC's Clang-gated C++ STL headers.
+    let simd = env_bool("LIBGHOSTTY_VT_SIMD").unwrap_or(!target.ends_with("windows-msvc"));
     let zig_target = zig_target(&target);
     let version_string = fs::read_to_string(vendored_dir.join("VERSION"))
         .expect("failed to read vendored libghostty-vt VERSION")
