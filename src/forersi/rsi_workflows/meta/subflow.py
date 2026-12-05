@@ -34,6 +34,7 @@ from forersi.workflow_runtimes.base_agent import (
     AgentTransientTurnError,
     extract_quota_errors,
 )
+from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
 from forersi.workflow_runtimes.meta_workflow_store import (
     MetaActiveStage,
     MetaRevisionStage,
@@ -107,7 +108,7 @@ class MetaEvolutionSubflow:
         return manifest.base_workflow_name == "default" or bool(self.workflow.reference_sessions)
 
     def prepare_for_launch(self) -> None:
-        """Scaffold or remount `<session>/meta_workflow/` and install probe caps before Layer 1 starts."""
+        """Scaffold or remount `<session>/meta_workflow/` and install probe/evolved caps before Layer 1 starts."""
         manifest = self.workflow.meta_store.ensure_scaffold()
         if manifest.revision >= 1:
             resolved = manifest.resolved_active_stage()
@@ -116,7 +117,11 @@ class MetaEvolutionSubflow:
                 if manifest.converged or manifest.revision >= manifest.max_revisions
                 else ("probing" if resolved in ("bootstrapping", "probing") else "observing")
             )
-            cap = PROBE_EXPLORER_CAP if stage == "probing" else None
+            cap = (
+                manifest.explorer_concurrency_cap
+                if manifest.explorer_concurrency_cap is not None
+                else (self.workflow.initial_probe_explorer_cap() if stage == "probing" else None)
+            )
             self.workflow.meta_store.set_active_stage(manifest, stage)
             self.workflow.set_explorer_quota_cap(cap)
             self.workflow.mount_evolved_package(manifest)
@@ -126,7 +131,7 @@ class MetaEvolutionSubflow:
             "bootstrapping" if self.needs_cold_bootstrap(manifest) else "probing"
         )
         self.workflow.meta_store.set_active_stage(manifest, initial_stage)
-        self.workflow.set_explorer_quota_cap(PROBE_EXPLORER_CAP)
+        self.workflow.set_explorer_quota_cap(self.workflow.initial_probe_explorer_cap())
 
     async def run(self, start_revision: TaskRevision | None = None) -> None:
         """Drive `bootstrap` (when needed), `probe`, and `co_evolve` concurrently with Layer 1."""
@@ -144,6 +149,9 @@ class MetaEvolutionSubflow:
                 revision = self.workflow.task.current_task or start_revision
                 if revision is None:
                     return
+                self.workflow.set_explorer_quota_cap(
+                    self.workflow.initial_probe_explorer_cap(revision)
+                )
                 self.publish_stage("bootstrapping")
                 submission = await self.run_round(stage="bootstrap", task_revision=revision)
                 if submission is None:
@@ -167,14 +175,19 @@ class MetaEvolutionSubflow:
                     converged=submission.converged,
                     nudges_count=len(submission.nudges),
                     suggested_directions_count=len(submission.suggested_directions),
+                    explorer_concurrency_cap=submission.explorer_concurrency_cap,
                     pool_item_count=len(pool_items),
                 )
-                if manifest.converged:
-                    self.workflow.set_explorer_quota_cap(None)
+                post_v1_cap = (
+                    submission.explorer_concurrency_cap
+                    if (manifest.converged or submission.explorer_concurrency_cap is not None)
+                    else self.workflow.initial_probe_explorer_cap(revision)
+                )
+                self.workflow.set_explorer_quota_cap(post_v1_cap)
                 await self.workflow.apply_evolved_revision(manifest, submission)
                 self.workflow.save_checkpoint()
 
-            # Stage 2: Observe Probe Wave 1, then evolve from real trajectories and lift Explorer cap.
+            # Stage 2: Observe Probe Wave 1, then evolve from real trajectories and apply evolved/full Explorer concurrency.
             manifest = self.workflow.meta_store.ensure_scaffold()
             if (
                 not manifest.converged
@@ -194,12 +207,16 @@ class MetaEvolutionSubflow:
                     return
                 self.publish_stage("evolving_probe")
                 submission = await self.run_round(stage="probe", task_revision=revision)
-                self.workflow.set_explorer_quota_cap(None)
+                self.workflow.set_explorer_quota_cap(
+                    submission.explorer_concurrency_cap if submission is not None else None
+                )
                 if submission is not None:
                     manifest = self.workflow.meta_store.ensure_scaffold()
                     if submission.converged and not submission.changed_files:
                         manifest = self.workflow.meta_store.mark_converged(
-                            manifest, note=submission.summary
+                            manifest,
+                            note=submission.summary,
+                            explorer_concurrency_cap=submission.explorer_concurrency_cap,
                         )
                     else:
                         manifest = self.workflow.meta_store.commit_revision(
@@ -210,6 +227,7 @@ class MetaEvolutionSubflow:
                             converged=submission.converged,
                             nudges_count=len(submission.nudges),
                             suggested_directions_count=len(submission.suggested_directions),
+                            explorer_concurrency_cap=submission.explorer_concurrency_cap,
                             pool_item_count=len(self.workflow.exploration_pool.list()),
                         )
                     await self.workflow.apply_evolved_revision(manifest, submission)
@@ -240,10 +258,13 @@ class MetaEvolutionSubflow:
                 self.publish_stage("evolving_coevolve")
                 submission = await self.run_round(stage="co_evolve", task_revision=revision)
                 if submission is not None:
+                    self.workflow.set_explorer_quota_cap(submission.explorer_concurrency_cap)
                     manifest = self.workflow.meta_store.ensure_scaffold()
                     if submission.converged and not submission.changed_files:
                         manifest = self.workflow.meta_store.mark_converged(
-                            manifest, note=submission.summary
+                            manifest,
+                            note=submission.summary,
+                            explorer_concurrency_cap=submission.explorer_concurrency_cap,
                         )
                     else:
                         manifest = self.workflow.meta_store.commit_revision(
@@ -254,6 +275,7 @@ class MetaEvolutionSubflow:
                             converged=True,
                             nudges_count=len(submission.nudges),
                             suggested_directions_count=len(submission.suggested_directions),
+                            explorer_concurrency_cap=submission.explorer_concurrency_cap,
                             pool_item_count=len(self.workflow.exploration_pool.list()),
                         )
                     await self.workflow.apply_evolved_revision(manifest, submission)
@@ -323,7 +345,7 @@ class MetaEvolutionSubflow:
 
             digest_path: Path | None = None
             digest_json = "{}"
-            if stage != "bootstrap":
+            if stage != "bootstrap" or bool(self.workflow.reference_sessions):
                 digest = build_trajectory_digest(
                     self.workflow.session_directory,
                     reference_sessions=self.workflow.reference_sessions,
@@ -348,6 +370,8 @@ class MetaEvolutionSubflow:
                 if stage == "bootstrap":
                     latest = await architect.bootstrap_workflow(
                         task_revision=task_revision,
+                        digest_json=(digest_json if self.workflow.reference_sessions else None),
+                        digest_path=(digest_path if self.workflow.reference_sessions else None),
                         checker_feedback=feedback,
                     )
                 else:
@@ -478,9 +502,20 @@ class MetaEvolutionSubflow:
                 for item in items
             )
             _, friction_count, _ = self.evidence_counters()
+            current_rev = self.workflow.task.current_task
+            time_budget = (
+                current_rev.task_submission.constraints.time_budget
+                if current_rev is not None
+                else None
+            )
+            effective_window = (
+                min(self.workflow.probe_window_seconds, max(60.0, time_budget * 0.2))
+                if time_budget is not None
+                else self.workflow.probe_window_seconds
+            )
             window_elapsed = (
                 baseline_settled_at is not None
-                and (monotonic() - baseline_settled_at) >= self.workflow.probe_window_seconds
+                and (monotonic() - baseline_settled_at) >= effective_window
             )
             if (
                 (baseline_done and non_baseline_evidence)
@@ -509,7 +544,7 @@ class MetaEvolutionSubflow:
             await self.wait_on_meta_wake()
 
     def evidence_counters(self) -> tuple[int, int, int]:
-        """Return `(settled_items_count, log_friction_count, watchdog_reports_count)`."""
+        """Return `(settled_items_count, friction_events_count, watchdog_reports_count)`."""
         items = self.workflow.exploration_pool.list()
         settled = sum(1 for item in items if item.status in ("mature", "retired", "rejected"))
         friction_map = summarize_log_friction(
@@ -517,8 +552,18 @@ class MetaEvolutionSubflow:
         )
         rej = friction_map.get("recent_tool_rejections")
         retries = friction_map.get("step_retry_events")
-        friction = (len(rej) if isinstance(rej, list) else 0) + (
-            len(retries) if isinstance(retries, list) else 0
+        hook_errs = friction_map.get("evolved_hook_errors")
+        pool_dir = self.workflow.session_directory / EXPLORATIONS_DIR_NAME
+        failed_exp_attempts = (
+            len(tuple(pool_dir.glob("*/experiment_report.attempt-*.json")))
+            if pool_dir.is_dir()
+            else 0
+        )
+        friction = (
+            (len(rej) if isinstance(rej, list) else 0)
+            + (len(retries) if isinstance(retries, list) else 0)
+            + (len(hook_errs) if isinstance(hook_errs, list) else 0)
+            + failed_exp_attempts
         )
         watchdog_count = len(WatchdogReports(self.workflow.session_directory).list())
         return settled, friction, watchdog_count
@@ -561,40 +606,58 @@ def discover_meta_saved_names(session_directory: Path) -> dict[str, str]:
 
 
 def summarize_digest_headlines(digest: Mapping[str, object]) -> dict[str, object]:
-    """Extract compact headline metrics from `build_trajectory_digest` to avoid large inline JSON."""
+    """Extract compact headline metrics from `build_trajectory_digest` without verbose per-member tables."""
+    budget = digest.get("budget_status")
     usage = digest.get("usage")
-    pool_eff = digest.get("pool_efficiency")
-    friction = digest.get("log_friction")
-    saved_tr = digest.get("saved_transcripts")
+    explorations = digest.get("explorations")
+    friction = digest.get("tool_and_turn_friction")
+    artifacts = digest.get("artifacts_and_transcripts")
     ref_list = digest.get("reference_sessions")
-    watchdog_list = digest.get("watchdog_reports")
-    return {
-        "usage": (
-            {
-                k: usage[k]
-                for k in ("total", "by_role", "active_seconds", "experiment_seconds", "compute_occupancy_ratio")
-                if k in usage
-            }
-            if isinstance(usage, Mapping)
-            else {}
-        ),
-        "pool_efficiency": (
-            {
-                k: pool_eff[k]
-                for k in (
-                    "total_items",
-                    "status_counts",
-                    "multi_stage_screened_items",
-                    "recent_rejected_directions",
-                    "recent_retired_or_failed_items",
-                )
-                if k in pool_eff
-            }
-            if isinstance(pool_eff, Mapping)
-            else {}
-        ),
-        "log_friction": friction if isinstance(friction, Mapping) else {},
-        "saved_transcript_count": len(saved_tr) if isinstance(saved_tr, list) else 0,
-        "watchdog_report_count": len(watchdog_list) if isinstance(watchdog_list, list) else 0,
-        "reference_session_count": len(ref_list) if isinstance(ref_list, list) else 0,
-    }
+    headlines: dict[str, object] = {}
+    if isinstance(budget, Mapping):
+        headlines["budget_status"] = dict(budget)
+    headlines["usage"] = (
+        {
+            k: usage[k]
+            for k in (
+                "active_seconds",
+                "experiment_seconds",
+                "experiment_unit_seconds",
+                "compute_occupancy_ratio",
+                "total_turns",
+                "total_tokens",
+                "cost_usd",
+                "cache_hit_rate",
+                "by_role",
+            )
+            if k in usage
+        }
+        if isinstance(usage, Mapping)
+        else {}
+    )
+    headlines["explorations"] = (
+        {
+            k: explorations[k]
+            for k in (
+                "total_items",
+                "status_counts",
+                "multi_stage_screened_items",
+                "total_failed_attempts",
+                "active_items",
+                "high_cost_or_retry_items",
+                "recent_rejected_directions",
+                "recent_retired_or_failed_items",
+                "mature_items",
+            )
+            if k in explorations
+        }
+        if isinstance(explorations, Mapping)
+        else {}
+    )
+    headlines["tool_and_turn_friction"] = dict(friction) if isinstance(friction, Mapping) else {}
+    headlines["artifacts_and_transcripts"] = (
+        dict(artifacts) if isinstance(artifacts, Mapping) else {}
+    )
+    if isinstance(ref_list, list) and ref_list:
+        headlines["reference_sessions"] = ref_list
+    return headlines

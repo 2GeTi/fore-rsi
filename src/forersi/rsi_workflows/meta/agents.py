@@ -6,7 +6,7 @@
 from typing import TYPE_CHECKING, ClassVar, Literal, cast
 
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError
 
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
@@ -56,6 +56,13 @@ class WorkflowEvolutionSubmission(BaseModel):
         default_factory=list,
         description="Optional concrete Layer-1 directions queued for Explorer workgroups.",
     )
+    explorer_concurrency_cap: PositiveInt | None = Field(
+        default=None,
+        description=(
+            "Optional online Explorer concurrency cap (>= 1) when trajectories show hardware "
+            "queue saturation; omit or pass null to use the full configured Explorer quota."
+        ),
+    )
 
 
 class MetaArchitectAgent(BaseAgent):
@@ -96,6 +103,8 @@ class MetaArchitectAgent(BaseAgent):
         self,
         *,
         task_revision: "TaskRevision",
+        digest_json: str | None = None,
+        digest_path: "Path | None" = None,
         checker_feedback: str | None = None,
     ) -> WorkflowEvolutionSubmission | None:
         """Craft initial workflow revision `v1` before Layer-1 exploration starts."""
@@ -104,6 +113,8 @@ class MetaArchitectAgent(BaseAgent):
             "architect/bootstrap.j2",
             {
                 "task_file_path": task_revision.revision_file_path.resolve(),
+                "digest_json": digest_json,
+                "digest_path": digest_path,
                 "checker_feedback": checker_feedback,
             },
         )
@@ -218,6 +229,7 @@ async def submit_workflow_evolution(
     converged: bool = False,
     nudges: dict[str, str] | None = None,
     suggested_directions: list[str] | None = None,
+    explorer_concurrency_cap: PositiveInt | None = None,
     *,
     architect: MetaArchitectAgent,
 ) -> dict[str, object]:
@@ -230,6 +242,7 @@ async def submit_workflow_evolution(
             converged=converged,
             nudges=nudges or {},
             suggested_directions=suggested_directions or [],
+            explorer_concurrency_cap=explorer_concurrency_cap,
         )
     except ValidationError as error:
         raise ToolError(f"Invalid workflow evolution submission: {error}") from error
@@ -244,6 +257,7 @@ async def submit_workflow_evolution(
         "accepted": True,
         "converged": payload.converged,
         "changed_files": payload.changed_files,
+        "explorer_concurrency_cap": payload.explorer_concurrency_cap,
     }
 
 

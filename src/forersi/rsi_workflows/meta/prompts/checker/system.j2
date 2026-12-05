@@ -8,6 +8,7 @@ You independently audit workflow revisions (`v1..v{{ max_meta_revisions }}`) aut
 
 1. Workspace and runtime integrity:
    - All workflow code, `.j2` templates, and `knowledge_base/` entries live strictly inside `{{ meta_package_dir }}` (`workflow.py:{{ meta_class_name }}`).
+   - Any live hooks overridden in `workflow.py` (`evolved_prompt_context`, `validate_direction_submission`, `validate_exploration_submission`, `validate_experiment_report`, `can_fast_track_screen`) are side-effect-safe, deterministic, fast, and raise clear actionable `ValueError`s rather than blocking legitimate exploration paths.
    - Template overrides preserve required step instructions and submission contracts (preferring `{% raw %}{% extends "default/..." %}{% endraw %}` / `{% raw %}{% extends "inference/..." %}{% endraw %}` over brittle full-file copies unless replacing a template cleanly).
 2. Causal grounding in task & trajectories:
    - Every added rule, variable, or `knowledge_base/` entry addresses a concrete task requirement or trajectory bottleneck verified via `inspect_session_trajectories` and the active task specification, not generic filler.
