@@ -47,7 +47,11 @@ from forersi.agent_runtimes.ephemeral import (
     terminate_ephemeral_tree,
     wait_for_leader_exit,
 )
-from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
+from forersi.agent_runtimes.installation import (
+    find_installed_cli,
+    get_or_install_cli,
+    resolve_cli_executable,
+)
 from forersi.agent_runtimes.pricing import float_field, int_field
 from forersi.agent_runtimes.tool_mcp import (
     AgentTool,
@@ -141,12 +145,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         Called by `sessions.host` before session creation and by `AgentRuntime.start()`.
         """
         if launcher := os.environ.get("FORERSI_CLAUDE_EXECUTABLE"):
-            executable = shutil.which(os.path.expanduser(launcher))
+            executable = resolve_cli_executable(os.path.expanduser(launcher))
             if executable is None:
                 raise FileNotFoundError(
                     f"FORERSI_CLAUDE_EXECUTABLE is not an executable: {launcher!r}"
                 )
-            return Path(executable).absolute()
+            return executable
         return await get_or_install_cli(
             cls.harness_name,
             Path.home() / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude"),
@@ -186,8 +190,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     async def can_open_standby(cls, *, model: str | None = None) -> bool:
         """Return non-interactively whether `claude` is installed and signed in."""
         if launcher := os.environ.get("FORERSI_CLAUDE_EXECUTABLE"):
-            found = shutil.which(os.path.expanduser(launcher))
-            executable = Path(found).absolute() if found is not None else None
+            executable = resolve_cli_executable(os.path.expanduser(launcher))
         else:
             executable = find_installed_cli(
                 cls.harness_name,

@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import platform
+import re
 import sqlite3
 from collections.abc import Sequence
 from contextlib import suppress
@@ -122,9 +123,10 @@ class CodexAgentRuntime(AgentRuntime):
         """
         if executable := cls.find_executable():
             return executable
-        return await get_or_install_cli(
-            "codex.exe" if os.name == "nt" else cls.harness_name,
-            cls.default_bin_directory() / ("codex.exe" if os.name == "nt" else "codex"),
+        installed = cls.default_bin_directory() / ("codex.exe" if os.name == "nt" else "codex")
+        fallback = await get_or_install_cli(
+            cls.harness_name,
+            installed,
             (
                 "https://chatgpt.com/codex/install.ps1"
                 if os.name == "nt"
@@ -132,6 +134,7 @@ class CodexAgentRuntime(AgentRuntime):
             ),
             environment={"CODEX_NON_INTERACTIVE": "1"},
         )
+        return cls.find_executable() or fallback
 
     @classmethod
     async def can_open_standby(cls, *, model: str | None = None) -> bool:
@@ -163,27 +166,17 @@ class CodexAgentRuntime(AgentRuntime):
     def find_executable(cls) -> Path | None:
         """Resolve the native CLI for startup, standby checks, and native-thread cleanup.
 
-        Windows npm shims invoke cmd.exe, whose command-line limit truncates role prompts.
-        Prefer the selected npm package's bundled executable, then a native PATH/user install.
+        Windows npm/pnpm/Yarn shims invoke `cmd.exe`, whose 8,191-char limit and quote parsing
+        corrupt `-c developer_instructions=...` and `-c mcp_servers.forersi.*`. Unwrap package
+        manager shims to their bundled `codex.exe`, then prefer a native `codex.exe` on `PATH`
+        before falling back to a standalone `.cmd`/`.bat` wrapper.
         """
         installed = cls.default_bin_directory() / ("codex.exe" if os.name == "nt" else "codex")
         executable = find_installed_cli(cls.harness_name, installed)
         if executable is None or os.name != "nt" or executable.suffix.lower() == ".exe":
             return executable
-        architecture = "arm64" if platform.machine().lower() in {"arm64", "aarch64"} else "x64"
-        triple = "aarch64" if architecture == "arm64" else "x86_64"
-        npm_modules = executable.parent / "node_modules"
-        package = npm_modules / "@openai" / "codex"
-        for root in (package / "node_modules", npm_modules):
-            native = (
-                root / "@openai" / f"codex-win32-{architecture}" / "vendor"
-                / f"{triple}-pc-windows-msvc" / "bin" / "codex.exe"
-            )
-            if native.is_file():
-                return native
-        legacy = package / "vendor" / f"{triple}-pc-windows-msvc" / "codex" / "codex.exe"
-        if legacy.is_file():
-            return legacy
+        if native := unwrap_windows_codex_shim(executable):
+            return native
         return find_installed_cli("codex.exe", installed) or executable
 
     @classmethod
@@ -786,4 +779,78 @@ def check_local_codex_auth() -> bool | None:
         for k in ("access_token", "refresh_token", "id_token")
     ):
         return True
+    return None
+
+
+SHIM_CODEX_PACKAGE_RE = re.compile(
+    r'(?:"([^"\r\n]*?@openai[\\/]+codex)(?:[\\/][^"\r\n]*)?"|'
+    r"([^\s\"'\r\n]*?@openai[\\/]+codex)(?:[\\/][^\s\"'\r\n]*)?)",
+    re.IGNORECASE,
+)
+
+
+def unwrap_windows_codex_shim(executable: Path, *, machine: str | None = None) -> Path | None:
+    """Resolve the bundled native `codex.exe` behind a Windows npm, pnpm, or Yarn `.cmd`/`.bat` shim.
+
+    Called by `CodexAgentRuntime.find_executable()`. Inspects both the sibling `node_modules`
+    layout next to `executable` and any `@openai/codex` package root referenced inside the batch
+    shim (resolving pnpm/Yarn junctions so sibling `@openai/codex-win32-*` packages are found).
+    Returns `None` when `executable` is a standalone wrapper without a bundled `codex.exe`.
+    """
+    raw_arch = (machine if machine is not None else platform.machine()).lower()
+    architecture = "arm64" if raw_arch in {"arm64", "aarch64"} else "x64"
+    triple = "aarch64" if architecture == "arm64" else "x86_64"
+
+    raw_packages: list[Path] = [executable.parent / "node_modules" / "@openai" / "codex"]
+    if executable.suffix.lower() in {".cmd", ".bat"} and executable.is_file():
+        with suppress(OSError):
+            shim_text = executable.read_text(encoding="utf-8", errors="ignore")[:16384]
+            shim_dir = f"{executable.parent}{os.sep}"
+            for match in SHIM_CODEX_PACKAGE_RE.finditer(shim_text):
+                raw_ref = match.group(1) or match.group(2)
+                if not raw_ref:
+                    continue
+                expanded = re.sub(
+                    r"%(?:~dp0|dp0%)[\\/]*",
+                    lambda _: shim_dir,
+                    raw_ref,
+                    flags=re.IGNORECASE,
+                )
+                expanded = os.path.expandvars(expanded).replace("\\", "/")
+                candidate = Path(expanded)
+                if not candidate.is_absolute():
+                    candidate = executable.parent / candidate
+                raw_packages.append(Path(os.path.normpath(candidate)))
+
+    package_dirs: list[Path] = []
+    for pkg in raw_packages:
+        if pkg not in package_dirs:
+            package_dirs.append(pkg)
+        with suppress(OSError):
+            resolved = pkg.resolve()
+            if resolved not in package_dirs:
+                package_dirs.append(resolved)
+
+    for pkg_dir in package_dirs:
+        module_roots = [pkg_dir / "node_modules"]
+        if pkg_dir.parent.name.lower() == "@openai":
+            module_roots.append(pkg_dir.parent.parent)
+        for root in module_roots:
+            native = (
+                root
+                / "@openai"
+                / f"codex-win32-{architecture}"
+                / "vendor"
+                / f"{triple}-pc-windows-msvc"
+                / "bin"
+                / "codex.exe"
+            )
+            if native.is_file():
+                return native.absolute()
+        for vendor_subdir in ("bin", "codex"):
+            vendor_exe = (
+                pkg_dir / "vendor" / f"{triple}-pc-windows-msvc" / vendor_subdir / "codex.exe"
+            )
+            if vendor_exe.is_file():
+                return vendor_exe.absolute()
     return None

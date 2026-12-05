@@ -116,8 +116,17 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
         if isinstance(exc, FileNotFoundError):
             return
         if isinstance(exc, PermissionError):
+            parent = os.path.dirname(failed_path)
+            if parent:
+                with suppress(OSError):
+                    os.chmod(parent, stat.S_IRWXU)
             with suppress(OSError):
-                os.chmod(failed_path, stat.S_IWRITE | stat.S_IREAD)
+                mode = (
+                    stat.S_IRWXU
+                    if os.path.isdir(failed_path)
+                    else stat.S_IWRITE | stat.S_IREAD
+                )
+                os.chmod(failed_path, mode)
             try:
                 func(failed_path)
                 return
