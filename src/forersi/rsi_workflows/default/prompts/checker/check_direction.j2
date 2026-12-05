@@ -10,11 +10,25 @@ Review {{ batch_items | length }} concurrent direction proposals side by side ({
 ### Item {{ entry.exploration_id }} ({{ entry.name }})
 {{ entry.exploration_item }}
 Proposal file: `{{ entry.exploration_record_path }}`
+{% if entry.record_excerpt is defined and entry.record_excerpt %}
+Proposal record (`record.md`):
+{{ entry.record_excerpt }}
+{% endif %}
 {% endfor %}
 {% else %}
 Should this workgroup pursue the direction proposed in this pending exploration item?
 
 {{ exploration_item }}
+{% if record_excerpt is defined and record_excerpt %}
+
+Proposal record (`{{ exploration_record_path }}`):
+{{ record_excerpt }}
+{% endif %}
+{% endif %}
+{% if frontier_brief_excerpt is defined and frontier_brief_excerpt %}
+
+Current frontier brief (`{{ frontier_brief_path }}`):
+{{ frontier_brief_excerpt }}
 {% endif %}
 {% if active_items is defined and active_items %}
 Active sibling branches in flight: {{ active_items | tojson }}
@@ -22,7 +36,7 @@ Active sibling branches in flight: {{ active_items | tojson }}
 Session resource telemetry: {{ pace_telemetry | tojson }}
 {% endif %}
 
-Batch-read `{{ frontier_brief_path }}`, `{{ target_profile_path }}` (when present under `{{ shared_directory }}`), and {% if batch_items is defined and batch_items %}every assigned `Proposal file` (`record.md`){% else %}`{{ exploration_record_path }}`{% endif %} in parallel on your first turn (consulting `query_explorations`, parent records under `{{ pool_directory }}`, KB entries, or targeted local source lines only where a specific claim needs verification—never running remote SSH or builds).{% if batch_items is defined and batch_items %} Calibrate ambition across the batch: welcome distinct mechanisms racing on the same dominant bottleneck, and when proposals duplicate a mechanism or offer shallow knob tweaks of a peer's deeper design, approve only the strongest design while guiding rejected peers toward orthogonal structural or algorithmic frontiers.{% endif %} Focus on ceiling, novelty, soundness, and Stage-1 falsifiability rather than line-by-line code checks.
+Use any inline `Proposal record` and `frontier_brief.md` snapshots above directly without re-reading them unless truncated; batch-read `{{ target_profile_path }}` (when present under `{{ shared_directory }}`) or{% if batch_items is defined and batch_items %} any non-inlined `Proposal file`{% else %} `{{ exploration_record_path }}` (if not inlined above){% endif %} on demand, consulting `query_explorations`, parent records under `{{ pool_directory }}`, KB entries, or targeted local source lines only where a specific claim needs verification—never running remote SSH or builds.{% if batch_items is defined and batch_items %} Calibrate ambition across the batch: welcome distinct mechanisms racing on the same dominant bottleneck, and when proposals duplicate a mechanism or offer shallow knob tweaks of a peer's deeper design, approve only the strongest design while guiding rejected peers toward orthogonal structural or algorithmic frontiers.{% endif %} Focus on ceiling, novelty, soundness, and Stage-1 falsifiability rather than line-by-line code checks.
 {% set session_kb = knowledge_base.active_session_index_path("knowledge") %}
 {% set session_meta = knowledge_base.active_session_index_path("meta-knowledge") %}
 {% set builtin_kb = knowledge_base.active_builtin_index_paths("knowledge") %}

@@ -169,13 +169,14 @@ class MetaWorkflowMixin(DefaultWorkflow):
             self.exploration.wake_dispatcher()
 
     def mount_evolved_package(self, manifest: MetaWorkflowManifest) -> None:
-        """Hot-mount `<workflow_slug>/prompts/`, `knowledge_base/`, and `evolved_prompt_context`."""
+        """Hot-mount the committed `revisions/vK/` snapshot (isolated from in-progress `<slug>/` edits)."""
+        pkg_dir = self.meta_store.active_package_directory(manifest)
         loaded_cls = self.meta_store.validate_package(
             manifest,
             fallback_prompts_dirs=super().active_prompts_dirs(),
             required_base_cls=DefaultWorkflow,
+            package_dir=pkg_dir,
         )
-        pkg_dir = self.meta_store.package_directory(manifest)
         prompts_dir = (pkg_dir / "prompts").resolve()
         kb_dir = (pkg_dir / KNOWLEDGE_BASE_DIR_NAME).resolve()
         self.evolved_prompts_dir = prompts_dir if prompts_dir.is_dir() else None

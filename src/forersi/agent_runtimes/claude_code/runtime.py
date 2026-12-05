@@ -593,8 +593,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     async def reset_conversation(self) -> bool:
         """Archive `.session` while keeping prior `<uuid>.jsonl` transcripts for monotonic usage."""
         async with self.lifecycle, self.message_lock:
-            if not self.dormant:
-                await self.suspend_to_dormant_pane()
+            await self.prepare_for_conversation_reset()
             session_file = self.get_agent_file_path(".session")
             had_session = session_file.is_file()
             if had_session:

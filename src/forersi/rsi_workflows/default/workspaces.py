@@ -28,10 +28,12 @@ __all__ = [
     "archive_retired_workspace",
     "check_workspace_claim",
     "inside_directory",
+    "read_bounded_markdown",
     "reclaim_retired_workspaces",
     "release_empty_checkout",
     "require_populated_checkout",
     "same_directory",
+    "summarize_workspace_diff",
 ]
 
 MAX_ARCHIVED_DIFF_BYTES = 512 * 1024
@@ -224,6 +226,146 @@ def release_empty_checkout(checkout_path: str | None, workspaces_directory: Path
             return
         if inside_directory(checkout.resolve(), workspaces_directory.resolve()):
             checkout.rmdir()
+
+
+def read_bounded_markdown(path: Path | None, *, max_chars: int = 8_000) -> str | None:
+    """Read a regular UTF-8 file up to `max_chars`, preserving head and tail when truncated.
+
+    Called by `CheckerAgent` and `ExplorerAgent` to inline compact `record.md`,
+    `experiment_report.md`, and `frontier_brief.md` snapshots directly into turn prompts so
+    zero-context reviewers and concluding Explorers avoid redundant file-read tool round-trips.
+    """
+    if path is None or max_chars <= 0:
+        return None
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    if len(text) <= max_chars:
+        return text
+    head_budget = max(200, max_chars // 3)
+    tail_budget = max(200, max_chars - head_budget)
+    omitted = max(0, len(text) - head_budget - tail_budget)
+    return (
+        f"{text[:head_budget].rstrip()}\n\n"
+        f"... [truncated {omitted} chars; inspect `{path}` on disk if needed] ...\n\n"
+        f"{text[-tail_budget:].lstrip()}"
+    )
+
+
+def summarize_workspace_diff(
+    checkout_path: str | Path | None,
+    *,
+    max_chars: int = 12_000,
+) -> str | None:
+    """Return a bounded `git status --short` and `git diff HEAD` snapshot for `checkout_path`.
+
+    Called by `CheckerAgent.request_review` during `check_exploration` so zero-context Checkers
+    can verify routine candidate edits in a single turn while inspecting large files on demand.
+    """
+    if not checkout_path or max_chars <= 0:
+        return None
+    try:
+        checkout = Path(checkout_path)
+        if checkout.is_symlink() or not checkout.is_dir():
+            return None
+        checkout_root = checkout.resolve()
+    except OSError:
+        return None
+    if not (checkout_root / ".git").exists():
+        return None
+    try:
+        status_proc = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.quotepath=false",
+                "-C",
+                str(checkout_root),
+                "status",
+                "--short",
+                "--untracked-files=all",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+        stat_proc = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.quotepath=false",
+                "-C",
+                str(checkout_root),
+                "diff",
+                "HEAD",
+                "--stat",
+                "--no-ext-diff",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+        diff_proc = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.quotepath=false",
+                "-C",
+                str(checkout_root),
+                "diff",
+                "HEAD",
+                "--no-ext-diff",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    status_text = status_proc.stdout.strip()
+    stat_text = stat_proc.stdout.strip()
+    diff_text = diff_proc.stdout.strip()
+    if not status_text and not diff_text:
+        return "(clean git checkout — no uncommitted or untracked changes vs HEAD)"
+
+    sections: list[str] = []
+    if status_text:
+        sections.append(f"# git status --short\n{status_text}")
+    if stat_text:
+        sections.append(f"# git diff HEAD --stat\n{stat_text}")
+    header = "\n\n".join(sections)
+    if not diff_text:
+        return header[:max_chars]
+    remaining = max_chars - len(header) - 32
+    if remaining <= 400:
+        return f"{header}\n\n# [diff omitted for size; inspect `{checkout_root}` directly]"
+    if len(diff_text) <= remaining:
+        return f"{header}\n\n{diff_text}" if header else diff_text
+    return (
+        f"{header}\n\n{diff_text[:remaining].rstrip()}\n"
+        f"... [diff truncated at {max_chars} chars; inspect `{checkout_root}` on demand]"
+    )
 
 
 def archive_retired_workspace(checkout: Path, patch_file: Path) -> None:

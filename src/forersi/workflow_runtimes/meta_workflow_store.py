@@ -141,6 +141,8 @@ class MetaWorkflowManifest(BaseModel):
             return "converged"
         if self.revision == 0:
             return "bootstrapping"
+        if self.history and self.history[-1].stage != "bootstrap":
+            return "observing"
         if self.revision == 1:
             return "probing"
         return "observing"
@@ -222,6 +224,40 @@ class MetaWorkflowStore:
     def revision_snapshot_directory(self, revision: int) -> Path:
         """Return `<session>/meta_workflow/revisions/v<revision>`."""
         return self.revisions_dir / f"v{revision}"
+
+    def active_package_directory(self, manifest: MetaWorkflowManifest | None = None) -> Path:
+        """Return the immutable committed `revisions/vK/` snapshot when available, else `<slug>/`."""
+        active = manifest or self.read_manifest()
+        if active is not None and active.revision >= 1:
+            snap = self.revision_snapshot_directory(active.revision)
+            if snap.is_dir():
+                return snap
+        return self.package_directory(active)
+
+    def restore_working_package(self, manifest: MetaWorkflowManifest | None = None) -> None:
+        """Reset `<slug>/` to the latest committed `revisions/vK/` snapshot (or clean `v0` scaffold).
+
+        Called by `MetaEvolutionSubflow.run_round` whenever an evolution attempt is rejected,
+        cancelled, or interrupted so unapproved edits never linger in `<slug>/`.
+        """
+        active = manifest or self.read_manifest()
+        if active is None:
+            return
+        pkg = self.package_directory(active)
+        if active.revision >= 1:
+            snap = self.revision_snapshot_directory(active.revision)
+            if snap.is_dir():
+                if pkg.exists():
+                    shutil.rmtree(pkg)
+                shutil.copytree(
+                    snap,
+                    pkg,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+                )
+                return
+        if pkg.exists():
+            shutil.rmtree(pkg)
+        self.ensure_package_files(active)
 
     def workflow_file_spec(self, manifest: MetaWorkflowManifest | None = None) -> str:
         """Return the canonical `--workflow <abs_path>/workflow.py:<ClassName>` spec."""
@@ -352,6 +388,7 @@ class MetaWorkflowStore:
         required_base_cls: type[BaseWorkflow] = BaseWorkflow,
         forersi_source_root: Path | None = None,
         baseline_source_stats: SourceStatMap | None = None,
+        package_dir: Path | None = None,
     ) -> type[Any]:
         """Validate containment, base-code immutability, Python class, Jinja2 templates, and knowledge tree."""
         if (
@@ -365,7 +402,7 @@ class MetaWorkflowStore:
                 f"{self.directory} and submit base improvements via `propose_base_patch` instead."
             )
 
-        pkg = self.package_directory(manifest)
+        pkg = package_dir if package_dir is not None else self.package_directory(manifest)
         if not pkg.is_dir():
             raise ValueError(f"Evolved workflow package directory is missing: {pkg}")
         verify_directory_containment(self.directory)
@@ -423,7 +460,7 @@ class MetaWorkflowStore:
         manifest.active_stage = (
             "converged"
             if manifest.converged
-            else ("probing" if next_rev == 1 else "observing")
+            else ("probing" if stage == "bootstrap" else "observing")
         )
         manifest.history.append(record)
         self.write_readme(manifest)

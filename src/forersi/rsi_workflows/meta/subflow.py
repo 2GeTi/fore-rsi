@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Mapping
 from contextlib import suppress
 from time import monotonic
 from typing import TYPE_CHECKING, ClassVar
@@ -28,6 +29,7 @@ from loguru import logger
 
 from forersi.agent_runtimes.saved_transcript import discover_saved_members
 from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.base_agent import (
     AgentTransientTurnError,
     extract_quota_errors,
@@ -35,6 +37,7 @@ from forersi.workflow_runtimes.base_agent import (
 from forersi.workflow_runtimes.meta_workflow_store import (
     MetaActiveStage,
     MetaRevisionStage,
+    MetaWorkflowManifest,
 )
 from forersi.workflow_runtimes.trajectory_digest import (
     build_trajectory_digest,
@@ -50,7 +53,6 @@ from .agents import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from pathlib import Path
 
     from forersi.workflow_runtimes.task import TaskRevision
@@ -95,32 +97,50 @@ class MetaEvolutionSubflow:
         self.workspace_id = workspace_id
         self.workgroup: Workgroup | None = None
 
+    def needs_cold_bootstrap(self, manifest: MetaWorkflowManifest) -> bool:
+        """Return True when `t=0` bootstrap has a generic base (`default`) or `--reference` history.
+
+        Domain-specialized workflows such as `meta_inference` already ship curated role prompts and
+        playbooks; when no `--reference` trajectories are attached, deferring the first LLM evolution
+        round until Probe Wave 1 avoids blind zero-evidence prompt churn while keeping `cap = 2`.
+        """
+        return manifest.base_workflow_name == "default" or bool(self.workflow.reference_sessions)
+
     def prepare_for_launch(self) -> None:
         """Scaffold or remount `<session>/meta_workflow/` and install probe caps before Layer 1 starts."""
         manifest = self.workflow.meta_store.ensure_scaffold()
         if manifest.revision >= 1:
-            cap = PROBE_EXPLORER_CAP if (manifest.revision == 1 and not manifest.converged) else None
+            resolved = manifest.resolved_active_stage()
             stage: MetaActiveStage = (
                 "converged"
                 if manifest.converged or manifest.revision >= manifest.max_revisions
-                else ("probing" if manifest.revision == 1 else "observing")
+                else ("probing" if resolved in ("bootstrapping", "probing") else "observing")
             )
+            cap = PROBE_EXPLORER_CAP if stage == "probing" else None
             self.workflow.meta_store.set_active_stage(manifest, stage)
             self.workflow.set_explorer_quota_cap(cap)
             self.workflow.mount_evolved_package(manifest)
             return
 
-        self.workflow.meta_store.set_active_stage(manifest, "bootstrapping")
+        initial_stage: MetaActiveStage = (
+            "bootstrapping" if self.needs_cold_bootstrap(manifest) else "probing"
+        )
+        self.workflow.meta_store.set_active_stage(manifest, initial_stage)
         self.workflow.set_explorer_quota_cap(PROBE_EXPLORER_CAP)
 
     async def run(self, start_revision: TaskRevision | None = None) -> None:
-        """Drive `v1` (`bootstrap`), `v2` (`probe`), and `v3` (`co_evolve`) concurrently with Layer 1."""
+        """Drive `bootstrap` (when needed), `probe`, and `co_evolve` concurrently with Layer 1."""
         try:
             pre_v1_progress: dict[str, tuple[str, int]] = {}
             pre_v1_friction = 0
-            # Stage 1: Bootstrap initial `v1` concurrently with `#0` baseline warm-up on cold starts.
+            # Stage 1: Bootstrap initial `v1` on generic `default` or `--reference` cold starts.
             manifest = self.workflow.meta_store.ensure_scaffold()
-            if manifest.revision == 0 and not manifest.converged and not self.should_stop():
+            if (
+                manifest.revision == 0
+                and not manifest.converged
+                and self.needs_cold_bootstrap(manifest)
+                and not self.should_stop()
+            ):
                 revision = self.workflow.task.current_task or start_revision
                 if revision is None:
                     return
@@ -154,9 +174,14 @@ class MetaEvolutionSubflow:
                 await self.workflow.apply_evolved_revision(manifest, submission)
                 self.workflow.save_checkpoint()
 
-            # Stage 2: Observe Probe Wave 1, then evolve `v2` and lift the Explorer concurrency cap.
+            # Stage 2: Observe Probe Wave 1, then evolve from real trajectories and lift Explorer cap.
             manifest = self.workflow.meta_store.ensure_scaffold()
-            if manifest.revision == 1 and not manifest.converged and not self.should_stop():
+            if (
+                not manifest.converged
+                and manifest.revision < manifest.max_revisions
+                and manifest.resolved_active_stage() in ("bootstrapping", "probing")
+                and not self.should_stop()
+            ):
                 self.publish_stage("probing")
                 await self.wait_for_probe_evidence(
                     pre_v1_progress=pre_v1_progress,
@@ -192,9 +217,14 @@ class MetaEvolutionSubflow:
                 elif not self.should_stop():
                     self.publish_stage("observing")
 
-            # Stage 3: Observe post-`v2` frontier progress, apply at most one `v3` refinement, and park.
+            # Stage 3: Observe post-probe frontier progress, apply at most one final refinement, and park.
             manifest = self.workflow.meta_store.ensure_scaffold()
-            if manifest.revision == 2 and not manifest.converged and not self.should_stop():
+            if (
+                not manifest.converged
+                and manifest.revision < manifest.max_revisions
+                and manifest.resolved_active_stage() == "observing"
+                and not self.should_stop()
+            ):
                 self.publish_stage("observing")
                 settled_watermark, friction_watermark, watchdog_watermark = self.evidence_counters()
                 await self.wait_for_coevolve_evidence(
@@ -239,8 +269,22 @@ class MetaEvolutionSubflow:
                         if manifest_final.converged
                         else (
                             "bootstrapping"
-                            if manifest_final.revision == 0
-                            else ("probing" if manifest_final.revision == 1 else "observing")
+                            if (
+                                manifest_final.revision == 0
+                                and self.needs_cold_bootstrap(manifest_final)
+                            )
+                            else (
+                                "probing"
+                                if (
+                                    manifest_final.revision == 0
+                                    or (
+                                        manifest_final.revision == 1
+                                        and bool(manifest_final.history)
+                                        and manifest_final.history[-1].stage == "bootstrap"
+                                    )
+                                )
+                                else "observing"
+                            )
                         )
                     )
                     self.workflow.meta_store.set_active_stage(manifest_final, fallback_stage)
@@ -269,6 +313,7 @@ class MetaEvolutionSubflow:
         group = await self.ensure_active_meta_workgroup()
         if group is None:
             return None
+        approved_submission: WorkflowEvolutionSubmission | None = None
         try:
             architect = group.member(MetaArchitectAgent)
             checker = group.member(MetaCheckerAgent)
@@ -276,11 +321,23 @@ class MetaEvolutionSubflow:
             await checker.reset_conversation_if_bloated()
             self.workflow.refresh_source_guard()
 
-            digest = build_trajectory_digest(
-                self.workflow.session_directory,
-                reference_sessions=self.workflow.reference_sessions,
-            )
-            digest_json = json.dumps(digest, ensure_ascii=False, indent=2)
+            digest_path: Path | None = None
+            digest_json = "{}"
+            if stage != "bootstrap":
+                digest = build_trajectory_digest(
+                    self.workflow.session_directory,
+                    reference_sessions=self.workflow.reference_sessions,
+                )
+                digest_path = self.workflow.meta_store.directory / "latest_digest.json"
+                write_private_text(
+                    digest_path,
+                    json.dumps(digest, ensure_ascii=False, indent=2) + "\n",
+                )
+                digest_json = json.dumps(
+                    summarize_digest_headlines(digest),
+                    ensure_ascii=False,
+                    indent=2,
+                )
             review_limit = max(1, min(self.workflow.config.max_attempts, 2))
             feedback: str | None = None
             latest: WorkflowEvolutionSubmission | None = None
@@ -298,6 +355,7 @@ class MetaEvolutionSubflow:
                         stage=stage,
                         task_revision=task_revision,
                         digest_json=digest_json,
+                        digest_path=digest_path,
                         checker_feedback=feedback,
                     )
                 if latest is None or self.should_stop():
@@ -307,18 +365,24 @@ class MetaEvolutionSubflow:
                     task_revision=task_revision,
                     submission=latest,
                     digest_json=digest_json,
+                    digest_path=digest_path,
                 )
                 if decision is None:
                     logger.warning(
-                        "MetaChecker returned no decision on {} attempt {}/{}; accepting validated package.",
+                        "MetaChecker returned no decision on {} attempt {}/{}; rejecting unapproved candidate.",
                         stage,
                         attempt,
                         review_limit,
                     )
-                    return latest
+                    feedback = (
+                        "MetaChecker did not submit an approval verdict; keep the workflow "
+                        "changes minimal, valid, and causally grounded, then resubmit."
+                    )
+                    continue
                 approved, feedback = decision
                 if approved:
-                    return latest
+                    approved_submission = latest
+                    return approved_submission
                 logger.info(
                     "MetaChecker requested revision on {} (attempt {}/{}): {}",
                     stage,
@@ -345,6 +409,9 @@ class MetaEvolutionSubflow:
                 return None
             raise
         finally:
+            if approved_submission is None and not self.workflow.storage_abandoned:
+                with suppress(OSError):
+                    self.workflow.meta_store.restore_working_package()
             if group.agents and not self.workflow.shutting_down:
                 await group.park_members()
 
@@ -491,3 +558,43 @@ def discover_meta_saved_names(session_directory: Path) -> dict[str, str]:
         ):
             saved[MetaCheckerAgent.role_name] = agent_name
     return saved
+
+
+def summarize_digest_headlines(digest: Mapping[str, object]) -> dict[str, object]:
+    """Extract compact headline metrics from `build_trajectory_digest` to avoid large inline JSON."""
+    usage = digest.get("usage")
+    pool_eff = digest.get("pool_efficiency")
+    friction = digest.get("log_friction")
+    saved_tr = digest.get("saved_transcripts")
+    ref_list = digest.get("reference_sessions")
+    watchdog_list = digest.get("watchdog_reports")
+    return {
+        "usage": (
+            {
+                k: usage[k]
+                for k in ("total", "by_role", "active_seconds", "experiment_seconds", "compute_occupancy_ratio")
+                if k in usage
+            }
+            if isinstance(usage, Mapping)
+            else {}
+        ),
+        "pool_efficiency": (
+            {
+                k: pool_eff[k]
+                for k in (
+                    "total_items",
+                    "status_counts",
+                    "multi_stage_screened_items",
+                    "recent_rejected_directions",
+                    "recent_retired_or_failed_items",
+                )
+                if k in pool_eff
+            }
+            if isinstance(pool_eff, Mapping)
+            else {}
+        ),
+        "log_friction": friction if isinstance(friction, Mapping) else {},
+        "saved_transcript_count": len(saved_tr) if isinstance(saved_tr, list) else 0,
+        "watchdog_report_count": len(watchdog_list) if isinstance(watchdog_list, list) else 0,
+        "reference_session_count": len(ref_list) if isinstance(ref_list, list) else 0,
+    }

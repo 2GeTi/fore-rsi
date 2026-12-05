@@ -15,7 +15,9 @@ Review `MetaArchitect`'s proposed `{{ stage }}` evolution (`v{{ target_revision 
 {% endif %}
 
 ### Session Forensics Digest
-
+{% if digest_path is defined and digest_path %}
+Full forensics digest file: `{{ digest_path }}`
+{% endif %}
 ```json
 {{ digest_json }}
 ```
