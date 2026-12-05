@@ -2955,7 +2955,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                     f"Expected one-shot multiplex onto `gpu0` after `accept_additional=True`, got entry={team.entries.get(mux_item_id)}, capacity={team.member_capacity}"
                 )
 
-            # Drain all active background runs on `exp1`, then verify `50k` rotates at the `45k` drained-wave boundary.
+            # Drain all active background runs on `exp1`, then verify `95k` rotates at the `90k` wave boundary.
             team.entries.pop("hold-3", None)
             for active_id in (bg_base_id, free_follow_id, pipeline_rot_id, mux_item_id):
                 team.finish_measurement(
@@ -2968,7 +2968,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                         estimated_seconds=60,
                     ),
                 )
-            append_exp1_prompt_tokens(50_000)
+            append_exp1_prompt_tokens(95_000)
             team.queue_exploration_item_for_experiment(drained_wave_id)
             async with asyncio.TaskGroup() as tg:
                 team.dispatch_to_idle_experimenters(tg)

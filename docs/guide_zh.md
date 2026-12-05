@@ -77,12 +77,12 @@ forersi --session my-task --harness claude --model sonnet --effort high
 
 ### 上下文窗口与自动压缩
 
-ForeRSI 会根据所选模型的容量上限尽可能按最大窗口自动配置——默认目标为 100 万 token——并在使用率达到有效窗口 80% 时自动将较早历史压缩为摘要：
+ForeRSI 会根据所选模型的容量上限尽可能按最大窗口自动配置——默认目标为 100 万 token——并在使用率达到有效窗口 60% 时自动将较早历史压缩为摘要：
 
-- Pi 按工作流会话解析各模型的物理上限（含 OpenAI API 与 ChatGPT Codex 的长上下文上限），在最高 100 万目标内配置窗口并按 80% 阈值自动压缩，不修改个人配置文件；若你在 `models.json` 中显式定义模型或覆盖窗口大小，以显式配置为准。
-- Codex 从 `model_catalog_json`、`models_cache.json` 或已知模型上限自动解析各模型支持的最大窗口（上限 100 万），并在未手动覆盖窗口或压缩配置时设置 80% 回合后自动压缩阈值。
-- Claude Code 在模型需要且当前账号或提供商具备权限时自动选用 `[1m]` 变体，通过 `--autocompact` 将自动压缩窗口限制在 100 万与模型自身上限的较小值，为非 Claude 网关模型按实际容量注入 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`，并在未预先配置时注入 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=80`。
-- Antigravity 使用各模型原生的最大上下文窗口，并在未预先设置时将 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 设为 ForeRSI 目标窗口预算的 80%。
+- Pi 按工作流会话解析各模型的物理上限（含 OpenAI API 与 ChatGPT Codex 的长上下文上限），在最高 100 万目标内配置窗口并按 60% 阈值自动压缩，不修改个人配置文件；若你在 `models.json` 中显式定义模型或覆盖窗口大小，以显式配置为准。
+- Codex 从 `model_catalog_json`、`models_cache.json` 或已知模型上限自动解析各模型支持的最大窗口（上限 100 万），并在未手动覆盖窗口或压缩配置时设置 60% 回合后自动压缩阈值。
+- Claude Code 在模型需要且当前账号或提供商具备权限时自动选用 `[1m]` 变体，通过 `--autocompact` 将自动压缩窗口限制在 100 万与模型自身上限的较小值，为非 Claude 网关模型按实际容量注入 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`，并在未预先配置时注入 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=60`。
+- Antigravity 使用各模型原生的最大上下文窗口，并在未预先设置时将 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 设为 ForeRSI 目标窗口预算的 60%。
 
 ## 在运行中调整任务
 

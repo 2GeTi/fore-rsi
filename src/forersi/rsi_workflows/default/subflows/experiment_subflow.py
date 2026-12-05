@@ -110,7 +110,6 @@ if TYPE_CHECKING:
 
     from ..workflow import DefaultWorkflow
 
-DRAINED_EXPERIMENTER_RESET_TOKENS = 45_000
 CONTINUOUS_PIPELINE_RESET_TOKENS = 180_000
 EXPERIMENTS_WORKGROUP_NAME = "experiments"
 
@@ -895,9 +894,7 @@ class ExperimentSubflow:
             ):
                 running_ids = self.member_running_ids(member)
                 if not running_ids:
-                    await member.reset_conversation_if_bloated(
-                        max_prompt_tokens=DRAINED_EXPERIMENTER_RESET_TOKENS
-                    )
+                    await member.reset_conversation_if_bloated()
                 elif all(
                     (run := self.entries[rid].running) is not None and run.pid is not None
                     for rid in running_ids

@@ -485,9 +485,12 @@ class ExplorationSubflow:
                 if not await self.ensure_group_members(group):
                     return "task_stopped"
                 if slot.direction_feedback is None:
-                    # Start every independent round from clean zero context: settled nodes already
-                    # persist durable state in `frontier_brief.md`, `shared/`, `record.md`, and KB.
-                    await group.member(ExplorerAgent).reset_conversation()
+                    if slot.required_parent_exploration_id is not None:
+                        await group.member(ExplorerAgent).reset_conversation_if_bloated(
+                            max_prompt_tokens=180_000
+                        )
+                    else:
+                        await group.member(ExplorerAgent).reset_conversation_if_bloated()
                 selected = await self.select_direction(group, slot.current_round_spec())
             if isinstance(selected, (NewExplorationRound, NoViableDirectionFound)):
                 await self.reclaim_workspaces_if_needed()
