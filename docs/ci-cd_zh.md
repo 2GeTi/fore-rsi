@@ -39,7 +39,7 @@ pull_request / push (develop, main)
   |
   --> pre-commit（YAML/JSON/TOML、actionlint、Python 语法、ruff；涉及 terminal/ 或 docs/assets/ 时含 Linux 与 Windows 目标 rustfmt/clippy）
   --> [仅修改 Markdown 文档或 tasks/*.md 时自动跳过]
-        uv build --wheel
+        uv build --wheel --> twine check --strict
           --> 仓库外净室执行 `uv run --isolated --no-project --with dist/*.whl python -P scripts/verify_e2e.py`
 ```
 
