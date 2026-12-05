@@ -8,13 +8,12 @@ import json
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import sys
 import time
 from collections import deque
 from collections.abc import Sequence
-from contextlib import closing, suppress
+from contextlib import suppress
 from pathlib import Path
 from typing import ClassVar, Self
 from uuid import UUID, uuid4
@@ -34,13 +33,18 @@ from fore_rsi.agent_runtimes.base_runtime import (
     MessageDeliveryMode,
     RuntimeForkSource,
 )
+from fore_rsi.agent_runtimes.ephemeral import (
+    DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentResult,
+)
 from fore_rsi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
 from fore_rsi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
-from fore_rsi.config import AgentConfig, WorkflowConfig
+from fore_rsi.config import AgentConfig, ReasoningEffort, WorkflowConfig
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.utils.terminal import run_terminal
 
 from .acp import check_auth_method, extract_user_request, format_tool_label
+from .ephemeral import delete_agy_conversations, run_agy_ephemeral_subagent
 from .native_fork import fork_conversation
 from .native_status import (
     agy_python_command,
@@ -93,6 +97,7 @@ class AntigravityAgentRuntime(AgentRuntime):
     """
 
     harness_name = "agy"
+    supports_ephemeral_subagent = True
     START_ACK_TIMEOUT_SECONDS = 60.0
     DISPATCH_READY_TIMEOUT_SECONDS = 60.0
     BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS = 1800.0
@@ -971,35 +976,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                                     with suppress(ValueError):
                                         session_ids.add(str(UUID(parts[idx + 1])))
 
-        if session_ids:
-            session_ids.update(discover_agy_descendant_ids(tuple(session_ids)))
-
-        for store in ("antigravity-cli", "antigravity"):
-            store_root = native_root / store
-            conv_root = store_root / "conversations"
-            for session_id in session_ids:
-                for suffix in (".pb", ".db", ".db-wal", ".db-shm"):
-                    (conv_root / f"{session_id}{suffix}").unlink(missing_ok=True)
-                shutil.rmtree(store_root / "brain" / session_id, ignore_errors=True)
-            summaries_db = store_root / "conversation_summaries.db"
-            if session_ids and summaries_db.is_file():
-                with suppress(sqlite3.Error, OSError), closing(
-                    sqlite3.connect(summaries_db, timeout=2.0)
-                ) as conn, conn:
-                    placeholders = ",".join("?" for _ in session_ids)
-                    params = tuple(session_ids)
-                    for table in ("conversation_summaries", "conversations_fts"):
-                        with suppress(sqlite3.Error):
-                            conn.execute(
-                                f"DELETE FROM {table} WHERE conversation_id IN ({placeholders})",
-                                params,
-                            )
-                    with suppress(sqlite3.Error):
-                        conn.execute(
-                            f"DELETE FROM conversation_parents WHERE conversation_id IN ({placeholders}) "
-                            f"OR parent_id IN ({placeholders})",
-                            params + params,
-                        )
+        delete_agy_conversations(session_ids)
 
         name_file = agy_directory / "mcp-name"
         if name_file.is_file():
@@ -1766,6 +1743,34 @@ class AntigravityAgentRuntime(AgentRuntime):
         except (OSError, json.JSONDecodeError):
             return None
         return provider if isinstance(provider, str) else None
+
+    @classmethod
+    async def run_ephemeral_subagent(
+        cls,
+        executable: Path,
+        *,
+        prompt: str,
+        cwd: Path,
+        model: str | None = None,
+        effort: ReasoningEffort | None = None,
+        read_only: bool = False,
+        timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    ) -> EphemeralSubagentResult:
+        """Execute `agy --print --output-format json` and clean up transient host conversations."""
+        model_args = resolve_agy_model_args(model, effort)
+        resolved_model = (
+            model_args[model_args.index("--model") + 1] if "--model" in model_args else model
+        )
+        return await run_agy_ephemeral_subagent(
+            executable,
+            prompt=prompt,
+            cwd=cwd,
+            model=resolved_model,
+            model_args=model_args,
+            environment=cls.agy_environment(),
+            read_only=read_only,
+            timeout_seconds=timeout_seconds,
+        )
 
 
 AGY_SUFFIXED_EFFORT_FAMILIES: dict[str, frozenset[str]] = {

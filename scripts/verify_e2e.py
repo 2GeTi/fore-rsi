@@ -5787,6 +5787,55 @@ async def verify_checker_pool_and_subagents() -> None:
             )
             shim_exe.chmod(0o755)
 
+        ephemeral_agy_cid = "00000000-0000-0000-0000-000000000222"
+        agy_shim_py = bin_dir / "agy_shim.py"
+        agy_shim_py.write_text(
+            "import json, os, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['models']:\n"
+            "    print('gemini-4-hydrogen-low\\tGemini 4 Hydrogen (Low)')\n"
+            "    raise SystemExit(0)\n"
+            "prompt = ''\n"
+            "for arg in args:\n"
+            "    if arg.startswith('--print='):\n"
+            "        prompt = arg.split('=', 1)[1]\n"
+            "if '--sandbox' not in args or '--model' not in args:\n"
+            "    raise SystemExit(2)\n"
+            "resolved_model = args[args.index('--model') + 1]\n"
+            "if resolved_model != 'gemini-4-hydrogen-low':\n"
+            "    raise SystemExit(3)\n"
+            "ws_dir = Path(args[args.index('--add-dir') + 1])\n"
+            "hooks = json.loads((ws_dir / '.agents' / 'hooks.json').read_text(encoding='utf-8'))['fore-rsi-ephemeral']\n"
+            "hook_cmd = hooks['SessionStart'][0]['command']\n"
+            f"cid = {ephemeral_agy_cid!r}\n"
+            "shell_argv = ['cmd', '/c', hook_cmd] if os.name == 'nt' else ['sh', '-c', hook_cmd]\n"
+            "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'SessionStart', 'conversationId': cid}), text=True, capture_output=True, check=True)\n"
+            "deny_out = subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreToolUse', 'conversationId': cid, 'toolCall': {'name': 'write_file'}}), text=True, capture_output=True, check=True).stdout\n"
+            "if json.loads(deny_out).get('decision') != 'deny':\n"
+            "    raise SystemExit(4)\n"
+            "store = Path.home() / '.gemini' / 'antigravity-cli'\n"
+            "(store / 'conversations').mkdir(parents=True, exist_ok=True)\n"
+            "(store / 'conversations' / f'{cid}.db').write_bytes(b'ephemeral')\n"
+            "tp = store / 'brain' / cid / '.system_generated' / 'logs' / 'transcript.jsonl'\n"
+            "tp.parent.mkdir(parents=True, exist_ok=True)\n"
+            "tp.write_text(json.dumps({'type': 'PLANNER_RESPONSE', 'step_index': 1, 'created_at': '2026-12-05T00:00:00Z', 'model': resolved_model, 'input_tokens': 500, 'cache_read_tokens': 200, 'cache_write_tokens': 100, 'output_tokens': 100, 'content': f'Agy subagent checked: {prompt}'}) + '\\n', encoding='utf-8')\n"
+            "print(json.dumps({'conversation_id': cid, 'status': 'SUCCESS', 'response': f'Agy subagent checked: {prompt}', 'usage': {'input_tokens': 500, 'cache_read_tokens': 200, 'output_tokens': 90, 'thinking_tokens': 10, 'total_tokens': 800}}))\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            agy_shim_exe = bin_dir / "agy.cmd"
+            agy_shim_exe.write_text(
+                f'@"{sys.executable}" "{agy_shim_py}" %*\r\n', encoding="utf-8"
+            )
+        else:
+            agy_shim_exe = bin_dir / "agy"
+            agy_shim_exe.write_text(
+                f"#!{sys.executable}\n" + agy_shim_py.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            agy_shim_exe.chmod(0o755)
+
         wf = DefaultWorkflow(WorkflowConfig(), sess, cache_directory=cache)
         wf.checker_pool = CheckerPool(wf, "w1")
         wf.exploration = ExplorationSubflow(wf, "w1")
@@ -6131,7 +6180,9 @@ async def verify_checker_pool_and_subagents() -> None:
         import fore_rsi.agent_runtimes.tool_stdio as tool_stdio_mod
 
         prev_claude_exe = os.environ.get("FORE_RSI_CLAUDE_EXECUTABLE")
+        prev_path = os.environ.get("PATH", "")
         os.environ["FORE_RSI_CLAUDE_EXECUTABLE"] = str(shim_exe)
+        os.environ["PATH"] = f"{bin_dir}{os.pathsep}{prev_path}" if prev_path else str(bin_dir)
         claude_ex.current_exploration_item_id = id1
         try:
             async with wf.tool_mcp_host.serve():
@@ -6202,6 +6253,34 @@ async def verify_checker_pool_and_subagents() -> None:
                     else:
                         raise AssertionError(
                             f"Ephemeral subagent leaked grandchild process pid={spawned_bg_pid}"
+                        )
+
+                    agy_sub_res = await mcp_session.call_tool(
+                        "delegate_subagent",
+                        {
+                            "prompt": "Check PTX register count",
+                            "harness": "agy",
+                            "model": "gemini-4-hydrogen",
+                            "effort": "low",
+                            "working_directory": str(root),
+                            "read_only": True,
+                        },
+                    )
+                    if agy_sub_res.is_error:
+                        raise AssertionError(f"`delegate_subagent(harness='agy')` failed: {agy_sub_res}")
+                    agy_payload = json.loads(agy_sub_res.content[0].text)
+                    agy_store = Path.home() / ".gemini" / "antigravity-cli"
+                    if (
+                        agy_payload["harness"] != "agy"
+                        or agy_payload["model"] != "gemini-4-hydrogen-low"
+                        or agy_payload["total_tokens"] != 900
+                        or agy_payload["cost_usd"] <= 0.0
+                        or "Agy subagent checked: Check PTX register count" not in agy_payload["output"]
+                        or (agy_store / "conversations" / f"{ephemeral_agy_cid}.db").exists()
+                        or (agy_store / "brain" / ephemeral_agy_cid).exists()
+                    ):
+                        raise AssertionError(
+                            f"Unexpected `delegate_subagent(harness='agy')` result or residual state: {agy_payload}"
                         )
 
                     # Verify `delegate_subagent(timeout_seconds=1)` live `active_subagents` state,
@@ -6297,6 +6376,7 @@ async def verify_checker_pool_and_subagents() -> None:
                 await wf.tool_mcp_host.unpublish(mcp_server)
         finally:
             claude_ex.current_exploration_item_id = None
+            os.environ["PATH"] = prev_path
             if prev_claude_exe is None:
                 os.environ.pop("FORE_RSI_CLAUDE_EXECUTABLE", None)
             else:
@@ -6304,9 +6384,9 @@ async def verify_checker_pool_and_subagents() -> None:
 
         usage = wf.collect_usage()
         if (
-            usage.total.total_tokens != 2450
-            or usage.by_role["Explorer"].total_tokens != 2450
-            or usage.by_node[id1].total_tokens != 2450
+            usage.total.total_tokens != 3350
+            or usage.by_role["Explorer"].total_tokens != 3350
+            or usage.by_node[id1].total_tokens != 3350
             or usage.total.cost_usd <= 0.0
         ):
             raise AssertionError(f"Ephemeral subagent usage/node attribution missing: {usage}")

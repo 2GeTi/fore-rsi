@@ -832,14 +832,19 @@ class AgentRuntime(ABC):
             return base or None
         if limit == 0:
             policy = (
-                "Subagent policy: Do not invoke or spawn native CLI subagents (`max_subagents=0`); "
-                "carry out all research, coding, and verification directly in this session."
+                "Subagent policy: Do not invoke native CLI subagents or `delegate_subagent` "
+                "(`max_subagents=0`); carry out all research, coding, and verification directly "
+                "in this session."
             )
         else:
             policy = (
-                f"Subagent policy: You may delegate parallel research, coding, or verification subtasks "
-                f"to native CLI subagents when supported, running at most {limit} concurrent subagent(s) "
-                f"at a time (`max_subagents={limit}`)."
+                f"Subagent policy: Delegate parallel research, coding, or verification subtasks "
+                f"to native CLI subagents or `delegate_subagent` (`max_subagents={limit}` "
+                f"concurrent). You are explicitly authorized to select subagent models and effort "
+                f"by subtask complexity rather than defaulting to `inherit`—keep core architecture, "
+                f"direction trade-offs, and causal attribution on your lead or flagship tier, use "
+                f"capable fast coding tiers for searches, checks, and implementation/debug loops, "
+                f"and avoid ultra-light tiers on nontrivial code."
             )
         return f"{base.rstrip()}\n\n{policy}" if base and base.strip() else policy
 
