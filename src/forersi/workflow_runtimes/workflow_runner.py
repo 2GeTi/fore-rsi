@@ -1,0 +1,884 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Supervise one workflow session's host process, MCP server, and `runtime/workflow.json` state."""
+
+import asyncio
+import json
+import math
+import os
+import shutil
+from collections.abc import Callable, Collection, Sequence
+from contextlib import suppress
+from pathlib import Path
+from time import monotonic
+from typing import TYPE_CHECKING, cast
+
+import psutil
+from loguru import logger
+
+from forersi.config import (
+    AgentConfig,
+    Config,
+    ReasoningEffort,
+    WorkflowConfig,
+    user_state_dir,
+)
+from forersi.utils.paths import resolve_project_path, write_private_text
+from forersi.workflow_runtimes.base_workflow import ReferenceSession
+from forersi.workflow_runtimes.run_state import WorkflowState
+
+if TYPE_CHECKING:
+    from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+
+
+class WorkflowRunner:
+    """Supervise startup, execution, cooperative stop, and state persistence for one workflow.
+
+    Owned by the detached host (`forersi.sessions.host`); static inspection and stop/delete
+    methods are called by `forersi.sessions.manager` and `WorkProgressApp`.
+    """
+
+    def __init__(
+        self,
+        workflow_class: type["BaseWorkflow"],
+        workflow_config: WorkflowConfig,
+        session_name: str | None,
+        output_dir: Path,
+        *,
+        cache_dir: Path | None = None,
+        resume: bool = False,
+        standby: bool = False,
+        workflow_spec: str | None = None,
+    ) -> None:
+        """Bind `<output_dir>/<session_name>/runtime/workflow.json` and instantiate `workflow_class`."""
+        self.session_name = (
+            session_name if session_name is not None else Config.DEFAULT_SESSION_NAME
+        )
+        self.session_dir = self.session_directory(output_dir, self.session_name).resolve()
+        self.record_path = self.session_record_path(output_dir, self.session_name).resolve()
+        self.resume = resume
+        self.prior_state: WorkflowState | None = None
+        self.workflow_spec = workflow_spec or workflow_config.workflow_name
+        self.working_directory = Path.cwd().resolve()
+        resolved_cache = (
+            cache_dir.resolve()
+            if cache_dir is not None
+            else resolve_project_path(Path("./cache"))
+        )
+        saved_reason: object = None
+        if not resume:
+            if self.record_path.exists():
+                raise ValueError(
+                    f"Session {self.session_name!r} already exists; use 'forersi resume' or choose a new session name."
+                )
+            self.reference_sessions = self.resolve_reference_sessions(
+                workflow_config.references, output_dir
+            )
+        else:
+            if not self.record_path.is_file():
+                raise FileNotFoundError(f"Session {self.session_name!r} does not exist.")
+            record = json.loads(self.record_path.read_text(encoding="utf-8"))
+            self.reference_sessions = parse_saved_reference_sessions(record.get("references"))
+            if isinstance(saved_wd := record.get("working_directory"), str) and saved_wd:
+                candidate_wd = Path(saved_wd)
+                if candidate_wd.is_dir():
+                    self.working_directory = candidate_wd.resolve()
+            if (
+                cache_dir is None
+                and isinstance(saved_cache := record.get("cache_dir"), str)
+                and saved_cache
+            ):
+                resolved_cache = Path(saved_cache).expanduser().resolve()
+            observed = self.observe_workflow_state(
+                WorkflowState(record.get("state", WorkflowState.UNKNOWN)),
+                record.get("pid"),
+                record.get("process_created_at"),
+            )
+            if observed == WorkflowState.RUNNING:
+                raise ValueError(f"Session {self.session_name!r} is already running.")
+            if observed == WorkflowState.UNKNOWN:
+                raise ValueError(f"Session {self.session_name!r} has no known execution state.")
+            self.prior_state = observed
+            saved_reason = record.get("stop_reason")
+
+        self.workflow = workflow_class(
+            workflow_config,
+            session_directory=self.session_dir,
+            cache_directory=resolved_cache,
+        )
+        self.workflow.bind_reference_sessions(self.reference_sessions)
+        self.workflow.resume = resume
+        self.workflow.standby = standby
+        self.workflow.prior_state = self.prior_state
+        if standby and isinstance(saved_reason, str) and saved_reason:
+            self.workflow.stop_reason = saved_reason
+        self.workflow.on_resumed = self.activate_running_state
+        self.host_process: psutil.Process | None = None
+
+    def activate_running_state(self) -> None:
+        """Transition a standby host to active `RUNNING` in `runtime/workflow.json` once resumed."""
+        self.workflow.standby = False
+        self.workflow.stop_reason = None
+        if self.host_process is not None:
+            self.write_session_record(WorkflowState.RUNNING, self.host_process)
+
+    async def run(
+        self,
+        workspace_id: str,
+        *,
+        on_started: Callable[[], None] | None = None,
+    ) -> WorkflowState:
+        """Serve MCP endpoints, run the workflow, and persist the terminal `WorkflowState`.
+
+        Runner lifecycle:
+            clear stale .resume-request --> write runtime/workflow.json (RUNNING or standby prior_state)
+                --> start tool_mcp_host loopback server
+                --> workflow.run(workspace_id)
+                    +-- returns outcome    --> write COMPLETED or STOPPED
+                    +-- still standby      --> restore prior_state on any exit (return, cancel, or error)
+                    +-- CancelledError     --> write STOPPED
+                    +-- unhandled error    --> write FAILED  --> re-raise
+        """
+        process = psutil.Process()
+        self.host_process = process
+        stop_request = self.record_path.with_name(f".stop-{process.pid}")
+        if os.name == "nt":
+            stop_request.unlink(missing_ok=True)
+
+        # Stage: drop resume/stop requests addressed to an earlier host before publishing this
+        # host's identity, so a request written after publication is never discarded.
+        self.resume_request_path(self.session_dir).unlink(missing_ok=True)
+        self.stop_request_path(self.session_dir).unlink(missing_ok=True)
+        if self.workflow.standby and self.prior_state is not None:
+            self.write_session_record(self.prior_state, process, standby=True)
+        else:
+            self.write_session_record(WorkflowState.RUNNING, process)
+        try:
+            async with self.workflow.tool_mcp_host.serve():
+                if on_started is not None:
+                    on_started()
+                outcome = await self.run_supervised_workflow(workspace_id, process, stop_request)
+        except BaseException as error:
+            # Invariant: never recreate `runtime/workflow.json` if the session directory was deleted
+            # or superseded by another host while this process was shutting down.
+            if not self.workflow.storage_abandoned and self.record_path.is_file():
+                if self.workflow.standby and self.prior_state is not None:
+                    self.write_session_record(self.prior_state, None)
+                elif isinstance(error, asyncio.CancelledError):
+                    self.write_session_record(WorkflowState.STOPPED, process)
+                else:
+                    self.write_session_record(WorkflowState.FAILED, process)
+            raise
+        else:
+            can_persist = not self.workflow.storage_abandoned and self.record_path.is_file()
+            if self.workflow.standby and self.prior_state is not None:
+                if can_persist:
+                    self.write_session_record(self.prior_state, None)
+                return self.prior_state
+            if can_persist:
+                self.write_session_record(outcome, process)
+            return outcome
+        finally:
+            if (
+                not self.workflow.standby
+                and not self.workflow.storage_abandoned
+                and self.record_path.is_file()
+            ):
+                with suppress(OSError, ValueError):
+                    self.workflow.flush_usage()
+            self.host_process = None
+            if os.name == "nt":
+                stop_request.unlink(missing_ok=True)
+
+    # ------------------------------------------------------------------
+    # Cross-process session observation, stop, and deletion
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def list_workflow_sessions(output_dir: Path) -> list[dict[str, object]]:
+        """Return readable session summaries under `output_dir` and warn about skipped records."""
+        try:
+            session_directories = sorted(output_dir.iterdir())
+        except FileNotFoundError:
+            return []
+
+        sessions = []
+        for session_directory in session_directories:
+            if not session_directory.is_dir():
+                continue
+            record_path = WorkflowRunner.session_record_path(output_dir, session_directory.name)
+            try:
+                session = WorkflowRunner.read_workflow_session(session_directory)
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                with suppress(OSError, ValueError):
+                    raw = json.loads(record_path.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(raw, dict)
+                        and isinstance(raw.get("session_name"), str)
+                        and isinstance(raw.get("workflow_name"), str)
+                    ):
+                        sessions.append(
+                            {
+                                "session_name": raw["session_name"],
+                                "workflow_name": raw["workflow_name"],
+                                "state": "incompatible",
+                            }
+                        )
+                        continue
+                logger.warning("Skipping unreadable workflow record {}: {}", record_path, error)
+                continue
+            if session is not None:
+                if (
+                    session.get("state") != WorkflowState.RUNNING.value
+                    and not WorkflowRunner.is_saved_session_compatible(session_directory)
+                ):
+                    session["state"] = "incompatible"
+                sessions.append(session)
+        return sessions
+
+    @staticmethod
+    def is_saved_session_compatible(session_directory: Path) -> bool:
+        """Return whether `session_directory`'s persisted record, harness, and stores match current schemas."""
+        import sqlite3
+
+        try:
+            WorkflowRunner.validate_saved_session_directory(session_directory)
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError):
+            return False
+        return True
+
+    @staticmethod
+    def validate_saved_session_directory(session_directory: Path) -> None:
+        """Validate `runtime/workflow.json`, harness name, and workflow stores in `session_directory`."""
+        from forersi.agent_runtimes import canonical_harness_name
+        from forersi.rsi_workflows import load_workflow_class
+        from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+
+        record_file = (
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        record = json.loads(record_file.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            raise TypeError("Workflow record must contain a JSON object.")
+        canonical_harness_name(str(record.get("harness") or AgentConfig.harness))
+        spec = str(record.get("workflow_spec") or record.get("workflow_name") or "")
+        try:
+            workflow_cls = load_workflow_class(spec) if spec else BaseWorkflow
+        except (ImportError, AttributeError, ValueError):
+            workflow_cls = BaseWorkflow
+        workflow_cls.validate_saved_session(session_directory)
+
+    @staticmethod
+    def read_workflow_session(session_directory: Path) -> dict[str, object] | None:
+        """Read `runtime/workflow.json` in `session_directory` and reconcile `running` against the host PID."""
+        record_file = WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
+        try:
+            content = record_file.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        record = json.loads(content)
+        if not isinstance(record, dict):
+            raise TypeError("Workflow record must contain a JSON object.")
+        session: dict[str, object] = {
+            "session_name": record["session_name"],
+            "workflow_name": record["workflow_name"],
+        }
+        if "state" in record:
+            session["state"] = WorkflowRunner.observe_workflow_state(
+                WorkflowState(record["state"]),
+                record.get("pid"),
+                record.get("process_created_at"),
+            ).value
+        if isinstance(stop_reason := record.get("stop_reason"), str) and stop_reason:
+            session["stop_reason"] = stop_reason
+        if isinstance(working_dir := record.get("working_directory"), str) and working_dir:
+            session["working_directory"] = working_dir
+        if isinstance(saved_cache := record.get("cache_dir"), str) and saved_cache:
+            session["cache_dir"] = saved_cache
+        standby_pid = record.get("standby_pid")
+        standby_created_at = record.get("standby_created_at")
+        standby_live = False
+        if WorkflowRunner.has_valid_process_identity(standby_pid, standby_created_at):
+            try:
+                standby_live = (
+                    WorkflowRunner.matching_workflow_process(
+                        cast(int, standby_pid), cast(float, standby_created_at)
+                    )
+                    is not None
+                )
+            except psutil.AccessDenied:
+                standby_live = False
+        session["standby_live"] = standby_live
+        return session
+
+    @staticmethod
+    def conflicting_new_session_options(
+        record_path: Path,
+        requested: WorkflowConfig,
+        supplied_options: Collection[str],
+    ) -> list[str]:
+        """Return sorted creation-only flags (`--harness`, `--task`, `--workflow`) that conflict with `record_path`."""
+        from forersi.agent_runtimes import canonical_harness_name
+
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        conflicts: list[str] = []
+        if "--workflow" in supplied_options:
+            saved_specs = {
+                str(record.get("workflow_spec") or ""),
+                str(record.get("workflow_name") or ""),
+            }
+            if requested.workflow_name not in saved_specs:
+                conflicts.append("--workflow")
+        if "--harness" in supplied_options:
+            saved_harness = canonical_harness_name(str(record.get("harness") or AgentConfig.harness))
+            if canonical_harness_name(requested.harness_or_default) != saved_harness:
+                conflicts.append("--harness")
+        if "--task" in supplied_options:
+            saved_task = record.get("task")
+            saved_resolved = (
+                Path(saved_task).expanduser().resolve()
+                if isinstance(saved_task, str) and saved_task
+                else None
+            )
+            requested_resolved = (
+                requested.task.expanduser().resolve() if requested.task is not None else None
+            )
+            if requested_resolved != saved_resolved:
+                conflicts.append("--task")
+        if "--reference" in supplied_options:
+            saved_refs = tuple(
+                ref.name for ref in parse_saved_reference_sessions(record.get("references"))
+            )
+            if requested.references != saved_refs:
+                conflicts.append("--reference")
+        return conflicts
+
+    @staticmethod
+    def resolve_reference_sessions(
+        names: Sequence[str],
+        output_dir: Path,
+    ) -> tuple[ReferenceSession, ...]:
+        """Resolve `--reference` session names to verified read-only `ReferenceSession` directories."""
+        if not names:
+            return ()
+        from forersi.sessions.manager import resolve_session_storage
+
+        resolved: list[ReferenceSession] = []
+        seen: set[str] = set()
+        for name in names:
+            if name in seen:
+                continue
+            seen.add(name)
+            ref_output_dir = resolve_session_storage(name, output_dir)
+            ref_record = WorkflowRunner.session_record_path(ref_output_dir, name)
+            if not ref_record.is_file():
+                raise ValueError(f"Referenced session {name!r} does not exist.")
+            ref_dir = WorkflowRunner.session_directory(ref_output_dir, name).resolve()
+            try:
+                WorkflowRunner.validate_saved_session_directory(ref_dir)
+            except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+                raise ValueError(
+                    f"Referenced session {name!r} uses an incompatible or corrupted format ({error}); "
+                    f"delete it with 'forersi delete --session {name}' or omit '--reference {name}'."
+                ) from error
+            resolved.append(ReferenceSession(name=name, directory=ref_dir))
+        return tuple(resolved)
+
+    @staticmethod
+    def resolve_saved_config(
+        record_path: Path,
+        overrides: WorkflowConfig,
+        supplied_options: Collection[str] = (),
+        *,
+        default_cache_dir: Path | None = None,
+    ) -> tuple[WorkflowState, str, WorkflowConfig, Path]:
+        """Merge persisted `runtime/workflow.json` settings with explicit CLI `overrides`.
+
+        Returns `(observed_state, workflow_spec, merged_workflow_config, resolved_cache_dir)`.
+        """
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        state = WorkflowRunner.observe_workflow_state(
+            WorkflowState(record.get("state", WorkflowState.UNKNOWN)),
+            record.get("pid"),
+            record.get("process_created_at"),
+        )
+        workflow_spec = (
+            overrides.workflow_name
+            if "--workflow" in supplied_options
+            else str(record.get("workflow_spec") or record["workflow_name"])
+        )
+        saved_task = record.get("task")
+        fallback_cache = (
+            default_cache_dir.resolve()
+            if default_cache_dir is not None
+            else resolve_project_path(Path("./cache"))
+        )
+        saved_cache = record.get("cache_dir")
+        resolved_cache = (
+            fallback_cache
+            if "--cache-dir" in supplied_options
+            else (
+                Path(saved_cache).expanduser().resolve()
+                if isinstance(saved_cache, str) and saved_cache
+                else fallback_cache
+            )
+        )
+        saved_refs = tuple(
+            ref.name for ref in parse_saved_reference_sessions(record.get("references"))
+        )
+        merged = WorkflowConfig(
+            workflow_name=workflow_spec,
+            task=Path(saved_task) if isinstance(saved_task, str) and saved_task else None,
+            references=saved_refs,
+            harness=str(record.get("harness") or AgentConfig.harness),
+            entry_model=(
+                overrides.entry_model
+                if "--model" in supplied_options
+                else cast(str | None, record.get("entry_model"))
+            ),
+            entry_effort=(
+                overrides.entry_effort
+                if "--effort" in supplied_options
+                else cast(ReasoningEffort | None, record.get("entry_effort"))
+            ),
+            max_attempts=(
+                overrides.max_attempts
+                if "--max-attempts" in supplied_options
+                else int(record.get("max_attempts", overrides.max_attempts))
+            ),
+            max_rounds_without_progress=(
+                overrides.max_rounds_without_progress
+                if "--max-rounds-without-progress" in supplied_options
+                else int(
+                    record.get(
+                        "max_rounds_without_progress",
+                        overrides.max_rounds_without_progress,
+                    )
+                )
+            ),
+        )
+        return state, workflow_spec, merged, resolved_cache
+
+    @staticmethod
+    async def stop_workflow_session(
+        session_name: str,
+        output_dir: Path,
+        *,
+        best_effort: bool = False,
+    ) -> WorkflowState | None:
+        """Signal a running or standby workflow host to stop and wait until its cleanup finishes.
+
+        Called by `sessions.manager` (`stop` / `delete`).
+
+        Stop flow:
+            read runtime/workflow.json (missing -> return None)
+                --> already terminal & no standby_pid --> return recorded state
+                --> match live host process by (pid, created_at)
+                    +-- live process found --> terminate (or write `.stop-<pid>` on Windows)
+                                           --> poll until process exits
+                                           +-- STOP_TIMEOUT elapsed --> kill descendants, then the host
+                --> re-read runtime/workflow.json --> verify clean terminal state --> return final_state
+        """
+        record_path = WorkflowRunner.session_record_path(output_dir, session_name)
+        try:
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            if best_effort:
+                return None
+            raise
+        if not isinstance(record, dict):
+            if best_effort:
+                return None
+            raise ValueError(f"Workflow record for session {session_name!r} is malformed.")
+        if record.get("session_name") != session_name:
+            if not best_effort:
+                raise ValueError(f"Workflow record does not belong to session {session_name!r}.")
+            return None
+
+        try:
+            state = WorkflowState(record.get("state", WorkflowState.UNKNOWN))
+        except ValueError:
+            if not best_effort:
+                raise
+            state = WorkflowState.UNKNOWN
+        if state == WorkflowState.UNKNOWN and not best_effort:
+            raise ValueError(f"Workflow session {session_name!r} has no known execution state.")
+
+        standby_pid = record.get("standby_pid")
+        standby_created_at = record.get("standby_created_at")
+        has_standby = WorkflowRunner.has_valid_process_identity(standby_pid, standby_created_at)
+        if state not in (WorkflowState.RUNNING, WorkflowState.UNKNOWN) and not has_standby:
+            return state
+
+        targets: list[tuple[int, float]] = []
+        for raw_pid, raw_created_at in (
+            (record.get("pid"), record.get("process_created_at")),
+            (standby_pid, standby_created_at),
+        ):
+            if WorkflowRunner.has_valid_process_identity(raw_pid, raw_created_at):
+                pair = (cast(int, raw_pid), cast(float, raw_created_at))
+                if pair not in targets:
+                    targets.append(pair)
+        if not targets:
+            if state == WorkflowState.RUNNING and not best_effort:
+                raise ValueError(f"Workflow session {session_name!r} has no valid host identity.")
+            return None if state == WorkflowState.UNKNOWN else state
+
+        for pid, created_at in targets:
+            try:
+                process = WorkflowRunner.matching_workflow_process(pid, created_at)
+            except psutil.AccessDenied as error:
+                raise RuntimeError(
+                    f"Cannot inspect workflow host process {pid} for session {session_name!r}."
+                ) from error
+            if process is None:
+                continue
+            if pid == os.getpid():
+                raise RuntimeError("Cancel the local runner task instead of stopping its own host.")
+            if os.name == "nt":
+                write_private_text(record_path.with_name(f".stop-{pid}"), "stop\n")
+            else:
+                try:
+                    process.terminate()
+                except psutil.NoSuchProcess:
+                    pass
+                except psutil.AccessDenied as error:
+                    raise RuntimeError(
+                        f"Cannot stop workflow host process {pid} for session {session_name!r}."
+                    ) from error
+            deadline = monotonic() + WorkflowConfig.STOP_TIMEOUT_SECONDS
+            killed = False
+            poll_interval = 0.015
+            while True:
+                try:
+                    current = WorkflowRunner.matching_workflow_process(pid, created_at)
+                except psutil.AccessDenied:
+                    current = None
+                if current is None:
+                    break
+                if not killed and monotonic() >= deadline:
+                    logger.warning(
+                        "Workflow host {} for session {!r} did not exit within {:.0f}s; killing its process tree.",
+                        pid,
+                        session_name,
+                        WorkflowConfig.STOP_TIMEOUT_SECONDS,
+                    )
+                    # Kill descendants first: once the host dies they are re-parented and can no
+                    # longer be found, leaving tool commands from app-server style runtimes behind.
+                    try:
+                        descendants = current.children(recursive=True)
+                    except psutil.Error:
+                        descendants = []
+                    for descendant in descendants:
+                        with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                            descendant.kill()
+                    try:
+                        current.kill()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        break
+                    killed = True
+                    deadline = monotonic() + 5.0
+                elif killed and monotonic() >= deadline:
+                    break
+                await asyncio.sleep(poll_interval)
+                poll_interval = min(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS, poll_interval * 1.8)
+
+        if best_effort:
+            return WorkflowState.STOPPED
+
+        final_record = json.loads(record_path.read_text(encoding="utf-8"))
+        if final_record["session_name"] != session_name:
+            raise RuntimeError(f"Workflow session {session_name!r} changed while stopping.")
+        final_state = WorkflowRunner.observe_workflow_state(
+            WorkflowState(final_record["state"]),
+            final_record.get("pid"),
+            final_record.get("process_created_at"),
+        )
+        stale_standby = (
+            "standby_pid" in final_record or "standby_created_at" in final_record
+        )
+        if final_state == WorkflowState.INTERRUPTED or stale_standby:
+            if final_state == WorkflowState.INTERRUPTED:
+                final_record["state"] = WorkflowState.STOPPED
+                final_state = WorkflowState.STOPPED
+                for field_name in ("pid", "process_created_at"):
+                    final_record.pop(field_name, None)
+            for field_name in ("standby_pid", "standby_created_at"):
+                final_record.pop(field_name, None)
+            write_private_text(record_path, json.dumps(final_record, indent=2) + "\n")
+        return final_state
+
+    @staticmethod
+    async def delete_workflow_session(session_name: str, output_dir: Path) -> None:
+        """Stop `session_name`, release external harness threads, and remove `<output_dir>/<session_name>`.
+
+        Deletion flow:
+            stop_workflow_session(best_effort=True)
+                --> remove_workflow_storage() on recorded and discovered harness adapters
+                --> shutil.rmtree(<output_dir>/<session_name>)
+                --> prune stale git worktree entries in `<cache_dir>/repos/` (preserving shared caches)
+        """
+        await WorkflowRunner.stop_workflow_session(session_name, output_dir, best_effort=True)
+        session_dir = WorkflowRunner.session_directory(output_dir, session_name)
+        record_path = WorkflowRunner.session_record_path(output_dir, session_name)
+        recorded_harness: object = None
+        saved_cache_dir: object = None
+        if record_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+                if isinstance(record, dict):
+                    recorded_harness = record.get("harness", AgentConfig.harness)
+                    saved_cache_dir = record.get("cache_dir")
+
+        from forersi.agent_runtimes import (
+            HARNESS_STORAGE_DIRS,
+            get_agent_runtime_class,
+        )
+        from forersi.workflow_runtimes.base_workflow import SharedCache
+
+        runtime_classes = {get_agent_runtime_class("codex")}
+        if isinstance(recorded_harness, str) and recorded_harness:
+            with suppress(ValueError):
+                runtime_classes.add(get_agent_runtime_class(recorded_harness))
+        harnesses_root = WorkflowRunner.harnesses_directory(session_dir)
+        if harnesses_root.is_dir():
+            for harness_key, storage_dir in HARNESS_STORAGE_DIRS.items():
+                if (harnesses_root / storage_dir).is_dir():
+                    runtime_classes.add(get_agent_runtime_class(harness_key))
+        for runtime_class in runtime_classes:
+            await runtime_class.remove_workflow_storage(session_dir)
+        try:
+            shutil.rmtree(session_dir)
+        except FileNotFoundError:
+            pass
+        cache_root = (
+            Path(saved_cache_dir).expanduser().resolve()
+            if isinstance(saved_cache_dir, str) and saved_cache_dir
+            else resolve_project_path(Path("./cache"))
+        )
+        SharedCache(cache_root).prune_worktrees()
+
+    # ------------------------------------------------------------------
+    # Canonical session directory and process identity helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def session_directory(output_dir: Path, session_name: str) -> Path:
+        """Validate `session_name` as a single path component and return `<output_dir>/<session_name>`."""
+        if session_name in {"", ".", ".."} or Path(session_name).name != session_name:
+            raise ValueError("Workflow session name must be a single directory name.")
+        return output_dir / session_name
+
+    @staticmethod
+    def runtime_directory(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime` holding host, harness, task, and workflow internals."""
+        return session_directory / WorkflowConfig.RUNTIME_DIR_NAME
+
+    @staticmethod
+    def harnesses_directory(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime/harnesses` holding per-CLI adapter bindings."""
+        return (
+            WorkflowRunner.runtime_directory(session_directory)
+            / WorkflowConfig.HARNESSES_DIR_NAME
+        )
+
+    @staticmethod
+    def session_record_path(output_dir: Path, session_name: str) -> Path:
+        """Validate `session_name` and return `<output_dir>/<session_name>/runtime/workflow.json`."""
+        return (
+            WorkflowRunner.runtime_directory(
+                WorkflowRunner.session_directory(output_dir, session_name)
+            )
+            / WorkflowConfig.SESSION_RECORD_NAME
+        )
+
+    @staticmethod
+    def host_log_path(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime/workflow.log` for detached host diagnostics."""
+        return WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.HOST_LOG_NAME
+
+    @staticmethod
+    def resume_request_path(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime/.resume-request` for standby wakeups."""
+        return (
+            WorkflowRunner.runtime_directory(session_directory)
+            / WorkflowConfig.RESUME_REQUEST_NAME
+        )
+
+    @staticmethod
+    def stop_request_path(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime/.stop-request` for UI pause/terminate requests."""
+        return (
+            WorkflowRunner.runtime_directory(session_directory)
+            / WorkflowConfig.STOP_REQUEST_NAME
+        )
+
+    async def run_supervised_workflow(
+        self,
+        workspace_id: str,
+        process: psutil.Process,
+        stop_request: Path,
+    ) -> WorkflowState:
+        """Run `self.workflow.run` while monitoring cooperative stops, record ownership, and terminal liveness."""
+        terminal_socket = user_state_dir() / "sessions" / self.session_name / "herdr.sock"
+        had_terminal_socket = bool(workspace_id) and terminal_socket.exists()
+        host_pid = process.pid
+
+        async with asyncio.TaskGroup() as tasks:
+            workflow = tasks.create_task(self.workflow.run(workspace_id))
+
+            async def watch_host_lifecycle() -> None:
+                ownership_deadline = monotonic() + 2.0
+                while True:
+                    await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
+                    if os.name == "nt" and stop_request.exists():
+                        if not workflow.cancelling():
+                            workflow.cancel()
+                        return
+                    now = monotonic()
+                    if now < ownership_deadline:
+                        continue
+                    ownership_deadline = now + 2.0
+                    if not self.owns_session_record(host_pid):
+                        logger.warning(
+                            "Session record {} disappeared or was superseded; stopping orphaned host {}.",
+                            self.record_path,
+                            host_pid,
+                        )
+                        self.workflow.storage_abandoned = True
+                        self.workflow.shutting_down = True
+                        if not workflow.cancelling():
+                            workflow.cancel()
+                        return
+                    if had_terminal_socket and not terminal_socket.exists():
+                        logger.warning(
+                            "Terminal socket {} disappeared; stopping workflow host {} for session {!r}.",
+                            terminal_socket,
+                            host_pid,
+                            self.session_name,
+                        )
+                        self.workflow.shutting_down = True
+                        if not workflow.cancelling():
+                            workflow.cancel()
+                        return
+
+            watcher = tasks.create_task(watch_host_lifecycle())
+            try:
+                await asyncio.wait((workflow,))
+            finally:
+                watcher.cancel()
+        return WorkflowState.STOPPED if workflow.cancelled() else workflow.result()
+
+    def owns_session_record(self, host_pid: int) -> bool:
+        """Return False if `self.record_path` was deleted or replaced by a different host PID."""
+        if not self.record_path.is_file():
+            return False
+        try:
+            data = json.loads(self.record_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return False
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return True
+        if not isinstance(data, dict):
+            return False
+        return data.get("pid") == host_pid or data.get("standby_pid") == host_pid
+
+    @staticmethod
+    def has_valid_process_identity(pid: object, process_created_at: object) -> bool:
+        """Return whether `(pid, process_created_at)` holds a positive integer PID and finite timestamp."""
+        return (
+            type(pid) is int
+            and pid > 0
+            and type(process_created_at) in (int, float)
+            and math.isfinite(process_created_at)
+        )
+
+    @staticmethod
+    def observe_workflow_state(
+        state: WorkflowState,
+        pid: object,
+        process_created_at: object,
+    ) -> WorkflowState:
+        """Resolve a recorded `RUNNING` state to `RUNNING`, `INTERRUPTED`, or `UNKNOWN` via PID check."""
+        if state != WorkflowState.RUNNING:
+            return state
+        if not WorkflowRunner.has_valid_process_identity(pid, process_created_at):
+            return WorkflowState.UNKNOWN
+        try:
+            process = WorkflowRunner.matching_workflow_process(
+                cast(int, pid), cast(float, process_created_at)
+            )
+        except psutil.AccessDenied:
+            return WorkflowState.UNKNOWN
+        return WorkflowState.RUNNING if process is not None else WorkflowState.INTERRUPTED
+
+    @staticmethod
+    def matching_workflow_process(pid: int, process_created_at: float) -> psutil.Process | None:
+        """Return the live non-zombie `psutil.Process` matching `(pid, process_created_at)`, or `None`."""
+        try:
+            process = psutil.Process(pid)
+            if (
+                process.create_time() == process_created_at
+                and process.is_running()
+                and process.status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
+            ):
+                return process
+        except psutil.NoSuchProcess:
+            pass
+        return None
+
+    def write_session_record(
+        self,
+        state: WorkflowState,
+        process: psutil.Process | None,
+        *,
+        standby: bool = False,
+    ) -> None:
+        """Atomically write `runtime/workflow.json` with session identity, paths, config, and host PID."""
+        cfg = self.workflow.config
+        record: dict[str, object] = {
+            "session_name": self.session_name,
+            "workflow_name": self.workflow.workflow_name,
+            "workflow_spec": self.workflow_spec,
+            "harness": self.workflow.default_agent_config.harness,
+            "entry_model": cfg.entry_model,
+            "entry_effort": cfg.entry_effort,
+            "max_attempts": cfg.max_attempts,
+            "max_rounds_without_progress": cfg.max_rounds_without_progress,
+            "task": str(cfg.task) if cfg.task is not None else None,
+            "cache_dir": str(self.workflow.cache_directory),
+            "working_directory": str(self.working_directory),
+            "state": state,
+        }
+        if self.reference_sessions:
+            record["references"] = [
+                {"name": ref.name, "directory": str(ref.directory)}
+                for ref in self.reference_sessions
+            ]
+        if state != WorkflowState.RUNNING and self.workflow.stop_reason:
+            record["stop_reason"] = self.workflow.stop_reason
+        if standby and process is not None:
+            record["standby_pid"] = process.pid
+            record["standby_created_at"] = process.create_time()
+        elif process is not None:
+            record["pid"] = process.pid
+            record["process_created_at"] = process.create_time()
+        write_private_text(self.record_path, json.dumps(record, indent=2) + "\n")
+
+
+def parse_saved_reference_sessions(raw: object) -> tuple[ReferenceSession, ...]:
+    """Parse persisted `references` entries from `runtime/workflow.json` into `ReferenceSession`s."""
+    if not isinstance(raw, list):
+        return ()
+    parsed: list[ReferenceSession] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        directory = entry.get("directory")
+        if isinstance(name, str) and name and isinstance(directory, str) and directory:
+            parsed.append(ReferenceSession(name=name, directory=Path(directory).expanduser().resolve()))
+    return tuple(parsed)

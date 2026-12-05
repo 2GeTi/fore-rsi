@@ -1,175 +1,236 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fore-rsi-dark.png">
-    <img src="docs/assets/fore-rsi-light.png" alt="ForeRSI" width="720">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/forersi-dark.png">
+    <img src="docs/assets/forersi-light.png" alt="ForeRSI" width="420">
   </picture>
 </h1>
 
-<p align="center">An RSI framework built on Agent Teams that autonomously explore approaches in parallel, execute work, and verify results, with feedback driving continuous improvement.</p>
+<p align="center">A Recursive Self-Improvement (RSI) framework for Agent Teams.</p>
 
-<p align="center">
-  English · <a href="README_zh.md">简体中文</a>
-</p>
+<p align="center">English | <a href="README_zh.md">简体中文</a></p>
 
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-446bcb?style=flat-square" alt="Apache-2.0 license"></a>
-  <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-22.19%2B-446bcb?style=flat-square" alt="Node.js 22.19 or later"></a>
-</p>
+ForeRSI organizes multiple agents into role-specialized Agent Teams for complex tasks that require multi-round exploration and real-world experiments, driving continuous improvement across three layers:
 
-ForeRSI is a recursive self-improvement (RSI) framework built on Agent Teams. With objectives and constraints defined, teams can autonomously explore approaches in parallel, collaborate on execution, verify results, and refine their approaches and working methods through feedback.
-
-ForeRSI uses decentralized collaboration: agents communicate directly and share progress, reducing information bottlenecks and enabling greater parallelism. If one member stalls or fails, others can continue with independent work. The terminal interface lets you provide materials, refine requirements, and manage tasks. The [documentation](docs/README.md) includes usage guides, a workflow tutorial, and API reference.
+- Task layer: Following a Workflow, the team collaborates on a concrete objective—exploring ideas in parallel, implementing changes, and running real experiments so measured results guide each next step, while independent review, Watchdog oversight, and optional human input keep work on track and accumulate proven solutions and domain knowledge.
+- Workflow layer: Because a Workflow is itself code and accumulated know-how, recurring shortcomings across runs are addressed by drafting a candidate Workflow and validating it on the same real tasks—committing improvements for reuse once they demonstrate better results, faster convergence, or lower cost.
+- Infrastructure layer: When proven workflow mechanisms generalize across domains or require new capabilities underneath, humans and agents extend ForeRSI's core modules, re-engineer experimental logic into clean foundations, and land changes with human confirmation.
 
 ## Quick start
 
-Requires Node.js 22.19.0 or later and npm.
+### Install
 
-### 1. Install
+Install `forersi` with [uv](https://docs.astral.sh/uv/), which prepares an isolated Python 3.13 environment and places `forersi` (along with the `frsi` shorthand alias) on your `PATH`:
 
 ```bash
-npm install -g github:shiweijiezero/fore-rsi
+uv tool install --python 3.13 forersi
 ```
 
 <details>
-<summary>Install from a local checkout instead</summary>
+<summary>Install with pip</summary>
 
-From the ForeRSI repository root:
+Run in a Python 3.13 or later environment:
 
 ```bash
-npm install
-npm install -g .
+pip install forersi
 ```
 
 </details>
 
 <details>
-<summary>Update or uninstall an installation</summary>
+<summary>Editable install from source</summary>
 
-For a GitHub installation, repeat the GitHub installation command. For a local-source installation, run from that checkout:
+Building from source compiles the built-in ForeRSI terminal and requires [Rustup](https://rustup.rs/) plus your platform's C/C++ build tools.
 
-```bash
-git pull --ff-only
-npm install
-npm install -g .
-```
-
-Uninstall either installation with:
+From the ForeRSI directory, install in editable mode with uv:
 
 ```bash
-npm uninstall -g fore-rsi
+uv tool install --python 3.13 -e .
 ```
+
+Changes to Python files under `src/` take effect immediately without activating a virtual environment.
+
+To use `pip` instead, create a virtual environment first. On macOS, place the virtual environment outside protected folders such as `Desktop` so the background terminal server can start:
+
+```bash
+python3.13 -m venv "$HOME/.venvs/forersi"
+source "$HOME/.venvs/forersi/bin/activate"
+pip install -e .
+```
+
+Keep that environment active when running `forersi`.
 
 </details>
 
-### 2. Start and sign in
+<details>
+<summary>Update or uninstall</summary>
 
-Start in the project directory you want to work with:
+[Stop running sessions](#stop-resume-or-delete-a-session) before updating or uninstalling. Uninstalling preserves saved session data.
+
+For a release installed with uv:
 
 ```bash
-fore-rsi
+# Update
+uv tool upgrade forersi
+
+# Uninstall
+uv tool uninstall forersi
 ```
 
-Inside the terminal interface, use Pi's built-in commands:
+For a release installed with pip:
 
-```text
-/login
-/model
+```bash
+# Update
+pip install --upgrade forersi
+
+# Uninstall
+pip uninstall forersi
 ```
 
-Use `/login` to choose a model provider and follow its subscription sign-in or API-key setup. Existing credentials in environment variables such as `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` also work.
+After changing dependencies, native terminal code, or build settings in an editable source checkout, reinstall from the ForeRSI root:
 
-`/model` selects the model for the Coordinator, the agent you speak with; `/thinking` adjusts its reasoning level.
+```bash
+uv tool install --python 3.13 --reinstall -e .
+```
 
-Tools use the permissions of the operating-system user running ForeRSI, without per-call approval.
+For an editable `pip` environment, rerun `pip install -e .` inside that virtual environment.
+
+</details>
 
 <details>
-<summary>Use a network proxy</summary>
+<summary>Use an HTTP proxy</summary>
 
-If your connection needs a proxy, set these variables before starting. Replace `http://127.0.0.1:7890` with your HTTP proxy's address:
+If your network requires a proxy to download harness CLIs or reach model APIs, export proxy variables before installing or starting a session. Replace `http://127.0.0.1:7890` with your proxy address:
 
 ```bash
 export HTTP_PROXY=http://127.0.0.1:7890
 export HTTPS_PROXY=http://127.0.0.1:7890
 export NO_PROXY=localhost,127.0.0.1,::1
-fore-rsi
 ```
 
 </details>
 
-### 3. Define objectives and start RSI
+### Start a task
 
-Specify the task's objectives, constraints, available resources, and time budget. Workflows define team roles and execution steps; the task description can specify which roles to use, their concurrency, runtimes, models, and reasoning levels. The team then autonomously advances the work.
-
-> Optimize my SGLang service's throughput for the current workload while preserving answer quality and latency requirements. Use the designated GPU environment, work within a two-hour budget, and deliver a recommended configuration, measurements, and a summary of changes.
->
-> Set concurrency to 4 Explorers investigating and comparing approaches, 4 Workers executing plans, and 2 Verifiers checking results. Keep the workflow's defaults for the other roles.
-
-Use `--workflow` to choose the workflow for a new task. Omit it to use `default`; use `inference` for inference optimization. A resumed task keeps its saved workflow.
-
-Use `--task` to submit a Markdown task file at startup. For example, run the [SGLang throughput task](tasks/inference-optimization/sglang-throughput.md) from the ForeRSI repository root:
+Open an interactive terminal in your target project directory and launch a named session with your workflow, backend, model, and Markdown task file. For example, run the [SGLang throughput task](tasks/inference-optimization/sglang-throughput.md) with the built-in `inference` workflow from the ForeRSI root:
 
 ```bash
-fore-rsi --workflow inference \
+forersi --session sglang-throughput \
+  --workflow inference \
+  --harness pi \
+  --model gpt-5.4 \
   --task tasks/inference-optimization/sglang-throughput.md
 ```
 
-Replace the path with your own task file as needed. Continue refining the requirements in the conversation, and use `@` to find and reference code, configuration, data, or other files. With only an objective, the team prepares an initial plan and begins the first iteration.
+Each startup option can be customized or omitted to use its default:
 
-### 4. Name and resume sessions
+- `--workflow`: Workflow to run (`inference` for inference optimization, `meta_default` or `meta_inference` to co-evolve a task-adapted workflow online while solving the task, or omit for the general-purpose `default` workflow).
+- `--harness`: Native agent CLI backend (`pi` by default, or `codex`, `claude`, or `agy`).
+- `--model` (and optional `--effort`): Entry Coordinator model (such as `gpt-5.4`, `claude-opus-4-6`, or `gemini-4-neon`; defaults to the backend's configured model) and reasoning effort (such as `high`).
 
-Give a session a name when starting it:
+Before opening a new session, ForeRSI installs the selected backend CLI if missing, checks authentication, guides you through native sign-in right in the terminal when needed, and starts the Agent Team automatically.
 
-```bash
-fore-rsi --name "Inference throughput optimization"
-```
-
-Use `/name` in the conversation to rename it and `/session` to find its ID. Choose a resume command below; replace `ID` with the session ID:
+To describe your task interactively instead of passing a file, omit `--task`:
 
 ```bash
-fore-rsi --resume       # Open the session picker and search by name
-fore-rsi --continue     # Continue the latest session for the current directory
-fore-rsi --session ID   # Resume a session by ID
+forersi --session my-task
 ```
 
-## The improvement loop
+This opens a new session focused on the entry chat pane so you can state your objective, constraints, and evaluation commands directly. See the [User Guide](docs/guide.md) for task templates, mixing harnesses and models, and runtime steering.
+
+### Detach and inspect progress
+
+To leave the task running in the background and return to your shell, click `detach` in the bottom-left sidebar or press `Ctrl+B`, release, then press `q`. Pressing `Ctrl+C` twice inside a running session (or once after it finishes) stops the entire session while keeping its saved data.
+
+Check session status or reopen the workspace from your shell:
+
+```bash
+forersi list
+forersi --session sglang-throughput
+```
+
+When `sglang-throughput` already exists, `forersi --session sglang-throughput` opens `Work progress` in the terminal while continuously updating `outputs/sglang-throughput/report.md`.
+
+### Stop, resume, or delete a session
+
+Pause a running session while retaining its checkpoints, reports, and logs, resume it later from saved checkpoints, or delete it completely when you no longer need its records:
+
+```bash
+# Stop the workflow and terminal server, keeping checkpoints and session data
+forersi stop --session sglang-throughput
+
+# Resume a stopped, interrupted, failed, or completed session
+forersi resume --session sglang-throughput
+
+# Stop the session and remove its session outputs and agent conversations (preserving shared cache)
+forersi delete --session sglang-throughput
+```
+
+## How ForeRSI works
 
 <p align="center">
-  <img src="docs/assets/improvement-loop.svg" alt="Agent Teams advance the task loop, the Watchdog oversees collaboration, and humans and agents iterate on the Harness through separate maintenance tasks." width="564">
+  <img src="docs/assets/improvement-loop.png" alt="At the task layer, an Agent Team explores approaches, executes work, and runs experiments under Watchdog oversight; at the workflow layer, candidate workflows are drafted and validated on real tasks for reuse; at the infrastructure layer, humans and agents extend core modules and complete re-engineering and human confirmation." width="720">
 </p>
 
-### Task iteration
+Across both task execution and workflow iteration, ForeRSI evaluates progress by three practical standards:
 
-1. Explore approaches: examine the available materials and possible paths against the objectives and constraints, then develop an actionable plan.
-2. Execute the plan: carry out the work and produce code, configuration, analyses, documents, or other outputs ready for verification.
-3. Verify results: gather feedback through tests, measurements, simulations, or human review, assess the outcome against the objectives and constraints, and decide what to retain or revise.
+- Effectiveness: Deliver measurable gains in accuracy and target metrics.
+- Efficiency: Shorten end-to-end turnaround across exploration, validation, and branch integration.
+- Cost: Keep model calls and experimental compute in proportion to actual progress.
 
-Feedback guides the next round of exploration and execution. The team can also request feedback during exploration.
+### Task layer: execute concrete tasks
 
-The Coordinator connects user requirements with task progress, while the Checker reviews plans, work, and conclusions at each relevant stage. Use the conversation to add requirements, share materials, or pause, resume, and end a task.
+For a given objective, the team works through a three-step loop:
 
-### Watchdog: workflow oversight and improvement
+1. Explore: Use problem context, initial baselines, and accumulated experience to propose concrete, testable ideas within the task constraints.
+2. Execute: Implement the approach in an isolated workspace and specify what needs to be measured.
+3. Experiment: Run the evaluation, confirm the environment is clean afterward, compare measured results against the baseline, record what worked, and decide the next step.
 
-The Watchdog periodically reviews task progress and team collaboration, identifies stalled work, repeated attempts, and handoff problems, and follows up with the members responsible. It focuses on the effectiveness of the overall workflow and captures reusable lessons.
+In the built-in general workflow, five roles divide the work:
 
-### Humans and agents: Harness iteration
+| Role | Responsibility |
+| --- | --- |
+| Coordinator | Understands task goals and constraints, coordinates budgets and team size during a run, and responds to user input |
+| Explorer | Researches the problem and prior evidence, proposes and implements candidates, and concludes each branch from measured results |
+| Checker | Independently checks proposed ideas, code changes, test plans, and stop conditions against task constraints and evidence |
+| Experimenter | Manages test resources, runs evaluations, confirms cleanup, and reports structured measurements |
+| Watchdog | Independently critiques cross-branch regressions, blind spots, and process waste, nudges teammates when needed, and curates the session knowledge base |
 
-Humans and agents use task experience and Watchdog feedback to improve the Harness—the framework supporting the whole team, including collaboration, prompts, tools, scheduling, and recovery. These changes are developed as separate maintenance tasks and applied to subsequent tasks after design, implementation, and validation.
+### Workflow layer: evolve workflows
 
-## Design your custom RSI workflow
+Task-layer evaluations on real systems often take hours, so treating a full task run as a black-box trial and repeating it many times from scratch is prohibitively expensive. ForeRSI's workflow layer (`--workflow meta_default --task task.md` or `--workflow meta_inference --task task.md`) co-evolves the workflow online alongside task execution in at most three revisions:
 
-A workflow defines team roles, tools, execution steps, and handoff rules. Reuse an existing workflow or develop one for the task.
+1. Probe lightly and mine trajectories: `MetaArchitect` and `MetaChecker` bootstrap an initial task-adapted workflow (`v1`) concurrently with baseline `#0` warm-up under a capped probe concurrency, then analyze structured trajectory forensics—token and compute occupancy ratios, multi-stage screening rates, Checker rejections, tool-validation errors, and agent transcripts—to land the main workflow leap (`v2`) and unlock full team concurrency, followed by at most one mid-run refinement (`v3`) before parking dormant.
+2. Isolate evolved workflows and base patches: Layer-2 evolution writes exclusively inside `<output-dir>/<session>/meta_workflow/` (`<slug>/workflow.py`, `.j2` prompt overlays, `knowledge_base/`, and `revisions/v1..v3/` snapshots), hot-mounting verified updates onto the live session without losing baseline `#0`, `mature` branches, or warm caches, surfacing live `Workflow v1..v3` cards and diffs in `Work progress`, and leaving a standalone workflow ready for reuse via `--workflow <output-dir>/<session>/meta_workflow`. Improvements that belong in ForeRSI's own `base` runtime are emitted as unified diff `.patch` files under `<session>/meta_workflow/base_patches/` for human review at the infrastructure layer.
 
-Workflows can include domain prompts, reference materials, knowledge, methods, and evaluation criteria.
+### Infrastructure layer: evolve underlying infrastructure
 
-- Software development: implement features or algorithms and refine them through testing and feedback.
-- Inference optimization: improve code, configuration, and runtime performance in systems such as Foretoken, SGLang, and vLLM.
-- Scientific research: combine domain literature, data, simulations, and expert review.
+When workflow evolution surfaces broadly reusable mechanisms or calls for new building blocks underneath, work moves down to the infrastructure layer where humans and agents evolve ForeRSI itself:
+
+1. Extend core modules: Build shared capabilities across multi-agent scheduling, cross-tool coordination, workspace management, and knowledge storage so individual workflows do not reinvent infrastructure piecemeal.
+2. Re-engineer and confirm with humans: Strip away temporary experimental scaffolding, consolidate proven mechanisms into clean, maintainable implementations, and merge them into the core after human confirmation to support and simplify upper-layer workflows.
+
+## Built-in and custom workflows
+
+- `default` (general-purpose workflow): Five-role RSI workflow for software engineering, algorithm design, and open-ended research tasks.
+- `inference` (bespoke inference workflow): Built around the thesis of one model × one chip × one specific cluster workload state, delivering one deeply customized inference codebase. General-purpose serving engines pay recurring runtime dispatch, compatibility-branch, and conservative tiling costs to support hundreds of models, chips, and cluster layouts; `inference` locks onto the exact model dimensions, accelerator microarchitecture and physical interconnect, and live concurrency/traffic regime up front, strips unused generality across fused kernels, CUDA Graphs, KV/recurrent state pools, scheduling, and collectives, and merges proven branches into a single deliverable inference codebase and launch configuration.
+- `meta_default` and `meta_inference` (online workflow evolution): Run `MetaArchitect` and `MetaChecker` alongside the task-layer team (`--workflow meta_default --task task.md` or `--workflow meta_inference --task task.md`) to probe, analyze session trajectories, and hot-mount an isolated task-adapted workflow under `<output-dir>/<session>/meta_workflow/` in at most three revisions while emitting any proposed ForeRSI `base` changes to `meta_workflow/base_patches/`.
+- Custom workflows: Define custom roles, scheduling subflows, and MCP tools in Python for your own domain (and optionally wrap any `DefaultWorkflow` subclass as `meta_<name>`); see [Custom Workflows](docs/workflows.md) for architecture and extension guides.
+
+## Documentation
+
+Browse the [Documentation Index](docs/README.md) or jump directly to a guide:
+
+| Guide | Contents |
+| --- | --- |
+| [User Guide](docs/guide.md) | Task authoring, supported harnesses (`pi`, `codex`, `claude`, `agy`), steering a running team, and reading `Work progress` and `report.md` |
+| [CLI Reference](docs/cli.md) | Command synopsis, `list` state tables, startup and logging options, exit codes, and session directory layout |
+| [Custom Workflows](docs/workflows.md) | Designing and registering custom RSI workflows, roles, subflows, and MCP tools |
+| [Example Tasks](tasks/README.md) | Maintained inference optimization tasks ready to run with `--task` |
+| [Contributing](CONTRIBUTING.md) | Editable development setup, pre-commit checks, wheel builds, and pull request guidelines |
 
 ## Contributing
 
-Community contributions to ForeRSI are welcome. See the [contribution guide](CONTRIBUTING.md) for local development, code and documentation standards, and pull requests.
-
-Thank you to all [contributors](https://github.com/shiweijiezero/fore-rsi/graphs/contributors) who help improve ForeRSI through code, documentation, ideas, and feedback.
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for local build prerequisites, verification steps, and pull request conventions, and thank you to all [contributors](https://github.com/shiweijiezero/fore-rsi/graphs/contributors).
 
 ## License
 

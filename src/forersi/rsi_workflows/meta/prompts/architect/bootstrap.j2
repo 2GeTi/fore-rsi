@@ -1,0 +1,29 @@
+{# SPDX-License-Identifier: Apache-2.0
+   SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project -#}
+{% if checker_feedback %}
+Your previous `v1` bootstrap submission was rejected by `MetaChecker`:
+
+{{ checker_feedback }}
+
+Address the feedback directly inside `{{ meta_package_dir }}` without repeating unnecessary file reads, then call `submit_workflow_evolution`.
+{% else %}
+Bootstrap initial revision `v1` (`stage="bootstrap"`) for the active Layer-1 task while `#0` baseline warm-up begins.
+
+### Task Context
+
+- Active task revision file: `{{ task_file_path }}`
+- Isolated workflow package: `{{ meta_package_dir }}` (`workflow.py:{{ meta_class_name }}`)
+- Base workflow: `{{ base_workflow_name }}` (`{{ base_import_module }}.{{ base_class_name }}`)
+- Initial probe Explorer concurrency cap: `{{ probe_explorer_cap }}` workgroups (automatically lifted once `v2` calibrates from Probe Wave 1 trajectories)
+{% if reference_sessions %}
+- Attached `--reference` sessions available via `inspect_session_trajectories`: {% for ref in reference_sessions %}`{{ ref.name }}` (`{{ ref.directory }}`){% if not loop.last %}, {% endif %}{% endfor %}
+{% endif %}
+
+### Instructions
+
+1. Read `{{ task_file_path }}` carefully (and call `inspect_session_trajectories(mode="digest")` if `--reference` sessions exist). If the task points to a local target repository, inspect only its top-level layout, entry points, and evaluation harness read-only to understand the domain, metrics, and cost structure.
+2. Shape a clean, lightweight `v1` inside `{{ meta_package_dir }}`:
+   - Configure `workflow.py` (`evolved_prompt_context`), concise `.j2` prompt overlays under `prompts/` (only where task-specific guidance adds clear leverage over `{{ base_workflow_name }}`), or initial `knowledge_base/` entries (`index.md` + `<category>/<slug>.md`) so Probe Wave 1 establishes clean baselines, fast screening stages, and accurate metric/cleanup discipline on the first try.
+   - Keep `v1` lean—avoid speculative rules before observing live Layer-1 trajectories.
+3. Call `submit_workflow_evolution` (and `propose_base_patch` only if a concrete `base` gap is already evident).
+{% endif %}

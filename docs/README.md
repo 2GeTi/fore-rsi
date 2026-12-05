@@ -1,30 +1,16 @@
-# ForeRSI documentation
+# ForeRSI Documentation
 
-Read the [English guide](src/content/docs/index.md) or the [Chinese guide](src/content/docs/zh-cn/index.md). The website combines usage guides, runnable workflow examples, CLI reference, and generated TypeScript API reference.
+English | [简体中文](README_zh.md)
 
-## Preview locally
+Use the guides below to install ForeRSI, run and steer agent teams, look up command-line flags, or build custom workflows.
 
-Use Node.js 22.23.4 or later. From the repository root:
-
-```bash
-npm install
-npm --prefix docs ci
-npm run docs:dev
-```
-
-Open the local URL printed by Astro, under `/fore-rsi/`. The English guide is at `/fore-rsi/`; Chinese is at `/fore-rsi/zh-cn/`.
-
-## Edit content
-
-English pages live in `src/content/docs/`, with matching Chinese pages under `src/content/docs/zh-cn/`. Use the same page path in both languages. Tutorials import maintained example files so their code stays in sync.
-
-API pages are generated from the public package entry points by TypeDoc, using the package's compiler configuration. Update source comments and exports rather than editing generated pages.
-
-## Build the website
-
-```bash
-npm run docs:build
-npm run docs:preview
-```
-
-The static site is written to `docs/dist/`. `astro.config.mjs` defines its site URL and `/fore-rsi/` base path. Deploy that directory to a static host using the matching path.
+| Guide | Purpose |
+| --- | --- |
+| [Quick Start](../README.md#quick-start) | Install `forersi`, launch your first task, detach from the workspace, and stop or delete a session |
+| [User Guide](guide.md) | Author effective tasks, configure `pi`, `codex`, `claude`, and `agy` backends, steer a running team through the Coordinator, and inspect `Work progress` and `report.md` |
+| [CLI Reference](cli.md) | Command synopsis, `list` state tables, session, workflow, and logging options, exit codes, and session directory layout |
+| [Custom Workflows](workflows.md) | Implement and register custom RSI workflows, agent roles, scheduling subflows, and MCP tools |
+| [Example Tasks](../tasks/README.md) | Runnable inference optimization tasks for SGLang on multi-GPU and single-GPU setups |
+| [Contributing](../CONTRIBUTING.md) | Editable source installation, pre-commit checks, distribution builds, and pull request workflow |
+| [Code and Documentation Style](code-style.md) | Package boundaries, core-logic-first ordering, function docstrings, ASCII workflow diagrams, and documentation rules |
+| [Testing, CI, and CD](ci-cd.md) | End-to-end session verification (`verify_e2e.py`), single-job CI check, and multi-platform wheel/sdist CD pipeline |

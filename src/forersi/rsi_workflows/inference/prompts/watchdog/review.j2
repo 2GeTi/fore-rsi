@@ -1,0 +1,11 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/watchdog/review.j2" %}
+{% block review_dimensions %}1. Independent inference critique, Pareto regressions, & integrity:
+   - Challenge cross-condition regressions and headroom: compare leading/merged trunks against every prior branch across all concurrencies (`C=1` interactivity/tail latency vs `C=N` peak throughput/TTFT). Call out whenever a merged trunk drops peak throughput or interactivity relative to an earlier branch instead of accepting an "overall winner" summary, and check measured performance against `{{ target_profile_path }}` hardware ceilings and steady-state profiles to identify large unaddressed bottleneck fractions.
+   - Catch mechanism clustering & fragmentation: flag when multiple parallel workgroups pile onto one layer or mechanism with diminishing returns, retreat to `<2%` peripheral tweaks, or leave compatible `mature` gains unmerged on separate leaves; propose 1–3 independent high-ceiling mechanisms or diagnostic profiles the team is overlooking.
+   - Audit integrity & review rigor: check raw `artifacts/` only for concrete violations or suspect jumps (`error_request_count`, output token parity vs `#0`, `/flush_cache` between sequential concurrencies, CUDA graph breaks, numerical/accuracy drift, or superficial Checker approvals) without writing boilerplate "all clear" confirmations.
+2. Efficiency (GPU turnaround & cluster hygiene): inspect `Live experiment queue and running durations`, `estimated_seconds`, and `{{ runbook_path }}`—flagging idle GPU slots while items queue, throttled/noisy GPUs contaminating valid runs, cold server restarts across sequential concurrencies, unshared compiler/weight caches, full server boots used where a 10–30s 1-GPU harness applies, missing zero-GPU preflights, or leaked GPU workers/shared memory.
+3. Cost & churn discipline: inspect `Session token usage, estimated USD cost, and compute telemetry`—diagnosing systemic waste such as cold-group `report_no_viable_direction` loops, high-frequency Experimenter polling turns, raw server/profiler log dumps into context, unscreened multi-GPU sweeps, or multi-GB source/weight copies.{% endblock %}

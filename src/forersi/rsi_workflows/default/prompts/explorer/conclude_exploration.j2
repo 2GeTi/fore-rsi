@@ -1,0 +1,36 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Conclude item {{ exploration_item.exploration_id }}, **{{ exploration_item.name }}**, against `{{ task_file }}` using `{{ exploration_record_path }}` while leaving `{{ exploration_item.code_workspace_path }}` unchanged.
+
+{% if feedback %}
+Checker feedback: {{ feedback }}
+Reconsider your conclusion against the working record.
+{% elif exploration_item.experiment_result %}
+Experiment completed{% if exploration_item.estimated_seconds or exploration_item.experiment_duration_seconds is not none or exploration_item.prior_stage_durations %} ({% if exploration_item.estimated_seconds %}estimated {{ exploration_item.estimated_seconds }}s{% endif %}{% if exploration_item.experiment_duration_seconds is not none %}{% if exploration_item.estimated_seconds %}, {% endif %}actual {{ exploration_item.experiment_duration_seconds }}s{% endif %}{% if exploration_item.prior_stage_durations %}, prior stages {{ exploration_item.prior_stage_durations | tojson }}s{% endif %}){% endif %}.
+Read `{{ exploration_record_path }}` and `progress.md` beside it, comparing only tested conditions.
+{% block conclusion_integrity_checks %}{% endblock %}- Separate implementation bugs from mechanism limits: inspect counters, fallback paths, copies/syncs, and theoretical headroom before calling a mechanism saturated; fix bugs in place (`retry_experiment` / `advance_experiment`) or state clearly when only this implementation failed.
+Conditions eligible for formal adoption (`valid` measurements only): {{ exploration_item.adoptable_conditions | tojson }}.
+
+{% if exploration_item.exploration_id == "0" %}
+- Baseline `#0`: if `#0` failed or OOMed under default flags while valid CLI/runtime flags on the unedited source can run it, iterate in place with `action="retry_experiment"` (`adopted_conditions=[]`); otherwise finalize `#0` (`publish=true`).
+{% else %}
+- Iterate in place (`publish=false`, `adopted_conditions=[]`): `"retry_experiment"` fixes launch/config/untriggered-path bugs{% if prior_retries is defined and prior_retries %} (`prior_retries={{ prior_retries }}`—if `>= 3` consecutive retries crashed without running, finalize with `publish=false` and pivot){% endif %}; `"advance_experiment"` builds the next stage, resolves secondary bottlenecks, tunes parameters from evidence, or promotes to full `valid` evaluation.
+- Finalize (`continue_exploration` when the next node builds directly on this item, `start_new_round` when pivoting frontier bases, or `finish` strictly when whole-task stop conditions are met or all viable directions are exhausted): set `publish=true` only for a verified standalone checkout (`valid` with `adopted_conditions`, or `adopted_conditions=[]` after a decisive `reference` screen or verified zero-metric-delta foundation; post hotspot shifts in `{{ shared_directory }}/`).{% if exploration_item.parent_exploration_ids | length > 1 %} For a multi-parent synthesis, compare `#0`, the base, and each contributor on comparable conditions. Publish as the next trunk only if full `valid` evaluation (or task checks when experiments do not apply) confirms retained gains, hard limits, and allowed regressions.{% endif %}
+{% endif %}
+{% elif exploration_item.prior_stage_durations %}
+No experiment ran on the latest stage after {{ exploration_item.prior_stage_durations | length }} completed stage(s) (`{{ exploration_item.prior_stage_durations | tojson }}`s). Summarize cumulative findings from `{{ exploration_record_path }}` (`adopted_conditions=[]`){% if exploration_item.exploration_id != "0" %}, then either continue in place with `action="advance_experiment"` (`publish=false`) or finalize{% endif %}.
+{% else %}
+No experiment ran for this item. Summarize what was delivered and what remains unknown from `{{ exploration_record_path }}` (`adopted_conditions=[]`){% if exploration_item.exploration_id != "0" %}, then either advance in place (`action="advance_experiment"`, `publish=false`) or finalize{% endif %}.
+{% endif %}
+
+{% if comparison_catalog %}
+Target comparison keys & `#0` baselines: {{ comparison_catalog | tojson }}
+{% endif %}{% if (pace_telemetry is defined and pace_telemetry) or (node_spend is defined and node_spend) %}
+{% if pace_telemetry is defined and pace_telemetry %}Session resource telemetry: {{ pace_telemetry | tojson }}{% endif %}{% if pace_telemetry is defined and pace_telemetry and node_spend is defined and node_spend %} | {% endif %}{% if node_spend is defined and node_spend %}Current node usage: {{ node_spend | tojson }}{% endif %}
+{% endif %}
+Submit in two steps (no JSON-escaped Markdown):
+1. Write concise quantitative diagnostics (`<= ~300 words`: measured deltas, counters, and rationale) to `{{ record_draft_path }}` (optionally indexing a standout verified finding via `record_knowledge_entry` per `{{ knowledge_base.template_path("knowledge") }}` or `{{ knowledge_base.template_path("knowledge", language="zh") }}`).
+2. Call `{{ tool }}` with `exploration_id={{ exploration_item.exploration_id | tojson }}`, `analysis_summary` (1–2 plain-language sentences stating outcome, delta/milestone, and next step), `adopted_conditions`, `publish`, `action` ({% if exploration_item.experiment_result %}`"retry_experiment"`, {% endif %}{% if exploration_item.exploration_id != "0" %}`"advance_experiment"`, {% endif %}`"continue_exploration"`, `"start_new_round"`, or `"finish"`){% if exploration_item.exploration_id != "0" %}, and optional `routine_retirement` (`true` only after self-checking a diagnostic-only retirement with `action="start_new_round"`, `publish=false`, `adopted_conditions=[]`, and no new finding or fixable defect; leave `false` for synthesis, formal measurements, substantive findings, or uncertainty){% endif %}.

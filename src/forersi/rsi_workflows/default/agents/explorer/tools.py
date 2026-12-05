@@ -1,0 +1,536 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""MCP tool handlers and Markdown draft readers for `ExplorerAgent`.
+
+Explorers write long Markdown bodies (`record`, `experiment_spec`) directly to assigned `.md`
+files on disk and pass lightweight structured metadata as typed MCP tool parameters so multi-KB
+prose and code blocks never require JSON string escaping. MCP tool docstrings are presented
+directly to the Explorer LLM; candidate workspace claim and reclamation policies live in
+`rsi_workflows.default.workspaces`.
+"""
+
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
+
+from loguru import logger
+from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
+
+from forersi.reporting import BASELINE_ID
+from forersi.workflow_runtimes.experiment_report import (
+    MetricTarget,
+    validate_local_evidence,
+)
+from forersi.workflow_runtimes.exploration_pool import (
+    ExplorationItem,
+    ExplorationSubmission,
+)
+from forersi.workflow_runtimes.types import RequiredText, SingleLineText
+
+from ...checkpoint import EvaluationMode
+from ...reference_adoption import (
+    ReferenceAdoptionSubmission,
+    ReferenceNodeSelection,
+    plan_reference_adoption,
+)
+from ...workspaces import (
+    check_workspace_claim,
+    release_empty_checkout,
+    require_populated_checkout,
+    same_directory,
+)
+
+if TYPE_CHECKING:
+    from .agent import ExplorerAgent
+
+
+type NextAction = Literal[
+    "continue_exploration",
+    "start_new_round",
+    "advance_experiment",
+    "retry_experiment",
+    "finish",
+]
+
+MAX_MARKDOWN_DRAFT_BYTES = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class ConclusionDecision:
+    """Validated Explorer conclusion decision returned by `submit_next_action`."""
+
+    action: NextAction
+    summary: str
+    publish: bool
+    routine_retirement: bool = False
+
+
+class ParentNote(BaseModel):
+    """Attributed observation about an ancestor configuration discovered while implementing a child item."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    exploration_id: RequiredText
+    note: RequiredText
+    evidence: RequiredText
+
+
+# ------------------------------------------------------------------
+# Explorer MCP tools
+# ------------------------------------------------------------------
+
+
+async def submit_exploration_item(
+    name: SingleLineText,
+    description: RequiredText,
+    parent_exploration_ids: list[RequiredText] | None = None,
+    code_workspace_path: str | None = None,
+    required_units: PositiveInt = 1,
+    target_metrics: list[MetricTarget] | None = None,
+    *,
+    explorer: "ExplorerAgent",
+) -> dict[str, str]:
+    """Register baseline `#0` or a proposed direction after writing your Markdown record draft file.
+
+    Write the detailed proposal/baseline Markdown directly to your assigned `record` `.md` file
+    (and for `#0`, write the baseline `experiment_spec` Markdown to your assigned `spec` `.md` file
+    when a baseline benchmark applies), then pass `name` (<= 14 Chinese or <= 28 English chars),
+    `description` (2-3 plain-language bullets), `parent_exploration_ids`, `code_workspace_path`
+    (absolute path for `#0`, or `null` to auto-allocate `<session>/workspaces/<id>-<name>`),
+    `required_units`, and `target_metrics`. Returns the registered `exploration_id`,
+    `code_workspace_path`, and `exploration_record_path`.
+    """
+    explorer.require_tool_submission(submit_exploration_item.__name__)
+    if explorer.workflow.task.should_stop:
+        raise ToolError("The task has stopped; no new exploration can be registered.")
+    try:
+        record_text = read_markdown_draft(
+            explorer.record_draft_path, required=True, label="record"
+        )
+        assert record_text is not None
+        spec_text = (
+            read_markdown_draft(
+                explorer.spec_draft_path, required=False, label="experiment_spec"
+            )
+            if explorer.spec_draft_path is not None
+            else None
+        )
+        item = ExplorationSubmission(
+            name=name,
+            description=description,
+            parent_exploration_ids=list(parent_exploration_ids or ()),
+            code_workspace_path=code_workspace_path,
+            experiment_spec=spec_text,
+            required_units=required_units,
+            target_metrics=list(target_metrics or ()),
+        )
+    except (OSError, ValidationError, ValueError) as error:
+        raise ToolError(str(error)) from error
+
+    exploration_pool = explorer.workflow.exploration_pool
+    revision = explorer.workflow.task.current_task
+    assert revision is not None
+    try:
+        validate_required_units(revision.task_submission, item.required_units)
+    except ValueError as error:
+        raise ToolError(str(error)) from error
+
+    checkout: Path | None = None
+    if item.code_workspace_path is not None:
+        if not Path(item.code_workspace_path).is_absolute():
+            raise ToolError("Supply an absolute code_workspace_path, or null for an auto-allocated workspace.")
+        checkout = Path(item.code_workspace_path).resolve()
+
+    # Stage 1: Validate parent lineage and workspace exclusivity (baseline `#0` vs candidate branch).
+    if exploration_pool.is_empty():
+        if checkout is None:
+            raise ToolError("Supply an absolute code_workspace_path for baseline #0.")
+        if same_directory(checkout, explorer.workspaces_directory):
+            raise ToolError("Use a baseline checkout, not the shared workspaces directory itself.")
+        if item.parent_exploration_ids:
+            raise ToolError("The baseline must be the first item and have no parents.")
+        require_populated_checkout(checkout)
+        status = "exploring"  # Baseline `#0` enters static Checker review and optional measurement.
+    else:
+        required_parent_id = explorer.required_parent_exploration_id
+        if required_parent_id is not None and required_parent_id not in item.parent_exploration_ids:
+            raise ToolError(f"Include the completed item {required_parent_id} as a direct parent.")
+        if not item.parent_exploration_ids:
+            raise ToolError("Choose at least one parent for the proposed direction, such as the baseline.")
+        existing_items = exploration_pool.list()
+        items_by_id = {existing_item.exploration_id: existing_item for existing_item in existing_items}
+        for parent_id in item.parent_exploration_ids:
+            parent = items_by_id.get(parent_id)
+            if parent is None:
+                raise ToolError(f"Parent {parent_id!r} is not in this exploration pool.")
+            # Parallel branches may fork checkouts from `#0`'s clean read-only tree while `#0` runs.
+            if parent.status == "mature" or parent_id == BASELINE_ID:
+                continue
+            # Allow continuations to build on a retired parent that completed analysis or experiments.
+            if (
+                parent_id == required_parent_id
+                and parent.status == "retired"
+                and (parent.analysis_summary or parent.experiment_result)
+            ):
+                continue
+            if parent_id == required_parent_id:
+                raise ToolError(f"Continuation parent {parent_id!r} must be mature or a completed retired item.")
+            raise ToolError(f"Parent {parent_id!r} is not mature. Choose a mature item in this pool.")
+        if checkout is not None:
+            check_workspace_claim(
+                checkout, existing_items, required_parent_id, explorer.workspaces_directory
+            )
+        status = "pending_confirmation"
+
+    # Stage 2: Reserve or auto-allocate `<session>/workspaces/<id>-<name>` and register the node in SQLite.
+    subflow = getattr(explorer.workflow, "exploration", None)
+    slot = subflow.slots.get(explorer.workgroup) if subflow is not None else None
+    round_started_at = slot.round_started_at if slot is not None else None
+    exploration_item = ExplorationItem(
+        **(
+            item.model_dump()
+            | {
+                "code_workspace_path": str(checkout) if checkout is not None else None,
+                "workgroup_name": explorer.workgroup.workgroup_name,
+                "explorer_name": explorer.agent_name,
+                "started_at_seconds": round(round_started_at, 3)
+                if round_started_at is not None
+                else None,
+            }
+        ),
+        status=status,
+    )
+    try:
+        with ExitStack() as rollback:
+            if status == "pending_confirmation" and checkout is not None and not checkout.exists():
+                checkout.mkdir(parents=True, exist_ok=True)
+                rollback.callback(
+                    release_empty_checkout, str(checkout), explorer.workspaces_directory
+                )
+            exploration_item_id = exploration_pool.add(
+                exploration_item,
+                task_revision_number=revision.revision_number,
+                record_entry=record_text,
+                workspace_root=explorer.workspaces_directory if checkout is None else None,
+            )
+            rollback.pop_all()
+    except (OSError, ValueError) as error:
+        raise ToolError(str(error)) from error
+    if slot is not None:
+        slot.round_started_at = None
+    explorer.current_exploration_item_id = exploration_item_id
+    exploration_record_path = exploration_pool.exploration_record_path(exploration_item_id, name=item.name)
+    return {
+        "exploration_id": exploration_item_id,
+        "code_workspace_path": str(exploration_item.code_workspace_path or ""),
+        "exploration_record_path": str(exploration_record_path),
+    }
+
+
+async def report_no_viable_direction(reason: RequiredText, *, explorer: "ExplorerAgent") -> dict[str, bool]:
+    """End this direction search without creating an item. Explain why no distinct, feasible work remains."""
+    explorer.require_tool_submission(report_no_viable_direction.__name__)
+    explorer.reported_no_viable_direction = True
+    logger.info("{} found no viable direction: {}", explorer.get_full_name(), reason)
+    return {"submitted": True}
+
+
+async def submit_reference_adoption(
+    rationale: RequiredText,
+    nodes: list[ReferenceNodeSelection] | None = None,
+    knowledge_sessions: list[SingleLineText] | None = None,
+    *,
+    explorer: "ExplorerAgent",
+) -> dict[str, object]:
+    """Stage selected `mature` nodes and/or `knowledge_base/` sessions from `--reference` for Checker review.
+
+    Pass `nodes=[{"session": "<ref>", "exploration_id": "0"}, ...]` (must include `'0'` when
+    non-empty; use `[]` when importing only `knowledge_sessions`), `knowledge_sessions=["<ref>", ...]`,
+    and a concise `rationale` justifying constraint and evaluation parity.
+    """
+    explorer.require_tool_submission(submit_reference_adoption.__name__)
+    if explorer.workflow.task.should_stop:
+        raise ToolError("The task has stopped; no reference adoption can be submitted.")
+    if not explorer.workflow.exploration_pool.is_empty():
+        raise ToolError("Reference nodes can only be adopted before baseline #0 is registered.")
+    try:
+        submission = ReferenceAdoptionSubmission(
+            nodes=list(nodes or ()),
+            knowledge_sessions=list(knowledge_sessions or ()),
+            rationale=rationale,
+        )
+        plan = plan_reference_adoption(submission, workflow=explorer.workflow)
+    except (ValidationError, ValueError) as error:
+        raise ToolError(str(error)) from error
+    explorer.staged_reference_adoption = plan
+    return {
+        "staged_nodes": [
+            {
+                "reference_session": node.reference.name,
+                "source_id": node.source_id,
+                "new_id": node.new_id,
+                "projected_parents": node.remapped_parents,
+            }
+            for node in plan.nodes
+        ],
+        "knowledge_sessions": [ref.name for ref in plan.knowledge_sessions],
+    }
+
+
+async def submit_exploration_update(
+    exploration_id: RequiredText,
+    has_experiment: bool = True,
+    required_units: PositiveInt | None = None,
+    evaluation_mode: EvaluationMode | None = None,
+    target_metrics: list[MetricTarget] | None = None,
+    parent_notes: list[ParentNote] | None = None,
+    *,
+    explorer: "ExplorerAgent",
+) -> dict[str, str]:
+    """Submit an item's Markdown implementation notes and optional experiment spec for Checker review.
+
+    Write implementation notes directly to your assigned `record` `.md` file, and when
+    `has_experiment=True`, write the evaluation request directly to your assigned `spec` `.md` file
+    (pass `has_experiment=False` when no measurement run is needed). Optionally set
+    `evaluation_mode` to `"screen"` for a fast targeted single-unit `reference` probe or `"full"`
+    for full task evaluation.
+    """
+    explorer.require_tool_submission(submit_exploration_update.__name__)
+    exploration_item_id = explorer.current_exploration_item_id
+    assert exploration_item_id is not None
+    exploration_pool = explorer.workflow.exploration_pool
+    exploration_item = exploration_pool.get(exploration_item_id)
+    if exploration_item.status != "exploring":
+        raise ToolError("Only an active exploration item can submit work for review.")
+
+    # Stage 1: Verify the claimed workspace still resolves to the registered path.
+    assert exploration_item.code_workspace_path is not None
+    checkout = Path(exploration_item.code_workspace_path)
+    if checkout.resolve() != checkout:
+        raise ToolError("Restore the registered checkout; its path now resolves elsewhere.")
+    if exploration_item_id == BASELINE_ID:
+        require_populated_checkout(checkout)
+    elif not checkout.is_dir():
+        raise ToolError(f"Prepare the registered workspace directory {checkout} before submitting.")
+
+    # Stage 2: Read `.md` draft files, verify parent note citations, and persist to `ExplorationPool`.
+    # Invariant: `submitted_parent_entries` are stashed on `explorer` and written to parent records only
+    # after Checker approves the implementation in `ExplorationSubflow.implement_and_review_item`.
+    try:
+        if exploration_id != exploration_item_id:
+            raise ValueError(f"Submission must target active exploration {exploration_item_id!r}, not {exploration_id!r}.")
+        record_text = read_markdown_draft(
+            explorer.record_draft_path, required=True, label="record"
+        )
+        assert record_text is not None
+        experiment_spec = (
+            read_markdown_draft(
+                explorer.spec_draft_path, required=True, label="experiment_spec"
+            )
+            if has_experiment
+            else None
+        )
+        effective_units = (
+            (required_units or exploration_item.required_units)
+            if has_experiment
+            else 1
+        )
+        revision = explorer.workflow.task.current_task
+        if has_experiment and revision is not None:
+            validate_required_units(revision.task_submission, effective_units)
+        notes_list = list(parent_notes or ())
+        ancestors = exploration_pool.ancestor_ids(exploration_item_id) if notes_list else set()
+        notes: dict[str, list[str]] = {}
+        for note in notes_list:
+            if note.exploration_id not in ancestors:
+                raise ValueError(f"Exploration {note.exploration_id!r} is not an ancestor of {exploration_item_id!r}.")
+            validate_local_evidence(
+                note.evidence,
+                local_roots=(explorer.workflow.session_directory, checkout),
+                relative_base=exploration_pool.item_directory(exploration_item_id, exploration_item.name),
+            )
+            notes.setdefault(note.exploration_id, []).append(f"{note.note}\n\nEvidence: {note.evidence}")
+        parent_entries = {parent_id: "\n\n".join(entries) for parent_id, entries in notes.items()}
+        if exploration_item_id == BASELINE_ID:
+            heading = "Baseline evaluation request"
+        else:
+            stage_number = len(exploration_item.prior_stage_durations) + 1
+            if exploration_item.experiment_result is not None:
+                heading = "Experiment request revision"
+            elif exploration_item.prior_stage_durations and has_experiment:
+                heading = f"Stage {stage_number} submission"
+            elif exploration_item.prior_stage_durations and not has_experiment:
+                heading = f"Stage {stage_number} submission (no experiment)"
+            else:
+                heading = "Exploration submission"
+
+        record = f"\n## {heading}\n\n{record_text}\n"
+        for parent_id, entry in parent_entries.items():
+            record += f"\n**Finding about parent #{parent_id}:**\n\n{entry}\n"
+        if exploration_item.experiment_result is not None:
+            if not experiment_spec:
+                raise ValueError(
+                    f"Experiment retry requires has_experiment=true and a non-empty spec file; conclude item #{exploration_item_id} instead if no run is needed."
+                )
+            exploration_pool.prepare_experiment_retry(
+                exploration_item_id,
+                experiment_spec=experiment_spec,
+                record_entry=record,
+                required_units=effective_units,
+                target_metrics=target_metrics,
+            )
+        else:
+            extra: dict[str, object] = {"required_units": effective_units}
+            if not has_experiment:
+                extra["estimated_seconds"] = None
+            if target_metrics is not None:
+                extra["target_metrics"] = target_metrics
+            exploration_pool.update(
+                exploration_item_id,
+                record_entry=record,
+                experiment_spec=experiment_spec,
+                **extra,
+            )
+    except (OSError, ValidationError, ValueError) as error:
+        raise ToolError(str(error)) from error
+    explorer.submitted_parent_entries = parent_entries
+    explorer.submitted_evaluation_mode = evaluation_mode if has_experiment else None
+    return {"exploration_id": exploration_item_id}
+
+
+async def submit_next_action(
+    exploration_id: RequiredText,
+    action: NextAction,
+    analysis_summary: RequiredText,
+    adopted_conditions: list[SingleLineText],
+    publish: bool,
+    routine_retirement: bool = False,
+    *,
+    explorer: "ExplorerAgent",
+) -> dict[str, str]:
+    """Record an item's conclusion, adopted conditions, and requested next workflow action.
+
+    Optionally write detailed quantitative diagnostics directly to your assigned `conclusion` `.md`
+    file before calling this tool; pass a 1-2 sentence plain-language `analysis_summary`,
+    `adopted_conditions` (`valid`-measured conditions only, or `[]`), `publish` (`true` or `false`),
+    and `action`. Set `routine_retirement` only after self-checking a diagnostic-only
+    retirement with no new finding or fixable blocker. The subflow decides whether it needs review.
+    """
+    explorer.require_tool_submission(submit_next_action.__name__)
+    item_id = explorer.current_exploration_item_id
+    assert item_id is not None
+    pool = explorer.workflow.exploration_pool
+    item = pool.get(item_id)
+
+    # Validate conclusion invariants, ensure every adopted condition has all-valid metrics,
+    # and persist `analysis_summary` and `adopted_conditions` before returning `action` to `conclude_item`.
+    try:
+        if exploration_id != item_id:
+            raise ValueError(f"Submission must target active exploration {item_id!r}, not {exploration_id!r}.")
+        if routine_retirement and (
+            item_id == BASELINE_ID or action != "start_new_round" or publish or adopted_conditions
+        ):
+            raise ValueError(
+                "routine_retirement requires a non-baseline item, start_new_round, publish=false, "
+                "and no adopted conditions."
+            )
+        conclusion_record = read_markdown_draft(
+            explorer.record_draft_path, required=routine_retirement, label="conclusion record"
+        )
+        if action in ("retry_experiment", "advance_experiment"):
+            if item_id == BASELINE_ID and action == "advance_experiment":
+                raise ValueError(
+                    "Baseline item '0' cannot use 'advance_experiment'; use 'retry_experiment' to revise "
+                    "baseline setup or finalize '#0' with publish=true."
+                )
+            if action == "retry_experiment" and item.experiment_result is None:
+                raise ValueError(
+                    "Cannot use 'retry_experiment' when no experiment report has been recorded on this item; "
+                    "use 'advance_experiment' to continue to the next stage in place."
+                )
+            if adopted_conditions:
+                raise ValueError(
+                    f"Do not adopt conditions while requesting {action!r}; continue iterating first and adopt when finalizing the node."
+                )
+            if item_id != BASELINE_ID and publish:
+                raise ValueError(
+                    f"Set publish=false when requesting {action!r}; publish only when finalizing the node."
+                )
+        elif item_id == BASELINE_ID and not publish:
+            raise ValueError(
+                "Baseline item '0' must set publish=true so descendants retain the root reference node "
+                "(or use action='retry_experiment' to fix broken baseline setup)."
+            )
+        elif item_id != BASELINE_ID and publish:
+            assert item.code_workspace_path is not None
+            checkout = Path(item.code_workspace_path)
+            if not checkout.is_dir() or not any(path.name != ".git" for path in checkout.iterdir()):
+                raise ValueError(
+                    f"Workspace {checkout} is empty; set publish=false when concluding an item without a reusable source checkout."
+                )
+        adoptable_conditions = item.adoptable_conditions if item.experiment_result else []
+        if unknown := set(adopted_conditions).difference(adoptable_conditions):
+            raise ValueError(f"Only conditions with valid measurements can be adopted. Check: {', '.join(sorted(unknown))}.")
+        record = f"\n**Next action — {action}:** {analysis_summary}\n"
+        if conclusion_record:
+            record += f"\n{conclusion_record}\n"
+        pool.update(
+            item_id,
+            record_entry=record,
+            analysis_summary=analysis_summary,
+            adopted_conditions=list(dict.fromkeys(adopted_conditions)),
+        )
+    except (OSError, ValidationError, ValueError) as error:
+        raise ToolError(str(error)) from error
+    explorer.next_action = ConclusionDecision(
+        action=action,
+        summary=analysis_summary,
+        publish=publish,
+        routine_retirement=routine_retirement,
+    )
+    return {"action": action}
+
+
+# ------------------------------------------------------------------
+# Markdown draft and resource-unit validation helpers
+# ------------------------------------------------------------------
+
+
+def read_markdown_draft(path: Path | None, *, required: bool, label: str) -> str | None:
+    """Read a regular UTF-8 Markdown draft file (`<= 1 MiB`), enforcing `required` non-emptiness."""
+    if path is None or path.is_symlink() or not path.is_file():
+        if required:
+            raise ValueError(
+                f"Write the Markdown {label} directly to `{path}` before calling this tool."
+            )
+        return None
+    size = path.stat().st_size
+    if size > MAX_MARKDOWN_DRAFT_BYTES:
+        raise ValueError(
+            f"Markdown {label} file `{path}` ({size} bytes) exceeds the 1 MiB limit; keep raw logs in artifacts or remote storage."
+        )
+    content = path.read_text(encoding="utf-8").strip()
+    if not content:
+        if required:
+            raise ValueError(f"Markdown {label} file `{path}` must not be empty.")
+        return None
+    return content
+
+
+def validate_required_units(task_submission: object, required_units: int) -> None:
+    """Verify `required_units` fits within `experiment_resources.units` when Experimenters run in-team."""
+    from forersi.workflow_runtimes.task import TaskSubmission
+
+    assert isinstance(task_submission, TaskSubmission)
+    if task_submission.agent_team.roles.get("Experimenter"):
+        configured_units = max(
+            1, len(task_submission.constraints.resources.experiment_resources.units)
+        )
+        if required_units > configured_units:
+            raise ValueError(
+                f"required_units ({required_units}) exceeds the {configured_units} configured "
+                "experiment_resources.units; keep required_units within the declared pool."
+            )

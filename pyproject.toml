@@ -1,0 +1,82 @@
+[build-system]
+requires = ["setuptools>=77", "setuptools-rust>=1.13,<2"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "forersi"
+version = "0.0.1"
+description = "An RSI framework for agent teams that explore, execute, and improve through feedback."
+dynamic = ["readme"]
+requires-python = ">=3.13"
+license = "Apache-2.0"
+license-files = [
+    "LICENSE",
+    "terminal/LICENSE",
+    "terminal/vendor/libghostty-vt/LICENSE",
+    "terminal/vendor/portable-pty/LICENSE.md",
+]
+keywords = ["agents", "rsi", "self-improvement", "optimization", "workflow"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development",
+]
+dependencies = [
+    "agent-client-protocol>=1.1,<2",
+    "anyio>=4.9,<5",
+    "httpx2>=2.10,<3",
+    "jinja2>=3.1.6,<4",
+    "loguru>=0.8,<1",
+    "matplotlib>=3.9,<4",
+    "mcp>=2.3.0,<3",
+    "platformdirs>=4,<5",
+    "psutil>=7,<8",
+    "pydantic>=2.11,<3",
+    "starlette>=0.48,<2",
+    "textual>=8.2.8,<9",
+    "tyro>=1.0.17,<2",
+    "uvicorn>=0.31.1,<1",
+    "websockets>=17,<18",
+]
+
+[project.urls]
+Homepage = "https://github.com/shiweijiezero/fore-rsi"
+Repository = "https://github.com/shiweijiezero/fore-rsi"
+Documentation = "https://github.com/shiweijiezero/fore-rsi/blob/main/docs/guide.md"
+Issues = "https://github.com/shiweijiezero/fore-rsi/issues"
+
+[project.scripts]
+forersi = "forersi.__main__:cli"
+frsi = "forersi.__main__:cli"
+
+[project.entry-points."forersi.workflows"]
+default = "forersi.rsi_workflows.default.workflow:DefaultWorkflow"
+inference = "forersi.rsi_workflows.inference.workflow:InferenceWorkflow"
+meta_default = "forersi.rsi_workflows.meta.workflow:MetaDefaultWorkflow"
+meta_inference = "forersi.rsi_workflows.meta.workflow:MetaInferenceWorkflow"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["forersi", "forersi.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"*" = ["prompts/**/*.j2", "knowledge_base/**/*.md"]
+"forersi.reporting" = ["templates/*.j2"]
+"forersi.workflow_runtimes" = ["templates/knowledge_base/*.md"]
+"forersi.agent_runtimes.pi" = ["context_window.ts", "ipc.ts", "login.ts", "tool_mcp.ts"]
+"forersi.agent_runtimes.claude_code" = [
+    "turn_events/.claude-plugin/plugin.json",
+    "turn_events/hooks/hooks.json",
+    "turn_events/hooks/register.js",
+    "turn_events/hooks/input_stream.py",
+]

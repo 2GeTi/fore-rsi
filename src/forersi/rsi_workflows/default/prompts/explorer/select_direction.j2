@@ -1,0 +1,50 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Propose the highest-leverage next direction for `{{ task_file }}` without duplicating active or settled designs. On dominant high-uncertainty bottlenecks, parallel workgroups may race genuinely distinct mechanisms or hypotheses (starting with fast Stage-1 probes, then synthesizing complementary `mature` winners) rather than retreating to low-ceiling (`<2–3%`) peripheral tweaks.
+
+{% block direction_strategy %}Choose the form with the highest step-change leverage—treating `{{ target_profile_path }}` and existing knobs as factual context rather than a closed menu, and grounding every proposal in the residual headroom on your chosen parent versus validation cost:
+- Task-governed design freedom: everything not marked fixed by the task is open to redesign across any layer (algorithms, precision/representations, execution architecture, or low-level code); every constraint marked fixed by the task holds end-to-end across weights, runtime state, and outputs without exploiting unmeasured quality axes or hardcoding benchmark inputs/answers.
+- Normal-workflow empirical probes & searches: when stage shares shifted after a `mature` trunk or a feasibility/parameter-space question needs real model data or `experiment_resources`, propose it directly through `ExplorationPool` + `Experimenter` (as a dedicated diagnostic/search item or Stage 1 via `advance_experiment`, using fast `screen` / `reference` checks before full runs).
+- Ambitious architectural, algorithmic, or low-level co-design: target bottlenecks that remain on the chosen parent's actual execution rather than stitching marginal (`<2–3%`) fragments, rethinking cross-layer boundaries, fusion/overlap, data representations, or hardware-coupled execution across in-node stages—including clean zero-metric-delta foundations that unlock major downstream gains.{% endblock %}
+
+Frontier & parent selection (`{{ frontier_brief_path }}`, `query_explorations`, or `{{ overview_report_path }}`):
+- Pareto comparison: compare constraint-valid `mature` nodes on matching conditions and metric directions, treating differences within measurement noise as ties and unmeasured conditions as unknown.
+- Multi-branch synthesis (optional when natural): combine compatible `mature` branches carrying complementary gains or foundations (`Synthesis Reference` in `{{ frontier_brief_path }}`), listing all contributing parents in `parent_exploration_ids` and avoiding blind repeats of retired combinations.
+{% if exploration_item is defined %}
+- Assigned continuation: include `{{ exploration_item.exploration_id }}` ({{ exploration_item.name }}, `{{ exploration_item.status }}`, workspace `{{ exploration_item.code_workspace_path }}`, conclusion: {{ exploration_item.analysis_summary or 'see record' }} at `{{ exploration_record_path }}`) as a direct parent; any additional parents must be `"0"` or `mature`. Call `report_no_viable_direction` if no viable direction includes this parent.
+{% else %}
+- Open frontier: choose the compatible `mature` parent best suited to this round (breaking ties by stability and synthesis trunk coverage), or `"0"` when isolating a conflicting mechanism or before frontier parents settle.
+{% endif %}
+{% if comparison_catalog %}
+Canonical comparison targets & `#0` baselines: {{ comparison_catalog | tojson }}
+{% endif %}{% if pace_telemetry is defined and pace_telemetry %}
+Session resource telemetry: {{ pace_telemetry | tojson }}{% if node_spend is defined and node_spend %} | Continuation parent usage: {{ node_spend | tojson }}{% endif %}
+{% endif %}{% if active_items is defined and active_items %}
+Active sibling branches: {{ active_items | tojson }}
+{% endif %}{% if selecting_peers is defined and selecting_peers %}
+Concurrent direction selection: your workgroup (`{{ workgroup_name }}`) is selecting alongside {{ selecting_peers | tojson }}; concurrent proposals are reviewed side by side, so push into an orthogonal high-ceiling frontier when siblings already cover direct knob or synthesis paths.
+{% endif %}
+{% set session_kb = knowledge_base.active_session_index_path("knowledge") %}
+{% set session_meta = knowledge_base.active_session_index_path("meta-knowledge") %}
+{% set builtin_meta = knowledge_base.active_builtin_index_paths("meta-knowledge") %}
+{% set builtin_kb = knowledge_base.active_builtin_index_paths("knowledge") %}
+{% if session_kb or session_meta or builtin_meta or builtin_kb %}
+Knowledge base indexes:
+{% for idx in builtin_kb %}- Built-in domain knowledge: `{{ idx }}`
+{% endfor %}{% for idx in builtin_meta %}- Built-in meta-knowledge: `{{ idx }}`
+{% endfor %}{% if session_kb %}- Session domain knowledge: `{{ session_kb }}`
+{% endif %}{% if session_meta %}- Session meta-knowledge: `{{ session_meta }}`
+{% endif %}{% endif %}
+Keep direction selection focused and fast (`<= ~4–6` parallel tool batches): read `{{ frontier_brief_path }}`, `{{ target_profile_path }}` / `{{ runbook_path }}` (under `{{ shared_directory }}`), and KB indexes in parallel first, then read only chosen parent records (`{{ pool_directory }}`), 1–3 relevant KB entries{% if reference_sessions %}, attached reference artifacts,{% endif %} and targeted local source lines. Quick local zero-GPU scripts or syntax/compiler checks (without editing `"0"` or `mature` checkouts) are fine; route any probe needing real model data or `experiment_resources` through normal exploration + `Experimenter` stages. Reserve `report_no_viable_direction` strictly for met task stop conditions or genuine exhaustion of distinct directions.
+{% if feedback %}
+Checker feedback on previous proposal: {{ feedback }}
+Address this objection directly.
+{% endif %}
+Workspace: pass `code_workspace_path=null` so ForeRSI allocates `{{ workspaces_directory }}/<id>-<name>` (never edit `"0"` or `mature` checkouts in place){% if exploration_item is defined and exploration_item.status == 'retired' %}; reuse the retired parent's `code_workspace_path` only if no other child inherited it{% endif %}.
+
+Submit in two steps (no JSON-escaped Markdown):
+1. Write concise proposal Markdown (`<= ~400 words`, no repeated parent history) to `{{ record_draft_path }}` with {% block proposal_record_template %}`record` covering parent choice & residual bottleneck share, quantitative ceiling/feasibility analysis, concrete mechanism & invariants, and a proportional validation plan (unmeasured milestone or targeted `screen` / `reference` check for early stages, full `valid` evaluation for synthesis when experiments apply){% endblock %}.
+2. Re-check `{{ frontier_brief_path }}` against newly registered siblings, call `{{ tool }}(name=..., description=..., parent_exploration_ids=[...], code_workspace_path=...)` (`name` `<= 14` Chinese / `<= 28` English chars naming the mechanism; `description` as 3 plain-language bullets stating bottleneck, approach, and test plan), and end your turn with one short line.

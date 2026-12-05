@@ -1,30 +1,95 @@
-# Improve SGLang throughput
+# SGLang throughput optimization
 
-## Objective
+English | [简体中文](sglang-throughput_zh.md)
 
-Improve the throughput of the SGLang service for the project's representative workload while preserving its answer-quality and latency requirements. Deliver a recommended configuration, measurements, and any code changes needed to reproduce the result.
+## Task requirements
 
-## Environment and budget
+- Target model: `Qwen/Qwen3.5-35B-A3B` in BF16 precision. [Fixed]
+- Inference engine: SGLang, using the CUDA environment supplied for the task. [Fixed]
+- Optimization objectives: increase output throughput (tokens/s) and reduce mean time per output token (TPOT, ms/token) at request concurrency 1 and 16, reported separately. [Fixed]
+- Starting configuration: two-way tensor parallelism (`TP=2`) with a `262,144`-token context. Parallelism, context length, cache settings, and execution layout may change while preserving fixed requirements and workloads.
+- Single-instance deployment budget: at most 2 NVIDIA A100 GPUs, 32 CPU cores, and 250G host memory on one host. [Fixed]
+- Available experiment resources: at most 4 NVIDIA A100 GPUs concurrently across the team; kernel and correctness checks may use a single GPU. [Fixed]
+- Allowed changes: algorithms, kernels, auxiliary models, and runtime configuration at any layer within fixed constraints and authorized resources.
+- Time budget: 24 hours total. [Fixed]
 
-Use the SGLang checkout, model, workload, and GPU environment available to this task. Read the project's deployment and benchmark instructions to identify the service entry point and the existing quality and latency requirements. Resolve missing access or workload requirements with the Coordinator before running experiments.
+## Agent team
 
-Spend at most two hours on exploration, implementation, and verification. Reuse the available images, dependencies, and caches. Coordinate use of shared GPUs so concurrent experiments do not distort measurements.
+4 Explorers, 4 Checkers, up to 2 Experimenters.
 
-## Team
+## Measurement rules
 
-- 4 Explorers investigate bottlenecks, compare approaches, and propose experiments.
-- 4 Workers implement and measure the selected approaches.
-- 2 Verifiers independently check the results against the objective and constraints.
-- Other roles use the workflow's defaults.
+- Give each candidate its own source checkout, port, and `ITERATION` name; confirm changed code and flags are active before measuring, and reuse native host virtualenvs, model weights, and persistent build/JIT caches across runs.
+- Match evaluation scale to the hypothesis: when testing kernel, numerical, scheduler, or batching ideas, prefer fast single-GPU scripts or single-concurrency short runs first where helpful, and run the full concurrency 1 and 16 evaluation once changes are ready for full comparison. Reuse a warm server instance across sequential conditions when flags and weights are unchanged. Use StudyChat for multi-turn hypotheses and final review, and GSM8K when a change may affect answer quality.
+- Match datasets, request ranges, random seeds, concurrency, and sampling settings between candidates and controls; record failures and regressions plainly without combining metrics into a weighted score.
 
-## Work
+## Shared environment
 
-Measure the current service with the representative workload before making changes. Use comparable model, hardware, request, and concurrency settings when evaluating candidates. Record completed requests per second, latency, errors, and the project's answer-quality results.
+Write each exploration item's evaluation outputs into its dedicated `artifacts/` directory (`WANDB_API_KEY` is provided by the environment):
 
-Prioritize changes supported by the measurements. Keep promising changes separate until their individual effects are understood, then verify combinations that could improve the result. Retain only improvements that meet the quality and latency requirements.
+```bash
+export MODEL_ID="Qwen/Qwen3.5-35B-A3B"
+export ARTIFACTS_DIR="${ARTIFACTS_DIR:?set to the exploration item's artifacts/ directory}"
+export WANDB_PROJECT="forersi-inference"
+export WANDB_GROUP="qwen35-sglang-a100-bf16"
+mkdir -p "$ARTIFACTS_DIR"
+```
 
-## Deliverables
+## Launch a candidate
 
-Provide the recommended configuration and code changes, the commands needed to reproduce the measurements, and a comparison with the original service. Explain the measured benefit and any trade-offs that affect deployment. If no candidate improves throughput within the constraints, report that result and the most useful findings.
+Start the server from the candidate's SGLang root in its assigned GPU environment (use distinct ports and `ITERATION` names for parallel runs):
 
-Stop within the time budget, release resources created for the experiments, and preserve the results and runnable changes.
+```bash
+export ITERATION="tp2-bf16"
+export SGLANG_PORT=30000
+export MODEL_SERVICE_URL="http://127.0.0.1:${SGLANG_PORT}/v1/chat/completions"
+
+PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}" \
+  python -m sglang.launch_server \
+  --model-path "$MODEL_ID" --served-model-name "$MODEL_ID" \
+  --dtype bfloat16 --tp-size 2 --context-length 262144 \
+  --host 127.0.0.1 --port "$SGLANG_PORT"
+```
+
+## Evaluate
+
+### Routine throughput: random
+
+```bash
+for concurrency in 1 16; do
+  foretoken perf --url "$MODEL_SERVICE_URL" --model "$MODEL_ID" --dataset random \
+    --min-prompt-length 128 --max-prompt-length 4096 \
+    --min-output-length 128 --max-output-length 512 \
+    --max-concurrency "$concurrency" --num-prompts 80 --warmup-requests 4 \
+    --random-seed 0 --temperature 0 --output experiment,raw,wandb \
+    --output-dir "$ARTIFACTS_DIR" --iteration "$ITERATION" \
+    --wandb-project "$WANDB_PROJECT" --wandb-group "$WANDB_GROUP" \
+    --wandb-run-name "${ITERATION}-random-c${concurrency}"
+done
+```
+
+### Multi-turn and final review: StudyChat
+
+```bash
+for concurrency in 1 16; do
+  foretoken perf --url "$MODEL_SERVICE_URL" --model "$MODEL_ID" \
+    --dataset hf://datasets/KrisQ/StudyChat/data.jsonl \
+    --max-concurrency "$concurrency" --num-prompts 200 --max-tokens 2048 \
+    --warmup-requests 4 --temperature 0 --output experiment,raw,plot,wandb \
+    --output-dir "$ARTIFACTS_DIR" --iteration "$ITERATION" \
+    --wandb-project "$WANDB_PROJECT" --wandb-group "$WANDB_GROUP" \
+    --wandb-run-name "${ITERATION}-studychat-c${concurrency}"
+done
+```
+
+### Answer quality when needed: GSM8K
+
+```bash
+foretoken eval --url "$MODEL_SERVICE_URL" --model "$MODEL_ID" \
+  --evaluator lm-eval --tasks gsm8k --num_fewshot 0 --limit 20 \
+  --model_args num_concurrent=64,max_gen_toks=32768 \
+  --output experiment,plot,wandb \
+  --output-dir "$RESULTS_DIR" --iteration "$ITERATION" \
+  --wandb-project "$WANDB_PROJECT" --wandb-group "$WANDB_GROUP" \
+  --wandb-run-name "${ITERATION}-gsm8k"
+```

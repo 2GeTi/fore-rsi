@@ -1,0 +1,7 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/explorer/conclude_exploration.j2" %}
+{% block conclusion_integrity_checks %}- Verify inference fidelity, Pareto trade-offs, & hotspot shifts: confirm `error_request_count == 0`, output token count parity vs `#0` (no premature EOS or truncation), and numerical/long-context accuracy where applicable; evaluate Pareto trade-offs across `C=1` interactivity and `C=N` throughput; check register spills, CUDA Graph breaks, or eager fallbacks alongside hardware/algorithmic ceilings before claiming saturation; and update `{{ target_profile_path }}` or `{{ shared_directory }}/profiles/` when a major `mature` trunk shifts hotspot shares.
+{% endblock %}

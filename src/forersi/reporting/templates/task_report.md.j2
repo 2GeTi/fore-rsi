@@ -1,0 +1,148 @@
+{# SPDX-License-Identifier: Apache-2.0
+   SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project -#}
+{% macro report_link(label, url) -%}
+[{{ markdown_cell(label) }}]({{ url }})
+{%- endmacro -%}
+{% macro measured_cell(group, item, result) -%}
+  {%- if item.is_baseline and group.baseline is not none -%}{{ group.baseline }}{{ ('（对照 #' ~ group.baseline_source ~ '）' if is_zh else ' (control #' ~ group.baseline_source ~ ')') if group.baseline_source != item.id else '' }}
+  {%- elif result is none -%}—
+  {%- elif result.measurement.status == 'failed' -%}{{ '失败' if is_zh else 'Failed' }}
+  {%- elif result.measurement.status == 'reference' -%}{{ '参考' if is_zh else 'Ref' }} ({{ result.measurement.value if result.measurement.value is not none else ('无数值' if is_zh else 'no value') }})
+  {%- elif result.improvement_label is not none -%}{{ result.measurement.value }} ({{ result.improvement_label }})
+  {%- else -%}{{ result.measurement.value }}
+  {%- endif -%}
+{%- endmacro -%}
+# {{ '任务概览' if is_zh else 'Overview' }}
+
+## {{ '优化目标' if is_zh else 'Goal' }}
+
+{{ goal }}
+{% if outcome %}
+## {{ '运行状态' if is_zh else 'Outcome' }}
+
+{{ outcome }}
+{% endif %}
+{% if latest_watchdog %}
+- {{ '最新独立巡查：' if is_zh else 'Latest independent review: ' }}{{ report_link(('巡查报告 #' if is_zh else 'Watchdog #') ~ latest_watchdog.number, latest_watchdog.url) }}
+{% endif %}
+{% if meta_workflow %}
+- {{ '二层演进工作流：' if is_zh else 'Evolved workflow: ' }}{{ report_link(meta_workflow.slug ~ ' v' ~ meta_workflow.revision, meta_workflow.readme_url) }}{% if meta_workflow.converged %} ({{ '已收敛' if is_zh else 'converged' }}){% endif %}{% if meta_workflow.changelog_url %} · {{ report_link('演进日志' if is_zh else 'Changelog', meta_workflow.changelog_url) }}{% endif %}{% if meta_workflow.patches_url %} · {{ report_link(('基础补丁 (' if is_zh else 'Base patches (') ~ meta_workflow.patch_count ~ ')', meta_workflow.patches_url) }}{% endif %}
+{% endif %}
+{% if efficiency_cost %}
+## {{ '效率与成本' if is_zh else 'Efficiency and cost' }}
+
+{% for bullet in efficiency_cost.bullets -%}
+- {{ bullet }}
+{% endfor -%}
+{% if efficiency_cost.role_rows %}
+
+| {{ '角色' if is_zh else 'Role' }} | {{ '调用次数' if is_zh else 'Calls' }} | {{ '未缓存输入' if is_zh else 'Uncached input' }} | {{ '缓存读取' if is_zh else 'Cache read' }} | {{ '缓存写入' if is_zh else 'Cache write' }} | {{ '输出' if is_zh else 'Output' }} | {{ '总 Token' if is_zh else 'Total tokens' }} | {{ '估算成本 (USD)' if is_zh else 'Est. cost (USD)' }} |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+{% for row in efficiency_cost.role_rows -%}
+| {{ markdown_cell(row.label) }} | {{ row.turns }} | {{ row.input }} | {{ row.cache_read }} | {{ row.cache_write }} | {{ row.output }} | {{ row.total }} | {{ row.cost }} |
+{% endfor -%}
+{% endif -%}
+{% if efficiency_cost.model_rows %}
+
+| {{ '模型' if is_zh else 'Model' }} | {{ '调用次数' if is_zh else 'Calls' }} | {{ '未缓存输入' if is_zh else 'Uncached input' }} | {{ '缓存读取' if is_zh else 'Cache read' }} | {{ '缓存写入' if is_zh else 'Cache write' }} | {{ '输出' if is_zh else 'Output' }} | {{ '总 Token' if is_zh else 'Total tokens' }} | {{ '估算成本 (USD)' if is_zh else 'Est. cost (USD)' }} |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+{% for row in efficiency_cost.model_rows -%}
+| {{ markdown_cell(row.label) }} | {{ row.turns }} | {{ row.input }} | {{ row.cache_read }} | {{ row.cache_write }} | {{ row.output }} | {{ row.total }} | {{ row.cost }} |
+{% endfor -%}
+{% endif -%}
+{% if efficiency_cost.node_rows %}
+
+| {{ '节点' if is_zh else 'Node' }} | {{ '调用次数' if is_zh else 'Calls' }} | {{ '耗时' if is_zh else 'Duration' }} | {{ '未缓存输入' if is_zh else 'Uncached input' }} | {{ '缓存读取' if is_zh else 'Cache read' }} | {{ '缓存写入' if is_zh else 'Cache write' }} | {{ '输出' if is_zh else 'Output' }} | {{ '总 Token' if is_zh else 'Total tokens' }} | {{ '估算成本 (USD)' if is_zh else 'Est. cost (USD)' }} |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+{% for row in efficiency_cost.node_rows -%}
+| {{ markdown_cell(row.label) }} | {{ row.turns }} | {{ markdown_cell(row.duration) }} | {{ row.input }} | {{ row.cache_read }} | {{ row.cache_write }} | {{ row.output }} | {{ row.total }} | {{ row.cost }} |
+{% endfor -%}
+{% endif -%}
+{% endif %}
+
+## {{ '探索进展' if is_zh else 'Explorations' }}
+
+{% if explorations -%}
+{% if is_zh -%}
+| 节点 | 父节点 | 方案 | 状态 | 耗时 | 实验结果 | 结论 | 采纳工况 |
+{% else -%}
+| Node | Parents | Exploration | Status | Duration | Reported outcome | Conclusion | Adopted conditions |
+{% endif -%}
+| --- | --- | --- | --- | ---: | --- | --- | --- |
+{% for item in explorations -%}
+| {{ report_link('#' ~ item.id, item.progress_url) }} | {{ markdown_cell(item.parents) }} | {{ report_link(item.name, item.record_url) }}{% if item.is_baseline %} ({{ '基线' if is_zh else 'baseline' }}){% endif %} | {{ item.status }}{% if item.reused_from | default(none) %} · {{ ('复用 ' if is_zh else 'Reused ') ~ markdown_cell(item.reused_from) }}{% endif %}{% if item.branch_stop_reason %} · {{ '已停止' if is_zh else 'Stopped' }}{% endif %} | {{ markdown_cell(item.duration) }} | {{ markdown_cell(item.experiment) }} | {{ markdown_cell(item.analysis or '—') }} | {{ markdown_cell(item.adopted_conditions | join(', ') or '—') }} |
+{% endfor -%}
+{% set stopped = explorations | selectattr('branch_stop_reason') | list %}
+{% if stopped %}
+## {{ '提前停止的分支' if is_zh else 'Stopped branches' }}
+
+{% for reason, items in stopped | groupby('branch_stop_reason', case_sensitive=true) -%}
+- {% for item in items %}{{ report_link('#' ~ item.id, item.progress_url) }}{% if not loop.last %}, {% endif %}{% endfor %}: {{ markdown_cell(reason) }}
+{% endfor -%}
+{% endif -%}
+{% set pending = explorations | selectattr('cleanup_pending') | list %}
+{% if pending %}
+## {{ '待确认资源清理' if is_zh else 'Experiment cleanup unconfirmed' }}
+
+{{ '复用相关资源前，请先核对以下实验作业是否已停止并释放设备：' if is_zh else "Verify each experiment's work has stopped before reusing its resources:" }}
+
+{% for item in pending -%}
+- {{ report_link('#' ~ item.id, item.record_url) }}: {{ markdown_cell(item.name) }}
+{% endfor -%}
+{% endif -%}
+{% else -%}
+{{ '暂无探索记录。' if is_zh else 'No explorations recorded yet.' }}
+{% endif -%}
+{% if knowledge_entries or meta_knowledge_entries %}
+## {{ '知识库沉淀' if is_zh else 'Knowledge base' }}
+{% if knowledge_entries %}
+### {{ '知识' if is_zh else 'Knowledge' }}
+
+{% for entry in knowledge_entries -%}
+- {{ report_link(entry.title, entry.url) }} ({{ markdown_cell(entry.category_title) }}){{ '：' if is_zh else ': ' }}{{ entry.summary }}
+{% endfor -%}
+{% endif -%}
+{% if meta_knowledge_entries %}
+### {{ '元知识' if is_zh else 'Meta-knowledge' }}
+
+{% for entry in meta_knowledge_entries -%}
+- {{ report_link(entry.title, entry.url) }} ({{ markdown_cell(entry.category_title) }}){{ '：' if is_zh else ': ' }}{{ entry.summary }}
+{% endfor -%}
+{% endif -%}
+{% endif -%}
+{% if comparisons %}
+## {{ '实测对比' if is_zh else 'Measurements' }}
+{% for cond_table in condition_tables %}
+{% if condition_tables | length > 1 %}
+### {{ markdown_cell(cond_table.condition) }}
+{% endif %}
+{% for chunk in cond_table.group_chunks %}
+| {{ '方案' if is_zh else 'Exploration' }} |{% for group in chunk %} {{ markdown_cell(group.metric_label if condition_tables | length > 1 else group.title) }} {{ '↑' if group.direction == 'higher' else '↓' }} |{% endfor %}
+| --- |{% for group in chunk %} ---: |{% endfor %}
+{% for item in cond_table.rows -%}
+| {{ report_link('#' ~ item.id ~ ' ' ~ (('基线' if is_zh else 'Baseline') if item.is_baseline else item.name), item.progress_url) }} |{% for group in chunk %}{% set result = group.results.get(item.id) %} {{ measured_cell(group, item, result) }} |{% endfor %}
+{% endfor %}
+{% endfor -%}
+{% endfor -%}
+{% for group in comparisons %}
+### {{ markdown_cell(group.title) }}
+
+{% if group.baseline_source is not none and group.baseline_source != '0' %}{{ ('基线对照由 #' ~ markdown_cell(group.baseline_source) ~ ' 测得。') if is_zh else ('Baseline control measured in #' ~ markdown_cell(group.baseline_source) ~ '.') }}
+
+{% endif -%}
+![{{ ('采纳里程碑' if is_zh else 'Adopted milestones') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.milestones_url }})
+
+![{{ ('搜索历史' if is_zh else 'Search history') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.search_url }})
+{% if group.milestones_time_url and group.search_step_url %}
+
+<details>
+<summary>{{ '切换横轴视图（里程碑按活跃时间 · 搜索历史按评测步数）' if is_zh else 'Switch X-axis views (milestones by active runtime · search history by evaluation step)' }}</summary>
+
+![{{ ('采纳里程碑（按活跃时间）' if is_zh else 'Adopted milestones (by active runtime)') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.milestones_time_url }})
+
+![{{ ('搜索历史（按评测步数）' if is_zh else 'Search history (by evaluation step)') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.search_step_url }})
+
+</details>
+{% endif -%}
+{% endfor -%}
+{% endif -%}

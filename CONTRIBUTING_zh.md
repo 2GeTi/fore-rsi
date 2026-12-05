@@ -2,63 +2,81 @@
 
 [English](CONTRIBUTING.md) | 简体中文
 
-## 本地开发
+欢迎为 ForeRSI 贡献代码、工作流、文档或问题反馈。本指南介绍本地开发环境搭建、模块职责边界、代码检查与验证、发行包构建以及 Pull Request 提交流程。
 
-使用 Node.js 22.19.0 或更高版本，在仓库根目录执行：
+## 开发环境配置
+
+从源码构建 ForeRSI 时，会一并编译 `terminal/` 下的内置 Rust 终端，并将其作为包数据与 Python 源码一起安装。请先安装 [uv](https://docs.astral.sh/uv/)、[Rustup](https://rustup.rs/) 以及系统 C/C++ 编译工具链，然后在仓库根目录执行可编辑安装：
 
 ```bash
-npm install
-npm run dev
+uv tool install --python 3.13 -e .
 ```
 
-应用参数写在 `--` 后，例如 `npm run dev -- --help`。
+安装完成后，修改 `src/forersi/` 下的 Python 代码会直接作用于 `forersi` 命令，无需手动激活虚拟环境。当修改了 `pyproject.toml`、`setup.py` 或 `terminal/` 下的 Rust 源码时，请重新执行 `uv tool install --python 3.13 --reinstall -e .`。使用虚拟环境配合 `pip install -e .` 等其他安装方式参见 [README_zh.md](README_zh.md#安装)。
+
+## 仓库目录与模块职责
+
+| 路径 | 职责说明 |
+| --- | --- |
+| `src/forersi/__init__.py` | 按需延迟加载的公开 SDK 导出符号（`BaseWorkflow`、`SharedCache`、`BaseAgent`、`DefaultWorkflow`、`InferenceWorkflow`、`KnowledgeBase`、`Workgroup`、`Workgroups`、`AgentScheduler`、`ExpectedToolCalls`、`query_explorations`、`record_knowledge_entry`、`register_agent_tool` 及配置与状态类型）。 |
+| `src/forersi/cli/`、`main.py` | 命令行参数解析、组合校验与顶层命令分发。 |
+| `src/forersi/sessions/` | 独立工作流宿主进程启动与待命/恢复编排（`host.py`）、会话文件锁，以及基于 SQLite 的会话存储绑定管理（`manager.py`：`list`、`stop`、`delete`）。 |
+| `src/forersi/workflow_runtimes/` | 与具体工作流无关的运行时底座：`BaseWorkflow`、`SharedCache`、`WorkflowRunner`、`BaseAgent`、`Workgroups`、`AgentScheduler`、`Task`、`ExplorationPool`、`ExperimentReport`、`WatchdogReports`、`KnowledgeBase`、`MetaWorkflowStore` 与 `trajectory_digest`。 |
+| `src/forersi/rsi_workflows/` | 工作流发现与加载（支持 `forersi.workflows` 插件入口点、`<session>/meta_workflow` 产物目录、`<file.py>[:ClassName]` 与 `module:ClassName` 路径）以及内置 `default`（`DefaultWorkflow`）、`inference`（`InferenceWorkflow`）与 `meta`（`MetaDefaultWorkflow`、`MetaInferenceWorkflow`）工作流。架构与扩展接口详见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
+| `src/forersi/agent_runtimes/` | 原生 Agent CLI 适配层（`pi`、`codex`、`claude_code`、`antigravity`）、安装与登录凭据检查、跨后端用量统计与模型定价（`usage.py`、`usage_store.py`、`pricing.py` 及各适配器下的 `<adapter>/usage.py`），以及本地回环 MCP 工具宿主（[tool_mcp.py](src/forersi/agent_runtimes/tool_mcp.py)、`tool_stdio.py`）。 |
+| `src/forersi/reporting/` | 实时 `report.md` 与 `explorations/frontier_brief.md` 渲染、基线对比汇总表与 Matplotlib 趋势图生成。 |
+| `src/forersi/ui/tui/` | 终端工作区编排以及基于 Textual 的 `Work progress` 进展界面（探索谱系、团队视图、概览、工作流演进、成本、消息空间与知识库标签页）。 |
+| `terminal/` | 内置 Rust 终端复用器与工作区服务端（`terminal/vendor/` 存放第三方上游依赖源码与补丁）。 |
+| `docs/`、`tasks/` | 用户与开发者文档（`guide`、`cli`、`workflows`、`code-style`、`ci-cd`）及维护的示例任务文件。 |
 
 ## 代码与文档规范
 
-- 使用 TypeScript、ESM 和严格类型，遵循仓库的编译配置。
-- 每项状态迁移、配置值和资源生命周期都应有明确归属。领域特有行为与共用工作流机制分开维护。
-- 会话、认证和工具优先复用 Agent 后端的公开接口；后端差异由相应适配层处理。
-- 一项改动聚焦完整职责。替换实现时，同步清理旧路径和重复状态。
-- 为公开接口、完整处理阶段和不直观的约束编写简短英文注释，说明必要的用途、输入、输出与归属。
-- 中英文文档保持一致，围绕读者需要完成的任务组织内容。命令、配置、示例及其使用方同步维护。
-- 凭据、私有基础设施信息、个人路径和本地运行数据保留在仓库之外。
+完整的模块组织、核心逻辑前置、函数注释、ASCII 流程图与文档规范见 [docs/code-style_zh.md](docs/code-style_zh.md)：
 
-## 验证改动
+- 结构与注释：`src/forersi/` 根下仅保留顶层入口，子系统模块按领域归入对应子包。每个文件与类内部将核心类、主入口与主编排方法置于最上方，辅助函数与子组件下沉在主干之后；为所有公开函数和阶段级辅助函数编写完整清晰的英文 docstring，并在多阶段工作流、子流程与启停生命周期函数中使用 ASCII 流程图（`-->`、`+--`、`+->`）标明阶段流转与回滚路径。
+- 诊断日志与输出流：Python 诊断日志统一使用 `from loguru import logger`。应用入口通过 [src/forersi/logging.py](src/forersi/logging.py) 配置日志输出，同步日志句柄由 Loguru 在进程退出时关闭，独立运行的进程各自使用独立的日志文件。命令正常输出（如 `forersi list` 表格）写入 stdout，命令行用法错误写入 stderr，Agent 对话记录与实验产物保存在各自的会话存储模块中。
+- 版本元数据：[pyproject.toml](pyproject.toml) 是包版本号的唯一来源。CLI 通过 `importlib.metadata` 读取已安装版本，[setup.py](setup.py) 在构建时将 `FORERSI_VERSION` 注入 Cargo 编译环境。
+- 中英文文档同步：涉及用户可见行为、命令行参数、工作流 SDK 或开发流程的变更，需同步更新中英文文档（`README.md` 与 `README_zh.md`、`CONTRIBUTING.md` 与 `CONTRIBUTING_zh.md`、`docs/*.md` 与 `docs/*_zh.md`）。面向终态读者用标题、段落、列表、代码块与表格组织信息，不使用粗体强调标记，不堆砌防御性免责话术。中英文各自按母语技术文档习惯独立撰写，保持命令、参数、公开 API 名称与文件路径完全一致。
+- 仓库卫生：切勿提交凭据、API 密钥、私有服务器地址、个人绝对路径或本地运行产物（`outputs/`、`cache/`、`build/`、`dist/`）。
 
-执行类型检查和构建：
+## 代码检查与验证
+
+使用 `uv` 安装 `pre-commit`，启用仓库钩子，并在提交 Pull Request 前对全部受管文件执行完整检查：
 
 ```bash
-npm run check
-npm run build
+uv tool install pre-commit
+pre-commit install
+pre-commit run --all-files
 ```
 
-实际执行受改动影响的行为。界面或文档改动应查看渲染结果；工作流、执行或恢复机制的改动应运行对应任务路径。记录理解结果所需的输入、环境、命令和实际观察。
+钩子会依次运行仓库文件规范与结构化格式校验（YAML、JSON、TOML）、私钥与合并冲突检测、GitHub Actions 工作流检查（`actionlint`）、Python 字节码语法与静态检查（`python -I -m compileall -q src scripts terminal/scripts` 与 `ruff check`），以及针对 `terminal/Cargo.toml` 的 `cargo fmt --check` 和严格 `cargo clippy`（`-D warnings`）。
 
-修改文档时，按照[文档指南](docs/README.md)预览网站，并重新生成 API 参考。
+随后验证 CLI 入口，并实际运行受本次改动影响的会话命令或工作流路径：
 
-测试应保护重要行为或具体回归，优先通过集成或端到端执行覆盖共同行为。新增依赖、测试或 CI 时，说明用途及维护成本。
+```bash
+forersi --help
+forersi --version
+python scripts/verify_e2e.py
+```
+
+请在 Pull Request 描述中记录实际执行的验证命令与观察到的结果。完整命令行选项说明见 [docs/cli_zh.md](docs/cli_zh.md)，端到端验证、CI 与多平台 CD 架构见 [docs/ci-cd_zh.md](docs/ci-cd_zh.md)。
+
+## 构建发行包
+
+在仓库根目录构建源码归档包（`.tar.gz`）与平台 wheel 包（`.whl`）：
+
+```bash
+uv build
+```
+
+构建产物输出至 `dist/`。平台 wheel 内置编译完成的 `forersi-terminal` 可执行文件及运行时资源；源码包包含重新完整编译所需的 Python 与 Rust 文件。正式发布前，请在源码目录之外的干净环境中安装生成的 wheel，验证会话启动与退出的完整链路。
 
 ## 提交 Pull Request
 
-外部贡献者使用 fork，并为每项改动建立独立分支。涉及公开接口、工作流语义或仓库结构的较大调整，先通过 Issue 讨论方案。
+日常开发基于 `develop` 分支推进。除维护者另有说明的发布分支修复外，请将功能、修复、重构与文档类 Pull Request 的目标分支设为 `develop`。
 
-PR 应说明要解决的问题、采用的方案和相关验证结果，保持范围集中，并附上对应文档和示例。
+- 每个 Pull Request 聚焦单一职责。若改动涉及公开 SDK 接口、CLI 参数、会话存储结构或角色生命周期边界，请先提交 Issue 与维护者讨论方案。
+- Pull Request 标题使用简短英文，以 `[Feature]`、`[Bugfix]`、`[Refactor]` 或 `[Docs]` 等分类前缀开头；Git 提交信息使用英文撰写。
+- 在描述中清晰说明问题背景、改动后的行为以及实际运行的验证命令。
 
-### 标题与分类
-
-PR 标题以方括号标签开头，随后用简短英文描述具体改动：
-
-- 改动类型：`[Bugfix]`、`[Feature]`、`[Perf]`、`[Refactor]`、`[Docs]`、`[Test]`、`[CI]` 或 `[Misc]`。
-- 需要注明影响范围时，可添加 `[Runtime]`、`[Workflow]`、`[Harness]`、`[UI]` 等标签，也可以使用更具体的名称。
-
-相邻标签之间不加空格，例如：
-
-```text
-[Bugfix][Runtime] Resume paused tasks correctly
-[Feature][Harness] Add Codex authentication
-[Docs] Clarify Agent Team configuration
-```
-
-提交信息使用英文说明本次提交的具体变化。
-
-贡献内容采用 [Apache License 2.0](LICENSE) 许可证。提交前核对所引用材料的来源与许可。
+提交至 ForeRSI 的贡献遵循 [Apache License 2.0](LICENSE) 许可证发布。

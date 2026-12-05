@@ -1,0 +1,14 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "default/explorer/exploration.j2" %}
+{% block extra_context_paths %}Inference compiler/weight cache: `{{ inference_cache_dir }}`
+{% endblock %}
+{% block implementation_and_eval_guidance %}Engineer clean bespoke inference code locked to the target `(Model, Chip, Cluster State)` without fragile monkey-patches or workload shortcuts: keep custom ops and multi-stream / cross-stage execution CUDA-Graph compatible (static buffers, zero `.item()` / `.cpu()` / dynamic syncs in captured regions), preserve checkpoint loading and `/flush_cache`, include lightweight activation counters where helpful for attribution, strip debug syncs before timing, and verify modified kernels/runners with zero-GPU local checks (`py_compile`, imports, boundary-shape & memory math, reusing `{{ inference_cache_dir }}`) before requesting GPUs.
+
+Design proportional, multi-stage `experiment_spec` plans (`required_units` set to the minimum GPUs the stage needs—`1` for single-GPU checks, or `k` when testing a multi-GPU mechanism), leaving concrete `experiment_commands`, `estimated_seconds`, device/port binding, and warm server/weight-daemon/multi-GPU parallel condition execution to the Experimenter:
+- Unmeasured build stage (`has_experiment: false`) or standalone parity & microbench (`status: "reference"`): checkpoint a clean multi-module refactor/scaffold before GPU runs, or verify `torch.testing.assert_close` equivalence on exact model shapes and batch candidate parameter/threshold/tile points into one short harness rather than serializing separate dispatches, reporting achieved latency + hardware utilization (`% of Peak BW / TFLOPS` where applicable, reusing/saving harnesses in `{{ shared_directory }}/benchmarks/`).
+- Targeted single-regime slice or engine batch bench (`status: "reference"`): screen serving, scheduling, caching, or speculative changes on the primary bottleneck concurrency while leaving untested conditions unmeasured (`—`). Iterate across stages in place via `advance_experiment` to resolve fallback or secondary bottlenecks rather than retiring after a zero-gain initial prototype; once verified, publish directly as `mature` (`publish: true`, `adopted_conditions: []`—including clean zero-delta architectural foundations) for child branches and multi-parent synthesis.
+- Full warm-server multi-concurrency evaluation (`status: "valid"`): run for `#0`, multi-parent Pareto syntheses, major milestones, or effects observable only under sustained load, without forcing single-GPU serial execution across independent concurrencies.
+Measure only this item whenever `#0` baselines are already recorded or running in the comparison catalog.{% endblock %}

@@ -1,0 +1,26 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Check your background experiment(s) now due for inspection.
+
+Task: `{{ task_file }}` | Target profile: `{{ target_profile_path }}` | Runbook: `{{ runbook_path }}`
+Your leased resources: {{ your_resources | tojson }} | Shared free pool: {{ free_units | tojson }} | Active team leases: {{ allocations | tojson }}
+{% if pace_telemetry is defined and pace_telemetry %}Session resource telemetry: {{ pace_telemetry | tojson }}
+{% endif %}Due or exited experiments:
+{% for run in due_runs %}
+- Item {{ run.exploration_id }} ({{ run.name }}{% if run.estimated_seconds %}, est. {{ run.estimated_seconds }}s{% endif %}): leased={{ run.units | tojson }}, elapsed {{ run.elapsed_seconds }}s, {% if run.pid is not none %}PID {{ run.pid }} ({% if run.pid_running %}still running{% else %}exited{% endif %}){% else %}no local PID{% endif %}{% if run.wake_reason is defined and run.wake_reason %}, wake_reason={{ run.wake_reason | tojson }}{% endif %}, {% if run.experiment_commands is defined and run.experiment_commands %}commands={{ run.experiment_commands | tojson }}, {% endif %}note={{ run.note | tojson }}, workspace=`{{ run.code_workspace_path }}`, artifacts=`{{ run.artifacts_directory }}`, record=`{{ run.exploration_record_path }}`, report_md=`{{ run.report_markdown_path }}`, report_json=`{{ run.report_path }}`
+{% endfor %}
+{% if other_active_runs %}Other active runs on your session: {{ other_active_runs | tojson }}
+{% endif %}{% if peer_active_experiments %}Peer active runs: {{ peer_active_experiments | tojson }}
+{% endif %}{% if queued_experiments %}Queued items waiting: {{ queued_experiments | tojson }}
+{% endif %}{% if comparison_catalog %}Target comparison keys & `#0` baselines: {{ comparison_catalog | tojson }}
+{% endif %}{% if knowledge_base.active_session_index_path("knowledge") or knowledge_base.active_session_index_path("meta-knowledge") %}Session knowledge indexes: {% if knowledge_base.active_session_index_path("knowledge") %}`{{ knowledge_base.active_session_index_path("knowledge") }}`{% endif %}{% if knowledge_base.active_session_index_path("knowledge") and knowledge_base.active_session_index_path("meta-knowledge") %}, {% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}`{{ knowledge_base.active_session_index_path("meta-knowledge") }}`{% endif %}
+{% endif %}
+Inspect process state, device utilization, and log/artifact growth for each due item (on `"stalled_process_tree"` or `"overran_estimate"`, terminate deadlocked jobs to free units or update `estimated_seconds`/`note` via `{{ track_tool }}` when healthy). Never disturb other active runs or re-launch running/completed commands.
+{% block domain_status_checks %}{% endblock %}
+Settle every due item:
+1. Finished, failed, stalled, or early-stopped: stop item-specific processes, clean transient scratch, write the narrative and phase-duration breakdown to `report_md` (`experiment_report.md`), write structured fields (`exploration_id`, `experiment_commands`, `estimated_seconds`, `experiment_summary`, `resources_released: true` once clean, `measurements`, optional `parents`) to `report_json` (`experiment_report.json`), and call `{{ tool }}(exploration_id=...)`. Update `{{ runbook_path }}` with reusable speedups and optionally index portable measurement findings via `record_knowledge_entry`.
+2. Next condition on a warm service: adjust leases via `set_experiment_resources` if needed, launch the next background step, and call `{{ track_tool }}(exploration_id=..., state="running", experiment_commands=..., estimated_seconds=..., note=..., pid=...)` (omit `check_after_seconds` when `pid` is set).
+3. Still progressing: call `{{ track_tool }}(exploration_id=..., state="running", note=..., pid=...)` (setting `check_after_seconds` only when `pid=0`), and call `set_experiment_capacity(accept_additional=true, ...)` only when leased units newly have spare headroom.

@@ -1,0 +1,48 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+{% if batch_items is defined and batch_items %}
+Review {{ batch_items | length }} concurrent direction proposals side by side ({{ batch_item_ids | tojson }}):
+{% for entry in batch_items %}
+
+### Item {{ entry.exploration_id }} ({{ entry.name }})
+{{ entry.exploration_item }}
+Proposal file: `{{ entry.exploration_record_path }}`
+{% endfor %}
+{% else %}
+Should this workgroup pursue the direction proposed in this pending exploration item?
+
+{{ exploration_item }}
+{% endif %}
+{% if active_items is defined and active_items %}
+Active sibling branches in flight: {{ active_items | tojson }}
+{% endif %}{% if pace_telemetry is defined and pace_telemetry %}
+Session resource telemetry: {{ pace_telemetry | tojson }}
+{% endif %}
+
+Batch-read `{{ frontier_brief_path }}`, `{{ target_profile_path }}` (when present under `{{ shared_directory }}`), and {% if batch_items is defined and batch_items %}every assigned `Proposal file` (`record.md`){% else %}`{{ exploration_record_path }}`{% endif %} in parallel on your first turn (consulting `query_explorations`, parent records under `{{ pool_directory }}`, KB entries, or targeted local source lines only where a specific claim needs verification—never running remote SSH or builds).{% if batch_items is defined and batch_items %} Calibrate ambition across the batch: welcome distinct mechanisms racing on the same dominant bottleneck, and when proposals duplicate a mechanism or offer shallow knob tweaks of a peer's deeper design, approve only the strongest design while guiding rejected peers toward orthogonal structural or algorithmic frontiers.{% endif %} Focus on ceiling, novelty, soundness, and Stage-1 falsifiability rather than line-by-line code checks.
+{% set session_kb = knowledge_base.active_session_index_path("knowledge") %}
+{% set session_meta = knowledge_base.active_session_index_path("meta-knowledge") %}
+{% set builtin_kb = knowledge_base.active_builtin_index_paths("knowledge") %}
+{% set builtin_meta = knowledge_base.active_builtin_index_paths("meta-knowledge") %}
+{% if session_kb or session_meta or builtin_kb or builtin_meta %}
+Knowledge base indexes: {% for idx in builtin_kb %}{% if not loop.first %}, {% endif %}built-in knowledge `{{ idx }}`{% endfor %}{% for idx in builtin_meta %}{% if builtin_kb or not loop.first %}, {% endif %}built-in meta-knowledge `{{ idx }}`{% endfor %}{% if session_kb %}{% if builtin_kb or builtin_meta %}, {% endif %}session knowledge `{{ session_kb }}`{% endif %}{% if session_meta %}{% if builtin_kb or builtin_meta or session_kb %}, {% endif %}session meta-knowledge `{{ session_meta }}`{% endif %}
+{% endif %}
+
+{% block direction_review_criteria %}Review criteria:
+- Residual ceiling & symmetric constraints: derive bottleneck headroom on the chosen parent's actual execution (verifying the target bottleneck still exists on that lineage), resource bounds, and invariants; everything not marked fixed by the task is allowed, while every task-fixed constraint holds end-to-end across weights, runtime state, and outputs without exploiting unmeasured quality axes. Reject marginal (`<2–3%`) fragments, while allowing high-ceiling prototypes whose secondary trade-offs settle empirically across stages.
+- Empirical probes, multi-stage engineering, & foundations: approve steady-state profiling updates when stage shares shifted, data/hardware feasibility or design-space probes run via `Experimenter`, multi-stage re-architectures, zero-metric-delta structural foundations unlocking downstream gains, bug-fixed retries of sound ideas, and compatible `mature` syntheses.
+- Healthy bottleneck competition: allow distinct mechanisms on the same dominant bottleneck (with fast Stage-1 probes) and reject low-ceiling turf-carving around teammates' files.
+- Gain-to-cost Stage-1 falsification: require uncertain mechanisms to falsify their core bottleneck claim via a cheap Stage-1 check (an unmeasured milestone or targeted `screen` / `reference` run) before full multi-condition `valid` runs.{% endblock %}
+
+Parent & naming checks:
+- Verify the parent belongs to the compatible `mature` frontier (or has a concrete rationale for constrained continuation, foundational dependency, or `#0` fallback); welcome natural multi-parent synthesis without forcing synthesis when single-parent work has higher leverage, and reject blind repeats of retired combinations or re-measurement of unchanged baselines under `{{ shared_directory }}` / `{{ pool_directory }}`.
+- Verify `name` fits `<= 28` display cells (`<= 14` Chinese / `<= 28` English chars) and names the concrete mechanism.
+
+{% if batch_items is defined and batch_items %}
+Call `{{ tool }}(exploration_id=..., approved=..., reason=...)` once per assigned item (`{{ batch_item_ids | tojson }}`), then end your turn with a single short line.
+{% else %}
+Call `{{ tool }}(approved=..., reason=...)`, then end your turn with a single short line.
+{% endif %}

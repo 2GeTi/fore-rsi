@@ -1,8 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-node_modules/
+.venv/
+/cache/
+/outputs/
+/tasks/local/
+*.local.md
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
 dist/
+.DS_Store
+.idea/
+
+# Ghostty uses these directories for build source, not build output.
+!/terminal/vendor/libghostty-vt/src/build/
+!/terminal/vendor/libghostty-vt/src/apprt/gtk/build/
+!/terminal/vendor/libghostty-vt/dist/
+
+# Local dependencies left over from the TypeScript version.
+node_modules/
 .astro/
-docs/src/content/docs/api/
 *.tgz
