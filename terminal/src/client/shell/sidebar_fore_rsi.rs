@@ -21,17 +21,17 @@ use super::sidebar::{
 use super::*;
 use crate::protocol::{ClientShellAgent, ClientShellPane};
 
-const GROUP_TOKEN: &str = "fore_rsi_group";
-const GROUP_ORDER_TOKEN: &str = "fore_rsi_group_order";
-const MEMBER_TOKEN: &str = "fore_rsi_member";
-const ENTRY_TOKEN: &str = "fore_rsi_entry";
-const VIEW_TOKEN: &str = "fore_rsi_view";
-const CAN_RESUME_TOKEN: &str = "fore_rsi_can_resume";
-const CAN_PAUSE_TOKEN: &str = "fore_rsi_can_pause";
-const CAN_FINISH_TOKEN: &str = "fore_rsi_can_finish";
-const WORKFLOW_STATUS_TOKEN: &str = "fore_rsi_workflow_status";
-const SESSION_DIR_TOKEN: &str = "fore_rsi_session_dir";
-const AGENT_STATE_METADATA_KEY: &str = "fore_rsi_state";
+const GROUP_TOKEN: &str = "forersi_group";
+const GROUP_ORDER_TOKEN: &str = "forersi_group_order";
+const MEMBER_TOKEN: &str = "forersi_member";
+const ENTRY_TOKEN: &str = "forersi_entry";
+const VIEW_TOKEN: &str = "forersi_view";
+const CAN_RESUME_TOKEN: &str = "forersi_can_resume";
+const CAN_PAUSE_TOKEN: &str = "forersi_can_pause";
+const CAN_FINISH_TOKEN: &str = "forersi_can_finish";
+const WORKFLOW_STATUS_TOKEN: &str = "forersi_workflow_status";
+const SESSION_DIR_TOKEN: &str = "forersi_session_dir";
+const AGENT_STATE_METADATA_KEY: &str = "forersi_state";
 const WORK_PROGRESS_LABEL: &str = "Work progress";
 const WORK_PROGRESS_LABEL_ZH: &str = "工作进展";
 const TERMINAL_LABEL: &str = "Terminal";
@@ -1922,7 +1922,7 @@ fn ui_language_path() -> Option<std::path::PathBuf> {
     }
     #[cfg(not(test))]
     {
-        // Matches the preference written by fore_rsi.config, not the session or daemon locale.
+        // Matches the preference written by forersi.config, not the session or daemon locale.
         Some(crate::config::config_dir().join("ui-language"))
     }
 }

@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fore-rsi-dark.png">
-    <img src="docs/assets/fore-rsi-light.png" alt="ForeRSI" width="420">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/forersi-dark.png">
+    <img src="docs/assets/forersi-light.png" alt="ForeRSI" width="420">
   </picture>
 </h1>
 
@@ -19,10 +19,10 @@ ForeRSI organizes multiple agents into role-specialized Agent Teams for complex 
 
 ### Install
 
-Install `fore-rsi` with [uv](https://docs.astral.sh/uv/), which prepares an isolated Python 3.13 environment and places `fore-rsi` on your `PATH`:
+Install `forersi` with [uv](https://docs.astral.sh/uv/), which prepares an isolated Python 3.13 environment and places `forersi` (along with the `frsi` shorthand alias) on your `PATH`:
 
 ```bash
-uv tool install --python 3.13 fore-rsi
+uv tool install --python 3.13 forersi
 ```
 
 <details>
@@ -31,7 +31,7 @@ uv tool install --python 3.13 fore-rsi
 Run in a Python 3.13 or later environment:
 
 ```bash
-pip install fore-rsi
+pip install forersi
 ```
 
 </details>
@@ -52,12 +52,12 @@ Changes to Python files under `src/` take effect immediately without activating 
 To use `pip` instead, create a virtual environment first. On macOS, place the virtual environment outside protected folders such as `Desktop` so the background terminal server can start:
 
 ```bash
-python3.13 -m venv "$HOME/.venvs/fore-rsi"
-source "$HOME/.venvs/fore-rsi/bin/activate"
+python3.13 -m venv "$HOME/.venvs/forersi"
+source "$HOME/.venvs/forersi/bin/activate"
 pip install -e .
 ```
 
-Keep that environment active when running `fore-rsi`.
+Keep that environment active when running `forersi`.
 
 </details>
 
@@ -70,20 +70,20 @@ For a release installed with uv:
 
 ```bash
 # Update
-uv tool upgrade fore-rsi
+uv tool upgrade forersi
 
 # Uninstall
-uv tool uninstall fore-rsi
+uv tool uninstall forersi
 ```
 
 For a release installed with pip:
 
 ```bash
 # Update
-pip install --upgrade fore-rsi
+pip install --upgrade forersi
 
 # Uninstall
-pip uninstall fore-rsi
+pip uninstall forersi
 ```
 
 After changing dependencies, native terminal code, or build settings in an editable source checkout, reinstall from the ForeRSI root:
@@ -114,7 +114,7 @@ export NO_PROXY=localhost,127.0.0.1,::1
 Open an interactive terminal in your target project directory and launch a named session with your workflow, backend, model, and Markdown task file. For example, run the [SGLang throughput task](tasks/inference-optimization/sglang-throughput.md) with the built-in `inference` workflow from the ForeRSI root:
 
 ```bash
-fore-rsi --session sglang-throughput \
+forersi --session sglang-throughput \
   --workflow inference \
   --harness pi \
   --model gpt-5.4 \
@@ -132,7 +132,7 @@ Before opening a new session, ForeRSI installs the selected backend CLI if missi
 To describe your task interactively instead of passing a file, omit `--task`:
 
 ```bash
-fore-rsi --session my-task
+forersi --session my-task
 ```
 
 This opens a new session focused on the entry chat pane so you can state your objective, constraints, and evaluation commands directly. See the [User Guide](docs/guide.md) for task templates, mixing harnesses and models, and runtime steering.
@@ -144,11 +144,11 @@ To leave the task running in the background and return to your shell, click `det
 Check session status or reopen the workspace from your shell:
 
 ```bash
-fore-rsi list
-fore-rsi --session sglang-throughput
+forersi list
+forersi --session sglang-throughput
 ```
 
-When `sglang-throughput` already exists, `fore-rsi --session sglang-throughput` opens `Work progress` in the terminal while continuously updating `outputs/sglang-throughput/report.md`.
+When `sglang-throughput` already exists, `forersi --session sglang-throughput` opens `Work progress` in the terminal while continuously updating `outputs/sglang-throughput/report.md`.
 
 ### Stop, resume, or delete a session
 
@@ -156,13 +156,13 @@ Pause a running session while retaining its checkpoints, reports, and logs, resu
 
 ```bash
 # Stop the workflow and terminal server, keeping checkpoints and session data
-fore-rsi stop --session sglang-throughput
+forersi stop --session sglang-throughput
 
 # Resume a stopped, interrupted, failed, or completed session
-fore-rsi resume --session sglang-throughput
+forersi resume --session sglang-throughput
 
 # Stop the session and remove its session outputs and agent conversations (preserving shared cache)
-fore-rsi delete --session sglang-throughput
+forersi delete --session sglang-throughput
 ```
 
 ## How ForeRSI works

@@ -2,21 +2,21 @@
 
 [English](cli.md) | 简体中文
 
-本文档列出 `fore-rsi` 的命令语法、参数选项、退出状态码与会话目录结构。关于任务编写、各后端认证细节、运行中调控团队及 `Work progress` 操作说明，请参阅[用户指南](guide_zh.md)。
+本文档列出 `forersi` 的命令语法、参数选项、退出状态码与会话目录结构。关于任务编写、各后端认证细节、运行中调控团队及 `Work progress` 操作说明，请参阅[用户指南](guide_zh.md)。
 
 ## 语法概览
 
 ```text
-fore-rsi [SESSION_OPTIONS] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
-fore-rsi [SESSION_OPTIONS] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [LOGGING_OPTIONS] resume
-fore-rsi [LOGGING_OPTIONS] [--output-dir PATH] list
-fore-rsi [LOGGING_OPTIONS] [--output-dir PATH] stop --session NAME
-fore-rsi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME
-fore-rsi -h | --help
-fore-rsi --version
+forersi [SESSION_OPTIONS] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
+forersi [SESSION_OPTIONS] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [LOGGING_OPTIONS] resume
+forersi [LOGGING_OPTIONS] [--output-dir PATH] list
+forersi [LOGGING_OPTIONS] [--output-dir PATH] stop --session NAME
+forersi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME
+forersi -h | --help
+forersi --version
 ```
 
-选项名称中的连字符与下划线等价（如 `--max-attempts` 与 `--max_attempts`），参数值支持 `--option VALUE` 或 `--option=VALUE` 两种写法。
+选项名称中的连字符与下划线等价（如 `--max-attempts` 与 `--max_attempts`），参数值支持 `--option VALUE` 或 `--option=VALUE` 两种写法。所有 `forersi` 命令均可直接使用短别名 `frsi` 调用。
 
 ## 子命令
 
@@ -26,17 +26,17 @@ fore-rsi --version
 
 ```bash
 # 新建会话；若 sglang-throughput 已存在工作流记录，则直接打开 Work progress
-fore-rsi --session sglang-throughput
+forersi --session sglang-throughput
 
 # 显式指定推理工作流、后端、模型与任务文件创建新会话（要求会话名称尚未被占用）
-fore-rsi run --session sglang-throughput \
+forersi run --session sglang-throughput \
   --workflow inference \
   --harness pi \
   --model gpt-5.4 \
   --task tasks/inference-optimization/sglang-throughput_zh.md
 
 # 新建一组独立会话，同时将一个或多个历史会话作为只读参考暴露给团队
-fore-rsi --session sglang-round2 \
+forersi --session sglang-round2 \
   --workflow inference \
   --reference sglang-throughput sglang-baseline-exp \
   --task tasks/inference-optimization/sglang-throughput_zh.md
@@ -54,11 +54,11 @@ fore-rsi --session sglang-round2 \
 
 ```bash
 # 恢复默认会话或指定命名会话
-fore-rsi resume --session sglang-throughput
+forersi resume --session sglang-throughput
 
 # 恢复时可选覆盖工作流、入口模型/推理强度或重试预算
-fore-rsi resume --session sglang-throughput --model gpt-5.4 --effort high
-fore-rsi resume --session sglang-throughput --workflow outputs/sglang-throughput/meta_workflow
+forersi resume --session sglang-throughput --model gpt-5.4 --effort high
+forersi resume --session sglang-throughput --workflow outputs/sglang-throughput/meta_workflow
 ```
 
 - 要求在交互式终端中执行且目标会话已存在（省略 `--session` 时为 `default`）；会话不存在或传入 `--task`、`--harness`、`--reference` 时以退出码 `2` 退出。
@@ -70,7 +70,7 @@ fore-rsi resume --session sglang-throughput --workflow outputs/sglang-throughput
 汇总已绑定存储位置的工作流会话、`--output-dir` 下未绑定的工作流记录以及本机终端会话：
 
 ```bash
-fore-rsi list
+forersi list
 ```
 
 `list` 同时支持交互式与非交互式 Shell，向 `stdout` 输出四列表格（`SESSION`、`WORKFLOW`、`WORKFLOW_STATE`、`TERMINAL_SERVER`），不接受 `--session` 或工作流选项，也不会改写任何已保存的记录文件。
@@ -81,10 +81,10 @@ fore-rsi list
 | --- | --- |
 | `running` | 记录状态为 `running`，且本机存在与记录的 PID 及进程创建时间一致的存活宿主进程 |
 | `completed` | 工作流已正常完成全部计划工作 |
-| `stopped` | 工作流已通过 `fore-rsi stop`、`Ctrl+C`、Coordinator 暂停/停止指令、时间/Token/金额预算耗尽、经确认的停止条件，或因模型额度/网络中断触发安全断点挂起而正常停止 |
+| `stopped` | 工作流已通过 `forersi stop`、`Ctrl+C`、Coordinator 暂停/停止指令、时间/Token/金额预算耗尽、经确认的停止条件，或因模型额度/网络中断触发安全断点挂起而正常停止 |
 | `failed` | 工作流宿主进程因未处理异常退出 |
 | `interrupted` | 记录状态为 `running`，但宿主进程已退出或 PID 已被其他进程复用，未能写入结束状态 |
-| `incompatible` | 会话记录或状态库使用了已变更或损坏的旧版结构，可通过 `fore-rsi delete --session NAME` 清理 |
+| `incompatible` | 会话记录或状态库使用了已变更或损坏的旧版结构，可通过 `forersi delete --session NAME` 清理 |
 | `unknown` | 记录缺少宿主进程身份信息，或操作系统拒绝查询该进程状态 |
 | `—` | 该名称尚无 `runtime/workflow.json` 工作流记录或状态字段 |
 
@@ -102,7 +102,7 @@ fore-rsi list
 停止指定命名会话的工作流宿主与终端服务，保留全部会话数据和存储位置绑定：
 
 ```bash
-fore-rsi stop --session sglang-throughput
+forersi stop --session sglang-throughput
 ```
 
 - 支持在交互式与非交互式 Shell 中执行。
@@ -115,7 +115,7 @@ fore-rsi stop --session sglang-throughput
 停止指定命名会话，并彻底删除其会话产物目录、关联的原生 Agent 对话记录、终端会话及存储绑定：
 
 ```bash
-fore-rsi delete --session sglang-throughput
+forersi delete --session sglang-throughput
 ```
 
 - 支持在交互式与非交互式 Shell 中执行。
@@ -131,7 +131,7 @@ fore-rsi delete --session sglang-throughput
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `-h`, `--help` | — | 打印帮助信息并以退出码 `0` 退出 |
-| `--version` | — | 向 `stdout` 输出 `fore-rsi <version>` 并以退出码 `0` 退出 |
+| `--version` | — | 向 `stdout` 输出 `forersi <version>` 并以退出码 `0` 退出 |
 | `--session STR` | `default`（`stop` 与 `delete` 必填，`list` 禁用） | 工作流与 ForeRSI 终端工作区共用的会话名称，必须为单层目录名 |
 | `--output-dir PATH` | `./outputs` | 单次会话产物与运行时状态的根目录（`<output-dir>/<session>/`）以及 `list` 扫描未绑定记录的目录。相对路径优先以当前 Git 仓库根目录为基准（非 Git 目录以当前工作目录为基准）。会话一旦创建，当前用户下该名称会持久绑定首次确定的产物目录 |
 | `--cache-dir PATH` | `./cache` | 跨分支、跨会话共享的可复用缓存根目录（`repos/`、`build/`、`envs/`、`workflows/<workflow>/`）。支持在新建会话与 `resume` 时传入；删除单个会话时予以保留 |
@@ -142,7 +142,7 @@ fore-rsi delete --session sglang-throughput
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | 内置工作流名称（`default`、`inference`、`meta_default` 或 `meta_inference`，兼容 `meta-default` 与 `meta-inference` 别名）、通过 `fore_rsi.workflows` entry point 安装的插件名（含 `meta_<plugin>`）、会话产物 `<output-dir>/<session>/meta_workflow`（或工作流包）目录、`<path/to/file.py>[:ClassName]` 文件路径，或 Python `module:ClassName` 类路径 |
+| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | 内置工作流名称（`default`、`inference`、`meta_default` 或 `meta_inference`，兼容 `meta-default` 与 `meta-inference` 别名）、通过 `forersi.workflows` entry point 安装的插件名（含 `meta_<plugin>`）、会话产物 `<output-dir>/<session>/meta_workflow`（或工作流包）目录、`<path/to/file.py>[:ClassName]` 文件路径，或 Python `module:ClassName` 类路径 |
 | `--task PATH` | 无 | 按当前工作目录解析的 Markdown 任务文件路径，启动后自动交由入口 Agent 读取并启动团队 |
 | `--reference SESSION [SESSION ...]` | 无 | 指定一个或多个已有历史会话名，以只读方式暴露其 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/` 目录，让新团队按任务兼容性自主迁入已验证的 `#0` 基线、`mature` 前沿节点与 `knowledge_base/` 条目作为起点，或只读查阅代码与评测方案，不修改原会话。支持空格分隔多个名称（`--reference s1 s2`）或重复传参 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 入口 Agent 及未单独指定 `harness` 的角色默认使用的原生 CLI 后端（兼容 `antigravity` 别名） |
@@ -266,4 +266,4 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话复用缓存（`--c
 
 ### 用户级配置与运行状态
 
-静态用户配置位于 `~/.config/fore-rsi/`（设置了 `$XDG_CONFIG_HOME` 时位于 `$XDG_CONFIG_HOME/fore-rsi`，Windows 下位于 `%APPDATA%\fore-rsi`），包含 `config.toml`（终端配置）、`pricing.toml`（可选模型单价覆盖）与 `ui-language`。Python 与 `fore-rsi-terminal` 的用户级运行状态（`sessions.sqlite3`、`session-locks/` 以及终端套接字、会话快照与日志 `sessions/<session>/`）统一存放在 `~/.local/state/fore-rsi/`（设置了 `$XDG_STATE_HOME` 时位于 `$XDG_STATE_HOME/fore-rsi`，Windows 下位于 `%LOCALAPPDATA%\fore-rsi`）。
+静态用户配置位于 `~/.config/forersi/`（设置了 `$XDG_CONFIG_HOME` 时位于 `$XDG_CONFIG_HOME/forersi`，Windows 下位于 `%APPDATA%\forersi`），包含 `config.toml`（终端配置）、`pricing.toml`（可选模型单价覆盖）与 `ui-language`。Python 与 `forersi-terminal` 的用户级运行状态（`sessions.sqlite3`、`session-locks/` 以及终端套接字、会话快照与日志 `sessions/<session>/`）统一存放在 `~/.local/state/forersi/`（设置了 `$XDG_STATE_HOME` 时位于 `$XDG_STATE_HOME/forersi`，Windows 下位于 `%LOCALAPPDATA%\forersi`）。

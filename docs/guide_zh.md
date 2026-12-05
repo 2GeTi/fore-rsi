@@ -18,7 +18,7 @@
 
 ### 最小可用任务模板
 
-将以下内容保存为 `task.md`，按你的项目修改命令与资源范围后，执行 `fore-rsi --session my-task --task task.md` 即可启动团队：
+将以下内容保存为 `task.md`，按你的项目修改命令与资源范围后，执行 `forersi --session my-task --task task.md` 即可启动团队：
 
 ````markdown
 # 优化服务吞吐与请求延迟
@@ -56,7 +56,7 @@ python benchmarks/run_load.py --concurrency 16 --requests 200 --seed 0
 启动新会话时通过 `--harness` 选择默认原生 Agent CLI（供入口 Coordinator 以及未单独指定后端的角色使用），并可按需指定入口 Agent 的模型与推理强度：
 
 ```bash
-fore-rsi --session my-task --harness claude --model sonnet --effort high
+forersi --session my-task --harness claude --model sonnet --effort high
 ```
 
 同一个会话内的不同角色——甚至同一角色下的不同并发配额——也可以在任务文件或 Coordinator 对话中各自指定不同的后端（`pi`、`codex`、`claude` 或 `agy`）协同运行。创建新会话前，ForeRSI 会检查启动后端 CLI 是否已安装，缺失时自动运行官方用户级安装脚本，并在当前终端引导完成原生登录；当任务声明为团队角色分配了其他后端时，ForeRSI 也会在采纳修订前自动准备对应 CLI 并校验凭据。进入会话后，ForeRSI 会在全部后端禁用交互式问卷提问与计划审批弹窗，确保工作流自动推进不被阻塞。
@@ -65,14 +65,14 @@ fore-rsi --session my-task --harness claude --model sonnet --effort high
 | --- | --- | --- | --- |
 | `pi`（默认） | Pi (`pi`) | 通过 `pi auth login` 登录提供商订阅或配置 API Key | 读取 `PI_CODING_AGENT_DIR` 或 `~/.pi/agent`，不改动个人默认配置 |
 | `codex` | OpenAI Codex (`codex`) | ChatGPT 浏览器登录、设备码登录、OpenAI API Key 或自定义 `model_provider` | 复用已有 Codex 配置，项目 hook 变更时弹出原生审核提示 |
-| `claude` | Claude Code (`claude`) | Claude 订阅（`--claudeai`）、Anthropic Console（`--console`）或云厂商配置 | 支持通过 `FORE_RSI_CLAUDE_EXECUTABLE` 指定封装启动脚本 |
+| `claude` | Claude Code (`claude`) | Claude 订阅（`--claudeai`）、Anthropic Console（`--console`）或云厂商配置 | 支持通过 `FORERSI_CLAUDE_EXECUTABLE` 指定封装启动脚本 |
 | `agy` | Google Antigravity (`agy`) | Google / Gemini Enterprise 账号登录、`GEMINI_API_KEY` 或 ADC（`AGY_ADC_AUTH=true`） | 兼容 `antigravity` 别名；首次目录信任确认直接在入口 Coordinator 窗格内完成 |
 
 ### 各后端使用说明
 
 - Pi（`--harness pi`）：未检测到可用模型凭据，或 `--model` 指定的提供商尚未配置认证时，ForeRSI 会在启动前打开 Pi 提供商选择界面并调用 `pi auth login` 完成配置。
 - Codex（`--harness codex`）：各成员沿用你现有的 Codex 配置与 hook 授权记录；遇到新增或变更的项目 hook 时，在原生界面确认即可。若自定义 `model_provider` 声明了必需的环境变量（`env_key`）但当前环境未设置，ForeRSI 会在启动前直接提示缺失的变量名。
-- Claude Code（`--harness claude`）：默认启动 `claude`；若使用会将参数转发给 Claude Code 的封装命令，可将 `FORE_RSI_CLAUDE_EXECUTABLE` 设为该命令在 `PATH` 中的名称或绝对路径。工作流消息会直接注入成员会话，不占用底部输入框。如果在某个 Claude Code 窗格中按 `Esc` 手动中断了回合，Claude Code 会暂停接收插件派工；在该窗格手动发送一条消息后即可恢复自动派工。
+- Claude Code（`--harness claude`）：默认启动 `claude`；若使用会将参数转发给 Claude Code 的封装命令，可将 `FORERSI_CLAUDE_EXECUTABLE` 设为该命令在 `PATH` 中的名称或绝对路径。工作流消息会直接注入成员会话，不占用底部输入框。如果在某个 Claude Code 窗格中按 `Esc` 手动中断了回合，Claude Code 会暂停接收插件派工；在该窗格手动发送一条消息后即可恢复自动派工。
 - Antigravity（`--harness agy`）：默认复用已登录的 Google 或 Gemini Enterprise 账号，未登录时运行 `agy acp --login` 引导登录；也可直接设置 `GEMINI_API_KEY`，或开启 `AGY_ADC_AUTH=true` 使用 [Google Cloud 应用默认凭据](https://antigravity.google/docs/install/#application-default-credentials-adc)（未配置时会引导执行 `gcloud auth application-default login`）。首次在目录中运行的信任确认直接在聚焦的入口 Coordinator 窗格内完成；未聚焦后台回合以无头模式执行，点击聚焦成员窗格时运行原生 `agy` 交互式界面并保留你配置的状态栏。
 
 ### 上下文窗口与自动压缩
@@ -123,7 +123,7 @@ Coordinator 会将该方向加入待探索队列，交给下一组空闲的 Expl
 - 时间预算（`time_budget`）：例如告诉 Coordinator「总时间预算设为 6 小时」。系统从首个任务版本获批起累计活跃运行时间，会话停止离线期间不消耗预算。
 - Token 预算（`token_budget`）：例如告诉 Coordinator「总模型用量上限设为 5000 万 Token」。系统按全角色去重后的累计输入加输出 Token 封顶，适用于包月订阅计划、内网自建端点或未配置单价的模型。
 - 金额预算（`cost_budget`）：例如告诉 Coordinator「模型总开销控制在 $50 以内」。系统按未缓存输入、提示词缓存读写、输出及长上下文分段阶梯价实时计算累计美元成本；启用金额预算时，所有活跃角色的模型均需具备美元单价（内置或通过 `pricing.toml` 配置），否则 `submit_task` 会直接提示补充单价或改用 `token_budget`。
-- 动态调整与续跑：修订任务不会清零已消耗的时长、Token 或金额。运行中可随时上调、下调（高于当前已消耗量）或取消（设为 `null`）任一预算；预算耗尽停机后，执行 `fore-rsi resume` 并在 Coordinator 中调高预算即可从已有检查点继续推进。
+- 动态调整与续跑：修订任务不会清零已消耗的时长、Token 或金额。运行中可随时上调、下调（高于当前已消耗量）或取消（设为 `null`）任一预算；预算耗尽停机后，执行 `forersi resume` 并在 Coordinator 中调高预算即可从已有检查点继续推进。
 - 基于证据的停止条件（`stop_conditions`）：例如告诉 Coordinator「当某个候选方案在通过 GSM8K 质量检查的前提下，将 C16 输出吞吐相对基线 #0 提升 15% 时结束整个任务」。整项任务的停止条件须由 Checker 核对实测证据确认后，才会停止所有探索分支。
 
 ### 暂停、终止与网络及额度异常恢复
@@ -131,14 +131,14 @@ Coordinator 会将该方向加入待探索队列，交给下一组空闲的 Expl
 运行过程中可随时通过 Coordinator 对话或终端停止会话，系统也会对网络波动与模型额度耗尽做自动保护：
 
 - 通过 Coordinator 暂停或终结任务：在对话中告诉 Coordinator「先暂停工作流」，系统会停下当前执行并完整保留在途探索与断点以便后续恢复；告诉 Coordinator「结束并终止整个任务」，系统会归档未完成分支并生成最终 `report.md`。
-- 网络中断与配额自动递补：遇到瞬时网络抖动、流连接断开或短时限流（`429`）时，Agent 会自动按指数退避等待并重连原有本地对话，不丢失在途上下文。若某个角色配置了多个 `(harness, model)` 槽位（或声明了 `quota: 0` 的后备递补模型），当其中某一模型触发订阅上限或余额耗尽（`402` / 配额上限）时，ForeRSI 会自动将该模型的槽位递补至其余可用模型并原地接续在途分支与后台实验，保持工作 Agent 数量不降级；仅当必选角色的所有配置模型均耗尽或长时间断网时，系统才会暂停计时、落盘全部在途分支断点，并在 `Work progress` 顶栏与 `report.md` 记录原因后平稳进入 `stopped` 状态，待额度恢复或通过 `fore-rsi resume --model <新模型>`（或让 Coordinator 调整角色模型）后即可原地续跑。
+- 网络中断与配额自动递补：遇到瞬时网络抖动、流连接断开或短时限流（`429`）时，Agent 会自动按指数退避等待并重连原有本地对话，不丢失在途上下文。若某个角色配置了多个 `(harness, model)` 槽位（或声明了 `quota: 0` 的后备递补模型），当其中某一模型触发订阅上限或余额耗尽（`402` / 配额上限）时，ForeRSI 会自动将该模型的槽位递补至其余可用模型并原地接续在途分支与后台实验，保持工作 Agent 数量不降级；仅当必选角色的所有配置模型均耗尽或长时间断网时，系统才会暂停计时、落盘全部在途分支断点，并在 `Work progress` 顶栏与 `report.md` 记录原因后平稳进入 `stopped` 状态，待额度恢复或通过 `forersi resume --model <新模型>`（或让 Coordinator 调整角色模型）后即可原地续跑。
 
 ### 参考历史会话开启新实验
 
 如果上一轮会话已经迭代了很多分支，你希望干干净净新开一组实验而不是原地 `resume`，可以通过 `--reference` 传入一个或多个历史会话名：
 
 ```bash
-fore-rsi --session sglang-round2 \
+forersi --session sglang-round2 \
   --workflow inference \
   --reference sglang-round1 sglang-exp-alt \
   --task tasks/inference-optimization/sglang-throughput_zh.md
@@ -151,7 +151,7 @@ ForeRSI 会把每个被引用会话的 `report.md`、`explorations/`、`workspac
 当目标任务的实验周期较长，希望根据实际探索轨迹为当前领域定制快筛分级规范、验证手册与提示词时，只需将 `--workflow` 设为 `meta_default` 或 `meta_inference`，`--task` 仍直接传入原有的第一层任务文件：
 
 ```bash
-fore-rsi --session sglang-meta \
+forersi --session sglang-meta \
   --workflow meta_inference \
   --harness pi \
   --model gpt-5.4 \
@@ -159,7 +159,7 @@ fore-rsi --session sglang-meta \
 ```
 
 - 高样本效率在线共演化（最多 3 次改版）：`MetaArchitect` 与 `MetaChecker` 运行在独立的 `meta` 工作组中（未单独配置时自动沿用 `Explorer` 与 `Checker` 的模型槽位）。团队在将探测并发限制在 2 个探索组以内的同时与 `#0` 基线预热并发生成初始工作流 `v1`，待首波探测产生真实轨迹后通过 `inspect_session_trajectories` 归因完成主跃迁改版 `v2` 并放开全量并发，中后期至多再精调一次 `v3`（或提前判定 `converged`）即静默挂起。
-- 独立产物空间与直接复用：演进生成的 `workflow.py`、`prompts/` 覆盖模板、`knowledge_base/` 及 `revisions/v1..v3/` 快照严格作为会话产物保存在 `<output-dir>/<session>/meta_workflow/` 内，不会改写 ForeRSI 安装目录中的 `rsi_workflows/` 源码；后续新会话或 `fore-rsi resume` 可直接通过 `--workflow outputs/sglang-meta/meta_workflow` 作为标准第一层工作流运行；凡针对 ForeRSI 自身 `base` 代码的改进提案均以 `.patch` 形式保存在 `<session>/meta_workflow/base_patches/` 供人类审阅。
+- 独立产物空间与直接复用：演进生成的 `workflow.py`、`prompts/` 覆盖模板、`knowledge_base/` 及 `revisions/v1..v3/` 快照严格作为会话产物保存在 `<output-dir>/<session>/meta_workflow/` 内，不会改写 ForeRSI 安装目录中的 `rsi_workflows/` 源码；后续新会话或 `forersi resume` 可直接通过 `--workflow outputs/sglang-meta/meta_workflow` 作为标准第一层工作流运行；凡针对 ForeRSI 自身 `base` 代码的改进提案均以 `.patch` 形式保存在 `<session>/meta_workflow/base_patches/` 供人类审阅。
 
 ### 由外部操作员手动执行实验
 
@@ -202,7 +202,7 @@ fore-rsi --session sglang-meta \
 
 ### 浏览终端与工作进展页
 
-在 ForeRSI 侧栏顶部点击 `工作进展`（`Work progress`），在 Shell 中执行 `fore-rsi --session NAME` 重新打开已有会话，或执行 `fore-rsi resume --session NAME` 直接从断点恢复运行。ForeRSI 将会话内的所有窗格统一管理：可通过侧栏或导航快捷键在工作进展与各成员窗格之间切换（按 `全局`、`巡查`、`审核池`、`实验组` 与各 `工作组-*` 分组，后台窗格在首次选中查看时按需激活交互 CLI 以减轻大规模并发时的本机负载）；点击左下角侧栏底部的 `EN/中文` 可随时切换整个终端与进展页的中英文界面，点击底栏中间的 `后台运行`（或按 `Ctrl+B` 松开再按 `q`）可退回终端并保持会话在后台运行，在活跃或待命工作区连按两次 `Ctrl+C`（离线归档视图按一次 `Ctrl+C`）则停止整个会话。左侧边栏底部上方集中显示当前工作流状态标识（`● 运行中`、`⏸ 已暂停`、`■ 已停止`、`✓ 已完成` 或 `✕ 运行失败`）以及 `⏸ 暂停`、`▶ 恢复运行` 与 `■ 终止` 操作按钮。
+在 ForeRSI 侧栏顶部点击 `工作进展`（`Work progress`），在 Shell 中执行 `forersi --session NAME` 重新打开已有会话，或执行 `forersi resume --session NAME` 直接从断点恢复运行。ForeRSI 将会话内的所有窗格统一管理：可通过侧栏或导航快捷键在工作进展与各成员窗格之间切换（按 `全局`、`巡查`、`审核池`、`实验组` 与各 `工作组-*` 分组，后台窗格在首次选中查看时按需激活交互 CLI 以减轻大规模并发时的本机负载）；点击左下角侧栏底部的 `EN/中文` 可随时切换整个终端与进展页的中英文界面，点击底栏中间的 `后台运行`（或按 `Ctrl+B` 松开再按 `q`）可退回终端并保持会话在后台运行，在活跃或待命工作区连按两次 `Ctrl+C`（离线归档视图按一次 `Ctrl+C`）则停止整个会话。左侧边栏底部上方集中显示当前工作流状态标识（`● 运行中`、`⏸ 已暂停`、`■ 已停止`、`✓ 已完成` 或 `✕ 运行失败`）以及 `⏸ 暂停`、`▶ 恢复运行` 与 `■ 终止` 操作按钮。
 
 `工作进展` 界面由上下两部分组成：
 
@@ -234,7 +234,7 @@ fore-rsi --session sglang-meta \
 
 ForeRSI 自动统计 `pi`、`codex`、`claude` 与 `agy` 四个后端的当前及归档会话记录（含原生子代理与 `delegate_subagent` 调用），并结合内置主流模型公开单价（含长上下文分段阶梯价）与本地 Pi 模型目录计算等价 API 美元成本。当任务使用无公开单价的内部模型或自建网关模型时，系统仍会精确统计各类 Token 数量并标注未定价模型名称。
 
-如需为内部模型、网关别名或协议折扣价配置每百万 Token 美元单价，可在 `~/.config/fore-rsi/pricing.toml`（设置了 `$XDG_CONFIG_HOME` 时位于 `$XDG_CONFIG_HOME/fore-rsi/pricing.toml`，Windows 下位于 `%APPDATA%\fore-rsi\pricing.toml`）中添加配置：
+如需为内部模型、网关别名或协议折扣价配置每百万 Token 美元单价，可在 `~/.config/forersi/pricing.toml`（设置了 `$XDG_CONFIG_HOME` 时位于 `$XDG_CONFIG_HOME/forersi/pricing.toml`，Windows 下位于 `%APPDATA%\forersi\pricing.toml`）中添加配置：
 
 ```toml
 [models."internal-coder-70b"]

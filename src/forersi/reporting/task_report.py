@@ -1,0 +1,677 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Atomic Markdown and progress-chart publication for session `report.md` snapshots."""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from collections.abc import Sequence
+from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import quote
+
+from forersi.agent_runtimes.usage import (
+    SessionUsageSummary,
+    TokenUsage,
+    collect_session_usage,
+    format_token_count,
+    format_usd,
+    session_overhead_usage,
+)
+from forersi.utils.paths import write_private_text
+from forersi.utils.prompt_renderer import render_prompt
+from forersi.utils.text import contains_cjk
+from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
+    PROGRESS_FILENAME,
+    ExplorationItem,
+    ExplorationPool,
+    format_seconds,
+)
+from forersi.workflow_runtimes.knowledge_base import (
+    KNOWLEDGE_KIND,
+    META_KNOWLEDGE_KIND,
+    KnowledgeBase,
+    KnowledgeEntry,
+)
+from forersi.workflow_runtimes.meta_workflow_store import (
+    BASE_PATCHES_DIR_NAME,
+    CHANGELOG_FILENAME,
+    META_WORKFLOW_DIR_NAME,
+    MetaWorkflowStore,
+)
+from forersi.workflow_runtimes.task import TaskBudgets, read_task_budgets
+from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
+
+from . import (
+    BASELINE_ID,
+    ComparisonKey,
+    Observation,
+    compact_report_cell,
+    comparable_groups,
+    comparison_baseline,
+    format_improvement_percent,
+    group_measurements,
+    improvement_percent,
+)
+from .frontier_brief import write_frontier_brief
+from .progress_charts import (
+    ChartSessionMeta,
+    render_alternate_axis_charts,
+    render_progress_charts,
+)
+
+__all__ = ["write_task_report"]
+
+REPORT_TEMPLATE = Path(__file__).with_name("templates") / "task_report.md.j2"
+REPORT_ASSETS_DIRECTORY = Path("report_assets")
+MAX_REPORT_METRIC_COLUMNS = 6
+
+ZH_STATUS_NAMES: dict[str, str] = {
+    "pending_confirmation": "待确认",
+    "approved": "已批准",
+    "rejected": "已拒绝",
+    "exploring": "探索中",
+    "queued_for_experiment": "实验排队中",
+    "experimenting": "实验中",
+    "retired": "未采纳",
+    "mature": "已成熟",
+}
+
+
+def write_task_report(
+    pool: ExplorationPool,
+    goal: str,
+    *,
+    outcome: str | None = None,
+    usage: SessionUsageSummary | None = None,
+) -> Path:
+    """Render `report.md` and PNG progress charts from one `pool` and usage snapshot.
+
+    Called serialized by `DefaultWorkflow` whenever exploration state, measurements, or task
+    completion changes. Returns the published `report.md` path.
+
+    Atomic staging & publication flow:
+        pool.list() --> group_measurements(items) & collect_session_usage()
+            --> [groups] open TemporaryDirectory inside `report_assets/`
+                --> render_comparisons(): write PNG charts
+            --> render Jinja template `task_report.md.j2` in memory
+            --> os.replace() every staged PNG into `report_assets/` (same filesystem)
+            --> write_private_text(`report.md`) & `write_frontier_brief()`
+    """
+    directory = pool.directory.parent
+    report_path = directory / "report.md"
+    items = pool.list()
+    if usage is None:
+        usage = collect_session_usage(directory, items=items)
+    baseline_index, groups = group_measurements(
+        items,
+        include_stage_history=True,
+        current_elapsed_seconds=usage.active_seconds,
+    )
+    groups = comparable_groups(items, groups)
+    is_zh = contains_cjk(goal)
+    paused = bool(outcome)
+    explorations = []
+    for item in items:
+        exploration_id = item.exploration_id
+        assert exploration_id is not None  # Pool snapshots only expose registered items.
+        location = pool.item_directory(exploration_id, item.name).relative_to(directory)
+        progress_url = quote((location / PROGRESS_FILENAME).as_posix())
+        node_dur = item.node_duration_seconds(usage.active_seconds)
+        explorations.append(
+            {
+                "id": exploration_id,
+                "progress_url": progress_url,
+                "parents": (
+                    ", ".join(f"#{pid}" for pid in item.parent_exploration_ids)
+                    if item.parent_exploration_ids
+                    else "—"
+                ),
+                "name": item.name,
+                "record_url": quote((location / item.exploration_record_path).as_posix()),
+                "status": format_report_status(
+                    item.status,
+                    is_zh=is_zh,
+                    paused=paused and item.status in ACTIVE_EXPLORATION_STATUSES,
+                ),
+                "duration": format_report_node_duration(
+                    item,
+                    node_duration_seconds=node_dur,
+                    is_zh=is_zh,
+                ),
+                "duration_seconds": node_dur,
+                "reused_from": item.reused_from,
+                "branch_stop_reason": item.branch_stop_reason,
+                "cleanup_pending": item.cleanup_pending,
+                "experiment": compact_report_cell(
+                    experiment_outcome(item, is_zh=is_zh, paused=paused), max_chars=200
+                ),
+                "analysis": (
+                    compact_report_cell(item.analysis_summary, max_chars=220)
+                    if item.analysis_summary
+                    else None
+                ),
+                "adopted_conditions": item.adopted_conditions,
+                "is_baseline": exploration_id == BASELINE_ID,
+            }
+        )
+
+    is_evolving = outcome is None or any(
+        item.status in ACTIVE_EXPLORATION_STATUSES for item in items
+    )
+    baseline_name = (
+        items[baseline_index].name
+        if baseline_index is not None and 0 <= baseline_index < len(items)
+        else ""
+    )
+
+    needs_assets = bool(groups)
+    assets_directory = directory / REPORT_ASSETS_DIRECTORY
+    if needs_assets:
+        assets_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Stage temporary assets inside `assets_directory` so `Path.replace` stays on one filesystem
+    # and never leaves partial files or broken Markdown image links if rendering fails.
+    with (
+        TemporaryDirectory(prefix=".task-report-", dir=assets_directory)
+        if needs_assets
+        else nullcontext()
+    ) as temporary:
+        staging = Path(temporary) if temporary is not None else None
+        comparisons = (
+            render_comparisons(
+                staging,
+                groups,
+                baseline_index,
+                is_zh=is_zh,
+                is_evolving=is_evolving,
+                total_explorations=len(items),
+                usage=usage,
+                baseline_name=baseline_name,
+            )
+            if staging is not None and groups
+            else []
+        )
+        condition_tables = build_condition_tables(comparisons, explorations)
+        efficiency_cost = build_efficiency_cost_context(
+            usage,
+            is_zh=is_zh,
+            explorations=explorations,
+            budgets=read_task_budgets(directory),
+        )
+        knowledge_base = KnowledgeBase(directory)
+        knowledge_entries = format_knowledge_report_entries(
+            directory, knowledge_base.list_session(KNOWLEDGE_KIND)
+        )
+        meta_knowledge_entries = format_knowledge_report_entries(
+            directory, knowledge_base.list_session(META_KNOWLEDGE_KIND)
+        )
+        watchdog_paths = WatchdogReports(directory).list()
+        latest_watchdog = (
+            {
+                "number": len(watchdog_paths),
+                "url": quote(watchdog_paths[-1].relative_to(directory).as_posix()),
+            }
+            if watchdog_paths
+            else None
+        )
+        meta_workflow = format_meta_workflow_report(directory)
+        contents = render_prompt(
+            REPORT_TEMPLATE,
+            {
+                "goal": goal.strip(),
+                "is_zh": is_zh,
+                "outcome": outcome,
+                "latest_watchdog": latest_watchdog,
+                "meta_workflow": meta_workflow,
+                "efficiency_cost": efficiency_cost,
+                "explorations": explorations,
+                "knowledge_entries": knowledge_entries,
+                "meta_knowledge_entries": meta_knowledge_entries,
+                "comparisons": comparisons,
+                "condition_tables": condition_tables,
+                "markdown_cell": escape_markdown_cell,
+            },
+        )
+        active_files: set[str] = set()
+        if staging is not None:
+            for asset in staging.iterdir():
+                active_files.add(asset.name)
+                asset.replace(assets_directory / asset.name)
+        write_private_text(report_path, contents.rstrip() + "\n")
+        write_frontier_brief(pool, goal, outcome=outcome, items=items)
+        if assets_directory.is_dir():
+            for existing in assets_directory.iterdir():
+                if (
+                    existing.is_file()
+                    and existing.suffix == ".png"
+                    and existing.name not in active_files
+                ):
+                    existing.unlink(missing_ok=True)
+    return report_path
+
+
+def render_comparisons(
+    staging: Path,
+    groups: dict[ComparisonKey, list[Observation]],
+    baseline_index: int | None,
+    *,
+    is_zh: bool = False,
+    is_evolving: bool = False,
+    total_explorations: int = 0,
+    usage: SessionUsageSummary | None = None,
+    baseline_name: str = "",
+) -> list[dict[str, object]]:
+    """Generate milestone and search PNG charts and template context dicts into `staging`.
+
+    Called by `write_task_report()` for sorted `ComparisonKey` groups. Disambiguates slug
+    collisions deterministically (`--2`, `--3`, ...) in sorted key order.
+    """
+    sections: list[dict[str, object]] = []
+    slugs: Counter[str] = Counter()
+    for key, observations in sorted(groups.items()):
+        condition, metric, unit, direction = key
+        objective = "Higher is better" if direction == "higher" else "Lower is better"
+        title = f"{condition} · {metric} ({unit})"
+        slug = re.sub(r"[^a-z0-9]+", "-", "-".join(key).lower()).strip("-")[:80].rstrip("-")
+        slugs[slug] += 1
+        suffix = f"--{slugs[slug]}" if slugs[slug] > 1 else ""
+        stem = f"{slug}{suffix}"
+        baseline = comparison_baseline(observations, baseline_index)
+        baseline_source = baseline.source.exploration_id if baseline is not None else None
+        baseline_value = baseline.value if baseline is not None else None
+        chart_meta = ChartSessionMeta(
+            condition=condition,
+            metric=metric,
+            unit=unit,
+            is_zh=is_zh,
+            is_evolving=is_evolving,
+            total_explorations=total_explorations,
+            total_turns=usage.total.turns if usage is not None else 0,
+            active_seconds=usage.active_seconds if usage is not None else None,
+            baseline_name=baseline_name,
+        )
+        milestones, search = render_progress_charts(
+            staging,
+            stem,
+            f"{title} · {objective}",
+            direction,
+            observations,
+            baseline_index,
+            baseline,
+            meta=chart_meta,
+        )
+        alt_charts = render_alternate_axis_charts(
+            staging,
+            stem,
+            f"{title} · {objective}",
+            direction,
+            observations,
+            baseline_index,
+            baseline,
+            meta=chart_meta,
+        )
+
+        results = {}
+        for row in observations:
+            if row.stage is not None:
+                continue
+            measurement = row.measurement
+            improvement = (
+                None
+                if row.exploration_id == BASELINE_ID
+                else improvement_percent(measurement, baseline)
+            )
+            results[row.exploration_id] = {
+                "measurement": measurement,
+                "improvement": improvement,
+                "improvement_label": (
+                    format_improvement_percent(improvement)
+                    if improvement is not None
+                    else None
+                ),
+            }
+        sections.append(
+            {
+                "condition": condition,
+                "metric_label": f"{metric} ({unit})" if unit else metric,
+                "title": title,
+                "objective": objective,
+                "direction": direction,
+                "baseline": baseline_value,
+                "baseline_source": baseline_source,
+                "results": results,
+                "milestones_url": (REPORT_ASSETS_DIRECTORY / milestones).as_posix(),
+                "search_url": (REPORT_ASSETS_DIRECTORY / search).as_posix(),
+                "milestones_time_url": (
+                    (REPORT_ASSETS_DIRECTORY / alt_charts[0]).as_posix()
+                    if alt_charts is not None
+                    else None
+                ),
+                "search_step_url": (
+                    (REPORT_ASSETS_DIRECTORY / alt_charts[1]).as_posix()
+                    if alt_charts is not None
+                    else None
+                ),
+            }
+        )
+    return sections
+
+
+def build_condition_tables(
+    comparisons: list[dict[str, object]],
+    explorations: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    """Group `comparisons` by `condition` and chunk columns so Markdown tables stay readable."""
+    by_condition: dict[str, list[dict[str, object]]] = {}
+    for group in comparisons:
+        cond = str(group["condition"])
+        by_condition.setdefault(cond, []).append(group)
+
+    tables: list[dict[str, object]] = []
+    for cond, cond_groups in by_condition.items():
+        ordered = sorted(
+            cond_groups,
+            key=lambda g: (
+                0 if g["direction"] == "higher" else 1,
+                str(g["metric_label"]),
+            ),
+        )
+        measured_ids = {
+            eid
+            for g in ordered
+            for eid in g["results"]  # type: ignore[union-attr]
+        }
+        rows = [
+            item
+            for item in explorations
+            if item["is_baseline"] or item["id"] in measured_ids
+        ]
+        chunks = [
+            ordered[idx : idx + MAX_REPORT_METRIC_COLUMNS]
+            for idx in range(0, len(ordered), MAX_REPORT_METRIC_COLUMNS)
+        ]
+        tables.append(
+            {
+                "condition": cond,
+                "group_chunks": chunks,
+                "rows": rows,
+            }
+        )
+    return tables
+
+
+def build_efficiency_cost_context(
+    usage: SessionUsageSummary,
+    *,
+    is_zh: bool,
+    explorations: Sequence[dict[str, object]] = (),
+    budgets: TaskBudgets | None = None,
+) -> dict[str, object] | None:
+    """Format localized runtime, experiment compute, and LLM token/cost rows for `report.md`."""
+    if usage.is_empty:
+        return None
+    resolved_budgets = budgets or TaskBudgets()
+    bullets: list[str] = []
+    if usage.active_seconds and usage.active_seconds >= 1.0:
+        dur = format_seconds(round(usage.active_seconds))
+        if resolved_budgets.time_budget is not None:
+            dur = f"{dur} / {format_seconds(round(resolved_budgets.time_budget))}"
+        bullets.append(f"活跃运行时长：{dur}" if is_zh else f"Active runtime: {dur}")
+    if usage.experiment_seconds > 0:
+        wall = format_seconds(usage.experiment_seconds)
+        if usage.experiment_unit_seconds > usage.experiment_seconds:
+            unit_dur = format_seconds(usage.experiment_unit_seconds)
+            bullets.append(
+                f"实验评测耗时：墙钟累计 {wall}（设备单元时长 {unit_dur}）"
+                if is_zh
+                else f"Experiment compute: {wall} wall-clock ({unit_dur} device unit-time)"
+            )
+        else:
+            bullets.append(
+                f"实验评测耗时：{wall}" if is_zh else f"Experiment compute: {wall}"
+            )
+
+    tot = usage.total
+    if tot.total_tokens > 0:
+        hit = f"{tot.cache_hit_rate * 100:.0f}%" if tot.cache_hit_rate is not None else "0%"
+        tok_str = format_token_count(tot.total_tokens)
+        if resolved_budgets.token_budget is not None:
+            tok_str = f"{tok_str} / {format_token_count(resolved_budgets.token_budget)}"
+        if is_zh:
+            bullets.append(
+                f"LLM Token 用量：{tok_str}（{tot.turns} 次调用 · "
+                f"未缓存输入 {format_token_count(tot.input_tokens)}、缓存命中 {format_token_count(tot.cache_read_tokens)}"
+                + (
+                    f"、缓存写入 {format_token_count(tot.cache_write_tokens)}"
+                    if tot.cache_write_tokens
+                    else ""
+                )
+                + f"、输出 {format_token_count(tot.output_tokens)}，缓存命中率 {hit}）"
+            )
+        else:
+            bullets.append(
+                f"LLM token usage: {tok_str} ({tot.turns} calls · "
+                f"{format_token_count(tot.input_tokens)} uncached input, "
+                f"{format_token_count(tot.cache_read_tokens)} cache read"
+                + (
+                    f", {format_token_count(tot.cache_write_tokens)} cache write"
+                    if tot.cache_write_tokens
+                    else ""
+                )
+                + f", {format_token_count(tot.output_tokens)} output; {hit} cache hit)"
+            )
+        if tot.has_cost or usage.unpriced_models:
+            cost_str = (
+                format_usd(tot.cost_usd, partial=bool(usage.unpriced_models))
+                if tot.has_cost
+                else ("未配置单价" if is_zh else "unpriced")
+            )
+            if tot.has_cost and resolved_budgets.cost_budget is not None:
+                cost_str = f"{cost_str} / {format_usd(resolved_budgets.cost_budget)}"
+            if usage.unpriced_models:
+                models_note = ", ".join(usage.unpriced_models)
+                bullets.append(
+                    f"估算 API 成本：{cost_str}（未定价模型：{models_note}）"
+                    if is_zh
+                    else f"Estimated API cost: {cost_str} (unpriced models: {models_note})"
+                )
+            else:
+                bullets.append(
+                    f"估算 API 成本：{cost_str}" if is_zh else f"Estimated API cost: {cost_str}"
+                )
+
+    def format_usage_row(
+        label: str,
+        row_usage: TokenUsage,
+        *,
+        duration_label: str = "—",
+    ) -> dict[str, str]:
+        cost_cell = (
+            format_usd(row_usage.cost_usd, partial=row_usage.unpriced_tokens > 0)
+            if row_usage.has_cost
+            else "—"
+        )
+        return {
+            "label": label,
+            "duration": duration_label,
+            "turns": str(row_usage.turns),
+            "input": format_token_count(row_usage.input_tokens),
+            "cache_read": format_token_count(row_usage.cache_read_tokens),
+            "cache_write": format_token_count(row_usage.cache_write_tokens),
+            "output": format_token_count(row_usage.output_tokens),
+            "total": format_token_count(row_usage.total_tokens),
+            "cost": cost_cell,
+        }
+
+    role_rows = [format_usage_row(role, u) for role, u in usage.by_role.items()]
+    model_rows = (
+        [format_usage_row(model, u) for model, u in usage.by_model.items()]
+        if len(usage.by_model) > 1
+        else []
+    )
+    node_rows: list[dict[str, str]] = []
+    if usage.by_node:
+        names_by_id = {
+            str(entry["id"]): (
+                ("基线" if is_zh else "Baseline")
+                if entry.get("is_baseline")
+                else str(entry.get("name") or "")
+            )
+            for entry in explorations
+            if entry.get("id") is not None
+        }
+        durations_by_id = {
+            str(entry["id"]): str(entry.get("duration") or "—")
+            for entry in explorations
+            if entry.get("id") is not None
+        }
+        for node_id, node_usage in usage.by_node.items():
+            node_name = names_by_id.get(node_id, "")
+            label = f"#{node_id} {node_name}".strip()
+            node_rows.append(
+                format_usage_row(
+                    label,
+                    node_usage,
+                    duration_label=durations_by_id.get(node_id, "—"),
+                )
+            )
+        overhead = session_overhead_usage(usage)
+        if overhead.total_tokens > 0 or overhead.cost_usd > 0.0:
+            node_rows.append(
+                format_usage_row("会话公共开销" if is_zh else "Session overhead", overhead)
+            )
+    return {
+        "bullets": bullets,
+        "role_rows": role_rows,
+        "model_rows": model_rows,
+        "node_rows": node_rows,
+    }
+
+
+def format_report_status(status: str, *, is_zh: bool, paused: bool = False) -> str:
+    """Return a localized exploration status label for `report.md`."""
+    label = ZH_STATUS_NAMES.get(status, status) if is_zh else status.replace("_", " ")
+    if paused:
+        return f"{label}（已暂停）" if is_zh else f"{label} (paused)"
+    return label
+
+
+def format_report_node_duration(
+    item: ExplorationItem,
+    *,
+    node_duration_seconds: int | None,
+    is_zh: bool,
+) -> str:
+    """Format total node duration (with benchmark share when distinct) for `report.md` tables."""
+    exp_secs = item.total_experiment_seconds()
+    if node_duration_seconds is not None and node_duration_seconds > 0:
+        total_lbl = format_seconds(node_duration_seconds)
+        if exp_secs > 0 and node_duration_seconds > exp_secs + 5:
+            exp_lbl = format_seconds(exp_secs)
+            return f"{total_lbl}（实验 {exp_lbl}）" if is_zh else f"{total_lbl} (exp {exp_lbl})"
+        return total_lbl
+    if (
+        node_duration_seconds == 0
+        and item.started_at_seconds is not None
+        and not item.reused_from
+    ):
+        return "<1s"
+    if item.reused_from:
+        return "复用" if is_zh else "Reused"
+    return "—"
+
+
+def experiment_outcome(item: ExplorationItem, *, is_zh: bool = False, paused: bool = False) -> str:
+    """Return the concise experiment-column label for `item` in `report.md`'s summary table."""
+    if item.experiment_summary:
+        return item.experiment_summary
+    if item.measurements:
+        return "见下方测量表" if is_zh else "See measurements"
+    if item.experiment_result:
+        return "见探索记录" if is_zh else "See exploration record"
+    if item.status == "experimenting":
+        if paused:
+            if item.estimated_seconds is not None:
+                est = format_seconds(item.estimated_seconds)
+                return f"已暂停（预计 {est}）" if is_zh else f"Paused (est. {est})"
+            return "已暂停" if is_zh else "Paused"
+        if item.estimated_seconds is not None:
+            est = format_seconds(item.estimated_seconds)
+            return f"评测运行中（预计 {est}）" if is_zh else f"Running (est. {est})"
+        return "评测运行中" if is_zh else "Running"
+    if item.status == "queued_for_experiment":
+        if paused:
+            return "排队待测（已暂停）" if is_zh else "Queued (paused)"
+        return "排队待测" if is_zh else "Queued"
+    if item.prior_stage_durations:
+        count = len(item.prior_stage_durations)
+        durations = [format_seconds(s) for s in item.prior_stage_durations if s > 0]
+        if is_zh:
+            if durations:
+                return f"已完成 {count} 轮阶段实验（{' → '.join(durations)}）"
+            return f"已完成 {count} 个阶段"
+        suffix = f" ({' -> '.join(durations)})" if durations else ""
+        return f"Completed {count} stage(s){suffix}"
+    if item.status in {"rejected", "retired", "mature"}:
+        return "未测量" if is_zh else "Not measured"
+    return "待测量" if is_zh else "Not measured"
+
+
+def format_knowledge_report_entries(
+    session_directory: Path,
+    entries: list[KnowledgeEntry],
+) -> list[dict[str, str]]:
+    """Build relative Markdown link descriptors for session `knowledge_base/` entries."""
+    formatted: list[dict[str, str]] = []
+    for entry in entries:
+        rel_url = quote(entry.path.relative_to(session_directory).as_posix())
+        formatted.append(
+            {
+                "title": entry.title,
+                "category_title": entry.category_title,
+                "summary": compact_report_cell(entry.summary, max_chars=220),
+                "url": rel_url,
+            }
+        )
+    return formatted
+
+
+def format_meta_workflow_report(session_directory: Path) -> dict[str, object] | None:
+    """Build relative Markdown links from `MetaWorkflowStore` when `<session>/meta_workflow/` exists."""
+    store = MetaWorkflowStore(session_directory)
+    try:
+        manifest = store.read_manifest()
+    except (OSError, ValueError):
+        return None
+    if manifest is None:
+        return None
+    patch_count = len(manifest.base_patches)
+    if manifest.revision <= 0 and patch_count == 0:
+        return None
+    readme_rel = f"{META_WORKFLOW_DIR_NAME}/{manifest.workflow_slug}/README.md"
+    changelog_rel = f"{META_WORKFLOW_DIR_NAME}/{CHANGELOG_FILENAME}"
+    patches_rel = f"{META_WORKFLOW_DIR_NAME}/{BASE_PATCHES_DIR_NAME}/index.md"
+    return {
+        "slug": manifest.workflow_slug,
+        "revision": manifest.revision,
+        "converged": manifest.converged,
+        "readme_url": quote(readme_rel),
+        "changelog_url": (
+            quote(changelog_rel) if store.changelog_path.is_file() else None
+        ),
+        "patch_count": patch_count,
+        "patches_url": (
+            quote(patches_rel)
+            if patch_count > 0 and (session_directory / patches_rel).is_file()
+            else None
+        ),
+    }
+
+
+def escape_markdown_cell(text: str) -> str:
+    """Collapse whitespace and backslash-escape Markdown table/link punctuation in `text`."""
+    return re.sub(r"([\\`*_\[\]<>|])", r"\\\1", " ".join(text.split()))

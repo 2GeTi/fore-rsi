@@ -56,7 +56,7 @@ jobs:
       - name: Cache Zig toolchain
         uses: actions/cache@v4
         with:
-          path: ~/.cache/fore-rsi/zig
+          path: ~/.cache/forersi/zig
           key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('terminal/crates/ghostty-vt/build.rs', 'terminal/scripts/ensure_zig.py') }}
 
       - name: Build and clean-room verify sdist
@@ -110,7 +110,7 @@ jobs:
       - name: Cache Zig toolchain
         uses: actions/cache@v4
         with:
-          path: ~/.cache/fore-rsi/zig
+          path: ~/.cache/forersi/zig
           key: manylinux-${{ matrix.arch }}-zig-${{ hashFiles('terminal/crates/ghostty-vt/build.rs', 'terminal/scripts/ensure_zig.py') }}
 
       - name: Build, repair, and clean-room verify manylinux_2_28 wheel
@@ -162,8 +162,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ~/Library/Caches/fore-rsi/zig
-            ~/AppData/Local/fore-rsi/zig
+            ~/Library/Caches/forersi/zig
+            ~/AppData/Local/forersi/zig
           key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('terminal/crates/ghostty-vt/build.rs', 'terminal/scripts/ensure_zig.py') }}
 
       - name: Install pinned Rust toolchain

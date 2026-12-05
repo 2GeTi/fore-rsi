@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fore-rsi-dark.png">
-    <img src="docs/assets/fore-rsi-light.png" alt="ForeRSI" width="420">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/forersi-dark.png">
+    <img src="docs/assets/forersi-light.png" alt="ForeRSI" width="420">
   </picture>
 </h1>
 
@@ -19,10 +19,10 @@ ForeRSI 将多个 Agent 组织为分工协作的 Agent Team，面向需要多轮
 
 ### 安装
 
-推荐使用 [uv](https://docs.astral.sh/uv/) 安装，它会自动准备独立的 Python 3.13 环境并将 `fore-rsi` 加入 `PATH`：
+推荐使用 [uv](https://docs.astral.sh/uv/) 安装，它会自动准备独立的 Python 3.13 环境并将 `forersi`（以及快捷短别名 `frsi`）加入 `PATH`：
 
 ```bash
-uv tool install --python 3.13 fore-rsi
+uv tool install --python 3.13 forersi
 ```
 
 <details>
@@ -31,7 +31,7 @@ uv tool install --python 3.13 fore-rsi
 在 Python 3.13 及以上环境中执行：
 
 ```bash
-pip install fore-rsi
+pip install forersi
 ```
 
 </details>
@@ -52,12 +52,12 @@ uv tool install --python 3.13 -e .
 若使用 `pip`，请先创建虚拟环境。在 macOS 上，请将虚拟环境建在 `Desktop` 等系统受保护目录之外，以确保后台终端服务正常启动：
 
 ```bash
-python3.13 -m venv "$HOME/.venvs/fore-rsi"
-source "$HOME/.venvs/fore-rsi/bin/activate"
+python3.13 -m venv "$HOME/.venvs/forersi"
+source "$HOME/.venvs/forersi/bin/activate"
 pip install -e .
 ```
 
-运行 `fore-rsi` 前需先激活该虚拟环境。
+运行 `forersi` 前需先激活该虚拟环境。
 
 </details>
 
@@ -70,20 +70,20 @@ pip install -e .
 
 ```bash
 # 更新
-uv tool upgrade fore-rsi
+uv tool upgrade forersi
 
 # 卸载
-uv tool uninstall fore-rsi
+uv tool uninstall forersi
 ```
 
 通过 pip 安装发布版时：
 
 ```bash
 # 更新
-pip install --upgrade fore-rsi
+pip install --upgrade forersi
 
 # 卸载
-pip uninstall fore-rsi
+pip uninstall forersi
 ```
 
 源码可编辑安装如果调整了依赖、终端 Rust 代码或构建配置，请在 ForeRSI 根目录重新安装：
@@ -114,7 +114,7 @@ export NO_PROXY=localhost,127.0.0.1,::1
 在交互式终端中进入目标项目目录，指定会话名称并传入工作流、后端、模型与 Markdown 任务文件即可启动。例如在 ForeRSI 根目录使用内置 `inference` 推理工作流运行 [SGLang 吞吐优化任务](tasks/inference-optimization/sglang-throughput_zh.md)：
 
 ```bash
-fore-rsi --session sglang-throughput \
+forersi --session sglang-throughput \
   --workflow inference \
   --harness pi \
   --model gpt-5.4 \
@@ -132,7 +132,7 @@ fore-rsi --session sglang-throughput \
 如果不传 `--task`，可以直接在对话中描述任务：
 
 ```bash
-fore-rsi --session my-task
+forersi --session my-task
 ```
 
 该命令会新建会话并打开入口对话窗格，你可以在聊天中直接说明目标、约束条件与评测命令。任务模板、多 harness 与模型混搭以及运行期调整方法见[用户指南](docs/guide_zh.md)。
@@ -144,11 +144,11 @@ fore-rsi --session my-task
 在 Shell 中查看会话状态或重新打开工作区：
 
 ```bash
-fore-rsi list
-fore-rsi --session sglang-throughput
+forersi list
+forersi --session sglang-throughput
 ```
 
-当 `sglang-throughput` 已有记录时，`fore-rsi --session sglang-throughput` 会打开终端内的 `Work progress` 页面，同时在 `outputs/sglang-throughput/report.md` 持续更新汇总报告。
+当 `sglang-throughput` 已有记录时，`forersi --session sglang-throughput` 会打开终端内的 `Work progress` 页面，同时在 `outputs/sglang-throughput/report.md` 持续更新汇总报告。
 
 ### 停止、恢复或删除会话
 
@@ -156,13 +156,13 @@ fore-rsi --session sglang-throughput
 
 ```bash
 # 停止工作流与终端服务，保留检查点与会话数据
-fore-rsi stop --session sglang-throughput
+forersi stop --session sglang-throughput
 
 # 恢复已停止、异常中断或已结束的会话继续运行
-fore-rsi resume --session sglang-throughput
+forersi resume --session sglang-throughput
 
 # 停止会话并删除该会话的产物目录与关联的原生 Agent 对话记录（保留共享复用缓存）
-fore-rsi delete --session sglang-throughput
+forersi delete --session sglang-throughput
 ```
 
 ## 工作机制

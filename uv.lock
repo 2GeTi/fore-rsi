@@ -346,7 +346,7 @@ wheels = [
 ]
 
 [[package]]
-name = "fore-rsi"
+name = "forersi"
 version = "0.0.1"
 source = { editable = "." }
 dependencies = [

@@ -82,7 +82,7 @@ pub(crate) struct AppPolicy {
 
 impl AppPolicy {
     pub(crate) const PRODUCTION: Self = Self {
-        auto_shell_workspace: crate::build_info::FORE_RSI_VERSION.is_none(),
+        auto_shell_workspace: crate::build_info::FORERSI_VERSION.is_none(),
         restore_session: true,
         persist_session: true,
         persist_plugin_registry: true,
@@ -187,7 +187,7 @@ pub(crate) const APP_EVENT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const APP_EVENT_DRAIN_LIMIT: usize = 64;
 
 fn auto_updates_enabled(background_updates: bool) -> bool {
-    background_updates && !cfg!(debug_assertions) && crate::build_info::FORE_RSI_VERSION.is_none()
+    background_updates && !cfg!(debug_assertions) && crate::build_info::FORERSI_VERSION.is_none()
 }
 
 fn background_update_check_enabled(background_updates: bool, check_enabled: bool) -> bool {
@@ -412,7 +412,7 @@ impl App {
         // Viewing a saved workflow uses the native shell but never replays old agent commands
         // or replaces their layout with the progress-only workspace. A live attach needs no restore.
         let mut policy = policy;
-        if std::env::var("FORE_RSI_SAVED_SESSION").is_ok_and(|saved| {
+        if std::env::var("FORERSI_SAVED_SESSION").is_ok_and(|saved| {
             saved
                 == crate::session::active_name()
                     .as_deref()
@@ -506,7 +506,7 @@ impl App {
         };
 
         #[cfg(not(test))]
-        let agent_manifest_summaries = if crate::build_info::FORE_RSI_VERSION.is_some() {
+        let agent_manifest_summaries = if crate::build_info::FORERSI_VERSION.is_some() {
             Vec::new()
         } else {
             crate::detect::manifest::reload_manifests()
@@ -586,7 +586,7 @@ impl App {
             theme_runtime,
             host_terminal_appearance: None,
             host_terminal_appearance_explicit: false,
-            integration_recommendations: if crate::build_info::FORE_RSI_VERSION.is_some() {
+            integration_recommendations: if crate::build_info::FORERSI_VERSION.is_some() {
                 Vec::new()
             } else {
                 crate::integration::integration_recommendations()

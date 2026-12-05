@@ -2853,7 +2853,7 @@ mod tests {
             }],
             panes: vec![ClientShellPane {
                 terminal_id: "term_1".into(),
-                tokens: vec![("fore_rsi_view".into(), "progress".into())],
+                tokens: vec![("forersi_view".into(), "progress".into())],
                 pane_id: "w1:p1".into(),
                 workspace_id: "w1".into(),
                 tab_id: "w1:t1".into(),

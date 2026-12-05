@@ -13,7 +13,7 @@ fn pane_ensure_marks_only_the_request_that_created_the_terminal() {
         "pane",
         "ensure",
         "--key",
-        "fore-rsi.agent/global/test",
+        "forersi.agent/global/test",
         "--cwd",
         base.to_str().unwrap(),
         "--label",

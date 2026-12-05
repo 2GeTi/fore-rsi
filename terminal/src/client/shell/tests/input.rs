@@ -1067,14 +1067,14 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
     config.fore_rsi = true;
     config.fore_rsi_confirm_stop = true;
     let mut snap = snapshot();
-    snap.panes[0].tokens = vec![("fore_rsi_view".into(), "progress".into())];
+    snap.panes[0].tokens = vec![("forersi_view".into(), "progress".into())];
     let mut agent_pane = snap.panes[0].clone();
     agent_pane.pane_id = "pane_agent".into();
     agent_pane.focused = false;
     agent_pane.tokens = vec![
-        ("fore_rsi_group".into(), "global".into()),
-        ("fore_rsi_member".into(), "coordinator".into()),
-        ("fore_rsi_state".into(), "running".into()),
+        ("forersi_group".into(), "global".into()),
+        ("forersi_member".into(), "coordinator".into()),
+        ("forersi_state".into(), "running".into()),
     ];
     snap.panes.push(agent_pane);
     snap.agents.push(crate::protocol::ClientShellAgent {
@@ -1197,10 +1197,10 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
         let mut immediate_snap = snap.clone();
         immediate_snap.panes[1]
             .tokens
-            .retain(|(k, _)| k != "fore_rsi_state");
+            .retain(|(k, _)| k != "forersi_state");
         immediate_snap.panes[1]
             .tokens
-            .push(("fore_rsi_state".into(), immediate_state.into()));
+            .push(("forersi_state".into(), immediate_state.into()));
         let mut immediate_shell = ClientShellState::new(make_progress_config());
         immediate_shell.set_snapshot(Box::new(immediate_snap));
         immediate_shell.set_pane_surface(surface());
@@ -1216,10 +1216,10 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
         let mut active_snap = snap.clone();
         active_snap.panes[1]
             .tokens
-            .retain(|(k, _)| k != "fore_rsi_state");
+            .retain(|(k, _)| k != "forersi_state");
         active_snap.panes[1]
             .tokens
-            .push(("fore_rsi_state".into(), active_state.into()));
+            .push(("forersi_state".into(), active_state.into()));
         let mut active_shell = ClientShellState::new(make_progress_config());
         active_shell.set_snapshot(Box::new(active_snap));
         active_shell.set_pane_surface(surface());
@@ -1271,7 +1271,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
     ));
     let _ = std::fs::remove_dir_all(&temp_dir);
     let _cleanup = TempDirCleanup(temp_dir.clone());
-    let ui_lang_path = temp_dir.join("fore-rsi").join("ui-language");
+    let ui_lang_path = temp_dir.join("forersi").join("ui-language");
 
     let rendered_lines = |frame: &FrameData| -> Vec<String> {
         frame
@@ -1299,7 +1299,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let mut snap = snapshot();
         snap.focused_pane_id = Some("pane_coord".into());
         snap.panes[0].focused = false;
-        snap.panes[0].tokens = vec![("fore_rsi_view".into(), "progress".into())];
+        snap.panes[0].tokens = vec![("forersi_view".into(), "progress".into())];
 
         let template_pane = snap.panes[0].clone();
         let make_member =
@@ -1309,10 +1309,10 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 pane.terminal_id = format!("term_{pane_id}");
                 pane.focused = focused;
                 pane.tokens = vec![
-                    ("fore_rsi_group".into(), group.into()),
-                    ("fore_rsi_group_order".into(), order.into()),
-                    ("fore_rsi_member".into(), member.into()),
-                    ("fore_rsi_state".into(), state.into()),
+                    ("forersi_group".into(), group.into()),
+                    ("forersi_group_order".into(), order.into()),
+                    ("forersi_member".into(), member.into()),
+                    ("forersi_state".into(), state.into()),
                 ];
                 pane
             };
@@ -1475,15 +1475,15 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         // Advertising a resumable session pins workflow status + `▶ 恢复运行` above the footer.
         let resume_session_dir = temp_dir.join("resumable-session");
         snap.panes[0].tokens.push((
-            "fore_rsi_session_dir".into(),
+            "forersi_session_dir".into(),
             resume_session_dir.to_string_lossy().into_owned(),
         ));
         snap.panes[0]
             .tokens
-            .push(("fore_rsi_workflow_status".into(), "paused".into()));
+            .push(("forersi_workflow_status".into(), "paused".into()));
         snap.panes[0]
             .tokens
-            .push(("fore_rsi_can_resume".into(), "1".into()));
+            .push(("forersi_can_resume".into(), "1".into()));
 
         // Focusing Work progress switches the leading shortcut badge from ◈ to ◉.
         snap.revision = 3;
@@ -1533,16 +1533,16 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         running_snap.revision = 4;
         running_snap.panes[0]
             .tokens
-            .retain(|(k, _)| !k.starts_with("fore_rsi_can_") && k != "fore_rsi_workflow_status");
+            .retain(|(k, _)| !k.starts_with("forersi_can_") && k != "forersi_workflow_status");
         running_snap.panes[0]
             .tokens
-            .push(("fore_rsi_workflow_status".into(), "running".into()));
+            .push(("forersi_workflow_status".into(), "running".into()));
         running_snap.panes[0]
             .tokens
-            .push(("fore_rsi_can_pause".into(), "1".into()));
+            .push(("forersi_can_pause".into(), "1".into()));
         running_snap.panes[0]
             .tokens
-            .push(("fore_rsi_can_finish".into(), "1".into()));
+            .push(("forersi_can_finish".into(), "1".into()));
         let mut running_surface = surface();
         running_surface.projection_revision = 4;
         state.set_snapshot(Box::new(running_snap));

@@ -131,11 +131,11 @@ pub fn restart_after_update_guidance(stop_command: &str, attach_command: Option<
 }
 
 pub fn active_restart_after_update_guidance() -> String {
-    if explicit_session_requested() && crate::build_info::FORE_RSI_VERSION.is_some() {
+    if explicit_session_requested() && crate::build_info::FORERSI_VERSION.is_some() {
         let name = active_name().unwrap_or_else(|| DEFAULT_SESSION_NAME.to_string());
         return restart_after_update_guidance(
-            &format!("fore-rsi stop --session {name}"),
-            Some(&format!("fore-rsi --session {name}")),
+            &format!("forersi stop --session {name}"),
+            Some(&format!("forersi --session {name}")),
         );
     }
     if !explicit_session_requested() {
@@ -168,7 +168,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 fn session_root_dir() -> PathBuf {
-    if crate::build_info::FORE_RSI_VERSION.is_some() {
+    if crate::build_info::FORERSI_VERSION.is_some() {
         crate::config::state_dir()
     } else {
         crate::config::config_dir()
@@ -177,7 +177,7 @@ fn session_root_dir() -> PathBuf {
 
 pub fn data_dir_for(name: Option<&str>) -> PathBuf {
     let base_dir = session_root_dir();
-    if crate::build_info::FORE_RSI_VERSION.is_some() {
+    if crate::build_info::FORERSI_VERSION.is_some() {
         return base_dir
             .join("sessions")
             .join(name.unwrap_or(DEFAULT_SESSION_NAME));
@@ -207,7 +207,7 @@ pub fn client_socket_path_for(name: Option<&str>) -> PathBuf {
 }
 
 pub fn list_sessions() -> std::io::Result<Vec<SessionInfo>> {
-    let fore_rsi = crate::build_info::FORE_RSI_VERSION.is_some();
+    let fore_rsi = crate::build_info::FORERSI_VERSION.is_some();
     let mut sessions = if fore_rsi {
         Vec::new()
     } else {
@@ -337,7 +337,7 @@ fn stop_socket_with_timeout(
 }
 
 pub fn delete_session(name: &str) -> Result<SessionInfo, String> {
-    let fore_rsi = crate::build_info::FORE_RSI_VERSION.is_some();
+    let fore_rsi = crate::build_info::FORERSI_VERSION.is_some();
     if !fore_rsi && name == DEFAULT_SESSION_NAME {
         return Err("deleting the default session is not supported".to_string());
     }

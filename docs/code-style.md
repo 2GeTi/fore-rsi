@@ -13,7 +13,7 @@ This guide defines the module structure, code readability, commenting, error han
 
 Keep the package hierarchy navigable without opening every file:
 
-- Root entry points only: Keep genuine top-level entry points and shared process configuration (`main.py`, `__main__.py`, `config.py`, `logging.py`, and lazy SDK exports in `__init__.py`) at `src/fore_rsi/`. Do not scatter subsystem modules across the package root.
+- Root entry points only: Keep genuine top-level entry points and shared process configuration (`main.py`, `__main__.py`, `config.py`, `logging.py`, and lazy SDK exports in `__init__.py`) at `src/forersi/`. Do not scatter subsystem modules across the package root.
 - Cohesive subpackages: Group modules that share a domain or lifecycle into dedicated subpackages (`cli/`, `sessions/`, `workflow_runtimes/`, `rsi_workflows/`, `agent_runtimes/`, `reporting/`, `ui/tui/`).
 - Sharp ownership boundaries: Keep `workflow_runtimes/` neutral to concrete workflows, keep `agent_runtimes/` as thin adapters over native CLIs, and keep `ui/tui/` viewers read-only over session stores. Do not place ForeRSI-specific business logic inside vendored trees under `terminal/vendor/`.
 - Single lifecycle owner: Keep creation, publication, and teardown of each lock, subprocess, workgroup, and file artifact with the same owner unless ownership transfer is explicit in the API. Delete superseded code paths, fields, and helpers when their consumer is removed.
@@ -56,7 +56,7 @@ Multi-stage workflows, subflows, agent-turn submission loops, cross-process hand
 async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Sequence[str]) -> None:
     """Validate a new session, prepare CLI credentials, and start the detached workflow host.
 
-    Called by `fore_rsi.main.main` when launching a brand-new workflow session.
+    Called by `forersi.main.main` when launching a brand-new workflow session.
 
     Startup flow:
         lock session name --> validate workflow & unused session/terminal records
@@ -76,7 +76,7 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
 
 - Validate at the owning boundary: Reject invalid CLI combinations in `cli/validation.py` (exit code `2`), validate structured agent inputs through Pydantic models, and raise `ToolError` in MCP tool handlers when an agent should correct and retry its submission.
 - Surface broken invariants: Catch only exceptions the caller can handle or roll back cleanly. Never replace missing required state or unexpected failures with silent empty defaults.
-- Separate output streams: Emit Python diagnostics through `from loguru import logger` configured via `logging.py`. Write explicit command results (`fore-rsi list`, `--version`, `stopped session ...`) to `stdout` and usage errors to `stderr`.
+- Separate output streams: Emit Python diagnostics through `from loguru import logger` configured via `logging.py`. Write explicit command results (`forersi list`, `--version`, `stopped session ...`) to `stdout` and usage errors to `stderr`.
 
 ## Documentation standards
 

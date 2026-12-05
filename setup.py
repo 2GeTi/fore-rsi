@@ -56,21 +56,21 @@ with (root / "terminal/rust-toolchain.toml").open("rb") as source:
 # regular and editable environments. Only project.scripts adds a PATH command.
 setup(
     distclass=DataDistribution,
-    data_files=[("libexec/fore-rsi", [
+    data_files=[("libexec/forersi", [
         "terminal/src/integration/assets/pi/herdr-agent-state.ts",
         # Companion runtime scripts mirrored by `stage_runtime_asset` with `libexec/` fallback.
-        "src/fore_rsi/agent_runtimes/pi/tool_mcp.ts",
-        "src/fore_rsi/agent_runtimes/pi/ipc.ts",
-        "src/fore_rsi/agent_runtimes/pi/context_window.ts",
-        "src/fore_rsi/agent_runtimes/pi/login.ts",
-        "src/fore_rsi/agent_runtimes/tool_stdio.py",
-        "src/fore_rsi/agent_runtimes/antigravity/agy_launch.py",
-        "src/fore_rsi/agent_runtimes/antigravity/native_status.py",
-        "src/fore_rsi/agent_runtimes/antigravity/turn_events.py",
+        "src/forersi/agent_runtimes/pi/tool_mcp.ts",
+        "src/forersi/agent_runtimes/pi/ipc.ts",
+        "src/forersi/agent_runtimes/pi/context_window.ts",
+        "src/forersi/agent_runtimes/pi/login.ts",
+        "src/forersi/agent_runtimes/tool_stdio.py",
+        "src/forersi/agent_runtimes/antigravity/agy_launch.py",
+        "src/forersi/agent_runtimes/antigravity/native_status.py",
+        "src/forersi/agent_runtimes/antigravity/turn_events.py",
     ])],
     rust_extensions=[
         RustExtension(
-            target="fore-rsi-terminal",
+            target="forersi-terminal",
             path=str(root / "terminal/Cargo.toml"),
             binding=Binding.Exec,
             cargo_manifest_args=[
@@ -80,7 +80,7 @@ setup(
             env={
                 **os.environ,
                 "RUSTUP_TOOLCHAIN": os.environ.get("RUSTUP_TOOLCHAIN") or toolchain,
-                "FORE_RSI_VERSION": project["version"],
+                "FORERSI_VERSION": project["version"],
             },
         ),
     ],

@@ -11,7 +11,7 @@ ForeRSI keeps testing, continuous integration (CI), and continuous delivery (CD)
 
 ## Principles
 
-- End-to-end and critical boundaries only: Verify packaged installation, `fore-rsi-terminal` workspace lifecycle, loopback MCP (`ToolMcpHost` + `tool_stdio.py`), `ExplorationPool` SQLite/Markdown persistence, `report.md` generation, and `Work progress` TUI rendering as one cohesive flow. Do not add micro-unit tests for getters, field forwarding, CLI flags, or private helpers.
+- End-to-end and critical boundaries only: Verify packaged installation, `forersi-terminal` workspace lifecycle, loopback MCP (`ToolMcpHost` + `tool_stdio.py`), `ExplorationPool` SQLite/Markdown persistence, `report.md` generation, and `Work progress` TUI rendering as one cohesive flow. Do not add micro-unit tests for getters, field forwarding, CLI flags, or private helpers.
 - Real local processes, zero mocks, zero LLM spend: Run against real SQLite files, real local sockets, real terminal sessions, and real packaged wheels without mock objects or `monkeypatch` stubs, and never invoke paid external LLM APIs in automated tests or CI.
 - Verify the built distribution: Editable installs (`-e .`) read from the source checkout and can mask missing `package-data` or `MANIFEST.in` entries. CI and CD always build the `.whl` (and `.tar.gz`) first and run verification inside an isolated environment outside the repository.
 
@@ -23,12 +23,12 @@ Automated verification is owned by one repository script, [scripts/verify_e2e.py
 uv run --no-sync python scripts/verify_e2e.py
 ```
 
-Before importing `fore_rsi`, the script re-executes inside a short-path disposable OS sandbox (`HOME`, `XDG_*`, `APPDATA`, `LOCALAPPDATA`) so host sessions, locks, and SQLite indices are never touched, then runs one complete lifecycle:
+Before importing `forersi`, the script re-executes inside a short-path disposable OS sandbox (`HOME`, `XDG_*`, `APPDATA`, `LOCALAPPDATA`) so host sessions, locks, and SQLite indices are never touched, then runs one complete lifecycle:
 
-1. CLI and package provenance: Verify `fore-rsi --version`, argument validation exit status (`2`), `DefaultWorkflow` resolution, and all registered `AGENT_ENTRY_POINTS` adapters.
-2. Terminal workspace startup: Start a detached `fore-rsi-terminal` server via `TuiRunner`, bind `sessions.sqlite3`, and mount the `Work progress` pane.
-3. Workflow runtime, MCP bridge, store rollback, and reporting: Run a deterministic `BaseWorkflow` through `WorkflowRunner`, publish an `@register_agent_tool` server on `ToolMcpHost`, and call it through the bundled `libexec/fore-rsi/tool_stdio.py` subprocess—asserting that invalid evidence returns an MCP error without mutating `ExplorationPool`, valid `ExperimentReport` metrics and `WatchdogReports` commit cleanly, `write_task_report` emits `report.md` and PNG charts, and `WorkProgressApp` renders the resulting lineage graph headlessly.
-4. Session teardown: Run `fore-rsi list`, `fore-rsi stop`, and `fore-rsi delete`, verifying that the terminal daemon, session output directory, stale cached-repo git worktrees, and `sessions.sqlite3` binding are removed while shared reusable assets in `--cache-dir` remain intact.
+1. CLI and package provenance: Verify `forersi --version`, argument validation exit status (`2`), `DefaultWorkflow` resolution, and all registered `AGENT_ENTRY_POINTS` adapters.
+2. Terminal workspace startup: Start a detached `forersi-terminal` server via `TuiRunner`, bind `sessions.sqlite3`, and mount the `Work progress` pane.
+3. Workflow runtime, MCP bridge, store rollback, and reporting: Run a deterministic `BaseWorkflow` through `WorkflowRunner`, publish an `@register_agent_tool` server on `ToolMcpHost`, and call it through the bundled `libexec/forersi/tool_stdio.py` subprocess—asserting that invalid evidence returns an MCP error without mutating `ExplorationPool`, valid `ExperimentReport` metrics and `WatchdogReports` commit cleanly, `write_task_report` emits `report.md` and PNG charts, and `WorkProgressApp` renders the resulting lineage graph headlessly.
+4. Session teardown: Run `forersi list`, `forersi stop`, and `forersi delete`, verifying that the terminal daemon, session output directory, stale cached-repo git worktrees, and `sessions.sqlite3` binding are removed while shared reusable assets in `--cache-dir` remain intact.
 
 ## Continuous Integration (`ci.yaml`)
 
@@ -47,7 +47,7 @@ Superseded `pull_request` runs are cancelled automatically; Zig and Cargo build 
 
 ## Continuous Delivery (`release.yaml`)
 
-[setup.py](../setup.py) compiles `fore-rsi-terminal` as a standalone executable (`Binding.Exec`) and emits Python-ABI-independent platform wheels (`py3-none-<platform>`). CD therefore builds exactly five native wheels plus one source archive (`sdist`) rather than multiplying across Python minor versions.
+[setup.py](../setup.py) compiles `forersi-terminal` as a standalone executable (`Binding.Exec`) and emits Python-ABI-independent platform wheels (`py3-none-<platform>`). CD therefore builds exactly five native wheels plus one source archive (`sdist`) rather than multiplying across Python minor versions.
 
 [.github/workflows/release.yaml](../.github/workflows/release.yaml) runs on `v*` tags (and `workflow_dispatch` dry-runs):
 
@@ -68,5 +68,5 @@ git tag `vX.Y.Z` (or `workflow_dispatch`)
 | Linux ARM64 | `py3-none-manylinux_2_28_aarch64.whl` | ARM64 Linux hosts and GH200 / Grace Hopper nodes |
 | macOS Apple Silicon | `py3-none-macosx_11_0_arm64.whl` | Apple Silicon macOS workstations |
 | macOS Intel | `py3-none-macosx_10_15_x86_64.whl` | Intel macOS workstations |
-| Windows x86_64 | `py3-none-win_amd64.whl` | Windows 10/11 x64 workstations (static-CRT `fore-rsi-terminal.exe`) |
-| Source archive | `fore_rsi-<version>.tar.gz` | Source fallback build via `uv` / `pip` + Rustup |
+| Windows x86_64 | `py3-none-win_amd64.whl` | Windows 10/11 x64 workstations (static-CRT `forersi-terminal.exe`) |
+| Source archive | `forersi-<version>.tar.gz` | Source fallback build via `uv` / `pip` + Rustup |

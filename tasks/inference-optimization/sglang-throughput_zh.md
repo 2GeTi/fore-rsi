@@ -31,7 +31,7 @@
 ```bash
 export MODEL_ID="Qwen/Qwen3.5-35B-A3B"
 export ARTIFACTS_DIR="${ARTIFACTS_DIR:?请设为当前探索条目的 artifacts/ 目录}"
-export WANDB_PROJECT="fore-rsi-inference"
+export WANDB_PROJECT="forersi-inference"
 export WANDB_GROUP="qwen35-sglang-a100-bf16"
 mkdir -p "$ARTIFACTS_DIR"
 ```

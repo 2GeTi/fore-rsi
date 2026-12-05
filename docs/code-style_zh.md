@@ -13,7 +13,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 保持目录结构清晰表达职责边界，让维护者无需逐个打开文件即可定位入口与所属模块：
 
-- 包根仅保留顶层入口：在 `src/fore_rsi/` 根下只放置真正的应用入口、进程级配置与延迟导出的公开 SDK（`main.py`、`__main__.py`、`config.py`、`logging.py`、`__init__.py`），不要把具体子系统的实现文件平铺散落在包根。
+- 包根仅保留顶层入口：在 `src/forersi/` 根下只放置真正的应用入口、进程级配置与延迟导出的公开 SDK（`main.py`、`__main__.py`、`config.py`、`logging.py`、`__init__.py`），不要把具体子系统的实现文件平铺散落在包根。
 - 同领域模块归入子目录：共享同一领域或生命周期的模块统一归拢到职责明确的子包中（如 `cli/`、`sessions/`、`workflow_runtimes/`、`rsi_workflows/`、`agent_runtimes/`、`reporting/`、`ui/tui/`）。
 - 严守层间职责边界：`workflow_runtimes/` 保持与具体业务工作流无关，`agent_runtimes/` 仅做原生 Agent CLI 的薄适配层，`ui/tui/` 视图只读消费会话存储而不修改工作流状态；不要在 `terminal/vendor/` 第三方源码树中写入 ForeRSI 业务逻辑。
 - 单一生命周期负责方：同一把锁、子进程、工作组或磁盘产物的创建、状态发布与清理归属同一负责方；旧路径被替代或失去调用方时，一并删除旧代码、配置字段与辅助函数。
@@ -56,7 +56,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Sequence[str]) -> None:
     """Validate a new session, prepare CLI credentials, and start the detached workflow host.
 
-    Called by `fore_rsi.main.main` when launching a brand-new workflow session.
+    Called by `forersi.main.main` when launching a brand-new workflow session.
 
     Startup flow:
         lock session name --> validate workflow & unused session/terminal records
@@ -76,7 +76,7 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
 
 - 在所属边界一次性校验：命令行参数组合冲突在 `cli/validation.py` 拦截（退出码 `2`），结构化提交由 Pydantic 模型校验，需要 Agent 当轮修正重提的业务错误在 MCP 工具中抛出 `ToolError`。
 - 清楚暴露契约破坏：只捕获当前调用方能够处理或需要执行清理回滚的异常，严禁用宽泛异常捕获、空结果或静默默认值掩盖缺失状态与逻辑错误。
-- 区分标准输出流：Python 诊断日志统一使用由 `logging.py` 配置的 `from loguru import logger`；正式命令结果（`fore-rsi list`、`--version`、`stopped session ...`）写入 `stdout`，用法错误写入 `stderr`。
+- 区分标准输出流：Python 诊断日志统一使用由 `logging.py` 配置的 `from loguru import logger`；正式命令结果（`forersi list`、`--version`、`stopped session ...`）写入 `stdout`，用法错误写入 `stderr`。
 
 ## 文档标准
 

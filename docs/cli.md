@@ -2,21 +2,21 @@
 
 English | [简体中文](cli_zh.md)
 
-Reference for `fore-rsi` commands, options, exit codes, and session files. For task authoring, backend sign-in, runtime steering, and `Work progress` usage, see the [User Guide](guide.md).
+Reference for `forersi` commands, options, exit codes, and session files. For task authoring, backend sign-in, runtime steering, and `Work progress` usage, see the [User Guide](guide.md).
 
 ## Synopsis
 
 ```text
-fore-rsi [SESSION_OPTIONS] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
-fore-rsi [SESSION_OPTIONS] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [LOGGING_OPTIONS] resume
-fore-rsi [LOGGING_OPTIONS] [--output-dir PATH] list
-fore-rsi [LOGGING_OPTIONS] [--output-dir PATH] stop --session NAME
-fore-rsi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME
-fore-rsi -h | --help
-fore-rsi --version
+forersi [SESSION_OPTIONS] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
+forersi [SESSION_OPTIONS] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [LOGGING_OPTIONS] resume
+forersi [LOGGING_OPTIONS] [--output-dir PATH] list
+forersi [LOGGING_OPTIONS] [--output-dir PATH] stop --session NAME
+forersi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME
+forersi -h | --help
+forersi --version
 ```
 
-Option names accept hyphens (`--max-attempts`) or underscores (`--max_attempts`). Values can be passed as `--option VALUE` or `--option=VALUE`.
+Option names accept hyphens (`--max-attempts`) or underscores (`--max_attempts`). Values can be passed as `--option VALUE` or `--option=VALUE`. Every `forersi` command can also be invoked through the `frsi` shorthand alias.
 
 ## Commands
 
@@ -26,17 +26,17 @@ Start a new workflow session or reopen `Work progress` for an existing session:
 
 ```bash
 # Start a new session, or open Work progress if sglang-throughput already exists
-fore-rsi --session sglang-throughput
+forersi --session sglang-throughput
 
 # Explicitly start a new inference session with backend, model, and task file (requires an unused session name)
-fore-rsi run --session sglang-throughput \
+forersi run --session sglang-throughput \
   --workflow inference \
   --harness pi \
   --model gpt-5.4 \
   --task tasks/inference-optimization/sglang-throughput.md
 
 # Start a fresh session with one or more prior sessions visible as read-only references
-fore-rsi --session sglang-round2 \
+forersi --session sglang-round2 \
   --workflow inference \
   --reference sglang-throughput sglang-baseline-exp \
   --task tasks/inference-optimization/sglang-throughput.md
@@ -54,11 +54,11 @@ Resume an existing workflow session from its saved task revisions, active elapse
 
 ```bash
 # Resume the default session or a named session
-fore-rsi resume --session sglang-throughput
+forersi resume --session sglang-throughput
 
 # Optionally override workflow, entry model/effort, or retry budgets when resuming
-fore-rsi resume --session sglang-throughput --model gpt-5.4 --effort high
-fore-rsi resume --session sglang-throughput --workflow outputs/sglang-throughput/meta_workflow
+forersi resume --session sglang-throughput --model gpt-5.4 --effort high
+forersi resume --session sglang-throughput --workflow outputs/sglang-throughput/meta_workflow
 ```
 
 - Requires an interactive terminal and an existing saved session (`default` when `--session` is omitted); exits with code `2` if the session does not exist or if `--task`, `--harness`, or `--reference` is supplied.
@@ -70,7 +70,7 @@ fore-rsi resume --session sglang-throughput --workflow outputs/sglang-throughput
 List registered workflow sessions across saved storage bindings, unbound workflow records under `--output-dir`, and local terminal sessions:
 
 ```bash
-fore-rsi list
+forersi list
 ```
 
 `list` runs in both interactive and non-interactive shells, writes a four-column table (`SESSION`, `WORKFLOW`, `WORKFLOW_STATE`, `TERMINAL_SERVER`) to `stdout`, does not accept `--session` or workflow options, and never modifies saved session files.
@@ -81,10 +81,10 @@ fore-rsi list
 | --- | --- |
 | `running` | Saved state is `running`, and the local host process matching the recorded PID and creation timestamp is alive |
 | `completed` | Workflow finished all scheduled work normally |
-| `stopped` | Workflow stopped cleanly via `fore-rsi stop`, `Ctrl+C`, a Coordinator stop/pause request, an elapsed time, token, or cost budget, a confirmed stop condition, or a resumable quota/network pause |
+| `stopped` | Workflow stopped cleanly via `forersi stop`, `Ctrl+C`, a Coordinator stop/pause request, an elapsed time, token, or cost budget, a confirmed stop condition, or a resumable quota/network pause |
 | `failed` | Workflow host exited with an unhandled exception |
 | `interrupted` | Saved state is `running`, but the recorded host process exited or its PID was reused without recording shutdown |
-| `incompatible` | Saved session record or store uses a superseded or corrupted schema; remove it with `fore-rsi delete --session NAME` |
+| `incompatible` | Saved session record or store uses a superseded or corrupted schema; remove it with `forersi delete --session NAME` |
 | `unknown` | Host PID or creation timestamp is missing, or the OS denied process inspection |
 | `—` | No `runtime/workflow.json` record or saved state exists for this session |
 
@@ -102,7 +102,7 @@ fore-rsi list
 Stop a named session's workflow host and terminal server while retaining all session data and storage bindings:
 
 ```bash
-fore-rsi stop --session sglang-throughput
+forersi stop --session sglang-throughput
 ```
 
 - Works in both interactive and non-interactive shells.
@@ -115,7 +115,7 @@ fore-rsi stop --session sglang-throughput
 Stop a named session and delete its session output directory, native agent conversations, terminal session, and storage binding:
 
 ```bash
-fore-rsi delete --session sglang-throughput
+forersi delete --session sglang-throughput
 ```
 
 - Works in both interactive and non-interactive shells.
@@ -131,7 +131,7 @@ fore-rsi delete --session sglang-throughput
 | Option | Default | Description |
 | --- | --- | --- |
 | `-h`, `--help` | — | Print CLI usage and exit with code `0` |
-| `--version` | — | Print `fore-rsi <version>` to `stdout` and exit with code `0` |
+| `--version` | — | Print `forersi <version>` to `stdout` and exit with code `0` |
 | `--session STR` | `default` (required for `stop` and `delete`; rejected by `list`) | Session identifier shared by the workflow record and ForeRSI terminal workspace; must be a single directory name |
 | `--output-dir PATH` | `./outputs` | Root directory for per-session deliverables and runtime state (`<output-dir>/<session>/`) and unbound `list` scans. Relative paths resolve from the current Git repository root (or working directory outside Git). Once created, each session name stays bound to its original output directory for the current user |
 | `--cache-dir PATH` | `./cache` | Shared reusable cache root across branches and sessions (`repos/`, `build/`, `envs/`, `workflows/<workflow>/`). Accepted on new runs and `resume`; preserved when deleting a session |
@@ -142,7 +142,7 @@ fore-rsi delete --session sglang-throughput
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | Built-in workflow (`default`, `inference`, `meta_default`, or `meta_inference`; `meta-default` and `meta-inference` aliases are also accepted), installed `fore_rsi.workflows` plugin (including `meta_<plugin>`), session `<output-dir>/<session>/meta_workflow` (or package) directory, `<path/to/file.py>[:ClassName]` module, or Python `module:ClassName` target |
+| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | Built-in workflow (`default`, `inference`, `meta_default`, or `meta_inference`; `meta-default` and `meta-inference` aliases are also accepted), installed `forersi.workflows` plugin (including `meta_<plugin>`), session `<output-dir>/<session>/meta_workflow` (or package) directory, `<path/to/file.py>[:ClassName]` module, or Python `module:ClassName` target |
 | `--task PATH` | None | Markdown task file resolved relative to the current working directory and sent automatically to the entry agent at startup |
 | `--reference SESSION [SESSION ...]` | None | One or more existing prior session names exposed read-only (`report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, `shared/`) so the new team can selectively adopt compatible `mature` frontier nodes and `knowledge_base/` entries as its starting point or inspect code and findings without mutating earlier sessions. Accepts space-separated names (`--reference s1 s2`) or repeated `--reference` flags |
 | `--harness {pi,codex,claude,agy}` | `pi` | Default native agent CLI runtime for the entry agent and roles without an explicit `harness` allocation (`antigravity` is also accepted as an alias) |
@@ -266,4 +266,4 @@ Reusable assets shared across branches and sessions live under `--cache-dir` (de
 
 ### User configuration and state
 
-Static user configuration lives in `~/.config/fore-rsi/` (`$XDG_CONFIG_HOME/fore-rsi` when set, or `%APPDATA%\fore-rsi` on Windows), including `config.toml` (terminal settings), `pricing.toml` (optional per-model USD rate overrides), and `ui-language`. Runtime user state for both Python and `fore-rsi-terminal` (`sessions.sqlite3`, `session-locks/`, and `sessions/<session>/` terminal sockets, snapshots, and logs) is unified under `~/.local/state/fore-rsi/` (`$XDG_STATE_HOME/fore-rsi` when set, or `%LOCALAPPDATA%\fore-rsi` on Windows).
+Static user configuration lives in `~/.config/forersi/` (`$XDG_CONFIG_HOME/forersi` when set, or `%APPDATA%\forersi` on Windows), including `config.toml` (terminal settings), `pricing.toml` (optional per-model USD rate overrides), and `ui-language`. Runtime user state for both Python and `forersi-terminal` (`sessions.sqlite3`, `session-locks/`, and `sessions/<session>/` terminal sockets, snapshots, and logs) is unified under `~/.local/state/forersi/` (`$XDG_STATE_HOME/forersi` when set, or `%LOCALAPPDATA%\forersi` on Windows).
