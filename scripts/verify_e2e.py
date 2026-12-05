@@ -7655,7 +7655,7 @@ async def verify_checker_pool_and_subagents() -> None:
             )
             from forersi.workflow_runtimes.base_agent import StepToolCalls
 
-            wf.checker_pool.direction_coalesce_window_seconds = 0.25
+            wf.checker_pool.direction_coalesce_window_seconds = 5.0
             sole_checker = wf.checker_pool.members[0]
             batch_prompts: list[str] = []
 
@@ -7730,13 +7730,14 @@ async def verify_checker_pool_and_subagents() -> None:
                 solo_elapsed = time.monotonic() - t_solo
                 if (
                     solo_verdict != (True, "Strong standalone hypothesis.")
-                    or solo_elapsed >= 0.2
+                    or solo_elapsed >= 4.0
                     or "concurrent direction proposals side by side" in batch_prompts[-1]
                 ):
                     raise AssertionError(
                         f"Expected 0s fast path for lone proposer, got elapsed={solo_elapsed:.3f}s, verdict={solo_verdict}"
                     )
 
+                wf.checker_pool.direction_coalesce_window_seconds = 0.25
                 wf.exploration_pool.update(id2, status="pending_confirmation")
                 id3 = wf.exploration_pool.add(
                     ExplorationItem(
