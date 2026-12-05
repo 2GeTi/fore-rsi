@@ -60,6 +60,7 @@ from .agents.coordinator import CoordinatorAgent
 from .agents.coordinator.tools import check_team_backends_ready
 from .agents.experimenter import ExperimenterAgent
 from .agents.explorer import ExplorerAgent
+from .agents.explorer.tools import NextAction
 from .agents.watchdog.agent import WatchdogAgent
 from .checkpoint import (
     DefaultWorkflowCheckpoint,
@@ -886,6 +887,36 @@ class DefaultWorkflow(BaseWorkflow):
         fidelity or measurement completeness invariants are unmet.
         """
         _ = (item, report)
+
+    def validate_conclusion_submission(
+        self,
+        item: ExplorationItem,
+        *,
+        action: NextAction,
+        analysis_summary: str,
+        adopted_conditions: Sequence[str],
+        publish: bool,
+        conclusion_markdown: str | None = None,
+    ) -> None:
+        """Validate an Explorer's conclusion, retry/advance request, or adoption before pool update.
+
+        Subclasses and Layer-2 evolved `workflow.py` packages may override this hook and raise
+        `ValueError` inside `submit_next_action` to enforce stage-promotion, retry-ceiling, or
+        publication/adoption invariants deterministically.
+        """
+        _ = (item, action, analysis_summary, adopted_conditions, publish, conclusion_markdown)
+
+    def effective_watchdog_interval_seconds(
+        self,
+        interval_seconds: int | None,
+        *,
+        time_budget: float | None = None,
+    ) -> float:
+        """Return effective Watchdog audit cadence in seconds (`<= time_budget / 3` when bounded)."""
+        base_interval = float(interval_seconds if interval_seconds is not None else 3600)
+        if time_budget is not None:
+            return min(base_interval, max(300.0, time_budget / 3.0))
+        return base_interval
 
     def can_fast_track_screen(
         self,

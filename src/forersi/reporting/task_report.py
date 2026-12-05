@@ -650,7 +650,7 @@ def format_meta_workflow_report(session_directory: Path) -> dict[str, object] | 
     if manifest is None:
         return None
     patch_count = len(manifest.base_patches)
-    if manifest.revision <= 0 and patch_count == 0:
+    if manifest.revision <= 0 and patch_count == 0 and not manifest.seeded_from:
         return None
     readme_rel = f"{META_WORKFLOW_DIR_NAME}/{manifest.workflow_slug}/README.md"
     changelog_rel = f"{META_WORKFLOW_DIR_NAME}/{CHANGELOG_FILENAME}"

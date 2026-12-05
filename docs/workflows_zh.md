@@ -104,7 +104,7 @@ forersi --session sglang-throughput \
 
 ## 内置 Meta 工作流（二层工作流演进）
 
-`MetaDefaultWorkflow`（`workflow_name = "meta_default"`）与 `MetaInferenceWorkflow`（`workflow_name = "meta_inference"`，以及通过 `build_meta_workflow_class` 动态包装任意 `DefaultWorkflow` 子类的 `meta_<plugin>`）在 `DefaultWorkflow` 与 `InferenceWorkflow` 之上实现了二层在线工作流共演化：
+`MetaDefaultWorkflow`（`workflow_name = "meta_default"`）与 `MetaInferenceWorkflow`（`workflow_name = "meta_inference"`，以及通过 `build_meta_workflow_class` 动态包装的 `meta_<plugin>` 与 `meta:<target>`）在 `DefaultWorkflow` 与 `InferenceWorkflow` 之上实现了二层在线工作流共演化：
 
 ```bash
 forersi --session sglang-meta \
@@ -114,9 +114,13 @@ forersi --session sglang-meta \
   --task tasks/inference-optimization/sglang-throughput_zh.md
 ```
 
-- 高样本效率在线共演化（`MetaEvolutionSubflow`）：针对第一层实验高耗时特点，`meta` 工作组内的 `MetaArchitect` 与 `MetaChecker` 将工作流改版严格控制在最多 3 次信息驱动演进以内（通用 `meta_default` 或附带 `--reference` 的会话并发生成初始版 `v1`——若参考会话已含结项轨迹则直接进入全并发观察阶段——而自带领域提示词与知识库的专用工作流如 `meta_inference` 在无历史参考时以 `explorer_quota_cap = 2` 先行采集首波探针轨迹并跳过零证据冷启动改版 -> 首波探测后基于真实轨迹完成主改版 -> 后续至多继续 `co_evolve` 精调或提前判定 `converged=True`），实时持久化 `active_stage` 阶段状态并在轮次间隙将 `meta` 工作组静默挂起。
-- 结构化轨迹取证（`build_trajectory_digest` 与 `inspect_session_trajectories`）：`MetaArchitect` 与 `MetaChecker` 先读取精简头条指标与按需落盘的 `<session>/meta_workflow/latest_digest.json`——角色/成员 Token 与美元开销、剩余预算状态、`compute_occupancy_ratio` 算力占用比、`multi_stage_screened_items` 快筛比例、高消耗或高频重试节点（`high_cost_or_retry_items`）、Checker 驳回原因、退役/失败节点、`runtime/workflow.log` 工具拒单、步骤重试与演进钩子异常，以及预加载至 `v1` 初始化提示中的 `--reference` 历史轨迹摘要——再按需通过 `mode="transcript"` 检索特定成员或子代理对话片段。
-- 代码空间严格隔离与统一工作流扩展（`MetaWorkflowStore`）：演进生成的 `workflow.py`（支持声明 `explorer_quota_cap`、重写 `extra_prompt_context` / `evolved_prompt_context` 及完整支持 `super()` 继承的在线 Python 策略钩子 `validate_direction_submission`、`validate_exploration_submission`、`validate_experiment_report`、`can_fast_track_screen`）、`prompts/` 模板覆盖层、`knowledge_base/` 与只读 `revisions/v1..v3/` 快照须经 `MetaChecker` 显式审批与签名/角色模板路径整包校验（`validate_package`），从已提交快照热挂载并具备故障隔离回退机制，使并发上限与确定性准入校验既在 `meta_*` 会话内实时生效，也在结束后通过 `--workflow <session>/meta_workflow` 独立运行时完全一致，且可在 `Work progress -> 工作流演进` 标签页实时查阅；已安装的 ForeRSI `base` 源码全程保持只读不改，针对 `base` 运行时的改进建议通过 `propose_base_patch` 输出为 `<session>/meta_workflow/base_patches/` 下的标准 unified diff 补丁供人类审阅采纳。
+- 正交职责边界与高样本效率共演化（`MetaEvolutionSubflow`）：内层 `Watchdog` 负责监督当前工作流契约下的运行质量（向队友投递纠偏提醒、排入探索方向与沉淀会话经验库），而外层 `meta` 工作组内的 `MetaArchitect` 与 `MetaChecker` 将内层工作流自身作为优化对象，将工作流改版严格控制在最多 3 次信息驱动演进以内（未继承历史演进包的 `meta_default` 或仅挂载一层 `--reference` 的会话并发生成初始版 `v1`——若参考会话已含结项轨迹则直接进入全并发观察阶段——而自带领域基线的 `meta_inference` 及已继承历史 `meta_workflow` 的会话跳过零证据冷启动改版，待新轨迹沉淀后完成探测跃迁与后续 `co_evolve` 精调或提前判定 `converged=True`），实时持久化 `active_stage` 并在轮次间隙将 `meta` 工作组静默挂起。
+- 结构化轨迹取证（`build_trajectory_digest` 与 `inspect_session_trajectories`）：`MetaArchitect` 与 `MetaChecker` 先读取精简头条指标与 `<session>/meta_workflow/latest_digest.json`——角色/成员 Token 与美元开销、剩余预算状态、`compute_occupancy_ratio` 算力占用比、`multi_stage_screened_items` 快筛比例、高消耗或高频重试节点（`high_cost_or_retry_items`）、Checker 驳回原因、退役/失败节点、`runtime/workflow.log` 工具拒单、步骤重试与演进钩子异常，以及 `--reference` 历史轨迹摘要——再按需通过 `mode="transcript"` 检索特定成员或子代理对话片段。
+- 工作架构、机制、Harness 热挂载与跨会话谱系继承（`MetaWorkflowStore`）：演进生成的 `workflow.py`（及同目录辅助 `.py` 模块）、`prompts/` 覆盖模板与 `knowledge_base/` 条目（含配套脚本目录）须经 `MetaChecker` 显式审批并通过签名、后端凭据/计价与模板路径校验，从只读快照 `revisions/v0..v3/` 实时热挂载至运行中的内层团队并具备故障隔离回退机制，覆盖三大维度：
+  - 工作架构：`effective_team_roles`（跨 `Explorer`、`Checker`、`Experimenter`、`Watchdog` 动态调整角色配额、异构评审/派发组合与 `quota=0` 递补槽位，在轮次边界平滑轮转而不中断在跑实验）与 `explorer_quota_cap`。
+  - 工作机制：覆盖全阶段并支持 `super()` 继承的确定性准入策略钩子（`validate_direction_submission`、`validate_exploration_submission`、`validate_experiment_report`、`validate_conclusion_submission`、`can_fast_track_screen`）、自定义工作流级角色 MCP 工具（`extra_role_tools`）、Watchdog 巡查周期（`effective_watchdog_interval_seconds`）、`evolved_prompt_context` / `extra_prompt_context`、`.j2` 模板覆盖层与 `knowledge_base/`。
+  - Harness 与轮次控制：按角色槽位配置原生 CLI 后端（`pi`、`codex`、`claude`、`agy`）、`model`、`effort`、`max_subagents` 子代理并发上限，以及轮次边界上下文轮转阈值（`role_conversation_reset_tokens`）。
+  演进后的工作流包既可通过 `--workflow <session>/meta_workflow` 作为标准一层工作流独立运行，也可通过 `--workflow meta:<session>/meta_workflow`（自包含拷贝至新会话 `revisions/v0/`）在新任务上继续二层演进，并在 `meta_*` 会话传入 `--reference <历史meta会话>` 时于启动瞬间自动继承挂载；已安装的 ForeRSI `base` 源码全程只读不改，针对底座运行时的改进建议通过 `propose_base_patch` 写入 `<session>/meta_workflow/base_patches/` 供人类审阅。
 
 ## 构建自定义工作流
 
@@ -276,5 +280,5 @@ forersi --session review-1 --workflow code-review
 
 自定义工作流可以按需复用内置的数据存储、报告生成与默认工作流实现：
 
-- 扩展 `DefaultWorkflow`：从 `forersi` 导入并继承 `DefaultWorkflow`，即可保留完整的五角色 RSI 闭环，同时替换 `agent_roles`、通过 `prompts_dirs`（支持 `{% extends "default/<role>/<step>.j2" %}` 仅重写领域差异 `{% block %}`）、`knowledge_base_dirs`、`extra_prompt_context()` 叠加领域提示词与内置知识基线（如 `InferenceWorkflow`）、重写确定性准入与快筛策略钩子（`validate_direction_submission`、`validate_exploration_submission`、`validate_experiment_report`、`can_fast_track_screen`），或重写 `run_workflow` 与 `close_workflow` 钩子。
+- 扩展 `DefaultWorkflow`：从 `forersi` 导入并继承 `DefaultWorkflow`，即可保留完整的五角色 RSI 闭环，同时替换 `agent_roles`、重写 `effective_team_roles`、`extra_role_tools`、`role_conversation_reset_tokens`、`effective_watchdog_interval_seconds`、通过 `prompts_dirs`（支持 `{% extends "default/<role>/<step>.j2" %}` 仅重写领域差异 `{% block %}`）、`knowledge_base_dirs`、`extra_prompt_context()` 叠加领域提示词与内置知识基线（如 `InferenceWorkflow`）、重写确定性准入与快筛策略钩子（`validate_direction_submission`、`validate_exploration_submission`、`validate_experiment_report`、`validate_conclusion_submission`、`can_fast_track_screen`），或重写 `run_workflow` 与 `close_workflow` 钩子。
 - 在自定义 `BaseWorkflow` 中接入 `Work progress` 与 `report.md`：可从 `forersi.workflow_runtimes` 导入 `ExplorationPool`、`ExplorationItem`、`Task`、`ExperimentReport`、`WatchdogReports`、`KnowledgeBase`、`query_explorations` 与 `record_knowledge_entry`，并从 `forersi.reporting.task_report` 导入 `write_task_report`。由于内置 `Work progress` 界面直接读取 `self.session_directory` 下的 `explorations/lineage.sqlite3`、`runtime/task/stop.json`、`watchdog/published.json` 与 `knowledge_base/`，任何向 `ExplorationPool`、`WatchdogReports` 或 `KnowledgeBase` 写入记录的自定义工作流，在重新执行 `forersi --session <name>` 时都能直接使用交互式谱系图、指标对比、巡查报告与内联知识库浏览视图。

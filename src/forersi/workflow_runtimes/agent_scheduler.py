@@ -417,6 +417,8 @@ class AgentScheduler:
                     if member.agent_runtime.agent_config.max_subagents != new_cap:
                         member.agent_runtime.agent_config.max_subagents = new_cap
                         member.agent_runtime.refresh_agent_config()
+                        async with member.subagent_condition:
+                            member.subagent_condition.notify_all()
             if self.quotas != updated or self.exhausted_models != prior_exhausted or subagents_changed:
                 self.quota_changed.set()
                 self.quota_changed = asyncio.Event()

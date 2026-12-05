@@ -3609,12 +3609,22 @@ async def run_meta_workflow_checks(
     if (meta_sess / "meta_workflow").exists():
         raise AssertionError("`MetaDefaultWorkflow` must not create disk files on read-only construction.")
 
+    from pydantic import ValidationError
+
     sample_sub = WorkflowEvolutionSubmission(
         summary="Add fast screening gate before full benchmark runs.",
-        changed_files=["workflow.py", "prompts/explorer/system.j2"],
-        nudges={"workgroup-1/explorer-1": "Screen on 1-GPU slice first."},
-        suggested_directions=["Fuse norm + projection"],
+        changed_files=["workflow.py", "mechanisms.py", "prompts/explorer/system.j2"],
     )
+    for forbidden_kw in (
+        {"nudges": {"workgroup-1/explorer-1": "nudge"}},
+        {"suggested_directions": ["dir"]},
+    ):
+        try:
+            WorkflowEvolutionSubmission(summary="Removed Watchdog-only fields", **forbidden_kw)
+        except ValidationError:
+            pass
+        else:
+            raise AssertionError(f"Expected `WorkflowEvolutionSubmission` to reject {forbidden_kw!r}.")
     for mwf in (meta_wf, meta_inf):
         meta_renders = (
             mwf.render_meta_prompt("architect/system.j2"),
@@ -3755,10 +3765,45 @@ async def run_meta_workflow_checks(
     finally:
         unknown_tpl.unlink(missing_ok=True)
 
+    (pkg_dir / "mechanisms.py").write_text(
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        "# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project\n\n"
+        "from forersi import register_agent_tool\n\n"
+        "MECHANISM_TAG = 'SNAPSHOT_ISOLATED_OK'\n\n"
+        "def check_preflight_marker(spec: str) -> bool:\n"
+        "    return 'PREFLIGHT_OK' in spec\n\n"
+        "async def verify_preflight_budget(batch_size: int, *, tag: str) -> dict[str, object]:\n"
+        '    """Verify candidate batch size fits single-device screening budget."""\n'
+        "    return {'allowed': batch_size <= 64, 'tag': tag}\n\n"
+        "def build_explorer_tools(tag: str) -> tuple[object, ...]:\n"
+        "    return (register_agent_tool(verify_preflight_budget, tag=tag),)\n",
+        encoding="utf-8",
+    )
     evolved_hooks_src = (
         "\n    explorer_quota_cap = 3\n\n"
+        "    def effective_team_roles(self, roles):\n"
+        "        updated = super().effective_team_roles(roles)\n"
+        "        from forersi import AgentAllocation\n"
+        "        if updated.get('Explorer'):\n"
+        "            updated['Explorer'] = [\n"
+        "                a.model_copy(update={'max_subagents': 2}) for a in updated['Explorer']\n"
+        "            ]\n"
+        "        return updated\n\n"
+        "    def extra_role_tools(self, agent):\n"
+        "        from evolved_default.mechanisms import MECHANISM_TAG\n"
+        "        from .mechanisms import build_explorer_tools\n"
+        "        if agent.role_name == 'Explorer':\n"
+        "            return build_explorer_tools(MECHANISM_TAG)\n"
+        "        return ()\n\n"
+        "    def role_conversation_reset_tokens(self, role_name: str, *, continuous: bool = False) -> int | None:\n"
+        "        if role_name == 'Explorer':\n"
+        "            return 96_000 if continuous else 48_000\n"
+        "        return None\n\n"
+        "    def effective_watchdog_interval_seconds(self, interval_seconds: int | None, *, time_budget: float | None = None) -> float:\n"
+        "        return 900.0\n\n"
         "    def has_preflight_marker(self, spec: str) -> bool:\n"
-        "        return 'PREFLIGHT_OK' in spec\n\n"
+        "        from .mechanisms import check_preflight_marker\n"
+        "        return check_preflight_marker(spec)\n\n"
         "    def validate_direction_submission(self, submission, record_markdown: str) -> None:\n"
         "        super().validate_direction_submission(submission, record_markdown)\n"
         "        if 'FORBIDDEN_KNOB' in submission.description:\n"
@@ -3779,6 +3824,26 @@ async def run_meta_workflow_checks(
         "        )\n"
         "        if experiment_spec and not self.has_preflight_marker(experiment_spec):\n"
         "            raise ValueError('experiment_spec must include PREFLIGHT_OK check.')\n\n"
+        "    def validate_conclusion_submission(\n"
+        "        self,\n"
+        "        item,\n"
+        "        *,\n"
+        "        action,\n"
+        "        analysis_summary: str,\n"
+        "        adopted_conditions,\n"
+        "        publish: bool,\n"
+        "        conclusion_markdown: str | None = None,\n"
+        "    ) -> None:\n"
+        "        super().validate_conclusion_submission(\n"
+        "            item,\n"
+        "            action=action,\n"
+        "            analysis_summary=analysis_summary,\n"
+        "            adopted_conditions=adopted_conditions,\n"
+        "            publish=publish,\n"
+        "            conclusion_markdown=conclusion_markdown,\n"
+        "        )\n"
+        "        if action == 'retry_experiment' and 'STOP_RETRY' in analysis_summary:\n"
+        "            raise ValueError('Evolved policy blocked runaway retry_experiment.')\n\n"
         "    def can_fast_track_screen(\n"
         "        self,\n"
         "        item,\n"
@@ -3911,13 +3976,92 @@ async def run_meta_workflow_checks(
     if not (meta_wf.meta_store.directory / patch_rec.patch_file).is_file():
         raise AssertionError("Expected `.patch` file under `meta_workflow/base_patches/`.")
 
-    # Hot-mount onto live `meta_wf` (`apply_evolved_revision`), verify immutable snapshot isolation + rollback,
-    # verify specialized `meta_inference` cold-bootstrap skip, and load standalone via `<file.py>:ClassName`.
-    await meta_wf.apply_evolved_revision(manifest, sample_sub)
-    if list(meta_wf.exploration.requested_directions) != ["Fuse norm + projection"]:
-        raise AssertionError(
-            f"Expected `apply_evolved_revision` to enqueue `suggested_directions`, got {list(meta_wf.exploration.requested_directions)}"
+    # Hot-mount onto live `meta_wf` (`apply_evolved_revision`), verify live architecture/mechanism/harness
+    # sync (`effective_team_roles`, `max_subagents`, `extra_role_tools`, `mechanisms.py` snapshot isolation),
+    # and load standalone via `<file.py>:ClassName`.
+    from forersi.rsi_workflows.default.agents.explorer import ExplorerAgent
+    from forersi.workflow_runtimes.task import TaskSubmission as MetaTaskSubmission
+
+    meta_wf.task.publish_task(
+        MetaTaskSubmission.model_validate(
+            {
+                "goal": "Optimize throughput",
+                "constraints": {
+                    "common_constraints": {},
+                    "resources": {"deployment_resources": {}, "experiment_resources": {}},
+                    "stop_conditions": [],
+                },
+                "agent_team": {
+                    "roles": {
+                        "Explorer": [
+                            {"harness": "pi", "model": "gpt-5.4", "effort": "high", "quota": 4}
+                        ],
+                        "Checker": [
+                            {"harness": "pi", "model": "gpt-5.4", "effort": "high", "quota": 2}
+                        ],
+                    },
+                    "team_comments": [],
+                },
+                "environment_variables": {},
+                "task_comments": [],
+            }
         )
+    )
+    live_wg = Workgroup("workgroup-1")
+    live_explorer = ExplorerAgent(
+        "explorer-1",
+        live_wg,
+        AgentConfig(harness="pi", model="gpt-5.4", effort="high"),
+        workflow=meta_wf,
+    )
+    live_wg.agents[live_explorer.agent_name] = live_explorer
+    meta_wf.agent_scheduler.active_agents[live_explorer] = (
+        ExplorerAgent,
+        ("pi", "gpt-5.4", "high"),
+    )
+    try:
+        await meta_wf.apply_evolved_revision(manifest, sample_sub)
+        if live_explorer.effective_max_subagents() != 2:
+            raise AssertionError(
+                f"Expected hot-mounted `effective_team_roles` to update live Explorer `max_subagents=2`, "
+                f"got {live_explorer.effective_max_subagents()}"
+            )
+        if not live_explorer.pending_tool_refresh or "verify_preflight_budget" not in live_explorer.extra_tool_names:
+            raise AssertionError(
+                "Expected hot-mounted `extra_role_tools` to install `verify_preflight_budget` and arm `pending_tool_refresh`."
+            )
+        tool_res = await live_explorer.agent_runtime.tool_mcp.call_tool(
+            "verify_preflight_budget", {"batch_size": 32}
+        )
+        if tool_res.structured_content != {"allowed": True, "tag": "SNAPSHOT_ISOLATED_OK"}:
+            raise AssertionError(
+                f"Unexpected hot-mounted MCP tool output: {tool_res.structured_content!r}"
+            )
+
+        # Verify unapproved edits in `<slug>/mechanisms.py` during candidate validation never leak into live `v3`.
+        (pkg_dir / "mechanisms.py").write_text(
+            (pkg_dir / "mechanisms.py")
+            .read_text(encoding="utf-8")
+            .replace("SNAPSHOT_ISOLATED_OK", "LEAKED_WORKING_TREE"),
+            encoding="utf-8",
+        )
+        meta_wf.validate_candidate_package()
+        re_tools = meta_wf.extra_role_tools(live_explorer)
+        if not re_tools:
+            raise AssertionError("Expected live `extra_role_tools` to remain mounted.")
+        live_explorer.sync_extra_role_tools(re_tools)
+        post_val_res = await live_explorer.agent_runtime.tool_mcp.call_tool(
+            "verify_preflight_budget", {"batch_size": 32}
+        )
+        if post_val_res.structured_content != {"allowed": True, "tag": "SNAPSHOT_ISOLATED_OK"}:
+            raise AssertionError(
+                f"Candidate validation leaked working-tree submodule into live snapshot: {post_val_res.structured_content!r}"
+            )
+    finally:
+        meta_wf.agent_scheduler.active_agents.pop(live_explorer, None)
+        live_wg.agents.clear()
+        meta_wf.meta_store.restore_working_package(manifest)
+
     # Unapproved working-tree edits inside `<slug>/prompts/` must NOT leak onto live Layer-1 renders,
     # and `restore_working_package()` must roll `<slug>/` back to `revisions/v3/` cleanly.
     bad_tpl.write_text("{% if broken_unapproved_working_edit %}", encoding="utf-8")
@@ -4051,6 +4195,27 @@ async def run_meta_workflow_checks(
         )
         if wf_under_test.can_fast_track_screen(dummy_item, evaluation_mode="screen") is not False:
             raise AssertionError("Expected `super().can_fast_track_screen` workspace/spec guards to run.")
+        if (
+            wf_under_test.role_conversation_reset_tokens("Explorer", continuous=False) != 48_000
+            or wf_under_test.role_conversation_reset_tokens("Explorer", continuous=True) != 96_000
+            or wf_under_test.effective_watchdog_interval_seconds(3600) != 900.0
+        ):
+            raise AssertionError(
+                f"Expected evolved reset-token and Watchdog cadence hooks on {wf_under_test}."
+            )
+        try:
+            wf_under_test.validate_conclusion_submission(
+                dummy_item,
+                action="retry_experiment",
+                analysis_summary="STOP_RETRY after 3 failed kernels",
+                adopted_conditions=(),
+                publish=False,
+            )
+        except ValueError as error:
+            if "runaway retry_experiment" not in str(error):
+                raise AssertionError(f"Unexpected conclusion hook error: {error}") from error
+        else:
+            raise AssertionError(f"Expected `validate_conclusion_submission` to fire on {wf_under_test}.")
 
     # Verify trajectory digest log-friction parsing, report.md links, and `resume --workflow` override.
     meta_wf.exploration_pool.add(
@@ -4451,6 +4616,90 @@ async def run_meta_workflow_checks(
         raise AssertionError(
             f"Expected `--reference` `v1` bootstrap to transition directly to `observing`, got: {ref_v1}"
         )
+
+    # Verify cross-session workflow lineage closure:
+    # 1) `--workflow meta_default --reference <meta_sess>` inherits `v3` into `revisions/v0/`,
+    #    hot-mounts immediately at `t=0`, skips cold bootstrap, and preserves 3 new revisions;
+    # 2) `create_workflow_runner` with `--workflow meta:<dir>` copies the evolved package
+    #    self-contained so deleting the source directory leaves the new session intact;
+    # 3) `validate_candidate_runtime_policies` rejects zero-quota `Explorer` overrides.
+    from forersi.config import Config as FullCliConfig
+    from forersi.rsi_workflows import (
+        canonicalize_workflow_spec,
+        create_workflow_runner,
+    )
+
+    lineage_ref_wf = forersi.MetaDefaultWorkflow(
+        WorkflowConfig(
+            workflow_name="meta_default",
+            references=(f"meta-ref={meta_sess}",),
+        ),
+        scratch / "meta-lineage-from-ref",
+        cache_directory=scratch / "cache",
+    )
+    lineage_ref_wf.bind_reference_sessions((ReferenceSession("meta-ref", meta_sess),))
+    lineage_ref_wf.exploration = ExplorationSubflow(lineage_ref_wf, "")
+    for coro in lineage_ref_wf.extra_subflow_workers("", rev1):
+        coro.close()
+    seeded_ref_manifest = lineage_ref_wf.meta_store.read_manifest()
+    if (
+        seeded_ref_manifest is None
+        or seeded_ref_manifest.seeded_from != "meta-ref (v3)"
+        or seeded_ref_manifest.revision != 0
+        or lineage_ref_wf.evolved_workflow_cls is None
+        or lineage_ref_wf.effective_watchdog_interval_seconds(3600) != 900.0
+        or not (lineage_ref_wf.meta_store.revision_snapshot_directory(0) / "mechanisms.py").is_file()
+    ):
+        raise AssertionError(
+            f"Expected `--reference` meta session to seed & mount `revisions/v0/` at t=0: {seeded_ref_manifest}"
+        )
+    (lineage_ref_wf.meta_store.package_directory(seeded_ref_manifest) / "workflow.py").write_text(
+        "# corrupted working copy\n", encoding="utf-8"
+    )
+    lineage_ref_wf.meta_store.restore_working_package(seeded_ref_manifest)
+    lineage_ref_wf.validate_candidate_package()
+
+    disposable_src_meta = scratch / "disposable-src-meta" / "meta_workflow"
+    shutil.copytree(meta_wf.meta_store.directory, disposable_src_meta)
+    meta_dir_spec = f"meta:{disposable_src_meta}"
+    if canonicalize_workflow_spec("meta:inference") != "meta_inference":
+        raise AssertionError("Expected `meta:inference` alias to canonicalize to `meta_inference`.")
+    seeded_cli_cfg = FullCliConfig(
+        session="seeded-via-meta-colon",
+        output_dir=scratch,
+        cache_dir=scratch / "cache",
+        workflow=WorkflowConfig(workflow_name=meta_dir_spec),
+    )
+    seeded_runner = create_workflow_runner(seeded_cli_cfg)
+    shutil.rmtree(disposable_src_meta.parent)
+    seeded_colon_wf = seeded_runner.workflow
+    if (
+        seeded_runner.workflow_spec != "meta_default"
+        or seeded_colon_wf.effective_watchdog_interval_seconds(3600) != 900.0
+        or resolve_workflow_path_spec(str(seeded_colon_wf.meta_store.directory)) is None
+    ):
+        raise AssertionError(
+            f"`--workflow meta:<dir>` did not materialize a self-contained seeded session: {seeded_runner.workflow_spec}"
+        )
+
+    bad_role_pkg = lineage_ref_wf.meta_store.package_directory(seeded_ref_manifest)
+    good_wf_text = (bad_role_pkg / "workflow.py").read_text(encoding="utf-8")
+    (bad_role_pkg / "workflow.py").write_text(
+        good_wf_text
+        + "\n    def effective_team_roles(self, roles):\n        return {'Explorer': []}\n",
+        encoding="utf-8",
+    )
+    lineage_ref_wf.task.publish_task(meta_wf.task.current_task.task_submission)
+    try:
+        bad_cls = lineage_ref_wf.validate_candidate_package()
+        await lineage_ref_wf.validate_candidate_runtime_policies(bad_cls)
+    except ValueError as error:
+        if "nonzero quota" not in str(error):
+            raise AssertionError(f"Unexpected zero-quota validation message: {error}") from error
+    else:
+        raise AssertionError("Expected `validate_candidate_runtime_policies` to reject zero-quota Explorer.")
+    finally:
+        lineage_ref_wf.meta_store.restore_working_package(seeded_ref_manifest)
 
     save_checkpoint(
         meta_sess,

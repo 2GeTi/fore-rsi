@@ -901,7 +901,8 @@ class ExperimentSubflow:
                     if rid in self.entries
                 ):
                     await member.reset_conversation_if_bloated(
-                        max_prompt_tokens=CONTINUOUS_PIPELINE_RESET_TOKENS
+                        max_prompt_tokens=CONTINUOUS_PIPELINE_RESET_TOKENS,
+                        continuous=True,
                     )
             failure_reason = await member.run_experiments(assignments)
             self.consecutive_team_failures = 0

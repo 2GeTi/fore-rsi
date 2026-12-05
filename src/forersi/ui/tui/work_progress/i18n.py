@@ -269,6 +269,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Converged (v{revision})": "已收敛 (v{revision})",
     "Inspect workflow →": "查看工作流演进 →",
     "Base workflow": "底座工作流",
+    "Seeded from": "继承自",
     "Session artifact": "会话产物目录",
     "Reuse standalone": "独立复用命令",
     "Revisions ({count}/{limit})": "演进版本 ({count}/{limit})",
@@ -279,8 +280,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
         "正在采集首波探测轨迹，完成后演进 v1 工作流…"
     ),
     "at {count} nodes": "节点数 {count}",
-    "{count} nudges": "{count} 条在线提醒",
-    "{count} directions": "{count} 个建议方向",
     "cap {cap}": "并发上限 {cap}",
     "Package files ({count})": "工作流包文件 ({count})",
     "Base patches ({count})": "底座补丁建议 ({count})",

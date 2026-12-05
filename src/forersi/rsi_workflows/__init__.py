@@ -51,13 +51,20 @@ def create_workflow_runner(
     """Resolve `config.workflow.workflow_name` and build the session's `WorkflowRunner`.
 
     Called by the detached session host (`sessions/host.py`) to run or resume the selected
-    workflow inside `<output_dir>/<session>/`.
+    workflow inside `<output_dir>/<session>/`. When `meta:<meta_workflow_dir>` seeds a new
+    session from an existing evolved workflow package, copies that package into the new session's
+    `revisions/v0/` snapshot and records the self-contained `meta_<base>` spec in `workflow.json`.
     """
+    from forersi.rsi_workflows.meta.workflow import MetaWorkflowMixin
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     canonical = canonicalize_workflow_spec(config.workflow.workflow_name)
+    seed_target = resolve_meta_seed_package(canonical) if not resume else None
+    if seed_target is not None:
+        base_meta_spec, seed_pkg_dir, seeded_from = seed_target
+        canonical = canonicalize_workflow_spec(base_meta_spec)
     config.workflow.workflow_name = canonical
-    return WorkflowRunner(
+    runner = WorkflowRunner(
         workflow_class=load_workflow_class(canonical),
         workflow_config=config.workflow,
         session_name=config.session,
@@ -67,11 +74,30 @@ def create_workflow_runner(
         standby=standby,
         workflow_spec=canonical,
     )
+    if seed_target is not None and isinstance(runner.workflow, MetaWorkflowMixin):
+        _, seed_pkg_dir, seeded_from = seed_target
+        seeded_manifest = runner.workflow.meta_store.seed_from_package(
+            seed_pkg_dir, seeded_from=seeded_from
+        )
+        runner.workflow.mount_evolved_package(seeded_manifest)
+    return runner
 
 
 def canonicalize_workflow_spec(workflow_spec: str) -> str:
-    """Normalize `meta-<name>` aliases and resolve workflow directory or `.py` file paths."""
+    """Normalize `meta:<spec>` / `meta-<name>` aliases and resolve workflow directory or `.py` paths."""
     spec = workflow_spec.strip()
+    if spec.startswith("meta:"):
+        inner = spec[5:].strip()
+        if not inner:
+            raise ValueError(
+                "Workflow 'meta:' prefix requires a target workflow name, directory, or module:ClassName."
+            )
+        canonical_inner = canonicalize_workflow_spec(inner)
+        if canonical_inner in BUILTIN_WORKFLOWS and not canonical_inner.startswith("meta_"):
+            return f"meta_{canonical_inner}"
+        if canonical_inner.startswith(("meta_", "meta:")):
+            return canonical_inner
+        return f"meta:{canonical_inner}"
     module_or_path, sep, class_name = spec.rpartition(":")
     has_class_suffix = bool(
         sep
@@ -150,8 +176,42 @@ def load_workflow_class(workflow_spec: str) -> type[BaseWorkflow]:
 
     spec = canonicalize_workflow_spec(workflow_spec)
     target: object
-    # Stage 1: Resolve `<file.py>:ClassName`, `module:ClassName`, built-in alias, `meta_<base>`, or plugin.
-    if ":" in spec:
+    # Stage 1: Resolve `meta:<spec>`, `<file.py>:ClassName`, `module:ClassName`, built-in, `meta_<base>`, or plugin.
+    if spec.startswith("meta:"):
+        from forersi.rsi_workflows.default.workflow import DefaultWorkflow
+        from forersi.rsi_workflows.meta.workflow import build_meta_workflow_class
+
+        seed_target = resolve_meta_seed_package(spec)
+        if seed_target is not None:
+            base_meta_spec, seed_pkg_dir, _ = seed_target
+            meta_cls = load_workflow_class(base_meta_spec)
+            base_cls = getattr(meta_cls, "base_workflow_cls", DefaultWorkflow)
+            _, _, seed_class_name = spec[5:].rpartition(":")
+            from forersi.workflow_runtimes.meta_workflow_store import (
+                load_workflow_class_from_file,
+            )
+
+            seed_cls = load_workflow_class_from_file(
+                seed_pkg_dir / "workflow.py", seed_class_name
+            )
+            if not issubclass(seed_cls, base_cls):
+                raise ValueError(
+                    f"Evolved workflow {seed_pkg_dir / 'workflow.py'} must subclass {base_cls.__name__}."
+                )
+            target = meta_cls
+        else:
+            base_cls = load_workflow_class(spec[5:])
+            if not issubclass(base_cls, DefaultWorkflow):
+                raise ValueError(
+                    f"Meta-workflow {workflow_spec!r} requires a DefaultWorkflow-compatible base class."
+                )
+            if base_cls.__module__.startswith("forersi_dynamic_"):
+                raise ValueError(
+                    f"Meta-workflow {workflow_spec!r} requires an importable Python package/module "
+                    "(`meta:package.module:ClassName`) or a `meta_workflow` directory."
+                )
+            target = build_meta_workflow_class(base_cls)
+    elif ":" in spec:
         module_or_path, _, class_name = spec.rpartition(":")
         if module_or_path.endswith(".py"):
             from forersi.workflow_runtimes.meta_workflow_store import (
@@ -212,3 +272,33 @@ def ensure_project_import_paths() -> None:
         entry = str(directory)
         if entry not in sys.path:
             sys.path.insert(0, entry)
+
+
+def resolve_meta_seed_package(canonical_spec: str) -> tuple[str, Path, str] | None:
+    """Resolve `meta:<path/to/workflow.py:ClassName>` inside a `meta_workflow` store to `(base_meta_spec, pkg_dir, label)`."""
+    if not canonical_spec.startswith("meta:"):
+        return None
+    inner = canonical_spec[5:]
+    module_or_path, sep, _ = inner.rpartition(":")
+    if not sep or not module_or_path.endswith(".py"):
+        return None
+    wf_file = Path(module_or_path).expanduser().resolve()
+    from forersi.workflow_runtimes.meta_workflow_store import read_enclosing_manifest
+
+    manifest = read_enclosing_manifest(wf_file.parent)
+    if manifest is None:
+        return None
+    base_name = manifest.base_workflow_name
+    plugins = {item.name for item in entry_points(group=WORKFLOW_ENTRY_POINT_GROUP)}
+    if base_name in BUILTIN_WORKFLOWS or base_name in plugins:
+        base_meta_spec = f"meta_{base_name}"
+    else:
+        base_meta_spec = f"meta:{manifest.base_import_module}:{manifest.base_class_name}"
+    meta_root = (
+        wf_file.parent.parent.parent
+        if wf_file.parent.parent.name == "revisions"
+        else wf_file.parent.parent
+    )
+    sess_name = meta_root.parent.name or meta_root.name
+    rev_tag = f"v{manifest.revision}" if manifest.revision >= 1 else "v0"
+    return (base_meta_spec, wf_file.parent, f"{sess_name} ({rev_tag})")

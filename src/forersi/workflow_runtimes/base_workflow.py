@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 
 from loguru import logger
 
-from forersi.agent_runtimes.tool_mcp import ToolMcpHost
+from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.agent_runtimes.usage import (
     MemberUsage,
     SessionUsageSummary,
@@ -211,6 +211,21 @@ class BaseWorkflow(ABC):
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
         """Bind read-only prior sessions supplied via `--reference` onto this workflow."""
         self.reference_sessions = tuple(reference_sessions)
+
+    def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
+        """Return additional workflow-bound MCP tools registered on `agent` alongside its core tools."""
+        _ = agent
+        return ()
+
+    def role_conversation_reset_tokens(
+        self,
+        role_name: str,
+        *,
+        continuous: bool = False,
+    ) -> int | None:
+        """Return custom prompt-token rotation threshold for `role_name`, or `None` for runtime defaults."""
+        _ = (role_name, continuous)
+        return None
 
     @classmethod
     def validate_saved_session(cls, session_directory: Path) -> None:

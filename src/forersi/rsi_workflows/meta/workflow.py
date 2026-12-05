@@ -3,15 +3,20 @@
 
 """Layer-2 `meta_*` workflows (`meta_default`, `meta_inference`, and `build_meta_workflow_class`).
 
-`MetaWorkflowMixin` wraps any `DefaultWorkflow` subclass so `--workflow meta_<base> --task task.md`
-evolves an isolated Layer-1 workflow package inside `<session>/meta_workflow/<slug>/` (`<= 3`
-revisions) and hot-mounts its `.j2` prompts, `knowledge_base/`, and `evolved_prompt_context()`
-live onto the running Layer-1 team without restarting the session or mutating ForeRSI's `base`.
+`MetaWorkflowMixin` wraps any `DefaultWorkflow` subclass so `--workflow meta_<base>` (or
+`meta:<target>`) evolves an isolated Layer-1 workflow package inside `<session>/meta_workflow/`
+(`<= 3` revisions) and hot-mounts its working architecture (`effective_team_roles`,
+`explorer_quota_cap`), mechanisms (`validate_*`, `can_fast_track_screen`, `extra_role_tools`,
+`effective_watchdog_interval_seconds`, `.j2` prompts, `knowledge_base/`), and harness policies
+(`role_conversation_reset_tokens`, per-slot backend/model/effort/`max_subagents`) live onto the
+running Layer-1 team without restarting the session or mutating ForeRSI's `base`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import math
+import sys
 from collections.abc import Coroutine, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -21,12 +26,18 @@ from jinja2 import TemplateError
 from loguru import logger
 
 import forersi
+from forersi.agent_runtimes.tool_mcp import AgentTool
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.rsi_workflows.default.agents.checker import CheckerAgent
 from forersi.rsi_workflows.default.agents.coordinator import CoordinatorAgent
+from forersi.rsi_workflows.default.agents.coordinator.tools import (
+    check_team_backends_ready,
+    find_unpriced_budget_models,
+)
 from forersi.rsi_workflows.default.agents.experimenter import ExperimenterAgent
 from forersi.rsi_workflows.default.agents.explorer import ExplorerAgent
+from forersi.rsi_workflows.default.agents.explorer.tools import NextAction
 from forersi.rsi_workflows.default.agents.watchdog.agent import WatchdogAgent
 from forersi.rsi_workflows.default.checkpoint import EvaluationMode
 from forersi.rsi_workflows.default.workflow import DefaultWorkflow
@@ -101,7 +112,7 @@ class MetaWorkflowMixin(DefaultWorkflow):
             base_class_name=base_cls.__name__,
         )
         self.forersi_source_root = FORERSI_SOURCE_ROOT
-        self.baseline_source_stats: SourceStatMap = {}
+        self.baseline_source_stats: SourceStatMap | None = None
         self.evolved_prompts_dir: Path | None = None
         self.evolved_workflow_cls: type[DefaultWorkflow] | None = None
         self.evolved_hook_delegate: DefaultWorkflow | None = None
@@ -121,6 +132,55 @@ class MetaWorkflowMixin(DefaultWorkflow):
                 f"'forersi delete --session {session_directory.name}' or choose a new session name."
             ) from error
 
+    def prepare_resumed_identities(self) -> None:
+        """Restore saved checkpoints and remount any committed `meta_workflow` snapshot before quota sync."""
+        super().prepare_resumed_identities()
+        with suppress(OSError, TypeError, ValueError):
+            manifest = self.meta_store.read_manifest()
+            if manifest is not None and (
+                manifest.revision >= 1 or manifest.seeded_from is not None
+            ):
+                self.mount_evolved_package(manifest)
+
+    def ensure_meta_scaffold(self) -> MetaWorkflowManifest:
+        """Return existing `manifest.json`, seed `revisions/v0/` from `--reference` if compatible, or scaffold `v0`."""
+        existing = self.meta_store.read_manifest()
+        if existing is not None:
+            self.meta_store.ensure_package_files(existing)
+            return existing
+        for ref in reversed(self.reference_sessions):
+            ref_store = MetaWorkflowStore(ref.directory)
+            try:
+                ref_manifest = ref_store.read_manifest()
+            except (OSError, TypeError, ValueError):
+                continue
+            if (
+                ref_manifest is None
+                or ref_manifest.base_workflow_name != self.base_workflow_cls.workflow_name
+                or (ref_manifest.revision < 1 and ref_manifest.seeded_from is None)
+            ):
+                continue
+            ref_pkg = ref_store.active_package_directory(ref_manifest)
+            try:
+                ref_store.validate_package(
+                    ref_manifest,
+                    fallback_prompts_dirs=super().active_prompts_dirs(),
+                    required_base_cls=self.base_workflow_cls,
+                    package_dir=ref_pkg,
+                )
+            except (OSError, TypeError, ValueError) as error:
+                logger.warning(
+                    "Skipping incompatible reference meta_workflow from {}: {}",
+                    ref.name,
+                    error,
+                )
+                continue
+            rev_tag = f"v{ref_manifest.revision}" if ref_manifest.revision >= 1 else "v0"
+            return self.meta_store.seed_from_package(
+                ref_pkg, seeded_from=f"{ref.name} ({rev_tag})"
+            )
+        return self.meta_store.ensure_scaffold()
+
     def paused_checkpoint_members(self) -> set[tuple[str, str]]:
         """Exclude `meta` members from standby `PAUSED` badges once evolution has converged."""
         paused = super().paused_checkpoint_members()
@@ -136,8 +196,32 @@ class MetaWorkflowMixin(DefaultWorkflow):
         self,
         roles: Mapping[str, Sequence[AgentAllocation]],
     ) -> dict[str, list[AgentAllocation]]:
-        """Derive 1-slot `MetaArchitect` and `MetaChecker` allocations from `Explorer` / `Checker` when omitted."""
-        effective = super().effective_team_roles(roles)
+        """Delegate Layer-1 role topology to `evolved_workflow_cls` while preserving `Meta*` slots."""
+        base_roles = super().effective_team_roles(roles)
+        layer1_input = {
+            name: list(allocs)
+            for name, allocs in base_roles.items()
+            if name not in (MetaArchitectAgent.role_name, MetaCheckerAgent.role_name)
+        }
+        evolved_raw = self.invoke_evolved_hook(
+            "effective_team_roles",
+            lambda r: r,
+            layer1_input,
+            propagate_value_error=False,
+        )
+        try:
+            effective = normalize_evolved_team_roles(
+                evolved_raw,
+                allowed_roles=self.base_workflow_cls.agent_roles,
+                exploration_roles=self.exploration_roles,
+            )
+        except (TypeError, ValueError) as error:
+            logger.warning("Evolved workflow hook effective_team_roles failed: {}", error)
+            effective = dict(layer1_input)
+
+        for meta_role_name in (MetaArchitectAgent.role_name, MetaCheckerAgent.role_name):
+            if meta_role_name in base_roles:
+                effective[meta_role_name] = list(base_roles[meta_role_name])
         explorer_allocs = effective.get(ExplorerAgent.role_name, ())
         checker_allocs = effective.get(CheckerAgent.role_name, ()) or explorer_allocs
         if MetaArchitectAgent.role_name not in effective and (
@@ -155,15 +239,129 @@ class MetaWorkflowMixin(DefaultWorkflow):
         self.baseline_source_stats = snapshot_source_tree_stats(self.forersi_source_root)
 
     def validate_candidate_package(self) -> type[DefaultWorkflow]:
-        """Validate `<session>/meta_workflow/<slug>/` and verify ForeRSI's `base` files are untouched."""
-        manifest = self.meta_store.ensure_scaffold()
-        return self.meta_store.validate_package(
-            manifest,
-            fallback_prompts_dirs=super().active_prompts_dirs(),
-            required_base_cls=self.base_workflow_cls,
-            forersi_source_root=self.forersi_source_root,
-            baseline_source_stats=self.baseline_source_stats,
-        )
+        """Validate `<session>/meta_workflow/<slug>/` without perturbing live mounted `sys.modules`."""
+        manifest = self.ensure_meta_scaffold()
+        slug = manifest.workflow_slug
+        saved_modules = {
+            key: mod
+            for key, mod in sys.modules.items()
+            if key == slug or key.startswith(f"{slug}.")
+        }
+        try:
+            return self.meta_store.validate_package(
+                manifest,
+                fallback_prompts_dirs=super().active_prompts_dirs(),
+                required_base_cls=self.base_workflow_cls,
+                forersi_source_root=self.forersi_source_root,
+                baseline_source_stats=self.baseline_source_stats,
+            )
+        finally:
+            if self.evolved_workflow_cls is not None:
+                for key in [
+                    k
+                    for k in sys.modules
+                    if k == slug or k.startswith(f"{slug}.")
+                ]:
+                    sys.modules.pop(key, None)
+                sys.modules.update(saved_modules)
+
+    async def validate_candidate_runtime_policies(
+        self,
+        candidate_cls: type[DefaultWorkflow],
+    ) -> None:
+        """Pre-flight evolved architecture, harness, cadence, and tool hooks before `MetaChecker`."""
+        candidate_delegate = object.__new__(candidate_cls)
+        candidate_delegate.__dict__ = self.__dict__
+        base_cls = self.base_workflow_cls
+
+        if (
+            candidate_cls.effective_team_roles is not base_cls.effective_team_roles
+            and (current_rev := self.task.current_task) is not None
+        ):
+            task_sub = current_rev.task_submission
+            base_roles = {
+                name: list(allocs)
+                for name, allocs in super().effective_team_roles(task_sub.agent_team.roles).items()
+                if name not in (MetaArchitectAgent.role_name, MetaCheckerAgent.role_name)
+            }
+            raw_roles = candidate_delegate.effective_team_roles(base_roles)
+            normalized = normalize_evolved_team_roles(
+                raw_roles,
+                allowed_roles=base_cls.agent_roles,
+                exploration_roles=self.exploration_roles,
+            )
+            if (
+                hasattr(self, "experiments")
+                and not normalized.get(ExperimenterAgent.role_name)
+                and any(e.mode == "team" for e in self.experiments.entries.values())
+            ):
+                raise ValueError(
+                    "effective_team_roles cannot remove Experimenter while team measurements are active."
+                )
+            if task_sub.constraints.cost_budget is not None and (
+                unpriced := find_unpriced_budget_models(self, normalized, self.collect_usage())
+            ):
+                models_text = ", ".join(repr(m) for m in unpriced)
+                raise ValueError(
+                    f"effective_team_roles selected unpriced model(s) under cost_budget: {models_text}."
+                )
+            if problem := await check_team_backends_ready(self, normalized):
+                raise ValueError(f"effective_team_roles backend check failed: {problem}")
+
+        if (
+            candidate_cls.effective_watchdog_interval_seconds
+            is not base_cls.effective_watchdog_interval_seconds
+        ):
+            interval = candidate_delegate.effective_watchdog_interval_seconds(
+                3600, time_budget=None
+            )
+            if (
+                isinstance(interval, bool)
+                or not isinstance(interval, (int, float))
+                or not math.isfinite(interval)
+                or interval < 60.0
+            ):
+                raise ValueError(
+                    f"effective_watchdog_interval_seconds must return a finite float >= 60.0, got {interval!r}."
+                )
+
+        if (
+            candidate_cls.role_conversation_reset_tokens
+            is not base_cls.role_conversation_reset_tokens
+        ):
+            for role_name in base_cls.agent_roles:
+                for cont in (False, True):
+                    limit = candidate_delegate.role_conversation_reset_tokens(
+                        role_name, continuous=cont
+                    )
+                    if limit is not None and (
+                        isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
+                    ):
+                        raise ValueError(
+                            f"role_conversation_reset_tokens({role_name!r}, continuous={cont}) "
+                            f"must return None or a positive int, got {limit!r}."
+                        )
+
+        if candidate_cls.extra_role_tools is not base_cls.extra_role_tools:
+            for member in (
+                *self.agent_scheduler.active_agents,
+                *self.agent_scheduler.dormant_agents,
+            ):
+                if isinstance(member, (MetaArchitectAgent, MetaCheckerAgent)):
+                    continue
+                tools = candidate_delegate.extra_role_tools(member)
+                if isinstance(tools, (str, bytes)) or not isinstance(tools, Sequence):
+                    raise TypeError(
+                        f"extra_role_tools must return a Sequence[AgentTool], got {type(tools).__name__}."
+                    )
+                core_names = {t.__name__ for t in member.core_tools}
+                for tool in tools:
+                    if not callable(tool) or not getattr(tool, "__name__", ""):
+                        raise TypeError(f"Invalid callable in extra_role_tools: {tool!r}.")
+                    if tool.__name__ in core_names:
+                        raise ValueError(
+                            f"extra_role_tools cannot shadow core role tool {tool.__name__!r}."
+                        )
 
     def extra_subflow_workers(
         self,
@@ -210,13 +408,15 @@ class MetaWorkflowMixin(DefaultWorkflow):
         hook_name: str,
         default_fn: Any,
         *args: object,
+        propagate_value_error: bool = True,
         **kwargs: object,
     ) -> Any:
         """Delegate `hook_name` live to `self.evolved_workflow_cls` when overridden on the evolved class.
 
-        Intentional `ValueError` rejections propagate directly to the calling MCP tool boundary;
-        unexpected runtime bugs in evolved Python code log a structured warning in `workflow.log`
-        (surfaced in `summarize_log_friction` for the next meta round) and fall back to `default_fn`.
+        Intentional `ValueError` rejections on submission gates propagate directly to the calling
+        MCP tool boundary (`propagate_value_error=True`); unexpected runtime errors log a
+        structured warning in `workflow.log` (surfaced in `evolved_hook_errors`) and fall back to
+        `default_fn`.
         """
         evolved_cls = self.evolved_workflow_cls
         delegate = self.evolved_hook_delegate
@@ -226,11 +426,86 @@ class MetaWorkflowMixin(DefaultWorkflow):
             if callable(candidate_fn) and candidate_fn is not base_fn:
                 try:
                     return getattr(delegate, hook_name)(*args, **kwargs)
-                except ValueError:
-                    raise
+                except ValueError as error:
+                    if propagate_value_error:
+                        raise
+                    logger.warning("Evolved workflow hook {} failed: {}", hook_name, error)
                 except EVOLVED_HOOK_RUNTIME_ERRORS as error:
                     logger.warning("Evolved workflow hook {} failed: {}", hook_name, error)
         return default_fn(*args, **kwargs)
+
+    def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
+        """Delegate Layer-1 `extra_role_tools` live to `self.evolved_workflow_cls` with fault isolation."""
+        if isinstance(agent, (MetaArchitectAgent, MetaCheckerAgent)):
+            return ()
+        raw = self.invoke_evolved_hook(
+            "extra_role_tools",
+            super().extra_role_tools,
+            agent,
+            propagate_value_error=False,
+        )
+        if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+            logger.warning(
+                "Evolved workflow hook extra_role_tools failed: expected Sequence, got {}",
+                type(raw).__name__,
+            )
+            return super().extra_role_tools(agent)
+        return tuple(tool for tool in raw if callable(tool))
+
+    def role_conversation_reset_tokens(
+        self,
+        role_name: str,
+        *,
+        continuous: bool = False,
+    ) -> int | None:
+        """Delegate Layer-1 conversation rotation thresholds live to `self.evolved_workflow_cls`."""
+        if role_name in (MetaArchitectAgent.role_name, MetaCheckerAgent.role_name):
+            return super().role_conversation_reset_tokens(role_name, continuous=continuous)
+        result = self.invoke_evolved_hook(
+            "role_conversation_reset_tokens",
+            super().role_conversation_reset_tokens,
+            role_name,
+            propagate_value_error=False,
+            continuous=continuous,
+        )
+        if result is None:
+            return None
+        if isinstance(result, int) and not isinstance(result, bool) and result >= 1:
+            return result
+        logger.warning(
+            "Evolved workflow hook role_conversation_reset_tokens failed: invalid limit {!r}",
+            result,
+        )
+        return super().role_conversation_reset_tokens(role_name, continuous=continuous)
+
+    def effective_watchdog_interval_seconds(
+        self,
+        interval_seconds: int | None,
+        *,
+        time_budget: float | None = None,
+    ) -> float:
+        """Delegate Watchdog audit cadence live to `self.evolved_workflow_cls` with >=60s floor."""
+        result = self.invoke_evolved_hook(
+            "effective_watchdog_interval_seconds",
+            super().effective_watchdog_interval_seconds,
+            interval_seconds,
+            propagate_value_error=False,
+            time_budget=time_budget,
+        )
+        if (
+            not isinstance(result, bool)
+            and isinstance(result, (int, float))
+            and math.isfinite(result)
+            and result >= 60.0
+        ):
+            return float(result)
+        logger.warning(
+            "Evolved workflow hook effective_watchdog_interval_seconds failed: invalid interval {!r}",
+            result,
+        )
+        return super().effective_watchdog_interval_seconds(
+            interval_seconds, time_budget=time_budget
+        )
 
     def validate_direction_submission(
         self,
@@ -276,6 +551,28 @@ class MetaWorkflowMixin(DefaultWorkflow):
             report,
         )
 
+    def validate_conclusion_submission(
+        self,
+        item: ExplorationItem,
+        *,
+        action: NextAction,
+        analysis_summary: str,
+        adopted_conditions: Sequence[str],
+        publish: bool,
+        conclusion_markdown: str | None = None,
+    ) -> None:
+        """Delegate conclusion/retry/adoption validation live to `self.evolved_workflow_cls`."""
+        self.invoke_evolved_hook(
+            "validate_conclusion_submission",
+            super().validate_conclusion_submission,
+            item,
+            action=action,
+            analysis_summary=analysis_summary,
+            adopted_conditions=adopted_conditions,
+            publish=publish,
+            conclusion_markdown=conclusion_markdown,
+        )
+
     def can_fast_track_screen(
         self,
         item: ExplorationItem,
@@ -288,13 +585,14 @@ class MetaWorkflowMixin(DefaultWorkflow):
             "can_fast_track_screen",
             super().can_fast_track_screen,
             item,
+            propagate_value_error=False,
             evaluation_mode=evaluation_mode,
             had_checker_feedback=had_checker_feedback,
         )
         return bool(result)
 
     def mount_evolved_package(self, manifest: MetaWorkflowManifest) -> None:
-        """Hot-mount the committed `revisions/vK/` snapshot (isolated from in-progress `<slug>/` edits)."""
+        """Hot-mount the committed `revisions/vK/` (or seeded `v0/`) snapshot onto Layer 1."""
         pkg_dir = self.meta_store.active_package_directory(manifest)
         loaded_cls = self.meta_store.validate_package(
             manifest,
@@ -316,6 +614,7 @@ class MetaWorkflowMixin(DefaultWorkflow):
                 dict.fromkeys((kb_dir, *base_kb_roots))
             )
         self.refresh_live_layer1_system_prompts()
+        self.refresh_live_layer1_role_tools()
         self.request_report_refresh()
         logger.info(
             "Mounted evolved workflow {} v{} ({})",
@@ -324,38 +623,40 @@ class MetaWorkflowMixin(DefaultWorkflow):
             self.meta_store.workflow_file_spec(manifest),
         )
 
+    async def sync_live_team_roles(self) -> None:
+        """Hot-apply evolved `effective_team_roles` onto `AgentScheduler` and wake Layer-1 pools."""
+        current_rev = self.task.current_task
+        if current_rev is None:
+            return
+        effective_roles = self.effective_team_roles(
+            current_rev.task_submission.agent_team.roles
+        )
+        async with self.agent_scheduler.role_quota_update(effective_roles):
+            pass
+        if hasattr(self, "experiments"):
+            self.experiments.request_team_update(None, current_rev)
+        if self.checker_pool is not None:
+            await self.checker_pool.reconcile_idle_members()
+        if hasattr(self, "exploration"):
+            self.exploration.publish_explorer_slots()
+            self.exploration.wake_dispatcher()
+
     async def apply_evolved_revision(
         self,
         manifest: MetaWorkflowManifest,
         submission: WorkflowEvolutionSubmission,
     ) -> None:
-        """Hot-mount `manifest` and deliver online `nudges` and `suggested_directions` to Layer 1."""
+        """Hot-mount `manifest` and synchronize evolved team architecture, tools, and prompts live."""
+        _ = submission
         self.mount_evolved_package(manifest)
-        if submission.suggested_directions and hasattr(self, "exploration"):
-            for direction in submission.suggested_directions:
-                clean_dir = direction.strip()
-                if clean_dir and clean_dir not in self.exploration.requested_directions:
-                    self.exploration.request_direction(clean_dir)
+        await self.sync_live_team_roles()
 
-        if submission.nudges:
-            active_by_name = {
-                member.get_full_name(): member
-                for member in tuple(self.agent_scheduler.active_agents)
-            }
-            header = f"[MetaWorkflow v{manifest.revision} update]"
-            for raw_target, raw_text in submission.nudges.items():
-                target = raw_target.strip()
-                text = raw_text.strip()
-                if not target or not text:
-                    continue
-                member = active_by_name.get(target)
-                if (
-                    member is None
-                    or member is self.coordinator
-                    or isinstance(member, (MetaArchitectAgent, MetaCheckerAgent))
-                ):
-                    continue
-                await self.deliver_agent_notice(member, f"{header}\n{text}", steer=False)
+    def refresh_live_layer1_role_tools(self) -> None:
+        """Hot-sync evolved `extra_role_tools` onto all active and dormant Layer-1 members."""
+        for member in (*self.agent_scheduler.active_agents, *self.agent_scheduler.dormant_agents):
+            if isinstance(member, (MetaArchitectAgent, MetaCheckerAgent)):
+                continue
+            member.sync_extra_role_tools(self.extra_role_tools(member))
 
     def refresh_live_layer1_system_prompts(self) -> None:
         """Re-render and sync `system_prompt` on all active and dormant Layer-1 agents."""
@@ -529,3 +830,52 @@ def derive_meta_allocations(
         else:
             derived.append(alloc.model_copy())
     return derived if primary_assigned else []
+
+
+def normalize_evolved_team_roles(
+    raw_roles: object,
+    *,
+    allowed_roles: Mapping[str, type[BaseAgent]],
+    exploration_roles: Sequence[type[BaseAgent]],
+) -> dict[str, list[AgentAllocation]]:
+    """Validate and normalize a Layer-1 `effective_team_roles` mapping returned by evolved Python."""
+    if not isinstance(raw_roles, Mapping):
+        raise TypeError(
+            f"effective_team_roles must return a Mapping[str, Sequence[AgentAllocation]], got {type(raw_roles).__name__}."
+        )
+    normalized: dict[str, list[AgentAllocation]] = {}
+    for role_name, raw_allocs in raw_roles.items():
+        if not isinstance(role_name, str) or role_name == CoordinatorAgent.role_name:
+            continue
+        if role_name in (MetaArchitectAgent.role_name, MetaCheckerAgent.role_name):
+            continue
+        if role_name not in allowed_roles:
+            valid = ", ".join(
+                sorted(k for k in allowed_roles if k != CoordinatorAgent.role_name)
+            )
+            raise ValueError(
+                f"Unknown Layer-1 role {role_name!r} in effective_team_roles (valid: {valid})."
+            )
+        if isinstance(raw_allocs, (str, bytes)) or not isinstance(raw_allocs, Sequence):
+            raise TypeError(
+                f"effective_team_roles[{role_name!r}] must be a Sequence[AgentAllocation]."
+            )
+        parsed_list: list[AgentAllocation] = []
+        for item in raw_allocs:
+            if isinstance(item, AgentAllocation):
+                parsed_list.append(item)
+            elif isinstance(item, Mapping):
+                parsed_list.append(AgentAllocation.model_validate(dict(item)))
+            else:
+                raise TypeError(
+                    f"Invalid allocation {item!r} in effective_team_roles[{role_name!r}]."
+                )
+        normalized[role_name] = parsed_list
+
+    for req_role in exploration_roles:
+        allocs = normalized.get(req_role.role_name, ())
+        if not any(a.quota == "unlimited" or a.quota > 0 for a in allocs):
+            raise ValueError(
+                f"effective_team_roles must retain nonzero quota for {req_role.role_name!r}."
+            )
+    return normalized

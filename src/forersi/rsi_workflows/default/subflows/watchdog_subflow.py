@@ -48,6 +48,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
     while not workflow.task.submissions_closed and not workflow.task.should_stop:
         # Stage 1: Re-evaluate role eligibility at startup, after wakeups, and after each review.
         task_changed = workflow.task.changed
+        quota_changed = scheduler.quota_changed
         revision = task_for_review(workflow)
         if group is not None and group.agents:
             await group.discard_failed_members()
@@ -57,7 +58,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                 await group.close_members()
                 continue
         if revision is None:
-            await task_changed.wait()
+            await wait_for_any_event(task_changed, quota_changed)
             last_review_at = loop.time()
             continue
 
@@ -107,7 +108,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                             "Watchdog paused after model quota exhaustion while exploration team continues: {}",
                             quota_errors[0],
                         )
-                        await task_changed.wait()
+                        await wait_for_any_event(task_changed, quota_changed)
                         last_review_at = loop.time()
                         continue
                     workflow.shutting_down = True
@@ -124,12 +125,9 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
         # cooldown elapses when subflows signal repeated anomalies (e.g. cold-group churn or
         # consecutive experiment failures). Do not reset `last_review_at` on intermediate task edits.
         interval = revision.task_submission.agent_team.watchdog_interval_seconds
-        assert interval is not None  # Enforced by `submit_task` whenever Watchdog has nonzero quota.
         time_budget = revision.task_submission.constraints.time_budget
-        effective_interval = (
-            min(float(interval), max(300.0, time_budget / 3.0))
-            if time_budget is not None
-            else float(interval)
+        effective_interval = workflow.effective_watchdog_interval_seconds(
+            interval, time_budget=time_budget
         )
         min_cooldown = min(600.0, effective_interval / 3.0)
         next_review_at = last_review_at + effective_interval
@@ -143,12 +141,13 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                 else next_review_at
             )
             task_waiter = asyncio.create_task(task_changed.wait())
+            quota_waiter = asyncio.create_task(quota_changed.wait())
             wake_waiter = (
                 None
                 if workflow.watchdog_wake.is_set()
                 else asyncio.create_task(workflow.watchdog_wake.wait())
             )
-            waiters = [w for w in (task_waiter, wake_waiter) if w is not None]
+            waiters = [w for w in (task_waiter, quota_waiter, wake_waiter) if w is not None]
             try:
                 async with asyncio.timeout_at(deadline):
                     await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
@@ -192,7 +191,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                         "Watchdog paused after model quota exhaustion while exploration team continues: {}",
                         quota_errors[0],
                     )
-                    await task_changed.wait()
+                    await wait_for_any_event(task_changed, quota_changed)
                     last_review_at = loop.time()
                     continue
                 workflow.shutting_down = True
@@ -214,8 +213,22 @@ def task_for_review(workflow: "DefaultWorkflow") -> "TaskRevision | None":
     revision = workflow.task.current_task
     if (
         revision is not None
-        and revision.task_submission.agent_team.roles.get(WatchdogAgent.role_name)
+        and workflow.effective_team_roles(revision.task_submission.agent_team.roles).get(
+            WatchdogAgent.role_name
+        )
         and workflow.agent_scheduler.max_concurrent_workgroups((WatchdogAgent,)) != 0
     ):
         return revision
     return None
+
+
+async def wait_for_any_event(*events: asyncio.Event) -> None:
+    """Block until at least one `asyncio.Event` in `events` fires."""
+    tasks = [asyncio.create_task(ev.wait()) for ev in events]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for pending in tasks:
+            if not pending.done():
+                pending.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

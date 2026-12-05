@@ -48,14 +48,6 @@ class WorkflowEvolutionSubmission(BaseModel):
         default=False,
         description="Set True when trajectories confirm the workflow is already well-calibrated.",
     )
-    nudges: dict[str, str] = Field(
-        default_factory=dict,
-        description="Optional targeted online notices keyed by `<workgroup>/<agent>`.",
-    )
-    suggested_directions: list[SingleLineText] = Field(
-        default_factory=list,
-        description="Optional concrete Layer-1 directions queued for Explorer workgroups.",
-    )
 
 
 class MetaArchitectAgent(BaseAgent):
@@ -220,8 +212,6 @@ async def submit_workflow_evolution(
     summary: RequiredText,
     changed_files: list[str] | None = None,
     converged: bool = False,
-    nudges: dict[str, str] | None = None,
-    suggested_directions: list[str] | None = None,
     *,
     architect: MetaArchitectAgent,
 ) -> dict[str, object]:
@@ -232,14 +222,13 @@ async def submit_workflow_evolution(
             summary=summary,
             changed_files=changed_files or [],
             converged=converged,
-            nudges=nudges or {},
-            suggested_directions=suggested_directions or [],
         )
     except ValidationError as error:
         raise ToolError(f"Invalid workflow evolution submission: {error}") from error
 
     try:
-        architect.meta_workflow.validate_candidate_package()
+        candidate_cls = architect.meta_workflow.validate_candidate_package()
+        await architect.meta_workflow.validate_candidate_runtime_policies(candidate_cls)
     except (TypeError, ValueError) as error:
         raise ToolError(str(error)) from error
 
@@ -284,7 +273,7 @@ async def propose_base_patch(
 ) -> dict[str, object]:
     """Record a unified diff `.patch` + rationale `.md` targeting ForeRSI's `base` for human review."""
     store = architect.meta_workflow.meta_store
-    manifest = store.ensure_scaffold()
+    manifest = architect.meta_workflow.ensure_meta_scaffold()
     try:
         record = store.record_base_patch(
             manifest,

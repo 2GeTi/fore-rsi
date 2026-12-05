@@ -14,7 +14,7 @@ Bootstrap initial revision `v1` (`stage="bootstrap"`) for the active Layer-1 tas
 - Active task revision file: `{{ task_file_path }}`
 - Isolated workflow package: `{{ meta_package_dir }}` (`workflow.py:{{ meta_class_name }}`)
 - Base workflow: `{{ base_workflow_name }}` (`{{ base_import_module }}.{{ base_class_name }}`)
-- Initial probe Explorer concurrency cap: {% if probe_explorer_cap %}`{{ probe_explorer_cap }}` workgroups (lifted once `v2` calibrates from Probe Wave 1){% else %}unthrottled (prior `--reference` trajectories or compact team){% endif %}
+- Initial probe Explorer concurrency cap: {% if probe_explorer_cap %}`{{ probe_explorer_cap }}` workgroups (lifted once trajectory calibration completes){% else %}unthrottled (prior `--reference` trajectories or compact team){% endif %}
 {% if reference_sessions %}
 - Attached `--reference` sessions: {% for ref in reference_sessions %}`{{ ref.name }}` (`{{ ref.directory }}`){% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}
@@ -31,9 +31,9 @@ Full forensics digest file: `{{ digest_path }}`
 
 ### Instructions
 
-1. Read `{{ task_file_path }}` carefully{% if digest_json is defined and digest_json %} and inspect any high-signal `--reference` transcripts or Watchdog reports from the digest above via `inspect_session_trajectories(mode="transcript", session_path=..., workgroup=..., agent=..., grep=...)`{% endif %}. If the task points to a local target repository, inspect only its top-level layout, entry points, and evaluation harness read-only to understand the domain, metrics, and cost structure.
-2. Shape a clean, high-leverage `v1` inside `{{ meta_package_dir }}`:
-   - Configure `workflow.py` (`evolved_prompt_context` and any deterministic `validate_*` / `can_fast_track_screen` hooks warranted by task constraints or `--reference` failure patterns), concise `.j2` prompt overlays under `prompts/`, or initial `knowledge_base/` entries (`index.md` + `<category>/<slug>.md`) so Layer 1 establishes clean baselines, fast screening stages, and accurate metric/cleanup discipline on the first try.
-   - Keep `v1` lean—avoid speculative prose before observing live trajectories unless grounded directly in task invariants or `--reference` evidence.
-3. Call `submit_workflow_evolution` (including optional `suggested_directions` when warranted, and `propose_base_patch` only if a concrete `base` gap is already evident).
+1. Read `{{ task_file_path }}` and `{{ meta_package_dir }}/workflow.py`{% if digest_json is defined and digest_json %}, and inspect high-signal `--reference` transcripts or Watchdog reports from the digest above via `inspect_session_trajectories(mode="transcript", session_path=..., workgroup=..., agent=..., grep=...)`{% endif %}. If the task points to a local target repository, inspect only its top-level layout, entry points, and evaluation harness read-only to understand the domain, metrics, and evaluation cost structure.
+2. Shape a clean, high-leverage `v1` inside `{{ meta_package_dir }}` across working architecture, mechanisms, and harness:
+   - Configure `workflow.py` (role/harness allocations in `effective_team_roles` when warranted by budget/hardware constraints or `--reference` evidence, stage gates `validate_*` / `can_fast_track_screen`, `role_conversation_reset_tokens`, or `evolved_prompt_context`), concise `.j2` overlays under `prompts/`, or initial `knowledge_base/` entries so Layer 1 establishes clean baselines, fast screening, and accurate measurement discipline from the start.
+   - Keep `v1` lean—avoid speculative complexity before observing live trajectories unless grounded directly in task invariants or `--reference` evidence.
+3. Call `submit_workflow_evolution` (and `propose_base_patch` only if a concrete `base` runtime gap is already evident).
 {% endif %}
