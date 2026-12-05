@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Isolated `<session>/meta_workflow/` package store, validator, and `base_patches/` recorder.
+"""Session `<session>/meta_workflow/` artifact store, validator, and `base_patches/` recorder.
 
-`MetaWorkflowStore` enforces ForeRSI's Layer-2 workspace boundary:
-  1. Evolved workflow code, `.j2` prompt overlays, and built-in `knowledge_base/` entries live
-     exclusively inside `<session>/meta_workflow/<workflow_slug>/`.
-  2. Proposed changes to ForeRSI's installed `base` modules (`default`, `inference`,
-     `workflow_runtimes`, `agent_runtimes`, `terminal`) are recorded strictly as unified diff
-     `.patch` + rationale `.md` artifacts under `<session>/meta_workflow/base_patches/` for
-     human review and re-engineering, while installed ForeRSI source files are verified untouched.
+`MetaWorkflowStore` enforces ForeRSI's Layer-2 workspace boundary across writers and viewers:
+  1. Task-evolved workflow code, `.j2` prompt overlays, built-in `knowledge_base/` entries, and
+     immutable `revisions/v1..v3/` snapshots live strictly inside `<session>/meta_workflow/`.
+  2. Proposed improvements to ForeRSI's own `base` modules (`default`, `inference`,
+     `workflow_runtimes`, `agent_runtimes`, `terminal`) are recorded as unified diff `.patch`
+     and rationale `.md` files under `<session>/meta_workflow/base_patches/` for human review,
+     while installed ForeRSI source files are verified untouched.
 """
 
 from __future__ import annotations
@@ -18,12 +18,14 @@ import importlib.util
 import inspect
 import json
 import re
+import shutil
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from types import ModuleType
+from typing import Any, Literal
 
 from jinja2 import (
     ChoiceLoader,
@@ -34,8 +36,8 @@ from jinja2 import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 
-from fore_rsi.rsi_workflows.default.workflow import DefaultWorkflow
 from fore_rsi.utils.paths import write_private_text
+from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
 from fore_rsi.workflow_runtimes.knowledge_base import (
     INDEX_FILENAME,
     KNOWLEDGE_BASE_DIR_NAME,
@@ -47,14 +49,20 @@ from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
 
 __all__ = [
     "BASE_PATCHES_DIR_NAME",
+    "CHANGELOG_FILENAME",
+    "MANIFEST_FILENAME",
     "MAX_META_REVISIONS",
     "META_WORKFLOW_DIR_NAME",
+    "REVISIONS_DIR_NAME",
     "BasePatchRecord",
+    "MetaActiveStage",
     "MetaRevisionRecord",
     "MetaRevisionStage",
     "MetaWorkflowManifest",
     "MetaWorkflowStore",
+    "SourceStatMap",
     "load_workflow_class_from_file",
+    "resolve_workflow_path_spec",
     "snapshot_source_tree_stats",
 ]
 
@@ -62,13 +70,24 @@ META_WORKFLOW_DIR_NAME = "meta_workflow"
 MANIFEST_FILENAME = "manifest.json"
 CHANGELOG_FILENAME = "changelog.md"
 BASE_PATCHES_DIR_NAME = "base_patches"
+REVISIONS_DIR_NAME = "revisions"
 MAX_META_REVISIONS = 3
 PYTHON_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PATCH_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+REVISION_DIR_RE = re.compile(r"^v\d+$")
 DYNAMIC_MODULE_SEQ = count(1)
 GUARDED_SOURCE_SUFFIXES = frozenset({".py", ".j2", ".md", ".toml", ".rs"})
+EMPTY_KB_INDEX_STUBS = frozenset({"# Knowledge Index", "# Meta-Knowledge Index"})
 
 type MetaRevisionStage = Literal["bootstrap", "probe", "co_evolve"]
+type MetaActiveStage = Literal[
+    "bootstrapping",
+    "probing",
+    "evolving_probe",
+    "observing",
+    "evolving_coevolve",
+    "converged",
+]
 type SourceStatMap = dict[Path, tuple[int, int, bytes]]
 
 
@@ -82,6 +101,7 @@ class MetaRevisionRecord(BaseModel):
     changed_files: list[SingleLineText] = Field(default_factory=list)
     nudges_count: int = Field(default=0, ge=0)
     suggested_directions_count: int = Field(default=0, ge=0)
+    pool_item_count: int = Field(default=0, ge=0)
     recorded_at: SingleLineText
 
 
@@ -98,7 +118,7 @@ class BasePatchRecord(BaseModel):
 
 
 class MetaWorkflowManifest(BaseModel):
-    """Persistent state of `<session>/meta_workflow/manifest.json` across runs and resumes."""
+    """Persistent state of `<session>/meta_workflow/manifest.json` across runs, resumes, and viewers."""
 
     model_config = ConfigDict(extra="forbid", strict=True, validate_assignment=True)
     workflow_slug: SingleLineText
@@ -109,20 +129,44 @@ class MetaWorkflowManifest(BaseModel):
     revision: int = Field(default=0, ge=0, le=MAX_META_REVISIONS)
     max_revisions: int = Field(default=MAX_META_REVISIONS, ge=1, le=MAX_META_REVISIONS)
     converged: bool = False
+    active_stage: MetaActiveStage | None = None
     history: list[MetaRevisionRecord] = Field(default_factory=list)
     base_patches: list[BasePatchRecord] = Field(default_factory=list)
 
+    def resolved_active_stage(self) -> MetaActiveStage:
+        """Return explicit `active_stage` or derive standby/converged phase from `(revision, converged)`."""
+        if self.active_stage is not None:
+            return self.active_stage
+        if self.converged or self.revision >= self.max_revisions:
+            return "converged"
+        if self.revision == 0:
+            return "bootstrapping"
+        if self.revision == 1:
+            return "probing"
+        return "observing"
+
+    @property
+    def is_evolving_round(self) -> bool:
+        """Return whether `MetaArchitect`/`MetaChecker` is actively crafting or auditing a revision."""
+        return self.resolved_active_stage() in (
+            "bootstrapping",
+            "evolving_probe",
+            "evolving_coevolve",
+        )
+
 
 class MetaWorkflowStore:
-    """Own scaffolding, validation, publication, and patch recording under `<session>/meta_workflow/`.
+    """Own scaffolding, validation, revision snapshots, and base patches under `<session>/meta_workflow/`.
 
     Store lifecycle:
         `ensure_scaffold()` --> create `manifest.json`, `<slug>/workflow.py`, `prompts/`,
                                 `knowledge_base/{knowledge,meta-knowledge}/index.md`, `base_patches/`
+            --> `set_active_stage()` --> publish live `bootstrapping` / `probing` / `evolving_*` state
             --> `validate_package()` --> check symlink containment, load `workflow.py:<ClassName>`,
                                          compile `.j2` overlays against `fallback_prompts_dirs`,
                                          and run `validate_knowledge_tree()`
-            --> `commit_revision()`  --> bump `revision` (`<= 3`), append `changelog.md` & `README.md`
+            --> `commit_revision()`  --> bump `revision` (`<= 3`), snapshot `revisions/vK/`,
+                                         and update `changelog.md` & `<slug>/README.md`
             --> `record_base_patch()` --> validate unified diff & write `base_patches/<slug>.{patch,md}`
     """
 
@@ -140,6 +184,7 @@ class MetaWorkflowStore:
         self.manifest_path = self.directory / MANIFEST_FILENAME
         self.changelog_path = self.directory / CHANGELOG_FILENAME
         self.base_patches_dir = self.directory / BASE_PATCHES_DIR_NAME
+        self.revisions_dir = self.directory / REVISIONS_DIR_NAME
         clean_base = re.sub(r"[^a-z0-9_]+", "_", base_workflow_name.lower()).strip("_") or "default"
         self.default_slug = f"evolved_{clean_base}"
         pascal = "".join(part.capitalize() for part in clean_base.split("_") if part) or "Default"
@@ -174,12 +219,62 @@ class MetaWorkflowStore:
         slug = active.workflow_slug if active is not None else self.default_slug
         return self.directory / slug
 
+    def revision_snapshot_directory(self, revision: int) -> Path:
+        """Return `<session>/meta_workflow/revisions/v<revision>`."""
+        return self.revisions_dir / f"v{revision}"
+
     def workflow_file_spec(self, manifest: MetaWorkflowManifest | None = None) -> str:
-        """Return the standalone `--workflow <abs_path>/workflow.py:<ClassName>` spec."""
+        """Return the canonical `--workflow <abs_path>/workflow.py:<ClassName>` spec."""
         active = manifest or self.read_manifest()
         cls_name = active.class_name if active is not None else self.default_class_name
         wf_file = self.package_directory(active) / "workflow.py"
         return f"{wf_file.resolve()}:{cls_name}"
+
+    def list_package_files(
+        self,
+        manifest: MetaWorkflowManifest | None = None,
+        *,
+        revision: int | None = None,
+    ) -> list[tuple[str, Path]]:
+        """Return ordered `(relative_posix_path, file_path)` inspectable files in `<slug>/` (or `revisions/vK/`).
+
+        Orders `workflow.py` first, `.j2` prompt overlays second, `knowledge_base/` entries third,
+        and remaining files last while skipping `__pycache__`, untouched `__init__.py`, and empty
+        knowledge index stubs so TUI viewers show concrete workflow code and assets directly.
+        """
+        active = manifest or self.read_manifest()
+        if active is None:
+            return []
+        snap_dir = self.revision_snapshot_directory(revision) if revision is not None else None
+        pkg = snap_dir if (snap_dir is not None and snap_dir.is_dir()) else self.package_directory(active)
+        if not pkg.is_dir():
+            return []
+
+        entries: list[tuple[tuple[int, str], str, Path]] = []
+        for path in pkg.rglob("*"):
+            if "__pycache__" in path.parts or not path.is_file() or path.suffix == ".pyc":
+                continue
+            rel = path.relative_to(pkg).as_posix()
+            if rel in ("__init__.py", "README.md"):
+                continue
+            if rel.endswith(f"/{INDEX_FILENAME}") and rel.startswith(f"{KNOWLEDGE_BASE_DIR_NAME}/"):
+                try:
+                    if path.read_text(encoding="utf-8", errors="replace").strip() in EMPTY_KB_INDEX_STUBS:
+                        continue
+                except OSError:
+                    continue
+            rank = (
+                0
+                if rel == "workflow.py"
+                else 1
+                if rel.startswith("prompts/")
+                else 2
+                if rel.startswith(f"{KNOWLEDGE_BASE_DIR_NAME}/")
+                else 3
+            )
+            entries.append(((rank, rel), rel, path))
+        entries.sort(key=lambda item: item[0])
+        return [(rel, path) for _, rel, path in entries]
 
     def ensure_scaffold(self) -> MetaWorkflowManifest:
         """Create `<session>/meta_workflow/<slug>/` and `manifest.json` when absent, then return manifest."""
@@ -194,12 +289,25 @@ class MetaWorkflowStore:
             base_workflow_name=self.base_workflow_name,
             base_import_module=self.base_import_module,
             base_class_name=self.base_class_name,
+            active_stage="bootstrapping",
         )
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.base_patches_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.ensure_package_files(manifest)
         self.save_manifest(manifest)
         self.write_readme(manifest)
+        return manifest
+
+    def set_active_stage(
+        self,
+        manifest: MetaWorkflowManifest,
+        stage: MetaActiveStage | None,
+    ) -> MetaWorkflowManifest:
+        """Persist `manifest.active_stage` when it changes so live TUI views track Layer-2 phases."""
+        if manifest.active_stage == stage:
+            return manifest
+        manifest.active_stage = stage
+        self.save_manifest(manifest)
         return manifest
 
     def ensure_package_files(self, manifest: MetaWorkflowManifest) -> None:
@@ -241,9 +349,10 @@ class MetaWorkflowStore:
         manifest: MetaWorkflowManifest,
         *,
         fallback_prompts_dirs: Sequence[Path],
+        required_base_cls: type[BaseWorkflow] = BaseWorkflow,
         fore_rsi_source_root: Path | None = None,
         baseline_source_stats: SourceStatMap | None = None,
-    ) -> type[DefaultWorkflow]:
+    ) -> type[Any]:
         """Validate containment, base-code immutability, Python class, Jinja2 templates, and knowledge tree."""
         if (
             fore_rsi_source_root is not None
@@ -265,9 +374,9 @@ class MetaWorkflowStore:
         if not wf_file.is_file():
             raise ValueError(f"Missing workflow module: {wf_file}")
         loaded_cls = load_workflow_class_from_file(wf_file, manifest.class_name)
-        if not issubclass(loaded_cls, DefaultWorkflow):
+        if not issubclass(loaded_cls, required_base_cls):
             raise TypeError(
-                f"{manifest.class_name} in {wf_file} must subclass `DefaultWorkflow` (or `InferenceWorkflow`)."
+                f"{manifest.class_name} in {wf_file} must subclass `{required_base_cls.__name__}`."
             )
 
         prompts_dir = pkg / "prompts"
@@ -289,8 +398,9 @@ class MetaWorkflowStore:
         converged: bool = False,
         nudges_count: int = 0,
         suggested_directions_count: int = 0,
+        pool_item_count: int = 0,
     ) -> MetaWorkflowManifest:
-        """Record an accepted workflow revision (`v1..v3`), update `changelog.md` & `README.md`, and save."""
+        """Record an accepted revision (`v1..v3`), snapshot `revisions/vK/`, and update docs."""
         if manifest.revision >= manifest.max_revisions:
             raise ValueError(
                 f"Maximum workflow evolution revisions ({manifest.max_revisions}) already reached."
@@ -305,19 +415,27 @@ class MetaWorkflowStore:
             changed_files=clean_files,
             nudges_count=nudges_count,
             suggested_directions_count=suggested_directions_count,
+            pool_item_count=max(0, pool_item_count),
             recorded_at=timestamp,
         )
         manifest.revision = next_rev
         manifest.converged = converged or next_rev >= manifest.max_revisions
+        manifest.active_stage = (
+            "converged"
+            if manifest.converged
+            else ("probing" if next_rev == 1 else "observing")
+        )
         manifest.history.append(record)
+        self.write_readme(manifest)
+        self.archive_revision_snapshot(manifest, next_rev)
         self.save_manifest(manifest)
         self.append_changelog(record)
-        self.write_readme(manifest)
         return manifest
 
     def mark_converged(self, manifest: MetaWorkflowManifest, *, note: str) -> MetaWorkflowManifest:
-        """Mark `manifest.converged = True` without incrementing `revision` when `v2` is already optimal."""
+        """Mark `manifest.converged = True` without incrementing `revision` when already optimal."""
         manifest.converged = True
+        manifest.active_stage = "converged"
         self.save_manifest(manifest)
         existing = (
             self.changelog_path.read_text(encoding="utf-8")
@@ -329,6 +447,21 @@ class MetaWorkflowStore:
         write_private_text(self.changelog_path, existing.rstrip() + "\n" + block)
         self.write_readme(manifest)
         return manifest
+
+    def archive_revision_snapshot(self, manifest: MetaWorkflowManifest, revision: int) -> None:
+        """Copy `<slug>/` into `<session>/meta_workflow/revisions/v<revision>/` for audit and reuse."""
+        pkg = self.package_directory(manifest)
+        if not pkg.is_dir():
+            return
+        self.revisions_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        dest = self.revision_snapshot_directory(revision)
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.copytree(
+            pkg,
+            dest,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
 
     def record_base_patch(
         self,
@@ -426,7 +559,8 @@ class MetaWorkflowStore:
     def write_readme(self, manifest: MetaWorkflowManifest) -> None:
         """Write `<workflow_slug>/README.md` with standalone CLI launch and resume instructions."""
         pkg = self.package_directory(manifest)
-        spec = self.workflow_file_spec(manifest)
+        dir_spec = self.directory.resolve()
+        file_spec = self.workflow_file_spec(manifest)
         status = "converged" if manifest.converged else "evolving"
         patches_note = (
             f"\nSee [`../{BASE_PATCHES_DIR_NAME}/index.md`](../{BASE_PATCHES_DIR_NAME}/index.md) "
@@ -439,24 +573,137 @@ class MetaWorkflowStore:
             f"Evolved from `{manifest.base_workflow_name}` inside `{pkg}`.\n\n"
             f"## Run Standalone on a New Task\n\n"
             f"```bash\n"
-            f"fore-rsi --session next-run --workflow {spec} --task task.md\n"
+            f"fore-rsi --session next-run --workflow {dir_spec} --task task.md\n"
             f"```\n\n"
             f"## Switch an Existing Stopped Session onto This Workflow\n\n"
             f"```bash\n"
-            f"fore-rsi resume --session existing-run --workflow {spec}\n"
-            f"```\n"
+            f"fore-rsi resume --session existing-run --workflow {dir_spec}\n"
+            f"```\n\n"
+            f"Explicit class target: `{file_spec}`\n"
             f"{patches_note}"
         )
         write_private_text(pkg / "README.md", content)
 
 
-def load_workflow_class_from_file(module_file: Path, class_name: str) -> type:
-    """Dynamically load `class_name` from `module_file` (`<path/to/workflow.py>`)."""
+def resolve_workflow_path_spec(raw_spec: str) -> str | None:
+    """Resolve a workflow directory or `.py` file path into canonical `<abs_file.py>:<ClassName>`.
+
+    Accepts `<session>/meta_workflow` (via `manifest.json`), `<slug>/` or `revisions/vK/` package
+    directories (via `workflow.py`), or standalone `<file.py>` modules when `raw_spec` names an
+    existing filesystem path or uses explicit path syntax (`/`, `\\`, `.`, `~`, `.py`). Returns
+    `None` when `raw_spec` is a plain workflow/module identifier rather than a path.
+    """
+    candidate = Path(raw_spec).expanduser()
+    looks_like_path = (
+        raw_spec.endswith(".py")
+        or "/" in raw_spec
+        or "\\" in raw_spec
+        or raw_spec.startswith((".", "~"))
+    )
+    if candidate.is_dir():
+        resolved_dir = candidate.resolve()
+        manifest_file = resolved_dir / MANIFEST_FILENAME
+        if manifest_file.is_file():
+            manifest = MetaWorkflowManifest.model_validate(
+                json.loads(manifest_file.read_text(encoding="utf-8"))
+            )
+            wf_file = (resolved_dir / manifest.workflow_slug / "workflow.py").resolve()
+            if not wf_file.is_file():
+                raise ValueError(f"Missing workflow module in {candidate}: {wf_file}")
+            return f"{wf_file}:{manifest.class_name}"
+        wf_file = (resolved_dir / "workflow.py").resolve()
+        if wf_file.is_file():
+            if manifest_cls := read_enclosing_manifest_class_name(resolved_dir):
+                return f"{wf_file}:{manifest_cls}"
+            cls_name = discover_workflow_class_name(wf_file)
+            return f"{wf_file}:{cls_name}"
+        if looks_like_path:
+            raise ValueError(
+                f"Workflow directory {raw_spec!r} must contain '{MANIFEST_FILENAME}' or 'workflow.py'."
+            )
+        return None
+
+    if candidate.is_file() and candidate.suffix == ".py":
+        resolved = candidate.resolve()
+        if resolved.name == "workflow.py" and (
+            manifest_cls := read_enclosing_manifest_class_name(resolved.parent)
+        ):
+            return f"{resolved}:{manifest_cls}"
+        return f"{resolved}:{discover_workflow_class_name(resolved)}"
+
+    if looks_like_path:
+        raise ValueError(f"Workflow path not found: {raw_spec}")
+    return None
+
+
+def read_enclosing_manifest_class_name(package_dir: Path) -> str | None:
+    """Return `manifest.class_name` in O(1) when `package_dir` is `<slug>/` or `revisions/vK/`."""
+    parent = package_dir.parent
+    parent_manifest = parent / MANIFEST_FILENAME
+    if parent_manifest.is_file():
+        manifest = MetaWorkflowManifest.model_validate(
+            json.loads(parent_manifest.read_text(encoding="utf-8"))
+        )
+        if package_dir.name == manifest.workflow_slug:
+            return manifest.class_name
+    if parent.name == REVISIONS_DIR_NAME and REVISION_DIR_RE.fullmatch(package_dir.name):
+        root_manifest = parent.parent / MANIFEST_FILENAME
+        if root_manifest.is_file():
+            manifest = MetaWorkflowManifest.model_validate(
+                json.loads(root_manifest.read_text(encoding="utf-8"))
+            )
+            return manifest.class_name
+    return None
+
+
+def discover_workflow_class_name(module_file: Path) -> str:
+    """Import `module_file` and return the unambiguous concrete `BaseWorkflow` subclass defined in it."""
+    module = load_module_from_file(module_file)
+    defined = [
+        obj
+        for _, obj in inspect.getmembers(module, inspect.isclass)
+        if issubclass(obj, BaseWorkflow)
+        and obj is not BaseWorkflow
+        and not inspect.isabstract(obj)
+        and obj.__module__ == module.__name__
+    ]
+    if len(defined) == 1:
+        return defined[0].__name__
+    if len(defined) > 1:
+        most_derived = [
+            cls
+            for cls in defined
+            if all(cls is other or issubclass(cls, other) for other in defined)
+        ]
+        if len(most_derived) == 1:
+            return most_derived[0].__name__
+        names = ", ".join(sorted(cls.__name__ for cls in defined))
+        raise ValueError(
+            f"{module_file} defines multiple workflow classes ({names}); pass '{module_file}:ClassName'."
+        )
+    raise ValueError(f"{module_file} does not define a concrete BaseWorkflow subclass.")
+
+
+def load_workflow_class_from_file(module_file: Path, class_name: str) -> type[Any]:
+    """Dynamically load concrete `class_name` from `module_file` (`<path/to/workflow.py>`)."""
+    if not PYTHON_IDENT_RE.fullmatch(class_name):
+        raise ValueError(f"Invalid workflow class name {class_name!r}.")
+    resolved = module_file.expanduser().resolve()
+    try:
+        module = load_module_from_file(resolved)
+    except ValueError as error:
+        raise ValueError(f"Error importing {resolved}:{class_name}: {error}") from error
+    target = getattr(module, class_name, None)
+    if not isinstance(target, type) or inspect.isabstract(target):
+        raise ValueError(f"{resolved} does not define a concrete class {class_name!r}.")
+    return target
+
+
+def load_module_from_file(module_file: Path) -> ModuleType:
+    """Execute `module_file` (initializing its enclosing package when `__init__.py` exists)."""
     resolved = module_file.expanduser().resolve()
     if not resolved.is_file() or resolved.suffix != ".py":
         raise ValueError(f"Workflow file must be an existing `.py` module: {module_file}")
-    if not PYTHON_IDENT_RE.fullmatch(class_name):
-        raise ValueError(f"Invalid workflow class name {class_name!r}.")
     parent_dir = str(resolved.parent.parent)
     pkg_name = resolved.parent.name
     is_package = bool(
@@ -493,16 +740,12 @@ def load_workflow_class_from_file(module_file: Path, class_name: str) -> type:
         module = importlib.util.module_from_spec(spec)
         sys.modules[mod_qualname] = module
         spec.loader.exec_module(module)
+        return module
     except Exception as error:
-        raise ValueError(f"Error importing {resolved}:{class_name}: {error}") from error
+        raise ValueError(str(error)) from error
     finally:
         if added_path and parent_dir in sys.path:
             sys.path.remove(parent_dir)
-
-    target = getattr(module, class_name, None)
-    if not isinstance(target, type) or inspect.isabstract(target):
-        raise ValueError(f"{resolved} does not define a concrete class {class_name!r}.")
-    return target
 
 
 def snapshot_source_tree_stats(root: Path) -> SourceStatMap:

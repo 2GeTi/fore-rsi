@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from graphlib import TopologicalSorter
 from pathlib import Path
-from typing import ClassVar, Protocol
+from typing import TYPE_CHECKING, ClassVar, Protocol
 
 from rich.text import Text
 from textual import events
@@ -50,6 +50,9 @@ from .i18n import (
     compact_metric_unit,
 )
 
+if TYPE_CHECKING:
+    from fore_rsi.workflow_runtimes.meta_workflow_store import MetaWorkflowManifest
+
 __all__ = [
     "ANIMATION_INTERVAL_SECONDS",
     "ARROWHEAD",
@@ -63,12 +66,21 @@ __all__ = [
     "CanvasSurfaceProxy",
     "ExplorationGraph",
     "GraphNode",
+    "MetaWorkflowNode",
     "bake_comet_box",
     "node_midpoint",
     "nodes_equal",
 ]
 
-type GraphNode = ExplorationItem | Path
+
+@dataclass(frozen=True, slots=True)
+class MetaWorkflowNode:
+    """Graph node representing one Layer-2 workflow revision (`v1..v3`) on `ExplorationGraph`."""
+
+    revision: int
+
+
+type GraphNode = ExplorationItem | Path | MetaWorkflowNode
 
 BOX_WIDTH = 38
 INNER_WIDTH = BOX_WIDTH - 4
@@ -189,6 +201,7 @@ class ExplorationGraph(ScrollView):
         selected: GraphNode | None = None,
         hidden=frozenset(),
         watchdog_reports: Sequence[Path] = (),
+        meta_manifest: MetaWorkflowManifest | None = None,
     ) -> None:
         """Compute parent-aligned DAG geometry, rasterize orthogonal arrows, and render cards.
 
@@ -220,6 +233,7 @@ class ExplorationGraph(ScrollView):
         self.selected = selected
         selected_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
         selected_report = selected if isinstance(selected, Path) else None
+        selected_meta_rev = selected.revision if isinstance(selected, MetaWorkflowNode) else None
         body_rows_by_key: dict[str, tuple[tuple[str, str], ...]] = {
             key: self.card_body_rows(item, statuses.get(key))[:body_row_limit]
             for key, item in by_id.items()
@@ -403,11 +417,60 @@ class ExplorationGraph(ScrollView):
             default=0,
         )
 
-        # Stage 4: Append published Watchdog reports as an independent horizontal node chain.
+        # Stage 4: Append Layer-2 `Workflow v1 ──► v2 ──► v3` and `Watchdog` chains below the DAG.
+        meta_width = 0
+        chains_bottom = dag_bottom
+        if meta_manifest is not None:
+            meta_specs = self.build_meta_chain_specs(meta_manifest, live=live)
+            if meta_specs:
+                meta_y = chains_bottom + 2 if chains_bottom else CANVAS_PAD_Y
+                for index, (m_node, m_color, m_status, m_glyph, m_tag, m_working) in enumerate(
+                    meta_specs
+                ):
+                    x = CANVAS_PAD_X + index * column_step
+                    card = RenderedCard(
+                        node=m_node,
+                        x=x,
+                        y=meta_y,
+                        height=watchdog_height,
+                        selected=(m_node.revision == selected_meta_rev),
+                        color=m_color,
+                        muted=False,
+                        id_prefix="",
+                        title=self.app.tr("Workflow v{revision}").format(
+                            revision=m_node.revision
+                        ),
+                        status_label=m_status,
+                        status_glyph=m_glyph,
+                        lineage_tag=m_tag,
+                        lineage_style="dim",
+                        body_rows=(),
+                        working=m_working,
+                        width=box_width,
+                    )
+                    self.cards.append(card)
+                    if m_working:
+                        self.active_nodes.append(card)
+                    self.paint_card(card)
+                    self.node_regions[Region(x, meta_y, box_width, watchdog_height)] = m_node
+                    if index > 0:
+                        prev_end = x - gutter_width
+                        arrow_x = x - 2
+                        wire_y = node_midpoint(meta_y, watchdog_height)
+                        self.edge_arrows.add((arrow_x, wire_y))
+                        self.draw_routed_edge(
+                            (prev_end, wire_y),
+                            (arrow_x - 1, wire_y),
+                            prev_end + 3,
+                            set(),
+                        )
+                meta_width = (len(meta_specs) - 1) * column_step + box_width + 2 * CANVAS_PAD_X
+                chains_bottom = meta_y + watchdog_height
+
         watchdog_width = 0
-        total_height = dag_bottom + (CANVAS_PAD_Y if dag_bottom else 0)
+        total_height = chains_bottom + (CANVAS_PAD_Y if chains_bottom else 0)
         if watchdog_reports:
-            chain_y = dag_bottom + 2 if dag_bottom else CANVAS_PAD_Y
+            chain_y = chains_bottom + 2 if chains_bottom else CANVAS_PAD_Y
             for index, report_path in enumerate(watchdog_reports):
                 x = CANVAS_PAD_X + index * column_step
                 number = index + 1
@@ -449,11 +512,67 @@ class ExplorationGraph(ScrollView):
             )
             total_height = chain_y + watchdog_height + CANVAS_PAD_Y
 
-        self.canvas_width = max(dag_width, watchdog_width)
+        self.canvas_width = max(dag_width, meta_width, watchdog_width)
         self.canvas_height = total_height
         self.canvas_rows = [self.build_canvas_row(y) for y in range(self.canvas_height)]
         self.sync_animation_timer()
         self.flush_canvas(layout_changed=(self.canvas_width, self.canvas_height) != old_size)
+
+    def build_meta_chain_specs(
+        self,
+        manifest: MetaWorkflowManifest,
+        *,
+        live: bool,
+    ) -> list[tuple[MetaWorkflowNode, str, str, str, str, bool]]:
+        """Build `(node, color, status_label, glyph, tag, working)` entries for `Workflow v1..v3`."""
+        stage_names = {
+            "bootstrap": "Bootstrap",
+            "probe": "Post-probe",
+            "co_evolve": "Co-evolve",
+        }
+        specs: list[tuple[MetaWorkflowNode, str, str, str, str, bool]] = []
+        for record in manifest.history:
+            final_converged = manifest.converged and record.revision == manifest.revision
+            color = COLOR_GREEN if final_converged else COLOR_LAVENDER
+            tag = (
+                self.app.tr("Converged")
+                if final_converged
+                else self.app.tr("{count} files").format(count=len(record.changed_files))
+            )
+            specs.append(
+                (
+                    MetaWorkflowNode(record.revision),
+                    color,
+                    self.app.tr(stage_names.get(record.stage, "Post-probe")),
+                    "✓",
+                    tag,
+                    False,
+                )
+            )
+        if live and manifest.is_evolving_round and manifest.revision < manifest.max_revisions:
+            next_rev = manifest.revision + 1
+            specs.append(
+                (
+                    MetaWorkflowNode(next_rev),
+                    COLOR_LAVENDER,
+                    self.app.tr("Bootstrapping…" if next_rev == 1 else "Evolving…"),
+                    "●",
+                    self.app.team_graph.localize_group_badge("meta"),
+                    True,
+                )
+            )
+        elif not specs:
+            specs.append(
+                (
+                    MetaWorkflowNode(1),
+                    COLOR_LAVENDER,
+                    self.app.tr("Paused"),
+                    "◌",
+                    self.app.team_graph.localize_group_badge("meta"),
+                    False,
+                )
+            )
+        return specs
 
     def update_selection(self, selected: GraphNode | None) -> None:
         """Update deselected/selected card borders and connected lineage wires without re-layout."""

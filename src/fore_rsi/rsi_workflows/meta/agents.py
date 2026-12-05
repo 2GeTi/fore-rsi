@@ -13,10 +13,9 @@ from fore_rsi.config import AgentConfig
 from fore_rsi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from fore_rsi.workflow_runtimes.exploration_pool import query_explorations
 from fore_rsi.workflow_runtimes.knowledge_base import KnowledgeBase
+from fore_rsi.workflow_runtimes.meta_workflow_store import MetaRevisionStage
 from fore_rsi.workflow_runtimes.trajectory_digest import inspect_session_trajectories
 from fore_rsi.workflow_runtimes.types import RequiredText, SingleLineText
-
-from .package_store import MetaRevisionStage
 
 if TYPE_CHECKING:
     from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow

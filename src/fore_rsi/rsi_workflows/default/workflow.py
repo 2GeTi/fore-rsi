@@ -270,17 +270,16 @@ class DefaultWorkflow(BaseWorkflow):
                 if start_revision is not None and not self.stop_requested.is_set():
                     self.task.start_clock()
                     self.on_usage_updated(self.collect_usage())
-                    await self.before_exploration_start(workspace_id, start_revision)
                     if not self.task.should_stop and not self.stop_requested.is_set():
+                        extra_workers = tuple(
+                            self.extra_subflow_workers(workspace_id, start_revision)
+                        )
                         workers.extend((
                             self.subflow_tasks.create_task(self.relay_task_revisions(start_revision)),
                             self.subflow_tasks.create_task(self.experiments.run()),
                             self.subflow_tasks.create_task(run_watchdog_subflow(self, workspace_id)),
                             self.subflow_tasks.create_task(self.publish_task_reports()),
-                            *(
-                                self.subflow_tasks.create_task(coro)
-                                for coro in self.extra_subflow_workers(workspace_id, start_revision)
-                            ),
+                            *(self.subflow_tasks.create_task(coro) for coro in extra_workers),
                         ))
                         exploration = self.subflow_tasks.create_task(self.exploration.run())
                         workers.append(exploration)
@@ -347,6 +346,8 @@ class DefaultWorkflow(BaseWorkflow):
         if self.checkpoint.watchdog is not None:
             wg_name, wd_name, _ = self.checkpoint.watchdog
             paused.add((wg_name, wd_name))
+        for meta_agent_name in self.checkpoint.meta_members.values():
+            paused.add(("meta", meta_agent_name))
         for checker_name in self.checkpoint.checker_pool_agents:
             paused.add((CHECKERS_WORKGROUP_NAME, checker_name))
         for exp_member in self.checkpoint.experimenter_groups:
@@ -664,6 +665,12 @@ class DefaultWorkflow(BaseWorkflow):
                     review_num = max(review_num, wd_group.member(WatchdogAgent).review_number)
                 watchdog_entry = ("watchdog", wd_name, review_num)
 
+        meta_members = dict(self.checkpoint.meta_members)
+        if (meta_group := self.workgroups.workgroups_by_name.get("meta")) is not None:
+            meta_members.update(meta_group.saved_agent_names)
+            for agent in meta_group.agents.values():
+                meta_members[agent.role_name] = agent.agent_name
+
         retired_records: dict[str, list[str]] = {
             name: list(paths) for name, paths in self.checkpoint.retired_records.items()
         }
@@ -683,6 +690,7 @@ class DefaultWorkflow(BaseWorkflow):
                     "coordinator_name": self.workgroups.global_workgroup.saved_agent_names.get(
                         CoordinatorAgent.role_name, self.checkpoint.coordinator_name
                     ),
+                    "meta_members": meta_members,
                     "retired_records": retired_records,
                 }
             )
@@ -719,6 +727,7 @@ class DefaultWorkflow(BaseWorkflow):
             baseline_settled=self.exploration.baseline_settled,
             baseline_attempts=self.exploration.baseline_attempts,
             watchdog=watchdog_entry,
+            meta_members=meta_members,
             checker_pool_agents=(
                 self.checker_pool.snapshot_agent_names()
                 if self.checker_pool is not None
@@ -823,19 +832,12 @@ class DefaultWorkflow(BaseWorkflow):
             if role_name != CoordinatorAgent.role_name
         }
 
-    async def before_exploration_start(
-        self,
-        workspace_id: str,
-        start_revision: TaskRevision,
-    ) -> None:
-        """Hook awaited once `start_revision` is active before launching team subflows."""
-
     def extra_subflow_workers(
         self,
         workspace_id: str,
         start_revision: TaskRevision,
     ) -> Sequence[Coroutine[Any, Any, object]]:
-        """Return additional background subflow coroutines to supervise alongside exploration."""
+        """Prepare any subclass subflow state and return background coroutines supervised with exploration."""
         return ()
 
     def active_prompts_dirs(self) -> tuple[Path, ...]:

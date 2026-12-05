@@ -58,7 +58,7 @@ fore-rsi resume --session sglang-throughput
 
 # 恢复时可选覆盖工作流、入口模型/推理强度或重试预算
 fore-rsi resume --session sglang-throughput --model gpt-5.4 --effort high
-fore-rsi resume --session sglang-throughput --workflow outputs/sglang-throughput/meta_workflow/evolved_inference/workflow.py:EvolvedInferenceWorkflow
+fore-rsi resume --session sglang-throughput --workflow outputs/sglang-throughput/meta_workflow
 ```
 
 - 要求在交互式终端中执行且目标会话已存在（省略 `--session` 时为 `default`）；会话不存在或传入 `--task`、`--harness`、`--reference` 时以退出码 `2` 退出。
@@ -142,7 +142,7 @@ fore-rsi delete --session sglang-throughput
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--workflow NAME \| MODULE:CLASS \| FILE.py:CLASS` | `default` | 内置工作流名称（`default`、`inference`、`meta_default` 或 `meta_inference`，兼容 `meta-default` 与 `meta-inference` 别名）、通过 `fore_rsi.workflows` entry point 安装的插件名（含 `meta_<plugin>`）、Python `module:ClassName` 类路径，或 `<path/to/file.py>:ClassName` 工作流文件路径 |
+| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | 内置工作流名称（`default`、`inference`、`meta_default` 或 `meta_inference`，兼容 `meta-default` 与 `meta-inference` 别名）、通过 `fore_rsi.workflows` entry point 安装的插件名（含 `meta_<plugin>`）、会话产物 `<output-dir>/<session>/meta_workflow`（或工作流包）目录、`<path/to/file.py>[:ClassName]` 文件路径，或 Python `module:ClassName` 类路径 |
 | `--task PATH` | 无 | 按当前工作目录解析的 Markdown 任务文件路径，启动后自动交由入口 Agent 读取并启动团队 |
 | `--reference SESSION [SESSION ...]` | 无 | 指定一个或多个已有历史会话名，以只读方式暴露其 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/` 目录，让新团队按任务兼容性自主迁入已验证的 `#0` 基线、`mature` 前沿节点与 `knowledge_base/` 条目作为起点，或只读查阅代码与评测方案，不修改原会话。支持空格分隔多个名称（`--reference s1 s2`）或重复传参 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 入口 Agent 及未单独指定 `harness` 的角色默认使用的原生 CLI 后端（兼容 `antigravity` 别名） |
@@ -209,6 +209,8 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话复用缓存（`--c
 ├── meta_workflow/
 │   ├── manifest.json
 │   ├── changelog.md
+│   ├── revisions/
+│   │   └── v1..v3/
 │   ├── <workflow_slug>/
 │   │   ├── workflow.py
 │   │   ├── prompts/
@@ -242,6 +244,7 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话复用缓存（`--c
 | `workspaces/<id>-<name>/` | `default` 工作流中与探索节点编号一一对应的候选代码目录与 Git worktree |
 | `watchdog/` | `published.json` 报告顺序索引及历次 Watchdog 巡查生成的 `<watchdog>-review-<n>.md` 报告文件 |
 | `knowledge_base/` | 会话内提炼沉淀的 `knowledge/`（已实证的领域机理与证伪结论）与 `meta-knowledge/`（Watchdog 及团队提炼的研究与协作元知识），与工作流内置基线保持同构的五段式 Markdown 结构 |
+| `meta_workflow/` | `meta_*` 工作流生成的会话级工作流演进产物，包含 `manifest.json`、`changelog.md`、`revisions/v1..v3/` 版本快照、可直接通过 `--workflow <session>/meta_workflow` 复用的 `<workflow_slug>/` 工作流包，以及针对 ForeRSI `base` 的 `base_patches/` 补丁提案 |
 | `runtime/workflow.json` | 会话名称、工作流标识、所选后端、绑定的 `cache_dir`、记录状态，以及宿主进程的 PID 与创建时间戳 |
 | `runtime/workflow.log` | 后台工作流宿主进程的默认 Python 诊断日志文件 |
 | `runtime/usage.json` | 去重后的模型 Token 用量、按成员/角色/模型拆分的估算美元成本（含原生子代理与 `delegate_subagent` 调用）、活跃运行时长与实验算力汇总 |

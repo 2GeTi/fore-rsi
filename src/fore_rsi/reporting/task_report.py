@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections import Counter
 from collections.abc import Sequence
@@ -37,6 +36,12 @@ from fore_rsi.workflow_runtimes.knowledge_base import (
     META_KNOWLEDGE_KIND,
     KnowledgeBase,
     KnowledgeEntry,
+)
+from fore_rsi.workflow_runtimes.meta_workflow_store import (
+    BASE_PATCHES_DIR_NAME,
+    CHANGELOG_FILENAME,
+    META_WORKFLOW_DIR_NAME,
+    MetaWorkflowStore,
 )
 from fore_rsi.workflow_runtimes.task import TaskBudgets, read_task_budgets
 from fore_rsi.workflow_runtimes.watchdog_reports import WatchdogReports
@@ -636,32 +641,27 @@ def format_knowledge_report_entries(
 
 
 def format_meta_workflow_report(session_directory: Path) -> dict[str, object] | None:
-    """Build relative Markdown links for `<session>/meta_workflow/manifest.json` when present."""
-    manifest_path = session_directory / "meta_workflow" / "manifest.json"
-    if not manifest_path.is_file():
-        return None
+    """Build relative Markdown links from `MetaWorkflowStore` when `<session>/meta_workflow/` exists."""
+    store = MetaWorkflowStore(session_directory)
     try:
-        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = store.read_manifest()
     except (OSError, ValueError):
         return None
-    if not isinstance(raw, dict):
+    if manifest is None:
         return None
-    revision = raw.get("revision")
-    patches = raw.get("base_patches")
-    patch_count = len(patches) if isinstance(patches, list) else 0
-    if not (isinstance(revision, int) and revision > 0) and patch_count == 0:
+    patch_count = len(manifest.base_patches)
+    if manifest.revision <= 0 and patch_count == 0:
         return None
-    slug = str(raw.get("workflow_slug") or "evolved_default")
-    readme_rel = f"meta_workflow/{slug}/README.md"
-    changelog_rel = "meta_workflow/changelog.md"
-    patches_rel = "meta_workflow/base_patches/index.md"
+    readme_rel = f"{META_WORKFLOW_DIR_NAME}/{manifest.workflow_slug}/README.md"
+    changelog_rel = f"{META_WORKFLOW_DIR_NAME}/{CHANGELOG_FILENAME}"
+    patches_rel = f"{META_WORKFLOW_DIR_NAME}/{BASE_PATCHES_DIR_NAME}/index.md"
     return {
-        "slug": slug,
-        "revision": revision if isinstance(revision, int) else 0,
-        "converged": bool(raw.get("converged")),
+        "slug": manifest.workflow_slug,
+        "revision": manifest.revision,
+        "converged": manifest.converged,
         "readme_url": quote(readme_rel),
         "changelog_url": (
-            quote(changelog_rel) if (session_directory / changelog_rel).is_file() else None
+            quote(changelog_rel) if store.changelog_path.is_file() else None
         ),
         "patch_count": patch_count,
         "patches_url": (

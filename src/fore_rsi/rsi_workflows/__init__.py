@@ -70,14 +70,40 @@ def create_workflow_runner(
 
 
 def canonicalize_workflow_spec(workflow_spec: str) -> str:
-    """Normalize `meta-<name>` aliases to `meta_<name>` and resolve `<file.py>:ClassName` paths."""
+    """Normalize `meta-<name>` aliases and resolve workflow directory or `.py` file paths."""
     spec = workflow_spec.strip()
-    if ":" in spec:
-        module_or_path, _, class_name = spec.rpartition(":")
+    module_or_path, sep, class_name = spec.rpartition(":")
+    has_class_suffix = bool(
+        sep
+        and "/" not in class_name
+        and "\\" not in class_name
+        and not (len(module_or_path) == 1 and module_or_path.isalpha())
+    )
+    if has_class_suffix:
         if module_or_path.endswith(".py"):
             resolved = Path(module_or_path).expanduser().resolve()
             return f"{resolved}:{class_name}"
         return spec
+    if spec in BUILTIN_WORKFLOWS:
+        return spec
+    looks_like_path = (
+        spec.endswith(".py")
+        or "/" in spec
+        or "\\" in spec
+        or spec.startswith((".", "~"))
+    )
+    candidate = Path(spec).expanduser()
+    if looks_like_path or (
+        candidate.is_dir()
+        and ((candidate / "manifest.json").is_file() or (candidate / "workflow.py").is_file())
+    ):
+        from fore_rsi.workflow_runtimes.meta_workflow_store import (
+            resolve_workflow_path_spec,
+        )
+
+        resolved_spec = resolve_workflow_path_spec(spec)
+        if resolved_spec is not None:
+            return resolved_spec
     if match := META_ALIAS_RE.fullmatch(spec):
         return f"meta_{match[1].replace('-', '_')}"
     return spec
@@ -109,9 +135,10 @@ def validate_saved_workflow_session(workflow_spec: str, session_directory: Path)
 
 
 def load_workflow_class(workflow_spec: str) -> type[BaseWorkflow]:
-    """Resolve `workflow_spec` by name, `module:ClassName`, or `file.py:ClassName` and verify contracts.
+    """Resolve `workflow_spec` by name, directory, `module:ClassName`, or `file.py:ClassName`.
 
     Resolution order:
+        workflow dir / `.py`  --> `canonicalize_workflow_spec` -> `<file.py>:ClassName`
         `<file.py>:ClassName` --> `load_workflow_class_from_file`
         `module:ClassName`    --> add cwd & project root to `sys.path` --> `pkgutil.resolve_name`
         built-in name         --> `BUILTIN_WORKFLOWS[spec]`            --> `pkgutil.resolve_name`
@@ -127,7 +154,7 @@ def load_workflow_class(workflow_spec: str) -> type[BaseWorkflow]:
     if ":" in spec:
         module_or_path, _, class_name = spec.rpartition(":")
         if module_or_path.endswith(".py"):
-            from fore_rsi.rsi_workflows.meta.package_store import (
+            from fore_rsi.workflow_runtimes.meta_workflow_store import (
                 load_workflow_class_from_file,
             )
 
@@ -159,7 +186,7 @@ def load_workflow_class(workflow_spec: str) -> type[BaseWorkflow]:
             available = ", ".join(available_workflow_names())
             raise ValueError(
                 f"Unknown workflow {workflow_spec!r}. "
-                f"Available workflows: {available} (or pass module:ClassName or path/workflow.py:ClassName)."
+                f"Available workflows: {available} (or pass a meta_workflow directory, path/workflow.py, or module:ClassName)."
             )
 
     # Stage 2: Enforce concrete `BaseWorkflow` subclass and required `workflow_name` identifier.

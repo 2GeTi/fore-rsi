@@ -29,7 +29,6 @@ if TYPE_CHECKING:
     from fore_rsi.rsi_workflows.default.workflow import DefaultWorkflow
     from fore_rsi.rsi_workflows.inference.workflow import InferenceWorkflow
     from fore_rsi.rsi_workflows.meta.agents import MetaArchitectAgent, MetaCheckerAgent
-    from fore_rsi.rsi_workflows.meta.package_store import MetaWorkflowStore
     from fore_rsi.rsi_workflows.meta.workflow import (
         MetaDefaultWorkflow,
         MetaInferenceWorkflow,
@@ -57,6 +56,7 @@ if TYPE_CHECKING:
         validate_knowledge_markdown,
         validate_knowledge_tree,
     )
+    from fore_rsi.workflow_runtimes.meta_workflow_store import MetaWorkflowStore
     from fore_rsi.workflow_runtimes.run_state import WorkflowState
     from fore_rsi.workflow_runtimes.trajectory_digest import (
         build_trajectory_digest,
@@ -85,7 +85,7 @@ LAZY_EXPORTS = {
     "MetaCheckerAgent": "fore_rsi.rsi_workflows.meta.agents:MetaCheckerAgent",
     "MetaDefaultWorkflow": "fore_rsi.rsi_workflows.meta.workflow:MetaDefaultWorkflow",
     "MetaInferenceWorkflow": "fore_rsi.rsi_workflows.meta.workflow:MetaInferenceWorkflow",
-    "MetaWorkflowStore": "fore_rsi.rsi_workflows.meta.package_store:MetaWorkflowStore",
+    "MetaWorkflowStore": "fore_rsi.workflow_runtimes.meta_workflow_store:MetaWorkflowStore",
     "ModelPricing": "fore_rsi.agent_runtimes.pricing:ModelPricing",
     "PricingTier": "fore_rsi.agent_runtimes.pricing:PricingTier",
     "Quota": "fore_rsi.workflow_runtimes.agent_scheduler:Quota",

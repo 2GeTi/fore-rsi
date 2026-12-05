@@ -3671,7 +3671,7 @@ async def run_meta_workflow_checks(
         .read_text(encoding="utf-8")
         .replace(
             "return {}",
-            'return {"evolved_gate": "FAST_SCREEN_GATE_ACTIVE"}',
+            'return {"evolved_gate": "FAST_SCREEN_GATE_V1"}',
         ),
         encoding="utf-8",
     )
@@ -3721,11 +3721,23 @@ async def run_meta_workflow_checks(
             "knowledge_base/meta-knowledge/evaluation/fast-screen-gate.md",
         ],
     )
+    (pkg_dir / "workflow.py").write_text(
+        (pkg_dir / "workflow.py")
+        .read_text(encoding="utf-8")
+        .replace("FAST_SCREEN_GATE_V1", "FAST_SCREEN_GATE_V2"),
+        encoding="utf-8",
+    )
     manifest = meta_wf.meta_store.commit_revision(
         manifest,
         stage="probe",
         summary="Refine v2 after Probe Wave 1 trajectories.",
-        changed_files=["prompts/explorer/system.j2"],
+        changed_files=["workflow.py", "prompts/explorer/system.j2"],
+    )
+    (pkg_dir / "workflow.py").write_text(
+        (pkg_dir / "workflow.py")
+        .read_text(encoding="utf-8")
+        .replace("FAST_SCREEN_GATE_V2", "FAST_SCREEN_GATE_ACTIVE"),
+        encoding="utf-8",
     )
     manifest = meta_wf.meta_store.commit_revision(
         manifest,
@@ -3928,6 +3940,281 @@ async def run_meta_workflow_checks(
         pass
     else:
         raise AssertionError("Expected corrupted `meta_workflow/manifest.json` to fail `validate_saved_session`.")
+
+    # Verify `revisions/v1..v3/` archival, directory / `.py` `--workflow` resolution,
+    # non-blocking `extra_subflow_workers`, `checkpoint.meta_members`, and `Work progress` TUI views.
+    for rev_idx in (1, 2, 3):
+        snap_wf = meta_wf.meta_store.revision_snapshot_directory(rev_idx) / "workflow.py"
+        if not snap_wf.is_file():
+            raise AssertionError(f"Missing archived revision snapshot: {snap_wf}")
+    from fore_rsi.workflow_runtimes.meta_workflow_store import (
+        resolve_workflow_path_spec,
+    )
+
+    rev2_dir = meta_wf.meta_store.revision_snapshot_directory(2)
+    for manifest_backed in (
+        str(meta_wf.meta_store.directory),
+        str(pkg_dir),
+        str(rev2_dir),
+        str(rev2_dir / "workflow.py"),
+    ):
+        resolved_path_spec = resolve_workflow_path_spec(manifest_backed)
+        if not resolved_path_spec or not resolved_path_spec.endswith(":EvolvedDefaultWorkflow"):
+            raise AssertionError(
+                f"Expected manifest-backed spec {manifest_backed!r} -> *:EvolvedDefaultWorkflow, got {resolved_path_spec!r}"
+            )
+    for target_spec in (
+        str(meta_wf.meta_store.directory),
+        str(pkg_dir),
+        str(rev2_dir),
+        str(pkg_dir / "workflow.py"),
+    ):
+        loaded_dir_cls = load_workflow_class(target_spec)
+        if loaded_dir_cls.__name__ != "EvolvedDefaultWorkflow":
+            raise AssertionError(f"Expected {target_spec!r} to load `EvolvedDefaultWorkflow`, got {loaded_dir_cls}")
+
+    from fore_rsi.rsi_workflows.default.checkpoint import (
+        DefaultWorkflowCheckpoint,
+        load_checkpoint,
+        save_checkpoint,
+    )
+    from fore_rsi.rsi_workflows.default.subflows.experiment_subflow import (
+        ExperimentSubflow,
+    )
+    from fore_rsi.workflow_runtimes.task import TaskSubmission
+
+    meta_inf.exploration = ExplorationSubflow(meta_inf, "")
+    meta_inf.experiments = ExperimentSubflow(meta_inf, "")
+    rev1 = meta_inf.task.publish_task(
+        TaskSubmission.model_validate(
+            {
+                "goal": "Optimize inference latency",
+                "constraints": {
+                    "common_constraints": {},
+                    "resources": {"deployment_resources": {}, "experiment_resources": {}},
+                    "stop_conditions": [],
+                },
+                "agent_team": {"roles": {}, "team_comments": []},
+                "environment_variables": {},
+                "task_comments": [],
+            }
+        )
+    )
+    coros = meta_inf.extra_subflow_workers("", rev1)
+    for coro in coros:
+        coro.close()
+    inf_manifest = meta_inf.meta_store.read_manifest()
+    if (
+        meta_inf.explorer_quota_cap != 2
+        or inf_manifest is None
+        or inf_manifest.active_stage != "bootstrapping"
+    ):
+        raise AssertionError(f"Expected non-blocking `extra_subflow_workers` to prime probe cap & stage: {inf_manifest}")
+
+    # Verify `wait_for_probe_evidence` ignores `--reference` (`reused_from`) and pre-`v1` items until a post-`v1` candidate settles.
+    assert meta_inf.meta_subflow is not None
+    meta_inf.exploration_pool.add(
+        ExplorationItem(exploration_id="0", name="Base", description="Base", status="mature"),
+        task_revision_number=1,
+    )
+    meta_inf.exploration_pool.add(
+        ExplorationItem(
+            exploration_id="1",
+            name="Adopted",
+            description="From --reference",
+            status="mature",
+            reused_from="prior:#1",
+        ),
+        task_revision_number=1,
+    )
+    meta_inf.exploration_pool.add(
+        ExplorationItem(
+            exploration_id="2",
+            name="PreV1",
+            description="Settled before v1",
+            status="mature",
+        ),
+        task_revision_number=1,
+    )
+    probe_wait_task = asyncio.create_task(
+        meta_inf.meta_subflow.wait_for_probe_evidence(
+            pre_v1_progress={"2": ("mature", 0)},
+            friction_watermark=0,
+        )
+    )
+    await asyncio.sleep(0.05)
+    if probe_wait_task.done():
+        raise AssertionError("`wait_for_probe_evidence` woke prematurely on `--reference` / pre-`v1` items.")
+    meta_inf.exploration_pool.add(
+        ExplorationItem(
+            exploration_id="3",
+            name="PostV1Probe",
+            description="Probed under v1",
+            status="mature",
+        ),
+        task_revision_number=1,
+    )
+    meta_inf.request_report_refresh()
+    await asyncio.wait_for(probe_wait_task, timeout=2.0)
+
+    save_checkpoint(
+        meta_sess,
+        DefaultWorkflowCheckpoint(
+            coordinator_name="coordinator",
+            meta_members={
+                "MetaArchitect": "metaarchitect-1",
+                "MetaChecker": "metachecker-1",
+            },
+        ),
+    )
+    restored_ckpt = load_checkpoint(meta_sess)
+    meta_wf.checkpoint = restored_ckpt
+    if restored_ckpt.meta_members != {
+        "MetaArchitect": "metaarchitect-1",
+        "MetaChecker": "metachecker-1",
+    }:
+        raise AssertionError(f"Expected `meta_members` in checkpoint: {restored_ckpt.meta_members}")
+    if any(wg == "meta" for wg, _ in meta_wf.paused_checkpoint_members()):
+        raise AssertionError("Converged `meta` members must not be marked `PAUSED` on standby mount.")
+
+    import io
+
+    from rich.console import Console
+    from textual.widgets import Static, Tab
+
+    from fore_rsi.ui.tui.work_progress.agent_team_graph import (
+        AgentMemberSnapshot,
+        AgentTeamSnapshot,
+        build_agent_team_snapshot,
+    )
+    from fore_rsi.ui.tui.work_progress.app import WorkProgressApp
+    from fore_rsi.ui.tui.work_progress.exploration_graph import MetaWorkflowNode
+    from fore_rsi.ui.tui.work_progress.overview_tab import active_prenode_activities
+    from fore_rsi.ui.tui.work_progress.workflow_tab import render_workflow_view
+
+    ckpt_team = build_agent_team_snapshot(None, restored_ckpt.model_dump())
+    if {m.agent for m in ckpt_team.members if m.workgroup == "meta"} != {
+        "metaarchitect-1",
+        "metachecker-1",
+    }:
+        raise AssertionError(f"Expected checkpoint team snapshot to retain `meta` members: {ckpt_team}")
+
+    meta_app = WorkProgressApp(meta_sess)
+    async with meta_app.run_test(size=(130, 42)) as pilot:
+        await pilot.pause()
+        if not meta_app.query_one("#workflow-tab", Tab).display:
+            raise AssertionError("Expected `#workflow-tab` visible on `meta_*` session.")
+        masthead_txt = str(meta_app.query_one("#session-status", Static).render())
+        lineage_txt = str(meta_app.graph.canvas_surface.render())
+        if (
+            "Workflow v3" not in masthead_txt
+            or "1 patch" not in masthead_txt
+            or "Workflow v1" not in lineage_txt
+            or "Workflow v2" not in lineage_txt
+            or "Workflow v3" not in lineage_txt
+        ):
+            raise AssertionError(
+                f"Expected `Workflow v1..v3` in masthead & Lineage graph:\nmasthead={masthead_txt!r}\nlineage={lineage_txt!r}"
+            )
+
+        meta_app.team_snapshot = AgentTeamSnapshot(
+            members=(
+                AgentMemberSnapshot(
+                    "meta",
+                    "metaarchitect-1",
+                    "MetaArchitect",
+                    "retired",
+                ),
+                AgentMemberSnapshot(
+                    "meta",
+                    "metachecker-1",
+                    "MetaChecker",
+                    "retired",
+                ),
+            )
+        )
+        meta_app.team_graph.show_team(meta_app.team_snapshot, live=True)
+        team_txt = str(meta_app.team_graph.canvas_surface.render())
+        meta_app.team_graph.show_team(meta_app.team_snapshot, live=False)
+        paused_team_txt = str(meta_app.team_graph.canvas_surface.render())
+        if (
+            "Workflow evolution · v3/3 ✓" not in team_txt
+            or "Converged (v3)" not in team_txt
+            or "Finished" in team_txt
+            or "Converged (v3)" not in paused_team_txt
+        ):
+            raise AssertionError(
+                f"Expected `Workflow evolution` & `Converged (v3)` in live & paused AgentTeamGraph:\n{team_txt}\n---\n{paused_team_txt}"
+            )
+
+        # Verify live probe banner `(probe)` and `bootstrap_workflow` pre-node activity.
+        saved_manifest = meta_app.meta_manifest
+        assert saved_manifest is not None
+        try:
+            meta_app.meta_manifest = saved_manifest.model_copy(
+                update={"revision": 1, "converged": False, "active_stage": "probing"}
+            )
+            meta_app.session_progress = meta_app.session_progress.__class__((2, 2))
+            meta_app.show_session_status()
+            probe_masthead = str(meta_app.query_one("#session-status", Static).render())
+            meta_app.team_snapshot = AgentTeamSnapshot(
+                members=(
+                    AgentMemberSnapshot(
+                        "meta",
+                        "metaarchitect-1",
+                        "MetaArchitect",
+                        "running",
+                        step="bootstrap_workflow",
+                    ),
+                )
+            )
+            meta_prenode = active_prenode_activities(meta_app.details)
+            if (
+                "2/2 (probe)" not in probe_masthead
+                or "Workflow v1 · Probing" not in probe_masthead
+                or meta_prenode != [("meta (metaarchitect-1)", "Bootstrapping workflow…")]
+            ):
+                raise AssertionError(
+                    f"Unexpected probe masthead or prenode: masthead={probe_masthead!r}, prenode={meta_prenode!r}"
+                )
+        finally:
+            meta_app.meta_manifest = saved_manifest
+
+        await meta_app.action_select_meta_revision(1)
+        await meta_app.action_toggle_meta_file("workflow.py")
+        await meta_app.action_toggle_base_patch("scheduler-slot-telemetry")
+        await pilot.pause()
+        v1_console = Console(file=io.StringIO(), width=120, record=True)
+        v1_console.print(render_workflow_view(meta_app.details))
+        v1_text = v1_console.export_text()
+        if (
+            meta_app.details.tab != "workflow-tab"
+            or "revisions/v1" not in v1_text
+            or "FAST_SCREEN_GATE_V1" not in v1_text
+            or "FAST_SCREEN_GATE_ACTIVE" in v1_text
+        ):
+            raise AssertionError(f"Expected `revisions/v1/` snapshot code in `workflow-tab`:\n{v1_text}")
+
+        await meta_app.select_node(MetaWorkflowNode(3))
+        await pilot.pause()
+        wf_console = Console(file=io.StringIO(), width=120, record=True)
+        wf_console.print(render_workflow_view(meta_app.details))
+        wf_text = wf_console.export_text()
+        if (
+            meta_app.details.tab != "workflow-tab"
+            or "--workflow" not in wf_text
+            or "FAST_SCREEN_GATE_ACTIVE" not in wf_text
+            or "Proposed telemetry hook" not in wf_text
+        ):
+            raise AssertionError(f"Expected expanded workflow code & base patch in `workflow-tab`:\n{wf_text}")
+
+        meta_app.apply_language("zh")
+        await pilot.pause()
+        zh_console = Console(file=io.StringIO(), width=120, record=True)
+        zh_console.print(render_workflow_view(meta_app.details))
+        zh_text = zh_console.export_text()
+        if "工作流演进" not in zh_text or "独立复用命令" not in zh_text or "底座补丁建议" not in zh_text:
+            raise AssertionError(f"Expected Chinese localization in `workflow-tab`:\n{zh_text}")
 
 
 async def verify_scalable_pool_usage_and_reporting() -> None:

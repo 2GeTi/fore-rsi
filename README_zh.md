@@ -199,8 +199,8 @@ fore-rsi delete --session sglang-throughput
 
 真实系统的第一层探索与评测往往耗时数小时乃至数十小时，不可能把整轮任务当作黑盒反复重头试错。ForeRSI 的工作流层（`--workflow meta_default --task task.md` 或 `--workflow meta_inference --task task.md`）支持在第一层持续推进任务的同时在线共演化工作流，最多不超三次迭代即收敛到位：
 
-1. 轻量探测与深度轨迹归因：`MetaArchitect` 与 `MetaChecker` 先在受控探测并发下生成面向当前任务的初始工作流（`v1`），随后结合结构化轨迹取证——Token 与算力占用比、快筛分级比例、Checker 驳回原因、工具校验报错及成员对话记录——完成主跃迁改版（`v2`）并放开全量团队并发，必要时在中后期再做最多一次精调（`v3`）后静默挂起。
-2. 新工作流代码空间隔离与基础补丁提案：二层演进仅在 `<output-dir>/<session>/meta_workflow/<slug>/` 内新建并修改专属工作流包（`workflow.py`、`.j2` 提示词覆盖层与 `knowledge_base/`），在线热挂载至当前会话而不丢弃 `#0` 基线、`mature` 前沿节点或热缓存，结束后可直接通过 `--workflow <path>/workflow.py:<ClassName>` 独立复用；凡涉及 ForeRSI 自身 `base` 代码的改进建议，统一以 `.patch` 补丁形式输出至 `<session>/meta_workflow/base_patches/`，交由人类在基础设施层审阅采纳。
+1. 轻量探测与深度轨迹归因：`MetaArchitect` 与 `MetaChecker` 在受控探测并发下与 `#0` 基线预热并发生成面向当前任务的初始工作流（`v1`），随后结合结构化轨迹取证——Token 与算力占用比、快筛分级比例、Checker 驳回原因、工具校验报错及成员对话记录——完成主跃迁改版（`v2`）并放开全量团队并发，必要时在中后期再做最多一次精调（`v3`）后静默挂起。
+2. 新工作流代码空间隔离与基础补丁提案：二层演进仅在会话产物 `<output-dir>/<session>/meta_workflow/` 内新建并修改专属工作流包（`<slug>/workflow.py`、`.j2` 提示词覆盖层、`knowledge_base/` 及 `revisions/v1..v3/` 版本快照），在线热挂载至当前会话而不丢弃 `#0` 基线、`mature` 前沿节点或热缓存，在终端 `Work progress` 中实时展示 `Workflow v1..v3` 演进链与代码差异，并支持后续直接通过 `--workflow <output-dir>/<session>/meta_workflow` 独立复用；凡涉及 ForeRSI 自身 `base` 代码的改进建议，统一以 `.patch` 补丁形式输出至 `<session>/meta_workflow/base_patches/`，交由人类在基础设施层审阅采纳。
 
 ### 基础设施层：演进底层基础设施
 

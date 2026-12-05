@@ -67,6 +67,7 @@ class DefaultWorkflowCheckpoint(BaseModel):
     baseline_settled: bool = False
     baseline_attempts: int = 0
     watchdog: tuple[str, str, int] | None = None
+    meta_members: dict[str, str] = Field(default_factory=dict)
     checker_pool_agents: list[str] = Field(default_factory=list)
     experimenter_groups: list[ExperimenterGroupCheckpoint] = Field(default_factory=list)
     exploration_groups: list[ExplorationGroupCheckpoint] = Field(default_factory=list)
@@ -186,6 +187,17 @@ def load_checkpoint(session_directory: Path) -> DefaultWorkflowCheckpoint:
             and agent_name not in checkpoint.checker_pool_agents
         ):
             checkpoint.checker_pool_agents.append(agent_name)
+        if workgroup_name == "meta":
+            if (
+                agent_name.startswith("metaarchitect-")
+                and "MetaArchitect" not in checkpoint.meta_members
+            ):
+                checkpoint.meta_members["MetaArchitect"] = agent_name
+            elif (
+                agent_name.startswith("metachecker-")
+                and "MetaChecker" not in checkpoint.meta_members
+            ):
+                checkpoint.meta_members["MetaChecker"] = agent_name
 
     if checkpoint.watchdog is not None:
         wg_name, wd_name, saved_num = checkpoint.watchdog
