@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "forersi"
 version = "0.0.1"
 description = "An RSI framework for agent teams that explore, execute, and improve through feedback."
-readme = "README.md"
+dynamic = ["readme"]
 requires-python = ">=3.13"
 license = "Apache-2.0"
 license-files = [
@@ -14,6 +14,17 @@ license-files = [
     "terminal/LICENSE",
     "terminal/vendor/libghostty-vt/LICENSE",
     "terminal/vendor/portable-pty/LICENSE.md",
+]
+keywords = ["agents", "rsi", "self-improvement", "optimization", "workflow"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development",
 ]
 dependencies = [
     "agent-client-protocol>=1.1,<2",
@@ -32,6 +43,12 @@ dependencies = [
     "uvicorn>=0.31.1,<1",
     "websockets>=17,<18",
 ]
+
+[project.urls]
+Homepage = "https://github.com/shiweijiezero/fore-rsi"
+Repository = "https://github.com/shiweijiezero/fore-rsi"
+Documentation = "https://github.com/shiweijiezero/fore-rsi/blob/main/docs/guide.md"
+Issues = "https://github.com/shiweijiezero/fore-rsi/issues"
 
 [project.scripts]
 forersi = "forersi.__main__:cli"

@@ -4,6 +4,7 @@
 """Build ForeRSI's private terminal as part of its Python distribution."""
 
 import os
+import re
 import tomllib
 from collections.abc import Sequence
 from pathlib import Path
@@ -12,6 +13,30 @@ from setuptools import Distribution, setup
 from setuptools.command.bdist_wheel import bdist_wheel
 from setuptools_rust import Binding, RustExtension
 from setuptools_rust.build import build_rust
+
+REPO_URL = "https://github.com/shiweijiezero/fore-rsi"
+RAW_REPO_URL = "https://raw.githubusercontent.com/shiweijiezero/fore-rsi"
+
+
+def build_pypi_readme(readme_path: Path, version: str) -> str:
+    """Resolve relative repository asset and document links in `README.md` for PyPI rendering."""
+    ref = f"v{version}"
+    text = readme_path.read_text(encoding="utf-8")
+    text = re.sub(
+        r'(\b(?:src|srcset)=")(?!https?://|/|#)([^"]+)',
+        rf"\1{RAW_REPO_URL}/{ref}/\2",
+        text,
+    )
+    text = re.sub(
+        r'(\bhref=")(?!https?://|mailto:|#)([^"]+)',
+        rf"\1{REPO_URL}/blob/{ref}/\2",
+        text,
+    )
+    return re.sub(
+        r"(\[[^\]]+\]\()(?!https?://|mailto:|#)([^)\s]+)(\))",
+        rf"\1{REPO_URL}/blob/{ref}/\2\3",
+        text,
+    )
 
 
 class DataDistribution(Distribution):
@@ -56,6 +81,8 @@ with (root / "terminal/rust-toolchain.toml").open("rb") as source:
 # regular and editable environments. Only project.scripts adds a PATH command.
 setup(
     distclass=DataDistribution,
+    long_description=build_pypi_readme(root / "README.md", project["version"]),
+    long_description_content_type="text/markdown",
     data_files=[("libexec/forersi", [
         "terminal/src/integration/assets/pi/herdr-agent-state.ts",
         # Companion runtime scripts mirrored by `stage_runtime_asset` with `libexec/` fallback.
