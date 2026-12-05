@@ -370,7 +370,7 @@ class ProgressDetails(Vertical):
                 return
             header = section_heading(
                 f"{self.app.tr('Watchdog report')} #{number}",
-                str(rel_path),
+                rel_path.as_posix(),
             )
             if self.read_error:
                 review_body: RenderableType = Text(

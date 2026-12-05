@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 from collections.abc import Collection
 from contextlib import suppress
@@ -16,7 +15,7 @@ from typing import TYPE_CHECKING
 from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import remove_directory_tree, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.workspace_provisioning import prune_git_worktrees
@@ -124,7 +123,7 @@ def reclaim_retired_workspaces(
             archive_retired_workspace(resolved, patch_file)
         if (resolved / ".git").is_file():
             pruned_git = True
-        shutil.rmtree(resolved, ignore_errors=True)
+        remove_directory_tree(resolved, ignore_errors=True)
         if not resolved.exists():
             reclaimed.append(item.exploration_id)
 
@@ -584,10 +583,11 @@ def format_untracked_file_diff(rel_posix: str, text: str, *, executable: bool = 
     a_path = format_git_patch_path("a", rel_posix)
     b_path = format_git_patch_path("b", rel_posix)
     header = f"diff --git {a_path} {b_path}\nnew file mode {mode}\n"
-    if not text:
+    normalized = text.replace("\r\n", "\n")
+    if not normalized:
         return header
-    has_trailing_newline = text.endswith("\n")
-    lines = text[:-1].split("\n") if has_trailing_newline else text.split("\n")
+    has_trailing_newline = normalized.endswith("\n")
+    lines = normalized[:-1].split("\n") if has_trailing_newline else normalized.split("\n")
     count_spec = "1" if len(lines) == 1 else f"1,{len(lines)}"
     body = "".join(f"+{line}\n" for line in lines)
     if not has_trailing_newline:
