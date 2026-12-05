@@ -145,7 +145,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Outcome": "实验结论",
     "Experiment details": "实验记录",
     "Experiment running…": "评测运行中…",
-    "Duration": "实验耗时",
+    "Duration": "耗时",
     "estimated {duration}": "预计 {duration}",
     "actual {duration}": "实测 {duration}",
     "prior stages: {stages}": "前序阶段：{stages}",

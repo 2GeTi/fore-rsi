@@ -49,10 +49,10 @@
 {% endif -%}
 {% if efficiency_cost.node_rows %}
 
-| {{ '节点' if is_zh else 'Node' }} | {{ '调用次数' if is_zh else 'Calls' }} | {{ '未缓存输入' if is_zh else 'Uncached input' }} | {{ '缓存读取' if is_zh else 'Cache read' }} | {{ '缓存写入' if is_zh else 'Cache write' }} | {{ '输出' if is_zh else 'Output' }} | {{ '总 Token' if is_zh else 'Total tokens' }} | {{ '估算成本 (USD)' if is_zh else 'Est. cost (USD)' }} |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| {{ '节点' if is_zh else 'Node' }} | {{ '调用次数' if is_zh else 'Calls' }} | {{ '耗时' if is_zh else 'Duration' }} | {{ '未缓存输入' if is_zh else 'Uncached input' }} | {{ '缓存读取' if is_zh else 'Cache read' }} | {{ '缓存写入' if is_zh else 'Cache write' }} | {{ '输出' if is_zh else 'Output' }} | {{ '总 Token' if is_zh else 'Total tokens' }} | {{ '估算成本 (USD)' if is_zh else 'Est. cost (USD)' }} |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 {% for row in efficiency_cost.node_rows -%}
-| {{ markdown_cell(row.label) }} | {{ row.turns }} | {{ row.input }} | {{ row.cache_read }} | {{ row.cache_write }} | {{ row.output }} | {{ row.total }} | {{ row.cost }} |
+| {{ markdown_cell(row.label) }} | {{ row.turns }} | {{ markdown_cell(row.duration) }} | {{ row.input }} | {{ row.cache_read }} | {{ row.cache_write }} | {{ row.output }} | {{ row.total }} | {{ row.cost }} |
 {% endfor -%}
 {% endif -%}
 {% endif %}
@@ -61,13 +61,13 @@
 
 {% if explorations -%}
 {% if is_zh -%}
-| 节点 | 父节点 | 方案 | 状态 | 实验结果 | 结论 | 采纳工况 |
+| 节点 | 父节点 | 方案 | 状态 | 耗时 | 实验结果 | 结论 | 采纳工况 |
 {% else -%}
-| Node | Parents | Exploration | Status | Reported outcome | Conclusion | Adopted conditions |
+| Node | Parents | Exploration | Status | Duration | Reported outcome | Conclusion | Adopted conditions |
 {% endif -%}
-| --- | --- | --- | --- | --- | --- | --- |
+| --- | --- | --- | --- | ---: | --- | --- | --- |
 {% for item in explorations -%}
-| {{ report_link('#' ~ item.id, item.progress_url) }} | {{ markdown_cell(item.parents) }} | {{ report_link(item.name, item.record_url) }}{% if item.is_baseline %} ({{ '基线' if is_zh else 'baseline' }}){% endif %} | {{ item.status }}{% if item.reused_from | default(none) %} · {{ ('复用 ' if is_zh else 'Reused ') ~ markdown_cell(item.reused_from) }}{% endif %}{% if item.branch_stop_reason %} · {{ '已停止' if is_zh else 'Stopped' }}{% endif %} | {{ markdown_cell(item.experiment) }} | {{ markdown_cell(item.analysis or '—') }} | {{ markdown_cell(item.adopted_conditions | join(', ') or '—') }} |
+| {{ report_link('#' ~ item.id, item.progress_url) }} | {{ markdown_cell(item.parents) }} | {{ report_link(item.name, item.record_url) }}{% if item.is_baseline %} ({{ '基线' if is_zh else 'baseline' }}){% endif %} | {{ item.status }}{% if item.reused_from | default(none) %} · {{ ('复用 ' if is_zh else 'Reused ') ~ markdown_cell(item.reused_from) }}{% endif %}{% if item.branch_stop_reason %} · {{ '已停止' if is_zh else 'Stopped' }}{% endif %} | {{ markdown_cell(item.duration) }} | {{ markdown_cell(item.experiment) }} | {{ markdown_cell(item.analysis or '—') }} | {{ markdown_cell(item.adopted_conditions | join(', ') or '—') }} |
 {% endfor -%}
 {% set stopped = explorations | selectattr('branch_stop_reason') | list %}
 {% if stopped %}
@@ -130,5 +130,16 @@
 ![{{ ('采纳里程碑' if is_zh else 'Adopted milestones') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.milestones_url }})
 
 ![{{ ('搜索历史' if is_zh else 'Search history') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.search_url }})
+{% if group.milestones_time_url and group.search_step_url %}
+
+<details>
+<summary>{{ '切换横轴视图（里程碑按活跃时间 · 搜索历史按评测步数）' if is_zh else 'Switch X-axis views (milestones by active runtime · search history by evaluation step)' }}</summary>
+
+![{{ ('采纳里程碑（按活跃时间）' if is_zh else 'Adopted milestones (by active runtime)') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.milestones_time_url }})
+
+![{{ ('搜索历史（按评测步数）' if is_zh else 'Search history (by evaluation step)') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.search_step_url }})
+
+</details>
+{% endif -%}
 {% endfor -%}
 {% endif -%}

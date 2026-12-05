@@ -39,7 +39,7 @@ __all__ = [
 
 @dataclass(frozen=True)
 class Observation:
-    """One recorded `ExperimentMetricResult` paired with its pool order, adoption, and lineage."""
+    """One recorded `ExperimentMetricResult` paired with its pool order, timing, and lineage."""
 
     exploration_id: str
     index: int
@@ -48,6 +48,11 @@ class Observation:
     parent_ids: list[str]
     ancestor_ids: frozenset[str] = frozenset()
     item_name: str = ""
+    measured_at_seconds: float | None = None
+    evaluation_step: int | None = None
+    node_duration_seconds: int | None = None
+    reused_from: str | None = None
+    stage: int | None = None
 
 
 @dataclass(frozen=True)
@@ -89,12 +94,15 @@ def compute_ancestors_map(items: Sequence[ExplorationItem]) -> dict[str, frozens
 
 def group_measurements(
     items: list[ExplorationItem],
+    *,
+    include_stage_history: bool = False,
+    current_elapsed_seconds: float | None = None,
 ) -> tuple[int | None, dict[ComparisonKey, list[Observation]]]:
-    """Partition `items`'s measurements by `(condition, metric, unit, direction)` in pool order.
+    """Partition `items`'s measurements by `(condition, metric, unit, direction)`.
 
-    Called by `reporting.task_report.write_task_report` and `WorkProgressApp.refresh_items`.
-    Returns `(baseline_index, grouped_observations)`, where `baseline_index` is `#0`'s position in
-    `items` (or `None` if `#0` is absent).
+    Called by `reporting.task_report.write_task_report` (`include_stage_history=True`) and
+    `WorkProgressApp.refresh_items`. Returns `(baseline_index, grouped_observations)`, where
+    `baseline_index` is `#0`'s position in `items` (or `None` if `#0` is absent).
     """
     baseline_index = None
     ancestors_by_id = compute_ancestors_map(items)
@@ -106,6 +114,27 @@ def group_measurements(
         if exploration_id == BASELINE_ID:
             baseline_index = index
         ancestors = ancestors_by_id[exploration_id]
+        node_dur = item.node_duration_seconds(current_elapsed_seconds)
+        if include_stage_history:
+            for stage_rec in item.prior_stage_evaluations:
+                stage_dur = stage_rec.duration_seconds if stage_rec.duration_seconds > 0 else None
+                for result in stage_rec.measurements:
+                    groups[comparison_key(result)].append(
+                        Observation(
+                            exploration_id,
+                            index,
+                            result,
+                            False,
+                            item.parent_exploration_ids,
+                            ancestors,
+                            item.name,
+                            measured_at_seconds=stage_rec.measured_at_seconds,
+                            evaluation_step=stage_rec.evaluation_step,
+                            node_duration_seconds=stage_dur,
+                            reused_from=item.reused_from,
+                            stage=stage_rec.stage,
+                        )
+                    )
         for result in item.measurements:
             groups[comparison_key(result)].append(
                 Observation(
@@ -116,6 +145,11 @@ def group_measurements(
                     item.parent_exploration_ids,
                     ancestors,
                     item.name,
+                    measured_at_seconds=item.measured_at_seconds,
+                    evaluation_step=item.evaluation_step,
+                    node_duration_seconds=node_dur,
+                    reused_from=item.reused_from,
+                    stage=None,
                 )
             )
     return baseline_index, dict(groups)

@@ -109,6 +109,18 @@ class ExperimentMetricResult(BaseModel):
         return self
 
 
+class StageEvaluationRecord(BaseModel):
+    """Archived measurements and completion timing from an earlier `advance_experiment` stage."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    stage: PositiveInt
+    duration_seconds: int = Field(default=0, ge=0)
+    measured_at_seconds: FiniteFloat | None = Field(default=None, ge=0)
+    evaluation_step: PositiveInt | None = None
+    measurements: list[ExperimentMetricResult] = Field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class ExperimentReport:
     """Validated runtime representation of one exploration item's measurement outcome and cleanup status."""

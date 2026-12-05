@@ -2308,7 +2308,7 @@ async def verify_submit_and_failure_reporting() -> None:
             or "实验中（已暂停）" not in zh_paused_report
             or "已暂停（预计 10m）" not in zh_paused_report
             or "排队待测（已暂停）" not in zh_paused_report
-            or "已拒绝 | 未测量 | 冗长拒绝说明" not in zh_paused_report
+            or "已拒绝 | \\<1s | 未测量 | 冗长拒绝说明" not in zh_paused_report
             or "…" not in zh_paused_report
             or ("冗长拒绝说明 " * 60) in zh_paused_report
             or "评测运行中" in zh_paused_report
@@ -3809,7 +3809,8 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
                 f"{en_pareto_brief}\n---\n{zh_pareto_brief}"
             )
 
-        # Verify chart PNG LRU cache hits without corrupting dimensions.
+        # Verify chart PNG LRU cache, `time` vs `step` X-axis rendering on both templates,
+        # out-of-order parallel completion causality, and multi-stage `prior_stage_evaluations`.
         items = pool_a.list()
         base_idx, grouped = group_measurements(items)
         obs = grouped[("c16", "throughput", "tok/s", "higher")]
@@ -3831,6 +3832,176 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             or (second_dir / s_name).read_bytes() != (chart_dir / s_name).read_bytes()
         ):
             raise AssertionError("Expected identical cached chart PNGs on repeated render.")
+
+        from fore_rsi.reporting.progress_charts import (
+            ChartSessionMeta,
+            build_chart_scale,
+            select_milestone_chain,
+        )
+
+        clock_now = [0.0]
+        timed_sess = sess / "timed_axis_check"
+        timed_pool = ExplorationPool(timed_sess, elapsed_clock=lambda: clock_now[0])
+        timed_pool.add(
+            ExplorationItem(
+                exploration_id="0",
+                name="Baseline",
+                description="Root",
+                status="mature",
+                experiment_duration_seconds=60,
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=1000.0,
+                        evidence="e0",
+                    )
+                ],
+            ),
+            task_revision_number=1,
+        )
+        clock_now[0] = 60.0
+        timed_pool.add(
+            ExplorationItem(
+                exploration_id="2",
+                name="Heavy Synthesis",
+                description="Proposed first (#2) but finishes late at 30m",
+                status="exploring",
+                parent_exploration_ids=["0"],
+            ),
+            task_revision_number=1,
+        )
+        clock_now[0] = 120.0
+        timed_pool.add(
+            ExplorationItem(
+                exploration_id="5",
+                name="Fast Stage Kernel",
+                description="Proposed later (#5) with 2 stages finishing early at 6m",
+                status="exploring",
+                parent_exploration_ids=["0"],
+            ),
+            task_revision_number=1,
+        )
+        clock_now[0] = 210.0
+        timed_pool.update(
+            "5",
+            experiment_result="Stage 1 screen",
+            experiment_duration_seconds=30,
+            measurements=[
+                ExperimentMetricResult(
+                    condition="c16",
+                    metric="throughput",
+                    unit="tok/s",
+                    direction="higher",
+                    status="reference",
+                    value=1420.0,
+                    evidence="e5s1",
+                )
+            ],
+        )
+        timed_pool.advance_experiment_stage("5")
+        clock_now[0] = 360.0
+        timed_pool.update(
+            "5",
+            status="mature",
+            experiment_result="Stage 2 valid",
+            experiment_duration_seconds=90,
+            adopted_conditions=["c16"],
+            measurements=[
+                ExperimentMetricResult(
+                    condition="c16",
+                    metric="throughput",
+                    unit="tok/s",
+                    direction="higher",
+                    status="valid",
+                    value=1500.0,
+                    evidence="e5s2",
+                )
+            ],
+        )
+        clock_now[0] = 1800.0
+        timed_pool.update(
+            "2",
+            status="mature",
+            experiment_result="Late full run",
+            experiment_duration_seconds=420,
+            adopted_conditions=["c16"],
+            measurements=[
+                ExperimentMetricResult(
+                    condition="c16",
+                    metric="throughput",
+                    unit="tok/s",
+                    direction="higher",
+                    status="valid",
+                    value=2400.0,
+                    evidence="e2",
+                )
+            ],
+        )
+        timed_items = timed_pool.list()
+        item2 = timed_pool.get("2")
+        item5 = timed_pool.get("5")
+        if (
+            item5.node_duration_seconds() != 240
+            or len(item5.prior_stage_evaluations) != 1
+            or item5.prior_stage_evaluations[0].evaluation_step != 1
+            or item5.evaluation_step != 2
+            or item2.node_duration_seconds() != 1740
+            or item2.evaluation_step != 3
+        ):
+            raise AssertionError(
+                f"Unexpected per-node duration or stage evaluation tracking: #5={item5!r}, #2={item2!r}"
+            )
+        t_bidx, t_grouped = group_measurements(
+            timed_items, include_stage_history=True, current_elapsed_seconds=1800.0
+        )
+        t_obs = t_grouped[("c16", "throughput", "tok/s", "higher")]
+        t_base = comparison_baseline(t_obs, t_bidx)
+        t_meta = ChartSessionMeta(
+            condition="c16",
+            metric="throughput",
+            unit="tok/s",
+            total_explorations=3,
+            active_seconds=1800.0,
+        )
+        t_scale = build_chart_scale("higher", t_obs, t_base, t_meta)
+        t_stops = select_milestone_chain(t_obs, t_base, t_bidx, t_scale, t_meta)
+        if [st.exploration_id for st in t_stops] != ["0", "5", "2"]:
+            raise AssertionError(
+                f"Expected milestones in true completion order ['0', '5', '2'] (preserving early #5 ahead of late #2), got {[st.exploration_id for st in t_stops]}"
+            )
+        t_chart_dir = timed_sess / "axis_renders"
+        t_chart_dir.mkdir(parents=True, exist_ok=True)
+        tm_time, ts_time = render_progress_charts(
+            t_chart_dir,
+            "c16-time",
+            "c16 · throughput (tok/s)",
+            "higher",
+            t_obs,
+            t_bidx,
+            t_base,
+            meta=t_meta,
+            x_axis="time",
+        )
+        tm_step, ts_step = render_progress_charts(
+            t_chart_dir,
+            "c16-step",
+            "c16 · throughput (tok/s)",
+            "higher",
+            t_obs,
+            t_bidx,
+            t_base,
+            meta=t_meta,
+            x_axis="step",
+        )
+        if (
+            (t_chart_dir / tm_time).read_bytes() == (t_chart_dir / tm_step).read_bytes()
+            or (t_chart_dir / ts_time).read_bytes() == (t_chart_dir / ts_step).read_bytes()
+        ):
+            raise AssertionError("Expected `x_axis='time'` and `x_axis='step'` to render distinct axis layouts.")
 
         # Verify multi-transcript monotonic usage across `reset_conversation()` rotations.
         harnesses = sess / "runtime" / "harnesses"
@@ -6989,14 +7160,24 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
     assets_dir = session_dir / "report_assets"
     usage_json = session_dir / "runtime" / "usage.json"
     png_files = sorted(assets_dir.glob("*.png"))
-    milestones_pngs = [p for p in png_files if p.name.endswith("-milestones.png")]
-    search_pngs = [p for p in png_files if p.name.endswith("-search.png")]
+    primary_milestones = [
+        p
+        for p in png_files
+        if p.name.endswith("-milestones.png") and not p.name.endswith("-time-milestones.png")
+    ]
+    time_milestones = [p for p in png_files if p.name.endswith("-time-milestones.png")]
+    primary_search = [
+        p
+        for p in png_files
+        if p.name.endswith("-search.png") and not p.name.endswith("-step-search.png")
+    ]
+    step_search = [p for p in png_files if p.name.endswith("-step-search.png")]
     if (
         "+25%" not in report_md
         or not frontier_brief.is_file()
         or "`#1` Fused QKV Rope" not in frontier_brief.read_text(encoding="utf-8")
         or "+40%" not in report_md
-        or "| Node | Parents | Exploration |" not in report_md
+        or "| Node | Parents | Exploration | Status | Duration |" not in report_md
         or "| #1, #2 |" not in report_md
         or "Stopped by user request" not in report_md
         or "## Efficiency and cost" not in report_md
@@ -7006,16 +7187,20 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         or "knowledge_base/meta-knowledge/evaluation/warm-server-cache-flush.md" not in report_md
         or "$1.52 / $10.00" not in report_md
         or "567K / 2.00M" not in report_md
-        or "| Node | Calls |" not in report_md
+        or "| Node | Calls | Duration |" not in report_md
         or "#1 Fused QKV Rope" not in report_md
+        or "9m 22s" not in report_md
         or ("$0.70" not in report_md and "$0.69" not in report_md)
+        or "Switch X-axis views" not in report_md
         or not usage_json.is_file()
         or list(assets_dir.glob("*.csv"))
-        or len(milestones_pngs) != 2
-        or len(search_pngs) != 2
+        or len(primary_milestones) != 2
+        or len(time_milestones) != 2
+        or len(primary_search) != 2
+        or len(step_search) != 2
     ):
         raise AssertionError(
-            "Expected gain summary, efficiency/cost table, knowledge base links, usage.json, and 2 milestone/search PNG pairs in session output."
+            "Expected gain summary, per-node duration columns, efficiency/cost table, knowledge base links, usage.json, and primary + alternate time/step PNG pairs in session output."
         )
     for png_path in png_files:
         header = png_path.read_bytes()[:24]
