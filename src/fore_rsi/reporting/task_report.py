@@ -224,7 +224,7 @@ def write_task_report(
             for existing in assets_directory.iterdir():
                 if (
                     existing.is_file()
-                    and existing.suffix in {".png", ".csv"}
+                    and existing.suffix == ".png"
                     and existing.name not in active_files
                 ):
                     existing.unlink(missing_ok=True)

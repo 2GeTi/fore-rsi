@@ -212,6 +212,26 @@ class BaseWorkflow(ABC):
         """Bind read-only prior sessions supplied via `--reference` onto this workflow."""
         self.reference_sessions = tuple(reference_sessions)
 
+    @classmethod
+    def validate_saved_session(cls, session_directory: Path) -> None:
+        """Verify persisted session stores in `session_directory` before reopening or resuming."""
+        import sqlite3
+
+        from fore_rsi.workflow_runtimes.exploration_pool import ExplorationPool
+        from fore_rsi.workflow_runtimes.task import Task
+        from fore_rsi.workflow_runtimes.watchdog_reports import WatchdogReports
+
+        try:
+            ExplorationPool(session_directory, read_only=True).read_progress()
+            Task(session_directory, auto_start_clock=False)
+            WatchdogReports(session_directory).list()
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
+            raise ValueError(
+                f"Session {session_directory.name!r} uses an incompatible or corrupted saved format "
+                f"and cannot be opened ({error}); delete it with "
+                f"'fore-rsi delete --session {session_directory.name}' or choose a new session name."
+            ) from error
+
     def collect_usage(
         self,
         *,
@@ -274,7 +294,7 @@ class BaseWorkflow(ABC):
             if self.cached_usage_summary is None and not self.cached_member_usages:
                 self.collect_usage()
             canonical = canonical_harness_name(agent.agent_runtime.agent_config.harness)
-            short_harness = {"antigravity": "agy", "claude_code": "claude"}.get(canonical, canonical)
+            short_harness = "agy" if canonical == "antigravity" else canonical
             wg_name = agent.workgroup.workgroup_name
             agent_name = agent.agent_name
             member_key = (wg_name, agent_name, short_harness)
@@ -524,7 +544,7 @@ class BaseWorkflow(ABC):
                         "harness": runtime.harness_name,
                         "state": state_val,
                         "step": None if paused_all else agent.active_step_name,
-                        "item_id": active_nodes[0] if active_nodes else None,
+                        "item_ids": list(active_nodes),
                         "model": model,
                         "effort": effort,
                         "active_subagents": 0 if paused_all else agent.active_subagent_count(),
@@ -544,7 +564,7 @@ class BaseWorkflow(ABC):
                             if entry.get("state") != "failed":
                                 entry["state"] = "paused"
                             entry["step"] = None
-                            entry["item_id"] = None
+                            entry["item_ids"] = []
                             entry["active_subagents"] = 0
                     paused_payload = json.dumps({"members": raw_members}, ensure_ascii=False) + "\n"
                     write_private_text(states_file, paused_payload)
@@ -699,9 +719,6 @@ class BaseWorkflow(ABC):
                 discover_saved_members,
                 mount_saved_member_panes,
             )
-            from fore_rsi.ui.tui.work_progress.work_progress_runtime import (
-                prepare_progress_runtime,
-            )
             from fore_rsi.utils.terminal import run_terminal
 
             info_res = await run_terminal(
@@ -716,13 +733,11 @@ class BaseWorkflow(ABC):
             workspaces = json.loads(ws_res.stdout).get("result", {}).get("workspaces", ())
             if not any(ws.get("workspace_id") == workspace_id for ws in workspaces):
                 return
-            archive = await prepare_progress_runtime(session_name)
             paused_set = discover_saved_members(self.session_directory) if paused else set()
             await mount_saved_member_panes(
                 session_name,
                 self.session_directory,
                 workspace_id,
-                archive=archive,
                 paused_members=paused_set,
             )
         except Exception as exc:  # noqa: BLE001

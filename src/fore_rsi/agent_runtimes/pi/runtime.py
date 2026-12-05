@@ -10,13 +10,12 @@ import secrets
 import shutil
 import signal
 import socket
-import sys
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
-from typing import NotRequired, Self, TypedDict
+from typing import NotRequired, TypedDict
 from uuid import uuid4
 
 import httpx2
@@ -32,7 +31,6 @@ from fore_rsi.agent_runtimes.authentication import (
 from fore_rsi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
-    RuntimeForkSource,
 )
 from fore_rsi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
@@ -84,7 +82,7 @@ class PiAgentRuntime(AgentRuntime):
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
     ) -> None:
-        """Initialize member storage paths, fork metadata, and a private IPC capability token."""
+        """Initialize member storage paths and IPC endpoint state."""
         super().__init__(
             agent_config,
             workflow_directory,
@@ -100,10 +98,6 @@ class PiAgentRuntime(AgentRuntime):
         self.headless_job = None
         self.tool_mcp.custom_route("/model", methods=["POST"])(self.on_model_event)
         self.session_directory = self.get_agent_file_path("").resolve()
-        self.binding_file = self.session_directory / "fork.json"
-        self.branch: dict[str, str] | None = (
-            json.loads(self.binding_file.read_bytes()) if self.binding_file.is_file() else None
-        )
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation and interactive authentication
@@ -211,42 +205,8 @@ class PiAgentRuntime(AgentRuntime):
             return False
 
     # -------------------------------------------------------------------------
-    # Core member lifecycle (fork, launch command, prompt dispatch, settlement)
+    # Core member lifecycle (launch command, prompt dispatch, settlement)
     # -------------------------------------------------------------------------
-
-    async def capture_fork_snapshot(self) -> RuntimeForkSource:
-        """Copy this settled Pi member's `.jsonl` transcript into an immutable snapshot file."""
-        source = self.record_file.resolve(strict=True)
-        snapshots_dir = self.harness_directory / "snapshots"
-        snapshots_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        snapshot = snapshots_dir / f"snapshot-{uuid4().hex}.jsonl"
-        shutil.copyfile(source, snapshot)
-        snapshot.chmod(0o600)
-        return RuntimeForkSource(self.harness_name, self.workflow_directory, str(snapshot.resolve()))
-
-    @classmethod
-    def has_fork_snapshot(cls, workflow_directory: Path, identifier: str) -> bool:
-        """Return whether the saved Pi snapshot `.jsonl` file still exists inside `workflow_directory`."""
-        snapshots_dir = (cls.harness_dir(workflow_directory) / "snapshots").resolve()
-        candidate = Path(identifier).resolve()
-        return candidate.is_relative_to(snapshots_dir) and candidate.is_file()
-
-    async def fork_from(self, seed: Self | RuntimeForkSource) -> None:
-        """Create a private session directory and `fork.json` binding pointing to `seed`'s transcript.
-
-        Called by `AgentRuntime.open_runtime()` when branching from a snapshot or closed session.
-        Defers the `--fork` CLI invocation to `pi_fork.py` so restarting the pane later resumes
-        the child transcript rather than re-forking the seed.
-        """
-        seed_path = (
-            Path(seed.identifier).resolve(strict=True)
-            if isinstance(seed, RuntimeForkSource)
-            else seed.record_file.resolve(strict=True)
-        )
-        branch = {"id": str(uuid4()), "seed": str(seed_path)}
-        self.session_directory.mkdir(parents=True, mode=0o700, exist_ok=False)
-        write_private_text(self.binding_file, json.dumps(branch))
-        self.branch = branch
 
     def build_launch_command(
         self,
@@ -259,9 +219,8 @@ class PiAgentRuntime(AgentRuntime):
 
         Called by `AgentRuntime.open_runtime()` (`headless=False`) and `open_headless_turn()`
         (`headless=True`). Allocates a fresh `0700` Unix socket directory and `0600` bearer-token
-        file per start so secrets never appear in `argv` or `session.json`. Fresh members bind
-        directly to `session.jsonl`; forked members wrap `executable` in `pi_fork.py` so the first
-        launch runs `--fork` and any replay resumes the child session.
+        file per start so secrets never appear in `argv` or `session.json`, binding directly to
+        `session.jsonl` inside this member's isolated `--session-dir`.
         """
         self.harness_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.cleanup_ipc_endpoint()
@@ -295,21 +254,10 @@ class PiAgentRuntime(AgentRuntime):
                 hook = terminal_executable().with_name(hook.name)
             launch_arguments.extend(["--extension", str(hook)])
 
-        launcher: list[str] = []
-        if self.branch is None:
-            # Pi's native session picker scans `--session-dir`; isolate each member's directory.
-            launch_arguments.extend(
-                ["--session-dir", str(self.session_directory), "--session", str(self.record_file)]
-            )
-        else:
-            # The terminal replays argv verbatim on restart; `pi_fork.py` switches fork -> resume.
-            launcher = [
-                sys.executable,
-                "-I",
-                "-S",
-                str(stage_runtime_asset(integrations / "pi_fork.py", "pi")),
-                str(self.binding_file),
-            ]
+        # Pi's native session picker scans `--session-dir`; isolate each member's directory.
+        launch_arguments.extend(
+            ["--session-dir", str(self.session_directory), "--session", str(self.record_file)]
+        )
 
         if self.agent_config.model is not None:
             launch_arguments.extend(["--model", self.agent_config.model])
@@ -320,7 +268,7 @@ class PiAgentRuntime(AgentRuntime):
             write_private_text(instructions, system_prompt)
         if instructions.is_file():
             launch_arguments.extend(["--append-system-prompt", str(instructions)])
-        return [*launcher, str(executable), *self.tool_mcp_args(), *launch_arguments]
+        return [str(executable), *self.tool_mcp_args(), *launch_arguments]
 
     async def open_headless_turn(self) -> bool:
         """Start a PTY-less `pi --mode rpc` daemon bound to `ipc.ts` and `tool_mcp.ts`."""
@@ -402,36 +350,12 @@ class PiAgentRuntime(AgentRuntime):
             if not self.dormant:
                 await self.suspend_to_dormant_pane()
             archived = False
-            candidates = [self.session_directory / "session.jsonl"]
-            if self.binding_file.is_file():
-                try:
-                    fork_meta = json.loads(self.binding_file.read_text(encoding="utf-8"))
-                    if isinstance(fork_meta, dict):
-                        if isinstance(raw_seed := fork_meta.get("seed"), str) and raw_seed.strip():
-                            seeds_file = self.session_directory / "archived-seeds.txt"
-                            existing = (
-                                {
-                                    line.strip()
-                                    for line in seeds_file.read_text(encoding="utf-8").splitlines()
-                                    if line.strip()
-                                }
-                                if seeds_file.is_file()
-                                else set()
-                            )
-                            existing.add(raw_seed.strip())
-                            write_private_text(seeds_file, "\n".join(sorted(existing)) + "\n")
-                        if isinstance(rel := fork_meta.get("record_file"), str) and rel:
-                            candidates.append(self.session_directory / rel)
-                except (OSError, ValueError):
-                    pass
-                self.binding_file.unlink(missing_ok=True)
-            self.branch = None
             self.session_id = None
-            for record in candidates:
-                if record.is_file():
-                    archive_path = self.session_directory / f"archive-{uuid4().hex}.jsonl"
-                    record.replace(archive_path)
-                    archived = True
+            record = self.session_directory / "session.jsonl"
+            if record.is_file():
+                archive_path = self.session_directory / f"archive-{uuid4().hex}.jsonl"
+                record.replace(archive_path)
+                archived = True
             if self.workspace_id is not None:
                 await self.suspend_to_dormant_pane()
             return archived
@@ -569,9 +493,9 @@ class PiAgentRuntime(AgentRuntime):
     def has_saved_member(
         cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
     ) -> bool:
-        """Return whether this Pi member already materialized `session.jsonl` or `fork.json`."""
+        """Return whether this Pi member already materialized `session.jsonl`."""
         directory = cls.member_file_path(workflow_directory, workgroup_name, agent_name)
-        return (directory / "fork.json").is_file() or (directory / "session.jsonl").is_file()
+        return (directory / "session.jsonl").is_file()
 
     async def on_model_event(self, request: Request) -> Response:
         """Accept a model selection from this member's Pi extension over its private endpoint."""
@@ -601,15 +525,8 @@ class PiAgentRuntime(AgentRuntime):
             return False
 
     def native_session_id(self) -> str | None:
-        """Return this member's bound Pi session ID (live, fork binding, or `.jsonl` session header)."""
+        """Return this member's bound Pi session ID (live or `.jsonl` session header)."""
         if self.session_id is not None:
-            return self.session_id
-        if (
-            self.branch is not None
-            and isinstance(branch_id := self.branch.get("id"), str)
-            and branch_id.strip()
-        ):
-            self.session_id = branch_id.strip()
             return self.session_id
         for path in self.conversation_files():
             try:
@@ -633,20 +550,14 @@ class PiAgentRuntime(AgentRuntime):
         return None
 
     def conversation_files(self) -> tuple[Path, ...]:
-        """Return this member's bound `.jsonl` transcript once materialized, never its fork seed."""
-        if self.branch is not None and "record_file" not in self.branch:
-            return ()
+        """Return this member's bound `.jsonl` transcript once materialized."""
         path = self.record_file
         return (path.resolve(),) if path.is_file() else ()
 
     @property
     def record_file(self) -> Path:
-        """Return the expected `.jsonl` transcript path for this member, raising if a fork is unbound."""
-        if self.branch is None:
-            return self.session_directory / "session.jsonl"
-        if "record_file" not in self.branch:
-            raise RuntimeError(f"Pi has not reported a transcript for {self.agent_name}.")
-        return self.session_directory / self.branch["record_file"]
+        """Return the `.jsonl` transcript path for this member."""
+        return self.session_directory / "session.jsonl"
 
     # -------------------------------------------------------------------------
     # Private IPC transport, transcript verification, and credential helpers
@@ -658,11 +569,7 @@ class PiAgentRuntime(AgentRuntime):
         *,
         connect_retries: int = 0,
     ) -> None:
-        """Verify that `ipc.ts` (and any attached terminal pane) agree on this member's `.jsonl` file.
-
-        For newly forked members, records the child filename chosen by Pi into `fork.json` once
-        `session_id` and `self.session_directory` match.
-        """
+        """Verify that `ipc.ts` (and any attached terminal pane) agree on this member's `.jsonl` file."""
         async with self.ipc_client(connect_retries=connect_retries) as client:
             response = await client.get("/state")
             response.raise_for_status()
@@ -677,14 +584,6 @@ class PiAgentRuntime(AgentRuntime):
             ):
                 raise RuntimeError("Pi's terminal and IPC did not report the same transcript.")
 
-        # Pi names forked files dynamically; persist `record_file` only after ID and parent match.
-        if self.branch is not None:
-            if state["session_id"] != self.branch["id"] or record.parent != self.session_directory:
-                raise RuntimeError(f"Pi did not open the requested branch for {self.agent_name}.")
-            if "record_file" not in self.branch:
-                binding = {**self.branch, "record_file": record.name}
-                write_private_text(self.binding_file, json.dumps(binding))
-                self.branch = binding
         if record != self.record_file.resolve():
             raise RuntimeError(f"Pi is using another member's transcript: {record}")
         if isinstance(live_id := state.get("session_id"), str) and live_id.strip():

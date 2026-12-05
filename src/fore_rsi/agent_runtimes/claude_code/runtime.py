@@ -29,19 +29,15 @@ from fore_rsi.agent_runtimes.authentication import (
 from fore_rsi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
-    RuntimeForkSource,
 )
 from fore_rsi.agent_runtimes.claude_code.context_window import (
     resolve_claude_launch_context,
 )
 from fore_rsi.agent_runtimes.claude_code.record_file import (
     bind_session_transcript,
-    fork_claude_session,
-    get_claude_project_link,
     prepare_claude_session,
     remove_project_link,
     session_directory,
-    snapshot_claude_session,
 )
 from fore_rsi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
@@ -210,49 +206,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             return False
 
     # -------------------------------------------------------------------------
-    # Core member lifecycle (fork, launch command, prompt dispatch, settlement)
+    # Core member lifecycle (launch command, prompt dispatch, settlement)
     # -------------------------------------------------------------------------
-
-    async def capture_fork_snapshot(self) -> RuntimeForkSource:
-        """Copy this settled Claude member's `.jsonl` transcript into an immutable snapshot folder."""
-        async with self.changed:
-            if (
-                self.steers
-                or self.queue
-                or self.awaiting_start
-                or self.active_turn is not None
-                or self.workflow_turn is not None
-            ):
-                raise RuntimeError("Finish the Claude Code turn before snapshotting its conversation.")
-        snapshots_dir = self.harness_directory / "snapshots"
-        snapshot_stem = snapshot_claude_session(self.get_agent_file_path(""), snapshots_dir)
-        return RuntimeForkSource(self.harness_name, self.workflow_directory, str(snapshot_stem))
-
-    @classmethod
-    def has_fork_snapshot(cls, workflow_directory: Path, identifier: str) -> bool:
-        """Return whether `identifier` points to a saved Claude snapshot `.session` and `.jsonl`."""
-        snapshots_dir = (cls.harness_dir(workflow_directory) / "snapshots").resolve()
-        stem = Path(identifier).resolve()
-        session_file = stem.with_suffix(".session")
-        if not session_file.is_relative_to(snapshots_dir) or not session_file.is_file():
-            return False
-        try:
-            transcript = Path(json.loads(session_file.read_bytes())["snapshot_transcript"]).resolve()
-        except (OSError, KeyError, ValueError, TypeError):
-            return False
-        return transcript.is_relative_to(snapshots_dir) and transcript.is_file()
-
-    async def fork_from(self, seed: AgentRuntime | RuntimeForkSource) -> None:
-        """Bind a new session UUID that forks `seed`'s saved `.jsonl` transcript on first launch.
-
-        Called by `AgentRuntime.start()` when `fork_source` is supplied.
-        """
-        seed_stem = (
-            Path(seed.identifier)
-            if isinstance(seed, RuntimeForkSource)
-            else seed.get_agent_file_path("")
-        )
-        fork_claude_session(seed_stem, self.get_agent_file_path(""))
 
     def build_launch_command(
         self,
@@ -270,12 +225,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         profile = Path(
             os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
         ).expanduser().resolve()
-        self.profile_environment, session_arguments, self.conversation_id = prepare_claude_session(
+        self.profile_environment = {}
+        session_arguments, self.conversation_id = prepare_claude_session(
             self.get_agent_file_path(""), profile
         )
-        resuming_in_place = (
-            "--resume" in session_arguments and "--fork-session" not in session_arguments
-        )
+        resuming_in_place = "--resume" in session_arguments
         selected_model, auto_compact_window, context_env = resolve_claude_launch_context(
             profile,
             Path.cwd(),
@@ -318,7 +272,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         profile = Path(
             os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
         ).expanduser().resolve()
-        self.profile_environment, _, self.conversation_id = prepare_claude_session(
+        self.profile_environment = {}
+        _, self.conversation_id = prepare_claude_session(
             self.get_agent_file_path(""), profile
         )
         if system_prompt is not None:
@@ -340,12 +295,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         profile = Path(
             os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
         ).expanduser().resolve()
-        self.profile_environment, session_arguments, self.conversation_id = prepare_claude_session(
+        self.profile_environment = {}
+        session_arguments, self.conversation_id = prepare_claude_session(
             self.get_agent_file_path(""), profile
         )
-        resuming_in_place = (
-            "--resume" in session_arguments and "--fork-session" not in session_arguments
-        )
+        resuming_in_place = "--resume" in session_arguments
         selected_model, auto_compact_window, context_env = resolve_claude_launch_context(
             profile,
             Path.cwd(),
@@ -895,11 +849,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         for record, binding in records_and_bindings:
             conversation = str(binding["id"])
             project_directory = session_directory(record)
-            if "native_profile" not in binding:
-                profile = Path(binding.get("profile") or binding["home"])
-                remove_project_link(
-                    get_claude_project_link(profile, conversation), project_directory
-                )
             if "transcript_link" in binding:
                 from uuid import UUID
 

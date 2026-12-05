@@ -15,7 +15,6 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
-FORK_FOOTER_ENV = "FORE_RSI_AGY_FORK_FOOTER"
 ID_FILE_ENV = "FORE_RSI_AGY_ID_FILE"
 STATUS_FILE_ENV = "FORE_RSI_AGY_STATUS_FILE"
 MCP_ADDRESS_FILE_ENV = "FORE_RSI_MCP_ADDRESS_FILE"
@@ -24,7 +23,6 @@ RUNNER_DIR_ENV = "FORE_RSI_AGY_RUNNER_DIR"
 WINDOWS_RUNNER_NAME = "run_agy_python.cmd"
 
 __all__ = [
-    "FORK_FOOTER_ENV",
     "ID_FILE_ENV",
     "MCP_ADDRESS_FILE_ENV",
     "RUNNER_DIR_ENV",
@@ -42,9 +40,9 @@ __all__ = [
 def status_line_settings(*, stack_with_default: bool = False) -> dict[str, object]:
     """Return `--settings` JSON configuring `agy` to run this module as its status-line command.
 
-    Called by `AntigravityAgentRuntime` and `native_fork.fork_conversation()`. Expands interpreter
-    and script paths from environment variables rather than interpolating raw paths into the shell
-    string so directories with spaces or shell metacharacters stay safe.
+    Called by `AntigravityAgentRuntime`. Expands interpreter and script paths from environment
+    variables rather than interpolating raw paths into the shell string so directories with spaces
+    or shell metacharacters stay safe.
     """
     return {
         "statusLine": {
@@ -101,12 +99,10 @@ def report_status() -> None:
     """Read `agy` status JSON on `stdin`, report member telemetry, and render any user status bar.
 
     Executed via `python -I -S native_status.py` whenever `agy` refreshes its status bar:
-      - In `/fork` PTY mode (`FORE_RSI_AGY_FORK_FOOTER` set), waits for a bound `conversation_id`,
-        writes `status.json`, and prints `<nonce>:<conversation_id>`.
-      - In live member pane mode, records `status.json` (including pre-turn `idle` frames where
-        `conversation_id` is still empty), persists `<member>.id` once allocated, reports session
-        identity to `fore-rsi-terminal`, posts live state to `/status`, and pipes `raw` `stdin`
-        through `FORE_RSI_AGY_USER_STATUSLINE` when the user configured a custom status-line script.
+    records `status.json` (including pre-turn `idle` frames where `conversation_id` is still
+    empty), persists `<member>.id` once allocated, reports session identity to
+    `fore-rsi-terminal`, posts live state to `/status`, and pipes `raw` `stdin` through
+    `FORE_RSI_AGY_USER_STATUSLINE` when the user configured a custom status-line script.
     """
     raw = sys.stdin.buffer.read()
     if not raw.strip():
@@ -116,9 +112,6 @@ def report_status() -> None:
         return
 
     conversation_id = str(state.get("conversation_id") or "")
-    footer = os.environ.get(FORK_FOOTER_ENV)
-    if footer and not conversation_id:
-        return
 
     cost_obj = state.get("cost")
     total_usd = (
@@ -160,10 +153,6 @@ def report_status() -> None:
         status_path, snapshot_changed
     ):
         post_status_snapshot(Path(address_file), snapshot)
-
-    if footer:
-        print(f"{footer}:{conversation_id}")
-        return
 
     if user_command := os.environ.get(USER_STATUSLINE_ENV, "").strip():
         expanded = os.path.expanduser(user_command)

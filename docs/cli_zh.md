@@ -83,6 +83,7 @@ fore-rsi list
 | `stopped` | 工作流已通过 `fore-rsi stop`、`Ctrl+C`、Coordinator 暂停/停止指令、时间/Token/金额预算耗尽、经确认的停止条件，或因模型额度/网络中断触发安全断点挂起而正常停止 |
 | `failed` | 工作流宿主进程因未处理异常退出 |
 | `interrupted` | 记录状态为 `running`，但宿主进程已退出或 PID 已被其他进程复用，未能写入结束状态 |
+| `incompatible` | 会话记录或状态库使用了已变更或损坏的旧版结构，可通过 `fore-rsi delete --session NAME` 清理 |
 | `unknown` | 记录缺少宿主进程身份信息，或操作系统拒绝查询该进程状态 |
 | `—` | 该名称尚无 `runtime/workflow.json` 工作流记录或状态字段 |
 

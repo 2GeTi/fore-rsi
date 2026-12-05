@@ -187,9 +187,9 @@ def collect_session_usage(
     Collection & deduplication flow:
         load saved `runtime/usage.json` (fallback for archived external transcripts)
             --> delegate per-adapter scans under `runtime/harnesses/{pi,claude,codex,agy}`:
-                +-- `pi.usage`:          dedup by `entry.id`, exclude `fork.json["seed"]` entry IDs
-                +-- `claude_code.usage`: dedup streaming chunks by `message.id`, exclude seed IDs
-                +-- `codex.usage`:       sum `total_token_usage` deltas, exclude `snapshot-*.id`
+                +-- `pi.usage`:          dedup by `(transcript, entry.id)`
+                +-- `claude_code.usage`: dedup streaming chunks by `(transcript, message.id)`
+                +-- `codex.usage`:       sum `total_token_usage` deltas across active & rotated rollouts
                 +-- `antigravity.usage`: dedup `PLANNER_RESPONSE` by `(step_index, created_at)`
             --> keep richer of (live transcript usage, saved `runtime/usage.json` member entry)
             --> aggregate `total`, `by_role`, `by_model`, `unpriced_models`, & experiment unit-time
@@ -212,21 +212,23 @@ def collect_session_usage(
     if harnesses_root.is_dir():
         pricing_sig = tuple(sorted(pricing_overrides.items()))
         role_sig = tuple(sorted(role_lookup.items()))
-        for collector in (
-            collect_pi_members,
-            collect_claude_members,
-            collect_codex_members,
-        ):
+        for collector in (collect_pi_members, collect_claude_members):
             for member in collector(
-                session_dir,
                 harnesses_root,
                 role_lookup,
                 pricing_overrides,
                 pricing_sig=pricing_sig,
             ):
                 live_members[(member.workgroup, member.agent, member.harness)] = member
-        for member in collect_agy_members(
+        for member in collect_codex_members(
             session_dir,
+            harnesses_root,
+            role_lookup,
+            pricing_overrides,
+            pricing_sig=pricing_sig,
+        ):
+            live_members[(member.workgroup, member.agent, member.harness)] = member
+        for member in collect_agy_members(
             harnesses_root,
             role_lookup,
             pricing_overrides,
@@ -308,7 +310,6 @@ def collect_single_member_usage(
             role_lookup,
             pricing_overrides,
             pricing_sig=pricing_sig,
-            seed_id_cache={},
         )
     if short_harness == "claude":
         return collect_single_claude_member(
@@ -319,7 +320,6 @@ def collect_single_member_usage(
             role_lookup,
             pricing_overrides,
             pricing_sig=pricing_sig,
-            seed_msg_cache={},
         )
     if short_harness == "codex":
         return collect_single_codex_member(
@@ -331,7 +331,6 @@ def collect_single_member_usage(
             role_lookup,
             pricing_overrides,
             pricing_sig=pricing_sig,
-            seed_events=None,
         )
     if short_harness == "agy":
         return collect_single_agy_member(
@@ -471,7 +470,7 @@ def format_usd(amount: float, *, partial: bool = False) -> str:
 def normalize_short_harness(harness: str) -> str:
     """Map canonical/alias harness names onto storage keys (`pi`, `claude`, `codex`, `agy`)."""
     cleaned = harness.strip().lower()
-    return {"antigravity": "agy", "claude_code": "claude"}.get(cleaned, cleaned)
+    return "agy" if cleaned == "antigravity" else cleaned
 
 
 def read_active_elapsed_seconds(

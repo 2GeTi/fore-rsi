@@ -120,10 +120,6 @@ class ExperimenterAgent(BaseAgent):
                 step="study_framework",
             )
 
-    async def run_experiment(self, exploration_item_id: str, resource_grant: str) -> str | None:
-        """Start, defer, or complete a single assigned item (`run_experiments` single-item entry)."""
-        return await self.run_experiments(((exploration_item_id, resource_grant),))
-
     async def run_experiments(
         self,
         assignments: Sequence[tuple[str, str]],

@@ -890,7 +890,7 @@ class ExperimentSubflow:
             if (
                 self.workflow.has_experiment_runbook()
                 and not member.agent_runtime.has_active_foreground_work()
-                and not getattr(member.agent_runtime, "awaiting_background_tasks", False)
+                and not member.agent_runtime.awaiting_background_tasks
             ):
                 running_ids = self.member_running_ids(member)
                 if not running_ids:
@@ -1107,7 +1107,6 @@ class ExperimentSubflow:
             owner=member,
             started_at=started_at,
             next_check_at=next_check_at,
-            check_interval_seconds=interval,
             note=note,
             pid=tracked_pid,
             pid_created_at=pid_created_at,

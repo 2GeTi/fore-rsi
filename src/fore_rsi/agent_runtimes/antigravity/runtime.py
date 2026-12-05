@@ -15,7 +15,6 @@ from collections import deque
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import ClassVar, Self
 from uuid import UUID, uuid4
 
 from starlette.requests import ClientDisconnect, Request
@@ -31,7 +30,6 @@ from fore_rsi.agent_runtimes.authentication import (
 from fore_rsi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
-    RuntimeForkSource,
 )
 from fore_rsi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
@@ -47,7 +45,6 @@ from fore_rsi.utils.terminal import run_terminal
 from .acp import check_auth_method, extract_user_request, format_tool_label
 from .ephemeral import delete_agy_conversations, run_agy_ephemeral_subagent
 from .headless import run_agy_headless_turn_loop, stop_agy_headless_turn
-from .native_fork import fork_conversation
 from .native_status import (
     agy_python_command,
     stage_agy_script,
@@ -81,18 +78,15 @@ class AntigravityAgentRuntime(AgentRuntime):
     run PTY-lessly via `agy --print --output-format stream-json`, while focused or entry panes
     launch the interactive `agy` TUI via `agy_launch.py`.
 
-    Startup, fork, and turn lifecycle:
+    Startup and turn lifecycle:
         AgentRuntime.open_runtime():
             +-- non-entry dormant --> stage `.workspace/.agents` & mount zero-PTY dormant pane
             +-- entry / focused   --> `open_conversation()` --> launch `agy` TUI (`agy_launch.py`)
                                   --> `wait_for_terminal_ready` --> `wait_for_dispatch_ready`
-            +-- fork_source       --> `fork_from(seed)` --> `fork_conversation()` in private PTY
-                                  --> persist child `.id` --> `open_conversation()`
         ensure_turn_ready() (unviewed dormant member):
             `open_headless_turn()` --> `run_agy_headless_turn_loop` (`agy --print --output-format stream-json`)
-        capture_fork_snapshot():
-            +-- headless --> `fork_conversation()` on unlocked `parent_id` --> advance `.id` to `child_id`
-            +-- live TUI --> submit `/fork` in live `agy` pane --> record `parent_id` & keep `child_id`
+        send_message(mode) --> enqueue on `steers` (mid-turn) or `queue` (idle-only)
+            --> `dispatch_prompts()` checks composer has no human draft --> `agent prompt`
         POST /turn (`PreInvocation`, `PreToolUse`, `Stop`) + POST /status (`native_status.py`)
             --> track workflow vs manual operator turns, deny unattended interactive prompts,
                 enforce joint `max_subagents`, and settle turns cleanly
@@ -103,7 +97,6 @@ class AntigravityAgentRuntime(AgentRuntime):
     START_ACK_TIMEOUT_SECONDS = 60.0
     DISPATCH_READY_TIMEOUT_SECONDS = 60.0
     BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS = 1800.0
-    fork_locks: ClassVar[dict[str, asyncio.Lock]] = {}
 
     def __init__(
         self,
@@ -133,7 +126,6 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.settings_file = self.get_agent_file_path(".settings.json")
         self.status_file = self.get_agent_file_path(".status.json")
         self.id_file = self.get_agent_file_path(".id")
-        self.fork_baseline_file = self.get_agent_file_path(".fork-cost.json")
         self.user_statusline_command: str | None = None
 
         self.changed = asyncio.Condition()
@@ -169,7 +161,6 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.cached_child_mtime = 0.0
         self.completed_step_cancelled = False
         self.failure: str | None = None
-        self.fork_cost_baseline: float | None = None
         self.last_recorded_cost_usd: float | None = None
         self.headless_executable: Path | None = None
         self.headless_runner_task: asyncio.Task[None] | None = None
@@ -273,7 +264,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                         raise SystemExit(CANCELLED_SIGN_IN)
 
     # -------------------------------------------------------------------------
-    # Core member lifecycle (workspace preparation, fork, dispatch, teardown)
+    # Core member lifecycle (workspace preparation, dispatch, teardown)
     # -------------------------------------------------------------------------
 
     @staticmethod
@@ -294,15 +285,6 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.server_name = self.ensure_mcp_server_name()
         if self.id_file.is_file():
             self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
-        else:
-            self.fork_cost_baseline = 0.0
-        if self.fork_cost_baseline is None and self.fork_baseline_file.is_file():
-            try:
-                raw_base = json.loads(self.fork_baseline_file.read_text(encoding="utf-8"))
-                if isinstance(raw_base, dict) and isinstance(raw_base.get("baseline_usd"), int | float):
-                    self.fork_cost_baseline = max(0.0, float(raw_base["baseline_usd"]))
-            except (OSError, json.JSONDecodeError):
-                pass
         self.expected_launch_id = self.conversation_id
         self.status_file.unlink(missing_ok=True)
         self.prepare_member_customizations(system_prompt=self.system_prompt_text)
@@ -332,139 +314,6 @@ class AntigravityAgentRuntime(AgentRuntime):
 
         if self.dispatcher_task is None or self.dispatcher_task.done():
             self.dispatcher_task = asyncio.create_task(self.dispatch_prompts())
-
-    async def capture_fork_snapshot(self) -> RuntimeForkSource:
-        """Fork this settled `agy` conversation and return the unlocked parent snapshot UUID."""
-        if self.headless_active:
-            parent_id = self.native_session_id()
-            async with self.changed:
-                if (
-                    not parent_id
-                    or self.queue
-                    or self.steers
-                    or self.awaiting_turn_start
-                    or self.workflow_turn_active
-                    or self.active_turn
-                ):
-                    raise RuntimeError(
-                        "Snapshotting requires an identified, settled Antigravity conversation."
-                    )
-            record = self.harness_directory / f"snapshot-{uuid4().hex}.id"
-            lock = self.fork_locks.setdefault(parent_id, asyncio.Lock())
-            async with lock:
-                child_id = await fork_conversation(
-                    self.headless_executable or await self.ensure_installed(),
-                    parent_id,
-                    working_directory=Path.cwd(),
-                    environment=self.agy_environment(),
-                )
-            self.conversation_id = child_id
-            write_private_text(record, parent_id + "\n")
-            if not (seed_record := self.id_file.with_suffix(".seed-id")).is_file():
-                write_private_text(seed_record, parent_id + "\n")
-            write_private_text(self.id_file, child_id + "\n")
-            self.expected_launch_id = child_id
-            return RuntimeForkSource(self.harness_name, self.workflow_directory, parent_id)
-
-        async with self.changed:
-            if (
-                not self.conversation_id
-                or self.terminal_id is None
-                or self.queue
-                or self.steers
-                or self.awaiting_turn_start
-                or self.awaiting_background_tasks
-                or self.workflow_turn_active
-                or self.active_turn
-                or self.agent_state not in SETTLED_COMPOSER_STATES
-            ):
-                raise RuntimeError(
-                    "Snapshotting requires an identified, settled Antigravity conversation."
-                )
-            parent_id = self.conversation_id
-            target_id = self.terminal_id
-
-        record = self.harness_directory / f"snapshot-{uuid4().hex}.id"
-        await self.submit_idle_prompt(target_id, "/fork", timeout=10.0)
-        deadline = time.monotonic() + 45.0
-        while True:
-            self.sync_status_from_disk()
-            async with self.changed:
-                if (
-                    self.agent_state == "idle"
-                    and self.conversation_id
-                    and self.conversation_id != parent_id
-                    and not self.active_turn
-                ):
-                    child_id = self.conversation_id
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise RuntimeError("Timed out waiting for native Antigravity `/fork` snapshot.")
-                try:
-                    await asyncio.wait_for(self.changed.wait(), timeout=min(0.25, remaining))
-                except TimeoutError:
-                    pass
-
-        write_private_text(record, parent_id + "\n")
-        if not (seed_record := self.id_file.with_suffix(".seed-id")).is_file():
-            write_private_text(seed_record, parent_id + "\n")
-        write_private_text(self.id_file, child_id + "\n")
-        self.expected_launch_id = child_id
-        return RuntimeForkSource(self.harness_name, self.workflow_directory, parent_id)
-
-    @classmethod
-    def has_fork_snapshot(cls, workflow_directory: Path, identifier: str) -> bool:
-        """Return whether `identifier` matches a recorded `snapshot-*.id` in `workflow_directory`."""
-        try:
-            expected = str(UUID(identifier))
-        except ValueError:
-            return False
-        agy_directory = cls.harness_dir(workflow_directory)
-        for record in agy_directory.glob("snapshot-*.id"):
-            try:
-                if str(UUID(record.read_text(encoding="utf-8").strip())) == expected:
-                    return True
-            except (OSError, ValueError):
-                continue
-        return False
-
-    async def fork_from(self, seed: Self | RuntimeForkSource) -> None:
-        """Fork `seed`'s native Antigravity conversation in a private PTY, then stage child pane."""
-        if self.id_file.exists():
-            raise FileExistsError(
-                f"Antigravity member already has a conversation: {self.session_display_name}"
-            )
-        if isinstance(seed, RuntimeForkSource):
-            parent_id = str(UUID(seed.identifier))
-            lock = self.fork_locks.setdefault(parent_id, asyncio.Lock())
-            async with lock:
-                self.conversation_id = await fork_conversation(
-                    await self.ensure_installed(),
-                    parent_id,
-                    working_directory=Path.cwd(),
-                    environment=self.agy_environment(),
-                )
-        else:
-            if self.harness_directory != seed.harness_directory:
-                raise ValueError("An Antigravity fork must belong to the same workflow.")
-            if seed.conversation_id is None and seed.id_file.is_file():
-                seed.conversation_id = str(UUID(seed.id_file.read_text(encoding="utf-8").strip()))
-            if not seed.conversation_id or (seed.terminal_id is not None and not seed.dormant):
-                raise RuntimeError("Close or snapshot the Antigravity seed before forking it.")
-            parent_id = seed.conversation_id
-            lock = self.fork_locks.setdefault(parent_id, asyncio.Lock())
-            async with lock:
-                self.conversation_id = await fork_conversation(
-                    await self.ensure_installed(),
-                    parent_id,
-                    working_directory=Path.cwd(),
-                    environment=self.agy_environment(),
-                )
-        write_private_text(self.id_file, self.conversation_id + "\n")
-        write_private_text(self.fork_baseline_file, '{"pending": true}\n')
-        self.fork_cost_baseline = None
-        await self.open_conversation()
 
     def build_launch_command(
         self,
@@ -611,11 +460,11 @@ class AntigravityAgentRuntime(AgentRuntime):
     ) -> None:
         """Submit `prompt_text` with `--require-idle` once PTY quiescence catches up with `native_status`.
 
-        Called by `capture_fork_snapshot` (`/fork`) and `wait_for_dispatch_ready` (`/mcp`).
-        `native_status.py` posts `agent_state == "idle"` immediately from `agy`'s statusline render,
-        whereas `fore-rsi-terminal` clears `agent_busy` after PTY output quiescence (~0.5-1.5s).
-        Polls only while `native_status` confirms the member remains idle, failing immediately if a
-        turn starts, confirmation is pending, or the terminal reports a non-busy error.
+        Called by `wait_for_dispatch_ready` (`/mcp`). `native_status.py` posts
+        `agent_state == "idle"` immediately from `agy`'s statusline render, whereas
+        `fore-rsi-terminal` clears `agent_busy` after PTY output quiescence (~0.5-1.5s). Polls
+        only while `native_status` confirms the member remains idle, failing immediately if a turn
+        starts, confirmation is pending, or the terminal reports a non-busy error.
         """
         deadline = time.monotonic() + timeout
         while True:
@@ -662,8 +511,6 @@ class AntigravityAgentRuntime(AgentRuntime):
         if self.id_file.is_file():
             with suppress(OSError, ValueError):
                 self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
-        else:
-            self.fork_cost_baseline = 0.0
         self.prepare_member_customizations(
             system_prompt=system_prompt if system_prompt is not None else self.system_prompt_text
         )
@@ -1067,11 +914,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         agy_directory = cls.harness_dir(workflow_directory)
         native_root = Path.home() / ".gemini"
         session_ids: set[str] = set()
-        for record in (
-            *agy_directory.glob("member-*.id"),
-            *agy_directory.glob("member-*.seed-id"),
-            *agy_directory.glob("snapshot-*.id"),
-        ):
+        for record in agy_directory.glob("member-*.id"):
             try:
                 session_ids.add(str(UUID(record.read_text(encoding="utf-8").strip())))
             except (OSError, ValueError):
@@ -1115,7 +958,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             except OSError:
                 mcp_name = ""
             if (
-                mcp_name.startswith(("frsi_", "fore_rsi_"))
+                mcp_name.startswith("frsi_")
                 and "/" not in mcp_name
                 and "\\" not in mcp_name
             ):
@@ -1326,21 +1169,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.record_model_selection(snapshot.get("model"), snapshot.get("effort"))
 
         cost_val = snapshot.get("cost_usd")
-        if isinstance(cost_val, int | float) and cost_val >= 0:
-            if (
-                self.fork_cost_baseline is None
-                and self.fork_baseline_file.is_file()
-                and not self.active_turn
-                and not self.workflow_turn_active
-                and new_state == "idle"
-            ):
-                self.fork_cost_baseline = float(cost_val)
-                write_private_text(
-                    self.fork_baseline_file,
-                    json.dumps({"baseline_usd": round(self.fork_cost_baseline, 6)}) + "\n",
-                )
-            elif cost_val > 0:
-                self.record_status_cost(float(cost_val))
+        if isinstance(cost_val, int | float) and cost_val > 0:
+            self.record_status_cost(float(cost_val))
 
         if new_state == "idle" and (
             self.expected_launch_id is None or self.conversation_id == self.expected_launch_id
@@ -1832,15 +1662,14 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def record_status_cost(self, total_usd: float) -> None:
         """Persist cumulative USD cost reported by `agy`'s status line to `<member>.cost.json`."""
-        baseline = self.fork_cost_baseline if self.fork_cost_baseline is not None else 0.0
-        incremental = round(max(0.0, total_usd - baseline), 6)
-        if incremental <= 0 or incremental == self.last_recorded_cost_usd:
+        amount = round(max(0.0, total_usd), 6)
+        if amount <= 0 or amount == self.last_recorded_cost_usd:
             return
-        self.last_recorded_cost_usd = incremental
+        self.last_recorded_cost_usd = amount
         cost_path = self.get_agent_file_path(".cost.json")
         write_private_text(
             cost_path,
-            json.dumps({"amount": incremental, "currency": "USD"}) + "\n",
+            json.dumps({"amount": amount, "currency": "USD"}) + "\n",
         )
 
     def ensure_mcp_server_name(self) -> str:

@@ -346,7 +346,7 @@ class ExplorationSubflow:
             `explorer.propose_direction`
                 +-- `None` (constrained parent exhausted) --> `NewExplorationRound()` (open frontier)
                 +-- `None` (open frontier saturated)      --> `NoViableDirectionFound`
-                +-- `item_id` --> `checker.review_direction(item_id)`
+                +-- `item_id` --> `checker_pool.review_direction(explorer, item_id)`
                                       +-- approved --> return `item_id`
                                       +-- rejected --> retry with feedback up to `max_attempts`
         """

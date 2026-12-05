@@ -12,6 +12,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from fore_rsi.agent_runtimes.usage_store import decode_member_entry
 from fore_rsi.config import WorkflowConfig
 from fore_rsi.utils.paths import write_private_text
 from fore_rsi.workflow_runtimes.watchdog_reports import WATCHDOG_DIR_NAME
@@ -219,17 +220,9 @@ def scan_harness_members(harness_directory: Path) -> set[tuple[str, str]]:
     if not harness_directory.is_dir():
         return set()
     members: set[tuple[str, str]] = set()
-    pattern = re.compile(r"^member-([0-9a-f]+)-([0-9a-f]+)(?:\..+)?$")
     for entry in harness_directory.iterdir():
-        match = pattern.match(entry.name)
-        if match is None:
-            continue
-        try:
-            workgroup = bytes.fromhex(match[1]).decode("utf-8")
-            agent = bytes.fromhex(match[2]).decode("utf-8")
-        except ValueError:
-            continue
-        members.add((workgroup, agent))
+        if (parsed := decode_member_entry(entry.name)) is not None:
+            members.add((parsed[0], parsed[1]))
     return members
 
 

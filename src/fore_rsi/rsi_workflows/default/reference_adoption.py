@@ -22,13 +22,14 @@ adopted directly into the new pool, verified by `Checker` before any node is com
 from __future__ import annotations
 
 import shutil
+import sqlite3
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from loguru import logger
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from fore_rsi.reporting import BASELINE_ID, compute_ancestors_map
 from fore_rsi.utils.paths import write_private_text
@@ -91,7 +92,7 @@ class ReferenceNodeSelection(BaseModel):
 
 
 class ReferenceAdoptionSubmission(BaseModel):
-    """JSON payload (`reference-adoption.json`) submitted by the seed Explorer via `submit_reference_adoption`."""
+    """Structured selection submitted by the seed Explorer via `submit_reference_adoption`."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -221,7 +222,12 @@ def plan_reference_adoption(
     # Stage 2: Load the reference pool read-only and verify every selected node is settled `mature`
     # with an intact, populated source checkout on disk.
     ref_pool = ExplorationPool(ref.directory, read_only=True)
-    ref_items = ref_pool.list()
+    try:
+        ref_items = ref_pool.list()
+    except (sqlite3.Error, IndexError, KeyError, TypeError, ValidationError, ValueError, OSError) as error:
+        raise ValueError(
+            f"Reference session {ref.name!r} uses an incompatible or corrupted pool format ({error})."
+        ) from error
     items_by_id = {
         item.exploration_id: item
         for item in ref_items

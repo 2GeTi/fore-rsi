@@ -53,7 +53,6 @@ class RunningExperiment:
     owner: ExperimenterAgent
     started_at: float
     next_check_at: float
-    check_interval_seconds: float = DEFAULT_CHECK_INTERVAL_SECONDS
     note: str = ""
     pid: int | None = None
     pid_created_at: float | None = None

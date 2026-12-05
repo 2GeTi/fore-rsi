@@ -4,10 +4,9 @@
 """Checker role reviewing direction proposals, implementations, progress claims, and task stops.
 
 `CheckerPool` manages resident `CheckerAgent` reviewers in the shared `checkers` workgroup,
-resetting conversations between reviews when archived multi-transcript usage is active and
-consulting `explorations/frontier_brief.md`, `shared/target_profile.md`,
-`shared/experiment_runbook.md`, `knowledge_base/`, concrete source diffs, `record.md`, and
-`artifacts/` on demand.
+resetting conversations between reviews and consulting `explorations/frontier_brief.md`,
+`shared/target_profile.md`, `shared/experiment_runbook.md`, `knowledge_base/`, concrete source
+diffs, `record.md`, and `artifacts/` on demand.
 """
 
 from collections.abc import Callable, Sequence
@@ -49,7 +48,7 @@ class CheckerAgent(BaseAgent):
 
     Review stages driven by `ExplorationSubflow`:
         `review_reference_adoption` --> `submit_reference_check`   (approve/reject `--reference` plan)
-        `review_direction`          --> `submit_direction_check`   (approve/reject proposed direction)
+        `review_directions`         --> `submit_direction_check`   (approve/reject proposed direction(s))
         `review_exploration`        --> `submit_exploration_check` (approve/rework/retire implementation)
         `review_progress`           --> `submit_progress_check`    (verify new finding before next round)
         `review_finish`             --> `submit_finish_check`      (approve/reject workgroup completion)
@@ -71,7 +70,6 @@ class CheckerAgent(BaseAgent):
     ) -> None:
         """Bind Checker review MCP tools to `self` and configure workgroup-scoped instructions."""
         self.workflow = workflow
-        self.direction_check: tuple[bool, str] | None = None
         self.active_direction_batch_ids: tuple[str, ...] = ()
         self.direction_decisions: dict[str, tuple[bool, str]] = {}
         self.on_direction_decided: Callable[[str, tuple[bool, str]], None] | None = None
@@ -111,14 +109,6 @@ class CheckerAgent(BaseAgent):
         if self.active_direction_batch_ids:
             return self.active_direction_batch_ids
         return (self.current_review[1],) if self.current_review is not None else ()
-
-    async def review_direction(self, exploration_item_id: str) -> tuple[bool, str] | None:
-        """Review `exploration_item_id`'s pending proposal and return `(approved, reason)` or `None`.
-
-        Single-item wrapper over `review_directions` used by paired workgroups and custom callers.
-        """
-        decisions = await self.review_directions((exploration_item_id,))
-        return decisions.get(exploration_item_id)
 
     async def review_directions(
         self,
@@ -168,7 +158,7 @@ class CheckerAgent(BaseAgent):
         active_items = [
             entry
             for entry in exploration_pool.active_items_summary()
-            if str(entry.get("exploration_id", "")) not in batch_id_set
+            if str(entry.get("id", "")) not in batch_id_set
         ]
         tool_name = submit_direction_check.__name__
         prompt = merge_prompts([
@@ -202,7 +192,6 @@ class CheckerAgent(BaseAgent):
         expected = ExpectedToolCalls(step="check_direction", tools=frozenset({tool_name}))
         limit = max(1, self.workflow_config.max_attempts)
         attempts_used = 0
-        self.direction_check = None
         self.direction_decisions = {}
         self.active_direction_batch_ids = batch_ids
         self.on_direction_decided = on_decided
@@ -342,7 +331,6 @@ class CheckerAgent(BaseAgent):
     def record_direction_decision(self, exploration_id: str, approved: bool, reason: str) -> None:
         """Store `(approved, reason)` for `exploration_id` and notify any waiting batch caller immediately."""
         verdict = (approved, reason)
-        self.direction_check = verdict
         self.direction_decisions[exploration_id] = verdict
         if self.on_direction_decided is not None:
             self.on_direction_decided(exploration_id, verdict)

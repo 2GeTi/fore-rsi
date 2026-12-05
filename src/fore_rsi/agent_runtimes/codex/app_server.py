@@ -180,38 +180,22 @@ class CodexAppServer:
         self,
         *,
         thread_id: str | None,
-        seed_id: str | None,
         model: str | None,
         effort: str | None,
-        bind_active: bool = True,
     ) -> CodexThread:
-        """Resume `thread_id`, fork `seed_id`, or start a new paginated thread and return `CodexThread`.
+        """Resume `thread_id` or start a new paginated thread and return `CodexThread`.
 
-        Called by `CodexAgentRuntime.bind_conversation()` (`bind_active=True`) before attaching the
-        TUI pane, and by `CodexAgentRuntime.capture_fork_snapshot()` (`bind_active=False`) when
-        forking an immutable server-side snapshot thread without rebinding `self.thread_id`.
+        Called by `CodexAgentRuntime.bind_conversation()` before attaching the TUI pane.
 
         Thread allocation flow:
             `config/read` --> resolve active model & context/compaction overrides
                 +-- `thread_id` present --> `thread/resume(excludeTurns=True)`
-                +-- `seed_id` present   --> guard uncompressed rollout --> `thread/fork(excludeTurns=True)`
                 +-- fresh member        --> `thread/start(historyMode="paginated")`
         """
         cwd = str(Path.cwd())
         native = (await self.request("config/read", {"cwd": cwd}))["config"]
-        seed: dict[str, Any] | None = None
-        if thread_id is None and seed_id is not None:
-            seed = (await self.request("thread/read", {"threadId": seed_id}))["thread"]
-            if seed.get("historyMode") == "paginated" and seed["path"] is not None:
-                # Forking a `.zst`-compressed paginated rollout mutates the seed file in place.
-                plain = Path(seed["path"].removesuffix(".zst"))
-                if not plain.is_file() and plain.with_suffix(".jsonl.zst").is_file():
-                    raise CodexAppServerError(
-                        f"Cannot fork compressed Codex seed {seed_id} without modifying it."
-                    )
-
         active_model = await self.resolve_active_model(
-            native, thread_id=thread_id, seed=seed, requested_model=model
+            native, thread_id=thread_id, requested_model=model
         )
         overrides: dict[str, Any] = {}
         if native["model_context_window"] is None:
@@ -235,20 +219,15 @@ class CodexAppServer:
             if model is not None:
                 parameters["model"] = model
         else:
+            method = "thread/start"
             parameters["model"] = model
-            if seed_id is None:
-                method = "thread/start"
-                parameters["historyMode"] = "paginated"
-            else:
-                method = "thread/fork"
-                parameters.update(threadId=seed_id, excludeTurns=True)
+            parameters["historyMode"] = "paginated"
 
         result = await self.request(method, parameters)
         allocated_id = result["thread"]["id"]
-        if bind_active:
-            self.thread_id = allocated_id
-            if self.on_model_selection is not None:
-                self.on_model_selection(result.get("model"), result.get("reasoningEffort"))
+        self.thread_id = allocated_id
+        if self.on_model_selection is not None:
+            self.on_model_selection(result.get("model"), result.get("reasoningEffort"))
         sqlite_home = (
             native.get("sqlite_home") or os.environ.get("CODEX_SQLITE_HOME") or self.codex_home
         )
@@ -267,11 +246,11 @@ class CodexAppServer:
         )
 
     async def prepare_thread(self, thread: CodexThread, name: str) -> None:
-        """Name an owned thread and persist empty history before TUI attachment or snapshot use.
+        """Name an owned thread and persist empty history before TUI attachment.
 
-        Called after registration by `CodexAgentRuntime` for members and fork snapshots.
-        Paginated threads may have metadata without a rollout before their first user turn;
-        reading their turns flushes that history through Codex without starting inference.
+        Called after registration by `CodexAgentRuntime`. Paginated threads may have metadata
+        without a rollout before their first user turn; reading their turns flushes that history
+        through Codex without starting inference.
 
         Preparation flow:
             set name --> rollout absent? read turns --> require persisted rollout --> ready
@@ -628,7 +607,6 @@ class CodexAppServer:
         native: dict[str, Any],
         *,
         thread_id: str | None,
-        seed: dict[str, Any] | None,
         requested_model: str | None,
     ) -> str | None:
         """Return the model slug that will execute turns on this member's Codex thread."""
@@ -638,8 +616,6 @@ class CodexAppServer:
             existing = (await self.request("thread/read", {"threadId": thread_id}))["thread"]
             if isinstance(existing_model := existing.get("model"), str) and existing_model:
                 return existing_model
-        if seed is not None and isinstance(seed_model := seed.get("model"), str) and seed_model:
-            return seed_model
         if isinstance(configured := native.get("model"), str) and configured:
             return configured
         models = (await self.request("model/list", {"limit": 50})).get("data") or []

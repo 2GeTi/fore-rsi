@@ -207,15 +207,67 @@ class WorkflowRunner:
         for session_directory in session_directories:
             if not session_directory.is_dir():
                 continue
+            record_path = WorkflowRunner.session_record_path(output_dir, session_directory.name)
             try:
                 session = WorkflowRunner.read_workflow_session(session_directory)
             except (OSError, ValueError, TypeError, KeyError) as error:
-                record_path = WorkflowRunner.session_record_path(output_dir, session_directory.name)
+                with suppress(OSError, ValueError):
+                    raw = json.loads(record_path.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(raw, dict)
+                        and isinstance(raw.get("session_name"), str)
+                        and isinstance(raw.get("workflow_name"), str)
+                    ):
+                        sessions.append(
+                            {
+                                "session_name": raw["session_name"],
+                                "workflow_name": raw["workflow_name"],
+                                "state": "incompatible",
+                            }
+                        )
+                        continue
                 logger.warning("Skipping unreadable workflow record {}: {}", record_path, error)
                 continue
             if session is not None:
+                if (
+                    session.get("state") != WorkflowState.RUNNING.value
+                    and not WorkflowRunner.is_saved_session_compatible(session_directory)
+                ):
+                    session["state"] = "incompatible"
                 sessions.append(session)
         return sessions
+
+    @staticmethod
+    def is_saved_session_compatible(session_directory: Path) -> bool:
+        """Return whether `session_directory`'s persisted record, harness, and stores match current schemas."""
+        import sqlite3
+
+        try:
+            WorkflowRunner.validate_saved_session_directory(session_directory)
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError):
+            return False
+        return True
+
+    @staticmethod
+    def validate_saved_session_directory(session_directory: Path) -> None:
+        """Validate `runtime/workflow.json`, harness name, and workflow stores in `session_directory`."""
+        from fore_rsi.agent_runtimes import canonical_harness_name
+        from fore_rsi.rsi_workflows import load_workflow_class
+        from fore_rsi.workflow_runtimes.base_workflow import BaseWorkflow
+
+        record_file = (
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        record = json.loads(record_file.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            raise TypeError("Workflow record must contain a JSON object.")
+        canonical_harness_name(str(record.get("harness") or AgentConfig.harness))
+        spec = str(record.get("workflow_spec") or record.get("workflow_name") or "")
+        try:
+            workflow_cls = load_workflow_class(spec) if spec else BaseWorkflow
+        except (ImportError, AttributeError, ValueError):
+            workflow_cls = BaseWorkflow
+        workflow_cls.validate_saved_session(session_directory)
 
     @staticmethod
     def read_workflow_session(session_directory: Path) -> dict[str, object] | None:
@@ -323,6 +375,13 @@ class WorkflowRunner:
             if not ref_record.is_file():
                 raise ValueError(f"Referenced session {name!r} does not exist.")
             ref_dir = WorkflowRunner.session_directory(ref_output_dir, name).resolve()
+            try:
+                WorkflowRunner.validate_saved_session_directory(ref_dir)
+            except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+                raise ValueError(
+                    f"Referenced session {name!r} uses an incompatible or corrupted format ({error}); "
+                    f"delete it with 'fore-rsi delete --session {name}' or omit '--reference {name}'."
+                ) from error
             resolved.append(ReferenceSession(name=name, directory=ref_dir))
         return tuple(resolved)
 
@@ -398,7 +457,12 @@ class WorkflowRunner:
         return state, workflow_spec, merged, resolved_cache
 
     @staticmethod
-    async def stop_workflow_session(session_name: str, output_dir: Path) -> WorkflowState | None:
+    async def stop_workflow_session(
+        session_name: str,
+        output_dir: Path,
+        *,
+        best_effort: bool = False,
+    ) -> WorkflowState | None:
         """Signal a running or standby workflow host to stop and wait until its cleanup finishes.
 
         Called by `sessions.manager` (`stop` / `delete`).
@@ -417,17 +481,32 @@ class WorkflowRunner:
             record = json.loads(record_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
-        if record["session_name"] != session_name:
-            raise ValueError(f"Workflow record does not belong to session {session_name!r}.")
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            if best_effort:
+                return None
+            raise
+        if not isinstance(record, dict):
+            if best_effort:
+                return None
+            raise ValueError(f"Workflow record for session {session_name!r} is malformed.")
+        if record.get("session_name") != session_name:
+            if not best_effort:
+                raise ValueError(f"Workflow record does not belong to session {session_name!r}.")
+            return None
 
-        state = WorkflowState(record.get("state", WorkflowState.UNKNOWN))
-        if state == WorkflowState.UNKNOWN:
+        try:
+            state = WorkflowState(record.get("state", WorkflowState.UNKNOWN))
+        except ValueError:
+            if not best_effort:
+                raise
+            state = WorkflowState.UNKNOWN
+        if state == WorkflowState.UNKNOWN and not best_effort:
             raise ValueError(f"Workflow session {session_name!r} has no known execution state.")
 
         standby_pid = record.get("standby_pid")
         standby_created_at = record.get("standby_created_at")
         has_standby = WorkflowRunner.has_valid_process_identity(standby_pid, standby_created_at)
-        if state != WorkflowState.RUNNING and not has_standby:
+        if state not in (WorkflowState.RUNNING, WorkflowState.UNKNOWN) and not has_standby:
             return state
 
         targets: list[tuple[int, float]] = []
@@ -439,8 +518,10 @@ class WorkflowRunner:
                 pair = (cast(int, raw_pid), cast(float, raw_created_at))
                 if pair not in targets:
                     targets.append(pair)
-        if state == WorkflowState.RUNNING and not targets:
-            raise ValueError(f"Workflow session {session_name!r} has no valid host identity.")
+        if not targets:
+            if state == WorkflowState.RUNNING and not best_effort:
+                raise ValueError(f"Workflow session {session_name!r} has no valid host identity.")
+            return None if state == WorkflowState.UNKNOWN else state
 
         for pid, created_at in targets:
             try:
@@ -454,10 +535,6 @@ class WorkflowRunner:
             if pid == os.getpid():
                 raise RuntimeError("Cancel the local runner task instead of stopping its own host.")
             if os.name == "nt":
-                if record.get("windows_stop_request") is not True:
-                    raise RuntimeError(
-                        f"Exit the older workflow host for session {session_name!r} from its terminal first."
-                    )
                 write_private_text(record_path.with_name(f".stop-{pid}"), "stop\n")
             else:
                 try:
@@ -505,6 +582,9 @@ class WorkflowRunner:
                 await asyncio.sleep(poll_interval)
                 poll_interval = min(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS, poll_interval * 1.8)
 
+        if best_effort:
+            return WorkflowState.STOPPED
+
         final_record = json.loads(record_path.read_text(encoding="utf-8"))
         if final_record["session_name"] != session_name:
             raise RuntimeError(f"Workflow session {session_name!r} changed while stopping.")
@@ -532,22 +612,22 @@ class WorkflowRunner:
         """Stop `session_name`, release external harness threads, and remove `<output_dir>/<session_name>`.
 
         Deletion flow:
-            stop_workflow_session()
+            stop_workflow_session(best_effort=True)
                 --> remove_workflow_storage() on recorded and discovered harness adapters
                 --> shutil.rmtree(<output_dir>/<session_name>)
                 --> prune stale git worktree entries in `<cache_dir>/repos/` (preserving shared caches)
         """
-        await WorkflowRunner.stop_workflow_session(session_name, output_dir)
+        await WorkflowRunner.stop_workflow_session(session_name, output_dir, best_effort=True)
         session_dir = WorkflowRunner.session_directory(output_dir, session_name)
         record_path = WorkflowRunner.session_record_path(output_dir, session_name)
         recorded_harness: object = None
         saved_cache_dir: object = None
         if record_path.is_file():
-            record = json.loads(record_path.read_text(encoding="utf-8"))
-            recorded_harness = record.get("harness", AgentConfig.harness)
-            if not isinstance(recorded_harness, str):
-                raise TypeError(f"Workflow session {session_name!r} has an invalid harness.")
-            saved_cache_dir = record.get("cache_dir")
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+                if isinstance(record, dict):
+                    recorded_harness = record.get("harness", AgentConfig.harness)
+                    saved_cache_dir = record.get("cache_dir")
 
         from fore_rsi.agent_runtimes import (
             HARNESS_STORAGE_DIRS,
@@ -556,8 +636,9 @@ class WorkflowRunner:
         from fore_rsi.workflow_runtimes.base_workflow import SharedCache
 
         runtime_classes = {get_agent_runtime_class("codex")}
-        if isinstance(recorded_harness, str):
-            runtime_classes.add(get_agent_runtime_class(recorded_harness))
+        if isinstance(recorded_harness, str) and recorded_harness:
+            with suppress(ValueError):
+                runtime_classes.add(get_agent_runtime_class(recorded_harness))
         harnesses_root = WorkflowRunner.harnesses_directory(session_dir)
         if harnesses_root.is_dir():
             for harness_key, storage_dir in HARNESS_STORAGE_DIRS.items():
@@ -781,8 +862,6 @@ class WorkflowRunner:
         elif process is not None:
             record["pid"] = process.pid
             record["process_created_at"] = process.create_time()
-        if os.name == "nt":
-            record["windows_stop_request"] = True
         write_private_text(self.record_path, json.dumps(record, indent=2) + "\n")
 
 

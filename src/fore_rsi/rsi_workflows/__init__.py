@@ -79,6 +79,11 @@ def workflow_supports_standby(workflow_spec: str) -> bool:
     return load_workflow_class(workflow_spec).supports_standby
 
 
+def validate_saved_workflow_session(workflow_spec: str, session_directory: Path) -> None:
+    """Validate persisted stores for `session_directory` using `workflow_spec`'s workflow class."""
+    load_workflow_class(workflow_spec).validate_saved_session(session_directory)
+
+
 def load_workflow_class(workflow_spec: str) -> type[BaseWorkflow]:
     """Resolve `workflow_spec` by registered name or `module:ClassName` and verify `BaseWorkflow` contracts.
 

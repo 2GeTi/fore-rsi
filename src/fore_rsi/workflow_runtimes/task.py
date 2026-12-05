@@ -391,14 +391,6 @@ class Task:
             return None
         return monotonic() + (budget - self.elapsed_seconds)
 
-    @property
-    def remaining_time_budget_seconds(self) -> float | None:
-        """Return unrounded remaining active time budget in seconds, or `None` without a time cap."""
-        revision = self.current_task
-        if revision is None or (budget := revision.task_submission.constraints.time_budget) is None:
-            return None
-        return max(0.0, budget - self.elapsed_seconds)
-
     def budget_status(self) -> dict[str, object] | None:
         """Return live elapsed and remaining time, token, and USD budget telemetry when configured.
 
@@ -584,4 +576,10 @@ def read_task_stop(session_directory: Path) -> TaskStop | None:
         contents = stop_file.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
-    return TaskStop(**json.loads(contents))
+    try:
+        raw = json.loads(contents)
+        if not isinstance(raw, Mapping):
+            raise TypeError("expected a JSON object")
+        return TaskStop(**raw)
+    except (json.JSONDecodeError, TypeError) as error:
+        raise ValueError(f"Invalid task stop record at {stop_file}: {error}") from error

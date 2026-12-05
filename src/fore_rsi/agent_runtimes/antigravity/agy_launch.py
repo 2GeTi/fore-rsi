@@ -14,7 +14,7 @@ from uuid import UUID
 def main() -> None:
     """Prepend `--conversation <uuid>` when `<member>.id` exists, then run native `agy`.
 
-    Invoked inside Antigravity terminal panes and `/fork` PTYs via
+    Invoked inside Antigravity terminal panes via
     `python -I -S agy_launch.py <member.id|""> <agy_executable> <options...>`.
 
     Launch flow:

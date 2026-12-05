@@ -421,8 +421,8 @@ def active_prenode_activities(details: ProgressDetails) -> list[tuple[str, str]]
             "prepare_baseline",
             "check_reference_adoption",
             "select_direction",
-            "find_next_exploration",
             "check_direction",
+            "resume_guidance",
         ):
             wg_label = app.team_graph.localize_group_badge(member.workgroup)
             actor = f"{wg_label} ({member.agent})"

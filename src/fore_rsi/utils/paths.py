@@ -32,7 +32,7 @@ def resolve_project_path(path: Path) -> Path:
 def write_private_text(path: Path, text: str, *, newline: str | None = None) -> None:
     """Atomically write UTF-8 `text` to `path` inside a `0700` parent directory.
 
-    Used across `agent_runtimes` (`.mcp-url`, `.session`, `fork.json`, `.instructions.md`),
+    Used across `agent_runtimes` (`.mcp-url`, `.session`, `.instructions.md`),
     `workflow_runtimes` (`workflow.json`, task/pool/Watchdog files), `reporting` (`report.md`),
     and `config` (`ui-language`). Stages a sibling `NamedTemporaryFile` in `path.parent` before
     calling `Path.replace` so concurrent readers never observe truncated JSON or capability URLs,

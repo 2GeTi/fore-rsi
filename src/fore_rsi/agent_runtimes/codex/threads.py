@@ -23,6 +23,10 @@ __all__ = [
     "register_subagent_thread",
 ]
 
+EXPECTED_THREAD_COLUMNS = frozenset(
+    {"workflow", "member", "thread_id", "codex_home", "sqlite_home", "log_dir"}
+)
+
 
 @dataclass(frozen=True)
 class CodexThread:
@@ -86,7 +90,7 @@ class CodexThread:
 def member_thread_id(workflow: Path, record: Path) -> str | None:
     """Return the bound Codex `thread_id` when both `open_thread_index()` and `record` agree.
 
-    Called by `CodexAgentRuntime.open_conversation()` and `fork_from()`. Raises `ValueError` if a
+    Called by `CodexAgentRuntime.open_conversation()`. Raises `ValueError` if a
     copied or tampered project cache disagrees with the user-level SQLite ownership table.
     """
     with open_thread_index() as index:
@@ -248,4 +252,11 @@ def open_thread_index() -> Iterator[sqlite3.Connection]:
             "workflow TEXT NOT NULL, member TEXT NOT NULL, thread_id TEXT UNIQUE NOT NULL, "
             "codex_home TEXT NOT NULL, sqlite_home TEXT NOT NULL, log_dir TEXT)"
         )
+        for table in ("codex_threads", "codex_thread_history", "codex_subagent_threads"):
+            columns = {row[1] for row in index.execute(f"PRAGMA table_info({table})")}
+            if columns != EXPECTED_THREAD_COLUMNS:
+                raise RuntimeError(
+                    f"Codex thread table {table!r} in ForeRSI's session index uses an "
+                    "incompatible schema; remove the outdated index database and retry."
+                )
         yield index
