@@ -162,7 +162,7 @@ class MetaWorkflowMixin(DefaultWorkflow):
         self.agent_scheduler.quota_changed = asyncio.Event()
         if hasattr(self, "exploration"):
             self.exploration.publish_explorer_slots()
-            self.exploration.dispatch_requested.set()
+            self.exploration.wake_dispatcher()
 
     def mount_evolved_package(self, manifest: MetaWorkflowManifest) -> None:
         """Hot-mount `<workflow_slug>/prompts/`, `knowledge_base/`, and `evolved_prompt_context`."""
@@ -201,8 +201,7 @@ class MetaWorkflowMixin(DefaultWorkflow):
             for direction in submission.suggested_directions:
                 clean_dir = direction.strip()
                 if clean_dir and clean_dir not in self.exploration.requested_directions:
-                    self.exploration.requested_directions.append(clean_dir)
-            self.exploration.dispatch_requested.set()
+                    self.exploration.request_direction(clean_dir)
 
         if submission.nudges:
             active_by_name = {
@@ -216,7 +215,11 @@ class MetaWorkflowMixin(DefaultWorkflow):
                 if not target or not text:
                     continue
                 member = active_by_name.get(target)
-                if member is None or isinstance(member, (MetaArchitectAgent, MetaCheckerAgent)):
+                if (
+                    member is None
+                    or member is self.coordinator
+                    or isinstance(member, (MetaArchitectAgent, MetaCheckerAgent))
+                ):
                     continue
                 await self.deliver_agent_notice(member, f"{header}\n{text}", steer=False)
 

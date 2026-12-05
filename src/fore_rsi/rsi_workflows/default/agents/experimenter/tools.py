@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""MCP tool handlers exposed to `ExperimenterAgent` for per-experiment leases, capacity, tracking, and reports.
+"""MCP tool handlers exposed to `ExperimenterAgent` for leases, capacity, tracking, cleanup, and reports.
 
 Docstrings on `set_experiment_resources`, `set_experiment_capacity`, `track_experiment`,
-`list_experiments`, and `submit_experiment_report` are surfaced directly to the Experimenter LLM;
-shared-pool exclusivity, proactive concurrency opt-in, anti-starvation coalescing, and PID/timer
-reminders live in `ExperimentSubflow`.
+`list_experiments`, `confirm_experiment_cleanup`, and `submit_experiment_report` are surfaced
+directly to the Experimenter LLM; shared-pool exclusivity, proactive concurrency opt-in,
+anti-starvation coalescing, and PID/timer reminders live in `ExperimentSubflow`.
 """
 
 from typing import TYPE_CHECKING, Literal
@@ -32,9 +32,10 @@ async def set_experiment_resources(
 
     Units in the shared free pool (`free_resources`) can be claimed directly in a single call
     without messaging teammates; units leased by another Experimenter or awaiting cleanup cannot
-    be claimed. Pass `exploration_id` explicitly whenever multiple unsettled experiments are
-    assigned to you. `resource_ids` cannot be empty—to defer an unstarted item and return its
-    pre-leased units to the shared pool, call `track_experiment(..., state="waiting_for_capacity")`.
+    be claimed until released. Pass `exploration_id` explicitly whenever multiple unsettled
+    experiments are assigned to you. `resource_ids` cannot be empty—to defer an unstarted item and
+    return its pre-leased units to the shared pool, call
+    `track_experiment(..., state="waiting_for_capacity")`.
     """
     try:
         return experimenter.workflow.experiments.set_member_resources(
@@ -138,6 +139,25 @@ async def track_experiment(
 async def list_experiments(*, experimenter: "ExperimenterAgent") -> dict[str, object]:
     """Query your active background experiments, shared free resources, active leases, and queue."""
     return experimenter.workflow.experiments.list_member_experiments(experimenter)
+
+
+async def confirm_experiment_cleanup(
+    exploration_id: RequiredText,
+    evidence: RequiredText,
+    *,
+    experimenter: "ExperimenterAgent",
+) -> dict[str, str]:
+    """Release a `cleanup-pending` resource hold after verifying leftover jobs/devices on the host are clean.
+
+    Inspect live processes, GPU memory, and ports on the host first; once any orphan processes from
+    `exploration_id` are terminated and the held units are confirmed clean for reuse, pass concise
+    verification `evidence` to return those units to the shared free pool.
+    """
+    try:
+        experimenter.workflow.experiments.confirm_cleanup(exploration_id, evidence)
+    except ValueError as error:
+        raise ToolError(str(error)) from error
+    return {"exploration_id": exploration_id}
 
 
 async def submit_experiment_report(

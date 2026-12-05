@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from loguru import logger
 
@@ -23,19 +23,12 @@ from ..reference_adoption import (
 )
 
 if TYPE_CHECKING:
-    from .exploration_subflow import (
-        ExplorationStepResult,
-        ExplorationSubflow,
-        NewExplorationRound,
-        RoundDecision,
-    )
+    from .exploration_subflow import ExplorationSubflow, WorkgroupSlot
 
 __all__ = [
     "activate_initial_workgroup",
     "broadcast_baseline_notice",
     "broadcast_mature_node_notice",
-    "conclude_baseline_item",
-    "finalize_baseline_continuation",
     "initialize_empty_pool",
     "initialize_explorers",
     "review_baseline_setup",
@@ -53,8 +46,8 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
             |                                                 or `ensure_target_profile` + `#0`)
             +-- otherwise                                --> `ensure_target_profile` + `#0`
             --> [if `#0` unreviewed] `review_baseline_setup`
-                +-- `#0.experiment_spec` non-null --> head-queue `#0` (`waiting_for_experiment`,
-                |                                     keep `workgroup-1` panes open in `SLEEPING`)
+                +-- `#0.experiment_spec` non-null --> head-queue `#0` (`slot.enter_experiment_wait`,
+                |                                     keep `workgroup-1` pane open in `SLEEPING`)
                 |                                     & open slots `2..K` immediately
                 +-- `#0.experiment_spec` null     --> mark `#0` `mature`, `baseline_settled=True`,
                                                       & transition `workgroup-1` to `select_direction`
@@ -82,19 +75,18 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
                 )
                 if not subflow.baseline_settled:
                     subflow.baseline_group = baseline_group
-            if baseline_group not in subflow.managed_groups:
-                subflow.managed_groups.append(baseline_group)
+
             slot = subflow.slot(baseline_group)
             slot.dormant = False
             if slot.round_started_at is None:
                 slot.round_started_at = workflow.task.elapsed_seconds
-            if slot.checkpoint is None and workflow.exploration_pool.is_empty():
-                subflow.record_group_stage(baseline_group, "select_direction")
+            if workflow.exploration_pool.is_empty():
+                slot.stage = "select_direction"
+                workflow.save_checkpoint()
 
             explorer = baseline_group.member(ExplorerAgent)
             pool = workflow.exploration_pool
             if pool.is_empty() and workflow.reference_sessions:
-                subflow.resumed_rounds.pop(baseline_group, None)
                 await initialize_empty_pool(subflow, baseline_group)
                 workflow.initial_reference_resolved.set()
                 if workflow.task.should_stop:
@@ -108,39 +100,33 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
                 if workflow.task.should_stop:
                     return
                 if pool.is_empty():
-                    subflow.resumed_rounds.pop(baseline_group, None)
                     await initialize_empty_pool(subflow, baseline_group)
                     if workflow.task.should_stop:
                         return
 
             baseline_item = pool.get(BASELINE_ID)
             if baseline_item.status == "exploring" and baseline_item.experiment_result is None:
-                saved_cp = subflow.resumed_rounds.pop(baseline_group, None)
                 resume_explore = (
-                    saved_cp is not None
-                    and saved_cp.item_id == BASELINE_ID
-                    and not saved_cp.awaiting_implementation_review
+                    slot.item_id == BASELINE_ID
+                    and slot.stage == "implement"
+                    and not slot.awaiting_implementation_review
+                    and (subflow.baseline_attempts > 0 or bool(slot.direction_feedback))
                 )
                 if not await review_baseline_setup(
                     subflow,
-                    baseline_group,
+                    slot,
                     resume_explore=resume_explore,
-                    initial_feedback=(
-                        saved_cp.direction_feedback if saved_cp is not None else None
-                    ),
+                    initial_feedback=slot.direction_feedback if slot.item_id == BASELINE_ID else None,
                 ):
                     return
                 baseline_item = pool.get(BASELINE_ID)
                 if baseline_item.experiment_spec:
-                    subflow.record_group_stage(
-                        baseline_group, "await_experiment", item_id=BASELINE_ID
-                    )
                     completion = workflow.experiments.queue_exploration_item_for_experiment(
                         BASELINE_ID
                     )
                     if completion is None:
                         return
-                    subflow.waiting_for_experiment[completion] = baseline_group
+                    slot.enter_experiment_wait(BASELINE_ID, completion)
                     if (
                         subflow.explorer_workgroup_quota() == 0
                         or not workflow.agent_scheduler.can_reuse_workgroup(baseline_group)
@@ -149,21 +135,14 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
                 else:
                     pool.update(BASELINE_ID, status="mature")
                     subflow.mark_baseline_settled()
-                    await activate_initial_workgroup(subflow, baseline_group)
+                    await activate_initial_workgroup(subflow, slot)
                 subflow.baseline_initialized = True
                 workflow.save_checkpoint()
             else:
                 if baseline_item.status in ("mature", "retired"):
                     subflow.mark_baseline_settled()
-                group_is_tracked = (
-                    baseline_group in subflow.waiting_for_experiment.values()
-                    or baseline_group in subflow.exploration_items_ready_for_analysis
-                    or baseline_group in subflow.resumed_rounds
-                    or baseline_group in subflow.directions_to_select
-                    or slot.idle_search_state is not None
-                )
-                if not group_is_tracked:
-                    await activate_initial_workgroup(subflow, baseline_group)
+                if slot.item_id is None and slot.idle_search_state is None and not slot.dormant:
+                    await activate_initial_workgroup(subflow, slot)
                 subflow.baseline_initialized = True
                 workflow.save_checkpoint()
             break
@@ -266,7 +245,7 @@ async def initialize_empty_pool(subflow: ExplorationSubflow, group: Workgroup) -
 
 async def review_baseline_setup(
     subflow: ExplorationSubflow,
-    group: Workgroup,
+    slot: WorkgroupSlot,
     *,
     resume_explore: bool = False,
     initial_feedback: str | None = None,
@@ -280,6 +259,7 @@ async def review_baseline_setup(
             +-- `retire_workgroup`      --> settle `#0` if `task_stop` confirmed, else raise
     """
     workflow = subflow.workflow
+    group = slot.workgroup
     explorer = group.member(ExplorerAgent)
     pool = workflow.exploration_pool
     feedback: str | None = initial_feedback
@@ -288,24 +268,16 @@ async def review_baseline_setup(
         if workflow.task.should_stop:
             return False
         if attempt_index > 0 or resume_explore:
-            subflow.record_group_stage(
-                group,
-                "implement",
-                item_id=BASELINE_ID,
-                direction_feedback=feedback,
-            )
+            slot.enter_implement(BASELINE_ID, feedback=feedback)
+            workflow.save_checkpoint()
             if not await explorer.explore_item(BASELINE_ID, feedback):
                 raise RuntimeError(
                     f"{explorer.agent_name} did not submit revised baseline #0 setup."
                 )
             if workflow.task.should_stop:
                 return False
-        subflow.record_group_stage(
-            group,
-            "implement",
-            item_id=BASELINE_ID,
-            awaiting_implementation_review=True,
-        )
+        slot.enter_implement(BASELINE_ID, feedback=feedback, awaiting_review=True)
+        workflow.save_checkpoint()
         assert workflow.checker_pool is not None
         async with workflow.checker_pool.lease(explorer, item_id=BASELINE_ID) as checker:
             review = await checker.review_exploration(BASELINE_ID)
@@ -325,23 +297,19 @@ async def review_baseline_setup(
                     subflow.mark_baseline_settled()
                     return False
                 raise RuntimeError(f"Baseline #0 setup was rejected: {feedback}")
-        subflow.record_group_stage(
-            group,
-            "implement",
-            item_id=BASELINE_ID,
-            awaiting_implementation_review=False,
-            direction_feedback=feedback,
-        )
+        slot.enter_implement(BASELINE_ID, feedback=feedback, awaiting_review=False)
+        workflow.save_checkpoint()
     raise RuntimeError(f"Baseline #0 setup still needs rework after {limit} reviews: {feedback}")
 
 
-async def activate_initial_workgroup(subflow: ExplorationSubflow, group: Workgroup) -> None:
+async def activate_initial_workgroup(subflow: ExplorationSubflow, slot: WorkgroupSlot) -> None:
     """Transition settled `workgroup-1` directly into candidate direction selection or park dormant."""
     from .exploration_subflow import NewExplorationRound
 
     workflow = subflow.workflow
     if workflow.task.should_stop:
         return
+    group = slot.workgroup
     if (
         subflow.explorer_workgroup_quota() != 0
         and workflow.agent_scheduler.can_reuse_workgroup(group)
@@ -349,210 +317,12 @@ async def activate_initial_workgroup(subflow: ExplorationSubflow, group: Workgro
         suggestion = (
             subflow.requested_directions.popleft() if subflow.requested_directions else None
         )
-        subflow.enqueue_direction_round(
-            group,
-            NewExplorationRound(suggested_direction=suggestion),
-            continuing=True,
-        )
-        subflow.record_group_stage(
-            group,
-            "select_direction",
-            suggested_direction=suggestion,
-        )
+        slot.begin_round(NewExplorationRound(suggested_direction=suggestion))
     else:
         await group.park_members()
-        subflow.slot(group).dormant = True
-        subflow.record_group_stage(group, "select_direction")
-
-
-async def conclude_baseline_item(
-    subflow: ExplorationSubflow,
-    group: Workgroup,
-    *,
-    initial_feedback: str | None = None,
-    allow_in_node_loop: bool = True,
-) -> ExplorationStepResult:
-    """Conclude `#0`'s measurement, iterating broken setups or publishing `#0` as `mature`.
-
-    Baseline conclusion flow:
-        `explorer.conclude_exploration("#0")`
-            +-- `retry_experiment`                        --> re-enter `implement_and_review_item("#0")`
-            +-- `continue_exploration` | `start_new_round` --> `checker.review_progress("#0")` --> `settle_baseline`
-            +-- `finish`                                  --> `checker.review_finish("#0")`   --> `settle_baseline`
-    """
-    from .exploration_subflow import NewExplorationRound, NoViableDirectionFound
-
-    workflow = subflow.workflow
-    if not await subflow.ensure_group_members(group):
-        subflow.mark_baseline_settled()
-        return "task_stopped"
-    feedback: str | None = initial_feedback
-    slot = subflow.slot(group)
-    saved_cp = slot.checkpoint
-    if (
-        saved_cp is not None
-        and saved_cp.stage == "review_continuation"
-        and saved_cp.continuation_conclusion is not None
-    ):
-        next_round = NewExplorationRound(
-            required_parent_exploration_id=saved_cp.required_parent_exploration_id,
-        )
-        outcome = await finalize_baseline_continuation(
-            subflow, group, saved_cp.continuation_conclusion, next_round
-        )
-        if not (isinstance(outcome, tuple) and outcome[0] == "rejected"):
-            slot.finish_review_attempts = 0
-            return outcome
-        slot.finish_review_attempts += 1
-        feedback = outcome[1]
-
-    subflow.record_group_stage(group, "conclude", item_id=BASELINE_ID)
-    explorer = group.member(ExplorerAgent)
-    pool = workflow.exploration_pool
-    limit = workflow.config.max_attempts
-    while slot.finish_review_attempts < limit:
-        if workflow.task.should_stop:
-            subflow.mark_baseline_settled()
-            return "task_stopped"
-        decision = await explorer.conclude_exploration(BASELINE_ID, feedback)
-        if decision is None:
-            subflow.finalize_aborted_item(
-                group, BASELINE_ID, "Explorer did not submit a baseline conclusion."
-            )
-            return subflow.round_after_aborted_item(group)
-        if workflow.task.should_stop:
-            subflow.mark_baseline_settled()
-            return "task_stopped"
-        action, conclusion, _publish, _routine_retirement = decision
-        if action == "retry_experiment":
-            if not allow_in_node_loop:
-                slot.finish_review_attempts += 1
-                feedback = (
-                    "Checker stopped further baseline retry loops; finalize baseline #0 "
-                    "with start_new_round, continue_exploration, or finish."
-                )
-                continue
-            slot.finish_review_attempts = 0
-            subflow.baseline_attempts += 1
-            subflow.record_group_stage(
-                group,
-                "implement",
-                item_id=BASELINE_ID,
-                direction_feedback=conclusion,
-            )
-            return await subflow.implement_and_review_item(
-                group, BASELINE_ID, initial_feedback=conclusion
-            )
-
-        if action != "finish":
-            required_parent = BASELINE_ID if action == "continue_exploration" else None
-            subflow.record_group_stage(
-                group,
-                "review_continuation",
-                item_id=BASELINE_ID,
-                required_parent_exploration_id=required_parent,
-                continuation_conclusion=conclusion,
-                continuation_publish=True,
-            )
-            next_round = NewExplorationRound(required_parent_exploration_id=required_parent)
-            outcome = await finalize_baseline_continuation(subflow, group, conclusion, next_round)
-            if isinstance(outcome, tuple) and outcome[0] == "rejected":
-                slot.finish_review_attempts += 1
-                subflow.record_group_stage(group, "conclude", item_id=BASELINE_ID)
-                feedback = outcome[1]
-                continue
-            slot.finish_review_attempts = 0
-            return outcome
-
-        remaining = limit - slot.finish_review_attempts
-        assert workflow.checker_pool is not None
-        stopped_by_checker = False
-        async with workflow.checker_pool.lease(explorer, item_id=BASELINE_ID) as checker:
-            review = await checker.review_finish(
-                BASELINE_ID,
-                conclusion,
-                attempts_left=remaining,
-                publish=True,
-            )
-            if review is not None:
-                feedback = review["reason"]
-                verdict = "approved" if review["approved"] else "rejected"
-                pool.append_record(BASELINE_ID, f"\n**Finish {verdict}:** {feedback}\n")
-                if review["approved"]:
-                    pool.update(BASELINE_ID, status="mature")
-                    settle_baseline(subflow, group)
-                    stopped_by_checker = checker.apply_task_stop()
-                elif checker.apply_task_stop():
-                    pool.update(BASELINE_ID, status="mature")
-                    subflow.mark_baseline_settled()
-                    stopped_by_checker = True
-        if review is None:
-            subflow.finalize_aborted_item(
-                group, BASELINE_ID, "Checker did not submit the baseline finish review."
-            )
-            return subflow.round_after_aborted_item(group)
-        if review["approved"]:
-            slot.finish_review_attempts = 0
-            slot.consecutive_aborted_rounds = 0
-            if stopped_by_checker or workflow.task.should_stop:
-                return "task_stopped"
-            return NoViableDirectionFound(subflow.current_search_state())
-        if stopped_by_checker:
-            slot.finish_review_attempts = 0
-            return "task_stopped"
-        slot.finish_review_attempts += review["attempts_used"]
-
-    subflow.finalize_aborted_item(
-        group,
-        BASELINE_ID,
-        f"Baseline conclusion review limit ({limit}) reached: {feedback}",
-    )
-    return subflow.round_after_aborted_item(group)
-
-
-async def finalize_baseline_continuation(
-    subflow: ExplorationSubflow,
-    group: Workgroup,
-    conclusion: str,
-    next_round: NewExplorationRound,
-) -> RoundDecision | tuple[Literal["rejected"], str]:
-    """Verify `#0`'s baseline readiness with Checker, settle `#0`, and enter candidate rounds."""
-    from .exploration_subflow import NewExplorationRound
-
-    workflow = subflow.workflow
-    explorer = group.member(ExplorerAgent)
-    pool = workflow.exploration_pool
-    assert workflow.checker_pool is not None
-    stopped_by_checker = False
-    async with workflow.checker_pool.lease(explorer, item_id=BASELINE_ID) as checker:
-        progress = await checker.review_progress(BASELINE_ID, conclusion, publish=True)
-        if progress is None:
-            subflow.finalize_aborted_item(
-                group, BASELINE_ID, "Checker did not submit the baseline progress review."
-            )
-            return subflow.round_after_aborted_item(group)
-        reason = progress["reason"]
-        if not progress["approved"]:
-            pool.append_record(
-                BASELINE_ID,
-                f"\n**Baseline finalization rejected — continue #0:** {reason}\n",
-            )
-            return ("rejected", reason)
-        subflow.slot(group).consecutive_aborted_rounds = 0
-        made_progress = progress["made_progress"]
-        label = "Progress" if made_progress else "No new progress"
-        pool.append_record(BASELINE_ID, f"\n**{label}:** {reason}\n")
-        pool.update(BASELINE_ID, status="mature")
-        settle_baseline(subflow, group)
-        stopped_by_checker = checker.apply_task_stop()
-    if stopped_by_checker or workflow.task.should_stop:
-        return "task_stopped"
-    if subflow.requested_directions and next_round.suggested_direction is None:
-        next_round = NewExplorationRound(
-            suggested_direction=subflow.requested_directions.popleft(),
-            required_parent_exploration_id=next_round.required_parent_exploration_id,
-        )
-    return next_round
+        slot.dormant = True
+        slot.begin_round(NewExplorationRound())
+    workflow.save_checkpoint()
 
 
 def settle_baseline(subflow: ExplorationSubflow, group: Workgroup) -> None:
@@ -617,3 +387,4 @@ def broadcast_mature_node_notice(
         f"[Mature node #{exploration_item_id}] {item.name} (parents: {parents}{adopted}): {headline}",
         exclude_group=exclude_group,
     )
+    subflow.wake_dispatcher()

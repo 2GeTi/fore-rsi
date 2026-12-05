@@ -133,7 +133,6 @@ class DefaultWorkflow(BaseWorkflow):
         self.stop_requested = asyncio.Event()
         self.operator_pause_reason: str | None = None
         self.can_clear_task_stop = False
-        self.force_search_slots = False
         self.resume_guidance_sent = False
         self.coordinator: CoordinatorAgent | None = None
         self.report_requested = asyncio.Event()
@@ -393,23 +392,11 @@ class DefaultWorkflow(BaseWorkflow):
                 self.checker_pool.restore_from_checkpoint(self.checkpoint)
             self.experiments.restore_from_checkpoint(self.checkpoint)
             self.exploration.restore_from_checkpoint(self.checkpoint)
-            if (
-                self.has_experiment_runbook()
-                and not (
-                    self.experiments.team_experiments.keys()
-                    - self.experiments.awaiting_cleanup
-                )
-                and not self.experiments.interrupted_runs
-                and not self.experiments.running_experiments
-            ):
-                self.experiments.resume_team_deferred = True
-            else:
+            if not self.has_experiment_runbook() or self.experiments.has_runnable_team_work():
                 self.experiments.request_team_update(None, self.task.current_task)
 
     async def activate_from_coordinator(self, *, force_search_slots: bool = False) -> None:
         """Promote a standby or awaiting-update workflow into live `RUNNING` execution."""
-        if force_search_slots:
-            self.force_search_slots = True
         self.operator_pause_reason = None
         self.stop_reason = None
         self.can_clear_task_stop = False
@@ -801,10 +788,10 @@ class DefaultWorkflow(BaseWorkflow):
         report_path: Path,
         nudges: Mapping[str, str] | None,
     ) -> None:
-        """Deliver Watchdog review nudges natively to `Coordinator` and live teammates.
+        """Deliver Watchdog review nudges natively to active internal teammates.
 
-        Skips delivery if the reviewed `TaskRevision` was superseded mid-audit. `Coordinator`
-        notices wake `serve_team_inbox()`; `RUNNING` teammates receive an immediate native
+        Skips delivery if the reviewed `TaskRevision` was superseded mid-audit or if a target
+        names the user-facing `Coordinator`. `RUNNING` teammates receive an immediate native
         `steer` (falling back to `inbox` if settled or unreachable), and idle/sleeping
         teammates receive the notice at their next turn boundary.
         """
@@ -819,18 +806,11 @@ class DefaultWorkflow(BaseWorkflow):
             text = raw_text.strip()
             if not target or not text:
                 continue
-            formatted = f"{header}\n{text}"
-            if self.coordinator is not None and target in {
-                "global/coordinator",
-                self.coordinator.get_full_name(),
-            }:
-                self.coordinator.add_to_inbox(formatted, sender=watchdog)
-                continue
             member = active_by_name.get(target)
-            if member is None or member is watchdog:
-                logger.debug("Skipping Watchdog nudge to inactive member {}", target)
+            if member is None or member is watchdog or member is self.coordinator:
+                logger.debug("Skipping Watchdog nudge to non-team or inactive member {}", target)
                 continue
-            await self.deliver_agent_notice(member, formatted, sender=watchdog, steer=True)
+            await self.deliver_agent_notice(member, f"{header}\n{text}", sender=watchdog, steer=True)
 
     def effective_team_roles(
         self,
@@ -994,7 +974,7 @@ class DefaultWorkflow(BaseWorkflow):
         while (current := await self.task.wait_for_revision(after=previous)) is not None:
             if current.task_submission.goal != previous.task_submission.goal:
                 self.request_report_refresh()
-            self.exploration.dispatch_requested.set()
+            self.exploration.wake_dispatcher()
             changed_requirements = (
                 current.task_submission.model_dump(exclude=scheduling_fields)
                 != previous.task_submission.model_dump(exclude=scheduling_fields)
@@ -1005,10 +985,9 @@ class DefaultWorkflow(BaseWorkflow):
     async def update_task_to_agents(self, task_revision: TaskRevision, *, steer: bool) -> None:
         """Send a `task_revision` notice to every active agent via live `steer` or turn inbox.
 
-        Retained fork seeds are excluded from `agent_scheduler.active_agents` so their
-        shared baseline histories remain untouched. A steer that cannot reach its agent (control
-        channel lost, or the agent retired while delivery yielded) falls back to the inbox so one
-        unreachable pane never cancels the team's subflows.
+        A steer that cannot reach its agent (control channel lost, or the agent retired while
+        delivery yielded) falls back to the inbox so one unreachable pane never cancels the
+        team's subflows.
         """
         message = (
             f"Task revision {task_revision.revision_number} is available. "
@@ -1026,12 +1005,16 @@ class DefaultWorkflow(BaseWorkflow):
                     "changed, stop the affected work and report the actual outcome and cleanup status."
                 )
             await self.deliver_agent_notice(agent, agent_message, steer=steer)
-        if steer and hasattr(self, "experiments") and self.experiments.running_experiments:
+        if steer and hasattr(self, "experiments"):
             now = monotonic()
-            for run in self.experiments.running_experiments.values():
-                run.next_check_at = min(run.next_check_at, now)
-            self.experiments.tracking_changed.set()
-            self.experiments.dispatch_requested.set()
+            woke_any = False
+            for entry in self.experiments.entries.values():
+                if entry.phase == "running" and entry.running is not None:
+                    entry.running.next_check_at = min(entry.running.next_check_at, now)
+                    woke_any = True
+            if woke_any:
+                self.experiments.tracking_changed.set()
+                self.experiments.dispatch_requested.set()
 
     def finalize_progress(self, *, completed: bool, task_stop: TaskStop | None) -> None:
         """Finalize exploration items on completion/task-stop, or checkpoint resumable state on pause."""
@@ -1039,7 +1022,9 @@ class DefaultWorkflow(BaseWorkflow):
             return
         if completed:
             self.exploration.clear_group_states()
-            self.experiments.interrupted_runs.clear()
+            self.experiments.entries.clear()
+            self.experiments.restored_pins.clear()
+            self.experiments.restored_hints.clear()
             reclaim_retired_workspaces(
                 self.exploration_pool,
                 self.workspaces_directory,
