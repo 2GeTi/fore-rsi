@@ -78,10 +78,15 @@ jobs:
 
       - name: Install pinned Rust toolchain
         if: steps.changes.outputs.e2e == 'true' || steps.changes.outputs.terminal == 'true'
+        env:
+          TERMINAL: ${{ steps.changes.outputs.terminal }}
         run: |
           set -euo pipefail
           TOOLCHAIN=$(uv run --no-project python -c 'import tomllib; print(tomllib.load(open("terminal/rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
           rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          if [ "$TERMINAL" = "true" ]; then
+            rustup target add --toolchain "$TOOLCHAIN" x86_64-pc-windows-gnu
+          fi
           echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
 
       - name: Cache Cargo artifacts
@@ -98,6 +103,7 @@ jobs:
           uv sync --frozen --no-install-project
           if [ "$TERMINAL" = "true" ]; then
             uvx pre-commit run --all-files --show-diff-on-failure
+            cargo clippy --manifest-path terminal/Cargo.toml --target x86_64-pc-windows-gnu --bin forersi-terminal --tests --locked --config terminal/.cargo/config.toml -- -D warnings
           else
             SKIP=forersi-terminal-format,forersi-terminal-clippy uvx pre-commit run --all-files --show-diff-on-failure
           fi
