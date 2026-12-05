@@ -281,6 +281,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "at {count} nodes": "节点数 {count}",
     "{count} nudges": "{count} 条在线提醒",
     "{count} directions": "{count} 个建议方向",
+    "cap {cap}": "并发上限 {cap}",
     "Package files ({count})": "工作流包文件 ({count})",
     "Base patches ({count})": "底座补丁建议 ({count})",
     "Installed ForeRSI base files are verified untouched; any proposed base runtime improvements appear under meta_workflow/base_patches/.": (
