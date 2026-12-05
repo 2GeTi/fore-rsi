@@ -376,6 +376,7 @@ async def verify_end_to_end(
         )
         write_private_text(readonly_pack, "idx\n")
         readonly_pack.chmod(0o444)
+        readonly_pack.parent.chmod(0o555)
         delete_proc = await asyncio.to_thread(
             run_cli, ["delete", "--session", session_name, "--output-dir", str(output_dir)]
         )
@@ -1136,6 +1137,7 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     verify_builtin_workflows_and_prompts()
     for harness_name in AGENT_ENTRY_POINTS:
         get_agent_runtime_class(harness_name)
+    verify_windows_launcher_resolution()
 
     quota_err, quota_delay = classify_turn_error(
         "workgroup-1/explorer-1", RuntimeError("Error: credit balance is too low (HTTP 402)")
@@ -9417,6 +9419,116 @@ def close_unix_pty(master_fd: int, proc: subprocess.Popen[bytes]) -> None:
             psutil.wait_procs(alive, timeout=1.0)
     with suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=1.0)
+
+
+def verify_windows_launcher_resolution() -> None:
+    """Verify npm/pnpm/vendor Codex shim unwrapping and Windows `CreateProcessW` launcher lookup."""
+    from forersi.agent_runtimes.codex.runtime import (
+        CodexAgentRuntime,
+        unwrap_windows_codex_shim,
+    )
+    from forersi.agent_runtimes.installation import resolve_cli_executable
+
+    with tempfile.TemporaryDirectory(prefix="frsi-win-shim-") as tmp:
+        root = Path(tmp).resolve()
+
+        # 1. Standard npm global layout (`%APPDATA%/npm/codex.cmd` + sibling `node_modules`).
+        npm_bin = root / "npm"
+        npm_exe = (
+            npm_bin
+            / "node_modules"
+            / "@openai"
+            / "codex-win32-x64"
+            / "vendor"
+            / "x86_64-pc-windows-msvc"
+            / "bin"
+            / "codex.exe"
+        )
+        npm_exe.parent.mkdir(parents=True)
+        npm_exe.write_bytes(b"MZ")
+        npm_shim = npm_bin / "codex.cmd"
+        npm_shim.write_text(
+            '@ECHO off\r\n"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n',
+            encoding="utf-8",
+        )
+        if unwrap_windows_codex_shim(npm_shim, machine="AMD64") != npm_exe.resolve():
+            raise AssertionError("Failed to unwrap standard npm `codex.cmd` to native `codex.exe`.")
+
+        # 2. pnpm global virtual-store layout (`%LOCALAPPDATA%/pnpm/codex.cmd` -> `.pnpm/...`).
+        pnpm_bin = root / "pnpm"
+        pnpm_store_nm = root / "pnpm" / "global" / "5" / ".pnpm" / "@openai+codex@0.118.0" / "node_modules"
+        (pnpm_store_nm / "@openai" / "codex" / "bin").mkdir(parents=True)
+        pnpm_exe = (
+            pnpm_store_nm
+            / "@openai"
+            / "codex-win32-arm64"
+            / "vendor"
+            / "aarch64-pc-windows-msvc"
+            / "bin"
+            / "codex.exe"
+        )
+        pnpm_exe.parent.mkdir(parents=True)
+        pnpm_exe.write_bytes(b"MZ")
+        pnpm_shim = pnpm_bin / "codex.cmd"
+        pnpm_shim.write_text(
+            '@ECHO off\r\n"%~dp0\\global\\5\\.pnpm\\@openai+codex@0.118.0\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n',
+            encoding="utf-8",
+        )
+        if unwrap_windows_codex_shim(pnpm_shim, machine="ARM64") != pnpm_exe.resolve():
+            raise AssertionError("Failed to unwrap pnpm virtual-store `codex.cmd` to native `codex.exe`.")
+
+        # 3. Direct vendor fallback (`@openai/codex/vendor/<triple>/bin/codex.exe`) & standalone `.cmd`.
+        vendor_bin = root / "vendor-install"
+        vendor_exe = (
+            vendor_bin
+            / "node_modules"
+            / "@openai"
+            / "codex"
+            / "vendor"
+            / "x86_64-pc-windows-msvc"
+            / "bin"
+            / "codex.exe"
+        )
+        vendor_exe.parent.mkdir(parents=True)
+        vendor_exe.write_bytes(b"MZ")
+        vendor_shim = vendor_bin / "codex.cmd"
+        vendor_shim.write_text('@"%~dp0node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n', encoding="utf-8")
+        if unwrap_windows_codex_shim(vendor_shim, machine="x86_64") != vendor_exe.resolve():
+            raise AssertionError("Failed to unwrap direct-vendor `codex.cmd` to native `codex.exe`.")
+
+        standalone_dir = root / "standalone-wrapper"
+        standalone_dir.mkdir(parents=True)
+        standalone_cmd = standalone_dir / "codex.cmd"
+        standalone_cmd.write_text("@echo off\r\necho wrapper\r\n", encoding="utf-8")
+        (standalone_dir / "codex.ps1").write_text("Write-Output wrapper\n", encoding="utf-8")
+        if unwrap_windows_codex_shim(standalone_cmd, machine="x86_64") is not None:
+            raise AssertionError("Expected standalone wrapper without vendor binary to return `None`.")
+
+        if os.name == "nt":
+            prev_path = os.environ.get("PATH")
+            prev_pathext = os.environ.get("PATHEXT")
+            prev_install = os.environ.get("CODEX_INSTALL_DIR")
+            try:
+                os.environ["PATH"] = str(standalone_dir)
+                os.environ["PATHEXT"] = ".PS1;.COM;.EXE;.BAT;.CMD"
+                os.environ["CODEX_INSTALL_DIR"] = str(root / "empty-install")
+                if resolve_cli_executable("codex") != standalone_cmd.absolute():
+                    raise AssertionError("Expected `resolve_cli_executable` to skip `.ps1` for `.cmd` on Windows.")
+                if CodexAgentRuntime.find_executable() != standalone_cmd.absolute():
+                    raise AssertionError("Expected `CodexAgentRuntime.find_executable()` to fall back to `.cmd` wrapper.")
+            finally:
+                if prev_path is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = prev_path
+                if prev_pathext is None:
+                    os.environ.pop("PATHEXT", None)
+                else:
+                    os.environ["PATHEXT"] = prev_pathext
+                if prev_install is None:
+                    os.environ.pop("CODEX_INSTALL_DIR", None)
+                else:
+                    os.environ["CODEX_INSTALL_DIR"] = prev_install
 
 
 def run_cli(arguments: list[str]) -> subprocess.CompletedProcess[str]:

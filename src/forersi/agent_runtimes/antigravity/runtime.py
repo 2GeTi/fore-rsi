@@ -36,7 +36,11 @@ from forersi.agent_runtimes.ephemeral import (
     EphemeralSubagentResult,
     terminate_ephemeral_tree,
 )
-from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
+from forersi.agent_runtimes.installation import (
+    find_installed_cli,
+    get_or_install_cli,
+    resolve_cli_executable,
+)
 from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
 from forersi.utils.paths import write_private_text
@@ -219,7 +223,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         """
         if os.environ.get("AGY_ADC_AUTH", "").lower() == "true":
             if not await check_auth_method(executable, os.environ, method_id="agent-platform"):
-                gcloud = shutil.which("gcloud")
+                gcloud = resolve_cli_executable("gcloud")
                 if gcloud is None:
                     raise SystemExit(
                         "forersi: AGY_ADC_AUTH=true requires Google Cloud Application Default Credentials. "
@@ -229,7 +233,10 @@ class AntigravityAgentRuntime(AgentRuntime):
                     "Antigravity ADC authentication (AGY_ADC_AUTH=true) is not configured:",
                     ("Sign in with gcloud auth application-default login",),
                 )
-                if await run_interactive_login([gcloud, "auth", "application-default", "login"]) != 0:
+                if (
+                    await run_interactive_login([str(gcloud), "auth", "application-default", "login"])
+                    != 0
+                ):
                     raise SystemExit(CANCELLED_SIGN_IN)
                 if not await check_auth_method(executable, os.environ, method_id="agent-platform"):
                     raise SystemExit(CANCELLED_SIGN_IN)
