@@ -56,7 +56,7 @@ git tag `vX.Y.Z` (or `workflow_dispatch`)
   |
   +-- sdist          --> verify `vX.Y.Z` == `pyproject.toml` --> `uv build --sdist` --> clean-room rebuild & `verify_e2e.py`
   +-- linux-wheels   --> `manylinux_2_28` (`x86_64`, `aarch64`) + `auditwheel repair` --> clean-room `verify_e2e.py`
-  +-- native-wheels  --> `macos-14` (arm64), `macos-15-intel` (x86_64), `windows-latest` (x86_64) --> clean-room `verify_e2e.py`
+  +-- native-wheels  --> `macos-15` (arm64), `macos-15-intel` (x86_64), `windows-latest` (x86_64) --> clean-room `verify_e2e.py`
   |
   --> publish (`refs/tags/v*` only, `cancel-in-progress: false`)
         verify 5 wheels + 1 sdist --> generate `SHA256SUMS` --> PyPI OIDC Trusted Publishing + GitHub Release

@@ -142,7 +142,7 @@ jobs:
       matrix:
         include:
           - target: macos-arm64
-            runner: macos-14
+            runner: macos-15
             deployment_target: "11.0"
           - target: macos-x86_64
             runner: macos-15-intel
