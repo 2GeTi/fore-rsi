@@ -52,6 +52,7 @@ Issues = "https://github.com/shiweijiezero/fore-rsi/issues"
 
 [project.scripts]
 forersi = "forersi.__main__:cli"
+fore-rsi = "forersi.__main__:cli"
 frsi = "forersi.__main__:cli"
 
 [project.entry-points."forersi.workflows"]

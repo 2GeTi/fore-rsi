@@ -1393,11 +1393,45 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .frame;
         let en_rows = rendered_lines(&en_frame);
         let sidebar_content_w = usize::from(state.hits.sidebar_divider.x);
-        let row0_sidebar: String = en_rows[0].chars().take(sidebar_content_w).collect();
         let row1_sidebar: String = en_rows[1].chars().take(sidebar_content_w).collect();
-        assert!(row0_sidebar.contains("◈ Work progress"), "{row0_sidebar:?}");
-        assert!(!row1_sidebar.contains('─'), "{row1_sidebar:?}");
-        assert!(row1_sidebar.trim().is_empty(), "{row1_sidebar:?}");
+        let row3_sidebar: String = en_rows[3].chars().take(sidebar_content_w).collect();
+        let row4_sidebar: String = en_rows[4].chars().take(sidebar_content_w).collect();
+        assert!(row1_sidebar.contains("ForeRSI"), "{row1_sidebar:?}");
+        assert!(row3_sidebar.contains("◈ Work progress"), "{row3_sidebar:?}");
+        assert!(!row4_sidebar.contains('─'), "{row4_sidebar:?}");
+        assert!(row4_sidebar.trim().is_empty(), "{row4_sidebar:?}");
+
+        // When Kitty graphics is active with known pixel cell size, the sidebar brand slot
+        // emits the embedded PNG logo and leaves clean space cells underneath.
+        state.set_kitty_graphics_enabled(true);
+        state.set_graphics_cell_size(16, 34);
+        let kitty_composed = state
+            .compose(106, 24)
+            .expect("compose kitty fore-rsi brand logo");
+        let kitty_rows = rendered_lines(&kitty_composed.frame);
+        let kitty_row1_sidebar: String = kitty_rows[1].chars().take(sidebar_content_w).collect();
+        assert!(
+            kitty_row1_sidebar.trim().is_empty(),
+            "{kitty_row1_sidebar:?}"
+        );
+        let kitty_bytes = kitty_composed.graphics.into_inline_bytes();
+        let kitty_str = String::from_utf8_lossy(&kitty_bytes);
+        assert!(kitty_str.contains("f=100,s=1640,v=414"), "{kitty_str:?}");
+        assert!(kitty_str.contains("x=16,y=16"), "{kitty_str:?}");
+        let prev_sidebar_bg = state.config.palette.sidebar_bg;
+        state.config.palette.sidebar_bg = ratatui::style::Color::Rgb(246, 248, 252);
+        let light_composed = state
+            .compose(106, 24)
+            .expect("compose light kitty fore-rsi brand logo");
+        let light_bytes = light_composed.graphics.into_inline_bytes();
+        let light_str = String::from_utf8_lossy(&light_bytes);
+        assert!(light_str.contains("f=100,s=1640,v=414"), "{light_str:?}");
+        assert!(light_str.contains("a=d,d=I,"), "{light_str:?}");
+        assert_ne!(light_bytes, kitty_bytes);
+        state.config.palette.sidebar_bg = prev_sidebar_bg;
+        state.set_kitty_graphics_enabled(false);
+        state.set_graphics_cell_size(1, 1);
+        let _ = state.compose(106, 24).expect("restore cell fallback");
         assert!(state.hits.language_toggle.right() < state.hits.sidebar_detach.x);
         assert!(state.hits.sidebar_detach.right() < state.hits.global_launcher.x);
         let en_text = en_rows.join("\n");

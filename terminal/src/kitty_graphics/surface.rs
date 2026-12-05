@@ -207,6 +207,21 @@ impl GridPiece {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChromeGraphicPlacement {
+    pub id: &'static str,
+    pub png_bytes: &'static [u8],
+    pub data_fingerprint: u64,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub source_x: u32,
+    pub source_y: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub area: Rect,
+    pub max_rows: u16,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ClientState {
     scope: String,
@@ -214,6 +229,7 @@ pub(crate) struct ClientState {
     display_scene: SurfaceGraphicsScene,
     native_image_ids: HashMap<SurfaceGraphicsAssetKey, u32>,
     assets: HashMap<SurfaceGraphicsAssetKey, Arc<[u8]>>,
+    chrome_assets: HashMap<(&'static str, u64), Arc<[u8]>>,
     host: HostGraphicsCache,
     trusted_direct: HashMap<SurfaceGraphicsAssetKey, u32>,
     reset_pending: bool,
@@ -250,6 +266,7 @@ impl ClientState {
         self.display_scene = SurfaceGraphicsScene::default();
         self.native_image_ids.clear();
         self.assets.clear();
+        self.chrome_assets.clear();
         self.trusted_direct.clear();
         self.stale_images.clear();
         self.forced_delete_images.clear();
@@ -477,6 +494,7 @@ impl ClientState {
             .into_inline_bytes()
     }
 
+    #[cfg(test)]
     pub(crate) fn encode_output(
         &mut self,
         visibility: Visibility,
@@ -484,6 +502,25 @@ impl ClientState {
         popup_origin: Option<(u16, u16)>,
         cell_size: HostCellSize,
         occlusion: &Occlusion,
+    ) -> GraphicsOutput {
+        self.encode_output_with_chrome(
+            visibility,
+            main_origin,
+            popup_origin,
+            cell_size,
+            occlusion,
+            &[],
+        )
+    }
+
+    pub(crate) fn encode_output_with_chrome(
+        &mut self,
+        visibility: Visibility,
+        main_origin: (u16, u16),
+        popup_origin: Option<(u16, u16)>,
+        cell_size: HostCellSize,
+        occlusion: &Occlusion,
+        chrome: &[ChromeGraphicPlacement],
     ) -> GraphicsOutput {
         let mut bytes = self.take_pending_cleanup();
         self.stale_images.sort_unstable();
@@ -503,7 +540,23 @@ impl ClientState {
             return GraphicsOutput::from_bytes(bytes);
         }
 
-        let visible = self
+        let built_chrome = if visibility == Visibility::Hidden {
+            Vec::new()
+        } else {
+            chrome
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, item)| {
+                    let placement = build_chrome_surface_placement(item, cell_size, idx as u32)?;
+                    self.chrome_assets
+                        .entry((item.id, item.data_fingerprint))
+                        .or_insert_with(|| Arc::from(item.png_bytes));
+                    Some((*item, placement))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let surface_visible = self
             .display_scene
             .placements
             .iter()
@@ -512,27 +565,52 @@ impl ClientState {
                     .map(|origin| (placement, origin))
             })
             .collect::<Vec<_>>();
-        let pieces = occlusion.frame_pieces(&visible);
-        let this = &*self;
-        let placements = visible
+        let surface_count = surface_visible.len();
+        let combined_visible = surface_visible
             .iter()
-            .zip(pieces)
-            .flat_map(|(&(placement, origin), pieces)| {
-                pieces.into_iter().enumerate().map(move |(index, piece)| {
-                    let mut host = client_host_piece(
-                        &this.scope,
-                        placement,
-                        origin,
-                        cell_size,
-                        piece,
-                        index as u32,
-                    );
+            .copied()
+            .chain(
+                built_chrome
+                    .iter()
+                    .map(|(_, placement)| (placement, (0, 0))),
+            )
+            .collect::<Vec<_>>();
+        let pieces = occlusion.frame_pieces(&combined_visible);
+        let this = &*self;
+        let mut placements = Vec::new();
+        for (entry_idx, (&(placement, origin), entry_pieces)) in
+            combined_visible.iter().zip(pieces).enumerate()
+        {
+            let chrome_item = entry_idx
+                .checked_sub(surface_count)
+                .and_then(|chrome_idx| built_chrome.get(chrome_idx))
+                .map(|(item, _)| *item);
+            for (piece_idx, piece) in entry_pieces.into_iter().enumerate() {
+                let mut host = client_host_piece(
+                    &this.scope,
+                    placement,
+                    origin,
+                    cell_size,
+                    piece,
+                    piece_idx as u32,
+                );
+                if let Some(item) = chrome_item {
+                    host.source_key = HostSourceKey::ClientChrome {
+                        scope: this.scope.clone(),
+                        id: item.id,
+                    };
+                    host.host_image_id = Some(chrome_host_image_id(&this.scope, &item));
+                    host.raw_data = this
+                        .chrome_assets
+                        .get(&(item.id, item.data_fingerprint))
+                        .map(Arc::clone);
+                } else {
                     host.host_image_id = Some(this.image_id(&placement.asset));
                     host.raw_data = this.assets.get(&placement.asset).map(Arc::clone);
-                    host
-                })
-            })
-            .collect::<Vec<_>>();
+                }
+                placements.push(host);
+            }
+        }
         let mut output = GraphicsOutput::from_bytes(bytes);
         self.host.request_placement_replay();
         output.extend(encode_graphics_output(&mut self.host, &placements));
@@ -685,7 +763,7 @@ pub(crate) fn collect_scene(
                 target,
                 image_id: *image_id,
             },
-            HostSourceKey::ClientSurface { .. } => continue,
+            HostSourceKey::ClientSurface { .. } | HostSourceKey::ClientChrome { .. } => continue,
         };
         let Some((clipped, _)) = clipped_placement(&placement) else {
             continue;
@@ -1092,6 +1170,74 @@ fn format_code(format: SurfaceGraphicsFormat) -> u32 {
         SurfaceGraphicsFormat::Rgba => 32,
         SurfaceGraphicsFormat::Png => 100,
     }
+}
+
+fn build_chrome_surface_placement(
+    item: &ChromeGraphicPlacement,
+    cell_size: HostCellSize,
+    index: u32,
+) -> Option<SurfaceGraphicsPlacement> {
+    let avail_cols = u32::from(item.area.width);
+    let max_rows = u32::from(item.max_rows.min(item.area.height));
+    if avail_cols == 0 || max_rows == 0 || item.source_width == 0 || item.source_height == 0 {
+        return None;
+    }
+    let cw = cell_size.width_px.max(1);
+    let ch = cell_size.height_px.max(1);
+    let top_min_pad = (ch / 6).min(ch.saturating_sub(1));
+    let max_h = (max_rows.saturating_mul(ch))
+        .saturating_sub(top_min_pad)
+        .max(1);
+    let cols_by_h = ((u64::from(max_h) * u64::from(item.source_width))
+        / (u64::from(item.source_height) * u64::from(cw)).max(1))
+    .min(u64::from(avail_cols)) as u32;
+    let cols = cols_by_h.max(1).min(avail_cols);
+    let draw_w = cols.saturating_mul(cw);
+    let draw_h = ((u64::from(draw_w) * u64::from(item.source_height))
+        / u64::from(item.source_width))
+    .max(1)
+    .min(u64::from(max_rows.saturating_mul(ch))) as u32;
+    let rows = draw_h.div_ceil(ch).max(1).min(max_rows);
+    let y_offset = (rows.saturating_mul(ch))
+        .saturating_sub(draw_h)
+        .min(ch.saturating_sub(1));
+
+    Some(SurfaceGraphicsPlacement {
+        asset: SurfaceGraphicsAssetKey {
+            source: SurfaceGraphicsSource::PaneLayer {
+                pane_id: String::new(),
+                layer_id: item.id.to_owned(),
+            },
+            image_width: item.image_width,
+            image_height: item.image_height,
+            format: SurfaceGraphicsFormat::Png,
+            data_len: item.png_bytes.len() as u64,
+            data_fingerprint: item.data_fingerprint,
+        },
+        logical_placement_id: 900_000 + index,
+        x: item.area.x,
+        y: item.area.y,
+        cols,
+        rows,
+        source_x: item.source_x,
+        source_y: item.source_y,
+        source_width: item.source_width,
+        source_height: item.source_height,
+        x_offset: 0,
+        y_offset,
+        z: 0,
+        scrollback_offset: 0,
+    })
+}
+
+fn chrome_host_image_id(scope: &str, item: &ChromeGraphicPlacement) -> u32 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "client.chrome.image".hash(&mut hasher);
+    scope.hash(&mut hasher);
+    item.id.hash(&mut hasher);
+    item.png_bytes.len().hash(&mut hasher);
+    item.data_fingerprint.hash(&mut hasher);
+    super::HOST_IMAGE_ID_BASE + ((hasher.finish() as u32) % 900_000)
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ forersi -h | --help
 forersi --version
 ```
 
-选项名称中的连字符与下划线等价（如 `--max-attempts` 与 `--max_attempts`），参数值支持 `--option VALUE` 或 `--option=VALUE` 两种写法。所有 `forersi` 命令均可直接使用短别名 `frsi` 调用。
+选项名称中的连字符与下划线等价（如 `--max-attempts` 与 `--max_attempts`），参数值支持 `--option VALUE` 或 `--option=VALUE` 两种写法。所有 `forersi` 命令也可通过别名 `fore-rsi` 或 `frsi` 调用。
 
 ## 子命令
 
