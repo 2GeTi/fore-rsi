@@ -25,6 +25,9 @@
 {% if latest_watchdog %}
 - {{ '最新独立巡查：' if is_zh else 'Latest independent review: ' }}{{ report_link(('巡查报告 #' if is_zh else 'Watchdog #') ~ latest_watchdog.number, latest_watchdog.url) }}
 {% endif %}
+{% if meta_workflow %}
+- {{ '二层演进工作流：' if is_zh else 'Evolved workflow: ' }}{{ report_link(meta_workflow.slug ~ ' v' ~ meta_workflow.revision, meta_workflow.readme_url) }}{% if meta_workflow.converged %} ({{ '已收敛' if is_zh else 'converged' }}){% endif %}{% if meta_workflow.changelog_url %} · {{ report_link('演进日志' if is_zh else 'Changelog', meta_workflow.changelog_url) }}{% endif %}{% if meta_workflow.patches_url %} · {{ report_link(('基础补丁 (' if is_zh else 'Base patches (') ~ meta_workflow.patch_count ~ ')', meta_workflow.patches_url) }}{% endif %}
+{% endif %}
 {% if efficiency_cost %}
 ## {{ '效率与成本' if is_zh else 'Efficiency and cost' }}
 

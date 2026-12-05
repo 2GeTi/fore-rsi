@@ -1996,7 +1996,11 @@ class ExplorationSubflow:
         scheduler = self.workflow.agent_scheduler
         if not scheduler.has_healthy_quota(self.workflow.exploration_roles):
             return 0
-        return scheduler.max_concurrent_workgroups((ExplorerAgent,))
+        quota = scheduler.max_concurrent_workgroups((ExplorerAgent,))
+        cap = self.workflow.explorer_quota_cap
+        if cap is not None and (quota == "unlimited" or quota > cap):
+            return max(0, cap)
+        return quota
 
     async def wait_for_team_quota(self) -> None:
         """Block until `AgentScheduler` permits at least one Explorer workgroup and one Checker."""

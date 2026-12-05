@@ -263,6 +263,12 @@ class BaseAgent:
         self.agent_runtime.on_model_selection_changed = workflow.publish_agent_states
         self.agent_runtime.ephemeral_subagent_count = lambda: self.active_ephemeral_subagents
 
+    def update_system_prompt(self, system_prompt: str) -> None:
+        """Update `self.system_prompt` and refresh on-disk/runtime instructions for future turns."""
+        self.system_prompt = system_prompt
+        self.agent_runtime.system_prompt_text = system_prompt
+        self.agent_runtime.refresh_agent_config()
+
     def active_subagent_count(self) -> int:
         """Return total live ephemeral + native CLI subagents running under this member."""
         return self.active_ephemeral_subagents + self.agent_runtime.native_active_subagents()

@@ -68,13 +68,14 @@ async def submit_task(
         raise ToolError(
             "Task declaration was not accepted: agent_team.watchdog_interval_seconds is required when Watchdog is enabled."
         )
+    effective_roles = workflow.effective_team_roles(roles)
     usage_summary = workflow.collect_usage()
     workflow.task.sync_usage(
         total_tokens=usage_summary.total.total_tokens,
         cost_usd=usage_summary.total.cost_usd,
     )
     if task_submission.constraints.cost_budget is not None and (
-        unpriced := find_unpriced_budget_models(workflow, roles, usage_summary)
+        unpriced := find_unpriced_budget_models(workflow, effective_roles, usage_summary)
     ):
         models_text = ", ".join(repr(name) for name in unpriced)
         raise ToolError(
@@ -89,12 +90,12 @@ async def submit_task(
     except ValueError as error:
         raise ToolError(f"Task declaration was not accepted: {error}") from error
 
-    if problem := await check_team_backends_ready(workflow, roles):
+    if problem := await check_team_backends_ready(workflow, effective_roles):
         raise ToolError(f"Task declaration was not accepted: {problem}")
 
     try:
         # Commit quotas and the persisted revision atomically under `role_quota_update`.
-        async with workflow.agent_scheduler.role_quota_update(roles):
+        async with workflow.agent_scheduler.role_quota_update(effective_roles):
             previous = workflow.task.current_task
             task_revision = workflow.task.publish_task(
                 task_submission,
@@ -222,7 +223,7 @@ async def check_team_backends_ready(
         revision = workflow.task.current_task
         if revision is None:
             return None
-        roles = revision.task_submission.agent_team.roles
+        roles = workflow.effective_team_roles(revision.task_submission.agent_team.roles)
     default_harness = canonical_harness_name(workflow.default_agent_config.harness)
     distinct_targets = list(
         dict.fromkeys(

@@ -403,7 +403,11 @@ class WorkflowRunner:
             record.get("pid"),
             record.get("process_created_at"),
         )
-        workflow_spec = str(record.get("workflow_spec") or record["workflow_name"])
+        workflow_spec = (
+            overrides.workflow_name
+            if "--workflow" in supplied_options
+            else str(record.get("workflow_spec") or record["workflow_name"])
+        )
         saved_task = record.get("task")
         fallback_cache = (
             default_cache_dir.resolve()

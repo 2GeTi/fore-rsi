@@ -146,6 +146,21 @@ fore-rsi --session sglang-round2 \
 
 ForeRSI exposes each referenced session's `report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, and `shared/` directories read-only to the new team while keeping the original sessions untouched. During baseline initialization, `workgroup-1`'s `Explorer` and `Checker` evaluate whether a referenced session's `mature` `#0` baseline and frontier branches were measured under task constraints and evaluation protocols compatible with the new run: when compatible, they selectively adopt `#0` plus curated `mature` frontier nodes (cloning independent checkouts, projecting parent links onto selected ancestors, copying reusable `shared/` profile and runbook docs so cold study is skipped, and importing applicable `knowledge_base/` entries) directly into the new pool without re-running baseline benchmarks; when constraints changed, they establish a fresh `#0` baseline while keeping all referenced files readable for cherry-picking code, harnesses, and findings.
 
+### Co-evolve a task-adapted workflow online (`meta_default` and `meta_inference`)
+
+When solving a domain or system where evaluations are expensive and the built-in workflow benefits from task-specific staging rules, verification playbooks, or prompt refinements, launch the session with `meta_default` or `meta_inference` while passing the exact same Layer-1 `--task` file:
+
+```bash
+fore-rsi --session sglang-meta \
+  --workflow meta_inference \
+  --harness pi \
+  --model gpt-5.4 \
+  --task tasks/inference-optimization/sglang-throughput.md
+```
+
+- Sample-efficient online evolution (`<= 3` revisions): `MetaArchitect` and `MetaChecker` run in the `meta` workgroup (inheriting `Explorer` and `Checker` models automatically unless explicitly configured in `agent_team.roles`). They bootstrap `v1` before exploration starts while capping Explorer concurrency to 2 probing workgroups, analyze Probe Wave 1 trajectories (`inspect_session_trajectories`) to hot-mount `v2` and unlock full Explorer concurrency, and run at most one mid-run refinement (`v3` or `converged`) before parking dormant.
+- Isolated workflow package and standalone reuse: Evolved code (`workflow.py`), `.j2` templates (`prompts/`), and curated `knowledge_base/` entries live strictly under `<output-dir>/<session>/meta_workflow/<slug>/`. Any subsequent session (or `fore-rsi resume`) can run that evolved workflow directly as a standalone Layer-1 workflow via `--workflow outputs/sglang-meta/meta_workflow/evolved_inference/workflow.py:EvolvedInferenceWorkflow`, while proposed ForeRSI `base` patches are written to `<session>/meta_workflow/base_patches/` for human review.
+
 ### Run experiments yourself (external operator mode)
 
 If benchmarks must run on an external system or under manual operator control, tell the Coordinator to omit the `Experimenter` role (if Experimenters are currently active, let queued team runs finish first).

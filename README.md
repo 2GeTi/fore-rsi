@@ -123,7 +123,7 @@ fore-rsi --session sglang-throughput \
 
 Each startup option can be customized or omitted to use its default:
 
-- `--workflow`: Workflow to run (`inference` for inference optimization, or omit for the general-purpose `default` workflow).
+- `--workflow`: Workflow to run (`inference` for inference optimization, `meta_default` or `meta_inference` to co-evolve a task-adapted workflow online while solving the task, or omit for the general-purpose `default` workflow).
 - `--harness`: Native agent CLI backend (`pi` by default, or `codex`, `claude`, or `agy`).
 - `--model` (and optional `--effort`): Entry Coordinator model (such as `gpt-5.4`, `claude-opus-4-6`, or `gemini-4-neon`; defaults to the backend's configured model) and reasoning effort (such as `high`).
 
@@ -197,10 +197,10 @@ In the built-in general workflow, five roles divide the work:
 
 ### Workflow layer: evolve workflows
 
-A single run on a complex task takes time, spends real compute, and follows a path with natural randomness. Changing the process or adding rules after just one run easily turns a fluke into red tape that gets in the team's way. One-off mistakes inside a run are therefore handled on the spot by the Checker and Watchdog, while only recurring issues seen across multiple runs move to the workflow layer to improve the Workflow:
+Task-layer evaluations on real systems often take hours, so treating a full task run as a black-box trial and repeating it many times from scratch is prohibitively expensive. ForeRSI's workflow layer (`--workflow meta_default --task task.md` or `--workflow meta_inference --task task.md`) co-evolves the workflow online alongside task execution in at most three revisions:
 
-1. Draft candidate workflow: Address one clear recurring issue at a time; put broadly useful improvements into the default workflow and keep stack-specific practices and knowledge in dedicated domain workflows so the default process stays simple.
-2. Validate on real tasks: Compare before and after under the same task and constraints across final results, convergence speed, and resource spend; stop early when regressions are obvious, drop changes that add complexity without real benefit, and commit proven improvements to the repository for reuse.
+1. Probe lightly and mine trajectories: `MetaArchitect` and `MetaChecker` bootstrap an initial task-adapted workflow (`v1`) under a capped probe concurrency, then analyze structured trajectory forensics—token and compute occupancy ratios, multi-stage screening rates, Checker rejections, tool-validation errors, and agent transcripts—to land the main workflow leap (`v2`) and unlock full team concurrency, followed by at most one mid-run refinement (`v3`) before parking dormant.
+2. Isolate evolved workflows and base patches: Layer-2 evolution writes exclusively inside `<output-dir>/<session>/meta_workflow/<slug>/` (`workflow.py`, `.j2` prompt overlays, and `knowledge_base/`), hot-mounting verified updates onto the live session without losing baseline `#0`, `mature` branches, or warm caches, and leaving a standalone workflow ready for reuse via `--workflow <path>/workflow.py:<ClassName>`. Improvements that belong in ForeRSI's own `base` runtime are emitted as unified diff `.patch` files under `<session>/meta_workflow/base_patches/` for human review at the infrastructure layer.
 
 ### Infrastructure layer: evolve underlying infrastructure
 
@@ -213,7 +213,8 @@ When workflow evolution surfaces broadly reusable mechanisms or calls for new bu
 
 - `default` (general-purpose workflow): Five-role RSI workflow for software engineering, algorithm design, and open-ended research tasks.
 - `inference` (bespoke inference workflow): Built around the thesis of one model × one chip × one specific cluster workload state, delivering one deeply customized inference codebase. General-purpose serving engines pay recurring runtime dispatch, compatibility-branch, and conservative tiling costs to support hundreds of models, chips, and cluster layouts; `inference` locks onto the exact model dimensions, accelerator microarchitecture and physical interconnect, and live concurrency/traffic regime up front, strips unused generality across fused kernels, CUDA Graphs, KV/recurrent state pools, scheduling, and collectives, and merges proven branches into a single deliverable inference codebase and launch configuration.
-- Custom workflows: Define custom roles, scheduling subflows, and MCP tools in Python for your own domain; see [Custom Workflows](docs/workflows.md) for architecture and extension guides.
+- `meta_default` and `meta_inference` (online workflow evolution): Run `MetaArchitect` and `MetaChecker` alongside the task-layer team (`--workflow meta_default --task task.md` or `--workflow meta_inference --task task.md`) to probe, analyze session trajectories, and hot-mount an isolated task-adapted workflow under `<output-dir>/<session>/meta_workflow/` in at most three revisions while emitting any proposed ForeRSI `base` changes to `meta_workflow/base_patches/`.
+- Custom workflows: Define custom roles, scheduling subflows, and MCP tools in Python for your own domain (and optionally wrap any `DefaultWorkflow` subclass as `meta_<name>`); see [Custom Workflows](docs/workflows.md) for architecture and extension guides.
 
 ## Documentation
 

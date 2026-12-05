@@ -36,6 +36,12 @@ dependencies = [
 [project.scripts]
 fore-rsi = "fore_rsi.__main__:cli"
 
+[project.entry-points."fore_rsi.workflows"]
+default = "fore_rsi.rsi_workflows.default.workflow:DefaultWorkflow"
+inference = "fore_rsi.rsi_workflows.inference.workflow:InferenceWorkflow"
+meta_default = "fore_rsi.rsi_workflows.meta.workflow:MetaDefaultWorkflow"
+meta_inference = "fore_rsi.rsi_workflows.meta.workflow:MetaInferenceWorkflow"
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 include-package-data = false

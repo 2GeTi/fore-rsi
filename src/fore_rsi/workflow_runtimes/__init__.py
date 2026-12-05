@@ -67,6 +67,10 @@ if TYPE_CHECKING:
         TaskStop,
         TaskSubmission,
     )
+    from fore_rsi.workflow_runtimes.trajectory_digest import (
+        build_trajectory_digest,
+        inspect_session_trajectories,
+    )
     from fore_rsi.workflow_runtimes.watchdog_reports import WatchdogReports
     from fore_rsi.workflow_runtimes.workflow_runner import WorkflowRunner
     from fore_rsi.workflow_runtimes.workgroup import Workgroup, Workgroups
@@ -116,8 +120,10 @@ LAZY_EXPORTS = {
     "WorkflowState": "fore_rsi.workflow_runtimes.run_state:WorkflowState",
     "Workgroup": "fore_rsi.workflow_runtimes.workgroup:Workgroup",
     "Workgroups": "fore_rsi.workflow_runtimes.workgroup:Workgroups",
+    "build_trajectory_digest": "fore_rsi.workflow_runtimes.trajectory_digest:build_trajectory_digest",
     "collect_session_usage": "fore_rsi.agent_runtimes.usage:collect_session_usage",
     "delegate_subagent": "fore_rsi.workflow_runtimes.ephemeral_subagent:delegate_subagent",
+    "inspect_session_trajectories": "fore_rsi.workflow_runtimes.trajectory_digest:inspect_session_trajectories",
     "knowledge_template_path": "fore_rsi.workflow_runtimes.knowledge_base:knowledge_template_path",
     "provision_workspace_checkout": "fore_rsi.workflow_runtimes.workspace_provisioning:provision_workspace_checkout",
     "prune_git_worktrees": "fore_rsi.workflow_runtimes.workspace_provisioning:prune_git_worktrees",
@@ -168,8 +174,10 @@ __all__ = [
     "WorkflowState",
     "Workgroup",
     "Workgroups",
+    "build_trajectory_digest",
     "collect_session_usage",
     "delegate_subagent",
+    "inspect_session_trajectories",
     "knowledge_template_path",
     "provision_workspace_checkout",
     "prune_git_worktrees",

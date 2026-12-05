@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections import Counter
 from collections.abc import Sequence
@@ -212,6 +213,7 @@ def write_task_report(
             if watchdog_paths
             else None
         )
+        meta_workflow = format_meta_workflow_report(directory)
         contents = render_prompt(
             REPORT_TEMPLATE,
             {
@@ -219,6 +221,7 @@ def write_task_report(
                 "is_zh": is_zh,
                 "outcome": outcome,
                 "latest_watchdog": latest_watchdog,
+                "meta_workflow": meta_workflow,
                 "efficiency_cost": efficiency_cost,
                 "explorations": explorations,
                 "knowledge_entries": knowledge_entries,
@@ -630,6 +633,43 @@ def format_knowledge_report_entries(
             }
         )
     return formatted
+
+
+def format_meta_workflow_report(session_directory: Path) -> dict[str, object] | None:
+    """Build relative Markdown links for `<session>/meta_workflow/manifest.json` when present."""
+    manifest_path = session_directory / "meta_workflow" / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    revision = raw.get("revision")
+    patches = raw.get("base_patches")
+    patch_count = len(patches) if isinstance(patches, list) else 0
+    if not (isinstance(revision, int) and revision > 0) and patch_count == 0:
+        return None
+    slug = str(raw.get("workflow_slug") or "evolved_default")
+    readme_rel = f"meta_workflow/{slug}/README.md"
+    changelog_rel = "meta_workflow/changelog.md"
+    patches_rel = "meta_workflow/base_patches/index.md"
+    return {
+        "slug": slug,
+        "revision": revision if isinstance(revision, int) else 0,
+        "converged": bool(raw.get("converged")),
+        "readme_url": quote(readme_rel),
+        "changelog_url": (
+            quote(changelog_rel) if (session_directory / changelog_rel).is_file() else None
+        ),
+        "patch_count": patch_count,
+        "patches_url": (
+            quote(patches_rel)
+            if patch_count > 0 and (session_directory / patches_rel).is_file()
+            else None
+        ),
+    }
 
 
 def escape_markdown_cell(text: str) -> str:

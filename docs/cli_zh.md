@@ -8,7 +8,7 @@
 
 ```text
 fore-rsi [SESSION_OPTIONS] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
-fore-rsi [SESSION_OPTIONS] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [LOGGING_OPTIONS] resume
+fore-rsi [SESSION_OPTIONS] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [LOGGING_OPTIONS] resume
 fore-rsi [LOGGING_OPTIONS] [--output-dir PATH] list
 fore-rsi [LOGGING_OPTIONS] [--output-dir PATH] stop --session NAME
 fore-rsi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME
@@ -56,11 +56,12 @@ fore-rsi --session sglang-round2 \
 # 恢复默认会话或指定命名会话
 fore-rsi resume --session sglang-throughput
 
-# 恢复时可选覆盖入口模型/推理强度或重试预算
+# 恢复时可选覆盖工作流、入口模型/推理强度或重试预算
 fore-rsi resume --session sglang-throughput --model gpt-5.4 --effort high
+fore-rsi resume --session sglang-throughput --workflow outputs/sglang-throughput/meta_workflow/evolved_inference/workflow.py:EvolvedInferenceWorkflow
 ```
 
-- 要求在交互式终端中执行且目标会话已存在（省略 `--session` 时为 `default`）；会话不存在或传入 `--workflow`、`--task`、`--harness`、`--reference` 时以退出码 `2` 退出。
+- 要求在交互式终端中执行且目标会话已存在（省略 `--session` 时为 `default`）；会话不存在或传入 `--task`、`--harness`、`--reference` 时以退出码 `2` 退出。
 - 若会话已在 `running` 状态则直接重连；若处于 `stopped`、`interrupted`、`failed` 或 `completed` 状态，则先校验后端 CLI 登录凭据再恢复运行。
 - 未触发全任务停止锁时会自动续跑在途探索工作组、候选代码目录及排队/中断的实验（重启后由 Experimenter 自检并清理上次中断残留的测试进程）；若上次因 `time_budget`、`token_budget`、`cost_budget` 达到上限、满足 `stop_conditions`、用户通过 `stop_workflow` 结束任务（`operator`）或已 `completed` 结束，则进入 Coordinator 交互态等待用户补充指令后继续执行。
 
@@ -137,11 +138,11 @@ fore-rsi delete --session sglang-throughput
 
 ### 工作流选项
 
-`--workflow`、`--task`、`--harness` 与 `--reference` 仅在新建会话（`run` 或默认新建）时有效；`--model`、`--effort`、`--max-attempts`、`--max-rounds-without-progress` 与 `--cache-dir` 也可搭配 `resume` 覆盖原保存值。将工作流选项或 `--cache-dir` 与 `list`、`stop`、`delete` 同时传入会以退出码 `2` 退出。
+`--task`、`--harness` 与 `--reference` 仅在新建会话（`run` 或默认新建）时有效；`--workflow`、`--model`、`--effort`、`--max-attempts`、`--max-rounds-without-progress` 与 `--cache-dir` 也可搭配 `resume` 覆盖原保存值。将工作流选项或 `--cache-dir` 与 `list`、`stop`、`delete` 同时传入会以退出码 `2` 退出。
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--workflow NAME \| MODULE:CLASS` | `default` | 内置工作流名称（`default` 或 `inference`）、通过 `fore_rsi.workflows` entry point 安装的插件名，或从当前目录/项目根目录解析的 Python `module:ClassName` 类路径 |
+| `--workflow NAME \| MODULE:CLASS \| FILE.py:CLASS` | `default` | 内置工作流名称（`default`、`inference`、`meta_default` 或 `meta_inference`，兼容 `meta-default` 与 `meta-inference` 别名）、通过 `fore_rsi.workflows` entry point 安装的插件名（含 `meta_<plugin>`）、Python `module:ClassName` 类路径，或 `<path/to/file.py>:ClassName` 工作流文件路径 |
 | `--task PATH` | 无 | 按当前工作目录解析的 Markdown 任务文件路径，启动后自动交由入口 Agent 读取并启动团队 |
 | `--reference SESSION [SESSION ...]` | 无 | 指定一个或多个已有历史会话名，以只读方式暴露其 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/` 目录，让新团队按任务兼容性自主迁入已验证的 `#0` 基线、`mature` 前沿节点与 `knowledge_base/` 条目作为起点，或只读查阅代码与评测方案，不修改原会话。支持空格分隔多个名称（`--reference s1 s2`）或重复传参 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 入口 Agent 及未单独指定 `harness` 的角色默认使用的原生 CLI 后端（兼容 `antigravity` 别名） |
@@ -205,6 +206,16 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话复用缓存（`--c
 │   └── meta-knowledge/
 │       ├── index.md
 │       └── <category>/<slug>.md
+├── meta_workflow/
+│   ├── manifest.json
+│   ├── changelog.md
+│   ├── <workflow_slug>/
+│   │   ├── workflow.py
+│   │   ├── prompts/
+│   │   └── knowledge_base/
+│   └── base_patches/
+│       ├── index.md
+│       └── <slug>.{patch,md}
 └── runtime/
     ├── workflow.json
     ├── workflow.log

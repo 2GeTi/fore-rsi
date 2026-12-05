@@ -146,6 +146,21 @@ fore-rsi --session sglang-round2 \
 
 ForeRSI 会把每个被引用会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/` 目录以只读方式暴露给新团队，同时完全不改动原会话。开局阶段，`workgroup-1` 的 `Explorer` 与 `Checker` 会核对历史会话与当前任务的约束及评测协议是否一致：若完全兼容，可直接精选其中的 `#0` 基线与核心 `mature` 前沿节点（克隆独立代码工作树、自动投影父节点谱系、同步复用 `shared/` 下的目标画像与实验手册从而免去冷调研，并按需导入 `knowledge_base/` 条目）迁入新探索池作为起点，免去重跑基线与成熟分支的开销；若约束或评测口径已变，则新建 `#0` 基线，同时保留原会话全部资料供团队只读查阅、移植代码与复用经验。
 
+### 在线演进专属工作流（`meta_default` 与 `meta_inference`）
+
+当目标任务的实验周期较长，希望根据实际探索轨迹为当前领域定制快筛分级规范、验证手册与提示词时，只需将 `--workflow` 设为 `meta_default` 或 `meta_inference`，`--task` 仍直接传入原有的第一层任务文件：
+
+```bash
+fore-rsi --session sglang-meta \
+  --workflow meta_inference \
+  --harness pi \
+  --model gpt-5.4 \
+  --task tasks/inference-optimization/sglang-throughput_zh.md
+```
+
+- 高样本效率在线共演化（最多 3 次改版）：`MetaArchitect` 与 `MetaChecker` 运行在独立的 `meta` 工作组中（未单独配置时自动沿用 `Explorer` 与 `Checker` 的模型槽位）。团队先将探测并发限制在 2 个探索组以内并生成初始工作流 `v1`，待首波探测产生真实轨迹后通过 `inspect_session_trajectories` 归因完成主跃迁改版 `v2` 并放开全量并发，中后期至多再精调一次 `v3`（或提前判定 `converged`）即静默挂起。
+- 独立代码空间与直接复用：演进生成的 `workflow.py`、`prompts/` 覆盖模板与 `knowledge_base/` 严格限定在 `<output-dir>/<session>/meta_workflow/<slug>/` 内，后续新会话或 `fore-rsi resume` 可直接通过 `--workflow outputs/sglang-meta/meta_workflow/evolved_inference/workflow.py:EvolvedInferenceWorkflow` 作为标准第一层工作流运行；凡针对 ForeRSI 自身 `base` 代码的改进提案均以 `.patch` 形式保存在 `<session>/meta_workflow/base_patches/` 供人类审阅。
+
 ### 由外部操作员手动执行实验
 
 如果基准测试需要在外部受控环境中由人工执行，可让 Coordinator 在团队配置中省略 `Experimenter` 角色（若当前已有 Experimenter 正在运行或排队，需先等队内实验收尾后再切换）。

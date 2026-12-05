@@ -1859,7 +1859,7 @@ fn render_fore_rsi_control_bar(
 
 fn workflow_member_sort_key(member_name: Option<&str>) -> (u8, u64, &str) {
     let Some(name) = member_name else {
-        return (6, u64::MAX, "");
+        return (8, u64::MAX, "");
     };
     let (prefix, number) = match name.rsplit_once('-') {
         Some((head, tail)) => match tail.parse::<u64>() {
@@ -1871,10 +1871,12 @@ fn workflow_member_sort_key(member_name: Option<&str>) -> (u8, u64, &str) {
     let role_rank = match prefix {
         "coordinator" => 0,
         "watchdog" => 1,
-        "explorer" => 2,
-        "checker" => 3,
-        "experimenter" => 4,
-        _ => 5,
+        "metaarchitect" => 2,
+        "metachecker" => 3,
+        "explorer" => 4,
+        "checker" => 5,
+        "experimenter" => 6,
+        _ => 7,
     };
     (role_rank, number, name)
 }
@@ -1886,6 +1888,7 @@ fn localized_group_label(label: &str, is_zh: bool) -> Cow<'_, str> {
     match label {
         "global" => Cow::Borrowed("全局"),
         "watchdog" => Cow::Borrowed("巡查"),
+        "meta" => Cow::Borrowed("元演化"),
         "checkers" => Cow::Borrowed("审核组"),
         "experiments" => Cow::Borrowed("实验组"),
         _ => match label.strip_prefix("workgroup-") {

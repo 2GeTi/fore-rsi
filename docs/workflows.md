@@ -2,7 +2,7 @@
 
 English | [简体中文](workflows_zh.md)
 
-ForeRSI separates team orchestration from native agent CLIs and session storage. A workflow defines which agent roles participate, how workgroups collaborate, which MCP tools advance each stage, and when a run finishes. You can run the built-in `default` or `inference` workflows out of the box or implement custom workflows in Python using the `fore_rsi` public SDK.
+ForeRSI separates team orchestration from native agent CLIs and session storage. A workflow defines which agent roles participate, how workgroups collaborate, which MCP tools advance each stage, and when a run finishes. You can run the built-in `default`, `inference`, `meta_default`, or `meta_inference` workflows out of the box or implement custom workflows in Python using the `fore_rsi` public SDK.
 
 For task writing and day-to-day session operation, see the [User Guide](guide.md). For command-line flags and session management commands, see the [CLI Reference](cli.md).
 
@@ -101,6 +101,22 @@ fore-rsi --session sglang-throughput \
 - Three-axis target lock (`Model x Chip x Cluster State`) and session message space: When not already reused from a compatible `--reference` session, `workgroup-1`'s `Explorer` inspects `config.json` and engine hot paths to write `shared/target_profile.md` (exact layer shapes, VRAM footprint, hardware specs, generality overheads, physical roofline bounds, and open steady-state stage-share questions), and the first resident `Experimenter` queries live GPU SKUs, `nvidia-smi topo -m` NVLink/PCIe interconnects, NUMA affinity, and warm weight/server startup timings into `shared/experiment_runbook.md`. Zero-context Explorers, Checkers, Experimenters, and Watchdogs consult those shared documents on demand alongside steady-state breakdowns (`shared/profiles/`) and reusable microbenchmarks (`shared/benchmarks/`), all browsable directly in `Work progress -> Message space`.
 - Built-in inference knowledge base (`fore_rsi/rsi_workflows/inference/knowledge_base/`): `InferenceWorkflow` layers 18 categories of inference `knowledge/` (covering attention and recurrent state, MoE execution, speculative decoding, quantization, multimodal generation, multi-model adapters, kernel design and fusion, compiler/graph runtime, parallelism and collectives, heterogeneous hardware, engine scheduling, KV caching, routing and admission, disaggregated serving, autoscaling and placement, model loading, host streaming, and measurement/simulation) plus inference `meta-knowledge/` (bespoke `(Model x Chip x Cluster State)` co-design, cross-layer serving architecture, upstream ecosystem/profiler navigation, and steady-state attribution / warm evaluation / anti-gaming practices) ahead of `default/knowledge_base/` in `KnowledgeBase` so agents consult relevant entries via `index.md` on demand and extend `<session>/knowledge_base/` via `record_knowledge_entry`.
 - Fast warm evaluation and anti-gaming checks: Experimenters persist shared native host compiler and weight caches (`HF_HOME`, `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, `FLASHINFER_WORKSPACE_BASE`) under `<cache-dir>/workflows/inference/`, screen kernel edits in 5–20s standalone 1-GPU numerical/latency harnesses (`status: "reference"`) before booting full servers, reuse warm model servers across sequential concurrencies via `/flush_cache`, verify zero request errors and output token length parity against `#0`, and synthesize orthogonal `mature` branches into one unified customized inference checkout.
+
+## Built-in Meta Workflows (Layer-2 Workflow RSI)
+
+`MetaDefaultWorkflow` (`workflow_name = "meta_default"`) and `MetaInferenceWorkflow` (`workflow_name = "meta_inference"`, plus dynamic `meta_<plugin>` wrappers via `build_meta_workflow_class`) implement Layer-2 online workflow evolution on top of `DefaultWorkflow` and `InferenceWorkflow`:
+
+```bash
+fore-rsi --session sglang-meta \
+  --workflow meta_inference \
+  --harness pi \
+  --model gpt-5.4 \
+  --task tasks/inference-optimization/sglang-throughput.md
+```
+
+- Sample-efficient three-round co-evolution (`MetaEvolutionSubflow`): Because task-layer evaluations are expensive, Layer 2 pairs `MetaArchitect` and `MetaChecker` in the `meta` workgroup and caps workflow updates at `<= 3` revisions (`v1` task-calibrated bootstrap with `explorer_quota_cap = 2` -> `v2` post-probe main leap unlocking full Explorer concurrency -> optional `v3` mid-run refinement or early `converged=True`), parking `meta` dormant between rounds.
+- Trajectory forensics (`build_trajectory_digest` and `inspect_session_trajectories`): `MetaArchitect` and `MetaChecker` query O(1) session forensics—token/USD breakdowns, `compute_occupancy_ratio`, `multi_stage_screened_items`, Checker rejections, retired/failed outcomes, `runtime/workflow.log` tool rejections and retries, and `--reference` session summaries—and zoom into filtered slices of any member or ephemeral subagent transcript (`mode="transcript"`).
+- Strict code-space isolation (`MetaWorkflowStore`): Evolved workflow classes (`workflow.py` with `evolved_prompt_context()`), `.j2` prompt overlays (`prompts/`), and curated `knowledge_base/` entries are validated (`validate_package`) and hot-mounted strictly from `<session>/meta_workflow/<slug>/`, ready for standalone Layer-1 reuse via `--workflow <path>/workflow.py:<ClassName>`. ForeRSI's installed `base` files are verified untouched; any proposed `base` runtime improvements are recorded as unified diffs under `<session>/meta_workflow/base_patches/` via `propose_base_patch`.
 
 ## Build a Custom Workflow
 
@@ -233,7 +249,7 @@ ForeRSI loads workflows either directly by Python module path during development
 
 ### Run Directly from a Local Module
 
-From the directory containing `review_workflow.py` (or the repository root), pass `module:ClassName` to `--workflow`:
+From the directory containing `review_workflow.py` (or the repository root), pass `module:ClassName` or `<path/to/file.py>:ClassName` to `--workflow`:
 
 ```bash
 fore-rsi --session review-1 --workflow review_workflow:ReviewWorkflow
