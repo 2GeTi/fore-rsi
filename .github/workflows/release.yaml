@@ -82,6 +82,7 @@ jobs:
         run: |
           set -euo pipefail
           uv build --sdist --out-dir dist
+          uvx twine check --strict dist/*.tar.gz
           SDIST=$(ls "$GITHUB_WORKSPACE"/dist/*.tar.gz)
           cd "$RUNNER_TEMP"
           uv run --isolated --no-project --python 3.13 --with "$SDIST" \
@@ -278,7 +279,7 @@ jobs:
               exit 1
             fi
           done
-          (cd dist && sha256sum ./*.whl ./*.tar.gz > SHA256SUMS)
+          (cd dist && sha256sum -- *.whl *.tar.gz) > SHA256SUMS
 
       - uses: pypa/gh-action-pypi-publish@release/v1
 
@@ -290,4 +291,4 @@ jobs:
           files: |
             dist/*.whl
             dist/*.tar.gz
-            dist/SHA256SUMS
+            SHA256SUMS
