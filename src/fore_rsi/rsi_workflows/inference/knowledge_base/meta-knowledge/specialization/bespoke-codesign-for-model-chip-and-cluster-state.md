@@ -17,7 +17,7 @@ Observable warning signs appear early in exploration pools: branches tune server
 
 Bespoke inference optimization treats `(Model x Chip x Cluster State)` as compile-time and architectural invariants on the active hot path:
 
-1. Model lock: exact layer types and ordering (attention, recurrent/state-space blocks, dense vs MoE FFN with exact routed/shared expert counts and `top_k`), `hidden_size`, `head_dim`, `rotary_dim`, `vocab_size`, context window, fixed precision, and greedy (`temperature == 0`) vs stochastic sampling.
+1. Model lock: exact layer types and ordering (attention, recurrent/state-space blocks, dense vs MoE FFN with exact routed/shared expert counts and `top_k`), `hidden_size`, `head_dim`, `rotary_dim`, `vocab_size`, context window, precision/quantization constraints (when fixed by the task), and greedy (`temperature == 0`) vs stochastic sampling.
 2. Chip lock: exact accelerator SKU, SM/CU count, Tensor Core MMA tile shapes, per-SM SRAM and register limits, L2 size, HBM bandwidth, peak FLOPs, and arithmetic intensity ridge point (`Peak_FLOPs / Peak_HBM_BW`—roughly 155–165 FLOPs/byte in BF16 on A100-80GB and ~295 FLOPs/byte on H100). Below the ridge point (`C=1` decode), wall time is governed by HBM bytes transferred plus kernel launch and collective latency; above the ridge point (prefill and high-concurrency batches), Tensor Core utilization and prefill/decode interference dominate.
 3. Cluster and workload lock: physical interconnect (`nvidia-smi topo -m` NVLink vs PCIe switches/host bridges), NUMA socket affinity, live host contention, single-instance deployment limits (`TP`/`EP`/`PP`, CPU, RAM) versus parallel experiment GPU permits, target concurrencies (`C=1` interactivity vs `C=N` throughput), and multi-turn prefix-cache reuse distribution.
 
@@ -38,7 +38,7 @@ where `f` is the target stage's measured steady-state share at concurrency `C`, 
 
 ## Boundaries and Exceptions
 
-Never hardcode benchmark prompt strings, dataset answers, unrequested lossy weight quantization, shortened `context_length`, or truncated `max_tokens` under the guise of specialization—specialization locks onto the model architecture, chip microarchitecture, and workload regime while preserving full generality over arbitrary valid user inputs within the task's fixed constraints. Do not break fallback paths needed during server warmup, weight loading, or variable-length prefill chunks when specializing fixed-shape decode graphs.
+Everything not marked fixed by the task—including weight, KV, or activation quantization, state representations, execution architecture, and custom kernels—is open to specialization. Never hardcode benchmark prompt strings, dataset answers, or truncated generation (`max_tokens` or premature EOS), and enforce every constraint the task explicitly marks fixed (such as fixed `dtype`/precision, lossless attention/state semantics, `context_length`, or deployment topology) end-to-end across weights, runtime KV/recurrent state, and computation without exploiting timing-only harnesses that omit a live quality score. Do not break fallback paths needed during server warmup, weight loading, or variable-length prefill chunks when specializing fixed-shape decode graphs.
 
 ## Examples and References
 

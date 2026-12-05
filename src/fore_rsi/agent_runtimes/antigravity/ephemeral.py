@@ -1,0 +1,347 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Headless `agy --print` ephemeral subagent execution and native conversation cleanup."""
+
+import json
+import os
+import shutil
+import sqlite3
+import sys
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import closing, suppress
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import UUID
+
+from mcp.server.mcpserver.exceptions import ToolError
+
+from fore_rsi.agent_runtimes.ephemeral import (
+    DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentResult,
+    run_headless_cli,
+)
+from fore_rsi.agent_runtimes.pricing import float_field, int_field
+from fore_rsi.utils.paths import write_private_text
+
+from .native_status import agy_python_command, stage_agy_script, stage_windows_runner
+from .turn_events import EPHEMERAL_ID_FILE_ENV
+from .usage import discover_agy_descendant_ids, find_agy_transcript
+
+__all__ = [
+    "delete_agy_conversations",
+    "parse_agy_ephemeral_output",
+    "run_agy_ephemeral_subagent",
+]
+
+
+async def run_agy_ephemeral_subagent(
+    executable: Path,
+    *,
+    prompt: str,
+    cwd: Path,
+    model: str | None,
+    model_args: Sequence[str],
+    environment: Mapping[str, str],
+    read_only: bool = False,
+    timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+) -> EphemeralSubagentResult:
+    """Execute `agy --print --output-format json` and remove transient host conversation files.
+
+    Called by `AntigravityAgentRuntime.run_ephemeral_subagent` for `delegate_subagent(harness="agy")`.
+
+    Execution & cleanup flow:
+        stage `.agents/hooks.json` (`SessionStart` records `conversationId`; `PreToolUse` denies
+            interactive/nested tools + write/command tools when `read_only=True`)
+            --> `run_headless_cli` (`agy --print=<prompt> --output-format json`)
+            --> merge stdout JSON + transient `transcript.jsonl` (`model` & token counts)
+            --> `finally`: `delete_agy_conversations` removes `.db`/`.pb`, `brain/<uuid>`, & SQLite rows
+    """
+    session_ids: set[str] = set()
+    with TemporaryDirectory(prefix="fore-rsi-agy-sub-") as tmp:
+        tmp_dir = Path(tmp)
+        cid_file = tmp_dir / "conversation.id"
+        ephemeral_ws = tmp_dir / "workspace"
+        agents_dir = ephemeral_ws / ".agents"
+        agents_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        staged_hook = stage_agy_script("turn_events.py")
+        hook_command = agy_python_command("FORE_RSI_AGY_TURN_HOOK")
+        denied_tools = [
+            "ask_question",
+            "ask_user",
+            "ask_user_question",
+            "invoke_subagent",
+            "define_subagent",
+            "swarm",
+            "run_workflow",
+            "schedule",
+        ]
+        if read_only:
+            denied_tools.extend(["write_file", "edit_file", "run_command", "manage_task"])
+        hooks_config = {
+            "fore-rsi-ephemeral": {
+                "SessionStart": [{"type": "command", "command": hook_command, "timeout": 10}],
+                "PreToolUse": [
+                    {
+                        "matcher": "|".join(denied_tools),
+                        "hooks": [{"type": "command", "command": hook_command, "timeout": 10}],
+                    }
+                ],
+            }
+        }
+        write_private_text(agents_dir / "hooks.json", json.dumps(hooks_config) + "\n")
+
+        settings: dict[str, object] = {
+            "artifactReviewPolicy": "always-proceed",
+            "allowNonWorkspaceAccess": True,
+        }
+        if (
+            environment.get("GEMINI_API_KEY")
+            and environment.get("AGY_ADC_AUTH", "").lower() != "true"
+        ):
+            settings["modelProvider"] = "gemini"
+        settings_path = tmp_dir / "settings.json"
+        write_private_text(settings_path, json.dumps(settings, ensure_ascii=False) + "\n")
+
+        env = {
+            key: value
+            for key, value in environment.items()
+            if not key.startswith("FORE_RSI_AGY_") and key != "FORE_RSI_MCP_ADDRESS_FILE"
+        }
+        env["FORE_RSI_AGY_PYTHON"] = sys.executable
+        env["FORE_RSI_AGY_TURN_HOOK"] = str(staged_hook)
+        env[EPHEMERAL_ID_FILE_ENV] = str(cid_file)
+        if os.name == "nt":
+            runner_dir = str(stage_windows_runner(staged_hook.parent).parent)
+            current_path = env.get("PATH", "")
+            env["PATH"] = f"{runner_dir}{os.pathsep}{current_path}" if current_path else runner_dir
+
+        cmd = [
+            str(executable),
+            f"--print={prompt}",
+            "--output-format",
+            "json",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--add-dir",
+            str(ephemeral_ws),
+            "--settings",
+            str(settings_path),
+        ]
+        if read_only:
+            cmd.append("--sandbox")
+        cmd.extend(model_args)
+
+        try:
+            stdout, stderr, code, timed_out = await run_headless_cli(
+                cmd,
+                cwd=cwd,
+                stdin_text=None,
+                env=env,
+                timeout_seconds=timeout_seconds,
+            )
+            session_ids.update(read_hook_conversation_id(cid_file))
+            parsed, json_cid, error_detail = parse_agy_ephemeral_output(
+                stdout,
+                stderr=stderr,
+                fallback_model=model,
+                hook_conversation_ids=tuple(session_ids),
+            )
+            if json_cid is not None:
+                session_ids.add(json_cid)
+        finally:
+            # Stage: Remove transient `agy` `.db`, `brain/`, and summary rows even on timeout/cancel.
+            session_ids.update(read_hook_conversation_id(cid_file))
+            delete_agy_conversations(session_ids)
+
+    if timed_out:
+        return replace(parsed, timed_out=True)
+    if error_detail is not None:
+        raise ToolError(f"Ephemeral `agy -p` returned an error: {error_detail}")
+    if code != 0 and not parsed.output:
+        detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
+        raise ToolError(f"Ephemeral `agy -p` failed: {detail}")
+    return parsed
+
+
+def delete_agy_conversations(raw_session_ids: Iterable[str]) -> None:
+    """Delete Antigravity `.db`/`.pb` files, `brain/<uuid>` trees, and SQLite summary rows."""
+    session_ids: set[str] = set()
+    for raw_id in raw_session_ids:
+        with suppress(ValueError):
+            session_ids.add(str(UUID(str(raw_id).strip())))
+    if not session_ids:
+        return
+    session_ids.update(discover_agy_descendant_ids(tuple(session_ids)))
+
+    native_root = Path.home() / ".gemini"
+    for store in ("antigravity-cli", "antigravity"):
+        store_root = native_root / store
+        conv_root = store_root / "conversations"
+        for session_id in session_ids:
+            for suffix in (".pb", ".db", ".db-wal", ".db-shm"):
+                (conv_root / f"{session_id}{suffix}").unlink(missing_ok=True)
+            shutil.rmtree(store_root / "brain" / session_id, ignore_errors=True)
+        summaries_db = store_root / "conversation_summaries.db"
+        if summaries_db.is_file():
+            with (
+                suppress(sqlite3.Error, OSError),
+                closing(sqlite3.connect(summaries_db, timeout=2.0)) as conn,
+                conn,
+            ):
+                placeholders = ",".join("?" for _ in session_ids)
+                params = tuple(session_ids)
+                for table in ("conversation_summaries", "conversations_fts"):
+                    with suppress(sqlite3.Error):
+                        conn.execute(
+                            f"DELETE FROM {table} WHERE conversation_id IN ({placeholders})",
+                            params,
+                        )
+                with suppress(sqlite3.Error):
+                    conn.execute(
+                        f"DELETE FROM conversation_parents WHERE conversation_id IN ({placeholders}) "
+                        f"OR parent_id IN ({placeholders})",
+                        params + params,
+                    )
+
+
+def parse_agy_ephemeral_output(
+    stdout: str,
+    *,
+    stderr: str = "",
+    fallback_model: str | None = None,
+    hook_conversation_ids: Sequence[str] = (),
+) -> tuple[EphemeralSubagentResult, str | None, str | None]:
+    """Parse `agy --print --output-format json` stdout and any transient `transcript.jsonl`."""
+    raw_text = stdout.strip()
+    parsed: dict[str, object] | None = None
+    for candidate in (raw_text, *(reversed(raw_text.splitlines()))):
+        stripped = candidate.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            loaded = json.loads(stripped)
+        except ValueError:
+            continue
+        if isinstance(loaded, dict):
+            parsed = loaded
+            break
+
+    json_cid: str | None = None
+    if parsed is not None and isinstance(raw_cid := parsed.get("conversation_id"), str):
+        with suppress(ValueError):
+            json_cid = str(UUID(raw_cid.strip()))
+
+    candidate_cids = tuple(
+        dict.fromkeys(cid for cid in (json_cid, *hook_conversation_ids) if cid)
+    )
+    tp_model, tp_text, tp_in, tp_cr, tp_cw, tp_out = read_agy_ephemeral_transcripts(
+        candidate_cids
+    )
+
+    if parsed is None:
+        fallback_out = tp_text or (raw_text or stderr.strip())
+        return (
+            EphemeralSubagentResult(
+                harness="agy",
+                model=tp_model or fallback_model,
+                output=fallback_out,
+                input_tokens=tp_in,
+                cache_read_tokens=tp_cr,
+                cache_write_tokens=tp_cw,
+                output_tokens=tp_out,
+            ),
+            json_cid,
+            None,
+        )
+
+    status_str = str(parsed.get("status") or "").strip().upper()
+    error_detail: str | None = None
+    if parsed.get("is_error") is True or status_str in {"ERROR", "FAILED"} or parsed.get("error"):
+        error_detail = str(
+            parsed.get("error") or parsed.get("response") or parsed.get("result") or raw_text
+        ).strip()
+
+    detected_model = fallback_model
+    if isinstance(parsed.get("model"), str) and str(parsed["model"]).strip():
+        detected_model = str(parsed["model"]).strip()
+    elif tp_model:
+        detected_model = tp_model
+
+    usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
+    assert isinstance(usage, dict)
+    inp = int_field(usage, "input_tokens") if "input_tokens" in usage else tp_in
+    cr = int_field(usage, "cache_read_tokens") if "cache_read_tokens" in usage else tp_cr
+    cw = int_field(usage, "cache_write_tokens") if "cache_write_tokens" in usage else tp_cw
+    if "output_tokens" in usage or "thinking_tokens" in usage:
+        out = int_field(usage, "output_tokens") + int_field(usage, "thinking_tokens")
+    else:
+        out = tp_out
+
+    raw_cost = float_field(parsed, "total_cost_usd", float_field(usage, "cost_usd"))
+    response_raw = parsed.get("response") if "response" in parsed else parsed.get("result")
+    output_text = str(response_raw or "").strip() or tp_text
+    return (
+        EphemeralSubagentResult(
+            harness="agy",
+            model=detected_model,
+            output=output_text,
+            input_tokens=max(0, inp),
+            cache_read_tokens=max(0, cr),
+            cache_write_tokens=max(0, cw),
+            output_tokens=max(0, out),
+            provider_cost_usd=raw_cost if raw_cost > 0.0 else None,
+        ),
+        json_cid,
+        error_detail,
+    )
+
+
+def read_agy_ephemeral_transcripts(
+    conversation_ids: Sequence[str],
+) -> tuple[str | None, str, int, int, int, int]:
+    """Read model, assistant text, and summed token counts from transient `agy` transcripts."""
+    detected_model: str | None = None
+    texts: list[str] = []
+    inp = 0
+    cr = 0
+    cw = 0
+    out = 0
+    for cid in conversation_ids:
+        tp = find_agy_transcript(cid)
+        if tp is None:
+            continue
+        try:
+            raw_lines = tp.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for raw_line in raw_lines:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                entry = json.loads(stripped)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict) or entry.get("type") != "PLANNER_RESPONSE":
+                continue
+            if isinstance(entry.get("model"), str) and str(entry["model"]).strip():
+                detected_model = str(entry["model"]).strip()
+            if isinstance(entry.get("content"), str) and str(entry["content"]).strip():
+                texts.append(str(entry["content"]).strip())
+            inp += max(0, int_field(entry, "input_tokens"))
+            cr += max(0, int_field(entry, "cache_read_tokens"))
+            cw += max(0, int_field(entry, "cache_write_tokens"))
+            out += max(0, int_field(entry, "output_tokens"))
+    return (detected_model, "\n\n".join(texts), inp, cr, cw, out)
+
+
+def read_hook_conversation_id(cid_file: Path) -> set[str]:
+    """Return normalized UUIDs written to `cid_file` by the `SessionStart` hook, if any."""
+    if not cid_file.is_file():
+        return set()
+    with suppress(OSError, ValueError):
+        return {str(UUID(cid_file.read_text(encoding="utf-8").strip()))}
+    return set()

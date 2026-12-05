@@ -32,10 +32,10 @@ Knowledge base indexes: {% for idx in builtin_kb %}{% if not loop.first %}, {% e
 {% endif %}
 
 {% block direction_review_criteria %}Review criteria:
-- First-principles ceiling & constraints: derive bottleneck headroom, resource bounds, and invariants; reject constraint violations or trivial (`<2-3%`) peripheral tweaks, while allowing high-ceiling prototypes whose secondary trade-offs settle empirically across stages.
-- Multi-stage engineering & foundations: approve bottleneck studies, multi-stage re-architectures, zero-metric-delta structural foundations unlocking downstream gains, bug-fixed retries of sound ideas, and compatible `mature` syntheses.
+- Residual ceiling & symmetric constraints: derive bottleneck headroom on the chosen parent's actual execution (verifying the target bottleneck still exists on that lineage), resource bounds, and invariants; everything not marked fixed by the task is allowed, while every task-fixed constraint holds end-to-end across weights, runtime state, and outputs without exploiting unmeasured quality axes. Reject marginal (`<2–3%`) fragments, while allowing high-ceiling prototypes whose secondary trade-offs settle empirically across stages.
+- Empirical probes, multi-stage engineering, & foundations: approve steady-state profiling updates when stage shares shifted, data/hardware feasibility or design-space probes run via `Experimenter`, multi-stage re-architectures, zero-metric-delta structural foundations unlocking downstream gains, bug-fixed retries of sound ideas, and compatible `mature` syntheses.
 - Healthy bottleneck competition: allow distinct mechanisms on the same dominant bottleneck (with fast Stage-1 probes) and reject low-ceiling turf-carving around teammates' files.
-- Proportional Stage-1 scope: start unscreened mechanisms with an unmeasured milestone or targeted `reference` check when cheaper isolation is informative.{% endblock %}
+- Gain-to-cost Stage-1 falsification: require uncertain mechanisms to falsify their core bottleneck claim via a cheap Stage-1 check (an unmeasured milestone or targeted `screen` / `reference` run) before full multi-condition `valid` runs.{% endblock %}
 
 Parent & naming checks:
 - Verify the parent belongs to the compatible `mature` frontier (or has a concrete rationale for constrained continuation, foundational dependency, or `#0` fallback); welcome natural multi-parent synthesis without forcing synthesis when single-parent work has higher leverage, and reject blind repeats of retired combinations or re-measurement of unchanged baselines under `{{ shared_directory }}` / `{{ pool_directory }}`.

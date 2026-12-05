@@ -3,12 +3,12 @@
 
 """Cross-harness headless ephemeral subagent MCP tool and token/cost attribution.
 
-When an agent running on one CLI backend (such as `agy`, whose built-in subagents only support
-its native model catalog) needs an isolated research, review, or implementation subagent on a
-model/backend hosted by another CLI (`codex`, `claude`, or `pi`), `delegate_subagent` invokes the
-target `AgentRuntime.run_ephemeral_subagent` without opening a TUI pane or exposing workflow
-submission MCP tools, enforces the parent agent's `max_subagents` concurrency limit, and
-attributes consumed tokens and USD cost to the parent member and active exploration node(s).
+When an agent running on one CLI backend needs an isolated research, review, or implementation
+subagent on another CLI or model (`agy`, `codex`, `claude`, or `pi`), `delegate_subagent` invokes
+the target `AgentRuntime.run_ephemeral_subagent` without opening a TUI pane or exposing workflow
+submission MCP tools, enforces the parent agent's `max_subagents` concurrency limit, cleans up
+transient conversation storage, and attributes consumed tokens and USD cost to the parent member
+and active exploration node(s).
 """
 
 from datetime import UTC, datetime
@@ -44,7 +44,7 @@ SUBAGENT_SEQ = count(1)
 
 async def delegate_subagent(
     prompt: RequiredText,
-    harness: Literal["codex", "claude", "pi"] = "codex",
+    harness: Literal["agy", "codex", "claude", "pi"] = "codex",
     model: str | None = None,
     effort: ReasoningEffort | None = None,
     working_directory: str | None = None,
@@ -53,14 +53,12 @@ async def delegate_subagent(
     *,
     caller: "BaseAgent",
 ) -> dict[str, object]:
-    """Run an isolated one-shot ephemeral subagent on `codex`, `claude`, or `pi` and return its result.
+    """Run an isolated one-shot ephemeral subagent on `agy`, `codex`, `claude`, or `pi`.
 
-    Prefer your own CLI's built-in subagent tool for routine same-backend delegation. Use
-    `delegate_subagent` when you need a model or CLI backend outside your own harness's native
-    subagent catalog (for example invoking a GPT model via `harness='codex'` while running inside
-    `agy`, or getting an independent cross-model critique/spike on `claude` or `pi`). Counts
-    toward your `max_subagents` concurrency limit, kills hung runs after `timeout_seconds`, and
-    records token/cost usage automatically.
+    Prefer your own CLI's built-in subagent tool for same-backend delegation. Use
+    `delegate_subagent` when a subtask needs another CLI backend or model outside your harness's
+    native subagent catalog, passing `model` and `effort` matched to the subtask. Counts toward
+    `max_subagents`, kills hung runs after `timeout_seconds`, and attributes token/cost usage.
     """
     if timeout_seconds < 1:
         raise ToolError("timeout_seconds must be at least 1 second.")
@@ -72,7 +70,7 @@ async def delegate_subagent(
     if not runtime_class.supports_ephemeral_subagent:
         raise ToolError(
             f"Harness {harness!r} does not expose a headless ephemeral subagent mode; "
-            "use native subagents inside your CLI, or pass `harness='codex'`, `'claude'`, or `'pi'`."
+            "pass `harness='agy'`, `'codex'`, `'claude'`, or `'pi'`."
         )
 
     cwd = (

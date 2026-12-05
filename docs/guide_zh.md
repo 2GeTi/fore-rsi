@@ -94,7 +94,7 @@ ForeRSI 会根据所选模型的容量上限尽可能按最大窗口自动配置
 
 ### 调整团队规模、混搭后端与模型，或配置 Watchdog 巡查频率
 
-你可以随时让 Coordinator 增减各角色并发数、为不同角色（或同一角色的不同槽位）指定后端（`pi`、`codex`、`claude`、`agy`）、模型、推理强度及单成员并发子代理上限（`max_subagents`，默认 `5`，设为 `0` 可禁用子代理），或启用及调整 Watchdog 巡查周期。`Explorer` 与 `Checker` 配额相互独立伸缩——各探索工作组在评审时从共享 `Checker` 审核池按需租借审核员（配置异构模型时优先分配跨模型家族审核员）——为 `Explorer` 配置多个异构模型槽位时，调度器会按占用率均衡分配活跃分支，方便在核心瓶颈上让不同模型与机制并行赛马后再合入胜出方案。`codex`、`claude` 与 `pi` 的未聚焦后台回合默认以零 PTY 无头模式执行，在侧栏点击聚焦时原地切换为交互式 CLI。每个 Agent 默认使用本后端内置子代理隔离噪声上下文，当子任务需要调用本后端内置不支持的其他模型（例如在 `agy` 中临时调用 `codex` 跑 GPT 模型）时，可在 `max_subagents` 上限内调用带 `timeout_seconds` 超时保护的 `delegate_subagent`（支持 `codex`、`claude`、`pi`）。例如：
+你可以随时让 Coordinator 增减各角色并发数、为不同角色（或同一角色的不同槽位）指定后端（`pi`、`codex`、`claude`、`agy`）、模型、推理强度及单成员并发子代理上限（`max_subagents`，默认 `5`，设为 `0` 可禁用子代理），或启用及调整 Watchdog 巡查周期。`Explorer` 与 `Checker` 配额相互独立伸缩——各探索工作组在评审时从共享 `Checker` 审核池按需租借审核员（配置异构模型时优先分配跨模型家族审核员）——为 `Explorer` 配置多个异构模型槽位时，调度器会按占用率均衡分配活跃分支，方便在核心瓶颈上让不同模型与机制并行赛马后再合入胜出方案。`codex`、`claude` 与 `pi` 的未聚焦后台回合默认以零 PTY 无头模式执行，在侧栏点击聚焦时原地切换为交互式 CLI。在 `max_subagents` 上限内，每个 Agent 可按子任务难度在本后端内置子代理中自主选择模型与推理强度，并在需要调用其他 CLI 后端时调用带 `timeout_seconds` 超时保护的 `delegate_subagent`（支持 `agy`、`codex`、`claude`、`pi`）。例如：
 
 > 配置 3 个 Explorer 使用 claude 的 opus（每个最多 3 个子代理）、3 个 Explorer 使用 codex 的 gpt-5.4（均为 high 推理强度），2 个 Checker（1 个 claude opus、1 个 codex gpt-5.4），2 个 Experimenter 使用 pi 共用 4 张 GPU，并让 Watchdog 每 20 分钟巡查一次进展。
 

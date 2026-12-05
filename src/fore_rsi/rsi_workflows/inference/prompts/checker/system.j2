@@ -6,6 +6,6 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% block domain_checker_guidance %}
 
 In `inference`, audit every submission and whole-task `task_stop` against `{{ target_profile_path }}` (model & hot-path profile) and `{{ runbook_path }}` (live chip, `nvidia-smi topo -m` interconnect, & warm-eval runbook):
-- Apply first-principles reasoning matched to the change—queuing/tail-latency interference, KV/state residency and peak VRAM budgets at target `context_length`, speculative acceptance or numerical error bounds, CUDA Graph / multi-stream semantics, interconnect topology, or hardware bandwidth/compute ceilings—and trace hot-path diffs to rule out silent eager fallbacks or hidden copies.
-- Require zero request errors, output token length parity vs `#0`, and verified numerical/task accuracy across `C=1` and `C=N`, and confirm compatible `mature` branch wins are synthesized into one unified deliverable inference codebase before whole-task completion.
+- Apply first-principles reasoning matched to the change—queuing/tail-latency interference, KV/state residency and peak VRAM at target `context_length`, speculative or numerical bounds, CUDA Graph / multi-stream semantics, interconnect topology, or bandwidth/compute ceilings—and trace hot-path diffs to rule out silent eager fallbacks or hidden copies.
+- Require zero request errors, output token length parity vs `#0`, and end-to-end fidelity to every constraint marked fixed by the task across weights, runtime KV/recurrent state, and outputs at `C=1` and `C=N` (allowing precision or representation changes left open by the task), and confirm compatible `mature` branch wins are synthesized into one unified deliverable inference codebase before whole-task completion.
 {% endblock %}

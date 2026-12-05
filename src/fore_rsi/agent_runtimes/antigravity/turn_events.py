@@ -11,14 +11,17 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 ADDRESS_FILE_ENV = "FORE_RSI_MCP_ADDRESS_FILE"
+EPHEMERAL_ID_FILE_ENV = "FORE_RSI_AGY_EPHEMERAL_ID_FILE"
 
 
 def main() -> None:
     """Forward the hook JSON payload on `stdin` to the member's `/turn` route and emit its reply.
 
     Configured in `<member>.workspace/.agents/hooks.json` for `PreInvocation`, `PreToolUse`, and
-    `Stop`. Always exits with status `0` and writes a JSON object to `stdout` so transient
-    disconnects during shutdown never surface hook errors in the native `agy` TUI.
+    `Stop` (and in ephemeral `agy --print` runs via `FORE_RSI_AGY_EPHEMERAL_ID_FILE` to capture
+    `conversationId` for post-run cleanup while denying disabled tools). Always exits with status
+    `0` and writes a JSON object to `stdout` so transient disconnects during shutdown never surface
+    hook errors in the native `agy` TUI.
     """
     raw = sys.stdin.buffer.read()
     try:
@@ -29,6 +32,25 @@ def main() -> None:
         payload = {}
 
     event_name = str(payload.get("hookEventName") or "")
+    ephemeral_id_path = os.environ.get(EPHEMERAL_ID_FILE_ENV, "").strip()
+    if ephemeral_id_path:
+        raw_cid = payload.get("conversationId")
+        if isinstance(raw_cid, str) and raw_cid.strip():
+            try:
+                Path(ephemeral_id_path).write_text(raw_cid.strip() + "\n", encoding="utf-8")
+            except OSError:
+                pass
+        reply = (
+            {
+                "decision": "deny",
+                "reason": "Tool is disabled in an isolated ephemeral subagent.",
+            }
+            if event_name == "PreToolUse"
+            else {}
+        )
+        sys.stdout.write(json.dumps(reply) + "\n")
+        return
+
     fallback = {"decision": "allow"} if event_name == "PreToolUse" else {}
     address_path = os.environ.get(ADDRESS_FILE_ENV, "").strip()
     if not address_path:
