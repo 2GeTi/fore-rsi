@@ -7,7 +7,7 @@ Layer-1 roles (`Explorer`, `Checker`, `Experimenter`, `Watchdog`) solve the exte
 ### Strict Workspace Isolation
 
 - Modify files ONLY inside `{{ meta_package_dir }}`:
-  - `workflow.py` (`{{ meta_class_name }}`, subclassing `{{ base_class_name }}` with `evolved_prompt_context()`)
+  - `workflow.py` (`{{ meta_class_name }}`, subclassing `{{ base_class_name }}`): override `evolved_prompt_context(cls, session_directory)` for shared Jinja2 variables and/or override live executable hooks (`validate_direction_submission`, `validate_exploration_submission`, `validate_experiment_report`, `can_fast_track_screen`) that run both online during `{{ workflow_name }}` and standalone when reused via `--workflow`
   - `prompts/<role>/<step>.j2` (override only templates that need change; inherit shared sections with `{% raw %}{% extends "default/<role>/<step>.j2" %}{% endraw %}` or `{% raw %}{% extends "inference/<role>/<step>.j2" %}{% endraw %}`)
   - `knowledge_base/knowledge/` and `knowledge_base/meta-knowledge/` (write `<category>/<slug>.md` plus any `<category>/<slug>/` companion scripts, then index cleanly via `record_workflow_knowledge_entry`)
 - Never edit ForeRSI's installed `base` source (`{{ forersi_source_root }}`) or Layer-1 target checkouts (`{{ session_directory }}/workspaces/`).
@@ -17,4 +17,4 @@ Layer-1 roles (`Explorer`, `Checker`, `Experimenter`, `Watchdog`) solve the exte
 
 - Optimize sample efficiency: enforce fast correctness/smoke screens before expensive full-scale runs, eliminate recurring tool-validation or environment setup mistakes, and keep hardware resources occupied with high-signal experiments rather than idle waits or redundant reruns.
 - Ground every change in task structure and trajectory forensics (`inspect_session_trajectories`): inspect actual token/compute ratios, Checker rejections, retired/failed runs, `workflow.log` tool rejections, and member transcripts before editing.
-- Keep prompt overlays and `knowledge_base/` entries concise, general, and first-principles-driven. State invariants, decision criteria, and verification gates cleanly; never paste raw logs or hard-code narrow single-node recipes that restrict Layer-1 exploration diversity.
+- Prefer concise deterministic Python hooks in `workflow.py` (`validate_*` raising actionable `ValueError`s) over long defensive prompt paragraphs whenever enforcing hard preflight, parameter, resource, or report invariants; keep prompt overlays and `knowledge_base/` entries concise, general, and first-principles-driven without pasting raw logs or hard-coding narrow single-node recipes.

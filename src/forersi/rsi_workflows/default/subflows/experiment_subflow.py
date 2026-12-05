@@ -1668,6 +1668,7 @@ class ExperimentSubflow:
             local_roots=local_roots,
             relative_base=path.parent,
         )
+        self.workflow.validate_experiment_report(item, report)
         return report
 
     def ensure_experimenter_workgroup(self, workgroup_name: str) -> Workgroup:

@@ -101,6 +101,7 @@ class MetaRevisionRecord(BaseModel):
     changed_files: list[SingleLineText] = Field(default_factory=list)
     nudges_count: int = Field(default=0, ge=0)
     suggested_directions_count: int = Field(default=0, ge=0)
+    explorer_concurrency_cap: int | None = Field(default=None, ge=1)
     pool_item_count: int = Field(default=0, ge=0)
     recorded_at: SingleLineText
 
@@ -130,6 +131,7 @@ class MetaWorkflowManifest(BaseModel):
     max_revisions: int = Field(default=MAX_META_REVISIONS, ge=1, le=MAX_META_REVISIONS)
     converged: bool = False
     active_stage: MetaActiveStage | None = None
+    explorer_concurrency_cap: int | None = Field(default=None, ge=1)
     history: list[MetaRevisionRecord] = Field(default_factory=list)
     base_patches: list[BasePatchRecord] = Field(default_factory=list)
 
@@ -415,6 +417,7 @@ class MetaWorkflowStore:
             raise TypeError(
                 f"{manifest.class_name} in {wf_file} must subclass `{required_base_cls.__name__}`."
             )
+        validate_evolved_hook_signatures(loaded_cls, required_base_cls, self.session_directory)
 
         prompts_dir = pkg / "prompts"
         if prompts_dir.is_dir():
@@ -435,6 +438,7 @@ class MetaWorkflowStore:
         converged: bool = False,
         nudges_count: int = 0,
         suggested_directions_count: int = 0,
+        explorer_concurrency_cap: int | None = None,
         pool_item_count: int = 0,
     ) -> MetaWorkflowManifest:
         """Record an accepted revision (`v1..v3`), snapshot `revisions/vK/`, and update docs."""
@@ -452,11 +456,13 @@ class MetaWorkflowStore:
             changed_files=clean_files,
             nudges_count=nudges_count,
             suggested_directions_count=suggested_directions_count,
+            explorer_concurrency_cap=explorer_concurrency_cap,
             pool_item_count=max(0, pool_item_count),
             recorded_at=timestamp,
         )
         manifest.revision = next_rev
         manifest.converged = converged or next_rev >= manifest.max_revisions
+        manifest.explorer_concurrency_cap = explorer_concurrency_cap
         manifest.active_stage = (
             "converged"
             if manifest.converged
@@ -469,10 +475,17 @@ class MetaWorkflowStore:
         self.append_changelog(record)
         return manifest
 
-    def mark_converged(self, manifest: MetaWorkflowManifest, *, note: str) -> MetaWorkflowManifest:
+    def mark_converged(
+        self,
+        manifest: MetaWorkflowManifest,
+        *,
+        note: str,
+        explorer_concurrency_cap: int | None = None,
+    ) -> MetaWorkflowManifest:
         """Mark `manifest.converged = True` without incrementing `revision` when already optimal."""
         manifest.converged = True
         manifest.active_stage = "converged"
+        manifest.explorer_concurrency_cap = explorer_concurrency_cap
         self.save_manifest(manifest)
         existing = (
             self.changelog_path.read_text(encoding="utf-8")
@@ -882,6 +895,53 @@ def validate_patch_targets(target_files: Sequence[str]) -> list[str]:
     return cleaned
 
 
+def validate_evolved_hook_signatures(
+    loaded_cls: type[Any],
+    base_cls: type[BaseWorkflow],
+    session_directory: Path,
+) -> None:
+    """Verify that any live workflow hook overridden on `loaded_cls` matches the runtime calling convention."""
+    prompt_ctx = getattr(loaded_cls, "evolved_prompt_context", None)
+    if prompt_ctx is not None:
+        if not callable(prompt_ctx):
+            raise TypeError(f"`{loaded_cls.__name__}.evolved_prompt_context` must be callable.")
+        try:
+            inspect.signature(prompt_ctx).bind(session_directory)
+        except TypeError as error:
+            raise ValueError(
+                f"`{loaded_cls.__name__}.evolved_prompt_context` must accept `(session_directory: Path)` "
+                f"(use `@classmethod def evolved_prompt_context(cls, session_directory: Path)`): {error}"
+            ) from error
+
+    hook_specs: tuple[tuple[str, tuple[object, ...], dict[str, object]], ...] = (
+        ("validate_direction_submission", (None, None, ""), {}),
+        (
+            "validate_exploration_submission",
+            (None, None),
+            {"record_markdown": "", "experiment_spec": None, "evaluation_mode": None},
+        ),
+        ("validate_experiment_report", (None, None, None), {}),
+        (
+            "can_fast_track_screen",
+            (None, None),
+            {"evaluation_mode": None, "had_checker_feedback": False},
+        ),
+    )
+    for hook_name, pos_args, kw_args in hook_specs:
+        candidate_fn = getattr(loaded_cls, hook_name, None)
+        base_fn = getattr(base_cls, hook_name, None)
+        if candidate_fn is None or candidate_fn is base_fn:
+            continue
+        if not callable(candidate_fn):
+            raise TypeError(f"`{loaded_cls.__name__}.{hook_name}` must be a method.")
+        try:
+            inspect.signature(candidate_fn).bind(*pos_args, **kw_args)
+        except TypeError as error:
+            raise ValueError(
+                f"Invalid signature on `{loaded_cls.__name__}.{hook_name}`: {error}"
+            ) from error
+
+
 def render_initial_workflow_source(manifest: MetaWorkflowManifest) -> str:
     """Render the initial runnable `workflow.py` subclassing `DefaultWorkflow` or `InferenceWorkflow`."""
     return (
@@ -894,7 +954,14 @@ def render_initial_workflow_source(manifest: MetaWorkflowManifest) -> str:
         'PROMPTS_DIR = (PACKAGE_DIR / "prompts").resolve()\n'
         'KNOWLEDGE_BASE_DIR = (PACKAGE_DIR / "knowledge_base").resolve()\n\n\n'
         f"class {manifest.class_name}({manifest.base_class_name}):\n"
-        f'    """Task-adapted workflow overlay evolved from `{manifest.base_workflow_name}`."""\n\n'
+        f'    """Task-adapted workflow overlay evolved from `{manifest.base_workflow_name}`.\n\n'
+        "    Overridable live hooks (executed both online during `meta_*` runs and standalone):\n"
+        "      - `evolved_prompt_context(cls, session_directory)` -> `dict[str, object]`\n"
+        "      - `validate_direction_submission(self, submission, record_markdown)` -> raise `ValueError`\n"
+        "      - `validate_exploration_submission(self, item, *, record_markdown, experiment_spec, evaluation_mode)`\n"
+        "      - `validate_experiment_report(self, item, report)` -> raise `ValueError`\n"
+        "      - `can_fast_track_screen(self, item, *, evaluation_mode=None, had_checker_feedback=False)` -> `bool`\n"
+        '    """\n\n'
         f'    workflow_name = "{manifest.workflow_slug}"\n'
         f"    prompts_dirs = (PROMPTS_DIR, *{manifest.base_class_name}.prompts_dirs)\n"
         f"    knowledge_base_dirs = (KNOWLEDGE_BASE_DIR, *{manifest.base_class_name}.knowledge_base_dirs)\n\n"

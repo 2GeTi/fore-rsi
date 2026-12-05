@@ -3695,17 +3695,44 @@ async def run_meta_workflow_checks(
     else:
         raise AssertionError("Expected broken `.j2` overlay to fail `validate_candidate_package`.")
 
+    orig_wf_py = (pkg_dir / "workflow.py").read_text(encoding="utf-8")
     (pkg_dir / "workflow.py").write_text(
-        (pkg_dir / "workflow.py")
-        .read_text(encoding="utf-8")
-        .replace(
-            "return {}",
-            'return {"evolved_gate": "FAST_SCREEN_GATE_V1"}',
-        ),
+        orig_wf_py + "\n    def validate_exploration_submission(self) -> None:\n        pass\n",
         encoding="utf-8",
     )
     bad_tpl.write_text(
         '{% include "default/explorer/system.j2" %}\n\nEvolved policy: {{ evolved_gate }}\n',
+        encoding="utf-8",
+    )
+    try:
+        meta_wf.validate_candidate_package()
+    except ValueError as error:
+        if "Invalid signature" not in str(error):
+            raise AssertionError(f"Expected hook signature validation error, got: {error}") from error
+    else:
+        raise AssertionError("Expected malformed hook signature to fail `validate_candidate_package`.")
+
+    evolved_hooks_src = (
+        "\n    def validate_direction_submission(self, submission, record_markdown: str) -> None:\n"
+        "        if 'FORBIDDEN_KNOB' in submission.description:\n"
+        "            raise ValueError('Evolved policy rejected FORBIDDEN_KNOB proposal.')\n\n"
+        "    def validate_exploration_submission(\n"
+        "        self,\n"
+        "        item,\n"
+        "        *,\n"
+        "        record_markdown: str,\n"
+        "        experiment_spec: str | None,\n"
+        "        evaluation_mode=None,\n"
+        "    ) -> None:\n"
+        "        if experiment_spec and 'PREFLIGHT_OK' not in experiment_spec:\n"
+        "            raise ValueError('experiment_spec must include PREFLIGHT_OK check.')\n"
+    )
+    (pkg_dir / "workflow.py").write_text(
+        orig_wf_py.replace(
+            "return {}",
+            'return {"evolved_gate": "FAST_SCREEN_GATE_V1"}',
+        )
+        + evolved_hooks_src,
         encoding="utf-8",
     )
     kb_entry_file = (
@@ -3907,6 +3934,55 @@ async def run_meta_workflow_checks(
     ):
         raise AssertionError("Standalone evolved workflow package did not preserve prompts and knowledge_base.")
 
+    from forersi.workflow_runtimes.exploration_pool import ExplorationSubmission
+
+    for wf_under_test in (meta_wf, standalone_wf):
+        try:
+            wf_under_test.validate_direction_submission(
+                ExplorationSubmission(
+                    name="BadKnob",
+                    description="Try FORBIDDEN_KNOB sweep",
+                    parent_exploration_ids=["0"],
+                ),
+                "# Proposal",
+            )
+        except ValueError as error:
+            if "FORBIDDEN_KNOB" not in str(error):
+                raise AssertionError(f"Unexpected direction hook error: {error}") from error
+        else:
+            raise AssertionError(f"Expected `validate_direction_submission` to fire on {wf_under_test}.")
+
+        wf_under_test.validate_direction_submission(
+            ExplorationSubmission(
+                name="CleanFuse",
+                description="Fuse residual norm + projection",
+                parent_exploration_ids=["0"],
+            ),
+            "# Proposal",
+        )
+        dummy_item = ExplorationItem(
+            exploration_id="1", name="CleanFuse", description="Fuse", status="exploring"
+        )
+        try:
+            wf_under_test.validate_exploration_submission(
+                dummy_item,
+                record_markdown="# Impl",
+                experiment_spec="python run_bench.py",
+                evaluation_mode="screen",
+            )
+        except ValueError as error:
+            if "PREFLIGHT_OK" not in str(error):
+                raise AssertionError(f"Unexpected exploration hook error: {error}") from error
+        else:
+            raise AssertionError(f"Expected `validate_exploration_submission` to fire on {wf_under_test}.")
+
+        wf_under_test.validate_exploration_submission(
+            dummy_item,
+            record_markdown="# Impl",
+            experiment_spec="python -m py_compile mod.py # PREFLIGHT_OK && python run_bench.py",
+            evaluation_mode="screen",
+        )
+
     # Verify trajectory digest log-friction parsing, report.md links, and `resume --workflow` override.
     meta_wf.exploration_pool.add(
         ExplorationItem(
@@ -3921,13 +3997,17 @@ async def run_meta_workflow_checks(
     log_file.parent.mkdir(parents=True, exist_ok=True)
     log_file.write_text(
         "2026-01-01 | WARNING | workgroup-1/explorer-1 tool submit_exploration_item rejected "
-        "(step=select_direction, attempt=1): Node name exceeded 28 cells\n",
+        "(step=select_direction, attempt=1): Node name exceeded 28 cells\n"
+        "2026-01-01 | WARNING | Evolved workflow hook can_fast_track_screen failed: division by zero\n",
         encoding="utf-8",
     )
     digest = build_trajectory_digest(meta_sess)
     friction = digest["tool_and_turn_friction"]
     assert isinstance(friction, dict)
-    if friction.get("tool_rejection_counts") != {"submit_exploration_item@select_direction": 1}:
+    if (
+        friction.get("tool_rejection_counts") != {"submit_exploration_item@select_direction": 1}
+        or len(friction.get("evolved_hook_errors", [])) != 1
+    ):
         raise AssertionError(f"Unexpected trajectory digest friction summary: {friction}")
 
     report_md = write_task_report(meta_wf.exploration_pool, "Optimize throughput").read_text(
@@ -4004,7 +4084,12 @@ async def run_meta_workflow_checks(
         reference_sessions=(ReferenceSession(name="meta-ref", directory=meta_sess),),
     )
     ref_list = ref_digest.get("reference_sessions")
-    if not isinstance(ref_list, list) or len(ref_list) != 1 or ref_list[0].get("total_items") != 1:
+    if (
+        not isinstance(ref_list, list)
+        or len(ref_list) != 1
+        or not isinstance(ref_list[0].get("explorations"), dict)
+        or ref_list[0]["explorations"].get("total_items") != 1
+    ):
         raise AssertionError(f"Unexpected `--reference` digest summary: {ref_list}")
 
     forersi.MetaDefaultWorkflow.validate_saved_session(meta_sess)
@@ -4144,17 +4229,121 @@ async def run_meta_workflow_checks(
     await asyncio.sleep(0.05)
     if probe_wait_task.done():
         raise AssertionError("`wait_for_probe_evidence` woke prematurely on `--reference` / pre-`v1` items.")
+    from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+
     meta_inf.exploration_pool.add(
         ExplorationItem(
             exploration_id="3",
             name="PostV1Probe",
             description="Probed under v1",
             status="mature",
+            experiment_duration_seconds=1140,
+            measurements=[
+                ExperimentMetricResult(
+                    condition="c16",
+                    metric="throughput",
+                    value=216.5,
+                    unit="tok/s",
+                    direction="higher",
+                    status="valid",
+                    evidence="e.json",
+                )
+            ],
         ),
         task_revision_number=1,
     )
     meta_inf.request_report_refresh()
     await asyncio.wait_for(probe_wait_task, timeout=2.0)
+
+    # Verify adaptive cluster probe sizing, `--reference` zero-throttle fast-start, and `pace_telemetry` budget horizon.
+    scaled_rev = meta_inf.task.publish_task(
+        TaskSubmission.model_validate(
+            {
+                "goal": "Optimize inference latency",
+                "constraints": {
+                    "common_constraints": {},
+                    "resources": {
+                        "deployment_resources": {},
+                        "experiment_resources": {
+                            "units": {f"gpu-{i}": "a100" for i in range(4)}
+                        },
+                    },
+                    "stop_conditions": [],
+                    "time_budget": 7200.0,
+                    "cost_budget": 100.0,
+                },
+                "agent_team": {
+                    "roles": {
+                        "Explorer": [
+                            {"harness": "pi", "model": "gpt-5.4", "effort": "high", "quota": 8}
+                        ],
+                    },
+                    "team_comments": [],
+                },
+                "environment_variables": {},
+                "task_comments": [],
+            }
+        )
+    )
+    if meta_inf.initial_probe_explorer_cap(scaled_rev) != 4:
+        raise AssertionError(
+            f"Expected 8 Explorers on 4 GPUs to probe with cap=4, got {meta_inf.initial_probe_explorer_cap(scaled_rev)}"
+        )
+    from forersi.rsi_workflows.default.subflows.watchdog_subflow import (
+        endgame_review_delay_seconds,
+    )
+    from forersi.rsi_workflows.meta.subflow import summarize_digest_headlines
+    from forersi.workflow_runtimes.base_workflow import ReferenceSession
+
+    pace = meta_inf.pace_telemetry()
+    endgame_delay, endgame_lead = endgame_review_delay_seconds(meta_inf, scaled_rev)
+    scaled_digest = build_trajectory_digest(
+        meta_inf.session_directory,
+        reference_sessions=(ReferenceSession("prior-meta", meta_sess),),
+    )
+    headlines = summarize_digest_headlines(scaled_digest)
+    if (
+        not isinstance(pace, dict)
+        or "remaining_seconds" in pace
+        or "time_budget_seconds" in pace
+        or pace.get("median_valid_eval_seconds") != 1140
+        or round(endgame_lead) != 1824
+        or round(endgame_delay) != 5376
+        or not isinstance(scaled_digest.get("budget_status"), dict)
+        or scaled_digest["budget_status"].get("time_budget_seconds") != 7200
+        or not isinstance(headlines.get("explorations"), dict)
+        or headlines["explorations"].get("total_items") != 4
+        or "members" in headlines.get("usage", {})
+        or not isinstance(headlines.get("reference_sessions"), list)
+        or len(headlines["reference_sessions"]) != 1
+    ):
+        raise AssertionError(
+            f"Unexpected non-countdown `pace_telemetry` / Watchdog endgame lead / digest headlines: "
+            f"pace={pace}, lead={endgame_lead}, delay={endgame_delay}, headlines={headlines}"
+        )
+
+    ref_meta_wf = forersi.MetaInferenceWorkflow(
+        WorkflowConfig(
+            workflow_name="meta_inference",
+            references=(f"inf-ref={meta_inf.session_directory}",),
+        ),
+        scratch / "meta-ref-faststart-session",
+        cache_directory=scratch / "cache",
+    )
+    ref_meta_wf.bind_reference_sessions((ReferenceSession("inf-ref", meta_inf.session_directory),))
+    for coro in ref_meta_wf.extra_subflow_workers("", scaled_rev):
+        coro.close()
+    ref_manifest = ref_meta_wf.meta_store.read_manifest()
+    if (
+        not ref_meta_wf.has_settled_reference_trajectories()
+        or ref_meta_wf.initial_probe_explorer_cap(scaled_rev) is not None
+        or ref_meta_wf.explorer_quota_cap is not None
+        or ref_manifest is None
+        or ref_manifest.active_stage != "bootstrapping"
+    ):
+        raise AssertionError(
+            f"Expected settled `--reference` trajectories to trigger `bootstrapping` without Probe Wave 1 throttling: {ref_manifest}"
+        )
 
     save_checkpoint(
         meta_sess,

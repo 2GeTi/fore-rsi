@@ -923,46 +923,15 @@ class ExplorationSubflow:
         evaluation_mode: EvaluationMode | None = None,
         had_checker_feedback: bool,
     ) -> bool:
-        """Return True when a first-stage single-parent, single-unit `"screen"` probe passes preflight.
-
-        Risk-tiered gating keeps `CheckerPool` mandatory on baseline `#0`, prior Checker reworks,
-        stage promotions (`prior_stage_durations`), retries (`attempt` archives / `estimated_seconds`),
-        multi-parent syntheses, multi-unit jobs, full or unclassified sweeps, zero-run milestones,
-        and shared/parent checkouts, while fast-tracking unmeasured stage-0 `"screen"` probes.
-        """
-        if exploration_item_id == BASELINE_ID or had_checker_feedback or evaluation_mode != "screen":
+        """Delegate Stage-0 single-unit `"screen"` fast-track eligibility to `DefaultWorkflow.can_fast_track_screen`."""
+        if exploration_item_id == BASELINE_ID:
             return False
-        pool = self.workflow.exploration_pool
-        item = pool.get(exploration_item_id)
-        item_dir = pool.item_directory(exploration_item_id, item.name)
-        if (
-            len(item.parent_exploration_ids) != 1
-            or not (item.experiment_spec and item.experiment_spec.strip())
-            or (item.required_units or 1) != 1
-            or item.prior_stage_durations
-            or item.experiment_result is not None
-            or item.estimated_seconds is not None
-            or not item.code_workspace_path
-            or any(item_dir.glob("experiment_report.attempt-*.json"))
-        ):
-            return False
-
-        checkout = Path(item.code_workspace_path)
-        if checkout.is_symlink() or not checkout.is_dir():
-            return False
-        resolved_checkout = checkout.resolve()
-        code_root = self.workflow.workspaces_directory.resolve()
-        if not inside_directory(resolved_checkout, code_root) or same_directory(
-            resolved_checkout, code_root
-        ):
-            return False
-        if not any(entry.name != ".git" for entry in resolved_checkout.iterdir()):
-            return False
-        if pool.shares_workspace_checkout(exploration_item_id, resolved_checkout):
-            return False
-
-        record_file = item_dir / "record.md"
-        return record_file.is_file() and record_file.stat().st_size > 0
+        item = self.workflow.exploration_pool.get(exploration_item_id)
+        return self.workflow.can_fast_track_screen(
+            item,
+            evaluation_mode=evaluation_mode,
+            had_checker_feedback=had_checker_feedback,
+        )
 
     async def conclude_item(
         self,
@@ -1043,6 +1012,17 @@ class ExplorationSubflow:
                 slot.finish_review_attempts = 0
                 if is_baseline:
                     self.baseline_attempts += 1
+                elif action == "retry_experiment":
+                    cur_item = pool.get(exploration_item_id)
+                    cur_dir = pool.item_directory(exploration_item_id, cur_item.name)
+                    prior_retries = len(tuple(cur_dir.glob("experiment_report.attempt-*.json")))
+                    if prior_retries in (2, 5):
+                        self.workflow.request_watchdog_review(
+                            f"Item #{exploration_item_id} ({cur_item.name}) entered in-node experiment "
+                            f"retry #{prior_retries + 2}; audit whether repeated harness/preflight bugs "
+                            "are burning compute and tokens without root-cause verification."
+                        )
+                        self.workflow.request_report_refresh()
                 if action == "advance_experiment":
                     pool.advance_experiment_stage(exploration_item_id)
                     await explorer.reset_conversation_if_bloated()

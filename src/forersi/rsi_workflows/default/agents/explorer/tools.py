@@ -183,6 +183,10 @@ async def submit_exploration_item(
             check_workspace_claim(
                 checkout, existing_items, required_parent_id, explorer.workspaces_directory
             )
+        try:
+            explorer.workflow.validate_direction_submission(item, record_text)
+        except ValueError as error:
+            raise ToolError(str(error)) from error
         status = "pending_confirmation"
 
     # Stage 2: Reserve or auto-allocate `<session>/workspaces/<id>-<name>` and register the node in SQLite.
@@ -341,6 +345,12 @@ async def submit_exploration_update(
         revision = explorer.workflow.task.current_task
         if has_experiment and revision is not None:
             validate_required_units(revision.task_submission, effective_units)
+        explorer.workflow.validate_exploration_submission(
+            exploration_item,
+            record_markdown=record_text,
+            experiment_spec=experiment_spec,
+            evaluation_mode=evaluation_mode,
+        )
         notes_list = list(parent_notes or ())
         ancestors = exploration_pool.ancestor_ids(exploration_item_id) if notes_list else set()
         notes: dict[str, list[str]] = {}

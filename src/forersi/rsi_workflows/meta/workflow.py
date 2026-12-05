@@ -21,16 +21,23 @@ from loguru import logger
 
 import forersi
 from forersi.config import WorkflowConfig
+from forersi.reporting import BASELINE_ID
 from forersi.rsi_workflows.default.agents.checker import CheckerAgent
 from forersi.rsi_workflows.default.agents.coordinator import CoordinatorAgent
 from forersi.rsi_workflows.default.agents.experimenter import ExperimenterAgent
 from forersi.rsi_workflows.default.agents.explorer import ExplorerAgent
 from forersi.rsi_workflows.default.agents.watchdog.agent import WatchdogAgent
+from forersi.rsi_workflows.default.checkpoint import EvaluationMode
 from forersi.rsi_workflows.default.workflow import DefaultWorkflow
 from forersi.rsi_workflows.inference.workflow import InferenceWorkflow
 from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.experiment_report import ExperimentReport
+from forersi.workflow_runtimes.exploration_pool import (
+    ExplorationItem,
+    ExplorationSubmission,
+)
 from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
 from forersi.workflow_runtimes.meta_workflow_store import (
     MAX_META_REVISIONS,
@@ -40,6 +47,7 @@ from forersi.workflow_runtimes.meta_workflow_store import (
     snapshot_source_tree_stats,
 )
 from forersi.workflow_runtimes.task import TaskRevision
+from forersi.workflow_runtimes.trajectory_digest import read_existing_explorations
 
 from . import PROMPTS_DIR as META_PROMPTS_DIR
 from .agents import (
@@ -57,6 +65,14 @@ __all__ = [
     "build_meta_workflow_class",
 ]
 
+EVOLVED_HOOK_RUNTIME_ERRORS = (
+    ArithmeticError,
+    AttributeError,
+    LookupError,
+    OSError,
+    RuntimeError,
+    TypeError,
+)
 FORERSI_SOURCE_ROOT = Path(forersi.__file__).resolve().parent
 META_WORKFLOW_CACHE: dict[type[DefaultWorkflow], type[DefaultWorkflow]] = {}
 
@@ -168,6 +184,134 @@ class MetaWorkflowMixin(DefaultWorkflow):
             self.exploration.publish_explorer_slots()
             self.exploration.wake_dispatcher()
 
+    def has_settled_reference_trajectories(self) -> bool:
+        """Return True when any `--reference` session already carries settled non-baseline outcomes."""
+        for ref in self.reference_sessions:
+            for item in read_existing_explorations(ref.directory):
+                if (
+                    item.exploration_id is not None
+                    and item.exploration_id != BASELINE_ID
+                    and item.status in ("mature", "retired", "rejected")
+                ):
+                    return True
+        return False
+
+    def initial_probe_explorer_cap(self, revision: TaskRevision | None = None) -> int | None:
+        """Compute the initial Probe Wave 1 Explorer cap (`None` when `--reference` already probed)."""
+        if self.has_settled_reference_trajectories():
+            return None
+        active_rev = revision or self.task.current_task
+        if active_rev is None:
+            return PROBE_EXPLORER_CAP
+        explorer_allocs = active_rev.task_submission.agent_team.roles.get(
+            ExplorerAgent.role_name, ()
+        )
+        if not explorer_allocs:
+            return PROBE_EXPLORER_CAP
+        if any(alloc.quota == "unlimited" for alloc in explorer_allocs):
+            total_explorers = 8
+        else:
+            total_explorers = sum(
+                alloc.quota
+                for alloc in explorer_allocs
+                if isinstance(alloc.quota, int) and alloc.quota > 0
+            )
+        unit_count = max(
+            1,
+            len(active_rev.task_submission.constraints.resources.experiment_resources.units),
+        )
+        return min(
+            max(PROBE_EXPLORER_CAP, total_explorers // 2),
+            max(PROBE_EXPLORER_CAP, min(4, unit_count)),
+        )
+
+    def invoke_evolved_hook(
+        self,
+        hook_name: str,
+        default_fn: Any,
+        *args: object,
+        **kwargs: object,
+    ) -> Any:
+        """Delegate `hook_name` live to `self.evolved_workflow_cls` when overridden on the evolved class.
+
+        Intentional `ValueError` rejections propagate directly to the calling MCP tool boundary;
+        unexpected runtime bugs in evolved Python code log a structured warning in `workflow.log`
+        (surfaced in `summarize_log_friction` for the next meta round) and fall back to `default_fn`.
+        """
+        evolved_cls = self.evolved_workflow_cls
+        if evolved_cls is not None:
+            candidate_fn = getattr(evolved_cls, hook_name, None)
+            base_fn = getattr(self.base_workflow_cls, hook_name, None)
+            if callable(candidate_fn) and candidate_fn is not base_fn:
+                try:
+                    return candidate_fn(self, *args, **kwargs)
+                except ValueError:
+                    raise
+                except EVOLVED_HOOK_RUNTIME_ERRORS as error:
+                    logger.warning("Evolved workflow hook {} failed: {}", hook_name, error)
+        return default_fn(*args, **kwargs)
+
+    def validate_direction_submission(
+        self,
+        submission: ExplorationSubmission,
+        record_markdown: str,
+    ) -> None:
+        """Delegate direction validation live to `self.evolved_workflow_cls` when overridden."""
+        self.invoke_evolved_hook(
+            "validate_direction_submission",
+            super().validate_direction_submission,
+            submission,
+            record_markdown,
+        )
+
+    def validate_exploration_submission(
+        self,
+        item: ExplorationItem,
+        *,
+        record_markdown: str,
+        experiment_spec: str | None,
+        evaluation_mode: EvaluationMode | None,
+    ) -> None:
+        """Delegate exploration/spec validation live to `self.evolved_workflow_cls` when overridden."""
+        self.invoke_evolved_hook(
+            "validate_exploration_submission",
+            super().validate_exploration_submission,
+            item,
+            record_markdown=record_markdown,
+            experiment_spec=experiment_spec,
+            evaluation_mode=evaluation_mode,
+        )
+
+    def validate_experiment_report(
+        self,
+        item: ExplorationItem,
+        report: ExperimentReport,
+    ) -> None:
+        """Delegate experiment-report validation live to `self.evolved_workflow_cls` when overridden."""
+        self.invoke_evolved_hook(
+            "validate_experiment_report",
+            super().validate_experiment_report,
+            item,
+            report,
+        )
+
+    def can_fast_track_screen(
+        self,
+        item: ExplorationItem,
+        *,
+        evaluation_mode: EvaluationMode | None = None,
+        had_checker_feedback: bool = False,
+    ) -> bool:
+        """Delegate Stage-0 `"screen"` fast-track policy live to `self.evolved_workflow_cls` when overridden."""
+        result = self.invoke_evolved_hook(
+            "can_fast_track_screen",
+            super().can_fast_track_screen,
+            item,
+            evaluation_mode=evaluation_mode,
+            had_checker_feedback=had_checker_feedback,
+        )
+        return bool(result)
+
     def mount_evolved_package(self, manifest: MetaWorkflowManifest) -> None:
         """Hot-mount the committed `revisions/vK/` snapshot (isolated from in-progress `<slug>/` edits)."""
         pkg_dir = self.meta_store.active_package_directory(manifest)
@@ -271,9 +415,13 @@ class MetaWorkflowMixin(DefaultWorkflow):
         context = super().extra_prompt_context()
         evolved_fn = getattr(self.evolved_workflow_cls, "evolved_prompt_context", None)
         if callable(evolved_fn):
-            extra = evolved_fn(self.session_directory)
-            if isinstance(extra, Mapping):
-                context.update(extra)
+            try:
+                extra = evolved_fn(self.session_directory)
+            except (ValueError, *EVOLVED_HOOK_RUNTIME_ERRORS) as error:
+                logger.warning("Evolved workflow hook evolved_prompt_context failed: {}", error)
+            else:
+                if isinstance(extra, Mapping):
+                    context.update(extra)
         return context
 
     def render_meta_prompt(
@@ -295,7 +443,7 @@ class MetaWorkflowMixin(DefaultWorkflow):
             "base_patches_dir": self.meta_store.base_patches_dir,
             "forersi_source_root": self.forersi_source_root,
             "max_meta_revisions": MAX_META_REVISIONS,
-            "probe_explorer_cap": PROBE_EXPLORER_CAP,
+            "probe_explorer_cap": self.explorer_quota_cap,
             **(context or {}),
         }
         return render_prompt_from_dirs(template, (META_PROMPTS_DIR,), meta_context)

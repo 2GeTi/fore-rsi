@@ -11,6 +11,7 @@ and keeps `<session>/report.md` synchronized with live and terminal pool updates
 import asyncio
 import json
 import sqlite3
+import statistics
 from collections.abc import Coroutine, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -40,9 +41,12 @@ from forersi.workflow_runtimes.base_agent import (
     first_recoverable_fault,
 )
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow, ReferenceSession
+from forersi.workflow_runtimes.experiment_report import ExperimentReport
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
+    ExplorationItem,
     ExplorationPool,
+    ExplorationSubmission,
     format_seconds,
 )
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
@@ -60,6 +64,7 @@ from .agents.explorer import ExplorerAgent
 from .agents.watchdog.agent import WatchdogAgent
 from .checkpoint import (
     DefaultWorkflowCheckpoint,
+    EvaluationMode,
     ExperimenterGroupCheckpoint,
     load_checkpoint,
     save_checkpoint,
@@ -68,7 +73,7 @@ from .subflows.checker_pool import CHECKERS_WORKGROUP_NAME, CheckerPool
 from .subflows.experiment_subflow import ExperimentSubflow
 from .subflows.exploration_subflow import ExplorationSubflow
 from .subflows.watchdog_subflow import run_watchdog_subflow
-from .workspaces import reclaim_retired_workspaces
+from .workspaces import inside_directory, reclaim_retired_workspaces, same_directory
 
 
 class DefaultWorkflow(BaseWorkflow):
@@ -139,7 +144,7 @@ class DefaultWorkflow(BaseWorkflow):
         self.report_lock = asyncio.Lock()
         self.report_dirty_seq = 0
         self.report_flushed_seq = 0
-        self.cached_compute_totals: tuple[int, int, int] = (-1, 0, 0)
+        self.cached_compute_totals: tuple[int, int, int, int | None] = (-1, 0, 0, None)
         self.report_outcome: str | None = None
         self.watchdog_wake = asyncio.Event()
         self.watchdog_wake_reasons: list[str] = []
@@ -840,6 +845,96 @@ class DefaultWorkflow(BaseWorkflow):
         """Prepare any subclass subflow state and return background coroutines supervised with exploration."""
         return ()
 
+    def validate_direction_submission(
+        self,
+        submission: ExplorationSubmission,
+        record_markdown: str,
+    ) -> None:
+        """Validate a candidate direction proposal before SQLite registration.
+
+        Subclasses and Layer-2 evolved `workflow.py` packages may override this hook and raise
+        `ValueError` with an actionable message to reject malformed or invariant-violating
+        proposals inside `submit_exploration_item` without consuming a `Checker` review turn.
+        """
+        _ = (submission, record_markdown)
+
+    def validate_exploration_submission(
+        self,
+        item: ExplorationItem,
+        *,
+        record_markdown: str,
+        experiment_spec: str | None,
+        evaluation_mode: EvaluationMode | None,
+    ) -> None:
+        """Validate an Explorer's implementation notes and `experiment_spec` before review/dispatch.
+
+        Subclasses and Layer-2 evolved `workflow.py` packages may override this hook and raise
+        `ValueError` inside `submit_exploration_update` to enforce deterministic task invariants
+        (such as mandatory zero-GPU preflight checks or resource/memory bounds) before queueing.
+        """
+        _ = (item, record_markdown, experiment_spec, evaluation_mode)
+
+    def validate_experiment_report(
+        self,
+        item: ExplorationItem,
+        report: ExperimentReport,
+    ) -> None:
+        """Validate a parsed `ExperimentReport` before persisting measurements into `ExplorationPool`.
+
+        Subclasses and Layer-2 evolved `workflow.py` packages may override this hook and raise
+        `ValueError` inside `submit_experiment_report` / `relay_experiment_result` when task-level
+        fidelity or measurement completeness invariants are unmet.
+        """
+        _ = (item, report)
+
+    def can_fast_track_screen(
+        self,
+        item: ExplorationItem,
+        *,
+        evaluation_mode: EvaluationMode | None = None,
+        had_checker_feedback: bool = False,
+    ) -> bool:
+        """Return True when a first-stage single-parent, single-unit `"screen"` probe passes preflight.
+
+        Risk-tiered gating keeps `CheckerPool` mandatory on baseline `#0`, prior Checker reworks,
+        stage promotions (`prior_stage_durations`), retries (`attempt` archives / `estimated_seconds`),
+        multi-parent syntheses, multi-unit jobs, full or unclassified sweeps, zero-run milestones,
+        and shared/parent checkouts, while fast-tracking unmeasured stage-0 `"screen"` probes.
+        """
+        item_id = item.exploration_id
+        if not item_id or item_id == BASELINE_ID or had_checker_feedback or evaluation_mode != "screen":
+            return False
+        pool = self.exploration_pool
+        item_dir = pool.item_directory(item_id, item.name)
+        if (
+            len(item.parent_exploration_ids) != 1
+            or not (item.experiment_spec and item.experiment_spec.strip())
+            or (item.required_units or 1) != 1
+            or item.prior_stage_durations
+            or item.experiment_result is not None
+            or item.estimated_seconds is not None
+            or not item.code_workspace_path
+            or any(item_dir.glob("experiment_report.attempt-*.json"))
+        ):
+            return False
+
+        checkout = Path(item.code_workspace_path)
+        if checkout.is_symlink() or not checkout.is_dir():
+            return False
+        resolved_checkout = checkout.resolve()
+        code_root = self.workspaces_directory.resolve()
+        if not inside_directory(resolved_checkout, code_root) or same_directory(
+            resolved_checkout, code_root
+        ):
+            return False
+        if not any(entry.name != ".git" for entry in resolved_checkout.iterdir()):
+            return False
+        if pool.shares_workspace_checkout(item_id, resolved_checkout):
+            return False
+
+        record_file = item_dir / "record.md"
+        return record_file.is_file() and record_file.stat().st_size > 0
+
     def active_prompts_dirs(self) -> tuple[Path, ...]:
         """Return ordered Jinja2 prompt search roots active for this workflow instance."""
         return self.prompts_dirs
@@ -872,6 +967,41 @@ class DefaultWorkflow(BaseWorkflow):
             "pace_telemetry": self.pace_telemetry(),
         }
 
+    def refresh_compute_totals(self) -> tuple[int, int, int | None]:
+        """Return `(wall_secs, unit_secs, median_valid_eval_secs)` cached by `report_dirty_seq`."""
+        if self.cached_compute_totals[0] != self.report_dirty_seq:
+            wall_secs = 0
+            unit_secs = 0
+            valid_eval_durations: list[int] = []
+            for item in self.exploration_pool.list():
+                secs = item.total_experiment_seconds()
+                if secs > 0:
+                    wall_secs += secs
+                    unit_secs += secs * max(1, item.required_units)
+                if (
+                    item.experiment_duration_seconds
+                    and item.experiment_duration_seconds > 0
+                    and any(m.status == "valid" for m in item.measurements)
+                ):
+                    valid_eval_durations.append(item.experiment_duration_seconds)
+            median_valid = (
+                round(statistics.median(valid_eval_durations))
+                if valid_eval_durations
+                else None
+            )
+            self.cached_compute_totals = (
+                self.report_dirty_seq,
+                wall_secs,
+                unit_secs,
+                median_valid,
+            )
+        _, wall_secs, unit_secs, median_valid = self.cached_compute_totals
+        return wall_secs, unit_secs, median_valid
+
+    def median_valid_eval_seconds(self) -> int | None:
+        """Return the median wall-clock seconds of measured `valid` evaluations in `ExplorationPool`."""
+        return self.refresh_compute_totals()[2]
+
     def pace_telemetry(self) -> dict[str, object] | None:
         """Return O(1) factual session runtime, experiment compute, token/USD spend, and cache rate.
 
@@ -885,25 +1015,18 @@ class DefaultWorkflow(BaseWorkflow):
         usage = self.cached_usage_summary
         tot = usage.total if usage is not None else None
         has_tokens = tot is not None and tot.total_tokens > 0
-        if self.cached_compute_totals[0] != self.report_dirty_seq:
-            wall_secs = 0
-            unit_secs = 0
-            for item in self.exploration_pool.list():
-                secs = item.total_experiment_seconds()
-                if secs > 0:
-                    wall_secs += secs
-                    unit_secs += secs * max(1, item.required_units)
-            self.cached_compute_totals = (self.report_dirty_seq, wall_secs, unit_secs)
-        _, pool_wall, pool_unit = self.cached_compute_totals
+        pool_wall, pool_unit, median_valid_eval = self.refresh_compute_totals()
         exp_wall = max(pool_wall, usage.experiment_seconds if usage is not None else 0)
         exp_unit = max(pool_unit, usage.experiment_unit_seconds if usage is not None else 0)
-        if elapsed < 1.0 and not has_tokens and exp_wall <= 0:
+        if elapsed < 1.0 and not has_tokens and exp_wall <= 0 and median_valid_eval is None:
             return None
 
         telemetry: dict[str, object] = {}
         if elapsed >= 1.0:
             telemetry["active_runtime"] = format_seconds(round(elapsed))
             telemetry["elapsed_seconds"] = round(elapsed)
+        if median_valid_eval is not None:
+            telemetry["median_valid_eval_seconds"] = median_valid_eval
         if has_tokens and tot is not None:
             telemetry["session_tokens"] = format_token_count(tot.total_tokens)
             telemetry["session_calls"] = tot.turns
