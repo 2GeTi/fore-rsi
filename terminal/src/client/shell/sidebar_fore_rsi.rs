@@ -54,8 +54,8 @@ const FINISHING_LABEL_ZH: &str = "↻ 终止中…";
 const DETACH_LABEL: &str = "detach";
 const DETACH_LABEL_ZH: &str = "后台运行";
 const BRAND_HEADER_ROWS: u16 = 3;
-const FORE_RSI_LOGO_DARK_PNG: &[u8] = include_bytes!("../../../../docs/assets/forersi-dark.png");
-const FORE_RSI_LOGO_LIGHT_PNG: &[u8] = include_bytes!("../../../../docs/assets/forersi-light.png");
+const FORERSI_LOGO_DARK_PNG: &[u8] = include_bytes!("../../../../docs/assets/forersi-dark.png");
+const FORERSI_LOGO_LIGHT_PNG: &[u8] = include_bytes!("../../../../docs/assets/forersi-light.png");
 const BRAND_HEX_SUBPIXELS: [&str; 6] = [
     "..CCC..", ".CS.SC.", "CS.I.CN", ".NCCCN.", "..NNN..", ".......",
 ];
@@ -478,12 +478,12 @@ pub(in crate::client::shell) fn brand_logo_placement(
     light_theme: bool,
 ) -> crate::kitty_graphics::surface::ChromeGraphicPlacement {
     let (png_bytes, data_fingerprint) = if light_theme {
-        (FORE_RSI_LOGO_LIGHT_PNG, 2)
+        (FORERSI_LOGO_LIGHT_PNG, 2)
     } else {
-        (FORE_RSI_LOGO_DARK_PNG, 1)
+        (FORERSI_LOGO_DARK_PNG, 1)
     };
     crate::kitty_graphics::surface::ChromeGraphicPlacement {
-        id: "fore_rsi_brand_logo",
+        id: "forersi_brand_logo",
         png_bytes,
         data_fingerprint,
         image_width: 1640,

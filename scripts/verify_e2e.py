@@ -1104,11 +1104,6 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
 
     if load_workflow_class("default") is not forersi.DefaultWorkflow:
         raise AssertionError("Failed to resolve built-in `DefaultWorkflow`.")
-    if (
-        load_workflow_class("fore_rsi.rsi_workflows.default.workflow:DefaultWorkflow")
-        is not forersi.DefaultWorkflow
-    ):
-        raise AssertionError("Failed to resolve legacy `fore_rsi.*` workflow spec.")
     if load_workflow_class("inference") is not forersi.InferenceWorkflow:
         raise AssertionError("Failed to resolve built-in `InferenceWorkflow`.")
     if load_workflow_class("meta_default") is not forersi.MetaDefaultWorkflow:
