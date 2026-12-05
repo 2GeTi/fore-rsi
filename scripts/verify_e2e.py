@@ -392,10 +392,11 @@ async def verify_end_to_end(
                 ["git", "-C", str(cached_repo), "worktree", "list", "--porcelain"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=True,
             )
         ).stdout
-        if str(session_dir) in wt_list:
+        if str(session_dir) in wt_list or session_dir.resolve().as_posix() in wt_list:
             raise AssertionError(f"`forersi delete` did not prune cached repo worktrees:\n{wt_list}")
 
         # Verify orphaned `WorkflowRunner` hosts self-stop without resurrecting deleted directories.
@@ -752,6 +753,8 @@ async def verify_dormant_pane_and_persistent_ipc(
             claude_hl_py.write_text(
                 "import json, os, sys, time\n"
                 "from pathlib import Path\n"
+                "sys.stdin.reconfigure(encoding='utf-8', errors='replace')\n"
+                "sys.stdout.reconfigure(encoding='utf-8', errors='replace')\n"
                 "args = sys.argv[1:]\n"
                 "if args[:2] == ['auth', 'status']:\n"
                 "    print(json.dumps({'loggedIn': True}))\n"
@@ -868,8 +871,8 @@ async def verify_dormant_pane_and_persistent_ipc(
                 "hooks = json.loads((ws_dir / '.agents' / 'hooks.json').read_text(encoding='utf-8'))['forersi']\n"
                 "hook_cmd = hooks['PreInvocation'][0]['command']\n"
                 "shell_argv = ['cmd', '/c', hook_cmd] if os.name == 'nt' else ['sh', '-c', hook_cmd]\n"
-                "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreInvocation', 'conversationId': cid}), text=True, capture_output=True, check=True)\n"
-                "deny_ask = json.loads(subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreToolUse', 'conversationId': cid, 'toolCall': {'name': 'ask_permission'}}), text=True, capture_output=True, check=True).stdout)\n"
+                "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreInvocation', 'conversationId': cid}), text=True, encoding='utf-8', capture_output=True, check=True)\n"
+                "deny_ask = json.loads(subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreToolUse', 'conversationId': cid, 'toolCall': {'name': 'ask_permission'}}), text=True, encoding='utf-8', capture_output=True, check=True).stdout)\n"
                 "if deny_ask.get('decision') != 'deny':\n"
                 "    raise SystemExit(3)\n"
                 "store = Path.home() / '.gemini' / 'antigravity-cli'\n"
@@ -882,7 +885,7 @@ async def verify_dormant_pane_and_persistent_ipc(
                 "    fh.write(json.dumps({'type': 'PLANNER_RESPONSE', 'step_index': 1, 'created_at': f't-{prompt}', 'model': 'gemini-4-hydrogen-low', 'input_tokens': 60, 'output_tokens': 15, 'content': f'Agy headless: {prompt}'}) + '\\n')\n"
                 "print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'model': 'gemini-4-hydrogen-low'}}), flush=True)\n"
                 "print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 1, 'state': 'DONE', 'step_type': 'agent_response'}}), flush=True)\n"
-                "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'Stop', 'conversationId': cid, 'terminationReason': 'NO_TOOL_CALL', 'fullyIdle': True}), text=True, capture_output=True, check=True)\n"
+                "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'Stop', 'conversationId': cid, 'terminationReason': 'NO_TOOL_CALL', 'fullyIdle': True}), text=True, encoding='utf-8', capture_output=True, check=True)\n"
                 "print(json.dumps({'event': 'result', 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'response': f'Agy headless: {prompt}'}}), flush=True)\n",
                 encoding="utf-8",
             )
@@ -1069,6 +1072,16 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         )
         if bin_proc.returncode != 0 or bin_proc.stdout.strip() != f"forersi {dist_version}":
             raise AssertionError(f"`{cli_name} --version` failed: {bin_proc.stdout!r} / {bin_proc.stderr!r}")
+        help_proc = subprocess.run(
+            [str(cli_path), "--help"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        if help_proc.returncode != 0 or "usage:" not in help_proc.stdout.lower():
+            raise AssertionError(f"`{cli_name} --help` failed: {help_proc.stdout!r} / {help_proc.stderr!r}")
     if expect_version is not None and reported_version != expect_version:
         raise AssertionError(f"Expected version {expect_version!r}, got {reported_version!r}")
     if run_cli(["list", "--task", "nonexistent.md"]).returncode != 2:
@@ -6980,6 +6993,8 @@ async def verify_checker_pool_and_subagents() -> None:
         shim_py = bin_dir / "claude_shim.py"
         shim_py.write_text(
             "import json, subprocess, sys, time\n"
+            "sys.stdin.reconfigure(encoding='utf-8', errors='replace')\n"
+            "sys.stdout.reconfigure(encoding='utf-8', errors='replace')\n"
             "args = sys.argv[1:]\n"
             "if args[:2] == ['auth', 'status']:\n"
             "    print(json.dumps({'loggedIn': True}))\n"
@@ -7068,8 +7083,8 @@ async def verify_checker_pool_and_subagents() -> None:
             "hook_cmd = hooks['SessionStart'][0]['command']\n"
             f"cid = {ephemeral_agy_cid!r}\n"
             "shell_argv = ['cmd', '/c', hook_cmd] if os.name == 'nt' else ['sh', '-c', hook_cmd]\n"
-            "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'SessionStart', 'conversationId': cid}), text=True, capture_output=True, check=True)\n"
-            "deny_out = subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreToolUse', 'conversationId': cid, 'toolCall': {'name': 'ask_permission'}}), text=True, capture_output=True, check=True).stdout\n"
+            "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'SessionStart', 'conversationId': cid}), text=True, encoding='utf-8', capture_output=True, check=True)\n"
+            "deny_out = subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreToolUse', 'conversationId': cid, 'toolCall': {'name': 'ask_permission'}}), text=True, encoding='utf-8', capture_output=True, check=True).stdout\n"
             "if json.loads(deny_out).get('decision') != 'deny':\n"
             "    raise SystemExit(5)\n"
             "store = Path.home() / '.gemini' / 'antigravity-cli'\n"
@@ -7086,6 +7101,8 @@ async def verify_checker_pool_and_subagents() -> None:
         codex_shim_py.write_text(
             "import json, sys\n"
             "from pathlib import Path\n"
+            "sys.stdin.reconfigure(encoding='utf-8', errors='replace')\n"
+            "sys.stdout.reconfigure(encoding='utf-8', errors='replace')\n"
             "args = sys.argv[1:]\n"
             "if args[:1] != ['exec'] or '--ephemeral' not in args or '-s' not in args:\n"
             "    raise SystemExit(2)\n"
@@ -7918,6 +7935,7 @@ async def verify_checker_pool_and_subagents() -> None:
                 ["git", "-C", str(git_base), "worktree", "list", "--porcelain"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=True,
             )
         ).stdout

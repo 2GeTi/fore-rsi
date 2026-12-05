@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #
 # Builds native platform wheels + sdist, verifies each in a clean room, and
-# publishes tagged releases to PyPI (OIDC) and GitHub Releases.
+# publishes tagged main-branch releases to PyPI (OIDC) and GitHub Releases.
 
 name: Release
 
@@ -26,15 +26,18 @@ jobs:
     timeout-minutes: 25
     outputs:
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.13"
           enable-cache: true
 
-      - name: Verify version against Git tag
+      - name: Verify version and main-branch provenance
         id: meta
         env:
           REF_TYPE: ${{ github.ref_type }}
@@ -43,9 +46,16 @@ jobs:
           set -euo pipefail
           VERSION=$(uv run --no-project python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          if [ "$REF_TYPE" = "tag" ] && [ "$REF_NAME" != "v$VERSION" ]; then
-            echo "Tag $REF_NAME does not match pyproject.toml version (v$VERSION)." >&2
-            exit 1
+          if [ "$REF_TYPE" = "tag" ]; then
+            if [ "$REF_NAME" != "v$VERSION" ]; then
+              echo "Tag $REF_NAME does not match pyproject.toml version (v$VERSION)." >&2
+              exit 1
+            fi
+            git fetch --no-tags origin main
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+              echo "Release tag $REF_NAME ($GITHUB_SHA) must point to a commit merged into main." >&2
+              exit 1
+            fi
           fi
           if echo "$VERSION" | grep -qE '(a|b|rc|dev)[0-9]+$'; then
             echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
@@ -53,8 +63,15 @@ jobs:
             echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          TOOLCHAIN=$(uv run --no-project python -c 'import tomllib; print(tomllib.load(open("terminal/rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+
       - name: Cache Zig toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/forersi/zig
           key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('terminal/crates/ghostty-vt/build.rs', 'terminal/scripts/ensure_zig.py') }}
@@ -70,7 +87,7 @@ jobs:
           uv run --isolated --no-project --python 3.13 --with "$SDIST" \
             python -P "$GITHUB_WORKSPACE/scripts/verify_e2e.py" --expect-version "$VERSION"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: dist-sdist
           path: dist/*.tar.gz
@@ -93,8 +110,8 @@ jobs:
             runner: ubuntu-24.04-arm
             container: quay.io/pypa/manylinux_2_28_aarch64
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
 
       - name: Install pinned Rust toolchain
         run: |
@@ -106,12 +123,20 @@ jobs:
           else
             rustup toolchain install "$TOOLCHAIN" --profile minimal
           fi
+          echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
 
       - name: Cache Zig toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/forersi/zig
           key: manylinux-${{ matrix.arch }}-zig-${{ hashFiles('terminal/crates/ghostty-vt/build.rs', 'terminal/scripts/ensure_zig.py') }}
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: terminal
+          prefix-key: manylinux-${{ matrix.arch }}
+          cache-on-failure: true
 
       - name: Build, repair, and clean-room verify manylinux_2_28 wheel
         env:
@@ -127,7 +152,7 @@ jobs:
           uv run --isolated --no-project --python /opt/python/cp313-cp313/bin/python --with "$WHEEL" \
             python -P "$GITHUB_WORKSPACE/scripts/verify_e2e.py" --expect-version "$VERSION"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: dist-linux-${{ matrix.arch }}
           path: dist/*.whl
@@ -151,15 +176,15 @@ jobs:
             runner: windows-latest
             deployment_target: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.13"
           enable-cache: true
 
       - name: Cache Zig toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/Library/Caches/forersi/zig
@@ -178,6 +203,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: terminal
+          cache-on-failure: true
 
       - name: Build and clean-room verify native wheel
         shell: bash
@@ -193,7 +219,7 @@ jobs:
           uv run --isolated --no-project --python 3.13 --with "$WHEEL" \
             python -P "$GITHUB_WORKSPACE/scripts/verify_e2e.py" --expect-version "$VERSION"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: dist-${{ matrix.target }}
           path: dist/*.whl
@@ -201,7 +227,7 @@ jobs:
 
   publish:
     name: Publish release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs:
       - sdist
       - linux-wheels
@@ -213,13 +239,15 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: dist-*
           path: dist
           merge-multiple: true
 
-      - name: Verify inventory and generate SHA256SUMS
+      - name: Verify platform inventory and generate SHA256SUMS
+        env:
+          VERSION: ${{ needs.sdist.outputs.version }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -227,6 +255,15 @@ jobs:
           sdists=(dist/*.tar.gz)
           test "${#wheels[@]}" -eq 5
           test "${#sdists[@]}" -eq 1
+          test -f "dist/forersi-${VERSION}.tar.gz"
+          for plat in manylinux_2_28_x86_64 manylinux_2_28_aarch64 macosx_11_0_arm64 macosx_10_15_x86_64 win_amd64; do
+            matches=(dist/forersi-"${VERSION}"-py3-none-*"${plat}"*.whl)
+            if [ "${#matches[@]}" -ne 1 ]; then
+              echo "Missing or duplicate wheel for platform tag: $plat" >&2
+              ls -la dist >&2
+              exit 1
+            fi
+          done
           (cd dist && sha256sum ./*.whl ./*.tar.gz > SHA256SUMS)
 
       - uses: pypa/gh-action-pypi-publish@release/v1

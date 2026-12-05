@@ -68,8 +68,10 @@ def run_embedded_page() -> None:
 
     from pydantic import ValidationError
 
+    from forersi.__main__ import configure_utf8_stdio
     from forersi.ui.tui.work_progress.app import WorkProgressApp
 
+    configure_utf8_stdio()
     (session_name,) = sys.argv[1:]
     os.environ.pop("TEXTUAL_ALLOW_SIGNALS", None)
     session_dir = get_workflow_session_directory(session_name)
