@@ -17,6 +17,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, ClassVar
 
+from jinja2 import TemplateError
 from loguru import logger
 
 import forersi
@@ -55,7 +56,7 @@ from .agents import (
     MetaCheckerAgent,
     WorkflowEvolutionSubmission,
 )
-from .subflow import PROBE_EXPLORER_CAP, MetaEvolutionSubflow
+from .subflow import MetaEvolutionSubflow
 
 __all__ = [
     "META_WORKFLOW_CACHE",
@@ -171,7 +172,7 @@ class MetaWorkflowMixin(DefaultWorkflow):
     ) -> Sequence[Coroutine[Any, Any, object]]:
         """Prime probe caps or saved `v1..v3` overlays, then supervise `MetaEvolutionSubflow.run`."""
         self.meta_subflow = MetaEvolutionSubflow(self, workspace_id)
-        self.meta_subflow.prepare_for_launch(start_revision)
+        self.meta_subflow.prepare_for_launch()
         return (self.meta_subflow.run(start_revision),)
 
     def set_explorer_quota_cap(self, cap: int | None) -> None:
@@ -197,34 +198,12 @@ class MetaWorkflowMixin(DefaultWorkflow):
                     return True
         return False
 
-    def initial_probe_explorer_cap(self, revision: TaskRevision | None = None) -> int | None:
-        """Compute the initial Probe Wave 1 Explorer cap (`None` when `--reference` already probed)."""
-        if self.has_settled_reference_trajectories():
-            return None
-        active_rev = revision or self.task.current_task
-        if active_rev is None:
-            return PROBE_EXPLORER_CAP
-        explorer_allocs = active_rev.task_submission.agent_team.roles.get(
-            ExplorerAgent.role_name, ()
-        )
-        if not explorer_allocs:
-            return PROBE_EXPLORER_CAP
-        if any(alloc.quota == "unlimited" for alloc in explorer_allocs):
-            total_explorers = 8
-        else:
-            total_explorers = sum(
-                alloc.quota
-                for alloc in explorer_allocs
-                if isinstance(alloc.quota, int) and alloc.quota > 0
-            )
-        unit_count = max(
-            1,
-            len(active_rev.task_submission.constraints.resources.experiment_resources.units),
-        )
-        return min(
-            max(PROBE_EXPLORER_CAP, total_explorers // 2),
-            max(PROBE_EXPLORER_CAP, min(4, unit_count)),
-        )
+    def evolved_explorer_quota_cap(self) -> int | None:
+        """Return steady-state `explorer_quota_cap` declared on the mounted evolved workflow class."""
+        cap = getattr(self.evolved_workflow_cls, "explorer_quota_cap", None)
+        if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 1:
+            return cap
+        return None
 
     def invoke_evolved_hook(
         self,
@@ -415,19 +394,41 @@ class MetaWorkflowMixin(DefaultWorkflow):
             return (self.evolved_prompts_dir, *base_dirs)
         return base_dirs
 
-    def extra_prompt_context(self) -> dict[str, object]:
-        """Merge `evolved_prompt_context(session_directory)` from the active evolved workflow class."""
-        context = super().extra_prompt_context()
-        evolved_fn = getattr(self.evolved_workflow_cls, "evolved_prompt_context", None)
-        if callable(evolved_fn):
+    def render_role_prompt(
+        self,
+        template: str,
+        context: Mapping[str, object] | None = None,
+    ) -> str:
+        """Render `template` across evolved overlays, falling back to base templates on `TemplateError`."""
+        merged_context = {**self.extra_prompt_context(), **(context or {})}
+        dirs = self.active_prompts_dirs()
+        base_dirs = super().active_prompts_dirs()
+        if dirs != base_dirs:
             try:
-                extra = evolved_fn(self.session_directory)
-            except (ValueError, *EVOLVED_HOOK_RUNTIME_ERRORS) as error:
-                logger.warning("Evolved workflow hook evolved_prompt_context failed: {}", error)
-            else:
-                if isinstance(extra, Mapping):
-                    context.update(extra)
-        return context
+                return render_prompt_from_dirs(template, dirs, merged_context)
+            except TemplateError as error:
+                logger.warning(
+                    "Evolved workflow hook render_role_prompt failed: {}: {}",
+                    template,
+                    error,
+                )
+        return render_prompt_from_dirs(template, base_dirs, merged_context)
+
+    def extra_prompt_context(self) -> dict[str, object]:
+        """Merge evolved workflow variables onto inherited prompt context with fault isolation."""
+        base_context = super().extra_prompt_context()
+        delegate = self.evolved_hook_delegate
+        evolved_cls = self.evolved_workflow_cls
+        if evolved_cls is None or delegate is None:
+            return base_context
+        try:
+            extra = delegate.extra_prompt_context()
+        except (ValueError, *EVOLVED_HOOK_RUNTIME_ERRORS) as error:
+            logger.warning("Evolved workflow hook extra_prompt_context failed: {}", error)
+            return base_context
+        if isinstance(extra, Mapping):
+            return {**base_context, **extra, "pace_telemetry": base_context["pace_telemetry"]}
+        return base_context
 
     def render_meta_prompt(
         self,

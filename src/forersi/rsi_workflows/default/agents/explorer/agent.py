@@ -290,7 +290,9 @@ class ExplorerAgent(BaseAgent):
             item_dir = exploration_pool.item_directory(
                 exploration_item_id, exploration_item.name
             )
-            prior_retries = len(tuple(item_dir.glob("experiment_report.attempt-*.json")))
+            prior_retries = exploration_pool.archived_attempt_count(
+                exploration_item_id, name=exploration_item.name
+            )
             experiment_report_excerpt = (
                 read_bounded_markdown(item_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME, max_chars=6_000)
                 if step == "conclude_exploration" and exploration_item.experiment_result is not None

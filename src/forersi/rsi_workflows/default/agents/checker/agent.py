@@ -420,7 +420,9 @@ class CheckerAgent(BaseAgent):
         exploration_pool = self.workflow.exploration_pool
         exploration_item = exploration_pool.get(exploration_item_id)
         item_dir = exploration_pool.item_directory(exploration_item_id, exploration_item.name)
-        prior_retries = len(tuple(item_dir.glob("experiment_report.attempt-*.json")))
+        prior_retries = exploration_pool.archived_attempt_count(
+            exploration_item_id, name=exploration_item.name
+        )
         in_node_rounds = len(exploration_item.prior_stage_durations) + prior_retries
         name = tool.__name__
         record_path = exploration_pool.exploration_record_path(

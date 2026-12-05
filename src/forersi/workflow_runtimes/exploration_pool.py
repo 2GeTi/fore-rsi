@@ -809,6 +809,19 @@ class ExplorationPool:
             items = self.refresh_snapshot_cache(require_db=self.read_only)
             return len(items) == 0
 
+    def archived_attempt_count(
+        self,
+        exploration_id: str,
+        *,
+        name: str | None = None,
+    ) -> int:
+        """Return the number of archived failed `experiment_report.attempt-*.json` files for `exploration_id`."""
+        item_name = name if name is not None else self.get(exploration_id).name
+        item_dir = self.item_directory(exploration_id, item_name)
+        if not item_dir.is_dir():
+            return 0
+        return sum(1 for _ in item_dir.glob("experiment_report.attempt-*.json"))
+
     def prepare_experiment_retry(
         self,
         exploration_id: str,

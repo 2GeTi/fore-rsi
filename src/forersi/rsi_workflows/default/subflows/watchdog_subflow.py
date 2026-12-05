@@ -44,7 +44,6 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
     scheduler = workflow.agent_scheduler
     loop = asyncio.get_running_loop()
     last_review_at = loop.time()
-    endgame_reviewed_key: tuple[int, int] | None = None
     group = None
     while not workflow.task.submissions_closed and not workflow.task.should_stop:
         # Stage 1: Re-evaluate role eligibility at startup, after wakeups, and after each review.
@@ -126,22 +125,15 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
         # consecutive experiment failures). Do not reset `last_review_at` on intermediate task edits.
         interval = revision.task_submission.agent_team.watchdog_interval_seconds
         assert interval is not None  # Enforced by `submit_task` whenever Watchdog has nonzero quota.
-        min_cooldown = min(600.0, interval / 3.0)
-        next_review_at = last_review_at + interval
-        now = loop.time()
-        endgame_trigger = False
         time_budget = revision.task_submission.constraints.time_budget
-        current_endgame_key = (
-            (revision.revision_number, round(time_budget))
+        effective_interval = (
+            min(float(interval), max(300.0, time_budget / 3.0))
             if time_budget is not None
-            else None
+            else float(interval)
         )
-        if current_endgame_key is not None and endgame_reviewed_key != current_endgame_key:
-            delay_to_endgame, endgame_lead = endgame_review_delay_seconds(workflow, revision)
-            endgame_at = max(last_review_at + min_cooldown, now + delay_to_endgame)
-            if endgame_at + 60.0 < next_review_at:
-                next_review_at = endgame_at
-                endgame_trigger = True
+        min_cooldown = min(600.0, effective_interval / 3.0)
+        next_review_at = last_review_at + effective_interval
+        now = loop.time()
 
         early_wake_due = workflow.watchdog_wake.is_set() and now >= last_review_at + min_cooldown
         if now < next_review_at and not early_wake_due:
@@ -169,18 +161,11 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                 await asyncio.gather(*waiters, return_exceptions=True)
             continue
 
-        # Stage 4: Run one scheduled, endgame-convergence, or anomaly-triggered review turn.
+        # Stage 4: Run one scheduled or anomaly-triggered review turn.
         watchdog = group.member(WatchdogAgent)
-        wake_reasons = list(workflow.consume_watchdog_wake_reasons())
-        if endgame_trigger and current_endgame_key is not None:
-            endgame_reviewed_key = current_endgame_key
-            wake_reasons.append(
-                f"Endgame convergence window reached (~{round(endgame_lead)}s before time_budget): "
-                "prioritize synthesizing compatible mature frontier branches and halt speculative "
-                "new fan-out that cannot complete full validation before the deadline."
-            )
+        wake_reasons = workflow.consume_watchdog_wake_reasons()
         try:
-            ok = await watchdog.review_progress(revision, wake_reasons=tuple(wake_reasons))
+            ok = await watchdog.review_progress(revision, wake_reasons=wake_reasons)
         except AgentTransientTurnError as error:
             logger.warning("Watchdog review interrupted by transient error: {}", error)
             await group.discard_failed_members()
@@ -222,23 +207,6 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                 revision.revision_number,
             )
         last_review_at = loop.time()
-
-
-def endgame_review_delay_seconds(
-    workflow: "DefaultWorkflow",
-    revision: "TaskRevision",
-) -> tuple[float, float]:
-    """Return `(delay_seconds_from_now, endgame_lead_seconds)` for the endgame synthesis review window."""
-    time_budget = revision.task_submission.constraints.time_budget
-    assert time_budget is not None
-    median_eval = workflow.median_valid_eval_seconds() or 0
-    lead = min(
-        time_budget * 0.45,
-        max(min(1800.0, time_budget * 0.25), median_eval * 1.6),
-    )
-    target_elapsed = max(0.0, time_budget - lead)
-    delay = max(0.0, target_elapsed - workflow.task.elapsed_seconds)
-    return delay, lead
 
 
 def task_for_review(workflow: "DefaultWorkflow") -> "TaskRevision | None":

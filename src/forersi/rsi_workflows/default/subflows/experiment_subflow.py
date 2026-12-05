@@ -670,7 +670,7 @@ class ExperimentSubflow:
                             float(estimated_seconds) + MIN_OVERRUN_CHECK_SECONDS,
                         )
                         wake_at = min(wake_at, overrun_at)
-                    if run.pid is not None and not run.pid_exited:
+                    if (run.pid is not None and not run.pid_exited) or not run.report_ready_woken:
                         wake_at = min(wake_at, now + PID_POLL_INTERVAL_SECONDS)
 
                 if next_wakeup is None or wake_at < next_wakeup:
@@ -1345,6 +1345,7 @@ class ExperimentSubflow:
             self.consecutive_experiment_failures = 0
         elif report.measurements and report.resources_released:
             self.consecutive_experiment_failures += 1
+            node_failures = self.exploration_pool.archived_attempt_count(exploration_item_id) + 1
             if (
                 self.consecutive_experiment_failures >= 3
                 and self.consecutive_experiment_failures % 3 == 0
@@ -1352,6 +1353,11 @@ class ExperimentSubflow:
                 self.workflow.request_watchdog_review(
                     f"{self.consecutive_experiment_failures} consecutive experiments recorded only "
                     "failed measurements; audit shared environment, harness, or preflight gaps."
+                )
+            elif node_failures >= 3 and node_failures % 3 == 0:
+                self.workflow.request_watchdog_review(
+                    f"Item #{exploration_item_id} failed {node_failures} in-node experiment "
+                    "attempts; audit whether repeated preflight or harness bugs are burning compute."
                 )
 
         if not report.resources_released:

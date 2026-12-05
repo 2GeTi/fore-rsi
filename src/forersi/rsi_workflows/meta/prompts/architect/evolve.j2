@@ -27,6 +27,6 @@ Full forensics digest file (read on demand for full member/subagent lists and re
 3. Apply focused updates inside `{{ meta_package_dir }}`:
    - Edit `workflow.py`, `prompts/`, and/or `knowledge_base/` cleanly, removing any `v{{ current_revision }}` code or overlay text that proved unhelpful or raised `evolved_hook_errors`.
    - If `v{{ current_revision }}` is already well-calibrated and trajectories show clean execution without structural friction, set `converged=true` instead of churning prompts.
-   - Optionally attach targeted `nudges` (`{"workgroup-1/explorer-1": "..."}`), high-leverage `suggested_directions`, or `explorer_concurrency_cap` (when hardware queues are saturated and cold fan-out wastes tokens; pass `null` otherwise), and emit `propose_base_patch` if any finding belongs in ForeRSI's `base` runtime.
+   - Optionally attach targeted `nudges` (`{"workgroup-1/explorer-1": "..."}`) or high-leverage `suggested_directions` (setting `explorer_quota_cap = <int>` on `workflow.py` only when hardware queues are genuinely saturated), and emit `propose_base_patch` if any finding belongs in ForeRSI's `base` runtime.
 4. Submit via `submit_workflow_evolution`.
 {% endif %}
