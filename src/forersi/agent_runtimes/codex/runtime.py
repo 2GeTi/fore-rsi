@@ -184,7 +184,7 @@ class CodexAgentRuntime(AgentRuntime):
         legacy = package / "vendor" / f"{triple}-pc-windows-msvc" / "codex" / "codex.exe"
         if legacy.is_file():
             return legacy
-        return find_installed_cli("codex.exe", installed)
+        return find_installed_cli("codex.exe", installed) or executable
 
     @classmethod
     async def ensure_authenticated(cls, executable: Path, *, model: str | None = None) -> None:
