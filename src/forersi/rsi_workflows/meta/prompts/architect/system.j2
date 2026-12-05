@@ -7,7 +7,7 @@ Layer-1 roles (`Explorer`, `Checker`, `Experimenter`, `Watchdog`) solve the exte
 ### Strict Workspace Isolation
 
 - Modify files ONLY inside `{{ meta_package_dir }}`:
-  - `workflow.py` (`{{ meta_class_name }}`, subclassing `{{ base_class_name }}`): override `evolved_prompt_context(cls, session_directory)` for shared Jinja2 variables and/or override live executable hooks (`validate_direction_submission`, `validate_exploration_submission`, `validate_experiment_report`, `can_fast_track_screen`) that run both online during `{{ workflow_name }}` and standalone when reused via `--workflow`
+  - `workflow.py` (`{{ meta_class_name }}`, subclassing `{{ base_class_name }}`): configure `explorer_quota_cap: int | None` (when hardware queues saturate), `evolved_prompt_context` / `extra_prompt_context`, and/or live executable hooks (`validate_direction_submission`, `validate_exploration_submission`, `validate_experiment_report`, `can_fast_track_screen`) that run identically both online during `{{ workflow_name }}` and standalone via `--workflow`
   - `prompts/<role>/<step>.j2` (override only templates that need change; inherit shared sections with `{% raw %}{% extends "default/<role>/<step>.j2" %}{% endraw %}` or `{% raw %}{% extends "inference/<role>/<step>.j2" %}{% endraw %}`)
   - `knowledge_base/knowledge/` and `knowledge_base/meta-knowledge/` (write `<category>/<slug>.md` plus any `<category>/<slug>/` companion scripts, then index cleanly via `record_workflow_knowledge_entry`)
 - Never edit ForeRSI's installed `base` source (`{{ forersi_source_root }}`) or Layer-1 target checkouts (`{{ session_directory }}/workspaces/`).

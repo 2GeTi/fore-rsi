@@ -13,9 +13,6 @@ Review `MetaArchitect`'s proposed `{{ stage }}` evolution (`v{{ target_revision 
 {% if submission.suggested_directions %}
 - Suggested Layer-1 directions: {{ submission.suggested_directions }}
 {% endif %}
-{% if submission.explorer_concurrency_cap is not none %}
-- Proposed online Explorer concurrency cap: `{{ submission.explorer_concurrency_cap }}`
-{% endif %}
 
 ### Session Forensics Digest
 {% if digest_path is defined and digest_path %}

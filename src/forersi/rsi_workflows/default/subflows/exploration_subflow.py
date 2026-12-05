@@ -1012,17 +1012,6 @@ class ExplorationSubflow:
                 slot.finish_review_attempts = 0
                 if is_baseline:
                     self.baseline_attempts += 1
-                elif action == "retry_experiment":
-                    cur_item = pool.get(exploration_item_id)
-                    cur_dir = pool.item_directory(exploration_item_id, cur_item.name)
-                    prior_retries = len(tuple(cur_dir.glob("experiment_report.attempt-*.json")))
-                    if prior_retries in (2, 5):
-                        self.workflow.request_watchdog_review(
-                            f"Item #{exploration_item_id} ({cur_item.name}) entered in-node experiment "
-                            f"retry #{prior_retries + 2}; audit whether repeated harness/preflight bugs "
-                            "are burning compute and tokens without root-cause verification."
-                        )
-                        self.workflow.request_report_refresh()
                 if action == "advance_experiment":
                     pool.advance_experiment_stage(exploration_item_id)
                     await explorer.reset_conversation_if_bloated()
@@ -1245,8 +1234,7 @@ class ExplorationSubflow:
             or any(measurement.status == "valid" for measurement in item.measurements)
         ):
             return False
-        item_dir = pool.item_directory(exploration_item_id, item.name)
-        return not any(item_dir.glob("experiment_report.attempt-*.json"))
+        return pool.archived_attempt_count(exploration_item_id, name=item.name) == 0
 
     async def ensure_candidate_workspace_provisioned(self, exploration_item_id: str) -> None:
         """Populate an empty candidate `code_workspace_path` from its primary parent checkout."""

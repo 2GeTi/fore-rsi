@@ -35,5 +35,5 @@ Full forensics digest file: `{{ digest_path }}`
 2. Shape a clean, high-leverage `v1` inside `{{ meta_package_dir }}`:
    - Configure `workflow.py` (`evolved_prompt_context` and any deterministic `validate_*` / `can_fast_track_screen` hooks warranted by task constraints or `--reference` failure patterns), concise `.j2` prompt overlays under `prompts/`, or initial `knowledge_base/` entries (`index.md` + `<category>/<slug>.md`) so Layer 1 establishes clean baselines, fast screening stages, and accurate metric/cleanup discipline on the first try.
    - Keep `v1` lean—avoid speculative prose before observing live trajectories unless grounded directly in task invariants or `--reference` evidence.
-3. Call `submit_workflow_evolution` (including optional `suggested_directions` or `explorer_concurrency_cap` when warranted, and `propose_base_patch` only if a concrete `base` gap is already evident).
+3. Call `submit_workflow_evolution` (including optional `suggested_directions` when warranted, and `propose_base_patch` only if a concrete `base` gap is already evident).
 {% endif %}

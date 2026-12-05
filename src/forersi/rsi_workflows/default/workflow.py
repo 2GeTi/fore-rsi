@@ -11,7 +11,6 @@ and keeps `<session>/report.md` synchronized with live and terminal pool updates
 import asyncio
 import json
 import sqlite3
-import statistics
 from collections.abc import Coroutine, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -94,6 +93,7 @@ class DefaultWorkflow(BaseWorkflow):
     RUNBOOK_FILENAME: ClassVar[str] = "experiment_runbook.md"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
+    explorer_quota_cap: int | None = None
 
     exploration_roles = (ExplorerAgent, CheckerAgent)
     agent_roles: ClassVar[dict[str, type[BaseAgent]]] = {
@@ -144,13 +144,13 @@ class DefaultWorkflow(BaseWorkflow):
         self.report_lock = asyncio.Lock()
         self.report_dirty_seq = 0
         self.report_flushed_seq = 0
-        self.cached_compute_totals: tuple[int, int, int, int | None] = (-1, 0, 0, None)
+        self.cached_compute_totals: tuple[int, int, int] = (-1, 0, 0)
         self.report_outcome: str | None = None
         self.watchdog_wake = asyncio.Event()
         self.watchdog_wake_reasons: list[str] = []
         self.exploration_pool.on_update = self.request_report_refresh
         self.knowledge_base.on_update = self.request_report_refresh
-        self.explorer_quota_cap: int | None = None
+        self.explorer_quota_cap: int | None = type(self).explorer_quota_cap
         self.checker_pool: CheckerPool | None = None
         self.exploration: ExplorationSubflow
         self.experiments: ExperimentSubflow
@@ -914,7 +914,7 @@ class DefaultWorkflow(BaseWorkflow):
             or item.experiment_result is not None
             or item.estimated_seconds is not None
             or not item.code_workspace_path
-            or any(item_dir.glob("experiment_report.attempt-*.json"))
+            or pool.archived_attempt_count(item_id, name=item.name) > 0
         ):
             return False
 
@@ -967,41 +967,6 @@ class DefaultWorkflow(BaseWorkflow):
             "pace_telemetry": self.pace_telemetry(),
         }
 
-    def refresh_compute_totals(self) -> tuple[int, int, int | None]:
-        """Return `(wall_secs, unit_secs, median_valid_eval_secs)` cached by `report_dirty_seq`."""
-        if self.cached_compute_totals[0] != self.report_dirty_seq:
-            wall_secs = 0
-            unit_secs = 0
-            valid_eval_durations: list[int] = []
-            for item in self.exploration_pool.list():
-                secs = item.total_experiment_seconds()
-                if secs > 0:
-                    wall_secs += secs
-                    unit_secs += secs * max(1, item.required_units)
-                if (
-                    item.experiment_duration_seconds
-                    and item.experiment_duration_seconds > 0
-                    and any(m.status == "valid" for m in item.measurements)
-                ):
-                    valid_eval_durations.append(item.experiment_duration_seconds)
-            median_valid = (
-                round(statistics.median(valid_eval_durations))
-                if valid_eval_durations
-                else None
-            )
-            self.cached_compute_totals = (
-                self.report_dirty_seq,
-                wall_secs,
-                unit_secs,
-                median_valid,
-            )
-        _, wall_secs, unit_secs, median_valid = self.cached_compute_totals
-        return wall_secs, unit_secs, median_valid
-
-    def median_valid_eval_seconds(self) -> int | None:
-        """Return the median wall-clock seconds of measured `valid` evaluations in `ExplorationPool`."""
-        return self.refresh_compute_totals()[2]
-
     def pace_telemetry(self) -> dict[str, object] | None:
         """Return O(1) factual session runtime, experiment compute, token/USD spend, and cache rate.
 
@@ -1015,18 +980,25 @@ class DefaultWorkflow(BaseWorkflow):
         usage = self.cached_usage_summary
         tot = usage.total if usage is not None else None
         has_tokens = tot is not None and tot.total_tokens > 0
-        pool_wall, pool_unit, median_valid_eval = self.refresh_compute_totals()
+        if self.cached_compute_totals[0] != self.report_dirty_seq:
+            wall_secs = 0
+            unit_secs = 0
+            for item in self.exploration_pool.list():
+                secs = item.total_experiment_seconds()
+                if secs > 0:
+                    wall_secs += secs
+                    unit_secs += secs * max(1, item.required_units)
+            self.cached_compute_totals = (self.report_dirty_seq, wall_secs, unit_secs)
+        _, pool_wall, pool_unit = self.cached_compute_totals
         exp_wall = max(pool_wall, usage.experiment_seconds if usage is not None else 0)
         exp_unit = max(pool_unit, usage.experiment_unit_seconds if usage is not None else 0)
-        if elapsed < 1.0 and not has_tokens and exp_wall <= 0 and median_valid_eval is None:
+        if elapsed < 1.0 and not has_tokens and exp_wall <= 0:
             return None
 
         telemetry: dict[str, object] = {}
         if elapsed >= 1.0:
             telemetry["active_runtime"] = format_seconds(round(elapsed))
             telemetry["elapsed_seconds"] = round(elapsed)
-        if median_valid_eval is not None:
-            telemetry["median_valid_eval_seconds"] = median_valid_eval
         if has_tokens and tot is not None:
             telemetry["session_tokens"] = format_token_count(tot.total_tokens)
             telemetry["session_calls"] = tot.turns

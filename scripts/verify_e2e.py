@@ -3712,8 +3712,22 @@ async def run_meta_workflow_checks(
     else:
         raise AssertionError("Expected malformed hook signature to fail `validate_candidate_package`.")
 
+    unknown_tpl = pkg_dir / "prompts" / "explorer" / "implement.j2"
+    unknown_tpl.write_text("Dead overlay target\n", encoding="utf-8")
+    (pkg_dir / "workflow.py").write_text(orig_wf_py, encoding="utf-8")
+    try:
+        meta_wf.validate_candidate_package()
+    except ValueError as error:
+        if "Unknown prompt overlay 'prompts/explorer/implement.j2'" not in str(error):
+            raise AssertionError(f"Expected unknown prompt target error, got: {error}") from error
+    else:
+        raise AssertionError("Expected unknown prompt overlay target to fail `validate_candidate_package`.")
+    finally:
+        unknown_tpl.unlink(missing_ok=True)
+
     evolved_hooks_src = (
-        "\n    def has_preflight_marker(self, spec: str) -> bool:\n"
+        "\n    explorer_quota_cap = 3\n\n"
+        "    def has_preflight_marker(self, spec: str) -> bool:\n"
         "        return 'PREFLIGHT_OK' in spec\n\n"
         "    def validate_direction_submission(self, submission, record_markdown: str) -> None:\n"
         "        super().validate_direction_submission(submission, record_markdown)\n"
@@ -4280,7 +4294,12 @@ async def run_meta_workflow_checks(
     meta_inf.request_report_refresh()
     await asyncio.wait_for(probe_wait_task, timeout=2.0)
 
-    # Verify adaptive cluster probe sizing, `--reference` zero-throttle fast-start, and `pace_telemetry` budget horizon.
+    # Verify unified `workflow.py` `explorer_quota_cap`, `--reference` fast-start, report-ready wakeup, and digest headlines.
+    if standalone_wf.explorer_quota_cap != 3 or meta_wf.evolved_explorer_quota_cap() != 3:
+        raise AssertionError(
+            f"Expected declarative `explorer_quota_cap = 3` on `workflow.py` to apply online and standalone: "
+            f"standalone={standalone_wf.explorer_quota_cap}, online={meta_wf.evolved_explorer_quota_cap()}"
+        )
     scaled_rev = meta_inf.task.publish_task(
         TaskSubmission.model_validate(
             {
@@ -4310,18 +4329,13 @@ async def run_meta_workflow_checks(
             }
         )
     )
-    if meta_inf.initial_probe_explorer_cap(scaled_rev) != 4:
-        raise AssertionError(
-            f"Expected 8 Explorers on 4 GPUs to probe with cap=4, got {meta_inf.initial_probe_explorer_cap(scaled_rev)}"
-        )
-    from forersi.rsi_workflows.default.subflows.watchdog_subflow import (
-        endgame_review_delay_seconds,
+    from forersi.rsi_workflows.default.subflows.experiment_tracking import (
+        RunningExperiment,
     )
     from forersi.rsi_workflows.meta.subflow import summarize_digest_headlines
     from forersi.workflow_runtimes.base_workflow import ReferenceSession
 
     pace = meta_inf.pace_telemetry()
-    endgame_delay, endgame_lead = endgame_review_delay_seconds(meta_inf, scaled_rev)
     scaled_digest = build_trajectory_digest(
         meta_inf.session_directory,
         reference_sessions=(ReferenceSession("prior-meta", meta_sess),),
@@ -4331,9 +4345,7 @@ async def run_meta_workflow_checks(
         not isinstance(pace, dict)
         or "remaining_seconds" in pace
         or "time_budget_seconds" in pace
-        or pace.get("median_valid_eval_seconds") != 1140
-        or round(endgame_lead) != 1824
-        or round(endgame_delay) != 5376
+        or "median_valid_eval_seconds" in pace
         or not isinstance(scaled_digest.get("budget_status"), dict)
         or scaled_digest["budget_status"].get("time_budget_seconds") != 7200
         or not isinstance(headlines.get("explorations"), dict)
@@ -4343,9 +4355,35 @@ async def run_meta_workflow_checks(
         or len(headlines["reference_sessions"]) != 1
     ):
         raise AssertionError(
-            f"Unexpected non-countdown `pace_telemetry` / Watchdog endgame lead / digest headlines: "
-            f"pace={pace}, lead={endgame_lead}, delay={endgame_delay}, headlines={headlines}"
+            f"Unexpected non-countdown `pace_telemetry` or digest headlines: "
+            f"pace={pace}, headlines={headlines}"
         )
+
+    # Verify `RunningExperiment.refresh_pid` wakes immediately when `experiment_report.json` lands on disk.
+    ready_item_dir = scratch / "report-ready-item" / "artifacts"
+    ready_item_dir.mkdir(parents=True, exist_ok=True)
+    (ready_item_dir.parent / "experiment_report.json").write_text("{}", encoding="utf-8")
+    ready_run = RunningExperiment(started_at=10.0, next_check_at=910.0)
+    ready_run.refresh_pid(25.0, artifacts_dir=ready_item_dir)
+    if ready_run.wake_reason != "report_file_ready" or ready_run.next_check_at != 25.0:
+        raise AssertionError(f"Expected `report_file_ready` immediate wake, got: {ready_run}")
+
+    # Verify runtime `TemplateError` fault-isolated fallback on evolved `.j2` overlays.
+    snap_v3_tpl = meta_wf.meta_store.revision_snapshot_directory(3) / "prompts" / "explorer" / "system.j2"
+    orig_snap_tpl = snap_v3_tpl.read_text(encoding="utf-8")
+    try:
+        snap_v3_tpl.write_text("{{ undefined_runtime_overlay_var }}\n", encoding="utf-8")
+        fallback_rendered = meta_wf.render_role_prompt(
+            "explorer/system.j2",
+            {
+                "exploration_database": meta_wf.exploration_pool.database_path,
+                "shared_cache": meta_wf.shared_cache,
+            },
+        )
+        if not fallback_rendered.strip():
+            raise AssertionError("Expected base template fallback on evolved `.j2` runtime `UndefinedError`.")
+    finally:
+        snap_v3_tpl.write_text(orig_snap_tpl, encoding="utf-8")
 
     ref_meta_wf = forersi.MetaInferenceWorkflow(
         WorkflowConfig(
@@ -4359,15 +4397,29 @@ async def run_meta_workflow_checks(
     for coro in ref_meta_wf.extra_subflow_workers("", scaled_rev):
         coro.close()
     ref_manifest = ref_meta_wf.meta_store.read_manifest()
+    assert ref_meta_wf.meta_subflow is not None
     if (
         not ref_meta_wf.has_settled_reference_trajectories()
-        or ref_meta_wf.initial_probe_explorer_cap(scaled_rev) is not None
         or ref_meta_wf.explorer_quota_cap is not None
         or ref_manifest is None
         or ref_manifest.active_stage != "bootstrapping"
     ):
         raise AssertionError(
-            f"Expected settled `--reference` trajectories to trigger `bootstrapping` without Probe Wave 1 throttling: {ref_manifest}"
+            f"Expected settled `--reference` trajectories to trigger unthrottled `bootstrapping`: {ref_manifest}"
+        )
+    ref_v1 = ref_meta_wf.meta_store.commit_revision(
+        ref_manifest,
+        stage="bootstrap",
+        summary="Calibrated v1 from --reference trajectories.",
+        changed_files=["workflow.py"],
+        calibrated_trajectories=True,
+    )
+    if (
+        ref_v1.active_stage != "observing"
+        or ref_meta_wf.meta_subflow.resting_stage(ref_v1) != "observing"
+    ):
+        raise AssertionError(
+            f"Expected `--reference` `v1` bootstrap to transition directly to `observing`, got: {ref_v1}"
         )
 
     save_checkpoint(

@@ -252,14 +252,16 @@ def summarize_explorations(
     node_usage = by_node or {}
 
     attempts_by_id: dict[str, int] = {}
-    if pool_dir is not None and pool_dir.is_dir():
+    if (
+        session_directory is not None
+        and pool_dir is not None
+        and (pool_dir / EXPLORATION_DB_FILENAME).is_file()
+    ):
+        pool = ExplorationPool(session_directory, read_only=True)
         for item in items:
             eid = item.exploration_id
-            if not eid:
-                continue
-            matches = tuple(pool_dir.glob(f"{eid}-*/experiment_report.attempt-*.json"))
-            if matches:
-                attempts_by_id[eid] = len(matches)
+            if eid and (count := pool.archived_attempt_count(eid, name=item.name)) > 0:
+                attempts_by_id[eid] = count
 
     def node_telemetry_fields(item: ExplorationItem) -> dict[str, object]:
         eid = item.exploration_id or ""
