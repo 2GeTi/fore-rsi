@@ -104,11 +104,15 @@ def render_workflow_view(details: ProgressDetails) -> RenderableType:
         app.selected.revision if isinstance(app.selected, MetaWorkflowNode) else None
     )
     if not manifest.history:
-        boot_msg = (
-            app.tr("Bootstrapping initial workflow v1 alongside #0 warm-up…")
-            if app.show_live_progress
-            else app.tr("Paused")
-        )
+        resolved_stage = manifest.resolved_active_stage()
+        if not app.show_live_progress:
+            boot_msg = app.tr("Paused")
+        elif resolved_stage == "probing":
+            boot_msg = app.tr("Collecting Probe Wave 1 trajectories before evolving v1…")
+        elif resolved_stage in ("evolving_probe", "evolving_coevolve"):
+            boot_msg = app.tr("Evolving workflow…")
+        else:
+            boot_msg = app.tr("Bootstrapping initial workflow v1 alongside #0 warm-up…")
         parts.append(
             MaxWidthBlock(Text(f"  ◌ {boot_msg}", style="dim"), max_width=PROSE_MAX_WIDTH)
         )
@@ -293,6 +297,10 @@ def render_revision_card(
         badges.append(
             app.tr("{count} directions").format(count=record.suggested_directions_count)
         )
+    if record.explorer_concurrency_cap is not None:
+        badges.append(
+            app.tr("cap {cap}").format(cap=record.explorer_concurrency_cap)
+        )
     badges.append(record.recorded_at)
     row.append("   " + " · ".join(badges), style="dim")
 
@@ -352,4 +360,4 @@ def display_relative_path(path: Path) -> str:
     try:
         return resolved.relative_to(Path.cwd().resolve()).as_posix()
     except ValueError:
-        return str(resolved)
+        return resolved.as_posix()

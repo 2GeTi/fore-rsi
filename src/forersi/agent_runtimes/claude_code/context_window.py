@@ -41,7 +41,7 @@ def resolve_claude_launch_context(
                 +-- Yes --> set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` = `min(target, model_capacity)`
                 +-- No  --> rely on Claude Code's native model window
             --> set `--autocompact` = `min(target, capacity)` when `capacity` is known (`>= 100K`)
-                and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=80` unless already configured by the operator
+                and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=60` unless already configured by the operator
     """
     settings, effective_env, oauth_account = load_claude_context_settings(
         profile, working_directory

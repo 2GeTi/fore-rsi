@@ -421,6 +421,17 @@ class AgentRuntime(ABC):
         finally:
             manager.release_turn_permit(self)
 
+    async def prepare_for_conversation_reset(self) -> None:
+        """Stop any active headless runner or live PTY before rotating member session files."""
+        if self.headless_active:
+            try:
+                self.headless_active = False
+                await self.stop_agent_runtime(fast=True)
+            finally:
+                get_pane_activation_manager(self.terminal_session_name).release_turn_permit(self)
+        elif not self.dormant:
+            await self.suspend_to_dormant_pane()
+
     async def reset_conversation(self) -> bool:
         """Archive the active native conversation so the next turn starts from clean zero context."""
         return False

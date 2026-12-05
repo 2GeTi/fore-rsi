@@ -42,7 +42,7 @@ class AgentConfig:
     """Launch settings supplied when constructing a native agent runtime."""
 
     CONTEXT_WINDOW_TOKENS: ClassVar[int] = 1_000_000
-    AUTO_COMPACT_PERCENT: ClassVar[int] = 80
+    AUTO_COMPACT_PERCENT: ClassVar[int] = 60
     DEFAULT_MAX_SUBAGENTS: ClassVar[int] = 5
 
     harness: str = "pi"

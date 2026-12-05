@@ -25,7 +25,7 @@ uv run --no-sync python scripts/verify_e2e.py
 
 脚本在导入 `forersi` 前自动重入短路径临时沙盒（隔离 `HOME`、`XDG_*`、`APPDATA`、`LOCALAPPDATA`），不触碰宿主机已有会话与索引，随后一次跑完四步完整闭环：
 
-1. CLI 与包元数据校验：核对 `forersi --version`、冲突参数退出状态码（`2`）、`DefaultWorkflow` 加载，以及全部 `AGENT_ENTRY_POINTS` 运行时适配类导入。
+1. CLI 与包元数据校验：核对 `forersi --version`（含 `fore-rsi` 与 `frsi` 命令别名）、管道重定向下的 `--help` UTF-8 输出、冲突参数退出状态码（`2`）、`DefaultWorkflow` 加载，以及全部 `AGENT_ENTRY_POINTS` 运行时适配类导入。
 2. 终端工作区启动：通过 `TuiRunner` 拉起后台 `forersi-terminal` 服务，写入 `sessions.sqlite3` 绑定并挂载 `Work progress` 窗格。
 3. 工作流引擎、MCP 桥接、存储回滚与报告渲染：通过 `WorkflowRunner` 运行确定性的 `BaseWorkflow`，在 `ToolMcpHost` 发布 `@register_agent_tool` 工具并经随包分发的 `libexec/forersi/tool_stdio.py` 子进程发起真实 MCP 调用——验证缺失证据文件返回错误且不污染 `ExplorationPool`，随后提交有效 `ExperimentReport` 指标与 `WatchdogReports` 报告，调用 `write_task_report` 生成 `report.md` 与 PNG 趋势图，并以无头模式挂载 `WorkProgressApp` 校验谱系图渲染。
 4. 会话停止与清理：依次执行 `forersi list`、`forersi stop` 与 `forersi delete`，确认后台终端进程、会话产物目录、共享缓存仓库中的失效 git worktree 登记以及 `sessions.sqlite3` 记录全部清理干净，同时保留 `--cache-dir` 中的可复用缓存。
@@ -37,29 +37,29 @@ uv run --no-sync python scripts/verify_e2e.py
 ```text
 pull_request / push (develop, main)
   |
-  --> pre-commit（YAML/JSON/TOML、actionlint、Python 语法、ruff；涉及 terminal/ 时含 rustfmt/clippy）
-  --> [纯文档/任务文件 PR 自动跳过]
+  --> pre-commit（YAML/JSON/TOML、actionlint、Python 语法、ruff；涉及 terminal/ 或 docs/assets/ 时含 Linux 与 Windows 目标 rustfmt/clippy）
+  --> [仅修改 Markdown 文档或 tasks/*.md 时自动跳过]
         uv build --wheel
           --> 仓库外净室执行 `uv run --isolated --no-project --with dist/*.whl python -P scripts/verify_e2e.py`
 ```
 
-同一 PR 的旧任务在新提交推送时自动取消；Zig 工具链与 Cargo 编译产物跨次缓存并在单机内直接复用于打包步骤，避免拆碎为多个重复拉取环境的子任务。
+同一 PR 或同一分支上的旧流水线在新提交到达时自动取消（`cancel-in-progress: true`）；Zig 工具链与 Cargo 编译产物跨次缓存并在单台 Linux 执行机内直接复用于打包步骤，避免拆碎为多个重复拉取环境的子任务。
 
 ## 持续交付（`release.yaml`）
 
 [setup.py](../setup.py) 通过 `Binding.Exec` 将 `forersi-terminal` 编译为独立可执行文件，输出与 Python 小版本 ABI 解耦的平台包（`py3-none-<platform>`）。因此 CD 只需构建 5 个原生平台 wheel 与 1 个源码包（`sdist`），无需按 Python 版本做笛卡尔积编译。
 
-[.github/workflows/release.yaml](../.github/workflows/release.yaml) 在推送 `v*` 标签（或手动触发 `workflow_dispatch` 演练）时运行：
+[.github/workflows/release.yaml](../.github/workflows/release.yaml) 同时支持 `workflow_dispatch` 多平台发布前演练与 `v*` 标签正式发布：
 
 ```text
-推送 `vX.Y.Z` 标签（或 `workflow_dispatch`）
+在 `main` 上推送 `vX.Y.Z` 标签（或手动触发 `workflow_dispatch` 演练）
   |
-  +-- sdist          --> 校验 `vX.Y.Z` == `pyproject.toml` --> `uv build --sdist` --> 净室源码编译并运行 `verify_e2e.py`
+  +-- sdist          --> 校验 `vX.Y.Z` == `pyproject.toml` 且提交已合入 `main` --> `uv build --sdist` --> 净室源码编译并运行 `verify_e2e.py`
   +-- linux-wheels   --> `manylinux_2_28`（`x86_64`、`aarch64`）+ `auditwheel repair` --> 净室运行 `verify_e2e.py`
   +-- native-wheels  --> `macos-15` (arm64)、`macos-15-intel` (x86_64)、`windows-latest` (x86_64) --> 净室运行 `verify_e2e.py`
   |
-  --> publish（仅 `refs/tags/v*` 触发，`cancel-in-progress: false`）
-        核验 5 个 wheel + 1 个 sdist --> 生成 `SHA256SUMS` --> PyPI OIDC 可信发布 + GitHub Release 挂载
+  --> publish（仅限推送 `refs/tags/v*` 触发，`cancel-in-progress: false`，环境 `pypi`）
+        核验全部 5 个平台 wheel + 1 个 sdist --> 生成 `SHA256SUMS` --> PyPI OIDC 免密钥可信发布 + GitHub Release 挂载
 ```
 
 | 目标平台 | 构建产物 | 适用环境 |
@@ -70,3 +70,17 @@ pull_request / push (develop, main)
 | macOS Intel | `py3-none-macosx_10_15_x86_64.whl` | Intel macOS 工作站 |
 | Windows x86_64 | `py3-none-win_amd64.whl` | Windows 10/11 x64 工作站（静态链接 CRT 的 `forersi-terminal.exe`） |
 | 源码归档包 | `forersi-<version>.tar.gz` | 配合 `uv` / `pip` 与 Rustup 的源码回退构建 |
+
+## 版本发布流程
+
+1. 在面向 `develop` 的分支中更新 `pyproject.toml` 中的 `version`（及对应的 `uv.lock`），合入 `develop` 后可按需通过 `workflow_dispatch` 触发 `Release` 演练全部 6 个目标产物的构建与净室验证。
+2. 发起并合并从 `develop` 到 `main` 的 Pull Request。
+3. 基于已合入 `main` 的提交打标并推送：
+
+```bash
+git fetch origin main
+git tag -a vX.Y.Z origin/main -m "Release forersi vX.Y.Z"
+git push origin vX.Y.Z
+```
+
+`release.yaml` 会自动核验标签与 `pyproject.toml` 版本一致且指向 `main` 分支历史中的提交，完成全平台净室构建与端到端验证后，通过 OIDC 可信发布自动推送至 PyPI 并创建 GitHub Release。

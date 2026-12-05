@@ -34,6 +34,7 @@ from jinja2 import (
     PrefixLoader,
     TemplateError,
 )
+from jinja2.meta import find_referenced_templates
 from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.utils.paths import write_private_text
@@ -101,6 +102,7 @@ class MetaRevisionRecord(BaseModel):
     changed_files: list[SingleLineText] = Field(default_factory=list)
     nudges_count: int = Field(default=0, ge=0)
     suggested_directions_count: int = Field(default=0, ge=0)
+    explorer_concurrency_cap: int | None = Field(default=None, ge=1)
     pool_item_count: int = Field(default=0, ge=0)
     recorded_at: SingleLineText
 
@@ -141,6 +143,8 @@ class MetaWorkflowManifest(BaseModel):
             return "converged"
         if self.revision == 0:
             return "bootstrapping"
+        if self.history and self.history[-1].stage != "bootstrap":
+            return "observing"
         if self.revision == 1:
             return "probing"
         return "observing"
@@ -222,6 +226,40 @@ class MetaWorkflowStore:
     def revision_snapshot_directory(self, revision: int) -> Path:
         """Return `<session>/meta_workflow/revisions/v<revision>`."""
         return self.revisions_dir / f"v{revision}"
+
+    def active_package_directory(self, manifest: MetaWorkflowManifest | None = None) -> Path:
+        """Return the immutable committed `revisions/vK/` snapshot when available, else `<slug>/`."""
+        active = manifest or self.read_manifest()
+        if active is not None and active.revision >= 1:
+            snap = self.revision_snapshot_directory(active.revision)
+            if snap.is_dir():
+                return snap
+        return self.package_directory(active)
+
+    def restore_working_package(self, manifest: MetaWorkflowManifest | None = None) -> None:
+        """Reset `<slug>/` to the latest committed `revisions/vK/` snapshot (or clean `v0` scaffold).
+
+        Called by `MetaEvolutionSubflow.run_round` whenever an evolution attempt is rejected,
+        cancelled, or interrupted so unapproved edits never linger in `<slug>/`.
+        """
+        active = manifest or self.read_manifest()
+        if active is None:
+            return
+        pkg = self.package_directory(active)
+        if active.revision >= 1:
+            snap = self.revision_snapshot_directory(active.revision)
+            if snap.is_dir():
+                if pkg.exists():
+                    shutil.rmtree(pkg)
+                shutil.copytree(
+                    snap,
+                    pkg,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+                )
+                return
+        if pkg.exists():
+            shutil.rmtree(pkg)
+        self.ensure_package_files(active)
 
     def workflow_file_spec(self, manifest: MetaWorkflowManifest | None = None) -> str:
         """Return the canonical `--workflow <abs_path>/workflow.py:<ClassName>` spec."""
@@ -352,6 +390,7 @@ class MetaWorkflowStore:
         required_base_cls: type[BaseWorkflow] = BaseWorkflow,
         forersi_source_root: Path | None = None,
         baseline_source_stats: SourceStatMap | None = None,
+        package_dir: Path | None = None,
     ) -> type[Any]:
         """Validate containment, base-code immutability, Python class, Jinja2 templates, and knowledge tree."""
         if (
@@ -365,7 +404,7 @@ class MetaWorkflowStore:
                 f"{self.directory} and submit base improvements via `propose_base_patch` instead."
             )
 
-        pkg = self.package_directory(manifest)
+        pkg = package_dir if package_dir is not None else self.package_directory(manifest)
         if not pkg.is_dir():
             raise ValueError(f"Evolved workflow package directory is missing: {pkg}")
         verify_directory_containment(self.directory)
@@ -378,6 +417,7 @@ class MetaWorkflowStore:
             raise TypeError(
                 f"{manifest.class_name} in {wf_file} must subclass `{required_base_cls.__name__}`."
             )
+        validate_evolved_hook_signatures(loaded_cls, required_base_cls, self.session_directory)
 
         prompts_dir = pkg / "prompts"
         if prompts_dir.is_dir():
@@ -398,7 +438,9 @@ class MetaWorkflowStore:
         converged: bool = False,
         nudges_count: int = 0,
         suggested_directions_count: int = 0,
+        explorer_concurrency_cap: int | None = None,
         pool_item_count: int = 0,
+        calibrated_trajectories: bool = False,
     ) -> MetaWorkflowManifest:
         """Record an accepted revision (`v1..v3`), snapshot `revisions/vK/`, and update docs."""
         if manifest.revision >= manifest.max_revisions:
@@ -415,6 +457,7 @@ class MetaWorkflowStore:
             changed_files=clean_files,
             nudges_count=nudges_count,
             suggested_directions_count=suggested_directions_count,
+            explorer_concurrency_cap=explorer_concurrency_cap,
             pool_item_count=max(0, pool_item_count),
             recorded_at=timestamp,
         )
@@ -423,7 +466,11 @@ class MetaWorkflowStore:
         manifest.active_stage = (
             "converged"
             if manifest.converged
-            else ("probing" if next_rev == 1 else "observing")
+            else (
+                "probing"
+                if stage == "bootstrap" and not calibrated_trajectories
+                else "observing"
+            )
         )
         manifest.history.append(record)
         self.write_readme(manifest)
@@ -432,7 +479,12 @@ class MetaWorkflowStore:
         self.append_changelog(record)
         return manifest
 
-    def mark_converged(self, manifest: MetaWorkflowManifest, *, note: str) -> MetaWorkflowManifest:
+    def mark_converged(
+        self,
+        manifest: MetaWorkflowManifest,
+        *,
+        note: str,
+    ) -> MetaWorkflowManifest:
         """Mark `manifest.converged = True` without incrementing `revision` when already optimal."""
         manifest.converged = True
         manifest.active_stage = "converged"
@@ -607,7 +659,12 @@ def resolve_workflow_path_spec(raw_spec: str) -> str | None:
             manifest = MetaWorkflowManifest.model_validate(
                 json.loads(manifest_file.read_text(encoding="utf-8"))
             )
-            wf_file = (resolved_dir / manifest.workflow_slug / "workflow.py").resolve()
+            snap_wf = resolved_dir / REVISIONS_DIR_NAME / f"v{manifest.revision}" / "workflow.py"
+            wf_file = (
+                snap_wf.resolve()
+                if manifest.revision >= 1 and snap_wf.is_file()
+                else (resolved_dir / manifest.workflow_slug / "workflow.py").resolve()
+            )
             if not wf_file.is_file():
                 raise ValueError(f"Missing workflow module in {candidate}: {wf_file}")
             return f"{wf_file}:{manifest.class_name}"
@@ -809,8 +866,9 @@ def compile_prompt_overlays(
     *,
     fallback_prompts_dirs: Sequence[Path],
 ) -> None:
-    """Parse and compile every `.j2` template in `prompts_dir` with `ChoiceLoader` + `PrefixLoader`."""
-    paths = [prompts_dir.resolve(), *(Path(p).resolve() for p in fallback_prompts_dirs)]
+    """Parse, compile, and verify target paths of every `.j2` template in `prompts_dir`."""
+    fallback_paths = [Path(p).resolve() for p in fallback_prompts_dirs]
+    paths = [prompts_dir.resolve(), *fallback_paths]
     prefixed = {path.parent.name: FileSystemLoader(path) for path in paths if path.parent.name}
     env = Environment(
         loader=ChoiceLoader([FileSystemLoader(paths), PrefixLoader(prefixed)]),
@@ -819,14 +877,39 @@ def compile_prompt_overlays(
         lstrip_blocks=True,
         keep_trailing_newline=True,
     )
-    for template_file in sorted(prompts_dir.rglob("*.j2")):
+    known_role_templates = {
+        tpl.relative_to(fb).as_posix()
+        for fb in fallback_paths
+        if fb.is_dir()
+        for tpl in fb.rglob("*.j2")
+    }
+    overlay_files = sorted(prompts_dir.rglob("*.j2"))
+    referenced_by_overlays: set[str] = set()
+    parsed_rels: list[str] = []
+    for template_file in overlay_files:
         rel = template_file.relative_to(prompts_dir).as_posix()
         source = template_file.read_text(encoding="utf-8")
         try:
-            env.parse(source)
+            ast = env.parse(source)
             env.get_template(rel)
         except TemplateError as error:
             raise ValueError(f"Jinja2 template error in prompts/{rel}: {error}") from error
+        parsed_rels.append(rel)
+        for ref in find_referenced_templates(ast):
+            if isinstance(ref, str) and ref:
+                referenced_by_overlays.add(ref)
+                if "/" in ref:
+                    _, _, tail = ref.partition("/")
+                    referenced_by_overlays.add(tail)
+
+    if known_role_templates:
+        for rel in parsed_rels:
+            if rel not in known_role_templates and rel not in referenced_by_overlays:
+                valid_list = ", ".join(sorted(known_role_templates))
+                raise ValueError(
+                    f"Unknown prompt overlay 'prompts/{rel}' does not match any active role "
+                    f"template ({valid_list}) and is not included/extended by another overlay."
+                )
 
 
 def validate_patch_targets(target_files: Sequence[str]) -> list[str]:
@@ -845,6 +928,58 @@ def validate_patch_targets(target_files: Sequence[str]) -> list[str]:
     return cleaned
 
 
+def validate_evolved_hook_signatures(
+    loaded_cls: type[Any],
+    base_cls: type[BaseWorkflow],
+    session_directory: Path,
+) -> None:
+    """Verify that any live workflow hook overridden on `loaded_cls` matches the runtime calling convention."""
+    cap = getattr(loaded_cls, "explorer_quota_cap", None)
+    if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 1):
+        raise ValueError(
+            f"`{loaded_cls.__name__}.explorer_quota_cap` must be `None` or a positive integer, got {cap!r}."
+        )
+    prompt_ctx = getattr(loaded_cls, "evolved_prompt_context", None)
+    if prompt_ctx is not None:
+        if not callable(prompt_ctx):
+            raise TypeError(f"`{loaded_cls.__name__}.evolved_prompt_context` must be callable.")
+        try:
+            inspect.signature(prompt_ctx).bind(session_directory)
+        except TypeError as error:
+            raise ValueError(
+                f"`{loaded_cls.__name__}.evolved_prompt_context` must accept `(session_directory: Path)` "
+                f"(use `@classmethod def evolved_prompt_context(cls, session_directory: Path)`): {error}"
+            ) from error
+
+    hook_specs: tuple[tuple[str, tuple[object, ...], dict[str, object]], ...] = (
+        ("validate_direction_submission", (None, None, ""), {}),
+        (
+            "validate_exploration_submission",
+            (None, None),
+            {"record_markdown": "", "experiment_spec": None, "evaluation_mode": None},
+        ),
+        ("validate_experiment_report", (None, None, None), {}),
+        (
+            "can_fast_track_screen",
+            (None, None),
+            {"evaluation_mode": None, "had_checker_feedback": False},
+        ),
+    )
+    for hook_name, pos_args, kw_args in hook_specs:
+        candidate_fn = getattr(loaded_cls, hook_name, None)
+        base_fn = getattr(base_cls, hook_name, None)
+        if candidate_fn is None or candidate_fn is base_fn:
+            continue
+        if not callable(candidate_fn):
+            raise TypeError(f"`{loaded_cls.__name__}.{hook_name}` must be a method.")
+        try:
+            inspect.signature(candidate_fn).bind(*pos_args, **kw_args)
+        except TypeError as error:
+            raise ValueError(
+                f"Invalid signature on `{loaded_cls.__name__}.{hook_name}`: {error}"
+            ) from error
+
+
 def render_initial_workflow_source(manifest: MetaWorkflowManifest) -> str:
     """Render the initial runnable `workflow.py` subclassing `DefaultWorkflow` or `InferenceWorkflow`."""
     return (
@@ -857,7 +992,15 @@ def render_initial_workflow_source(manifest: MetaWorkflowManifest) -> str:
         'PROMPTS_DIR = (PACKAGE_DIR / "prompts").resolve()\n'
         'KNOWLEDGE_BASE_DIR = (PACKAGE_DIR / "knowledge_base").resolve()\n\n\n'
         f"class {manifest.class_name}({manifest.base_class_name}):\n"
-        f'    """Task-adapted workflow overlay evolved from `{manifest.base_workflow_name}`."""\n\n'
+        f'    """Task-adapted workflow overlay evolved from `{manifest.base_workflow_name}`.\n\n'
+        "    Overridable attributes and live hooks (shared identically across `meta_*` and standalone runs):\n"
+        "      - `explorer_quota_cap: int | None = None` (optional steady-state Explorer concurrency cap)\n"
+        "      - `evolved_prompt_context(cls, session_directory)` / `extra_prompt_context(self)` -> `dict[str, object]`\n"
+        "      - `validate_direction_submission(self, submission, record_markdown)` -> raise `ValueError`\n"
+        "      - `validate_exploration_submission(self, item, *, record_markdown, experiment_spec, evaluation_mode)`\n"
+        "      - `validate_experiment_report(self, item, report)` -> raise `ValueError`\n"
+        "      - `can_fast_track_screen(self, item, *, evaluation_mode=None, had_checker_feedback=False)` -> `bool`\n"
+        '    """\n\n'
         f'    workflow_name = "{manifest.workflow_slug}"\n'
         f"    prompts_dirs = (PROMPTS_DIR, *{manifest.base_class_name}.prompts_dirs)\n"
         f"    knowledge_base_dirs = (KNOWLEDGE_BASE_DIR, *{manifest.base_class_name}.knowledge_base_dirs)\n\n"

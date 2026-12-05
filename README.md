@@ -19,7 +19,7 @@ ForeRSI organizes multiple agents into role-specialized Agent Teams for complex 
 
 ### Install
 
-Install `forersi` with [uv](https://docs.astral.sh/uv/), which prepares an isolated Python 3.13 environment and places `forersi` (along with the `frsi` shorthand alias) on your `PATH`:
+Install `forersi` with [uv](https://docs.astral.sh/uv/), which prepares an isolated Python 3.13 environment and places `forersi` (along with the `fore-rsi` and `frsi` command aliases) on your `PATH`:
 
 ```bash
 uv tool install --python 3.13 forersi

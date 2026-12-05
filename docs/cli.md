@@ -16,7 +16,7 @@ forersi -h | --help
 forersi --version
 ```
 
-Option names accept hyphens (`--max-attempts`) or underscores (`--max_attempts`). Values can be passed as `--option VALUE` or `--option=VALUE`. Every `forersi` command can also be invoked through the `frsi` shorthand alias.
+Option names accept hyphens (`--max-attempts`) or underscores (`--max_attempts`). Values can be passed as `--option VALUE` or `--option=VALUE`. Every `forersi` command can also be invoked through the `fore-rsi` or `frsi` aliases.
 
 ## Commands
 

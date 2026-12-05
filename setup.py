@@ -18,27 +18,6 @@ REPO_URL = "https://github.com/shiweijiezero/fore-rsi"
 RAW_REPO_URL = "https://raw.githubusercontent.com/shiweijiezero/fore-rsi"
 
 
-def build_pypi_readme(readme_path: Path, version: str) -> str:
-    """Resolve relative repository asset and document links in `README.md` for PyPI rendering."""
-    ref = f"v{version}"
-    text = readme_path.read_text(encoding="utf-8")
-    text = re.sub(
-        r'(\b(?:src|srcset)=")(?!https?://|/|#)([^"]+)',
-        rf"\1{RAW_REPO_URL}/{ref}/\2",
-        text,
-    )
-    text = re.sub(
-        r'(\bhref=")(?!https?://|mailto:|#)([^"]+)',
-        rf"\1{REPO_URL}/blob/{ref}/\2",
-        text,
-    )
-    return re.sub(
-        r"(\[[^\]]+\]\()(?!https?://|mailto:|#)([^)\s]+)(\))",
-        rf"\1{REPO_URL}/blob/{ref}/\2\3",
-        text,
-    )
-
-
 class DataDistribution(Distribution):
     """Expose installed data to setuptools' editable-wheel command."""
 
@@ -69,6 +48,27 @@ class PlatformWheel(bdist_wheel):
         """Return the platform-specific, Python-ABI-independent wheel tag."""
         _, _, platform = super().get_tag()
         return "py3", "none", platform
+
+
+def build_pypi_readme(readme_path: Path, version: str) -> str:
+    """Resolve relative repository asset and document links in `README.md` for PyPI rendering."""
+    ref = f"v{version}"
+    text = readme_path.read_text(encoding="utf-8")
+    text = re.sub(
+        r'(\b(?:src|srcset)=")(?!https?://|/|#)([^"]+)',
+        rf"\1{RAW_REPO_URL}/{ref}/\2",
+        text,
+    )
+    text = re.sub(
+        r'(\bhref=")(?!https?://|mailto:|#)([^"]+)',
+        rf"\1{REPO_URL}/blob/{ref}/\2",
+        text,
+    )
+    return re.sub(
+        r"(\[[^\]]+\]\()(?!https?://|mailto:|#)([^)\s]+)(\))",
+        rf"\1{REPO_URL}/blob/{ref}/\2\3",
+        text,
+    )
 
 
 root = Path(__file__).parent

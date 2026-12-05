@@ -56,6 +56,13 @@ Trace the complete execution and cleanup path across owning modules before editi
   raising `ToolError`). Catch only errors the caller can handle; do not mask broken invariants with silent defaults.
 - Use `from loguru import logger` configured via `logging.py` for Python diagnostics. Keep normal command outputs on
   stdout and usage errors on stderr.
+- Keep cross-platform stdio, process, and packaging boundaries explicit: configure Python entry points and subprocess
+  text pipes as UTF-8 (`configure_utf8_stdio()`, `encoding="utf-8"`) so piped CLI output and embedded TUI panes never
+  fall back to legacy Windows codepages (`cp1252`/`cp936`) when `PYTHONUTF8` is unset; keep Windows hook/status-line
+  commands quote-free, background control subprocesses windowless (`CREATE_NO_WINDOW`), and headless CLI trees bound to
+  a Job Object; and keep `MANIFEST.in`, `[tool.setuptools.package-data]`, `setup.py` `data_files`, and CI path filters
+  synchronized whenever adding templates, companion scripts, or compile-time Rust assets (`include_bytes!`, such as
+  `docs/assets/*.png`).
 - Keep only genuine top-level entry points and shared configuration (`main.py`, `__main__.py`, `config.py`,
   `logging.py`, `__init__.py`) at `src/forersi/`; group subsystem modules into cohesive subpackages (`cli/`,
   `sessions/`, `workflow_runtimes/`, `rsi_workflows/`, `agent_runtimes/`, `reporting/`, `ui/tui/`).
@@ -113,7 +120,11 @@ Verify one unified end-to-end session lifecycle (`forersi` CLI, `forersi-termina
 `ExplorationPool`, `report.md`, `Work progress`, and teardown) rather than splitting into multiple synthetic sessions or
 preflight file/symbol-existence checks. Keep routine CI on a single Linux job reusing warm caches (reserving multi-OS
 matrices for release CD), never invoke paid external LLM APIs in automated tests or CI, never add micro-unit tests or
-mocks, and do not add permanent CI jobs, matrices, or blocking merge checks without maintainer review.
+mocks, and do not add permanent CI jobs, matrices, or blocking merge checks without maintainer review. Before modifying
+CI/CD, packaging, or cross-platform runtime paths—or cutting a release—check recent failed Actions runs
+(`gh run list --status failure`) and prior Windows/macOS bugfix PRs so solved platform traps are not reintroduced, and
+dry-run multi-platform builds via `release.yaml` (`workflow_dispatch`) before pushing an immutable `vX.Y.Z` tag on
+`main`.
 
 Before reporting completion or committing, perform two full review passes over the final diff:
 

@@ -627,11 +627,12 @@ use windows_sys::{
             },
             Ole::{CF_DIB, CF_DIBV5, CF_LOCALE, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT},
             Threading::{
-                GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, IsWow64Process2,
-                OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread,
-                TerminateProcess, CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS,
-                PROCESS_BASIC_INFORMATION, PROCESS_QUERY_INFORMATION,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, THREAD_SUSPEND_RESUME,
+                CreateProcessW, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes,
+                IsWow64Process2, OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread,
+                TerminateProcess, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+                DETACHED_PROCESS, PROCESS_BASIC_INFORMATION, PROCESS_INFORMATION,
+                PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+                STARTUPINFOW, THREAD_SUSPEND_RESUME,
             },
         },
         UI::{
@@ -1502,8 +1503,82 @@ pub fn launch_server_daemon_command(command: &mut std::process::Command) -> std:
     if current_job_kills_processes_on_close()? {
         launch_server_daemon_with_wmi(command)
     } else {
-        command.spawn().map(|child| child.id())
+        launch_server_daemon_without_inherited_handles(command)
     }
+}
+
+/// Spawn the detached server daemon with `bInheritHandles = FALSE` (`0`).
+///
+/// Rust's `std::process::Command::spawn()` sets `bInheritHandles = TRUE` whenever
+/// stdio is redirected to `Stdio::null()`, causing the long-lived daemon to inherit
+/// any open `HANDLE_FLAG_INHERIT` pipe/socket handles from a short-lived CLI caller
+/// (such as `server start` under `capture_output=True` or an OpenSSH session) and
+/// block caller pipe EOF until the daemon exits.
+fn launch_server_daemon_without_inherited_handles(
+    command: &std::process::Command,
+) -> std::io::Result<u32> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let current_directory = command
+        .get_current_dir()
+        .map(std::path::Path::to_path_buf)
+        .map(Ok)
+        .unwrap_or_else(std::env::current_dir)?;
+    let application_wide: Vec<u16> = command
+        .get_program()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut command_line_wide: Vec<u16> = windows_command_line(command)?
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let current_dir_wide: Vec<u16> = current_directory
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let env_entries = effective_command_environment(command)?;
+    let mut environment_block: Vec<u16> = Vec::new();
+    for entry in &env_entries {
+        environment_block.extend(entry.encode_utf16());
+        environment_block.push(0);
+    }
+    if environment_block.is_empty() {
+        environment_block.push(0);
+    }
+    environment_block.push(0);
+
+    let startup_info = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut process_info = PROCESS_INFORMATION::default();
+    // SAFETY: All UTF-16 buffers are NUL-terminated and outlive `CreateProcessW`;
+    // `bInheritHandles` is `0` (`FALSE`) so parent stdio/socket handles never leak.
+    let spawned = unsafe {
+        CreateProcessW(
+            application_wide.as_ptr(),
+            command_line_wide.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
+            environment_block.as_ptr().cast(),
+            current_dir_wide.as_ptr(),
+            &startup_info,
+            &mut process_info,
+        )
+    };
+    if spawned == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    unsafe {
+        CloseHandle(process_info.hThread);
+        CloseHandle(process_info.hProcess);
+    }
+    Ok(process_info.dwProcessId)
 }
 
 fn launch_server_daemon_with_wmi(command: &std::process::Command) -> std::io::Result<u32> {
@@ -4018,6 +4093,8 @@ mod tests {
     const CONSOLE_TEST_CHILD_ENV: &str = "HERDR_TEST_CONSOLE_CHILD_MODE";
     const CONSOLE_TEST_PARENT_PID_ENV: &str = "HERDR_TEST_CONSOLE_PARENT_PID";
     const WMI_DAEMON_TEST_CHILD_ENV: &str = "HERDR_TEST_WMI_DAEMON_CHILD";
+    const DIRECT_DAEMON_LAUNCHER_ENV: &str = "HERDR_TEST_DIRECT_DAEMON_LAUNCHER";
+    const DIRECT_DAEMON_CHILD_ENV: &str = "HERDR_TEST_DIRECT_DAEMON_CHILD";
 
     #[test]
     fn windows_daemon_readiness_checks_job_limits_and_console() {
@@ -4140,6 +4217,109 @@ mod tests {
                 "WMI daemon child did not write the expected capture"
             );
             thread::sleep(Duration::from_millis(50));
+        }
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn windows_direct_daemon_does_not_inherit_parent_pipes() {
+        if let Some(capture) = std::env::var_os(DIRECT_DAEMON_CHILD_ENV) {
+            let cwd = std::env::current_dir().expect("direct daemon test working directory");
+            fs::write(
+                capture,
+                format!(
+                    "{}\n{}",
+                    cwd.display(),
+                    unsafe { GetConsoleWindow() }.is_null()
+                ),
+            )
+            .expect("write direct daemon test capture");
+            thread::sleep(Duration::from_secs(5));
+            return;
+        }
+        if let Some(capture) = std::env::var_os(DIRECT_DAEMON_LAUNCHER_ENV) {
+            let cwd = std::env::current_dir().expect("direct daemon launcher working directory");
+            let test_exe = std::env::current_exe().expect("resolve test executable");
+            let mut grandchild = Command::new(test_exe);
+            grandchild
+                .arg("--exact")
+                .arg(
+                    "platform::windows::tests::windows_direct_daemon_does_not_inherit_parent_pipes",
+                )
+                .arg("--nocapture")
+                .current_dir(cwd)
+                .env_remove(DIRECT_DAEMON_LAUNCHER_ENV)
+                .env(DIRECT_DAEMON_CHILD_ENV, capture);
+            let pid = super::launch_server_daemon_without_inherited_handles(&grandchild)
+                .expect("launch detached daemon without handle inheritance");
+            println!("{pid}");
+            return;
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "herdr-direct-daemon-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let capture = base.join("capture.txt");
+        let test_exe = std::env::current_exe().expect("resolve test executable");
+
+        let started = Instant::now();
+        let output = Command::new(&test_exe)
+            .args([
+                "--exact",
+                "platform::windows::tests::windows_direct_daemon_does_not_inherit_parent_pipes",
+                "--nocapture",
+            ])
+            .current_dir(&base)
+            .env(DIRECT_DAEMON_LAUNCHER_ENV, &capture)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run piped launcher child");
+        let launcher_elapsed = started.elapsed();
+        assert!(
+            output.status.success(),
+            "piped launcher failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let daemon_pid = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| line.trim().parse::<u32>().ok())
+            .expect("daemon pid from launcher stdout");
+        assert!(
+            launcher_elapsed < Duration::from_secs(3),
+            "launcher blocked on inherited stdout/stderr pipe for {launcher_elapsed:?}"
+        );
+
+        let expected = format!("{}\ntrue", base.display());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fs::read_to_string(&capture).is_ok_and(|captured| captured == expected) {
+            assert!(
+                Instant::now() < deadline,
+                "detached daemon child did not write expected capture"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let handle = unsafe {
+            super::OpenProcess(
+                windows_sys::Win32::System::Threading::PROCESS_TERMINATE,
+                0,
+                daemon_pid,
+            )
+        };
+        if !handle.is_null() {
+            unsafe {
+                super::TerminateProcess(handle, 0);
+                super::CloseHandle(handle);
+            }
         }
         let _ = fs::remove_dir_all(base);
     }

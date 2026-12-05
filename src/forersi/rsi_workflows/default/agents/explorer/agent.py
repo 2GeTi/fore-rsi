@@ -20,10 +20,14 @@ from forersi.agent_runtimes.tool_mcp import (
 from forersi.config import AgentConfig
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
+from forersi.workflow_runtimes.experiment_report import (
+    EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+)
 from forersi.workflow_runtimes.exploration_pool import query_explorations
 from forersi.workflow_runtimes.knowledge_base import record_knowledge_entry
 from forersi.workflow_runtimes.workgroup import Workgroup
 
+from ...workspaces import read_bounded_markdown
 from .tools import (
     ConclusionDecision,
     report_no_viable_direction,
@@ -286,12 +290,20 @@ class ExplorerAgent(BaseAgent):
             item_dir = exploration_pool.item_directory(
                 exploration_item_id, exploration_item.name
             )
-            prior_retries = len(tuple(item_dir.glob("experiment_report.attempt-*.json")))
+            prior_retries = exploration_pool.archived_attempt_count(
+                exploration_item_id, name=exploration_item.name
+            )
+            experiment_report_excerpt = (
+                read_bounded_markdown(item_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME, max_chars=6_000)
+                if step == "conclude_exploration" and exploration_item.experiment_result is not None
+                else None
+            )
             context.update(
                 exploration_item=exploration_item,
                 exploration_record_path=exploration_pool.exploration_record_path(
                     exploration_item_id, name=exploration_item.name,
                 ),
+                experiment_report_excerpt=experiment_report_excerpt,
                 prior_retries=prior_retries,
                 in_node_rounds=len(exploration_item.prior_stage_durations) + prior_retries,
                 node_spend=self.workflow.node_spend_telemetry(exploration_item_id),

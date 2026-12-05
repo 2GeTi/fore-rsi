@@ -77,12 +77,12 @@ Individual roles—or separate quota slices within the same role—can also run 
 
 ### Context window and compaction
 
-ForeRSI automatically configures each model up to its maximum supported context window—targeting 1M tokens by default—and compacts earlier conversation history at 80% of the active window across all four backends:
+ForeRSI automatically configures each model up to its maximum supported context window—targeting 1M tokens by default—and compacts earlier conversation history at 60% of the active window across all four backends:
 
-- Pi resolves each model's physical capacity (including extended OpenAI API and ChatGPT Codex limits), caps it at the 1M default target, and compacts at 80% per workflow session without modifying your personal profile; explicit model definitions or context-window overrides in `models.json` take precedence.
-- Codex resolves each model's maximum supported window from `model_catalog_json`, `models_cache.json`, or known model limits (capped at 1M) and sets an 80% post-turn compaction threshold unless your Codex configuration already specifies context or compaction limits.
-- Claude Code selects `[1m]` variants when required and entitled, caps `--autocompact` at the smaller of 1M and each model's limit, sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to the model's ceiling for non-Claude gateway models, and sets `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=80` unless already configured.
-- Antigravity uses each model's native context limit and sets `AGY_CLI_AUTO_COMPACT_OVERRIDE` to 80% of ForeRSI's target context budget unless already set in your environment.
+- Pi resolves each model's physical capacity (including extended OpenAI API and ChatGPT Codex limits), caps it at the 1M default target, and compacts at 60% per workflow session without modifying your personal profile; explicit model definitions or context-window overrides in `models.json` take precedence.
+- Codex resolves each model's maximum supported window from `model_catalog_json`, `models_cache.json`, or known model limits (capped at 1M) and sets a 60% post-turn compaction threshold unless your Codex configuration already specifies context or compaction limits.
+- Claude Code selects `[1m]` variants when required and entitled, caps `--autocompact` at the smaller of 1M and each model's limit, sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to the model's ceiling for non-Claude gateway models, and sets `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=60` unless already configured.
+- Antigravity uses each model's native context limit and sets `AGY_CLI_AUTO_COMPACT_OVERRIDE` to 60% of ForeRSI's target context budget unless already set in your environment.
 
 ## Steer a running task
 

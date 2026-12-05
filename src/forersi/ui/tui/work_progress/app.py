@@ -81,6 +81,7 @@ from .agent_team_graph import (
     AgentTeamSnapshot,
     build_agent_team_snapshot,
 )
+from .brand_logo import EmptyBrandState
 from .details import SESSION_TABS, ProgressDetails
 from .exploration_graph import (
     ExplorationGraph,
@@ -183,7 +184,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     #graph-bar { height: 2; }
     #graph-tabs { height: 2; width: 1fr; }
     #details { height: 1fr; }
-    #empty { height: 1fr; content-align: center middle; color: $text-muted; }
+    #empty { height: 1fr; width: 1fr; content-align: left middle; color: $text-muted; }
     #panel-divider { height: 1; }
     #resize-handle { height: 1; width: 1fr; color: $text-muted; }
     #resize-handle:hover { color: #2f6fed; }
@@ -275,6 +276,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.details_visible = True
         self.split_ratio = 0.42
         self.applied_split_key: tuple[int, bool, int] | None = None
+        self.initial_redraw_done = False
 
     # -------------------------------------------------------------------------
     # App composition, lifecycle, polling (`refresh_items`), and node selection
@@ -300,8 +302,10 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                     )
                     graph_tabs.can_focus = False
                     yield graph_tabs
-                yield Static(self.tr("No explorations to display"), id="empty")
-                yield ExplorationGraph()
+                yield EmptyBrandState(self.tr("No explorations to display"), id="empty")
+                lineage_graph = ExplorationGraph()
+                lineage_graph.display = False
+                yield lineage_graph
                 team_graph = AgentTeamGraph()
                 team_graph.display = False
                 yield team_graph
@@ -328,6 +332,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.team_graph = self.query_one(AgentTeamGraph)
         self.details = self.query_one(ProgressDetails)
         await self.refresh_items()
+        if not self.initial_redraw_done:
+            self.redraw()
         if self.graph.display:
             self.graph.focus()
         self.set_interval(1.0, self.refresh_items)
@@ -700,6 +706,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
 
     def redraw(self, selection: GraphNode | None = None, *, node_clicked: bool = False) -> None:
         """Re-render the single-row top bar, exploration/Watchdog graph, and lower detail tabs."""
+        self.initial_redraw_done = True
         self.show_session_status()
         hidden = {
             item.exploration_id
@@ -776,19 +783,19 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         has_team_nodes: bool,
     ) -> None:
         """Toggle visibility and animations between `ExplorationGraph`, `AgentTeamGraph`, and `#empty`."""
-        empty = self.query_one("#empty", Static)
+        empty = self.query_one("#empty", EmptyBrandState)
         if self.active_graph_mode == "team":
             self.graph.display = False
             self.team_graph.display = has_team_nodes
             empty.display = not has_team_nodes
             if not has_team_nodes:
-                empty.update(self.tr("No team members to display"))
+                empty.set_message(self.tr("No team members to display"))
         else:
             self.team_graph.display = False
             self.graph.display = has_graph_nodes
             empty.display = not has_graph_nodes
             if not has_graph_nodes:
-                empty.update(self.empty_message())
+                empty.set_message(self.empty_message())
         self.graph.sync_animation_timer()
         self.team_graph.sync_animation_timer()
         self.sync_graph_zoom_controls()

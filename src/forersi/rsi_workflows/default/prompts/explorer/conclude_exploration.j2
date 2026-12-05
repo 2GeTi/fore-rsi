@@ -10,7 +10,11 @@ Checker feedback: {{ feedback }}
 Reconsider your conclusion against the working record.
 {% elif exploration_item.experiment_result %}
 Experiment completed{% if exploration_item.estimated_seconds or exploration_item.experiment_duration_seconds is not none or exploration_item.prior_stage_durations %} ({% if exploration_item.estimated_seconds %}estimated {{ exploration_item.estimated_seconds }}s{% endif %}{% if exploration_item.experiment_duration_seconds is not none %}{% if exploration_item.estimated_seconds %}, {% endif %}actual {{ exploration_item.experiment_duration_seconds }}s{% endif %}{% if exploration_item.prior_stage_durations %}, prior stages {{ exploration_item.prior_stage_durations | tojson }}s{% endif %}){% endif %}.
-Read `{{ exploration_record_path }}` and `progress.md` beside it, comparing only tested conditions.
+{% if exploration_item.experiment_summary %}Recorded summary: {{ exploration_item.experiment_summary }}
+{% endif %}{% if exploration_item.measurements %}Recorded measurements: {{ exploration_item.model_dump(mode="json")["measurements"] | tojson }}
+{% endif %}{% if experiment_report_excerpt is defined and experiment_report_excerpt %}Experiment report (`experiment_report.md`):
+{{ experiment_report_excerpt }}
+{% endif %}Use the recorded measurements and report above directly (consulting `{{ exploration_record_path }}` or `artifacts/` only if truncated or diagnosing deeper details), comparing only tested conditions.
 {% block conclusion_integrity_checks %}{% endblock %}- Separate implementation bugs from mechanism limits: inspect counters, fallback paths, copies/syncs, and theoretical headroom before calling a mechanism saturated; fix bugs in place (`retry_experiment` / `advance_experiment`) or state clearly when only this implementation failed.
 Conditions eligible for formal adoption (`valid` measurements only): {{ exploration_item.adoptable_conditions | tojson }}.
 

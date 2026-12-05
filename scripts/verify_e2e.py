@@ -371,6 +371,12 @@ async def verify_end_to_end(
             raise AssertionError(f"`forersi stop` failed to reconcile interrupted host: {stop_proc.stderr}")
 
         cached_repo = cache_dir.resolve() / "repos" / "demo-engine"
+        readonly_pack = (
+            session_dir / "workspaces" / "2-Batch Coalescer" / ".git-pack-sim" / "pack.idx"
+        )
+        write_private_text(readonly_pack, "idx\n")
+        readonly_pack.chmod(0o444)
+        readonly_pack.parent.chmod(0o555)
         delete_proc = await asyncio.to_thread(
             run_cli, ["delete", "--session", session_name, "--output-dir", str(output_dir)]
         )
@@ -392,10 +398,11 @@ async def verify_end_to_end(
                 ["git", "-C", str(cached_repo), "worktree", "list", "--porcelain"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=True,
             )
         ).stdout
-        if str(session_dir) in wt_list:
+        if str(session_dir) in wt_list or session_dir.resolve().as_posix() in wt_list:
             raise AssertionError(f"`forersi delete` did not prune cached repo worktrees:\n{wt_list}")
 
         # Verify orphaned `WorkflowRunner` hosts self-stop without resurrecting deleted directories.
@@ -455,7 +462,7 @@ async def verify_end_to_end(
             orphan_sock.unlink()
         else:
             shutil.rmtree(orphan_state_dir)
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 8.0
         while find_sandbox_processes(os.environ.get(SANDBOX_ID_ENV, ""), needle="forersi-terminal"):
             if time.monotonic() >= deadline:
                 raise AssertionError(
@@ -752,6 +759,8 @@ async def verify_dormant_pane_and_persistent_ipc(
             claude_hl_py.write_text(
                 "import json, os, sys, time\n"
                 "from pathlib import Path\n"
+                "sys.stdin.reconfigure(encoding='utf-8', errors='replace')\n"
+                "sys.stdout.reconfigure(encoding='utf-8', errors='replace')\n"
                 "args = sys.argv[1:]\n"
                 "if args[:2] == ['auth', 'status']:\n"
                 "    print(json.dumps({'loggedIn': True}))\n"
@@ -779,6 +788,7 @@ async def verify_dormant_pane_and_persistent_ipc(
             pi_hl_py = headless_bin / "pi_hl.py"
             pi_hl_py.write_text(
                 "import asyncio, json, os, sys\n"
+                "from contextlib import suppress\n"
                 "from pathlib import Path\n"
                 "args = sys.argv[1:]\n"
                 "if args[:2] == ['auth', 'check']:\n"
@@ -813,13 +823,15 @@ async def verify_dormant_pane_and_persistent_ipc(
                 "            clen = int(ln.split(':', 1)[1].strip())\n"
                 "    body = await reader.readexactly(clen) if clen else b''\n"
                 "    if auth != f'Bearer {tok}':\n"
-                "        writer.write(b'HTTP/1.1 403 Forbidden\\r\\nContent-Length: 0\\r\\n\\r\\n')\n"
+                "        writer.write(b'HTTP/1.1 403 Forbidden\\r\\nConnection: close\\r\\nContent-Length: 0\\r\\n\\r\\n')\n"
                 "        await writer.drain()\n"
                 "        writer.close()\n"
+                "        with suppress(Exception):\n"
+                "            await writer.wait_closed()\n"
                 "        return\n"
                 "    if method == 'GET' and path == '/state':\n"
                 "        payload = json.dumps({'record_file': str(rec), 'session_id': 'pi-hl-sid'}).encode()\n"
-                "        writer.write(b'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(payload)).encode() + b'\\r\\n\\r\\n' + payload)\n"
+                "        writer.write(b'HTTP/1.1 200 OK\\r\\nConnection: close\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(payload)).encode() + b'\\r\\n\\r\\n' + payload)\n"
                 "    elif method == 'POST' and path == '/message':\n"
                 "        msg = json.loads(body)['message']\n"
                 "        after = seq\n"
@@ -827,12 +839,14 @@ async def verify_dormant_pane_and_persistent_ipc(
                 "            fh.write(json.dumps({'id': f'p-{seq}', 'message': {'role': 'assistant', 'model': 'gpt-5.4', 'provider': 'openai', 'content': f'Pi headless: {msg}', 'usage': {'input': 40, 'output': 10, 'cacheRead': 0, 'cacheWrite': 0}}}) + '\\n')\n"
                 "        seq += 1\n"
                 "        payload = json.dumps({'after': after}).encode()\n"
-                "        writer.write(b'HTTP/1.1 202 Accepted\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(payload)).encode() + b'\\r\\n\\r\\n' + payload)\n"
+                "        writer.write(b'HTTP/1.1 202 Accepted\\r\\nConnection: close\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(payload)).encode() + b'\\r\\n\\r\\n' + payload)\n"
                 "    elif method == 'GET' and path.startswith('/settled'):\n"
                 "        payload = json.dumps({'settled_seq': seq, 'aborted': False}).encode()\n"
-                "        writer.write(b'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(payload)).encode() + b'\\r\\n\\r\\n' + payload)\n"
+                "        writer.write(b'HTTP/1.1 200 OK\\r\\nConnection: close\\r\\nContent-Type: application/json\\r\\nContent-Length: ' + str(len(payload)).encode() + b'\\r\\n\\r\\n' + payload)\n"
                 "    await writer.drain()\n"
                 "    writer.close()\n"
+                "    with suppress(Exception):\n"
+                "        await writer.wait_closed()\n"
                 "async def main():\n"
                 "    srv = await (asyncio.start_unix_server(handle, path=sock) if sock else asyncio.start_server(handle, '127.0.0.1', port))\n"
                 "    async with srv:\n"
@@ -868,8 +882,8 @@ async def verify_dormant_pane_and_persistent_ipc(
                 "hooks = json.loads((ws_dir / '.agents' / 'hooks.json').read_text(encoding='utf-8'))['forersi']\n"
                 "hook_cmd = hooks['PreInvocation'][0]['command']\n"
                 "shell_argv = ['cmd', '/c', hook_cmd] if os.name == 'nt' else ['sh', '-c', hook_cmd]\n"
-                "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreInvocation', 'conversationId': cid}), text=True, capture_output=True, check=True)\n"
-                "deny_ask = json.loads(subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreToolUse', 'conversationId': cid, 'toolCall': {'name': 'ask_permission'}}), text=True, capture_output=True, check=True).stdout)\n"
+                "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreInvocation', 'conversationId': cid}), text=True, encoding='utf-8', capture_output=True, check=True)\n"
+                "deny_ask = json.loads(subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreToolUse', 'conversationId': cid, 'toolCall': {'name': 'ask_permission'}}), text=True, encoding='utf-8', capture_output=True, check=True).stdout)\n"
                 "if deny_ask.get('decision') != 'deny':\n"
                 "    raise SystemExit(3)\n"
                 "store = Path.home() / '.gemini' / 'antigravity-cli'\n"
@@ -882,7 +896,7 @@ async def verify_dormant_pane_and_persistent_ipc(
                 "    fh.write(json.dumps({'type': 'PLANNER_RESPONSE', 'step_index': 1, 'created_at': f't-{prompt}', 'model': 'gemini-4-hydrogen-low', 'input_tokens': 60, 'output_tokens': 15, 'content': f'Agy headless: {prompt}'}) + '\\n')\n"
                 "print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'model': 'gemini-4-hydrogen-low'}}), flush=True)\n"
                 "print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 1, 'state': 'DONE', 'step_type': 'agent_response'}}), flush=True)\n"
-                "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'Stop', 'conversationId': cid, 'terminationReason': 'NO_TOOL_CALL', 'fullyIdle': True}), text=True, capture_output=True, check=True)\n"
+                "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'Stop', 'conversationId': cid, 'terminationReason': 'NO_TOOL_CALL', 'fullyIdle': True}), text=True, encoding='utf-8', capture_output=True, check=True)\n"
                 "print(json.dumps({'event': 'result', 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'response': f'Agy headless: {prompt}'}}), flush=True)\n",
                 encoding="utf-8",
             )
@@ -1054,7 +1068,7 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     if version_proc.returncode != 0 or reported_version != dist_version:
         raise AssertionError(f"`forersi --version` mismatch: {version_proc.stdout!r} vs {dist_version!r}")
     scripts_dir = Path(sys.executable).parent
-    for cli_name in ("forersi", "frsi"):
+    for cli_name in ("forersi", "fore-rsi", "frsi"):
         exe_name = f"{cli_name}.exe" if os.name == "nt" else cli_name
         cli_path = scripts_dir / exe_name
         if not cli_path.is_file():
@@ -1069,6 +1083,16 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         )
         if bin_proc.returncode != 0 or bin_proc.stdout.strip() != f"forersi {dist_version}":
             raise AssertionError(f"`{cli_name} --version` failed: {bin_proc.stdout!r} / {bin_proc.stderr!r}")
+        help_proc = subprocess.run(
+            [str(cli_path), "--help"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        if help_proc.returncode != 0 or "usage:" not in help_proc.stdout.lower():
+            raise AssertionError(f"`{cli_name} --help` failed: {help_proc.stdout!r} / {help_proc.stderr!r}")
     if expect_version is not None and reported_version != expect_version:
         raise AssertionError(f"Expected version {expect_version!r}, got {reported_version!r}")
     if run_cli(["list", "--task", "nonexistent.md"]).returncode != 2:
@@ -1113,6 +1137,7 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     verify_builtin_workflows_and_prompts()
     for harness_name in AGENT_ENTRY_POINTS:
         get_agent_runtime_class(harness_name)
+    verify_windows_launcher_resolution()
 
     quota_err, quota_delay = classify_turn_error(
         "workgroup-1/explorer-1", RuntimeError("Error: credit balance is too low (HTTP 402)")
@@ -3682,17 +3707,81 @@ async def run_meta_workflow_checks(
     else:
         raise AssertionError("Expected broken `.j2` overlay to fail `validate_candidate_package`.")
 
+    orig_wf_py = (pkg_dir / "workflow.py").read_text(encoding="utf-8")
     (pkg_dir / "workflow.py").write_text(
-        (pkg_dir / "workflow.py")
-        .read_text(encoding="utf-8")
-        .replace(
-            "return {}",
-            'return {"evolved_gate": "FAST_SCREEN_GATE_V1"}',
-        ),
+        orig_wf_py + "\n    def validate_exploration_submission(self) -> None:\n        pass\n",
         encoding="utf-8",
     )
     bad_tpl.write_text(
         '{% include "default/explorer/system.j2" %}\n\nEvolved policy: {{ evolved_gate }}\n',
+        encoding="utf-8",
+    )
+    try:
+        meta_wf.validate_candidate_package()
+    except ValueError as error:
+        if "Invalid signature" not in str(error):
+            raise AssertionError(f"Expected hook signature validation error, got: {error}") from error
+    else:
+        raise AssertionError("Expected malformed hook signature to fail `validate_candidate_package`.")
+
+    unknown_tpl = pkg_dir / "prompts" / "explorer" / "implement.j2"
+    unknown_tpl.write_text("Dead overlay target\n", encoding="utf-8")
+    (pkg_dir / "workflow.py").write_text(orig_wf_py, encoding="utf-8")
+    try:
+        meta_wf.validate_candidate_package()
+    except ValueError as error:
+        if "Unknown prompt overlay 'prompts/explorer/implement.j2'" not in str(error):
+            raise AssertionError(f"Expected unknown prompt target error, got: {error}") from error
+    else:
+        raise AssertionError("Expected unknown prompt overlay target to fail `validate_candidate_package`.")
+    finally:
+        unknown_tpl.unlink(missing_ok=True)
+
+    evolved_hooks_src = (
+        "\n    explorer_quota_cap = 3\n\n"
+        "    def has_preflight_marker(self, spec: str) -> bool:\n"
+        "        return 'PREFLIGHT_OK' in spec\n\n"
+        "    def validate_direction_submission(self, submission, record_markdown: str) -> None:\n"
+        "        super().validate_direction_submission(submission, record_markdown)\n"
+        "        if 'FORBIDDEN_KNOB' in submission.description:\n"
+        "            raise ValueError('Evolved policy rejected FORBIDDEN_KNOB proposal.')\n\n"
+        "    def validate_exploration_submission(\n"
+        "        self,\n"
+        "        item,\n"
+        "        *,\n"
+        "        record_markdown: str,\n"
+        "        experiment_spec: str | None,\n"
+        "        evaluation_mode=None,\n"
+        "    ) -> None:\n"
+        "        super().validate_exploration_submission(\n"
+        "            item,\n"
+        "            record_markdown=record_markdown,\n"
+        "            experiment_spec=experiment_spec,\n"
+        "            evaluation_mode=evaluation_mode,\n"
+        "        )\n"
+        "        if experiment_spec and not self.has_preflight_marker(experiment_spec):\n"
+        "            raise ValueError('experiment_spec must include PREFLIGHT_OK check.')\n\n"
+        "    def can_fast_track_screen(\n"
+        "        self,\n"
+        "        item,\n"
+        "        *,\n"
+        "        evaluation_mode=None,\n"
+        "        had_checker_feedback: bool = False,\n"
+        "    ) -> bool:\n"
+        "        if 'BLOCK_FAST_TRACK' in (item.experiment_spec or ''):\n"
+        "            return False\n"
+        "        return super().can_fast_track_screen(\n"
+        "            item,\n"
+        "            evaluation_mode=evaluation_mode,\n"
+        "            had_checker_feedback=had_checker_feedback,\n"
+        "        )\n"
+    )
+    (pkg_dir / "workflow.py").write_text(
+        orig_wf_py.replace(
+            "return {}",
+            'return {"evolved_gate": "FAST_SCREEN_GATE_V1"}',
+        )
+        + evolved_hooks_src,
         encoding="utf-8",
     )
     kb_entry_file = (
@@ -3804,12 +3893,16 @@ async def run_meta_workflow_checks(
     if not (meta_wf.meta_store.directory / patch_rec.patch_file).is_file():
         raise AssertionError("Expected `.patch` file under `meta_workflow/base_patches/`.")
 
-    # Hot-mount onto live `meta_wf` (`apply_evolved_revision`) AND load standalone via `<file.py>:ClassName`.
+    # Hot-mount onto live `meta_wf` (`apply_evolved_revision`), verify immutable snapshot isolation + rollback,
+    # verify specialized `meta_inference` cold-bootstrap skip, and load standalone via `<file.py>:ClassName`.
     await meta_wf.apply_evolved_revision(manifest, sample_sub)
     if list(meta_wf.exploration.requested_directions) != ["Fuse norm + projection"]:
         raise AssertionError(
             f"Expected `apply_evolved_revision` to enqueue `suggested_directions`, got {list(meta_wf.exploration.requested_directions)}"
         )
+    # Unapproved working-tree edits inside `<slug>/prompts/` must NOT leak onto live Layer-1 renders,
+    # and `restore_working_package()` must roll `<slug>/` back to `revisions/v3/` cleanly.
+    bad_tpl.write_text("{% if broken_unapproved_working_edit %}", encoding="utf-8")
     live_rendered = meta_wf.render_role_prompt(
         "explorer/system.j2",
         {
@@ -3818,7 +3911,52 @@ async def run_meta_workflow_checks(
         },
     )
     if "FAST_SCREEN_GATE_ACTIVE" not in live_rendered:
-        raise AssertionError("Hot-mounted `meta_wf` did not apply overlay `.j2` + `evolved_prompt_context`.")
+        raise AssertionError("Hot-mounted `meta_wf` did not isolate Layer 1 onto `revisions/v3/` snapshot.")
+    meta_wf.meta_store.restore_working_package(manifest)
+    if "broken_unapproved_working_edit" in bad_tpl.read_text(encoding="utf-8"):
+        raise AssertionError("Expected `restore_working_package` to roll back unapproved `<slug>/` edits.")
+
+    from forersi.rsi_workflows.default.workspaces import (
+        read_bounded_markdown,
+        summarize_workspace_diff,
+    )
+
+    long_md = scratch / "bounded-check.md"
+    long_md.write_text("HEADER_ANCHOR\n" + ("x" * 2000) + "\nTAIL_ANCHOR\n", encoding="utf-8")
+    excerpt = read_bounded_markdown(long_md, max_chars=600)
+    if (
+        excerpt is None
+        or "HEADER_ANCHOR" not in excerpt
+        or "TAIL_ANCHOR" not in excerpt
+        or "truncated" not in excerpt
+    ):
+        raise AssertionError(f"Unexpected `read_bounded_markdown` truncation output: {excerpt!r}")
+    huge_md = scratch / "bounded-huge-check.md"
+    huge_md.write_text("HUGE_HEAD\n" + ("y" * 120_000) + "\nHUGE_TAIL\n", encoding="utf-8")
+    huge_excerpt = read_bounded_markdown(huge_md, max_chars=800)
+    if (
+        huge_excerpt is None
+        or "HUGE_HEAD" not in huge_excerpt
+        or "HUGE_TAIL" not in huge_excerpt
+        or "truncated ~" not in huge_excerpt
+    ):
+        raise AssertionError(f"Unexpected seek-bounded `read_bounded_markdown` output: {huge_excerpt!r}")
+    git_ws = scratch / "diff-check-ws"
+
+    def prepare_and_summarize_git_ws() -> str | None:
+        git_ws.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q"], cwd=git_ws, check=True)
+        subprocess.run(["git", "config", "user.email", "e2e@example.com"], cwd=git_ws, check=True)
+        subprocess.run(["git", "config", "user.name", "E2E"], cwd=git_ws, check=True)
+        (git_ws / "kernel.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "kernel.py"], cwd=git_ws, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=git_ws, check=True)
+        (git_ws / "kernel.py").write_text("def run():\n    return 2\n", encoding="utf-8")
+        return summarize_workspace_diff(git_ws)
+
+    diff_summary = await asyncio.to_thread(prepare_and_summarize_git_ws)
+    if diff_summary is None or "+    return 2" not in diff_summary or "git status --short" not in diff_summary:
+        raise AssertionError(f"Expected `summarize_workspace_diff` to capture status and diff, got: {diff_summary!r}")
     if not any(
         entry.slug == "fast-screen-gate"
         for entry in meta_wf.knowledge_base.list_builtin("meta-knowledge")
@@ -3845,6 +3983,57 @@ async def run_meta_workflow_checks(
     ):
         raise AssertionError("Standalone evolved workflow package did not preserve prompts and knowledge_base.")
 
+    from forersi.workflow_runtimes.exploration_pool import ExplorationSubmission
+
+    for wf_under_test in (meta_wf, standalone_wf):
+        try:
+            wf_under_test.validate_direction_submission(
+                ExplorationSubmission(
+                    name="BadKnob",
+                    description="Try FORBIDDEN_KNOB sweep",
+                    parent_exploration_ids=["0"],
+                ),
+                "# Proposal",
+            )
+        except ValueError as error:
+            if "FORBIDDEN_KNOB" not in str(error):
+                raise AssertionError(f"Unexpected direction hook error: {error}") from error
+        else:
+            raise AssertionError(f"Expected `validate_direction_submission` to fire on {wf_under_test}.")
+
+        wf_under_test.validate_direction_submission(
+            ExplorationSubmission(
+                name="CleanFuse",
+                description="Fuse residual norm + projection",
+                parent_exploration_ids=["0"],
+            ),
+            "# Proposal",
+        )
+        dummy_item = ExplorationItem(
+            exploration_id="1", name="CleanFuse", description="Fuse", status="exploring"
+        )
+        try:
+            wf_under_test.validate_exploration_submission(
+                dummy_item,
+                record_markdown="# Impl",
+                experiment_spec="python run_bench.py",
+                evaluation_mode="screen",
+            )
+        except ValueError as error:
+            if "PREFLIGHT_OK" not in str(error):
+                raise AssertionError(f"Unexpected exploration hook error: {error}") from error
+        else:
+            raise AssertionError(f"Expected `validate_exploration_submission` to fire on {wf_under_test}.")
+
+        wf_under_test.validate_exploration_submission(
+            dummy_item,
+            record_markdown="# Impl",
+            experiment_spec="python -m py_compile mod.py # PREFLIGHT_OK && python run_bench.py",
+            evaluation_mode="screen",
+        )
+        if wf_under_test.can_fast_track_screen(dummy_item, evaluation_mode="screen") is not False:
+            raise AssertionError("Expected `super().can_fast_track_screen` workspace/spec guards to run.")
+
     # Verify trajectory digest log-friction parsing, report.md links, and `resume --workflow` override.
     meta_wf.exploration_pool.add(
         ExplorationItem(
@@ -3859,13 +4048,17 @@ async def run_meta_workflow_checks(
     log_file.parent.mkdir(parents=True, exist_ok=True)
     log_file.write_text(
         "2026-01-01 | WARNING | workgroup-1/explorer-1 tool submit_exploration_item rejected "
-        "(step=select_direction, attempt=1): Node name exceeded 28 cells\n",
+        "(step=select_direction, attempt=1): Node name exceeded 28 cells\n"
+        "2026-01-01 | WARNING | Evolved workflow hook can_fast_track_screen failed: division by zero\n",
         encoding="utf-8",
     )
     digest = build_trajectory_digest(meta_sess)
     friction = digest["tool_and_turn_friction"]
     assert isinstance(friction, dict)
-    if friction.get("tool_rejection_counts") != {"submit_exploration_item@select_direction": 1}:
+    if (
+        friction.get("tool_rejection_counts") != {"submit_exploration_item@select_direction": 1}
+        or len(friction.get("evolved_hook_errors", [])) != 1
+    ):
         raise AssertionError(f"Unexpected trajectory digest friction summary: {friction}")
 
     report_md = write_task_report(meta_wf.exploration_pool, "Optimize throughput").read_text(
@@ -3942,7 +4135,12 @@ async def run_meta_workflow_checks(
         reference_sessions=(ReferenceSession(name="meta-ref", directory=meta_sess),),
     )
     ref_list = ref_digest.get("reference_sessions")
-    if not isinstance(ref_list, list) or len(ref_list) != 1 or ref_list[0].get("total_items") != 1:
+    if (
+        not isinstance(ref_list, list)
+        or len(ref_list) != 1
+        or not isinstance(ref_list[0].get("explorations"), dict)
+        or ref_list[0]["explorations"].get("total_items") != 1
+    ):
         raise AssertionError(f"Unexpected `--reference` digest summary: {ref_list}")
 
     forersi.MetaDefaultWorkflow.validate_saved_session(meta_sess)
@@ -4023,9 +4221,30 @@ async def run_meta_workflow_checks(
     if (
         meta_inf.explorer_quota_cap != 2
         or inf_manifest is None
-        or inf_manifest.active_stage != "bootstrapping"
+        or inf_manifest.active_stage != "probing"
+        or meta_inf.meta_subflow is None
+        or meta_inf.meta_subflow.needs_cold_bootstrap(inf_manifest)
     ):
-        raise AssertionError(f"Expected non-blocking `extra_subflow_workers` to prime probe cap & stage: {inf_manifest}")
+        raise AssertionError(
+            f"Expected cold `meta_inference` `extra_subflow_workers` to skip zero-evidence bootstrap into `probing` (`cap=2`): {inf_manifest}"
+        )
+
+    cold_def = forersi.MetaDefaultWorkflow(
+        WorkflowConfig(workflow_name="meta_default"),
+        scratch / "meta-def-cold-session",
+        cache_directory=scratch / "cache",
+    )
+    for coro in cold_def.extra_subflow_workers("", rev1):
+        coro.close()
+    cold_def_manifest = cold_def.meta_store.read_manifest()
+    if (
+        cold_def.explorer_quota_cap != 2
+        or cold_def_manifest is None
+        or cold_def_manifest.active_stage != "bootstrapping"
+    ):
+        raise AssertionError(
+            f"Expected cold `meta_default` `extra_subflow_workers` to prime `bootstrapping` (`cap=2`): {cold_def_manifest}"
+        )
 
     # Verify `wait_for_probe_evidence` ignores `--reference` (`reused_from`) and pre-`v1` items until a post-`v1` candidate settles.
     assert meta_inf.meta_subflow is not None
@@ -4061,17 +4280,159 @@ async def run_meta_workflow_checks(
     await asyncio.sleep(0.05)
     if probe_wait_task.done():
         raise AssertionError("`wait_for_probe_evidence` woke prematurely on `--reference` / pre-`v1` items.")
+    from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+
     meta_inf.exploration_pool.add(
         ExplorationItem(
             exploration_id="3",
             name="PostV1Probe",
             description="Probed under v1",
             status="mature",
+            experiment_duration_seconds=1140,
+            measurements=[
+                ExperimentMetricResult(
+                    condition="c16",
+                    metric="throughput",
+                    value=216.5,
+                    unit="tok/s",
+                    direction="higher",
+                    status="valid",
+                    evidence="e.json",
+                )
+            ],
         ),
         task_revision_number=1,
     )
     meta_inf.request_report_refresh()
     await asyncio.wait_for(probe_wait_task, timeout=2.0)
+
+    # Verify unified `workflow.py` `explorer_quota_cap`, `--reference` fast-start, report-ready wakeup, and digest headlines.
+    if standalone_wf.explorer_quota_cap != 3 or meta_wf.evolved_explorer_quota_cap() != 3:
+        raise AssertionError(
+            f"Expected declarative `explorer_quota_cap = 3` on `workflow.py` to apply online and standalone: "
+            f"standalone={standalone_wf.explorer_quota_cap}, online={meta_wf.evolved_explorer_quota_cap()}"
+        )
+    scaled_rev = meta_inf.task.publish_task(
+        TaskSubmission.model_validate(
+            {
+                "goal": "Optimize inference latency",
+                "constraints": {
+                    "common_constraints": {},
+                    "resources": {
+                        "deployment_resources": {},
+                        "experiment_resources": {
+                            "units": {f"gpu-{i}": "a100" for i in range(4)}
+                        },
+                    },
+                    "stop_conditions": [],
+                    "time_budget": 7200.0,
+                    "cost_budget": 100.0,
+                },
+                "agent_team": {
+                    "roles": {
+                        "Explorer": [
+                            {"harness": "pi", "model": "gpt-5.4", "effort": "high", "quota": 8}
+                        ],
+                    },
+                    "team_comments": [],
+                },
+                "environment_variables": {},
+                "task_comments": [],
+            }
+        )
+    )
+    from forersi.rsi_workflows.default.subflows.experiment_tracking import (
+        RunningExperiment,
+    )
+    from forersi.rsi_workflows.meta.subflow import summarize_digest_headlines
+    from forersi.workflow_runtimes.base_workflow import ReferenceSession
+
+    pace = meta_inf.pace_telemetry()
+    scaled_digest = build_trajectory_digest(
+        meta_inf.session_directory,
+        reference_sessions=(ReferenceSession("prior-meta", meta_sess),),
+    )
+    headlines = summarize_digest_headlines(scaled_digest)
+    if (
+        not isinstance(pace, dict)
+        or "remaining_seconds" in pace
+        or "time_budget_seconds" in pace
+        or "median_valid_eval_seconds" in pace
+        or not isinstance(scaled_digest.get("budget_status"), dict)
+        or scaled_digest["budget_status"].get("time_budget_seconds") != 7200
+        or not isinstance(headlines.get("explorations"), dict)
+        or headlines["explorations"].get("total_items") != 4
+        or "members" in headlines.get("usage", {})
+        or not isinstance(headlines.get("reference_sessions"), list)
+        or len(headlines["reference_sessions"]) != 1
+    ):
+        raise AssertionError(
+            f"Unexpected non-countdown `pace_telemetry` or digest headlines: "
+            f"pace={pace}, headlines={headlines}"
+        )
+
+    # Verify `RunningExperiment.refresh_pid` wakes immediately when `experiment_report.json` lands on disk.
+    ready_item_dir = scratch / "report-ready-item" / "artifacts"
+    ready_item_dir.mkdir(parents=True, exist_ok=True)
+    (ready_item_dir.parent / "experiment_report.json").write_text("{}", encoding="utf-8")
+    ready_run = RunningExperiment(started_at=10.0, next_check_at=910.0)
+    ready_run.refresh_pid(25.0, artifacts_dir=ready_item_dir)
+    if ready_run.wake_reason != "report_file_ready" or ready_run.next_check_at != 25.0:
+        raise AssertionError(f"Expected `report_file_ready` immediate wake, got: {ready_run}")
+
+    # Verify runtime `TemplateError` fault-isolated fallback on evolved `.j2` overlays.
+    snap_v3_tpl = meta_wf.meta_store.revision_snapshot_directory(3) / "prompts" / "explorer" / "system.j2"
+    orig_snap_tpl = snap_v3_tpl.read_text(encoding="utf-8")
+    try:
+        snap_v3_tpl.write_text("{{ undefined_runtime_overlay_var }}\n", encoding="utf-8")
+        fallback_rendered = meta_wf.render_role_prompt(
+            "explorer/system.j2",
+            {
+                "exploration_database": meta_wf.exploration_pool.database_path,
+                "shared_cache": meta_wf.shared_cache,
+            },
+        )
+        if not fallback_rendered.strip():
+            raise AssertionError("Expected base template fallback on evolved `.j2` runtime `UndefinedError`.")
+    finally:
+        snap_v3_tpl.write_text(orig_snap_tpl, encoding="utf-8")
+
+    ref_meta_wf = forersi.MetaInferenceWorkflow(
+        WorkflowConfig(
+            workflow_name="meta_inference",
+            references=(f"inf-ref={meta_inf.session_directory}",),
+        ),
+        scratch / "meta-ref-faststart-session",
+        cache_directory=scratch / "cache",
+    )
+    ref_meta_wf.bind_reference_sessions((ReferenceSession("inf-ref", meta_inf.session_directory),))
+    for coro in ref_meta_wf.extra_subflow_workers("", scaled_rev):
+        coro.close()
+    ref_manifest = ref_meta_wf.meta_store.read_manifest()
+    assert ref_meta_wf.meta_subflow is not None
+    if (
+        not ref_meta_wf.has_settled_reference_trajectories()
+        or ref_meta_wf.explorer_quota_cap is not None
+        or ref_manifest is None
+        or ref_manifest.active_stage != "bootstrapping"
+    ):
+        raise AssertionError(
+            f"Expected settled `--reference` trajectories to trigger unthrottled `bootstrapping`: {ref_manifest}"
+        )
+    ref_v1 = ref_meta_wf.meta_store.commit_revision(
+        ref_manifest,
+        stage="bootstrap",
+        summary="Calibrated v1 from --reference trajectories.",
+        changed_files=["workflow.py"],
+        calibrated_trajectories=True,
+    )
+    if (
+        ref_v1.active_stage != "observing"
+        or ref_meta_wf.meta_subflow.resting_stage(ref_v1) != "observing"
+    ):
+        raise AssertionError(
+            f"Expected `--reference` `v1` bootstrap to transition directly to `observing`, got: {ref_v1}"
+        )
 
     save_checkpoint(
         meta_sess,
@@ -4104,6 +4465,7 @@ async def run_meta_workflow_checks(
         build_agent_team_snapshot,
     )
     from forersi.ui.tui.work_progress.app import WorkProgressApp
+    from forersi.ui.tui.work_progress.brand_logo import EmptyBrandState
     from forersi.ui.tui.work_progress.exploration_graph import MetaWorkflowNode
     from forersi.ui.tui.work_progress.overview_tab import active_prenode_activities
     from forersi.ui.tui.work_progress.workflow_tab import render_workflow_view
@@ -4131,6 +4493,20 @@ async def run_meta_workflow_checks(
         ):
             raise AssertionError(
                 f"Expected `Workflow v1..v3` in masthead & Lineage graph:\nmasthead={masthead_txt!r}\nlineage={lineage_txt!r}"
+            )
+        empty_brand = meta_app.query_one("#empty", EmptyBrandState)
+        if empty_brand.display:
+            raise AssertionError("Expected `#empty` hidden when lineage graph nodes exist.")
+
+        meta_app.team_snapshot = AgentTeamSnapshot()
+        meta_app.active_graph_mode = "team"
+        meta_app.user_selected_graph_tab = True
+        meta_app.redraw()
+        await pilot.pause()
+        empty_brand_plain = empty_brand.render().plain
+        if not empty_brand.display or "▀" not in empty_brand_plain:
+            raise AssertionError(
+                f"Expected `#empty` ForeRSI brand lockup when team graph is empty:\n{empty_brand_plain!r}"
             )
 
         meta_app.team_snapshot = AgentTeamSnapshot(
@@ -4165,6 +4541,7 @@ async def run_meta_workflow_checks(
 
         # Verify live probe banner `(probe)` and `bootstrap_workflow` pre-node activity.
         saved_manifest = meta_app.meta_manifest
+        saved_wf_state = meta_app.workflow_state
         assert saved_manifest is not None
         try:
             meta_app.meta_manifest = saved_manifest.model_copy(
@@ -4193,8 +4570,37 @@ async def run_meta_workflow_checks(
                 raise AssertionError(
                     f"Unexpected probe masthead or prenode: masthead={probe_masthead!r}, prenode={meta_prenode!r}"
                 )
+
+            meta_app.meta_manifest = saved_manifest.model_copy(
+                update={"revision": 0, "history": [], "converged": False, "active_stage": "probing"}
+            )
+            meta_app.workflow_state = forersi.WorkflowState.RUNNING
+            cold_specs = meta_app.graph.build_meta_chain_specs(meta_app.meta_manifest, live=True)
+            cold_wf_console = Console(file=io.StringIO(), width=120, record=True)
+            cold_wf_console.print(render_workflow_view(meta_app.details))
+            cold_wf_txt = cold_wf_console.export_text()
+            meta_app.team_graph.show_team(
+                AgentTeamSnapshot(
+                    members=(
+                        AgentMemberSnapshot("meta", "metaarchitect-1", "MetaArchitect", "sleeping"),
+                    )
+                ),
+                live=True,
+                completed=False,
+            )
+            cold_team_txt = str(meta_app.team_graph.canvas_surface.render())
+            if (
+                len(cold_specs) != 1
+                or cold_specs[0][2] != "Probing"
+                or "Collecting Probe Wave 1 trajectories before evolving v1" not in cold_wf_txt
+                or "(v0/3)" not in cold_team_txt
+            ):
+                raise AssertionError(
+                    f"Unexpected cold `meta_inference` TUI rendering:\nspecs={cold_specs!r}\nwf={cold_wf_txt!r}\nteam={cold_team_txt!r}"
+                )
         finally:
             meta_app.meta_manifest = saved_manifest
+            meta_app.workflow_state = saved_wf_state
 
         await meta_app.action_select_meta_revision(1)
         await meta_app.action_toggle_meta_file("workflow.py")
@@ -6865,6 +7271,8 @@ async def verify_checker_pool_and_subagents() -> None:
         shim_py = bin_dir / "claude_shim.py"
         shim_py.write_text(
             "import json, subprocess, sys, time\n"
+            "sys.stdin.reconfigure(encoding='utf-8', errors='replace')\n"
+            "sys.stdout.reconfigure(encoding='utf-8', errors='replace')\n"
             "args = sys.argv[1:]\n"
             "if args[:2] == ['auth', 'status']:\n"
             "    print(json.dumps({'loggedIn': True}))\n"
@@ -6953,8 +7361,8 @@ async def verify_checker_pool_and_subagents() -> None:
             "hook_cmd = hooks['SessionStart'][0]['command']\n"
             f"cid = {ephemeral_agy_cid!r}\n"
             "shell_argv = ['cmd', '/c', hook_cmd] if os.name == 'nt' else ['sh', '-c', hook_cmd]\n"
-            "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'SessionStart', 'conversationId': cid}), text=True, capture_output=True, check=True)\n"
-            "deny_out = subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreToolUse', 'conversationId': cid, 'toolCall': {'name': 'ask_permission'}}), text=True, capture_output=True, check=True).stdout\n"
+            "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'SessionStart', 'conversationId': cid}), text=True, encoding='utf-8', capture_output=True, check=True)\n"
+            "deny_out = subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreToolUse', 'conversationId': cid, 'toolCall': {'name': 'ask_permission'}}), text=True, encoding='utf-8', capture_output=True, check=True).stdout\n"
             "if json.loads(deny_out).get('decision') != 'deny':\n"
             "    raise SystemExit(5)\n"
             "store = Path.home() / '.gemini' / 'antigravity-cli'\n"
@@ -6971,6 +7379,8 @@ async def verify_checker_pool_and_subagents() -> None:
         codex_shim_py.write_text(
             "import json, sys\n"
             "from pathlib import Path\n"
+            "sys.stdin.reconfigure(encoding='utf-8', errors='replace')\n"
+            "sys.stdout.reconfigure(encoding='utf-8', errors='replace')\n"
             "args = sys.argv[1:]\n"
             "if args[:1] != ['exec'] or '--ephemeral' not in args or '-s' not in args:\n"
             "    raise SystemExit(2)\n"
@@ -7803,6 +8213,7 @@ async def verify_checker_pool_and_subagents() -> None:
                 ["git", "-C", str(git_base), "worktree", "list", "--porcelain"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=True,
             )
         ).stdout
@@ -9008,6 +9419,116 @@ def close_unix_pty(master_fd: int, proc: subprocess.Popen[bytes]) -> None:
             psutil.wait_procs(alive, timeout=1.0)
     with suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=1.0)
+
+
+def verify_windows_launcher_resolution() -> None:
+    """Verify npm/pnpm/vendor Codex shim unwrapping and Windows `CreateProcessW` launcher lookup."""
+    from forersi.agent_runtimes.codex.runtime import (
+        CodexAgentRuntime,
+        unwrap_windows_codex_shim,
+    )
+    from forersi.agent_runtimes.installation import resolve_cli_executable
+
+    with tempfile.TemporaryDirectory(prefix="frsi-win-shim-") as tmp:
+        root = Path(tmp).resolve()
+
+        # 1. Standard npm global layout (`%APPDATA%/npm/codex.cmd` + sibling `node_modules`).
+        npm_bin = root / "npm"
+        npm_exe = (
+            npm_bin
+            / "node_modules"
+            / "@openai"
+            / "codex-win32-x64"
+            / "vendor"
+            / "x86_64-pc-windows-msvc"
+            / "bin"
+            / "codex.exe"
+        )
+        npm_exe.parent.mkdir(parents=True)
+        npm_exe.write_bytes(b"MZ")
+        npm_shim = npm_bin / "codex.cmd"
+        npm_shim.write_text(
+            '@ECHO off\r\n"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n',
+            encoding="utf-8",
+        )
+        if unwrap_windows_codex_shim(npm_shim, machine="AMD64") != npm_exe.resolve():
+            raise AssertionError("Failed to unwrap standard npm `codex.cmd` to native `codex.exe`.")
+
+        # 2. pnpm global virtual-store layout (`%LOCALAPPDATA%/pnpm/codex.cmd` -> `.pnpm/...`).
+        pnpm_bin = root / "pnpm"
+        pnpm_store_nm = root / "pnpm" / "global" / "5" / ".pnpm" / "@openai+codex@0.118.0" / "node_modules"
+        (pnpm_store_nm / "@openai" / "codex" / "bin").mkdir(parents=True)
+        pnpm_exe = (
+            pnpm_store_nm
+            / "@openai"
+            / "codex-win32-arm64"
+            / "vendor"
+            / "aarch64-pc-windows-msvc"
+            / "bin"
+            / "codex.exe"
+        )
+        pnpm_exe.parent.mkdir(parents=True)
+        pnpm_exe.write_bytes(b"MZ")
+        pnpm_shim = pnpm_bin / "codex.cmd"
+        pnpm_shim.write_text(
+            '@ECHO off\r\n"%~dp0\\global\\5\\.pnpm\\@openai+codex@0.118.0\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n',
+            encoding="utf-8",
+        )
+        if unwrap_windows_codex_shim(pnpm_shim, machine="ARM64") != pnpm_exe.resolve():
+            raise AssertionError("Failed to unwrap pnpm virtual-store `codex.cmd` to native `codex.exe`.")
+
+        # 3. Direct vendor fallback (`@openai/codex/vendor/<triple>/bin/codex.exe`) & standalone `.cmd`.
+        vendor_bin = root / "vendor-install"
+        vendor_exe = (
+            vendor_bin
+            / "node_modules"
+            / "@openai"
+            / "codex"
+            / "vendor"
+            / "x86_64-pc-windows-msvc"
+            / "bin"
+            / "codex.exe"
+        )
+        vendor_exe.parent.mkdir(parents=True)
+        vendor_exe.write_bytes(b"MZ")
+        vendor_shim = vendor_bin / "codex.cmd"
+        vendor_shim.write_text('@"%~dp0node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n', encoding="utf-8")
+        if unwrap_windows_codex_shim(vendor_shim, machine="x86_64") != vendor_exe.resolve():
+            raise AssertionError("Failed to unwrap direct-vendor `codex.cmd` to native `codex.exe`.")
+
+        standalone_dir = root / "standalone-wrapper"
+        standalone_dir.mkdir(parents=True)
+        standalone_cmd = standalone_dir / "codex.cmd"
+        standalone_cmd.write_text("@echo off\r\necho wrapper\r\n", encoding="utf-8")
+        (standalone_dir / "codex.ps1").write_text("Write-Output wrapper\n", encoding="utf-8")
+        if unwrap_windows_codex_shim(standalone_cmd, machine="x86_64") is not None:
+            raise AssertionError("Expected standalone wrapper without vendor binary to return `None`.")
+
+        if os.name == "nt":
+            prev_path = os.environ.get("PATH")
+            prev_pathext = os.environ.get("PATHEXT")
+            prev_install = os.environ.get("CODEX_INSTALL_DIR")
+            try:
+                os.environ["PATH"] = str(standalone_dir)
+                os.environ["PATHEXT"] = ".PS1;.COM;.EXE;.BAT;.CMD"
+                os.environ["CODEX_INSTALL_DIR"] = str(root / "empty-install")
+                if resolve_cli_executable("codex") != standalone_cmd.absolute():
+                    raise AssertionError("Expected `resolve_cli_executable` to skip `.ps1` for `.cmd` on Windows.")
+                if CodexAgentRuntime.find_executable() != standalone_cmd.absolute():
+                    raise AssertionError("Expected `CodexAgentRuntime.find_executable()` to fall back to `.cmd` wrapper.")
+            finally:
+                if prev_path is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = prev_path
+                if prev_pathext is None:
+                    os.environ.pop("PATHEXT", None)
+                else:
+                    os.environ["PATHEXT"] = prev_pathext
+                if prev_install is None:
+                    os.environ.pop("CODEX_INSTALL_DIR", None)
+                else:
+                    os.environ["CODEX_INSTALL_DIR"] = prev_install
 
 
 def run_cli(arguments: list[str]) -> subprocess.CompletedProcess[str]:

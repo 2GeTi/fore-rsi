@@ -13,7 +13,7 @@ saved member or ephemeral subagent transcript without loading multi-megabyte JSO
 import os
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -24,9 +24,14 @@ from forersi.agent_runtimes.saved_transcript import (
     render_saved_member_transcript,
     workgroup_order,
 )
-from forersi.agent_runtimes.usage import collect_session_usage
+from forersi.agent_runtimes.usage import (
+    TokenUsage,
+    collect_session_usage,
+    read_saved_session_usage,
+)
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
@@ -36,6 +41,7 @@ from forersi.workflow_runtimes.knowledge_base import (
     KNOWLEDGE_KINDS,
     KnowledgeBase,
 )
+from forersi.workflow_runtimes.task import TASK_DIR_NAME, Task
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -61,6 +67,9 @@ STEP_FRICTION_RE = re.compile(
 )
 TURN_RECOVERY_RE = re.compile(
     r"(?P<detail>[a-z0-9_-]+/[a-z0-9_-]+ (?:turn interrupted:|settling lingering native turn in place).*)$"
+)
+EVOLVED_HOOK_ERROR_RE = re.compile(
+    r"Evolved workflow hook (?P<hook>[A-Za-z0-9_]+) failed: (?P<error>.+)$"
 )
 LOG_TAIL_MAX_BYTES = 262_144
 
@@ -180,10 +189,19 @@ def build_trajectory_digest(
         ],
     }
 
+    budget_status: dict[str, object] | None = None
+    if (resolved_dir / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME).is_dir():
+        budget_status = Task(resolved_dir, auto_start_clock=False).budget_status()
+
     digest: dict[str, object] = {
         "session_directory": str(resolved_dir),
         "usage": usage_block,
-        "explorations": summarize_explorations(items),
+        "budget_status": budget_status,
+        "explorations": summarize_explorations(
+            items,
+            session_directory=resolved_dir,
+            by_node=usage.by_node,
+        ),
         "tool_and_turn_friction": summarize_log_friction(WorkflowRunner.host_log_path(resolved_dir)),
         "artifacts_and_transcripts": summarize_artifacts(resolved_dir),
     }
@@ -221,10 +239,42 @@ def read_existing_explorations(session_directory: Path) -> list[ExplorationItem]
     return ExplorationPool(session_directory, read_only=True).list()
 
 
-def summarize_explorations(items: Sequence[ExplorationItem]) -> dict[str, object]:
-    """Distill status counts, multi-stage screening rate, rejections, failures, and mature leaves."""
+def summarize_explorations(
+    items: Sequence[ExplorationItem],
+    *,
+    session_directory: Path | None = None,
+    by_node: Mapping[str, TokenUsage] | None = None,
+) -> dict[str, object]:
+    """Distill status counts, per-node cost/retry forensics, rejections, failures, and mature leaves."""
     counts = Counter(item.status for item in items)
     multi_stage_count = sum(1 for item in items if item.prior_stage_durations)
+    pool_dir = (session_directory / EXPLORATIONS_DIR_NAME) if session_directory is not None else None
+    node_usage = by_node or {}
+
+    attempts_by_id: dict[str, int] = {}
+    if (
+        session_directory is not None
+        and pool_dir is not None
+        and (pool_dir / EXPLORATION_DB_FILENAME).is_file()
+    ):
+        pool = ExplorationPool(session_directory, read_only=True)
+        for item in items:
+            eid = item.exploration_id
+            if eid and (count := pool.archived_attempt_count(eid, name=item.name)) > 0:
+                attempts_by_id[eid] = count
+
+    def node_telemetry_fields(item: ExplorationItem) -> dict[str, object]:
+        eid = item.exploration_id or ""
+        usage_item = node_usage.get(eid)
+        fields: dict[str, object] = {
+            "stages_completed": len(item.prior_stage_durations),
+            "failed_attempts": attempts_by_id.get(eid, 0),
+        }
+        if usage_item is not None and (usage_item.turns > 0 or usage_item.cost_usd > 0):
+            fields["turns"] = usage_item.turns
+            fields["cost_usd"] = round(usage_item.cost_usd, 4)
+        return fields
+
     rejected = [
         {
             "id": item.exploration_id,
@@ -234,6 +284,17 @@ def summarize_explorations(items: Sequence[ExplorationItem]) -> dict[str, object
         for item in items
         if item.status == "rejected"
     ][-8:]
+    active = [
+        {
+            "id": item.exploration_id,
+            "parents": list(item.parent_exploration_ids),
+            "name": item.name,
+            "status": item.status,
+            **node_telemetry_fields(item),
+        }
+        for item in items
+        if item.status in ACTIVE_EXPLORATION_STATUSES
+    ]
     retired_or_failed = [
         {
             "id": item.exploration_id,
@@ -242,6 +303,7 @@ def summarize_explorations(items: Sequence[ExplorationItem]) -> dict[str, object
             "cleanup_pending": item.cleanup_pending,
             "duration_seconds": item.node_duration_seconds() or item.total_experiment_seconds(),
             "experiment_seconds": item.total_experiment_seconds(),
+            **node_telemetry_fields(item),
             "experiment_summary": item.experiment_summary,
             "conclusion": truncate_line(item.analysis_summary or item.branch_stop_reason or ""),
         }
@@ -254,15 +316,49 @@ def summarize_explorations(items: Sequence[ExplorationItem]) -> dict[str, object
             "parents": list(item.parent_exploration_ids),
             "name": item.name,
             "adopted_conditions": list(item.adopted_conditions),
+            **node_telemetry_fields(item),
             "conclusion": truncate_line(item.analysis_summary or item.experiment_summary or ""),
         }
         for item in items
         if item.status == "mature"
     ]
+    ranked_sinks = sorted(
+        (
+            item
+            for item in items
+            if item.exploration_id is not None
+            and (
+                attempts_by_id.get(item.exploration_id, 0) >= 2
+                or (
+                    (u := node_usage.get(item.exploration_id)) is not None
+                    and (u.turns >= 40 or u.cost_usd >= 2.0)
+                )
+            )
+        ),
+        key=lambda it: (
+            attempts_by_id.get(it.exploration_id or "", 0),
+            (node_usage[it.exploration_id].cost_usd if (it.exploration_id in node_usage) else 0.0),
+            (node_usage[it.exploration_id].turns if (it.exploration_id in node_usage) else 0),
+        ),
+        reverse=True,
+    )[:6]
+    high_cost_or_retry = [
+        {
+            "id": item.exploration_id,
+            "name": item.name,
+            "status": item.status,
+            "experiment_seconds": item.total_experiment_seconds(),
+            **node_telemetry_fields(item),
+        }
+        for item in ranked_sinks
+    ]
     return {
         "total_items": len(items),
         "status_counts": dict(counts),
         "multi_stage_screened_items": multi_stage_count,
+        "total_failed_attempts": sum(attempts_by_id.values()),
+        "active_items": active,
+        "high_cost_or_retry_items": high_cost_or_retry,
         "recent_rejected_directions": rejected,
         "recent_retired_or_failed_items": retired_or_failed,
         "mature_items": mature,
@@ -270,12 +366,13 @@ def summarize_explorations(items: Sequence[ExplorationItem]) -> dict[str, object
 
 
 def summarize_log_friction(log_path: Path) -> dict[str, object]:
-    """Scan the tail of `runtime/workflow.log` for tool rejections, step retries, and turn stalls."""
+    """Scan the tail of `runtime/workflow.log` for tool rejections, step retries, hook errors, and stalls."""
     if not log_path.is_file():
         return {
             "tool_rejection_counts": {},
             "recent_tool_rejections": [],
             "step_retry_events": [],
+            "evolved_hook_errors": [],
             "turn_recoveries": [],
         }
     try:
@@ -289,12 +386,14 @@ def summarize_log_friction(log_path: Path) -> dict[str, object]:
             "tool_rejection_counts": {},
             "recent_tool_rejections": [],
             "step_retry_events": [],
+            "evolved_hook_errors": [],
             "turn_recoveries": [],
         }
 
     rejection_counts: Counter[str] = Counter()
     recent_rejections: list[dict[str, str]] = []
     step_retries: list[dict[str, str]] = []
+    hook_errors: list[dict[str, str]] = []
     recoveries: list[str] = []
     for raw_line in tail_text.splitlines():
         if match := TOOL_REJECTED_RE.search(raw_line):
@@ -319,12 +418,20 @@ def summarize_log_friction(log_path: Path) -> dict[str, object]:
                     "errors": truncate_line(match["errors"], limit=240),
                 }
             )
+        elif match := EVOLVED_HOOK_ERROR_RE.search(raw_line):
+            hook_errors.append(
+                {
+                    "hook": match["hook"],
+                    "error": truncate_line(match["error"], limit=240),
+                }
+            )
         elif match := TURN_RECOVERY_RE.search(raw_line):
             recoveries.append(truncate_line(match["detail"], limit=220))
     return {
         "tool_rejection_counts": dict(rejection_counts.most_common(12)),
         "recent_tool_rejections": recent_rejections[-10:],
         "step_retry_events": step_retries[-10:],
+        "evolved_hook_errors": hook_errors[-8:],
         "turn_recoveries": recoveries[-8:],
     }
 
@@ -364,16 +471,42 @@ def summarize_artifacts(session_directory: Path) -> dict[str, object]:
 
 
 def summarize_reference_session(name: str, directory: Path) -> dict[str, object]:
-    """Build a compact summary of an attached `--reference` session for cross-run trajectory mining."""
+    """Build an O(1) forensic summary of an attached `--reference` session for `v1` bootstrap mining."""
     resolved = directory.resolve()
     items = read_existing_explorations(resolved)
-    counts = Counter(item.status for item in items)
+    usage = read_saved_session_usage(resolved) or collect_session_usage(resolved, items=items)
+    active_secs = usage.active_seconds or 0.0
+    occupancy = (
+        round(min(1.0, usage.experiment_seconds / active_secs), 3)
+        if active_secs >= 1.0
+        else None
+    )
+    shared_dir = resolved / "shared"
+    shared_docs = (
+        sorted(p.name for p in shared_dir.iterdir() if p.is_file())
+        if shared_dir.is_dir()
+        else []
+    )
+    watchdog_reports = [str(path) for path in WatchdogReports(resolved).list()[-3:]]
     saved = sorted(f"{wg}/{ag}" for wg, ag in discover_saved_members(resolved))
     return {
         "name": name,
         "session_directory": str(resolved),
-        "total_items": len(items),
-        "status_counts": dict(counts),
+        "usage": {
+            "active_seconds": round(active_secs, 1) if active_secs > 0 else 0.0,
+            "experiment_seconds": usage.experiment_seconds,
+            "compute_occupancy_ratio": occupancy,
+            "total_turns": usage.total.turns,
+            "cost_usd": round(usage.total.cost_usd, 4),
+        },
+        "explorations": summarize_explorations(
+            items,
+            session_directory=resolved,
+            by_node=usage.by_node,
+        ),
+        "tool_and_turn_friction": summarize_log_friction(WorkflowRunner.host_log_path(resolved)),
+        "shared_docs": shared_docs,
+        "recent_watchdog_reports": watchdog_reports,
         "saved_transcripts": saved,
     }
 

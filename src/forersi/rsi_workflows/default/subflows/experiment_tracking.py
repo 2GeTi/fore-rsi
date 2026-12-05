@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Literal
 
 import psutil
 
+from forersi.workflow_runtimes.experiment_report import EXPERIMENT_REPORT_FILENAME
+
 from ..checkpoint import ExperimentQueueHint, InterruptedRunCheckpoint
 
 if TYPE_CHECKING:
@@ -72,6 +74,7 @@ class RunningExperiment:
     last_activity_signature: tuple[object, ...] | None = None
     stall_wake_count: int = 0
     overrun_woken: bool = False
+    report_ready_woken: bool = False
     wake_reason: str | None = None
 
     def is_pid_alive(self) -> bool | None:
@@ -89,7 +92,7 @@ class RunningExperiment:
         artifacts_dir: Path | None = None,
         estimated_seconds: int | None = None,
     ) -> None:
-        """Advance PID exit, process-tree/artifact stall state, and estimate-overrun wakeups.
+        """Advance PID exit, report-file readiness, stall state, and estimate-overrun wakeups.
 
         Called solely by `ExperimentSubflow.watch_running_experiments` and `due_running_ids` so
         read-only snapshots (`describe_member_runs`, `describe_peer_runs`, `watchdog_snapshot`)
@@ -97,6 +100,15 @@ class RunningExperiment:
         """
         if self.last_activity_at <= 0.0:
             self.last_activity_at = self.started_at
+        if (
+            not self.report_ready_woken
+            and artifacts_dir is not None
+            and (artifacts_dir.parent / EXPERIMENT_REPORT_FILENAME).is_file()
+        ):
+            self.report_ready_woken = True
+            self.wake_reason = "report_file_ready"
+            self.next_check_at = min(self.next_check_at, now)
+            return
         if (
             self.pid is not None
             and not self.pid_exited

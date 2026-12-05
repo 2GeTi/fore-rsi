@@ -59,6 +59,10 @@ enum HostSourceKey {
         scope: String,
         source: crate::protocol::SurfaceGraphicsSource,
     },
+    ClientChrome {
+        scope: String,
+        id: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
@@ -416,6 +420,11 @@ fn host_placement_id(source_key: &HostSourceKey, placement: &KittyImagePlacement
             "client.surface".hash(&mut hasher);
             scope.hash(&mut hasher);
             source.hash(&mut hasher);
+        }
+        HostSourceKey::ClientChrome { scope, id } => {
+            "client.chrome".hash(&mut hasher);
+            scope.hash(&mut hasher);
+            id.hash(&mut hasher);
         }
     }
     placement.image_id.hash(&mut hasher);

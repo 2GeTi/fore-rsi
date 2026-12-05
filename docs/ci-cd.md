@@ -25,7 +25,7 @@ uv run --no-sync python scripts/verify_e2e.py
 
 Before importing `forersi`, the script re-executes inside a short-path disposable OS sandbox (`HOME`, `XDG_*`, `APPDATA`, `LOCALAPPDATA`) so host sessions, locks, and SQLite indices are never touched, then runs one complete lifecycle:
 
-1. CLI and package provenance: Verify `forersi --version`, argument validation exit status (`2`), `DefaultWorkflow` resolution, and all registered `AGENT_ENTRY_POINTS` adapters.
+1. CLI and package provenance: Verify `forersi --version` (plus `fore-rsi` and `frsi` aliases), piped `--help` UTF-8 output, argument validation exit status (`2`), `DefaultWorkflow` resolution, and all registered `AGENT_ENTRY_POINTS` adapters.
 2. Terminal workspace startup: Start a detached `forersi-terminal` server via `TuiRunner`, bind `sessions.sqlite3`, and mount the `Work progress` pane.
 3. Workflow runtime, MCP bridge, store rollback, and reporting: Run a deterministic `BaseWorkflow` through `WorkflowRunner`, publish an `@register_agent_tool` server on `ToolMcpHost`, and call it through the bundled `libexec/forersi/tool_stdio.py` subprocess—asserting that invalid evidence returns an MCP error without mutating `ExplorationPool`, valid `ExperimentReport` metrics and `WatchdogReports` commit cleanly, `write_task_report` emits `report.md` and PNG charts, and `WorkProgressApp` renders the resulting lineage graph headlessly.
 4. Session teardown: Run `forersi list`, `forersi stop`, and `forersi delete`, verifying that the terminal daemon, session output directory, stale cached-repo git worktrees, and `sessions.sqlite3` binding are removed while shared reusable assets in `--cache-dir` remain intact.
@@ -37,29 +37,29 @@ Before importing `forersi`, the script re-executes inside a short-path disposabl
 ```text
 pull_request / push (develop, main)
   |
-  --> pre-commit (YAML/JSON/TOML, actionlint, Python syntax, ruff; + rustfmt/clippy when terminal/ changes)
-  --> [skipped on docs/tasks-only PRs]
+  --> pre-commit (YAML/JSON/TOML, actionlint, Python syntax, ruff; + Linux & Windows-target rustfmt/clippy when terminal/ or docs/assets/ changes)
+  --> [skipped when only Markdown docs or tasks/*.md changed]
         uv build --wheel
           --> clean-room `uv run --isolated --no-project --with dist/*.whl python -P scripts/verify_e2e.py`
 ```
 
-Superseded `pull_request` runs are cancelled automatically; Zig and Cargo build caches are reused across runs so incremental checks stay fast on a single runner without duplicating toolchain setup across jobs.
+Superseded runs on the same pull request or branch are cancelled automatically (`cancel-in-progress: true`). Zig and Cargo build caches are reused across runs so incremental checks stay fast on a single Linux runner without duplicating toolchain setup across jobs.
 
 ## Continuous Delivery (`release.yaml`)
 
-[setup.py](../setup.py) compiles `forersi-terminal` as a standalone executable (`Binding.Exec`) and emits Python-ABI-independent platform wheels (`py3-none-<platform>`). CD therefore builds exactly five native wheels plus one source archive (`sdist`) rather than multiplying across Python minor versions.
+[setup.py](../setup.py) compiles `forersi-terminal` as a standalone executable (`Binding.Exec`) and emits Python-ABI-independent platform wheels (`py3-none-<platform>`). CD therefore builds five native wheels plus one source archive (`sdist`) rather than multiplying across Python minor versions.
 
-[.github/workflows/release.yaml](../.github/workflows/release.yaml) runs on `v*` tags (and `workflow_dispatch` dry-runs):
+[.github/workflows/release.yaml](../.github/workflows/release.yaml) supports both `workflow_dispatch` multi-platform dry-runs and `v*` tag releases:
 
 ```text
-git tag `vX.Y.Z` (or `workflow_dispatch`)
+git tag `vX.Y.Z` on `main` (or `workflow_dispatch` dry-run)
   |
-  +-- sdist          --> verify `vX.Y.Z` == `pyproject.toml` --> `uv build --sdist` --> clean-room rebuild & `verify_e2e.py`
+  +-- sdist          --> verify `vX.Y.Z` == `pyproject.toml` & `main` ancestry --> `uv build --sdist` --> clean-room rebuild & `verify_e2e.py`
   +-- linux-wheels   --> `manylinux_2_28` (`x86_64`, `aarch64`) + `auditwheel repair` --> clean-room `verify_e2e.py`
   +-- native-wheels  --> `macos-15` (arm64), `macos-15-intel` (x86_64), `windows-latest` (x86_64) --> clean-room `verify_e2e.py`
   |
-  --> publish (`refs/tags/v*` only, `cancel-in-progress: false`)
-        verify 5 wheels + 1 sdist --> generate `SHA256SUMS` --> PyPI OIDC Trusted Publishing + GitHub Release
+  --> publish (`push` of `refs/tags/v*` only, `cancel-in-progress: false`, environment `pypi`)
+        verify all 5 platform wheels + 1 sdist --> generate `SHA256SUMS` --> PyPI OIDC Trusted Publishing + GitHub Release
 ```
 
 | Target | Artifact | Environment |
@@ -70,3 +70,17 @@ git tag `vX.Y.Z` (or `workflow_dispatch`)
 | macOS Intel | `py3-none-macosx_10_15_x86_64.whl` | Intel macOS workstations |
 | Windows x86_64 | `py3-none-win_amd64.whl` | Windows 10/11 x64 workstations (static-CRT `forersi-terminal.exe`) |
 | Source archive | `forersi-<version>.tar.gz` | Source fallback build via `uv` / `pip` + Rustup |
+
+## Releasing a Version
+
+1. Update `version` in `pyproject.toml` (and `uv.lock` if changed) on a branch targeting `develop`, merge to `develop`, and optionally trigger `Release` via `workflow_dispatch` to dry-run all six targets before cutting a tag.
+2. Open and merge a pull request from `develop` into `main`.
+3. Tag the merged `main` commit and push the tag:
+
+```bash
+git fetch origin main
+git tag -a vX.Y.Z origin/main -m "Release forersi vX.Y.Z"
+git push origin vX.Y.Z
+```
+
+`release.yaml` verifies that `vX.Y.Z` matches `pyproject.toml` and points to a commit on `main`, builds and verifies every artifact in clean rooms, and publishes to PyPI via keyless OIDC Trusted Publishing alongside the GitHub Release.

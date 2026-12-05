@@ -19,7 +19,7 @@ ForeRSI 将多个 Agent 组织为分工协作的 Agent Team，面向需要多轮
 
 ### 安装
 
-推荐使用 [uv](https://docs.astral.sh/uv/) 安装，它会自动准备独立的 Python 3.13 环境并将 `forersi`（以及快捷短别名 `frsi`）加入 `PATH`：
+推荐使用 [uv](https://docs.astral.sh/uv/) 安装，它会自动准备独立的 Python 3.13 环境并将 `forersi`（以及命令别名 `fore-rsi` 与 `frsi`）加入 `PATH`：
 
 ```bash
 uv tool install --python 3.13 forersi

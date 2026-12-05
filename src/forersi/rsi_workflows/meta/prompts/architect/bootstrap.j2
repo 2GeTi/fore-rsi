@@ -14,16 +14,26 @@ Bootstrap initial revision `v1` (`stage="bootstrap"`) for the active Layer-1 tas
 - Active task revision file: `{{ task_file_path }}`
 - Isolated workflow package: `{{ meta_package_dir }}` (`workflow.py:{{ meta_class_name }}`)
 - Base workflow: `{{ base_workflow_name }}` (`{{ base_import_module }}.{{ base_class_name }}`)
-- Initial probe Explorer concurrency cap: `{{ probe_explorer_cap }}` workgroups (automatically lifted once `v2` calibrates from Probe Wave 1 trajectories)
+- Initial probe Explorer concurrency cap: {% if probe_explorer_cap %}`{{ probe_explorer_cap }}` workgroups (lifted once `v2` calibrates from Probe Wave 1){% else %}unthrottled (prior `--reference` trajectories or compact team){% endif %}
 {% if reference_sessions %}
-- Attached `--reference` sessions available via `inspect_session_trajectories`: {% for ref in reference_sessions %}`{{ ref.name }}` (`{{ ref.directory }}`){% if not loop.last %}, {% endif %}{% endfor %}
+- Attached `--reference` sessions: {% for ref in reference_sessions %}`{{ ref.name }}` (`{{ ref.directory }}`){% if not loop.last %}, {% endif %}{% endfor %}
+{% endif %}
+{% if digest_json is defined and digest_json %}
+
+### Reference & Initial Session Forensics Digest
+{% if digest_path is defined and digest_path %}
+Full forensics digest file: `{{ digest_path }}`
+{% endif %}
+```json
+{{ digest_json }}
+```
 {% endif %}
 
 ### Instructions
 
-1. Read `{{ task_file_path }}` carefully (and call `inspect_session_trajectories(mode="digest")` if `--reference` sessions exist). If the task points to a local target repository, inspect only its top-level layout, entry points, and evaluation harness read-only to understand the domain, metrics, and cost structure.
-2. Shape a clean, lightweight `v1` inside `{{ meta_package_dir }}`:
-   - Configure `workflow.py` (`evolved_prompt_context`), concise `.j2` prompt overlays under `prompts/` (only where task-specific guidance adds clear leverage over `{{ base_workflow_name }}`), or initial `knowledge_base/` entries (`index.md` + `<category>/<slug>.md`) so Probe Wave 1 establishes clean baselines, fast screening stages, and accurate metric/cleanup discipline on the first try.
-   - Keep `v1` lean—avoid speculative rules before observing live Layer-1 trajectories.
-3. Call `submit_workflow_evolution` (and `propose_base_patch` only if a concrete `base` gap is already evident).
+1. Read `{{ task_file_path }}` carefully{% if digest_json is defined and digest_json %} and inspect any high-signal `--reference` transcripts or Watchdog reports from the digest above via `inspect_session_trajectories(mode="transcript", session_path=..., workgroup=..., agent=..., grep=...)`{% endif %}. If the task points to a local target repository, inspect only its top-level layout, entry points, and evaluation harness read-only to understand the domain, metrics, and cost structure.
+2. Shape a clean, high-leverage `v1` inside `{{ meta_package_dir }}`:
+   - Configure `workflow.py` (`evolved_prompt_context` and any deterministic `validate_*` / `can_fast_track_screen` hooks warranted by task constraints or `--reference` failure patterns), concise `.j2` prompt overlays under `prompts/`, or initial `knowledge_base/` entries (`index.md` + `<category>/<slug>.md`) so Layer 1 establishes clean baselines, fast screening stages, and accurate metric/cleanup discipline on the first try.
+   - Keep `v1` lean—avoid speculative prose before observing live trajectories unless grounded directly in task invariants or `--reference` evidence.
+3. Call `submit_workflow_evolution` (including optional `suggested_directions` when warranted, and `propose_base_patch` only if a concrete `base` gap is already evident).
 {% endif %}

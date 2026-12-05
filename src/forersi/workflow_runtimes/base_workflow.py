@@ -741,7 +741,7 @@ class BaseWorkflow(ABC):
                 paused_members=paused_set,
             )
         except Exception as exc:  # noqa: BLE001
-            logger.debug("Skipping post-run transcript pane mount for {}: {}", session_name, exc)
+            logger.warning("Skipping post-run transcript pane mount for {}: {}", session_name, exc)
 
     async def start_entry_agent[AgentT: BaseAgent](
         self,

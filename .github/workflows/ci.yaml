@@ -21,7 +21,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
   verify:
@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
@@ -38,43 +38,55 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_SHA" ]; then
+          DIFF_BASE=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
+            DIFF_BASE="$BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            DIFF_BASE="$BEFORE_SHA"
+          fi
+          if [ -z "$DIFF_BASE" ]; then
             echo "e2e=true" >> "$GITHUB_OUTPUT"
             echo "terminal=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          CHANGED=$(git diff --name-only "$BASE_SHA...HEAD")
-          if echo "$CHANGED" | grep -qvE '^(docs/|tasks/|.*\.md$|$)'; then
+          CHANGED=$(git diff --name-only "$DIFF_BASE...HEAD")
+          if echo "$CHANGED" | grep -qvE '^(docs/.*\.md$|tasks/.*\.md$|[^/]+\.md$|$)'; then
             echo "e2e=true" >> "$GITHUB_OUTPUT"
           else
             echo "e2e=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "$CHANGED" | grep -qE '^(terminal/|setup\.py$|pyproject\.toml$)'; then
+          if echo "$CHANGED" | grep -qE '^(terminal/|docs/assets/|setup\.py$|pyproject\.toml$)'; then
             echo "terminal=true" >> "$GITHUB_OUTPUT"
           else
             echo "terminal=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.13"
           enable-cache: true
 
       - name: Cache Zig toolchain
         if: steps.changes.outputs.e2e == 'true' || steps.changes.outputs.terminal == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/forersi/zig
           key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('terminal/crates/ghostty-vt/build.rs', 'terminal/scripts/ensure_zig.py') }}
 
       - name: Install pinned Rust toolchain
         if: steps.changes.outputs.e2e == 'true' || steps.changes.outputs.terminal == 'true'
+        env:
+          TERMINAL: ${{ steps.changes.outputs.terminal }}
         run: |
           set -euo pipefail
           TOOLCHAIN=$(uv run --no-project python -c 'import tomllib; print(tomllib.load(open("terminal/rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
           rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          if [ "$TERMINAL" = "true" ]; then
+            rustup target add --toolchain "$TOOLCHAIN" x86_64-pc-windows-gnu
+          fi
           echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
 
       - name: Cache Cargo artifacts
@@ -91,6 +103,7 @@ jobs:
           uv sync --frozen --no-install-project
           if [ "$TERMINAL" = "true" ]; then
             uvx pre-commit run --all-files --show-diff-on-failure
+            cargo clippy --manifest-path terminal/Cargo.toml --target x86_64-pc-windows-gnu --bin forersi-terminal --tests --locked --config terminal/.cargo/config.toml -- -D warnings
           else
             SKIP=forersi-terminal-format,forersi-terminal-clippy uvx pre-commit run --all-files --show-diff-on-failure
           fi

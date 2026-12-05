@@ -9,8 +9,20 @@ Does the submitted work address the approved proposal, and is its experiment pla
 {% if (pace_telemetry is defined and pace_telemetry) or (node_spend is defined and node_spend) %}
 {% if pace_telemetry is defined and pace_telemetry %}Session resource telemetry: {{ pace_telemetry | tojson }}{% endif %}{% if pace_telemetry is defined and pace_telemetry and node_spend is defined and node_spend %} | {% endif %}{% if node_spend is defined and node_spend %}Reviewed node usage: {{ node_spend | tojson }}{% endif %}
 {% endif %}
+{% if record_excerpt is defined and record_excerpt %}
 
-Read `{{ exploration_record_path }}` (consulting `{{ frontier_brief_path }}` / `{{ overview_report_path }}`, `{{ target_profile_path }}` / `{{ runbook_path }}`, sibling records under `{{ pool_directory }}`{% if knowledge_base.active_session_index_path("knowledge") or knowledge_base.active_session_index_path("meta-knowledge") %}, and session knowledge {% if knowledge_base.active_session_index_path("knowledge") %}`{{ knowledge_base.active_session_index_path("knowledge") }}`{% endif %}{% if knowledge_base.active_session_index_path("knowledge") and knowledge_base.active_session_index_path("meta-knowledge") %}, {% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}`{{ knowledge_base.active_session_index_path("meta-knowledge") }}`{% endif %}{% endif %} on demand) and inspect the workspace:
+Working record (`{{ exploration_record_path }}`):
+{{ record_excerpt }}
+{% endif %}
+{% if workspace_diff_excerpt is defined and workspace_diff_excerpt %}
+
+Candidate checkout status & diff:
+```diff
+{{ workspace_diff_excerpt }}
+```
+{% endif %}
+
+Use any inline `Working record` and `Candidate checkout status & diff` above directly (reading `{{ exploration_record_path }}`, surrounding workspace files, `{{ frontier_brief_path }}` / `{{ overview_report_path }}`, `{{ target_profile_path }}` / `{{ runbook_path }}`, sibling records under `{{ pool_directory }}`{% if knowledge_base.active_session_index_path("knowledge") or knowledge_base.active_session_index_path("meta-knowledge") %}, and session knowledge {% if knowledge_base.active_session_index_path("knowledge") %}`{{ knowledge_base.active_session_index_path("knowledge") }}`{% endif %}{% if knowledge_base.active_session_index_path("knowledge") and knowledge_base.active_session_index_path("meta-knowledge") %}, {% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}`{{ knowledge_base.active_session_index_path("meta-knowledge") }}`{% endif %}{% endif %} only where truncated or needed to trace surrounding callers):
 - Baseline `#0` (`parent_exploration_ids == []`): verify an unedited starting checkout, clear baseline `experiment_spec` (or `null` when no run applies), and `(condition, metric, unit, direction)` `target_metrics`.
 - Candidate items: verify cited files, diffs, helper scripts, and `parent_notes` match the approved scope without mutating ancestor checkouts.
 - Approve with `experiment_spec: null` when existing evidence under `{{ pool_directory }}` / `knowledge_base` settles the question or when completing a clean unmeasured structural milestone; request rework if `experiment_spec` re-measures unchanged baselines already on disk.

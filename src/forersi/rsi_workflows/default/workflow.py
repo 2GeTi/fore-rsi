@@ -40,9 +40,12 @@ from forersi.workflow_runtimes.base_agent import (
     first_recoverable_fault,
 )
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow, ReferenceSession
+from forersi.workflow_runtimes.experiment_report import ExperimentReport
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
+    ExplorationItem,
     ExplorationPool,
+    ExplorationSubmission,
     format_seconds,
 )
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
@@ -60,6 +63,7 @@ from .agents.explorer import ExplorerAgent
 from .agents.watchdog.agent import WatchdogAgent
 from .checkpoint import (
     DefaultWorkflowCheckpoint,
+    EvaluationMode,
     ExperimenterGroupCheckpoint,
     load_checkpoint,
     save_checkpoint,
@@ -68,7 +72,7 @@ from .subflows.checker_pool import CHECKERS_WORKGROUP_NAME, CheckerPool
 from .subflows.experiment_subflow import ExperimentSubflow
 from .subflows.exploration_subflow import ExplorationSubflow
 from .subflows.watchdog_subflow import run_watchdog_subflow
-from .workspaces import reclaim_retired_workspaces
+from .workspaces import inside_directory, reclaim_retired_workspaces, same_directory
 
 
 class DefaultWorkflow(BaseWorkflow):
@@ -89,6 +93,7 @@ class DefaultWorkflow(BaseWorkflow):
     RUNBOOK_FILENAME: ClassVar[str] = "experiment_runbook.md"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
+    explorer_quota_cap: int | None = None
 
     exploration_roles = (ExplorerAgent, CheckerAgent)
     agent_roles: ClassVar[dict[str, type[BaseAgent]]] = {
@@ -145,7 +150,7 @@ class DefaultWorkflow(BaseWorkflow):
         self.watchdog_wake_reasons: list[str] = []
         self.exploration_pool.on_update = self.request_report_refresh
         self.knowledge_base.on_update = self.request_report_refresh
-        self.explorer_quota_cap: int | None = None
+        self.explorer_quota_cap: int | None = type(self).explorer_quota_cap
         self.checker_pool: CheckerPool | None = None
         self.exploration: ExplorationSubflow
         self.experiments: ExperimentSubflow
@@ -839,6 +844,96 @@ class DefaultWorkflow(BaseWorkflow):
     ) -> Sequence[Coroutine[Any, Any, object]]:
         """Prepare any subclass subflow state and return background coroutines supervised with exploration."""
         return ()
+
+    def validate_direction_submission(
+        self,
+        submission: ExplorationSubmission,
+        record_markdown: str,
+    ) -> None:
+        """Validate a candidate direction proposal before SQLite registration.
+
+        Subclasses and Layer-2 evolved `workflow.py` packages may override this hook and raise
+        `ValueError` with an actionable message to reject malformed or invariant-violating
+        proposals inside `submit_exploration_item` without consuming a `Checker` review turn.
+        """
+        _ = (submission, record_markdown)
+
+    def validate_exploration_submission(
+        self,
+        item: ExplorationItem,
+        *,
+        record_markdown: str,
+        experiment_spec: str | None,
+        evaluation_mode: EvaluationMode | None,
+    ) -> None:
+        """Validate an Explorer's implementation notes and `experiment_spec` before review/dispatch.
+
+        Subclasses and Layer-2 evolved `workflow.py` packages may override this hook and raise
+        `ValueError` inside `submit_exploration_update` to enforce deterministic task invariants
+        (such as mandatory zero-GPU preflight checks or resource/memory bounds) before queueing.
+        """
+        _ = (item, record_markdown, experiment_spec, evaluation_mode)
+
+    def validate_experiment_report(
+        self,
+        item: ExplorationItem,
+        report: ExperimentReport,
+    ) -> None:
+        """Validate a parsed `ExperimentReport` before persisting measurements into `ExplorationPool`.
+
+        Subclasses and Layer-2 evolved `workflow.py` packages may override this hook and raise
+        `ValueError` inside `submit_experiment_report` / `relay_experiment_result` when task-level
+        fidelity or measurement completeness invariants are unmet.
+        """
+        _ = (item, report)
+
+    def can_fast_track_screen(
+        self,
+        item: ExplorationItem,
+        *,
+        evaluation_mode: EvaluationMode | None = None,
+        had_checker_feedback: bool = False,
+    ) -> bool:
+        """Return True when a first-stage single-parent, single-unit `"screen"` probe passes preflight.
+
+        Risk-tiered gating keeps `CheckerPool` mandatory on baseline `#0`, prior Checker reworks,
+        stage promotions (`prior_stage_durations`), retries (`attempt` archives / `estimated_seconds`),
+        multi-parent syntheses, multi-unit jobs, full or unclassified sweeps, zero-run milestones,
+        and shared/parent checkouts, while fast-tracking unmeasured stage-0 `"screen"` probes.
+        """
+        item_id = item.exploration_id
+        if not item_id or item_id == BASELINE_ID or had_checker_feedback or evaluation_mode != "screen":
+            return False
+        pool = self.exploration_pool
+        item_dir = pool.item_directory(item_id, item.name)
+        if (
+            len(item.parent_exploration_ids) != 1
+            or not (item.experiment_spec and item.experiment_spec.strip())
+            or (item.required_units or 1) != 1
+            or item.prior_stage_durations
+            or item.experiment_result is not None
+            or item.estimated_seconds is not None
+            or not item.code_workspace_path
+            or pool.archived_attempt_count(item_id, name=item.name) > 0
+        ):
+            return False
+
+        checkout = Path(item.code_workspace_path)
+        if checkout.is_symlink() or not checkout.is_dir():
+            return False
+        resolved_checkout = checkout.resolve()
+        code_root = self.workspaces_directory.resolve()
+        if not inside_directory(resolved_checkout, code_root) or same_directory(
+            resolved_checkout, code_root
+        ):
+            return False
+        if not any(entry.name != ".git" for entry in resolved_checkout.iterdir()):
+            return False
+        if pool.shares_workspace_checkout(item_id, resolved_checkout):
+            return False
+
+        record_file = item_dir / "record.md"
+        return record_file.is_file() and record_file.stat().st_size > 0
 
     def active_prompts_dirs(self) -> tuple[Path, ...]:
         """Return ordered Jinja2 prompt search roots active for this workflow instance."""

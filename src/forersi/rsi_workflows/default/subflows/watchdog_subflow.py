@@ -125,9 +125,16 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
         # consecutive experiment failures). Do not reset `last_review_at` on intermediate task edits.
         interval = revision.task_submission.agent_team.watchdog_interval_seconds
         assert interval is not None  # Enforced by `submit_task` whenever Watchdog has nonzero quota.
-        min_cooldown = min(600.0, interval / 3.0)
-        next_review_at = last_review_at + interval
+        time_budget = revision.task_submission.constraints.time_budget
+        effective_interval = (
+            min(float(interval), max(300.0, time_budget / 3.0))
+            if time_budget is not None
+            else float(interval)
+        )
+        min_cooldown = min(600.0, effective_interval / 3.0)
+        next_review_at = last_review_at + effective_interval
         now = loop.time()
+
         early_wake_due = workflow.watchdog_wake.is_set() and now >= last_review_at + min_cooldown
         if now < next_review_at and not early_wake_due:
             deadline = (

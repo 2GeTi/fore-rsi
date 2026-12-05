@@ -47,7 +47,11 @@ from forersi.agent_runtimes.ephemeral import (
     terminate_ephemeral_tree,
     wait_for_leader_exit,
 )
-from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
+from forersi.agent_runtimes.installation import (
+    find_installed_cli,
+    get_or_install_cli,
+    resolve_cli_executable,
+)
 from forersi.agent_runtimes.pricing import float_field, int_field
 from forersi.agent_runtimes.tool_mcp import (
     AgentTool,
@@ -141,12 +145,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         Called by `sessions.host` before session creation and by `AgentRuntime.start()`.
         """
         if launcher := os.environ.get("FORERSI_CLAUDE_EXECUTABLE"):
-            executable = shutil.which(os.path.expanduser(launcher))
+            executable = resolve_cli_executable(os.path.expanduser(launcher))
             if executable is None:
                 raise FileNotFoundError(
                     f"FORERSI_CLAUDE_EXECUTABLE is not an executable: {launcher!r}"
                 )
-            return Path(executable).absolute()
+            return executable
         return await get_or_install_cli(
             cls.harness_name,
             Path.home() / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude"),
@@ -186,8 +190,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     async def can_open_standby(cls, *, model: str | None = None) -> bool:
         """Return non-interactively whether `claude` is installed and signed in."""
         if launcher := os.environ.get("FORERSI_CLAUDE_EXECUTABLE"):
-            found = shutil.which(os.path.expanduser(launcher))
-            executable = Path(found).absolute() if found is not None else None
+            executable = resolve_cli_executable(os.path.expanduser(launcher))
         else:
             executable = find_installed_cli(
                 cls.harness_name,
@@ -593,8 +596,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     async def reset_conversation(self) -> bool:
         """Archive `.session` while keeping prior `<uuid>.jsonl` transcripts for monotonic usage."""
         async with self.lifecycle, self.message_lock:
-            if not self.dormant:
-                await self.suspend_to_dormant_pane()
+            await self.prepare_for_conversation_reset()
             session_file = self.get_agent_file_path(".session")
             had_session = session_file.is_file()
             if had_session:
@@ -617,7 +619,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             write_private_text(history_file, "\n".join(existing) + "\n")
             session_file.unlink(missing_ok=True)
             self.conversation_id = None
-            if self.workspace_id is not None:
+            if self.workspace_id is not None and (had_session or not self.dormant):
                 self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
                 await self.suspend_to_dormant_pane()
             return had_session

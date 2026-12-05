@@ -21,6 +21,7 @@ def cli() -> int:
               +-- CalledProcessError     --> forward subprocess output to stderr, preserve code
               +-- KeyboardInterrupt      --> exit status 130
     """
+    configure_utf8_stdio()
     from forersi.main import main
 
     exit_code: int | None = None
@@ -42,6 +43,7 @@ async def run_with_shutdown_signals(application: Callable[[], Awaitable[None]]) 
     supervisor. Only the first termination signal cancels the root task so asynchronous
     `finally` cleanup blocks can run to completion even if repeated window-close signals arrive.
     """
+    configure_utf8_stdio()
     loop = asyncio.get_running_loop()
     task = cast(asyncio.Task[int], asyncio.current_task())
     shutdown_signal: int | None = None
@@ -94,6 +96,14 @@ def command_exit_status(
     elif error.stdout:
         print(error.stdout, end="", file=sys.stderr)
     return error.returncode if error.returncode >= 0 else 128 - error.returncode
+
+
+def configure_utf8_stdio() -> None:
+    """Reconfigure standard text streams to UTF-8 so piped Windows CLI I/O avoids legacy codepages."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
 
 
 if __name__ == "__main__":
