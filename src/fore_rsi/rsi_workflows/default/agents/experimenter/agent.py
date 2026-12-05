@@ -143,6 +143,15 @@ class ExperimenterAgent(BaseAgent):
         """
         if not assignments:
             return None
+        from ...subflows.experiment_leases import (
+            describe_member_runs,
+            describe_member_warm_state,
+            describe_peer_runs,
+            free_units,
+            queued_experiment_summaries,
+            resource_assignments,
+        )
+
         team = self.workflow.experiments
         self.turn_settled_ids = set()
         # Stage: Wait for any in-flight reactive background-task wakeup on this member before
@@ -207,18 +216,18 @@ class ExperimenterAgent(BaseAgent):
             "interrupted_note": primary["interrupted_note"],
             "batch_assignments": batch_entries if len(batch_entries) > 1 else [],
             "inventory": team.resource_units,
-            "free_units": list(team.free_units()),
-            "allocations": team.resource_assignments(),
-            "warm_context": team.describe_member_warm_state(self),
+            "free_units": list(free_units(team)),
+            "allocations": resource_assignments(team),
+            "warm_context": describe_member_warm_state(team, self),
             "active_experiments": [
                 run
-                for run in team.describe_member_runs(self)
+                for run in describe_member_runs(team, self)
                 if str(run["exploration_id"]) not in assigned_id_set
             ],
-            "peer_active_experiments": team.describe_peer_runs(self),
+            "peer_active_experiments": describe_peer_runs(team, self),
             "queued_experiments": [
                 q
-                for q in team.queued_experiment_summaries(self)
+                for q in queued_experiment_summaries(team, self)
                 if str(q["exploration_id"]) not in assigned_id_set
             ],
             "comparison_catalog": exploration_pool.comparison_catalog(),
@@ -290,6 +299,15 @@ class ExperimenterAgent(BaseAgent):
                 +-- no remaining due runs --> return `None` without a redundant LLM poll
                 +-- due runs remain       --> `check_experiments.j2` --> `submit_experiment_report` | `track_experiment`
         """
+        from ...subflows.experiment_leases import (
+            describe_member_runs,
+            describe_peer_runs,
+            free_units,
+            member_leased_units,
+            queued_experiment_summaries,
+            resource_assignments,
+        )
+
         team = self.workflow.experiments
         self.turn_settled_ids = set()
         # Stage: Let any concurrent reactive wakeup finish first so runs reported or rescheduled
@@ -300,7 +318,7 @@ class ExperimenterAgent(BaseAgent):
             run = team.running_experiments.get(item_id)
             if run is None or (not run.pid_exited and now < run.next_check_at):
                 self.turn_settled_ids.add(item_id)
-        all_runs = team.describe_member_runs(self)
+        all_runs = describe_member_runs(team, self)
         due_set = {item_id for item_id in due_ids if item_id not in self.turn_settled_ids}
         due_runs = [entry for entry in all_runs if str(entry["exploration_id"]) in due_set]
         if not due_runs:
@@ -314,11 +332,11 @@ class ExperimenterAgent(BaseAgent):
             "task_file": self.workflow.task.current_revision_file,
             "due_runs": due_runs,
             "other_active_runs": other_active_runs,
-            "peer_active_experiments": team.describe_peer_runs(self),
-            "your_resources": list(team.member_leased_units(self)),
-            "free_units": list(team.free_units()),
-            "allocations": team.resource_assignments(),
-            "queued_experiments": team.queued_experiment_summaries(self),
+            "peer_active_experiments": describe_peer_runs(team, self),
+            "your_resources": list(member_leased_units(team, self)),
+            "free_units": list(free_units(team)),
+            "allocations": resource_assignments(team),
+            "queued_experiments": queued_experiment_summaries(team, self),
             "comparison_catalog": self.workflow.exploration_pool.comparison_catalog(),
             "tool": report_tool,
             "track_tool": track_tool,

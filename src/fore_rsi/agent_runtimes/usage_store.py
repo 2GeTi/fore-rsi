@@ -1,0 +1,473 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Shared token-usage value models, member-stem encoding, and incremental JSONL/member LRU caches.
+
+Provides harness-neutral building blocks (`TokenUsage`, `MemberUsage`, `MemberAccumulator`,
+`iter_jsonl_dicts`, and stat-keyed `MEMBER_USAGE_CACHE`) consumed by per-adapter usage modules
+(`pi/usage.py`, `claude_code/usage.py`, `codex/usage.py`, `antigravity/usage.py`) and aggregated
+by `fore_rsi.agent_runtimes.usage`.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+from collections import OrderedDict, defaultdict
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from fore_rsi.agent_runtimes.pricing import (
+    ModelPricing,
+    estimate_call_cost,
+    float_field,
+    int_field,
+)
+from fore_rsi.config import WorkflowConfig
+
+type JsonRecordSlimmer = Callable[[dict[str, object]], dict[str, object] | None]
+
+__all__ = [
+    "AGENT_NUMBER_SUFFIX_RE",
+    "JSONL_CACHE_LOCK",
+    "JSONL_USAGE_CACHE",
+    "MAX_CACHED_TRANSCRIPTS",
+    "MEMBER_USAGE_CACHE",
+    "MemberAccumulator",
+    "MemberUsage",
+    "TokenUsage",
+    "decode_member_entry",
+    "encode_member_stem",
+    "infer_role_name",
+    "iter_jsonl_dicts",
+    "lookup_cached_member",
+    "parse_usage_map",
+    "sort_usage_map",
+    "stat_sig",
+    "store_cached_member",
+    "workgroup_rank",
+]
+
+MEMBER_ENTRY_RE = re.compile(r"^member-([0-9a-f]+)-([0-9a-f]+)(?:\.(.+))?$")
+AGENT_NUMBER_SUFFIX_RE = re.compile(r"-(\d+)$")
+BUILTIN_ROLE_NAMES: dict[str, str] = {
+    "coordinator": "Coordinator",
+    "explorer": "Explorer",
+    "checker": "Checker",
+    "experimenter": "Experimenter",
+    "watchdog": "Watchdog",
+}
+
+MAX_CACHED_TRANSCRIPTS = 16_384
+JSONL_CACHE_LOCK = threading.Lock()
+JSONL_USAGE_CACHE: OrderedDict[
+    tuple[Path, JsonRecordSlimmer], tuple[int, int, list[dict[str, object]]]
+] = OrderedDict()
+MEMBER_USAGE_CACHE: OrderedDict[tuple[object, ...], MemberUsage | None] = OrderedDict()
+
+
+@dataclass(frozen=True)
+class TokenUsage:
+    """Accumulated LLM call counts, normalized token categories, and USD cost estimate."""
+
+    turns: int = 0
+    input_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    priced_tokens: int = 0
+    unpriced_tokens: int = 0
+
+    @property
+    def total_input_tokens(self) -> int:
+        """Return total prompt tokens (`input_tokens + cache_read_tokens + cache_write_tokens`)."""
+        return self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
+
+    @property
+    def total_tokens(self) -> int:
+        """Return total prompt and completion tokens across all calls."""
+        return self.total_input_tokens + self.output_tokens
+
+    @property
+    def cache_hit_rate(self) -> float | None:
+        """Return `cache_read_tokens / total_input_tokens` in `[0.0, 1.0]`, or `None` when zero input."""
+        total_in = self.total_input_tokens
+        return (self.cache_read_tokens / total_in) if total_in > 0 else None
+
+    @property
+    def has_cost(self) -> bool:
+        """Return whether at least one token call matched a USD pricing rule or provider cost."""
+        return self.priced_tokens > 0 or self.cost_usd > 0.0
+
+    @property
+    def fully_priced(self) -> bool:
+        """Return whether every recorded token belonged to a priced model."""
+        return self.total_tokens > 0 and self.unpriced_tokens == 0
+
+    def add(self, other: TokenUsage) -> TokenUsage:
+        """Return the component-wise sum of `self` and `other`."""
+        return TokenUsage(
+            turns=self.turns + other.turns,
+            input_tokens=self.input_tokens + other.input_tokens,
+            cache_read_tokens=self.cache_read_tokens + other.cache_read_tokens,
+            cache_write_tokens=self.cache_write_tokens + other.cache_write_tokens,
+            output_tokens=self.output_tokens + other.output_tokens,
+            cost_usd=self.cost_usd + other.cost_usd,
+            priced_tokens=self.priced_tokens + other.priced_tokens,
+            unpriced_tokens=self.unpriced_tokens + other.unpriced_tokens,
+        )
+
+    def subtract(self, earlier: TokenUsage) -> TokenUsage:
+        """Return the non-negative component-wise delta `self - earlier`."""
+        return TokenUsage(
+            turns=max(0, self.turns - earlier.turns),
+            input_tokens=max(0, self.input_tokens - earlier.input_tokens),
+            cache_read_tokens=max(0, self.cache_read_tokens - earlier.cache_read_tokens),
+            cache_write_tokens=max(0, self.cache_write_tokens - earlier.cache_write_tokens),
+            output_tokens=max(0, self.output_tokens - earlier.output_tokens),
+            cost_usd=max(0.0, self.cost_usd - earlier.cost_usd),
+            priced_tokens=max(0, self.priced_tokens - earlier.priced_tokens),
+            unpriced_tokens=max(0, self.unpriced_tokens - earlier.unpriced_tokens),
+        )
+
+    def split(self, parts: int) -> list[TokenUsage]:
+        """Partition `self` into `parts` shares whose component-wise sum equals `self`."""
+        if parts <= 1:
+            return [self]
+
+        def share_int(total: int, index: int) -> int:
+            quotient, remainder = divmod(total, parts)
+            return quotient + (1 if index < remainder else 0)
+
+        cost_share = self.cost_usd / parts
+        return [
+            TokenUsage(
+                turns=share_int(self.turns, idx),
+                input_tokens=share_int(self.input_tokens, idx),
+                cache_read_tokens=share_int(self.cache_read_tokens, idx),
+                cache_write_tokens=share_int(self.cache_write_tokens, idx),
+                output_tokens=share_int(self.output_tokens, idx),
+                cost_usd=cost_share,
+                priced_tokens=share_int(self.priced_tokens, idx),
+                unpriced_tokens=share_int(self.unpriced_tokens, idx),
+            )
+            for idx in range(parts)
+        ]
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize token counts and USD cost for `runtime/usage.json`."""
+        return {
+            "turns": self.turns,
+            "input_tokens": self.input_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "cache_write_tokens": self.cache_write_tokens,
+            "output_tokens": self.output_tokens,
+            "total_tokens": self.total_tokens,
+            "cost_usd": round(self.cost_usd, 6),
+            "priced_tokens": self.priced_tokens,
+            "unpriced_tokens": self.unpriced_tokens,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object]) -> TokenUsage:
+        """Deserialize a `TokenUsage` dictionary saved in `runtime/usage.json`."""
+        return cls(
+            turns=max(0, int_field(raw, "turns")),
+            input_tokens=max(0, int_field(raw, "input_tokens")),
+            cache_read_tokens=max(0, int_field(raw, "cache_read_tokens")),
+            cache_write_tokens=max(0, int_field(raw, "cache_write_tokens")),
+            output_tokens=max(0, int_field(raw, "output_tokens")),
+            cost_usd=max(0.0, float_field(raw, "cost_usd")),
+            priced_tokens=max(0, int_field(raw, "priced_tokens")),
+            unpriced_tokens=max(0, int_field(raw, "unpriced_tokens")),
+        )
+
+
+@dataclass(frozen=True)
+class MemberUsage:
+    """Aggregated token usage and USD cost for one `(workgroup, agent, harness)` runtime record."""
+
+    workgroup: str
+    agent: str
+    role: str
+    harness: str
+    models: tuple[str, ...]
+    usage: TokenUsage
+    by_model: dict[str, TokenUsage] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize member usage for `runtime/usage.json`."""
+        return {
+            "workgroup": self.workgroup,
+            "agent": self.agent,
+            "role": self.role,
+            "harness": self.harness,
+            "models": list(self.models),
+            "usage": self.usage.to_dict(),
+            "by_model": {model: usage.to_dict() for model, usage in self.by_model.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object]) -> MemberUsage:
+        """Deserialize a `MemberUsage` entry from `runtime/usage.json`."""
+        raw_models = raw.get("models")
+        models = (
+            tuple(str(item) for item in raw_models if isinstance(item, str) and item)
+            if isinstance(raw_models, list)
+            else ()
+        )
+        raw_usage = raw.get("usage")
+        usage = TokenUsage.from_dict(raw_usage) if isinstance(raw_usage, Mapping) else TokenUsage()
+        raw_harness = str(raw.get("harness") or "").strip()
+        harness = {"antigravity": "agy", "claude_code": "claude"}.get(raw_harness, raw_harness)
+        return cls(
+            workgroup=str(raw.get("workgroup") or ""),
+            agent=str(raw.get("agent") or ""),
+            role=str(raw.get("role") or ""),
+            harness=harness,
+            models=models,
+            usage=usage,
+            by_model=parse_usage_map(raw.get("by_model")),
+        )
+
+
+class MemberAccumulator:
+    """Accumulate normalized model calls into an immutable `MemberUsage` snapshot."""
+
+    def __init__(self, workgroup: str, agent: str, role: str, harness: str) -> None:
+        """Initialize per-model token accumulators for `(workgroup, agent)` on `harness`."""
+        self.workgroup = workgroup
+        self.agent = agent
+        self.role = role
+        self.harness = harness
+        self.by_model: dict[str, TokenUsage] = defaultdict(TokenUsage)
+        self.model_order: list[str] = []
+
+    def add_call(
+        self,
+        model: str | None,
+        *,
+        input_tokens: int,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        output_tokens: int,
+        provider_cost_usd: float | None = None,
+        pricing_overrides: Mapping[str, ModelPricing],
+    ) -> None:
+        """Record one unique model call if it consumed tokens or reported positive cost."""
+        inp, cr, cw, out = (
+            max(0, input_tokens),
+            max(0, cache_read_tokens),
+            max(0, cache_write_tokens),
+            max(0, output_tokens),
+        )
+        total_tok = inp + cr + cw + out
+        if total_tok == 0 and not (provider_cost_usd and provider_cost_usd > 0.0):
+            return
+        clean_model = model.strip() if model and model.strip() else None
+        label = clean_model or f"{self.harness}:default"
+        cost, is_priced = estimate_call_cost(
+            clean_model,
+            input_tokens=inp,
+            cache_read_tokens=cr,
+            cache_write_tokens=cw,
+            output_tokens=out,
+            provider_cost_usd=provider_cost_usd,
+            custom_pricing=pricing_overrides,
+        )
+        call_usage = TokenUsage(
+            turns=1,
+            input_tokens=inp,
+            cache_read_tokens=cr,
+            cache_write_tokens=cw,
+            output_tokens=out,
+            cost_usd=cost,
+            priced_tokens=total_tok if is_priced else 0,
+            unpriced_tokens=0 if is_priced else total_tok,
+        )
+        if label not in self.by_model:
+            self.model_order.append(label)
+        self.by_model[label] = self.by_model[label].add(call_usage)
+
+    def build(self) -> MemberUsage:
+        """Finalize accumulated calls into a `MemberUsage`."""
+        total = TokenUsage()
+        for usage in self.by_model.values():
+            total = total.add(usage)
+        return MemberUsage(
+            workgroup=self.workgroup,
+            agent=self.agent,
+            role=self.role,
+            harness=self.harness,
+            models=tuple(self.model_order),
+            usage=total,
+            by_model=dict(self.by_model),
+        )
+
+
+def iter_jsonl_dicts(
+    path: Path,
+    slimmer: JsonRecordSlimmer,
+) -> Sequence[dict[str, object]]:
+    """Return slimmed JSON object rows from `path`, incrementally reading only newly appended bytes."""
+    try:
+        resolved = path.resolve()
+        stat = resolved.stat()
+    except OSError:
+        return ()
+
+    cache_key = (resolved, slimmer)
+    with JSONL_CACHE_LOCK:
+        cached = JSONL_USAGE_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stat.st_ino and cached[1] == stat.st_size:
+            JSONL_USAGE_CACHE.move_to_end(cache_key)
+            return cached[2]
+
+    start_offset = 0
+    prior_rows: list[dict[str, object]] = []
+    if cached is not None and cached[0] == stat.st_ino and stat.st_size > cached[1]:
+        start_offset = cached[1]
+        prior_rows = list(cached[2])
+
+    try:
+        with resolved.open("rb") as stream:
+            if start_offset > 0:
+                stream.seek(start_offset)
+            chunk = stream.read()
+    except OSError:
+        return prior_rows
+
+    if not chunk:
+        return prior_rows
+
+    last_newline = chunk.rfind(b"\n")
+    if last_newline == -1:
+        # Avoid advancing past a partial line still being flushed by a live CLI process.
+        try:
+            parsed = json.loads(chunk.decode("utf-8", errors="replace").strip())
+        except ValueError:
+            return prior_rows
+        if isinstance(parsed, dict) and (slim := slimmer(parsed)) is not None:
+            return [*prior_rows, slim]
+        return prior_rows
+
+    complete_bytes = chunk[: last_newline + 1]
+    new_offset = start_offset + len(complete_bytes)
+    new_rows = prior_rows
+    for raw_line in complete_bytes.decode("utf-8", errors="replace").splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and (slim := slimmer(parsed)) is not None:
+            new_rows.append(slim)
+
+    tail = chunk[last_newline + 1 :].strip()
+    transient_tail: list[dict[str, object]] = []
+    if tail:
+        try:
+            tail_parsed = json.loads(tail.decode("utf-8", errors="replace"))
+        except ValueError:
+            tail_parsed = None
+        if isinstance(tail_parsed, dict) and (slim_tail := slimmer(tail_parsed)) is not None:
+            transient_tail.append(slim_tail)
+
+    with JSONL_CACHE_LOCK:
+        JSONL_USAGE_CACHE[cache_key] = (stat.st_ino, new_offset, new_rows)
+        JSONL_USAGE_CACHE.move_to_end(cache_key)
+        while len(JSONL_USAGE_CACHE) > MAX_CACHED_TRANSCRIPTS:
+            JSONL_USAGE_CACHE.popitem(last=False)
+    return [*new_rows, *transient_tail] if transient_tail else new_rows
+
+
+def stat_sig(path: Path) -> tuple[int, int] | None:
+    """Return `(st_mtime_ns, st_size)` for `path`, or `None` when absent."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def lookup_cached_member(key: tuple[object, ...]) -> tuple[bool, MemberUsage | None]:
+    """Look up a previously computed `MemberUsage` snapshot by file-stat signature."""
+    with JSONL_CACHE_LOCK:
+        if key in MEMBER_USAGE_CACHE:
+            MEMBER_USAGE_CACHE.move_to_end(key)
+            return True, MEMBER_USAGE_CACHE[key]
+    return False, None
+
+
+def store_cached_member(key: tuple[object, ...], member: MemberUsage | None) -> None:
+    """Store a computed `MemberUsage` snapshot in the bounded LRU cache."""
+    with JSONL_CACHE_LOCK:
+        MEMBER_USAGE_CACHE[key] = member
+        MEMBER_USAGE_CACHE.move_to_end(key)
+        while len(MEMBER_USAGE_CACHE) > MAX_CACHED_TRANSCRIPTS:
+            MEMBER_USAGE_CACHE.popitem(last=False)
+
+
+def encode_member_stem(workgroup: str, agent: str) -> str:
+    """Encode `(workgroup, agent)` into `member-<workgroup_hex>-<agent_hex>`."""
+    return f"member-{workgroup.encode('utf-8').hex()}-{agent.encode('utf-8').hex()}"
+
+
+def decode_member_entry(filename: str) -> tuple[str, str, str | None] | None:
+    """Decode `member-<workgroup_hex>-<agent_hex>[.<ext>]` into `(workgroup, agent, ext)`."""
+    match = MEMBER_ENTRY_RE.match(filename)
+    if match is None:
+        return None
+    try:
+        workgroup = bytes.fromhex(match[1]).decode("utf-8")
+        agent = bytes.fromhex(match[2]).decode("utf-8")
+    except ValueError:
+        return None
+    return (workgroup, agent, match[3])
+
+
+def infer_role_name(agent_name: str, role_lookup: Mapping[str, str]) -> str:
+    """Resolve `agent_name` (`explorer-1`, `coordinator`) to its canonical role title (`Explorer`)."""
+    stem = AGENT_NUMBER_SUFFIX_RE.sub("", agent_name.strip())
+    lowered = stem.lower()
+    if lowered in role_lookup:
+        return role_lookup[lowered]
+    if lowered in BUILTIN_ROLE_NAMES:
+        return BUILTIN_ROLE_NAMES[lowered]
+    return stem.replace("_", " ").replace("-", " ").title() or agent_name
+
+
+def workgroup_rank(workgroup_name: str) -> int:
+    """Order `global` (`0`), `watchdog` (`1`), `checkers` (`2`), `experiments` (`3`), then `workgroup-N`."""
+    if workgroup_name == WorkflowConfig.GLOBAL_WORKGROUP_NAME:
+        return 0
+    if workgroup_name == "watchdog":
+        return 1
+    if workgroup_name == "checkers":
+        return 2
+    if workgroup_name == "experiments":
+        return 3
+    if match := re.fullmatch(r"workgroup-(\d+)", workgroup_name):
+        return 3 + int(match[1])
+    return 999_999
+
+
+def parse_usage_map(raw: object) -> dict[str, TokenUsage]:
+    """Parse a JSON mapping of `{label: TokenUsage}` entries."""
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        key: TokenUsage.from_dict(val)
+        for key, val in raw.items()
+        if isinstance(key, str) and isinstance(val, Mapping)
+    }
+
+
+def sort_usage_map(mapping: Mapping[str, TokenUsage]) -> dict[str, TokenUsage]:
+    """Return `mapping` ordered by descending total tokens, then key."""
+    return dict(sorted(mapping.items(), key=lambda pair: (-pair[1].total_tokens, pair[0])))

@@ -21,6 +21,7 @@ from fore_rsi.workflow_runtimes.task import TaskRevision
 from fore_rsi.workflow_runtimes.watchdog_reports import WatchdogReports
 from fore_rsi.workflow_runtimes.workgroup import Workgroup
 
+from ...subflows.experiment_leases import watchdog_snapshot
 from .tools import submit_watchdog_report
 
 if TYPE_CHECKING:
@@ -82,7 +83,7 @@ class WatchdogAgent(BaseAgent):
             "task_file": revision.revision_file_path.resolve(),
             "wake_reasons": wake_reasons,
             "pool": self.workflow.exploration_pool,
-            "experiment_runtime": self.workflow.experiments.watchdog_snapshot(),
+            "experiment_runtime": watchdog_snapshot(self.workflow.experiments),
             "budget_status": self.workflow.task.budget_status(),
             "usage_summary": {
                 "total": usage.total.to_dict(),

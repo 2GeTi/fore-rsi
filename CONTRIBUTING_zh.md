@@ -23,7 +23,7 @@ uv tool install --python 3.13 -e .
 | `src/fore_rsi/sessions/` | 独立工作流宿主进程启动与待命/恢复编排（`host.py`）、会话文件锁，以及基于 SQLite 的会话存储绑定管理（`manager.py`：`list`、`stop`、`delete`）。 |
 | `src/fore_rsi/workflow_runtimes/` | 与具体工作流无关的运行时底座：`BaseWorkflow`、`SharedCache`、`WorkflowRunner`、`BaseAgent`、`Workgroups`、`AgentScheduler`、`Task`、`ExplorationPool`、`ExperimentReport`、`WatchdogReports` 与 `KnowledgeBase`。 |
 | `src/fore_rsi/rsi_workflows/` | 工作流发现与加载（支持 `fore_rsi.workflows` 插件入口点与 `module:ClassName` 模块路径）以及内置 `default`（`DefaultWorkflow`、提示词与通用内置 `knowledge_base/`）与 `inference`（`InferenceWorkflow`、推理专项手册与专用提示词）工作流。架构与扩展接口详见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
-| `src/fore_rsi/agent_runtimes/` | 原生 Agent CLI 适配层（`pi`、`codex`、`claude_code`、`antigravity`）、安装与登录凭据检查，以及本地回环 MCP 工具宿主（[tool_mcp.py](src/fore_rsi/agent_runtimes/tool_mcp.py)、`tool_stdio.py`）。 |
+| `src/fore_rsi/agent_runtimes/` | 原生 Agent CLI 适配层（`pi`、`codex`、`claude_code`、`antigravity`）、安装与登录凭据检查、跨后端用量统计与模型定价（`usage.py`、`usage_store.py`、`pricing.py` 及各适配器下的 `<adapter>/usage.py`），以及本地回环 MCP 工具宿主（[tool_mcp.py](src/fore_rsi/agent_runtimes/tool_mcp.py)、`tool_stdio.py`）。 |
 | `src/fore_rsi/reporting/` | 实时 `report.md` 与 `explorations/frontier_brief.md` 渲染、基线对比汇总表与 Matplotlib 趋势图生成。 |
 | `src/fore_rsi/ui/tui/` | 终端工作区编排以及基于 Textual 的 `Work progress` 进展界面（探索谱系、团队视图、概览、成本、消息空间与知识库标签页）。 |
 | `terminal/` | 内置 Rust 终端复用器与工作区服务端（`terminal/vendor/` 存放第三方上游依赖源码与补丁）。 |

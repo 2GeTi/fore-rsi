@@ -22,6 +22,7 @@ from fore_rsi.agent_runtimes import (
     find_saved_member_harnesses,
     get_agent_runtime_class,
 )
+from fore_rsi.agent_runtimes.usage_store import decode_member_entry, workgroup_rank
 from fore_rsi.config import Config, WorkflowConfig
 from fore_rsi.sessions.manager import get_workflow_session_directory
 from fore_rsi.utils.terminal import (
@@ -304,17 +305,7 @@ def render_saved_member_transcript(
 
 def workgroup_order(workgroup_name: str) -> str:
     """Return a zero-free numeric sort token ordering `global`, `watchdog`, `checkers`, `experiments`, and `workgroup-N`."""
-    if workgroup_name == WorkflowConfig.GLOBAL_WORKGROUP_NAME:
-        return "0"
-    if workgroup_name == "watchdog":
-        return "1"
-    if workgroup_name == "checkers":
-        return "2"
-    if workgroup_name == "experiments":
-        return "3"
-    if match := re.fullmatch(r"workgroup-(\d+)", workgroup_name):
-        return str(3 + int(match[1]))
-    return "999999"
+    return str(workgroup_rank(workgroup_name))
 
 
 def preview_pane_key(workgroup_name: str, agent_name: str) -> str:
@@ -329,21 +320,14 @@ def discover_saved_members(session_directory: Path) -> set[tuple[str, str]]:
     )
     if not harnesses_root.is_dir():
         return set()
-    pattern = re.compile(r"^member-([0-9a-f]+)-([0-9a-f]+)(?:\..+)?$")
     candidates: set[tuple[str, str]] = set()
     for subdir in harnesses_root.iterdir():
         if not subdir.is_dir():
             continue
         for entry in subdir.iterdir():
-            match = pattern.match(entry.name)
-            if match is None:
-                continue
-            try:
-                group = bytes.fromhex(match[1]).decode("utf-8")
-                agent = bytes.fromhex(match[2]).decode("utf-8")
-            except ValueError:
-                continue
-            candidates.add((group, agent))
+            parsed = decode_member_entry(entry.name)
+            if parsed is not None:
+                candidates.add((parsed[0], parsed[1]))
     return {
         pair
         for pair in candidates

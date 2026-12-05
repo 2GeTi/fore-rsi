@@ -180,11 +180,7 @@ class ExplorerAgent(BaseAgent):
         self.reported_no_viable_direction = False
         prefix = f"{self.workgroup.workgroup_name}-{self.agent_name}"
         selecting_peers = (
-            sorted(
-                g.workgroup_name
-                for g, st in self.workflow.exploration.group_states.items()
-                if g is not self.workgroup and st.stage == "select_direction"
-            )
+            self.workflow.exploration.selecting_peer_names(exclude=self.workgroup)
             if hasattr(self.workflow, "exploration")
             else []
         )

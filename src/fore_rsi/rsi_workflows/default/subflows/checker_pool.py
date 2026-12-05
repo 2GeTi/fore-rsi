@@ -9,9 +9,9 @@
   - Prefers Checkers from a different model family (`infer_model_family`) than the submitting
     Explorer whenever heterogeneous Checker allocations are configured, reducing correlated
     same-model blind spots.
-  - Resets each Checker's conversation to a clean zero-context state between reviews once archived
-    multi-transcript usage accounting is active (`SUPPORTS_ARCHIVED_MEMBER_USAGE`), preventing
-    cross-branch context accumulation while preserving strictly monotonic token/cost totals.
+  - Resets each Checker's conversation to a clean zero-context state between reviews so sibling
+    branches never inherit prior review context while archived multi-transcript usage accounting
+    preserves strictly monotonic token and cost totals.
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
-import fore_rsi.agent_runtimes.usage as usage_module
 from fore_rsi.agent_runtimes import canonical_harness_name
 from fore_rsi.workflow_runtimes.agent_scheduler import Quota, infer_model_family
 from fore_rsi.workflow_runtimes.base_agent import AgentState
@@ -305,10 +304,8 @@ class CheckerPool:
                 self.condition.notify_all()
             return
 
-        if (
-            not self.workflow.shutting_down
-            and getattr(usage_module, "SUPPORTS_ARCHIVED_MEMBER_USAGE", False)
-            and getattr(checker.agent_runtime, "supports_conversation_reset", False)
+        if not self.workflow.shutting_down and getattr(
+            checker.agent_runtime, "supports_conversation_reset", False
         ):
             with suppress(OSError, RuntimeError):
                 await checker.reset_conversation()

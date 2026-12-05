@@ -26,6 +26,7 @@ from .i18n import COLOR_BLUE
 
 __all__ = [
     "PROSE_MAX_WIDTH",
+    "TABLE_MAX_WIDTH",
     "CleanCodeBlock",
     "CleanHeading",
     "CleanMarkdown",
@@ -48,6 +49,7 @@ __all__ = [
 ]
 
 PROSE_MAX_WIDTH = 96
+TABLE_MAX_WIDTH = 116
 
 
 class SelectableBody(Static):
