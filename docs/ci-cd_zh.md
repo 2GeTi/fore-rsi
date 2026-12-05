@@ -56,7 +56,7 @@ pull_request / push (develop, main)
   |
   +-- sdist          --> 校验 `vX.Y.Z` == `pyproject.toml` --> `uv build --sdist` --> 净室源码编译并运行 `verify_e2e.py`
   +-- linux-wheels   --> `manylinux_2_28`（`x86_64`、`aarch64`）+ `auditwheel repair` --> 净室运行 `verify_e2e.py`
-  +-- native-wheels  --> `macos-14` (arm64)、`macos-15-intel` (x86_64)、`windows-latest` (x86_64) --> 净室运行 `verify_e2e.py`
+  +-- native-wheels  --> `macos-15` (arm64)、`macos-15-intel` (x86_64)、`windows-latest` (x86_64) --> 净室运行 `verify_e2e.py`
   |
   --> publish（仅 `refs/tags/v*` 触发，`cancel-in-progress: false`）
         核验 5 个 wheel + 1 个 sdist --> 生成 `SHA256SUMS` --> PyPI OIDC 可信发布 + GitHub Release 挂载
