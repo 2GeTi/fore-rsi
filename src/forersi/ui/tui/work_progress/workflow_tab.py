@@ -75,14 +75,20 @@ def render_workflow_view(details: ProgressDetails) -> RenderableType:
     )
     meta_row = Text("  ")
     meta_row.append(stage_text, style=f"bold {stage_color}")
+    lineage_note = (
+        f"  ·  {app.tr('Seeded from')}: {manifest.seeded_from}"
+        if manifest.seeded_from
+        else ""
+    )
     meta_row.append(
         f"   {app.tr('Base workflow')}: {manifest.base_workflow_name}"
+        f"{lineage_note}"
         f"  ·  {app.tr('Session artifact')}: {rel_pkg}/",
         style="dim",
     )
     parts.append(MaxWidthBlock(meta_row, max_width=TABLE_MAX_WIDTH))
 
-    if manifest.revision >= 1:
+    if manifest.revision >= 1 or manifest.seeded_from is not None:
         cmd_row = Text("  ")
         cmd_row.append(f"{app.tr('Reuse standalone')}: ", style="dim")
         cmd_row.append(
@@ -291,12 +297,6 @@ def render_revision_card(
     ]
     if is_final_converged:
         badges.append(app.tr("Converged"))
-    if record.nudges_count > 0:
-        badges.append(app.tr("{count} nudges").format(count=record.nudges_count))
-    if record.suggested_directions_count > 0:
-        badges.append(
-            app.tr("{count} directions").format(count=record.suggested_directions_count)
-        )
     if record.explorer_concurrency_cap is not None:
         badges.append(
             app.tr("cap {cap}").format(cap=record.explorer_concurrency_cap)

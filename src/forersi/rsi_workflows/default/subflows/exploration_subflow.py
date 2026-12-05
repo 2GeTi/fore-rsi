@@ -12,7 +12,7 @@ machine and linear async round loop (`select_direction -> implement -> await exp
 
 import asyncio
 import re
-from collections import deque
+from collections import Counter, deque
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -487,7 +487,8 @@ class ExplorationSubflow:
                 if slot.direction_feedback is None:
                     if slot.required_parent_exploration_id is not None:
                         await group.member(ExplorerAgent).reset_conversation_if_bloated(
-                            max_prompt_tokens=180_000
+                            max_prompt_tokens=180_000,
+                            continuous=True,
                         )
                     else:
                         await group.member(ExplorerAgent).reset_conversation_if_bloated()
@@ -1419,21 +1420,35 @@ class ExplorationSubflow:
         self.workflow.save_checkpoint()
 
     async def replace_reconfigured_members(self, group: Workgroup) -> None:
-        """Discard failed, model-exhausted, or zero-quota members on `group` before a new round."""
+        """Discard failed, model-exhausted, or over-quota members on `group` before a new round."""
         if not group.agents:
             return
         await group.discard_failed_members()
         scheduler = self.workflow.agent_scheduler
         if group.has_active_members() and not scheduler.can_reuse_workgroup(group):
+            occupied = Counter(scheduler.active_agents.values())
             for member in tuple(group.agents.values()):
                 cfg = member.agent_runtime.agent_config
                 slot_info = scheduler.active_agents.get(member)
+                limit = (
+                    scheduler.quotas.get(type(member), {}).get(slot_info[1], 0)
+                    if slot_info is not None
+                    else 0
+                )
+                over_slot_quota = (
+                    slot_info is not None
+                    and limit != "unlimited"
+                    and occupied[slot_info] > limit
+                )
                 if (
                     slot_info is None
                     or (canonical_harness_name(cfg.harness), cfg.model)
                     in scheduler.exhausted_models
-                    or scheduler.quotas.get(type(member), {}).get(slot_info[1], 0) == 0
+                    or limit == 0
+                    or over_slot_quota
                 ):
+                    if slot_info is not None and occupied[slot_info] > 0:
+                        occupied[slot_info] -= 1
                     await group.discard_member(member)
 
     async def wait_transient_recovery(

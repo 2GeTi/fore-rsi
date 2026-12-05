@@ -159,7 +159,7 @@ forersi --session sglang-meta \
 ```
 
 - 高样本效率在线共演化（最多 3 次改版）：`MetaArchitect` 与 `MetaChecker` 运行在独立的 `meta` 工作组中（未单独配置时自动沿用 `Explorer` 与 `Checker` 的模型槽位）。团队在将探测并发限制在 2 个探索组以内的同时与 `#0` 基线预热并发生成初始工作流 `v1`，待首波探测产生真实轨迹后通过 `inspect_session_trajectories` 归因完成主跃迁改版 `v2` 并放开全量并发，中后期至多再精调一次 `v3`（或提前判定 `converged`）即静默挂起。
-- 独立产物空间与直接复用：演进生成的 `workflow.py`、`prompts/` 覆盖模板、`knowledge_base/` 及 `revisions/v1..v3/` 快照严格作为会话产物保存在 `<output-dir>/<session>/meta_workflow/` 内，不会改写 ForeRSI 安装目录中的 `rsi_workflows/` 源码；后续新会话或 `forersi resume` 可直接通过 `--workflow outputs/sglang-meta/meta_workflow` 作为标准第一层工作流运行；凡针对 ForeRSI 自身 `base` 代码的改进提案均以 `.patch` 形式保存在 `<session>/meta_workflow/base_patches/` 供人类审阅。
+- 独立产物空间、实时热挂载与跨会话继承：演进生成的 `workflow.py`（及升级工作架构、机制与 Harness 的辅助模块）、`prompts/` 覆盖模板、`knowledge_base/` 及 `revisions/v0..v3/` 快照严格保存在 `<output-dir>/<session>/meta_workflow/` 内并实时热挂载至在跑团队，不会改写 ForeRSI 安装目录中的 `rsi_workflows/` 源码；后续新会话既可通过 `--workflow outputs/sglang-meta/meta_workflow` 作为标准一层工作流独立运行，也可通过 `--workflow meta:outputs/sglang-meta/meta_workflow` 在新任务上继续二层演进，或在启动 `meta_*` 时通过 `--reference sglang-meta` 自动继承历史演进包；凡针对 ForeRSI 自身 `base` 代码的改进提案均以 `.patch` 形式保存在 `<session>/meta_workflow/base_patches/` 供人类审阅。
 
 ### 由外部操作员手动执行实验
 

@@ -484,6 +484,15 @@ async def submit_next_action(
         adoptable_conditions = item.adoptable_conditions if item.experiment_result else []
         if unknown := set(adopted_conditions).difference(adoptable_conditions):
             raise ValueError(f"Only conditions with valid measurements can be adopted. Check: {', '.join(sorted(unknown))}.")
+        dedup_adopted = list(dict.fromkeys(adopted_conditions))
+        explorer.workflow.validate_conclusion_submission(
+            item,
+            action=action,
+            analysis_summary=analysis_summary,
+            adopted_conditions=dedup_adopted,
+            publish=publish,
+            conclusion_markdown=conclusion_record,
+        )
         record = f"\n**Next action — {action}:** {analysis_summary}\n"
         if conclusion_record:
             record += f"\n{conclusion_record}\n"
@@ -491,7 +500,7 @@ async def submit_next_action(
             item_id,
             record_entry=record,
             analysis_summary=analysis_summary,
-            adopted_conditions=list(dict.fromkeys(adopted_conditions)),
+            adopted_conditions=dedup_adopted,
         )
     except (OSError, ValidationError, ValueError) as error:
         raise ToolError(str(error)) from error

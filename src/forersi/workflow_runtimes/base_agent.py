@@ -4,6 +4,7 @@
 """Base agent role class managing step-scoped MCP submissions, turn lifecycles, and peer mail."""
 
 import asyncio
+import inspect
 import json
 import re
 import time
@@ -252,16 +253,75 @@ class BaseAgent:
             bound_tools.append(register_agent_tool(list_team_members, caller=self))
         if not any(tool.__name__ == delegate_subagent.__name__ for tool in bound_tools):
             bound_tools.append(register_agent_tool(delegate_subagent, caller=self))
+        self.core_tools: tuple[AgentTool, ...] = tuple(bound_tools)
+        self.core_observed_tools: tuple[AgentTool, ...] = tuple(
+            self.observe_tool_submission(tool) for tool in self.core_tools
+        )
+        self.extra_tool_names: frozenset[str] = frozenset()
+        self.extra_tool_fingerprints: tuple[tuple[str, str, str], ...] = ()
+        self.pending_tool_refresh = False
         self.agent_runtime = create_agent_runtime(
             agent_config,
             workflow_directory=workflow.session_directory,
             workgroup_name=workgroup.workgroup_name,
             agent_name=agent_name,
             tool_mcp_host=workflow.tool_mcp_host,
-            tools=[*(self.observe_tool_submission(tool) for tool in bound_tools)],
+            tools=self.core_observed_tools,
         )
+        self.sync_extra_role_tools(workflow.extra_role_tools(self), initial=True)
         self.agent_runtime.on_model_selection_changed = workflow.publish_agent_states
         self.agent_runtime.ephemeral_subagent_count = lambda: self.active_ephemeral_subagents
+
+    def sync_extra_role_tools(
+        self,
+        extra_tools: Sequence[AgentTool],
+        *,
+        initial: bool = False,
+    ) -> bool:
+        """Install or hot-replace workflow `extra_role_tools` on this member's `MCPServer`."""
+        core_names = {tool.__name__ for tool in self.core_tools}
+        selected: dict[str, AgentTool] = {}
+        for tool in extra_tools:
+            if not callable(tool):
+                continue
+            name = getattr(tool, "__name__", "")
+            if not name or name in core_names:
+                logger.warning(
+                    "Skipping extra role tool {!r} on {} (empty or shadows core role tool).",
+                    name,
+                    self.get_full_name(),
+                )
+                continue
+            selected[name] = tool
+
+        fingerprints = tuple(
+            (
+                name,
+                str(inspect.signature(tool)),
+                inspect.getdoc(tool) or "",
+            )
+            for name, tool in selected.items()
+        )
+        server = self.agent_runtime.tool_mcp
+        for prior_name in self.extra_tool_names:
+            with suppress(Exception):
+                server.remove_tool(prior_name)
+        extra_observed: list[AgentTool] = []
+        for tool in selected.values():
+            observed = self.observe_tool_submission(tool)
+            server.add_tool(observed, structured_output=True)
+            extra_observed.append(observed)
+
+        self.extra_tool_names = frozenset(selected)
+        self.agent_runtime.tools = (*self.core_observed_tools, *extra_observed)
+        changed = fingerprints != self.extra_tool_fingerprints
+        self.extra_tool_fingerprints = fingerprints
+        if not initial and changed:
+            if not self.agent_runtime.dormant and not self.agent_runtime.is_entry_pane:
+                self.pending_tool_refresh = True
+            self.agent_runtime.refresh_agent_config()
+            return True
+        return False
 
     def update_system_prompt(self, system_prompt: str) -> None:
         """Update `self.system_prompt` and refresh on-disk/runtime instructions for future turns."""
@@ -718,6 +778,7 @@ class BaseAgent:
 
     async def reset_conversation(self) -> bool:
         """Archive and reset this member's native conversation at a clean unit-of-work boundary."""
+        self.pending_tool_refresh = False
         if (
             self.state in (AgentState.RETIRED, AgentState.FAILED)
             or self.agent_runtime.is_entry_pane
@@ -733,28 +794,50 @@ class BaseAgent:
         self,
         *,
         max_prompt_tokens: int = DEFAULT_CONVERSATION_RESET_TOKENS,
+        continuous: bool = False,
     ) -> bool:
         """Archive and reset this member's native conversation at a clean boundary when bloated.
 
         Called between completed exploration rounds and drained experiment waves so stale
         multi-hundred-thousand-token transcripts do not accumulate across independent units of work
-        while preserving `self.inbox` and cumulative session usage.
+        while preserving `self.inbox` and cumulative session usage. Also rotates cleanly when
+        hot-mounted `extra_role_tools` require native CLI `tools/list` re-discovery.
         """
         if (
             self.state in (AgentState.RETIRED, AgentState.FAILED)
             or self.agent_runtime.is_entry_pane
             or self.agent_runtime.closed
         ):
+            self.pending_tool_refresh = False
             return False
+        if self.pending_tool_refresh:
+            reset = await self.reset_conversation()
+            if reset:
+                logger.info(
+                    "{} reset native conversation at clean boundary to refresh hot-mounted MCP tools",
+                    self.get_full_name(),
+                )
+            return reset
+        custom_limit = self.base_workflow.role_conversation_reset_tokens(
+            self.role_name, continuous=continuous
+        )
+        effective_limit = (
+            custom_limit
+            if isinstance(custom_limit, int)
+            and not isinstance(custom_limit, bool)
+            and custom_limit > 0
+            else max_prompt_tokens
+        )
         prompt_tokens = self.latest_prompt_tokens()
-        if prompt_tokens < max_prompt_tokens:
+        if prompt_tokens < effective_limit:
             return False
         reset = await self.reset_conversation()
         if reset:
             logger.info(
-                "{} reset native conversation at clean boundary (prior prompt={} tokens)",
+                "{} reset native conversation at clean boundary (prior prompt={} tokens, limit={})",
                 self.get_full_name(),
                 prompt_tokens,
+                effective_limit,
             )
         return reset
 

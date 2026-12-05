@@ -63,6 +63,7 @@ __all__ = [
     "MetaWorkflowStore",
     "SourceStatMap",
     "load_workflow_class_from_file",
+    "read_enclosing_manifest",
     "resolve_workflow_path_spec",
     "snapshot_source_tree_stats",
 ]
@@ -100,8 +101,6 @@ class MetaRevisionRecord(BaseModel):
     stage: MetaRevisionStage
     summary: RequiredText
     changed_files: list[SingleLineText] = Field(default_factory=list)
-    nudges_count: int = Field(default=0, ge=0)
-    suggested_directions_count: int = Field(default=0, ge=0)
     explorer_concurrency_cap: int | None = Field(default=None, ge=1)
     pool_item_count: int = Field(default=0, ge=0)
     recorded_at: SingleLineText
@@ -128,6 +127,7 @@ class MetaWorkflowManifest(BaseModel):
     base_workflow_name: SingleLineText
     base_import_module: SingleLineText
     base_class_name: SingleLineText
+    seeded_from: SingleLineText | None = None
     revision: int = Field(default=0, ge=0, le=MAX_META_REVISIONS)
     max_revisions: int = Field(default=MAX_META_REVISIONS, ge=1, le=MAX_META_REVISIONS)
     converged: bool = False
@@ -142,7 +142,7 @@ class MetaWorkflowManifest(BaseModel):
         if self.converged or self.revision >= self.max_revisions:
             return "converged"
         if self.revision == 0:
-            return "bootstrapping"
+            return "probing" if self.seeded_from is not None else "bootstrapping"
         if self.history and self.history[-1].stage != "bootstrap":
             return "observing"
         if self.revision == 1:
@@ -228,16 +228,16 @@ class MetaWorkflowStore:
         return self.revisions_dir / f"v{revision}"
 
     def active_package_directory(self, manifest: MetaWorkflowManifest | None = None) -> Path:
-        """Return the immutable committed `revisions/vK/` snapshot when available, else `<slug>/`."""
+        """Return the immutable committed `revisions/vK/` (or seeded `v0/`) snapshot when available."""
         active = manifest or self.read_manifest()
-        if active is not None and active.revision >= 1:
+        if active is not None and (active.revision >= 1 or active.seeded_from is not None):
             snap = self.revision_snapshot_directory(active.revision)
             if snap.is_dir():
                 return snap
         return self.package_directory(active)
 
     def restore_working_package(self, manifest: MetaWorkflowManifest | None = None) -> None:
-        """Reset `<slug>/` to the latest committed `revisions/vK/` snapshot (or clean `v0` scaffold).
+        """Reset `<slug>/` to the latest committed `revisions/vK/` (or seeded `v0/`) snapshot.
 
         Called by `MetaEvolutionSubflow.run_round` whenever an evolution attempt is rejected,
         cancelled, or interrupted so unapproved edits never linger in `<slug>/`.
@@ -246,7 +246,7 @@ class MetaWorkflowStore:
         if active is None:
             return
         pkg = self.package_directory(active)
-        if active.revision >= 1:
+        if active.revision >= 1 or active.seeded_from is not None:
             snap = self.revision_snapshot_directory(active.revision)
             if snap.is_dir():
                 if pkg.exists():
@@ -334,6 +334,60 @@ class MetaWorkflowStore:
         self.ensure_package_files(manifest)
         self.save_manifest(manifest)
         self.write_readme(manifest)
+        return manifest
+
+    def seed_from_package(
+        self,
+        source_package_dir: Path,
+        *,
+        seeded_from: str,
+    ) -> MetaWorkflowManifest:
+        """Seed `<session>/meta_workflow/<slug>/` and immutable `revisions/v0/` from `source_package_dir`."""
+        existing = self.read_manifest()
+        if existing is not None:
+            self.ensure_package_files(existing)
+            return existing
+
+        resolved_src = source_package_dir.expanduser().resolve()
+        wf_src = resolved_src / "workflow.py"
+        if not wf_src.is_file():
+            raise ValueError(f"Cannot seed meta_workflow without workflow.py: {resolved_src}")
+        enclosing = read_enclosing_manifest(resolved_src)
+        if enclosing is not None and PYTHON_IDENT_RE.fullmatch(enclosing.workflow_slug):
+            slug = enclosing.workflow_slug
+            class_name = enclosing.class_name
+        else:
+            slug = self.default_slug
+            class_name = discover_workflow_class_name(wf_src)
+
+        manifest = MetaWorkflowManifest(
+            workflow_slug=slug,
+            class_name=class_name,
+            base_workflow_name=self.base_workflow_name,
+            base_import_module=self.base_import_module,
+            base_class_name=self.base_class_name,
+            seeded_from=seeded_from.strip(),
+            active_stage="probing",
+        )
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.base_patches_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pkg = self.package_directory(manifest)
+        if pkg.exists():
+            shutil.rmtree(pkg)
+        shutil.copytree(
+            resolved_src,
+            pkg,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "README.md"),
+        )
+        self.ensure_package_files(manifest)
+        self.write_readme(manifest)
+        self.archive_revision_snapshot(manifest, 0)
+        write_private_text(
+            self.changelog_path,
+            "# Meta-Workflow Evolution Changelog\n\n"
+            f"Seeded baseline `v0` from `{manifest.seeded_from}`.\n",
+        )
+        self.save_manifest(manifest)
         return manifest
 
     def set_active_stage(
@@ -436,8 +490,6 @@ class MetaWorkflowStore:
         summary: str,
         changed_files: Sequence[str],
         converged: bool = False,
-        nudges_count: int = 0,
-        suggested_directions_count: int = 0,
         explorer_concurrency_cap: int | None = None,
         pool_item_count: int = 0,
         calibrated_trajectories: bool = False,
@@ -455,8 +507,6 @@ class MetaWorkflowStore:
             stage=stage,
             summary=summary.strip(),
             changed_files=clean_files,
-            nudges_count=nudges_count,
-            suggested_directions_count=suggested_directions_count,
             explorer_concurrency_cap=explorer_concurrency_cap,
             pool_item_count=max(0, pool_item_count),
             recorded_at=timestamp,
@@ -660,9 +710,10 @@ def resolve_workflow_path_spec(raw_spec: str) -> str | None:
                 json.loads(manifest_file.read_text(encoding="utf-8"))
             )
             snap_wf = resolved_dir / REVISIONS_DIR_NAME / f"v{manifest.revision}" / "workflow.py"
+            has_committed_snap = manifest.revision >= 1 or manifest.seeded_from is not None
             wf_file = (
                 snap_wf.resolve()
-                if manifest.revision >= 1 and snap_wf.is_file()
+                if has_committed_snap and snap_wf.is_file()
                 else (resolved_dir / manifest.workflow_slug / "workflow.py").resolve()
             )
             if not wf_file.is_file():
@@ -670,8 +721,8 @@ def resolve_workflow_path_spec(raw_spec: str) -> str | None:
             return f"{wf_file}:{manifest.class_name}"
         wf_file = (resolved_dir / "workflow.py").resolve()
         if wf_file.is_file():
-            if manifest_cls := read_enclosing_manifest_class_name(resolved_dir):
-                return f"{wf_file}:{manifest_cls}"
+            if enclosing := read_enclosing_manifest(resolved_dir):
+                return f"{wf_file}:{enclosing.class_name}"
             cls_name = discover_workflow_class_name(wf_file)
             return f"{wf_file}:{cls_name}"
         if looks_like_path:
@@ -683,9 +734,9 @@ def resolve_workflow_path_spec(raw_spec: str) -> str | None:
     if candidate.is_file() and candidate.suffix == ".py":
         resolved = candidate.resolve()
         if resolved.name == "workflow.py" and (
-            manifest_cls := read_enclosing_manifest_class_name(resolved.parent)
+            enclosing := read_enclosing_manifest(resolved.parent)
         ):
-            return f"{resolved}:{manifest_cls}"
+            return f"{resolved}:{enclosing.class_name}"
         return f"{resolved}:{discover_workflow_class_name(resolved)}"
 
     if looks_like_path:
@@ -693,8 +744,8 @@ def resolve_workflow_path_spec(raw_spec: str) -> str | None:
     return None
 
 
-def read_enclosing_manifest_class_name(package_dir: Path) -> str | None:
-    """Return `manifest.class_name` in O(1) when `package_dir` is `<slug>/` or `revisions/vK/`."""
+def read_enclosing_manifest(package_dir: Path) -> MetaWorkflowManifest | None:
+    """Return enclosing `MetaWorkflowManifest` in O(1) when `package_dir` is `<slug>/` or `revisions/vK/`."""
     parent = package_dir.parent
     parent_manifest = parent / MANIFEST_FILENAME
     if parent_manifest.is_file():
@@ -702,14 +753,13 @@ def read_enclosing_manifest_class_name(package_dir: Path) -> str | None:
             json.loads(parent_manifest.read_text(encoding="utf-8"))
         )
         if package_dir.name == manifest.workflow_slug:
-            return manifest.class_name
+            return manifest
     if parent.name == REVISIONS_DIR_NAME and REVISION_DIR_RE.fullmatch(package_dir.name):
         root_manifest = parent.parent / MANIFEST_FILENAME
         if root_manifest.is_file():
-            manifest = MetaWorkflowManifest.model_validate(
+            return MetaWorkflowManifest.model_validate(
                 json.loads(root_manifest.read_text(encoding="utf-8"))
             )
-            return manifest.class_name
     return None
 
 
@@ -757,12 +807,16 @@ def load_workflow_class_from_file(module_file: Path, class_name: str) -> type[An
 
 
 def load_module_from_file(module_file: Path) -> ModuleType:
-    """Execute `module_file` (initializing its enclosing package when `__init__.py` exists)."""
+    """Execute `module_file` (binding its package root to `manifest.workflow_slug` across `revisions/vK/`)."""
     resolved = module_file.expanduser().resolve()
     if not resolved.is_file() or resolved.suffix != ".py":
         raise ValueError(f"Workflow file must be an existing `.py` module: {module_file}")
-    parent_dir = str(resolved.parent.parent)
-    pkg_name = resolved.parent.name
+    enclosing_manifest = read_enclosing_manifest(resolved.parent)
+    pkg_name = (
+        enclosing_manifest.workflow_slug
+        if enclosing_manifest is not None
+        else resolved.parent.name
+    )
     is_package = bool(
         PYTHON_IDENT_RE.fullmatch(pkg_name) and (resolved.parent / "__init__.py").is_file()
     )
@@ -771,8 +825,9 @@ def load_module_from_file(module_file: Path) -> ModuleType:
         if is_package
         else f"forersi_dynamic_{next(DYNAMIC_MODULE_SEQ)}"
     )
+    parent_dir = str(resolved.parent.parent)
     added_path = False
-    if is_package and parent_dir not in sys.path:
+    if is_package and enclosing_manifest is None and parent_dir not in sys.path:
         sys.path.insert(0, parent_dir)
         added_path = True
     try:
@@ -789,6 +844,7 @@ def load_module_from_file(module_file: Path) -> ModuleType:
             )
             if pkg_spec is not None and pkg_spec.loader is not None:
                 pkg_mod = importlib.util.module_from_spec(pkg_spec)
+                pkg_mod.__path__ = [str(resolved.parent)]
                 sys.modules[pkg_name] = pkg_mod
                 pkg_spec.loader.exec_module(pkg_mod)
         spec = importlib.util.spec_from_file_location(mod_qualname, resolved)
@@ -952,6 +1008,10 @@ def validate_evolved_hook_signatures(
             ) from error
 
     hook_specs: tuple[tuple[str, tuple[object, ...], dict[str, object]], ...] = (
+        ("effective_team_roles", (None, {}), {}),
+        ("extra_role_tools", (None, None), {}),
+        ("role_conversation_reset_tokens", (None, "Explorer"), {"continuous": False}),
+        ("effective_watchdog_interval_seconds", (None, 3600), {"time_budget": None}),
         ("validate_direction_submission", (None, None, ""), {}),
         (
             "validate_exploration_submission",
@@ -959,6 +1019,17 @@ def validate_evolved_hook_signatures(
             {"record_markdown": "", "experiment_spec": None, "evaluation_mode": None},
         ),
         ("validate_experiment_report", (None, None, None), {}),
+        (
+            "validate_conclusion_submission",
+            (None, None),
+            {
+                "action": "start_new_round",
+                "analysis_summary": "",
+                "adopted_conditions": (),
+                "publish": False,
+                "conclusion_markdown": None,
+            },
+        ),
         (
             "can_fast_track_screen",
             (None, None),
@@ -992,14 +1063,22 @@ def render_initial_workflow_source(manifest: MetaWorkflowManifest) -> str:
         'PROMPTS_DIR = (PACKAGE_DIR / "prompts").resolve()\n'
         'KNOWLEDGE_BASE_DIR = (PACKAGE_DIR / "knowledge_base").resolve()\n\n\n'
         f"class {manifest.class_name}({manifest.base_class_name}):\n"
-        f'    """Task-adapted workflow overlay evolved from `{manifest.base_workflow_name}`.\n\n'
-        "    Overridable attributes and live hooks (shared identically across `meta_*` and standalone runs):\n"
-        "      - `explorer_quota_cap: int | None = None` (optional steady-state Explorer concurrency cap)\n"
-        "      - `evolved_prompt_context(cls, session_directory)` / `extra_prompt_context(self)` -> `dict[str, object]`\n"
-        "      - `validate_direction_submission(self, submission, record_markdown)` -> raise `ValueError`\n"
-        "      - `validate_exploration_submission(self, item, *, record_markdown, experiment_spec, evaluation_mode)`\n"
-        "      - `validate_experiment_report(self, item, report)` -> raise `ValueError`\n"
-        "      - `can_fast_track_screen(self, item, *, evaluation_mode=None, had_checker_feedback=False)` -> `bool`\n"
+        f'    """Task-adapted workflow evolved from `{manifest.base_workflow_name}`.\n\n'
+        "    Hot-mountable across `meta_*` and standalone `--workflow` runs across three pillars:\n"
+        "      1. Architecture & Harness topology:\n"
+        "         - `explorer_quota_cap: int | None = None`\n"
+        "         - `effective_team_roles(self, roles)` -> `dict[str, list[AgentAllocation]]`\n"
+        "         - `role_conversation_reset_tokens(self, role_name, *, continuous=False)` -> `int | None`\n"
+        "      2. Mechanisms & Custom Role Tools:\n"
+        "         - `extra_role_tools(self, agent)` -> `Sequence[AgentTool]`\n"
+        "         - `effective_watchdog_interval_seconds(self, interval_seconds, *, time_budget=None)` -> `float`\n"
+        "         - `validate_direction_submission(self, submission, record_markdown)` -> raise `ValueError`\n"
+        "         - `validate_exploration_submission(self, item, *, record_markdown, experiment_spec, evaluation_mode)`\n"
+        "         - `validate_experiment_report(self, item, report)` -> raise `ValueError`\n"
+        "         - `validate_conclusion_submission(self, item, *, action, analysis_summary, adopted_conditions, publish, conclusion_markdown=None)`\n"
+        "         - `can_fast_track_screen(self, item, *, evaluation_mode=None, had_checker_feedback=False)` -> `bool`\n"
+        "      3. Prompt & Knowledge overlays:\n"
+        "         - `evolved_prompt_context(cls, session_directory)` / `extra_prompt_context(self)` -> `dict[str, object]`\n"
         '    """\n\n'
         f'    workflow_name = "{manifest.workflow_slug}"\n'
         f"    prompts_dirs = (PROMPTS_DIR, *{manifest.base_class_name}.prompts_dirs)\n"

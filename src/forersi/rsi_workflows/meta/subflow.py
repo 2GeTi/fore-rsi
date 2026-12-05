@@ -98,12 +98,14 @@ class MetaEvolutionSubflow:
         self.workgroup: Workgroup | None = None
 
     def needs_cold_bootstrap(self, manifest: MetaWorkflowManifest) -> bool:
-        """Return True when `t=0` bootstrap has a generic base (`default`) or `--reference` history.
+        """Return True when `t=0` bootstrap has an unseeded `default` base or `--reference` history.
 
-        Domain-specialized workflows such as `meta_inference` already ship curated role prompts and
-        playbooks; when no `--reference` trajectories are attached, deferring the first LLM evolution
-        round until Probe Wave 1 avoids blind zero-evidence prompt churn while keeping `cap = 2`.
+        Domain-specialized workflows (`meta_inference`) and sessions already seeded from an evolved
+        `meta_workflow` (`manifest.seeded_from`) skip zero-evidence `t=0` prompt churn and evolve
+        from live trajectories instead.
         """
+        if manifest.seeded_from is not None:
+            return False
         return manifest.base_workflow_name == "default" or bool(self.workflow.reference_sessions)
 
     def has_calibrated_trajectories(self, manifest: MetaWorkflowManifest) -> bool:
@@ -134,9 +136,9 @@ class MetaEvolutionSubflow:
         self.workflow.set_explorer_quota_cap(cap)
 
     def prepare_for_launch(self) -> None:
-        """Scaffold or remount `<session>/meta_workflow/` and sync Explorer cap before Layer 1 starts."""
-        manifest = self.workflow.meta_store.ensure_scaffold()
-        if manifest.revision >= 1:
+        """Scaffold, seed, or remount `<session>/meta_workflow/` and sync Explorer cap before Layer 1 starts."""
+        manifest = self.workflow.ensure_meta_scaffold()
+        if manifest.revision >= 1 or manifest.seeded_from is not None:
             self.workflow.mount_evolved_package(manifest)
         self.workflow.meta_store.set_active_stage(manifest, self.resting_stage(manifest))
         self.sync_explorer_cap(manifest)
@@ -144,10 +146,12 @@ class MetaEvolutionSubflow:
     async def run(self, start_revision: TaskRevision | None = None) -> None:
         """Drive bounded (`<= 3` revisions) online workflow evolution concurrently with Layer 1."""
         try:
+            if self.workflow.evolved_workflow_cls is not None:
+                await self.workflow.sync_live_team_roles()
             probe_baseline_progress: dict[str, tuple[str, int]] = {}
             probe_friction_watermark = 0
             while not self.should_stop():
-                manifest = self.workflow.meta_store.ensure_scaffold()
+                manifest = self.workflow.ensure_meta_scaffold()
                 stage_now = self.resting_stage(manifest)
                 self.sync_explorer_cap(manifest)
                 if stage_now == "converged":
@@ -245,8 +249,12 @@ class MetaEvolutionSubflow:
         submission: WorkflowEvolutionSubmission,
     ) -> None:
         """Persist `submission` into `MetaWorkflowStore`, hot-mount it, and sync Explorer quota cap."""
-        manifest = self.workflow.meta_store.ensure_scaffold()
-        if submission.converged and not submission.changed_files and manifest.revision >= 1:
+        manifest = self.workflow.ensure_meta_scaffold()
+        if (
+            submission.converged
+            and not submission.changed_files
+            and (manifest.revision >= 1 or manifest.seeded_from is not None)
+        ):
             manifest = self.workflow.meta_store.mark_converged(
                 manifest, note=submission.summary
             )
@@ -265,8 +273,6 @@ class MetaEvolutionSubflow:
                 summary=submission.summary,
                 changed_files=submission.changed_files,
                 converged=submission.converged,
-                nudges_count=len(submission.nudges),
-                suggested_directions_count=len(submission.suggested_directions),
                 explorer_concurrency_cap=declared_cap,
                 pool_item_count=len(self.workflow.exploration_pool.list()),
                 calibrated_trajectories=(
@@ -279,7 +285,7 @@ class MetaEvolutionSubflow:
 
     def publish_stage(self, stage: MetaActiveStage) -> None:
         """Persist `manifest.active_stage` and trigger a live report refresh."""
-        manifest = self.workflow.meta_store.ensure_scaffold()
+        manifest = self.workflow.ensure_meta_scaffold()
         if manifest.active_stage != stage:
             self.workflow.meta_store.set_active_stage(manifest, stage)
             self.workflow.request_report_refresh()

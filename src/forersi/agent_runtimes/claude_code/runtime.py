@@ -119,6 +119,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.workflow_turn: str | None = None
         self.failure: str | None = None
         self.launched_max_subagents: int | None = agent_config.max_subagents
+        self.launched_tool_names: tuple[str, ...] = tuple(tool.__name__ for tool in self.tools)
         self.config_restart_pending = False
         self.headless_executable: Path | None = None
         self.headless_runner_task: asyncio.Task[None] | None = None
@@ -245,6 +246,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if self.agent_config.max_subagents == 0:
             disallowed_tools.extend(["Task", "Agent"])
         self.launched_max_subagents = self.agent_config.max_subagents
+        self.launched_tool_names = tuple(tool.__name__ for tool in self.tools)
         self.config_restart_pending = False
         options = [
             *session_arguments,
@@ -315,6 +317,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if self.agent_config.max_subagents == 0:
             disallowed_tools.extend(["Task", "Agent"])
         self.launched_max_subagents = self.agent_config.max_subagents
+        self.launched_tool_names = tuple(tool.__name__ for tool in self.tools)
         self.config_restart_pending = False
 
         options = [
@@ -625,11 +628,15 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             return had_session
 
     def refresh_agent_config(self) -> None:
-        """Rewrite `.instructions.md` and schedule a resume restart if `max_subagents=0` toggled."""
+        """Rewrite `.instructions.md` and schedule a resume restart if subagent or tool flags changed."""
         instructions = self.get_agent_file_path(".instructions.md")
         if instructions.is_file() and (prompt := self.effective_system_prompt()) is not None:
             write_private_text(instructions, prompt)
-        if (self.launched_max_subagents == 0) != (self.agent_config.max_subagents == 0):
+        current_tools = tuple(tool.__name__ for tool in self.tools)
+        if (
+            (self.launched_max_subagents == 0) != (self.agent_config.max_subagents == 0)
+            or self.launched_tool_names != current_tools
+        ):
             self.config_restart_pending = True
 
     def launch_environment(self) -> dict[str, str]:
