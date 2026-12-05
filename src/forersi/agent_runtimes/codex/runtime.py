@@ -330,7 +330,7 @@ class CodexAgentRuntime(AgentRuntime):
             )
             self.thread = None
             self.saved_thread_id = None
-            if self.workspace_id is not None:
+            if self.workspace_id is not None and (archived or not self.dormant):
                 await self.suspend_to_dormant_pane()
             return archived
 

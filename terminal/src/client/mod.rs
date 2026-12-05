@@ -1200,6 +1200,12 @@ async fn run_client_loop(
                     write_stream.active_surface_available(),
                 );
                 if state.shell.is_some() {
+                    if will_query_host_cell_size {
+                        if let Some((width_px, height_px)) = reported_cell_size_from_events(&events)
+                        {
+                            store_reported_cell_size(&reported_cell_size, width_px, height_px);
+                        }
+                    }
                     if events.iter().any(|event| {
                         matches!(event, crate::protocol::ClientInputEvent::FocusGained)
                     }) {

@@ -551,11 +551,12 @@ class ExplorationGraph(ScrollView):
             )
         if live and manifest.is_evolving_round and manifest.revision < manifest.max_revisions:
             next_rev = manifest.revision + 1
+            is_bootstrap = manifest.resolved_active_stage() == "bootstrapping"
             specs.append(
                 (
                     MetaWorkflowNode(next_rev),
                     COLOR_LAVENDER,
-                    self.app.tr("Bootstrapping…" if next_rev == 1 else "Evolving…"),
+                    self.app.tr("Bootstrapping…" if is_bootstrap else "Evolving…"),
                     "●",
                     self.app.team_graph.localize_group_badge("meta"),
                     True,
@@ -566,7 +567,7 @@ class ExplorationGraph(ScrollView):
                 (
                     MetaWorkflowNode(1),
                     COLOR_LAVENDER,
-                    self.app.tr("Paused"),
+                    self.app.tr("Probing") if live else self.app.tr("Paused"),
                     "◌",
                     self.app.team_graph.localize_group_badge("meta"),
                     False,

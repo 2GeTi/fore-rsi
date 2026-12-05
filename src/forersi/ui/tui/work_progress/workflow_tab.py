@@ -104,11 +104,15 @@ def render_workflow_view(details: ProgressDetails) -> RenderableType:
         app.selected.revision if isinstance(app.selected, MetaWorkflowNode) else None
     )
     if not manifest.history:
-        boot_msg = (
-            app.tr("Bootstrapping initial workflow v1 alongside #0 warm-up…")
-            if app.show_live_progress
-            else app.tr("Paused")
-        )
+        resolved_stage = manifest.resolved_active_stage()
+        if not app.show_live_progress:
+            boot_msg = app.tr("Paused")
+        elif resolved_stage == "probing":
+            boot_msg = app.tr("Collecting Probe Wave 1 trajectories before evolving v1…")
+        elif resolved_stage in ("evolving_probe", "evolving_coevolve"):
+            boot_msg = app.tr("Evolving workflow…")
+        else:
+            boot_msg = app.tr("Bootstrapping initial workflow v1 alongside #0 warm-up…")
         parts.append(
             MaxWidthBlock(Text(f"  ◌ {boot_msg}", style="dim"), max_width=PROSE_MAX_WIDTH)
         )

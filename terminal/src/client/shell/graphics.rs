@@ -63,6 +63,7 @@ impl ClientShellState {
     pub(super) fn kitty_brand_logo_active(&self) -> bool {
         self.config.fore_rsi
             && self.kitty_graphics_enabled
+            && !self.graphics.scope().is_empty()
             && self.graphics_cell_size.width_px >= 4
             && self.graphics_cell_size.height_px >= 8
             && self.endpoint_error.is_none()

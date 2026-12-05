@@ -3842,6 +3842,16 @@ async def run_meta_workflow_checks(
         or "truncated" not in excerpt
     ):
         raise AssertionError(f"Unexpected `read_bounded_markdown` truncation output: {excerpt!r}")
+    huge_md = scratch / "bounded-huge-check.md"
+    huge_md.write_text("HUGE_HEAD\n" + ("y" * 120_000) + "\nHUGE_TAIL\n", encoding="utf-8")
+    huge_excerpt = read_bounded_markdown(huge_md, max_chars=800)
+    if (
+        huge_excerpt is None
+        or "HUGE_HEAD" not in huge_excerpt
+        or "HUGE_TAIL" not in huge_excerpt
+        or "truncated ~" not in huge_excerpt
+    ):
+        raise AssertionError(f"Unexpected seek-bounded `read_bounded_markdown` output: {huge_excerpt!r}")
     git_ws = scratch / "diff-check-ws"
 
     def prepare_and_summarize_git_ws() -> str | None:
@@ -4240,6 +4250,7 @@ async def run_meta_workflow_checks(
 
         # Verify live probe banner `(probe)` and `bootstrap_workflow` pre-node activity.
         saved_manifest = meta_app.meta_manifest
+        saved_wf_state = meta_app.workflow_state
         assert saved_manifest is not None
         try:
             meta_app.meta_manifest = saved_manifest.model_copy(
@@ -4268,8 +4279,37 @@ async def run_meta_workflow_checks(
                 raise AssertionError(
                     f"Unexpected probe masthead or prenode: masthead={probe_masthead!r}, prenode={meta_prenode!r}"
                 )
+
+            meta_app.meta_manifest = saved_manifest.model_copy(
+                update={"revision": 0, "history": [], "converged": False, "active_stage": "probing"}
+            )
+            meta_app.workflow_state = forersi.WorkflowState.RUNNING
+            cold_specs = meta_app.graph.build_meta_chain_specs(meta_app.meta_manifest, live=True)
+            cold_wf_console = Console(file=io.StringIO(), width=120, record=True)
+            cold_wf_console.print(render_workflow_view(meta_app.details))
+            cold_wf_txt = cold_wf_console.export_text()
+            meta_app.team_graph.show_team(
+                AgentTeamSnapshot(
+                    members=(
+                        AgentMemberSnapshot("meta", "metaarchitect-1", "MetaArchitect", "sleeping"),
+                    )
+                ),
+                live=True,
+                completed=False,
+            )
+            cold_team_txt = str(meta_app.team_graph.canvas_surface.render())
+            if (
+                len(cold_specs) != 1
+                or cold_specs[0][2] != "Probing"
+                or "Collecting Probe Wave 1 trajectories before evolving v1" not in cold_wf_txt
+                or "(v0/3)" not in cold_team_txt
+            ):
+                raise AssertionError(
+                    f"Unexpected cold `meta_inference` TUI rendering:\nspecs={cold_specs!r}\nwf={cold_wf_txt!r}\nteam={cold_team_txt!r}"
+                )
         finally:
             meta_app.meta_manifest = saved_manifest
+            meta_app.workflow_state = saved_wf_state
 
         await meta_app.action_select_meta_revision(1)
         await meta_app.action_toggle_meta_file("workflow.py")

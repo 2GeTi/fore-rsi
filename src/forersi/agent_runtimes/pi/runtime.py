@@ -355,7 +355,7 @@ class PiAgentRuntime(AgentRuntime):
                 archive_path = self.session_directory / f"archive-{uuid4().hex}.jsonl"
                 record.replace(archive_path)
                 archived = True
-            if self.workspace_id is not None:
+            if self.workspace_id is not None and (archived or not self.dormant):
                 await self.suspend_to_dormant_pane()
             return archived
 

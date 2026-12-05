@@ -616,7 +616,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             write_private_text(history_file, "\n".join(existing) + "\n")
             session_file.unlink(missing_ok=True)
             self.conversation_id = None
-            if self.workspace_id is not None:
+            if self.workspace_id is not None and (had_session or not self.dormant):
                 self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
                 await self.suspend_to_dormant_pane()
             return had_session

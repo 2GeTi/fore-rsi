@@ -552,7 +552,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.conversation_id = None
             self.expected_launch_id = None
             self.reset_subagent_session_watermark()
-            if self.workspace_id is not None:
+            if self.workspace_id is not None and (archived or not self.dormant):
                 await self.suspend_to_dormant_pane()
             return archived
 
