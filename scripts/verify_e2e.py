@@ -453,7 +453,7 @@ async def verify_end_to_end(
         # Verify detached `forersi-terminal` servers self-exit without recreating `session.json`
         # if their session socket (or socket directory on Unix) is unlinked externally.
         orphan_term_name = "orphan-sock-check"
-        await run_terminal(["server", "start"], orphan_term_name)
+        await run_terminal(["server", "start"], orphan_term_name, capture_output=True)
         orphan_state_dir = user_state_dir() / "sessions" / orphan_term_name
         orphan_sock = orphan_state_dir / "herdr.sock"
         if not orphan_sock.exists():
