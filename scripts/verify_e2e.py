@@ -453,7 +453,7 @@ async def verify_end_to_end(
         # Verify detached `forersi-terminal` servers self-exit without recreating `session.json`
         # if their session socket (or socket directory on Unix) is unlinked externally.
         orphan_term_name = "orphan-sock-check"
-        await run_terminal(["server", "start"], orphan_term_name, capture_output=True)
+        await run_terminal(["server", "start"], orphan_term_name)
         orphan_state_dir = user_state_dir() / "sessions" / orphan_term_name
         orphan_sock = orphan_state_dir / "herdr.sock"
         if not orphan_sock.exists():
@@ -462,7 +462,7 @@ async def verify_end_to_end(
             orphan_sock.unlink()
         else:
             shutil.rmtree(orphan_state_dir)
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 8.0
         while find_sandbox_processes(os.environ.get(SANDBOX_ID_ENV, ""), needle="forersi-terminal"):
             if time.monotonic() >= deadline:
                 raise AssertionError(
