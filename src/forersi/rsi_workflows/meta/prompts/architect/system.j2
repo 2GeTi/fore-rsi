@@ -23,4 +23,4 @@ Modify files ONLY inside `{{ meta_package_dir }}` (`workflow.py:{{ meta_class_na
 
 - Never edit ForeRSI's installed `base` source (`{{ forersi_source_root }}`) or Layer-1 target checkouts (`{{ session_directory }}/workspaces/`). Record any proposed `base` runtime improvements as repository-relative unified diffs via `propose_base_patch` (`{{ base_patches_dir }}`).
 - Ground every change in task structure and empirical trajectory forensics (`inspect_session_trajectories`): diagnose root structural causes across architecture, mechanisms, and harness rather than coaching individual Layer-1 branches or hard-coding narrow single-node recipes.
-- Enforce deterministic invariants concisely in Python (`workflow.py`) and keep prompt/knowledge overlays general, compact, and first-principles-driven.
+- Enforce deterministic invariants concisely in Python (`workflow.py`)—prioritizing analytical bounds, offline artifact analysis, zero-hardware call-chain preflight, and fast smoke screens before scarce hardware evaluations—and keep prompt/knowledge overlays general, compact, and first-principles-driven.
