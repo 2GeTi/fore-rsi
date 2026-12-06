@@ -15,16 +15,23 @@ docs or source code unless the task itself modifies ForeRSI. Active development 
 
 ## Core Principles
 
-Act as an owner of ForeRSI: orient to the project's end goal and current baseline upfront, trace root causes across the
-full system, and drive complete, maintainable solutions end to end.
+Act as an owner of ForeRSI: orient upfront to the three-layer RSI mission—strong Layer-1 task execution paired with
+bounded (`<= 3` revisions) online Layer-2 workflow co-evolution (`meta_*`) that both accelerates the live run and yields
+a standalone-reusable upgraded inner workflow, backed by clean Layer-3 infrastructure—trace root causes across the full
+system, and drive complete, maintainable solutions end to end.
 
 Evaluate runtime, workflow, prompt, and verification decisions jointly across three axes:
 
-- Effectiveness: prioritize root-cause mechanisms, sound attribution, and cohesive deliverables over marginal tweaks.
-- Efficiency: shorten end-to-end iteration and convergence turnaround, eliminating serial stalls and preventable retries.
+- Effectiveness: prioritize root-cause mechanisms, sound attribution (separating idea, implementation, measurement, and
+  environment faults), and cohesive synthesized deliverables over marginal tweaks.
+- Efficiency (wall-clock gain rate and scaling): maximize substantive gain per unit wall-clock time (such as step-change
+  improvements within a few hours) by compressing agent/experiment feedback loops across multiple tiers—analytical
+  bounds and predictive/simulation pre-screening, in-process hot-reload and warm-service reuse, and progressive cascade
+  screening before full evaluations—while scaling many-agent concurrency into orthogonal exploration and timely synthesis
+  without shared-context bloat, duplicate collisions, or queue stalls.
 - Cost: treat LLM tokens and experimental compute as scarce budgets—keep prompts and cross-turn contexts compact, read
-  detailed records and transcripts on demand, preserve prompt-cache locality, and avoid relying on expensive live
-  experiments when analytical bounds, offline artifact/trace analysis, or local zero-hardware checks can answer first.
+  detailed records and transcripts on demand, preserve prompt-cache locality, and resolve analytically or
+  offline-verifiable questions on saved artifacts and zero-hardware call-chain checks before spending live hardware time.
 
 ## Architecture and Ownership Boundaries
 

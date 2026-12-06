@@ -32,7 +32,7 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.reporting import BASELINE_ID, compute_ancestors_map
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import remove_directory_tree, write_private_text
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
@@ -608,7 +608,7 @@ def import_reference_knowledge(reference_dir: Path, dest_kb: KnowledgeBase) -> i
                 imported += 1
             except (OSError, ValueError) as error:
                 target_path.unlink(missing_ok=True)
-                shutil.rmtree(target_assets_dir, ignore_errors=True)
+                remove_directory_tree(target_assets_dir, ignore_errors=True)
                 logger.warning(
                     "Skipped importing reference {} entry '{}': {}",
                     kind,

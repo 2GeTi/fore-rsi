@@ -4653,10 +4653,17 @@ async def run_meta_workflow_checks(
         raise AssertionError(
             f"Expected `--reference` meta session to seed & mount `revisions/v0/` at t=0: {seeded_ref_manifest}"
         )
+    from forersi.utils.paths import remove_directory_tree
+
+    ro_probe = lineage_ref_wf.meta_store.package_directory(seeded_ref_manifest) / "readonly_probe.txt"
+    ro_probe.write_text("readonly\n", encoding="utf-8")
+    ro_probe.chmod(0o444)
     (lineage_ref_wf.meta_store.package_directory(seeded_ref_manifest) / "workflow.py").write_text(
         "# corrupted working copy\n", encoding="utf-8"
     )
     lineage_ref_wf.meta_store.restore_working_package(seeded_ref_manifest)
+    if ro_probe.exists():
+        raise AssertionError("Expected `restore_working_package` to clear read-only working files.")
     lineage_ref_wf.validate_candidate_package()
 
     disposable_src_meta = scratch / "disposable-src-meta" / "meta_workflow"
@@ -4671,7 +4678,7 @@ async def run_meta_workflow_checks(
         workflow=WorkflowConfig(workflow_name=meta_dir_spec),
     )
     seeded_runner = create_workflow_runner(seeded_cli_cfg)
-    shutil.rmtree(disposable_src_meta.parent)
+    remove_directory_tree(disposable_src_meta.parent)
     seeded_colon_wf = seeded_runner.workflow
     if (
         seeded_runner.workflow_spec != "meta_default"
@@ -4682,6 +4689,15 @@ async def run_meta_workflow_checks(
             f"`--workflow meta:<dir>` did not materialize a self-contained seeded session: {seeded_runner.workflow_spec}"
         )
 
+    lineage_ref_wf.task.publish_task(meta_wf.task.current_task.task_submission)
+    await lineage_ref_wf.sync_live_team_roles()
+    unchanged_quota_ev = lineage_ref_wf.agent_scheduler.quota_changed
+    await lineage_ref_wf.sync_live_team_roles()
+    if not unchanged_quota_ev.is_set():
+        raise AssertionError(
+            "Expected `sync_live_team_roles` to wake `quota_changed` even when quotas are unchanged."
+        )
+
     bad_role_pkg = lineage_ref_wf.meta_store.package_directory(seeded_ref_manifest)
     good_wf_text = (bad_role_pkg / "workflow.py").read_text(encoding="utf-8")
     (bad_role_pkg / "workflow.py").write_text(
@@ -4689,7 +4705,6 @@ async def run_meta_workflow_checks(
         + "\n    def effective_team_roles(self, roles):\n        return {'Explorer': []}\n",
         encoding="utf-8",
     )
-    lineage_ref_wf.task.publish_task(meta_wf.task.current_task.task_submission)
     try:
         bad_cls = lineage_ref_wf.validate_candidate_package()
         await lineage_ref_wf.validate_candidate_runtime_policies(bad_cls)

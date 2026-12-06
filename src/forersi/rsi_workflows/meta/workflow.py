@@ -628,11 +628,17 @@ class MetaWorkflowMixin(DefaultWorkflow):
         current_rev = self.task.current_task
         if current_rev is None:
             return
+        prior_quota_event = self.agent_scheduler.quota_changed
         effective_roles = self.effective_team_roles(
             current_rev.task_submission.agent_team.roles
         )
         async with self.agent_scheduler.role_quota_update(effective_roles):
             pass
+        if self.agent_scheduler.quota_changed is prior_quota_event:
+            # Wake schedule-sensitive loops (`run_watchdog_subflow`) even when quotas stay constant
+            # so hot-mounted `effective_watchdog_interval_seconds` overrides apply without delay.
+            prior_quota_event.set()
+            self.agent_scheduler.quota_changed = asyncio.Event()
         if hasattr(self, "experiments"):
             self.experiments.request_team_update(None, current_rev)
         if self.checker_pool is not None:
