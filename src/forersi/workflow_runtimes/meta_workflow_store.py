@@ -37,7 +37,7 @@ from jinja2 import (
 from jinja2.meta import find_referenced_templates
 from pydantic import BaseModel, ConfigDict, Field
 
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import remove_directory_tree, write_private_text
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.knowledge_base import (
     INDEX_FILENAME,
@@ -250,7 +250,7 @@ class MetaWorkflowStore:
             snap = self.revision_snapshot_directory(active.revision)
             if snap.is_dir():
                 if pkg.exists():
-                    shutil.rmtree(pkg)
+                    remove_directory_tree(pkg)
                 shutil.copytree(
                     snap,
                     pkg,
@@ -258,7 +258,7 @@ class MetaWorkflowStore:
                 )
                 return
         if pkg.exists():
-            shutil.rmtree(pkg)
+            remove_directory_tree(pkg)
         self.ensure_package_files(active)
 
     def workflow_file_spec(self, manifest: MetaWorkflowManifest | None = None) -> str:
@@ -373,7 +373,7 @@ class MetaWorkflowStore:
         self.base_patches_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         pkg = self.package_directory(manifest)
         if pkg.exists():
-            shutil.rmtree(pkg)
+            remove_directory_tree(pkg)
         shutil.copytree(
             resolved_src,
             pkg,
@@ -558,7 +558,7 @@ class MetaWorkflowStore:
         self.revisions_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         dest = self.revision_snapshot_directory(revision)
         if dest.exists():
-            shutil.rmtree(dest)
+            remove_directory_tree(dest)
         shutil.copytree(
             pkg,
             dest,
