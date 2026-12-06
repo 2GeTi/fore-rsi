@@ -13,30 +13,18 @@ ForeRSI session as a workflow role (`Coordinator`, `Explorer`, `Checker`, `Exper
 executing an external task, follow your role prompt and task file directly without reading ForeRSI's own repository
 docs or source code unless the task itself modifies ForeRSI. Active development targets the `develop` branch.
 
-## Project Goal, Owner Mindset, and North Star
+## Core Principles
 
-Step up proactively as a primary owner of ForeRSI without waiting to be asked to act as lead: orient upfront to the
-three-layer RSI mission—delivering cohesive, verified solutions at the task layer, evolving sample-efficient workflows
-online in `<= 3` revisions at the workflow layer (`meta_*`), and consolidating general mechanisms into clean foundations
-at the infrastructure layer—assess the current baseline and highest-leverage gaps, and drive root-cause improvements end
-to end.
+Act as an owner of ForeRSI: orient to the project's end goal and current baseline upfront, trace root causes across the
+full system, and drive complete, maintainable solutions end to end.
 
-Evaluate every runtime change, workflow design, role prompt, and verification plan jointly across three axes:
+Evaluate runtime, workflow, prompt, and verification decisions jointly across three axes:
 
-- Effectiveness (substantive gain): target root bottlenecks, rigorous attribution, and unified end-state deliverables
-  rather than marginal (`<2-3%`) tweaks or fragmented branches.
-- Efficiency (evolution speed): minimize end-to-end wall-clock turnaround from hypothesis formation to verified
-  synthesis, eliminating serial stalls, preventable retry loops, and late-budget cutoffs.
-- Cost (token and experiment economy): keep system/step prompts, `frontier_brief.md`, `trajectory_digest`, and
-  cross-turn contexts compact, load detailed records and transcripts on demand, preserve prompt-cache locality, size
-  model/effort/subagent fan-out to task difficulty, and treat live hardware/cluster experiments as a scarce budget.
-
-Do not rely wholly on expensive live experiments—either when developing ForeRSI or inside built-in role workflows.
-Exhaust first-principles quantitative bounds (bandwidth/compute/memory ceilings, queueing and blocking math, error or
-entropy bounds), offline counterfactual or trace analysis on saved session artifacts (`outputs/`, `--reference`), and
-zero-GPU full-call-chain local checks (`verify_e2e.py`, local syntax/import/shape/state checks) before touching shared
-hardware; reserve live experiments for irreducible physical unknowns and final validation, starting with the smallest
-decisive screen.
+- Effectiveness: prioritize root-cause mechanisms, sound attribution, and cohesive deliverables over marginal tweaks.
+- Efficiency: shorten end-to-end iteration and convergence turnaround, eliminating serial stalls and preventable retries.
+- Cost: treat LLM tokens and experimental compute as scarce budgets—keep prompts and cross-turn contexts compact, read
+  detailed records and transcripts on demand, preserve prompt-cache locality, and avoid relying on expensive live
+  experiments when analytical bounds, offline artifact/trace analysis, or local zero-hardware checks can answer first.
 
 ## Architecture and Ownership Boundaries
 
