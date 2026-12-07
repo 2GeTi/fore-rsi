@@ -9044,14 +9044,111 @@ async def verify_checker_pool_and_subagents() -> None:
                 "tool": "submit_next_action",
             },
         )
-        if "Two-stage fused kernel." not in conc_rendered or "engine.py" not in conc_rendered:
+        if (
+            "Two-stage fused kernel." not in conc_rendered
+            or "engine.py" not in conc_rendered
+            or 'reserve `"continue_exploration"` only when opening an immediate direct child node'
+            not in conc_rendered
+        ):
             raise AssertionError(
-                f"Expected inline `record.md` and workspace diff in `conclude_exploration.j2`:\n{conc_rendered}"
+                f"Expected inline `record.md`, workspace diff, and continuation guidance in `conclude_exploration.j2`:\n{conc_rendered}"
             )
         sub_digest = build_trajectory_digest(sub_sess)
         digest_progress = sub_digest["explorations"]["metric_progress"]  # type: ignore[index]
         if not digest_progress or digest_progress[0]["best_source"] != "#1":
             raise AssertionError(f"Expected `metric_progress` in trajectory digest, got {digest_progress}")
+
+        # Verify Priority-1 `ready_to_conclude` preempts a held `required_parent_exploration_id`
+        # without losing continuation lineage or prematurely reclaiming a retired parent's checkout.
+        from forersi.rsi_workflows.default.checkpoint import load_checkpoint
+
+        cont_parent_ws = sub_wf.workspaces_directory / "retired-cont-parent"
+        cont_parent_ws.mkdir(parents=True, exist_ok=True)
+        write_private_text(cont_parent_ws / "parent.py", "PARENT = 1\n")
+        cont_parent_id = sub_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Retired Continuation Parent",
+                description="Completed analysis before retirement",
+                status="retired",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(cont_parent_ws),
+                analysis_summary="Partial kernel gain isolated for direct child continuation.",
+            ),
+            task_revision_number=1,
+        )
+        ready_item_ws = sub_wf.workspaces_directory / "settled-ready-item"
+        ready_item_ws.mkdir(parents=True, exist_ok=True)
+        write_private_text(ready_item_ws / "ready.py", "READY = 1\n")
+        ready_item_id = sub_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Settled Ready Item",
+                description="Finished measurement awaiting Priority-1 conclusion",
+                status="exploring",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ready_item_ws),
+                experiment_result="Measured 900 tok/s.",
+            ),
+            task_revision_number=1,
+        )
+        test_slot = sub_wf.exploration.slot("explorer-1")
+        test_slot.dormant = False
+        test_slot.idle_search_state = None
+        test_slot.begin_round(NewExplorationRound(required_parent_exploration_id=cont_parent_id))
+        await sub_wf.exploration.park_slot_dormant(test_slot)
+        if list(sub_wf.exploration.pending_continuation_parents) != [cont_parent_id]:
+            raise AssertionError(
+                "Expected `park_slot_dormant` to stash `required_parent_exploration_id` onto "
+                f"`pending_continuation_parents`, got {list(sub_wf.exploration.pending_continuation_parents)}"
+            )
+        sub_wf.save_checkpoint()
+        reloaded_ckpt = load_checkpoint(sub_sess)
+        if reloaded_ckpt.pending_continuation_parents != [cont_parent_id]:
+            raise AssertionError(
+                f"Expected `pending_continuation_parents` in checkpoint.json, got {reloaded_ckpt.pending_continuation_parents}"
+            )
+        test_slot.dormant = False
+        test_slot.begin_round(
+            NewExplorationRound(
+                required_parent_exploration_id=sub_wf.exploration.pop_continuation_parent()
+            )
+        )
+        sub_wf.exploration.enqueue_ready_conclusion(ready_item_id)
+        observed_order: list[str] = []
+        orig_drive_item = sub_wf.exploration.drive_item
+        orig_select_direction = sub_wf.exploration.select_direction
+
+        async def record_drive_item(
+            slot_arg: Any, item_id_arg: str, *, reset_on_entry: bool = False
+        ) -> Any:
+            del slot_arg, reset_on_entry
+            observed_order.append(f"conclude:{item_id_arg}")
+            await sub_wf.exploration.reclaim_workspaces_if_needed()
+            if not cont_parent_ws.is_dir():
+                raise AssertionError(
+                    "Stashed `pending_continuation_parents` checkout was prematurely deleted during Priority-1 conclusion!"
+                )
+            sub_wf.exploration_pool.update(ready_item_id, status="retired")
+            return NewExplorationRound()
+
+        async def record_select_direction(slot_arg: Any, assignment_arg: Any) -> Any:
+            del slot_arg
+            observed_order.append(f"propose:{assignment_arg.required_parent_exploration_id}")
+            return None
+
+        sub_wf.exploration.drive_item = record_drive_item  # type: ignore[method-assign]
+        sub_wf.exploration.select_direction = record_select_direction  # type: ignore[method-assign]
+        try:
+            round1 = await sub_wf.exploration.execute_slot_round(test_slot)
+            test_slot.begin_round(round1 if isinstance(round1, NewExplorationRound) else None)
+            await sub_wf.exploration.execute_slot_round(test_slot)
+        finally:
+            sub_wf.exploration.drive_item = orig_drive_item  # type: ignore[method-assign]
+            sub_wf.exploration.select_direction = orig_select_direction  # type: ignore[method-assign]
+            await sub_wf.exploration.reclaim_workspaces_if_needed()
+        if observed_order != [f"conclude:{ready_item_id}", f"propose:{cont_parent_id}"]:
+            raise AssertionError(
+                f"Expected Priority-1 conclusion ahead of deferred continuation parent, got {observed_order}"
+            )
 
         sub_wf.consume_watchdog_wake_reasons()
         sub_wf.exploration.record_settlement_telemetry()

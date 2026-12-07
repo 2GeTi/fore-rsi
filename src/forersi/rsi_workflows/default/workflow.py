@@ -558,6 +558,7 @@ class DefaultWorkflow(BaseWorkflow):
             update={
                 "explorer_pool_slots": [],
                 "pending_conclusion_items": [],
+                "pending_continuation_parents": [],
                 "experiment_queue_hints": {},
                 "interrupted_runs": {},
             }
@@ -778,6 +779,7 @@ class DefaultWorkflow(BaseWorkflow):
             experimenter_pool_agents=self.experiments.snapshot_agent_names(),
             explorer_pool_slots=self.exploration.snapshot_slot_checkpoints(),
             pending_conclusion_items=self.exploration.snapshot_pending_conclusions(),
+            pending_continuation_parents=list(self.exploration.pending_continuation_parents),
             requested_directions=list(self.exploration.requested_directions),
             experiment_queue_hints=self.experiments.snapshot_queue_hints(),
             interrupted_runs=self.experiments.snapshot_interrupted_runs(),
