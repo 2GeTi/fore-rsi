@@ -119,12 +119,15 @@ def collect_single_agy_member(
     acp_cost_usd = read_acp_usd_cost(cost_file)
     root_cids = tuple(cid for cid in dict.fromkeys((*history_cids, conv_id)) if cid)
     root_sources = [
-        (cid, tp) for cid in root_cids if (tp := find_agy_transcript(cid)) is not None
+        (cid, tp)
+        for cid in root_cids
+        if (tp := find_agy_transcript(cid, agy_dir=agy_dir, member_stem=member_stem)) is not None
     ]
     sub_sources = [
         (sub_id, sub_tp)
-        for sub_id in discover_agy_descendant_ids(root_cids)
-        if (sub_tp := find_agy_transcript(sub_id)) is not None
+        for sub_id in discover_agy_descendant_ids(root_cids, agy_dir=agy_dir)
+        if (sub_tp := find_agy_transcript(sub_id, agy_dir=agy_dir, member_stem=member_stem))
+        is not None
     ]
     if not root_sources and not sub_sources and acp_cost_usd is None:
         return None
@@ -168,7 +171,7 @@ def latest_agy_prompt_tokens(agy_dir: Path, stem: str) -> int:
         conv_id = id_file.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return 0
-    if not conv_id or (tp := find_agy_transcript(conv_id)) is None:
+    if not conv_id or (tp := find_agy_transcript(conv_id, agy_dir=agy_dir, member_stem=stem)) is None:
         return 0
     latest = 0
     for record in iter_jsonl_dicts(tp, slim_agy_record):
@@ -181,32 +184,44 @@ def latest_agy_prompt_tokens(agy_dir: Path, stem: str) -> int:
     return max(0, latest)
 
 
-def find_agy_transcript(conversation_id: str) -> Path | None:
-    """Locate Antigravity's `transcript.jsonl` for `conversation_id` across CLI and IDE stores."""
+def find_agy_transcript(
+    conversation_id: str,
+    *,
+    agy_dir: Path | None = None,
+    member_stem: str | None = None,
+) -> Path | None:
+    """Locate Antigravity's `transcript.jsonl` in workflow-owned `conversations/` or `~/.gemini`."""
+    rel_log = Path(".system_generated") / "logs" / "transcript.jsonl"
+    if agy_dir is not None:
+        conv_root = agy_dir / "conversations"
+        if member_stem is not None:
+            owned = conv_root / member_stem / conversation_id / rel_log
+            if owned.is_file():
+                return owned.resolve()
+        elif conv_root.is_dir():
+            for match in conv_root.glob(f"*/{conversation_id}/.system_generated/logs/transcript.jsonl"):
+                if match.is_file():
+                    return match.resolve()
     native_root = Path.home() / ".gemini"
     for store in ("antigravity-cli", "antigravity"):
-        candidate = (
-            native_root
-            / store
-            / "brain"
-            / conversation_id
-            / ".system_generated"
-            / "logs"
-            / "transcript.jsonl"
-        )
+        candidate = native_root / store / "brain" / conversation_id / rel_log
         if candidate.is_file():
-            return candidate
+            return candidate.resolve()
     return None
 
 
-def discover_agy_descendant_ids(root_ids: Iterable[str]) -> tuple[str, ...]:
+def discover_agy_descendant_ids(
+    root_ids: Iterable[str],
+    *,
+    agy_dir: Path | None = None,
+) -> tuple[str, ...]:
     """Return unique descendant subagent conversation UUIDs spawned via `invoke_subagent`."""
     seen: set[str] = {cid.lower() for cid in root_ids if cid}
     descendants: list[str] = []
     frontier = [cid for cid in root_ids if cid]
     while frontier:
         current = frontier.pop(0)
-        tp = find_agy_transcript(current)
+        tp = find_agy_transcript(current, agy_dir=agy_dir)
         if tp is None:
             continue
         for record in iter_jsonl_dicts(tp, slim_agy_record):
@@ -338,7 +353,7 @@ def build_agy_dir_signature(agy_dir: Path) -> tuple[object, ...]:
                 cid = ""
             if cid:
                 root_cids.append(cid)
-                if (tp := find_agy_transcript(cid)) is not None:
+                if (tp := find_agy_transcript(cid, agy_dir=agy_dir, member_stem=child.stem)) is not None:
                     tp_sig = stat_sig(tp)
         elif suffix == ".history-ids":
             hist_sigs: list[tuple[str, tuple[int, int] | None]] = []
@@ -350,12 +365,12 @@ def build_agy_dir_signature(agy_dir: Path) -> tuple[object, ...]:
                 cid = raw_cid.strip()
                 if cid:
                     root_cids.append(cid)
-                    tp = find_agy_transcript(cid)
+                    tp = find_agy_transcript(cid, agy_dir=agy_dir, member_stem=child.stem)
                     hist_sigs.append((cid, stat_sig(tp) if tp is not None else None))
             tp_sig = tuple(hist_sigs)
         entries.append((child.name, child_sig, tp_sig))
-    for sub_id in discover_agy_descendant_ids(root_cids):
-        sub_tp = find_agy_transcript(sub_id)
+    for sub_id in discover_agy_descendant_ids(root_cids, agy_dir=agy_dir):
+        sub_tp = find_agy_transcript(sub_id, agy_dir=agy_dir)
         entries.append((f"subagent:{sub_id}", None, stat_sig(sub_tp) if sub_tp is not None else None))
     return tuple(entries)
 

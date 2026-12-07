@@ -56,6 +56,7 @@ from .native_status import (
     status_line_environment,
     status_line_settings,
 )
+from .record_file import agy_member_conversations_dir, bind_agy_member_conversations
 from .usage import (
     AGY_SUBAGENT_CREATED_RE,
     discover_agy_descendant_ids,
@@ -293,6 +294,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.server_name = self.ensure_mcp_server_name()
         if self.id_file.is_file():
             self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
+        self.sync_owned_conversations()
         self.expected_launch_id = self.conversation_id
         self.status_file.unlink(missing_ok=True)
         self.prepare_member_customizations(system_prompt=self.system_prompt_text)
@@ -521,6 +523,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         if self.id_file.is_file():
             with suppress(OSError, ValueError):
                 self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
+        self.sync_owned_conversations()
         self.prepare_member_customizations(
             system_prompt=system_prompt if system_prompt is not None else self.system_prompt_text
         )
@@ -542,6 +545,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         async with self.lifecycle, self.message_lock:
             current_id = self.native_session_id()
             await self.prepare_for_conversation_reset()
+            self.sync_owned_conversations(current_id)
             archived = False
             if current_id is not None:
                 history_file = self.get_agent_file_path(".history-ids")
@@ -841,6 +845,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
         agent = await self.get_agent()
         if agent is None:
+            self.sync_owned_conversations()
             return
         target = str(agent["terminal_id"])
         await run_terminal(
@@ -866,13 +871,22 @@ class AntigravityAgentRuntime(AgentRuntime):
                 )
             except subprocess.CalledProcessError:
                 pass
+        self.sync_owned_conversations()
 
     @classmethod
     def has_saved_member(
         cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
     ) -> bool:
-        """Return whether this Antigravity member already owns a persisted `<member>.id` UUID."""
-        return cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".id").is_file()
+        """Return whether this Antigravity member owns a persisted `.id`, `.history-ids`, or `conversations/` tree."""
+        id_path = cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".id")
+        conv_dir = agy_member_conversations_dir(id_path)
+        return (
+            id_path.is_file()
+            or cls.member_file_path(
+                workflow_directory, workgroup_name, agent_name, ".history-ids"
+            ).is_file()
+            or (conv_dir.is_dir() and any(conv_dir.iterdir()))
+        )
 
     async def is_healthy(self) -> bool:
         """Return whether the native `agy` terminal pane, headless runner, or dormant state is healthy."""
@@ -896,26 +910,21 @@ class AntigravityAgentRuntime(AgentRuntime):
         _, active_on_disk, _ = self.inspect_subagent_state(include_child_mtime=False)
         return active_on_disk + self.pending_step_spawns
 
+    def sync_owned_conversations(self, *extra_ids: str | None) -> None:
+        """Bind native `brain/<uuid>` trees into `<session>/runtime/harnesses/agy/conversations/`."""
+        bind_agy_member_conversations(self.id_file, self.conversation_id, *extra_ids)
+
     def conversation_files(self) -> tuple[Path, ...]:
-        """Return native `transcript.jsonl` files for this member's bound `conversation_id`."""
+        """Return workflow-owned (or first-turn native) `transcript.jsonl` for `conversation_id`."""
         conv_id = self.native_session_id()
         if conv_id is None:
             return ()
-        native_root = Path.home() / ".gemini"
-        roots = [
-            (native_root / store / "brain" / conv_id).resolve()
-            for store in ("antigravity-cli", "antigravity")
-        ]
-        records: list[Path] = []
-        for root in roots:
-            path = (root / ".system_generated/logs/transcript.jsonl").resolve()
-            if not path.is_relative_to(root):
-                raise ValueError(
-                    f"Antigravity transcript is outside this member's conversation: {path}"
-                )
-            if path.is_file() and path not in records:
-                records.append(path)
-        return tuple(records)
+        tp = find_agy_transcript(
+            conv_id,
+            agy_dir=self.id_file.parent,
+            member_stem=self.id_file.stem,
+        )
+        return (tp,) if tp is not None else ()
 
     @classmethod
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
@@ -933,6 +942,11 @@ class AntigravityAgentRuntime(AgentRuntime):
                 for raw_line in history_record.read_text(encoding="utf-8").splitlines():
                     with suppress(ValueError):
                         session_ids.add(str(UUID(raw_line.strip())))
+        conv_root = agy_directory / "conversations"
+        if conv_root.is_dir():
+            for owned_entry in conv_root.glob("*/*"):
+                with suppress(ValueError):
+                    session_ids.add(str(UUID(owned_entry.name)))
 
         checkpoint_path = (
             workflow_directory
@@ -957,8 +971,13 @@ class AntigravityAgentRuntime(AgentRuntime):
                                 if idx + 1 < len(parts):
                                     with suppress(ValueError):
                                         session_ids.add(str(UUID(parts[idx + 1])))
+                            if "conversations" in parts:
+                                idx = parts.index("conversations")
+                                if idx + 2 < len(parts):
+                                    with suppress(ValueError):
+                                        session_ids.add(str(UUID(parts[idx + 2])))
 
-        delete_agy_conversations(session_ids)
+        delete_agy_conversations(session_ids, agy_dir=agy_directory)
 
         name_file = agy_directory / "mcp-name"
         if name_file.is_file():
@@ -1222,6 +1241,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 if self.workflow_turn_active and not self.steers:
                     self.workflow_turn_active = False
                     self.completed_step_cancelled = False
+                self.sync_owned_conversations()
         elif new_state == "error" and self.workflow_turn_active:
             now = time.monotonic()
             if self.error_since is None:
@@ -1402,6 +1422,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                 self.error_since = None
                 self.awaiting_turn_start = False
                 self.awaiting_start_deadline = None
+                if fully_idle:
+                    self.sync_owned_conversations()
                 if self.workflow_turn_active:
                     if not accepted:
                         self.failure = error_detail or f"Antigravity turn ended: {reason}."
@@ -1604,11 +1626,19 @@ class AntigravityAgentRuntime(AgentRuntime):
         if (now_mono - self.last_child_mtime_check_mono) >= 2.0:
             self.last_child_mtime_check_mono = now_mono
             latest_mtime = 0.0
+            agy_dir = self.id_file.parent
             all_children = dict.fromkeys(
-                (*self.known_subagent_ids, *discover_agy_descendant_ids(self.known_subagent_ids))
+                (
+                    *self.known_subagent_ids,
+                    *discover_agy_descendant_ids(self.known_subagent_ids, agy_dir=agy_dir),
+                )
             )
             for cid in all_children:
-                if (child_tp := find_agy_transcript(cid)) is not None:
+                if (
+                    child_tp := find_agy_transcript(
+                        cid, agy_dir=agy_dir, member_stem=self.id_file.stem
+                    )
+                ) is not None:
                     try:
                         latest_mtime = max(latest_mtime, child_tp.stat().st_mtime)
                     except OSError:
@@ -1814,14 +1844,18 @@ def sanitize_composer_prompt(message: str) -> str:
     return message
 
 
-def format_native_transcript(conversation_id: str, *, server_name: str = "") -> str:
+def format_native_transcript(
+    conversation_id: str,
+    *,
+    server_name: str = "",
+    agy_dir: Path | None = None,
+    member_stem: str | None = None,
+) -> str:
     """Reconstruct chronological user prompts, thoughts, detailed tool steps, and responses."""
-    native_root = Path.home() / ".gemini"
-    for store in ("antigravity-cli", "antigravity"):
-        transcript_path = (
-            native_root / store / "brain" / conversation_id / ".system_generated/logs/transcript.jsonl"
-        )
-        if not transcript_path.is_file():
+    tp = find_agy_transcript(conversation_id, agy_dir=agy_dir, member_stem=member_stem)
+    candidates = [tp] if tp is not None else []
+    for transcript_path in candidates:
+        if transcript_path is None or not transcript_path.is_file():
             continue
         try:
             raw_lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
