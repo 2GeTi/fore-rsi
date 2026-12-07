@@ -25,13 +25,16 @@ and design top-down from clean unified abstractions to mid-level mechanisms befo
 to its physical and user-experience ceiling in one pass rather than stopping at partial improvements: sweep all
 symmetric paths and sibling states (`run`, `attach`, `standby`, and `resume`; running and dormant agent panes;
 horizontal and vertical controls) and supervise live `outputs/` trajectories with an uncompromising first-author bar
-rather than passive ops/UI watching or grading shallow runs as "okay": sample candidate `git diff`s, agent transcripts,
-live cluster telemetry, and raw logs early in the run (never using "it wasn't in the summary" as an excuse) to verify
-`physical hardware : resource_units : Experimenter quota` alignment, check both architectural boldness and microscopic
+rather than passive ops/UI watching or grading shallow runs as "okay": treat `git diff` only as an entry index and read
+complete modified/new source files, untouched upstream/downstream callers and state lifecycles, agent transcripts,
+live cluster telemetry, and raw logs early in the run (never using "it wasn't in the summary" as an excuse or stopping
+at 3-line diff hunks that hide multi-generation module rot and cross-boundary 0%-hit guards) to verify
+`physical hardware : resource_units : active leases` alignment, check both architectural boldness and microscopic
 engineering rigor (external literature/upstream searches and bold custom CUDA/CUTLASS kernels, device-side
 execution-pipeline/graph architecture, and async communication/overlap redesigns rather than timid Python wrappers or
-threshold tweaks—paired with exact byte/capacity math, exact signatures/strides/contiguity, fail-loud `<30s` positive
-trigger & `assert_close` probes, and zero `try/except` error-swallowing shims),
+threshold tweaks—paired with whole-module structural cohesion, exact byte/capacity math, exact
+signatures/strides/contiguity, fail-loud `<30s` positive trigger & `assert_close` probes, and zero `try/except`
+error-swallowing shims),
 measure net progress simultaneously against the `#0` baseline, the strongest node per metric, and
 expected ceilings/targets (hardware/theoretical Roofline, industry-standard benchmark expectations, and per-candidate
 pre-run quantitative expectations, never sugarcoating `1%–4%` plateaus or large gaps below expected ceilings with

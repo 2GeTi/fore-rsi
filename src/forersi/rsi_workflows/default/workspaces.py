@@ -280,10 +280,11 @@ def summarize_workspace_diff(
     *,
     max_chars: int = 12_000,
 ) -> str | None:
-    """Return a bounded `git status --short` and `git diff HEAD` snapshot for `checkout_path`.
+    """Return a bounded change-index snapshot (`git status`, `git diff HEAD`, and untracked UTF-8 files).
 
-    Called by `CheckerAgent.review_publications` so batch publication reviewers inspect candidate
-    diffs side by side in a single turn while reading full source files on demand.
+    Called by `CheckerAgent.review_publications` and `ExplorerAgent.conclude_exploration` as an
+    initial change map; reviewers still open full modified/new files and untouched caller/callee
+    modules on disk to verify whole-module structure and cross-boundary invariants.
     """
     if not checkout_path or max_chars <= 0:
         return None
@@ -358,14 +359,80 @@ def summarize_workspace_diff(
             check=False,
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
+        ls_proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(checkout_root),
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
     except (OSError, subprocess.SubprocessError):
         return None
 
     status_text = status_proc.stdout.strip()
     stat_text = stat_proc.stdout.strip()
-    diff_text = diff_proc.stdout.strip()
+    diff_parts: list[str] = [diff_proc.stdout.strip()] if diff_proc.stdout.strip() else []
+
+    if ls_proc.returncode == 0 and ls_proc.stdout:
+        untracked_budget = max_chars * 4
+        used_untracked = 0
+        for raw_entry in ls_proc.stdout.split(b"\x00"):
+            if not raw_entry or used_untracked >= untracked_budget:
+                continue
+            try:
+                rel_str = raw_entry.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            parts = rel_str.split("/")
+            if (
+                not rel_str
+                or any(part in ("", ".", "..") or part in SKIPPED_ARCHIVE_DIRS for part in parts)
+                or rel_str.endswith((".pyc", ".pyo", ".so", ".o", ".a"))
+            ):
+                continue
+            cur = checkout_root
+            has_symlink = False
+            for part in parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    has_symlink = True
+                    break
+            if has_symlink or not cur.is_file():
+                continue
+            try:
+                st = cur.stat()
+                if st.st_size > untracked_budget:
+                    diff_parts.append(
+                        f"diff --git a/{rel_str} b/{rel_str}\n"
+                        f"# [new untracked file ({st.st_size} bytes); read `{cur}` directly]"
+                    )
+                    continue
+                raw = cur.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw:
+                continue
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            executable = os.name != "nt" and bool(st.st_mode & 0o111)
+            entry_patch = format_untracked_file_diff(rel_str, text, executable=executable).strip()
+            diff_parts.append(entry_patch)
+            used_untracked += len(entry_patch)
+
+    diff_text = "\n\n".join(part for part in diff_parts if part)
     if not status_text and not diff_text:
-        return "(clean git checkout — no uncommitted or untracked changes vs HEAD)"
+        return f"(clean working tree vs HEAD — inspect `{checkout_root}` and `git log -n 3` if local commits exist)"
 
     sections: list[str] = []
     if status_text:
