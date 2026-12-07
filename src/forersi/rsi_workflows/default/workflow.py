@@ -77,6 +77,7 @@ from .checkpoint import (
     WATCHDOGS_WORKGROUP_NAME,
     DefaultWorkflowCheckpoint,
     EvaluationMode,
+    InboxNoticeCheckpoint,
     load_checkpoint,
     save_checkpoint,
 )
@@ -558,9 +559,11 @@ class DefaultWorkflow(BaseWorkflow):
             update={
                 "explorer_pool_slots": [],
                 "pending_conclusion_items": [],
+                "pending_implementation_items": [],
                 "pending_continuation_parents": [],
                 "experiment_queue_hints": {},
                 "interrupted_runs": {},
+                "pending_agent_inboxes": {},
             }
         )
         save_checkpoint(session_directory, updated_ckpt)
@@ -659,6 +662,19 @@ class DefaultWorkflow(BaseWorkflow):
             self.workgroups.global_workgroup.retired_records[member_name] = tuple(
                 Path(path) for path in paths
             )
+        for member_key, notices in self.checkpoint.pending_agent_inboxes.items():
+            workgroup_name, sep, agent_name = member_key.partition("/")
+            if not sep or not workgroup_name or not agent_name or not notices:
+                continue
+            group = (
+                self.workgroups.global_workgroup
+                if workgroup_name == self.config.GLOBAL_WORKGROUP_NAME
+                else self.workgroups.ensure(workgroup_name)
+            )
+            group.stash_saved_inbox(
+                agent_name,
+                [{"sender": entry.sender, "message": entry.message} for entry in notices],
+            )
         state_file = self.active_workflow_state_path()
         if state_file.is_file():
             with suppress(OSError, ValueError, TypeError, json.JSONDecodeError):
@@ -749,6 +765,7 @@ class DefaultWorkflow(BaseWorkflow):
                         dict.fromkeys((*existing_paths, *(str(path) for path in paths)))
                     )
 
+        pending_inboxes = self.snapshot_pending_agent_inboxes()
         if not self.subflows_restored:
             self.checkpoint = self.checkpoint.model_copy(
                 update={
@@ -757,6 +774,7 @@ class DefaultWorkflow(BaseWorkflow):
                         CoordinatorAgent.role_name, self.checkpoint.coordinator_name
                     ),
                     "watchdog_pool_agents": watchdog_agents,
+                    "pending_agent_inboxes": pending_inboxes,
                     "retired_records": retired_records,
                 }
             )
@@ -779,13 +797,47 @@ class DefaultWorkflow(BaseWorkflow):
             experimenter_pool_agents=self.experiments.snapshot_agent_names(),
             explorer_pool_slots=self.exploration.snapshot_slot_checkpoints(),
             pending_conclusion_items=self.exploration.snapshot_pending_conclusions(),
+            pending_implementation_items=self.exploration.snapshot_pending_implementations(),
             pending_continuation_parents=list(self.exploration.pending_continuation_parents),
             requested_directions=list(self.exploration.requested_directions),
             experiment_queue_hints=self.experiments.snapshot_queue_hints(),
             interrupted_runs=self.experiments.snapshot_interrupted_runs(),
+            pending_agent_inboxes=pending_inboxes,
             retired_records=retired_records,
         )
         save_checkpoint(self.session_directory, self.checkpoint)
+
+    def snapshot_pending_agent_inboxes(self) -> dict[str, list[InboxNoticeCheckpoint]]:
+        """Snapshot unread workflow/Watchdog notices across saved workgroup buffers and live agents."""
+        snapshots: dict[str, list[InboxNoticeCheckpoint]] = {}
+        for group in self.workgroups.values():
+            for agent_name, saved_entries in group.saved_inboxes.items():
+                items = [
+                    InboxNoticeCheckpoint(sender=str(e["sender"]), message=str(e["message"]))
+                    for e in saved_entries
+                    if e.get("message")
+                ]
+                if items:
+                    snapshots[f"{group.workgroup_name}/{agent_name}"] = items
+            for agent_name, agent in group.agents.items():
+                if not agent.inbox:
+                    continue
+                items = [
+                    InboxNoticeCheckpoint(sender=str(e["sender"]), message=str(e["message"]))
+                    for e in agent.inbox
+                    if e.get("message")
+                ]
+                if items:
+                    key = f"{group.workgroup_name}/{agent_name}"
+                    snapshots.setdefault(key, []).extend(items)
+        return snapshots
+
+    def clear_pending_agent_inboxes(self) -> None:
+        """Clear saved and live unread agent inbox buffers when the workflow finalizes completely."""
+        for group in self.workgroups.values():
+            group.saved_inboxes.clear()
+            for agent in group.agents.values():
+                agent.inbox.clear()
 
     async def close_workflow(self) -> None:
         """Close `Task` submission intake and drain any background overlay resync on shutdown."""
@@ -872,6 +924,7 @@ class DefaultWorkflow(BaseWorkflow):
                 )
         if agent.state not in (AgentState.RETIRED, AgentState.FAILED):
             agent.add_to_inbox(message, sender=sender)
+            self.save_checkpoint()
 
     @staticmethod
     def same_task_requirements(
@@ -1763,6 +1816,7 @@ class DefaultWorkflow(BaseWorkflow):
             return
         if completed:
             self.exploration.clear_group_states()
+            self.clear_pending_agent_inboxes()
             self.experiments.entries.clear()
             self.experiments.restored_pins.clear()
             self.experiments.restored_hints.clear()
@@ -1803,6 +1857,7 @@ class DefaultWorkflow(BaseWorkflow):
                     item.exploration_id, status=status, branch_stop_reason=reason,
                 )
         self.exploration.clear_group_states()
+        self.clear_pending_agent_inboxes()
         reclaim_retired_workspaces(
             self.exploration_pool,
             self.workspaces_directory,
