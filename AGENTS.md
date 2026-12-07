@@ -13,6 +13,53 @@ ForeRSI session as a workflow role (`Coordinator`, `Explorer`, `Checker`, `Exper
 executing an external task, follow your role prompt and task file directly without reading ForeRSI's own repository
 docs or source code unless the task itself modifies ForeRSI. Active development targets the `develop` branch.
 
+## Core Principles
+
+Act as an owner of ForeRSI: orient upfront to the three-layer RSI mission—strong Layer-1 task execution paired with
+isomorphic Layer-2 workflow evolution (where a standard workflow treats a target workflow directory as its `#0` codebase
+and delivers `mature` candidate workflow directories usable directly via `--workflow <dir>` or live hot-switch),
+backed by clean Layer-3 infrastructure—inspect prior history and saved session postmortems upfront so past pitfalls are
+not repeated, concretely think through how a strong human researcher or engineer in each role should actually work end
+to end in practice before designing prompts/tools or supervising runs (avoiding mechanical state-machine blind spots),
+and design top-down from clean unified abstractions to mid-level mechanisms before low-level details. Drive every optimization, UI interaction, and runtime fix
+to its physical and user-experience ceiling in one pass rather than stopping at partial improvements: sweep all
+symmetric paths and sibling states (`run`, `attach`, `standby`, and `resume`; running and dormant agent panes;
+horizontal and vertical controls) and supervise live `outputs/` trajectories with an uncompromising first-author bar
+rather than passive ops/UI watching or grading shallow runs as "okay": treat `git diff` only as an entry index and read
+complete modified/new source files, untouched upstream/downstream callers and state lifecycles, agent transcripts,
+live cluster telemetry, and raw logs early in the run (never using "it wasn't in the summary" as an excuse or stopping
+at 3-line diff hunks that hide multi-generation module rot and cross-boundary 0%-hit guards) to verify
+`physical hardware : resource_units : active leases` alignment, check both architectural boldness and microscopic
+engineering rigor (external literature/upstream searches and bold custom CUDA/CUTLASS kernels, device-side
+execution-pipeline/graph architecture, and async communication/overlap redesigns rather than timid Python wrappers or
+threshold tweaks—paired with whole-module structural cohesion, exact byte/capacity math, exact
+signatures/strides/contiguity, fail-loud `<30s` positive trigger & `assert_close` probes, and zero `try/except`
+error-swallowing shims),
+measure net progress simultaneously against the `#0` baseline, the strongest node per metric, and
+expected ceilings/targets (hardware/theoretical Roofline, industry-standard benchmark expectations, and per-candidate
+pre-run quantitative expectations, never sugarcoating `1%–4%` plateaus or large gaps below expected ceilings with
+baseline/weaker-parent deltas)—and audit counterfactual experiment selection opportunity cost live. Keep code boundaries deterministic and leave research/selection judgment to models: let
+`Experimenter`s self-select from the full pending queue ("选单制", claiming high-value/warm-compatible runs or returning
+duplicate/falsified items) instead of shoving pre-sorted items onto them via static Python dispatch formulas or
+obsolete-branch anti-starvation; avoid rushing `Explorer` research/direction turns into shallow tweaks; give `Watchdog`
+full authority to run diagnostic commands, external research, queue rejections, role/resource rebalancing, and its own
+next wakeup scheduling (`next_review_after_seconds` / `wake_after_settled_nodes`, without arbitrary hardcoded
+stagnation formulas) directly (only refraining from editing in-flight candidate workspaces); and assume full live evaluations are scarce when
+designing outer-loop workflow evolution.
+
+Evaluate runtime, workflow, prompt, and verification decisions jointly across three axes:
+
+- Effectiveness: prioritize root-cause mechanisms, sound attribution (separating idea, implementation, measurement, and
+  environment faults), and cohesive synthesized deliverables over marginal tweaks.
+- Efficiency (wall-clock gain rate and scaling): maximize substantive gain per unit wall-clock time (such as step-change
+  improvements within a few hours) by compressing agent/experiment feedback loops across multiple tiers—analytical
+  bounds and predictive/simulation pre-screening, in-process hot-reload and warm-service reuse, and progressive cascade
+  screening before full evaluations—while scaling many-agent concurrency into orthogonal exploration and timely synthesis
+  without shared-context bloat, duplicate collisions, or queue stalls.
+- Cost: treat LLM tokens and experimental compute as scarce budgets—keep prompts and cross-turn contexts compact, read
+  detailed records and transcripts on demand, preserve prompt-cache locality, and resolve analytically or
+  offline-verifiable questions on saved artifacts and zero-hardware call-chain checks before spending live hardware time.
+
 ## Architecture and Ownership Boundaries
 
 Trace the complete execution and cleanup path across owning modules before editing:
@@ -23,11 +70,11 @@ Trace the complete execution and cleanup path across owning modules before editi
   file locks, and SQLite-backed session storage bindings (`manager.py`: `list`, `stop`, `delete`).
 - `src/forersi/workflow_runtimes/`: Workflow-neutral scheduling, workgroups, step tool tracking, shared reusable cache,
   and session stores (`BaseWorkflow`, `SharedCache`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`,
-  `Task`, `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`). Do not place workflow-specific
-  prompts or role policies here.
-- `src/forersi/rsi_workflows/`: Workflow discovery (`forersi.workflows` entry points and `module:ClassName` targets)
-  and built-in workflows (`DefaultWorkflow` and its universal `knowledge_base/` in `rsi_workflows/default/`,
-  `InferenceWorkflow` and its inference playbooks/prompts in `rsi_workflows/inference/`).
+  `Task`, `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`, `trajectory_digest`). Do not place
+  workflow-specific prompts or role policies here.
+- `src/forersi/rsi_workflows/`: Workflow discovery (`forersi.workflows` entry points, workflow directories containing
+  `workflow.py`, `<file.py>[:ClassName]`, and `module:ClassName` targets) and built-in workflows (`DefaultWorkflow` in
+  `rsi_workflows/default/` and `InferenceWorkflow` in `rsi_workflows/inference/`).
 - `src/forersi/agent_runtimes/`: Thin adapters over native agent CLIs (`pi`, `codex`, `claude_code`, `antigravity`),
   authentication and installation checks, cross-harness token usage and model pricing (`usage.py`, `usage_store.py`,
   `pricing.py`, and per-adapter `<adapter>/usage.py`), and the loopback MCP tool host (`tool_mcp.py`, `tool_stdio.py`).
@@ -41,10 +88,28 @@ Trace the complete execution and cleanup path across owning modules before editi
 
 ## Code and Design Principles
 
-- Give each lifecycle, resource, default, and state transition a single owner. Keep creation, publication, and
-  teardown together unless ownership transfer is explicit in the API.
+- Design globally and verify strict necessity before adding any hook, state field, stage, or configuration surface.
+  Give each lifecycle, resource, default, and state transition a single owner, keeping creation, publication, and
+  teardown together unless ownership transfer is explicit in the API. Never implement via cumulative patch-stacking,
+  runtime monkey-patches, wrapper shims, or appended prompt walls—neither in ForeRSI itself nor in candidate workspaces
+  evolved during a workflow run; integrate changes cleanly into owning modules and delete superseded paths as you evolve.
 - Keep `workflow_runtimes` workflow-neutral and `agent_runtimes` thin over native CLIs. Expose public SDK symbols
-  lazily through `src/forersi/__init__.py`, and delete superseded code, fields, or helpers with no consumer.
+  lazily through `src/forersi/__init__.py`, delete superseded code, fields, or helpers with no consumer, and do not add
+  legacy module, config, or protocol compatibility shims (bind CLI aliases `forersi`, `fore-rsi`, and `frsi` solely in
+  `pyproject.toml`).
+- Keep task workflows and workflow-evolving runs unified under one model, and keep runtime supervision orthogonal to
+  workflow evolution: a meta-workflow is simply an ordinary workflow operating on a read-only workflow source directory
+  as its `#0` codebase and producing `mature` candidate workflow directories (`workspaces/<id>-<name>/` containing
+  `workflow.py`, optional sibling `.py` modules, `prompts/`, and `knowledge_base/`). Any candidate directory must run
+  identically standalone via `--workflow <dir>` and when hot-switched onto a live session (preserving in-flight nodes on
+  their starting snapshot and rolling back in `<1ms` on unhandled hook or template faults). `Watchdog` supervises
+  faithful execution within the active session (branch nudges, synthesis/direction requests, and empirical
+  `knowledge_base/` curation), whereas evolving a workflow directory upgrades working architecture
+  (`effective_team_roles`, `explorer_quota_cap`), mechanisms (`validate_direction_submission`,
+  `validate_exploration_submission`, `validate_experiment_report`, `validate_conclusion_submission`, `extra_role_tools`,
+  `effective_watchdog_interval_seconds`, sibling `.py` modules, `.j2` overlays, and `knowledge_base/`), and harness/turn
+  mechanics (`harness`, `model`, `effort`, `max_subagents`, `role_conversation_reset_tokens`) without maintaining a
+  parallel meta state machine or special manifest wrapper.
 - Keep built-in role prompts grounded in first-principles reasoning rather than illustrative examples from discussion:
   never hard-code named optimization recipes, fixed trick catalogs, or a single analytical formula as exhaustive review
   or exploration criteria, as prescriptive examples anchor and narrow downstream agent creativity.
@@ -146,6 +211,6 @@ Run the checks covering your changes and report the actual results:
 
 When reviewing pull requests, treat violations of the following repository invariants as actionable review findings (skip vendored crates under `terminal/vendor/`):
 
-- Architecture and dead code: Flag ForeRSI logic placed in `terminal/vendor/`, domain-specific policy placed in `workflow_runtimes/`, duplicated parsers/helpers, unused symbols or translation strings, and superseded code paths not deleted with their consumer.
+- Architecture and dead code: Flag ForeRSI logic placed in `terminal/vendor/`, domain-specific policy placed in `workflow_runtimes/`, low-necessity hooks or patchwork flags, workflow-loading changes that break standalone-directory / live-switch symmetry or introduce parallel meta state machines, legacy compatibility shims, duplicated parsers/helpers, unused symbols or translation strings, and superseded code paths not deleted with their consumer.
 - Ordering, naming, and headers: Flag helpers or auxiliary widgets placed above a module's primary class or entry point, leading-underscore names (`_foo`) on functions/methods/classes/globals, missing Apache-2.0 SPDX headers on new first-party files, and PR/chat history left in comments or docstrings.
-- Prompts, docs, and tests: Flag repetitive or multi-thousand-character run-on prompt blocks, bold emphasis (`**...**`) in Markdown docs, user-visible doc edits missing their paired `*_zh.md` / English update, and micro-unit tests, mocks, or paid external API calls in automated tests/CI.
+- Prompts, docs, and tests: Flag repetitive or multi-thousand-character run-on prompt blocks, prompt/context changes that unnecessarily inflate token spend or route analytically/offline-resolvable checks onto expensive live experiments, bold emphasis (`**...**`) in Markdown docs, user-visible doc edits missing their paired `*_zh.md` / English update, and micro-unit tests, mocks, or paid external API calls in automated tests/CI.

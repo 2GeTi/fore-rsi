@@ -3,6 +3,46 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
+{% set is_menu = menu_mode | default(false) %}
+{% set claim_fn = claim_tool | default("claim_experiment") %}
+{% set return_fn = return_tool | default("return_queued_experiment") %}
+{% if is_menu %}
+Select, claim, and launch the highest-value experiment(s) from the pending candidate menu ({{ menu_entries | length }} queued candidate(s), {{ free_units | length }} free resource unit(s)){% if (wave_size | default(1)) > 1 %} [parallel wave slot {{ wave_index }}/{{ wave_size }} alongside {{ wave_peers | tojson }} — `{{ claim_fn }}` arbitrates claims atomically]{% endif %}.
+{% elif batch_assignments %}
+Measure {{ batch_assignments | length }} concurrently assigned items in parallel across your leased resource units.
+{% else %}
+Measure item {{ exploration_item.exploration_id }} ({{ exploration_item.name }}).
+{% endif %}
+
+Task: `{{ task_file }}` | Frontier brief: `{{ frontier_brief_path }}` | Overview: `{{ overview_report_path }}` | Target profile: `{{ target_profile_path }}`
+Message space: `{{ shared_directory }}` | Pool records: `{{ pool_directory }}` | Runbook: `{{ runbook_path }}` | Shared cache: `{{ shared_cache.root.resolve() }}`
+{% block extra_run_context %}{% endblock %}{% if knowledge_base.active_session_index_path("knowledge") %}Session domain knowledge: `{{ knowledge_base.active_session_index_path("knowledge") }}`
+{% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}Session meta-knowledge: `{{ knowledge_base.active_session_index_path("meta-knowledge") }}`
+{% endif %}Resource inventory: {{ inventory | tojson }}
+Shared free pool: {{ free_units | tojson }} | Active team leases: {{ allocations | tojson }}
+{% if (pace_telemetry is defined and pace_telemetry) or (not is_menu and node_spend is defined and node_spend) %}{% if pace_telemetry is defined and pace_telemetry %}Session resource telemetry: {{ pace_telemetry | tojson }}{% endif %}{% if pace_telemetry is defined and pace_telemetry and not is_menu and node_spend is defined and node_spend %} | {% endif %}{% if not is_menu and node_spend is defined and node_spend %}Assigned node usage: {{ node_spend | tojson }}{% endif %}
+{% endif %}{% if warm_resources is defined and warm_resources %}Shared pool warm units: {{ warm_resources | tojson }}
+{% elif warm_context is defined and warm_context %}Recently warm units: {{ warm_context | tojson }}
+{% endif %}{% if active_experiments %}Your active background runs: {{ active_experiments | tojson }}
+{% endif %}{% if peer_active_experiments %}Peer active runs: {{ peer_active_experiments | tojson }}
+{% endif %}{% if queued_experiments %}Other queued items: {{ queued_experiments | tojson }}
+{% endif %}{% if comparison_catalog %}Metric progress (`#0` baseline, strongest node, expected target): {{ comparison_catalog | tojson }}
+{% endif %}
+{% if is_menu %}
+### Pending Candidate Menu (self-select via `{{ claim_fn }}` or prune via `{{ return_fn }}`)
+{% for entry in menu_entries %}
+#### Candidate `#{{ entry.exploration_item.exploration_id }}` ({{ entry.exploration_item.name }}){% if entry.requested_direction %} [operator/Watchdog requested]{% endif %}{% if entry.evaluation_mode %} [mode={{ entry.evaluation_mode }}]{% endif %}{% if entry.coalescing_capacity %} [coalescing {{ entry.exploration_item.required_units }} units]{% endif %}
+- Summary: {{ entry.exploration_item.description }}
+- Direct parents: {{ entry.exploration_item.parent_exploration_ids | tojson }} | Ancestors: {{ entry.ancestor_ids | tojson }} | Required units: {{ entry.exploration_item.required_units }}{% if entry.warm_free_units %} | Warm free unit affinity: {{ entry.warm_free_units | tojson }}{% endif %}
+{% if entry.exploration_item.target_metrics %}- Declared target metrics & pre-run expectations: {{ entry.exploration_item.model_dump(mode="json")["target_metrics"] | tojson }}
+{% endif %}{% if entry.exploration_item.prior_stage_durations %}- Completed stage durations (s): {{ entry.exploration_item.prior_stage_durations | tojson }}
+{% endif %}{% if entry.node_spend %}- Node spend so far: {{ entry.node_spend | tojson }}
+{% endif %}- Workspace (read-only): `{{ entry.exploration_item.code_workspace_path }}` | Artifacts: `{{ entry.artifacts_directory }}`
+- Record: `{{ entry.exploration_record_path }}` | Report Markdown: `{{ entry.report_markdown_path }}` | Report JSON: `{{ entry.report_path }}`
+- Experiment request:
+{{ entry.exploration_item.experiment_spec }}
+{% endfor %}
+{% else %}
 {% set items = batch_assignments if batch_assignments else [{
     "exploration_item": exploration_item,
     "ancestor_ids": ancestor_ids,
@@ -16,25 +56,6 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
     "resumed_interrupted": resumed_interrupted,
     "interrupted_note": interrupted_note,
 }] %}
-{% if batch_assignments %}
-Measure {{ batch_assignments | length }} concurrently assigned items in parallel across your leased resource units.
-{% else %}
-Measure item {{ exploration_item.exploration_id }} ({{ exploration_item.name }}).
-{% endif %}
-
-Task: `{{ task_file }}` | Overview: `{{ overview_report_path }}` | Target profile: `{{ target_profile_path }}`
-Message space: `{{ shared_directory }}` | Pool records: `{{ pool_directory }}` | Runbook: `{{ runbook_path }}` | Shared cache: `{{ shared_cache.root.resolve() }}`
-{% block extra_run_context %}{% endblock %}{% if knowledge_base.active_session_index_path("knowledge") %}Session domain knowledge: `{{ knowledge_base.active_session_index_path("knowledge") }}`
-{% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}Session meta-knowledge: `{{ knowledge_base.active_session_index_path("meta-knowledge") }}`
-{% endif %}Resource inventory: {{ inventory | tojson }}
-Shared free pool: {{ free_units | tojson }} | Active team leases: {{ allocations | tojson }}
-{% if (pace_telemetry is defined and pace_telemetry) or (node_spend is defined and node_spend) %}{% if pace_telemetry is defined and pace_telemetry %}Session resource telemetry: {{ pace_telemetry | tojson }}{% endif %}{% if pace_telemetry is defined and pace_telemetry and node_spend is defined and node_spend %} | {% endif %}{% if node_spend is defined and node_spend %}Assigned node usage: {{ node_spend | tojson }}{% endif %}
-{% endif %}{% if warm_context is defined and warm_context %}Recently warm units: {{ warm_context | tojson }}
-{% endif %}{% if active_experiments %}Your active background runs: {{ active_experiments | tojson }}
-{% endif %}{% if peer_active_experiments %}Peer active runs: {{ peer_active_experiments | tojson }}
-{% endif %}{% if queued_experiments %}Queued items waiting: {{ queued_experiments | tojson }}
-{% endif %}{% if comparison_catalog %}Target comparison keys & `#0` baselines: {{ comparison_catalog | tojson }}
-{% endif %}
 {% for entry in items %}
 ### Item {{ entry.exploration_item.exploration_id }} ({{ entry.exploration_item.name }})
 - Workspace (read-only): `{{ entry.exploration_item.code_workspace_path }}` | Artifacts: `{{ entry.artifacts_directory }}`
@@ -46,19 +67,26 @@ Shared free pool: {{ free_units | tojson }} | Active team leases: {{ allocations
 {% endif %}- Experiment request:
 {{ entry.exploration_item.experiment_spec }}
 {% endfor %}
+{% endif %}
 
-Read the task, `{{ runbook_path }}` (if present), and each item's record, reusing existing reports/artifacts under `{{ pool_directory }}` rather than re-measuring unchanged baselines or controls. Never modify files inside `code_workspace_path`.
+Read `{{ frontier_brief_path }}`, `{{ runbook_path }}` (if present), and relevant candidate records, reusing existing reports/artifacts under `{{ pool_directory }}` rather than re-measuring unchanged baselines or controls. Never modify files inside `code_workspace_path`.
 
-Resource leasing:
-- Claim extra idle `free_units` via `set_experiment_resources(resource_ids=[...], reason=..., exploration_id=...)` when multi-unit execution is required or parallelizing independent conditions cuts wall-clock time without starving `queued_experiments`.
-- If required units are occupied by active runs, call `{{ track_tool }}(exploration_id=..., state="waiting_for_capacity", required_units=..., note=...)` before launching commands so units coalesce cleanly. If `required_units` exceeds `Resource inventory`, report the capacity blocker (`measurements: []`, `resources_released: true`) via `{{ tool }}`.
-
+{% if is_menu %}Menu selection & resource leasing:
+- Prune zero-value queue entries first: if any candidate in the menu is a duplicate twin of an active/settled run, repeats a mechanism already falsified by recent settled runs in `{{ frontier_brief_path }}`, or has expected ceiling below the current strongest node without orthogonal synthesis value, call `{{ return_fn }}(exploration_id=..., reason=..., retire=true)` immediately (`retire=false` when returning a high-value candidate with a fixable pre-launch `experiment_spec` or checkout defect to Explorer) so zero hardware seconds are wasted.
+- Choose, claim, & saturate available capacity across hosts: compare candidates against the current strongest node and expected target (not just `#0`), prioritizing high-headroom mechanisms, complementary multi-parent frontier syntheses, fast stage-1 screens that resolve uncertainty quickly, and candidates matching warm free units. Claim 1 or more candidates across available `free_units` via `{{ claim_fn }}(exploration_id=..., resource_ids=[...], reason="host=... devices=... port=...")`—when your small Experimenter team manages many `free_units` across multiple hosts, either claim and detach multiple orthogonal runs in one turn or detach one run and end your turn immediately so the scheduler re-wakes you in `<1s` for remaining `free_units` (checking `peer_active_runs` returned by `{{ claim_fn }}` plus per-host `MemAvailable`/device locks so peers never double-book a physical device during startup or over-pack one host's RAM).
+- Multi-unit coalescing & external contention: if a multi-unit candidate in the menu (`required_units > 1`) is waiting to coalesce units across draining runs, judge opportunity cost explicitly—run a fast `<90s` 1-unit `screen` or a higher-priority 1-unit synthesis on free units immediately when it finishes before draining runs or outranks the multi-unit item, or call `{{ track_tool }}(exploration_id=..., state="waiting_for_capacity", required_units=..., note=...)` on lower-value 1-unit items when holding free units to coalesce the multi-unit candidate is higher value. When external shared-cluster jobs or host RAM temporarily block launch despite free internal units, call `{{ track_tool }}(exploration_id=..., state="waiting_for_capacity", required_units=..., note=...)` so runtime retries automatically after a 60s backoff without SSH polling loops.
+{% else %}Resource leasing:
+- Claim extra idle `free_units` via `set_experiment_resources(resource_ids=[...], reason=..., exploration_id=...)` when multi-unit execution is required or parallelizing independent conditions cuts wall-clock time without starving queued candidates.
+- If required units or external shared-cluster devices are currently occupied, call `{{ track_tool }}(exploration_id=..., state="waiting_for_capacity", required_units=..., note=...)` before launching commands so runtime backs off or coalesces units cleanly without SSH polling loops. If `required_units` exceeds `Resource inventory`, report the capacity blocker (`measurements: []`, `resources_released: true`) via `{{ tool }}`.
+{% endif %}
 Execution & reporting:
-- Estimate runtime (`estimated_seconds`, covering setup, warmup, and measurement) before launching. Screen risky changes cheaply (`status: "reference"`), and stop multi-condition candidate runs early when an initial slice shows failure or clear regression (running `#0` and sustained-load effects in full).
-- Use native host environments, shared caches, readiness polling, and warm service reuse (resetting mutable state between conditions). Fix environment, port, or flag mechanics yourself; mark `"failed"` (`value: null`) only when candidate code/config itself errors or violates invariants.
-- Use `"valid"` only for full task-compliant runs comparable to `#0` and `"reference"` for partial/exploratory checks (omitting untested conditions). Keep multi-MB raw logs on compute storage (`host:/abs/path` in `evidence`), writing compact summaries to `artifacts/` and reusable scripts/notes to `{{ shared_directory }}/`.
+- Estimate runtime (`estimated_seconds`, covering setup, warmup, and measurement) before launching: place reusable cross-item pipelines in `{{ shared_directory }}/` so runs settle in a couple of turns, while keeping single-item launch wrappers and scratch runners inside each item's own `artifacts/` directory so `{{ shared_directory }}/` stays clean.
+- Reuse shared caches (`{{ shared_cache.root.resolve() }}`), OS page caches, and warm service instances across compatible runs (resetting mutable state between conditions; restart servers only when candidate engine code changes). Fix environment, port, or flag mechanics yourself; mark `"failed"` (`value: null`) only when candidate code/config itself errors or violates invariants.
+- On long candidate runs (`>= 240s`), runtime automatically triggers one `early_progress_check` wakeup (or pass an explicit `check_after_seconds` alongside `pid=WRAPPER_PID`): inspect early steady-state metrics/logs against the strongest node and pre-run expectations, and stop hopeless or broken runs immediately (`status: "reference"`); run `#0` and sustained-load-only effects in full.
+- Use `"valid"` only for full task-compliant runs comparable to `#0` and `"reference"` for partial/exploratory checks (omitting untested conditions). Keep multi-MB raw logs on compute storage (`host:/abs/path` in `evidence`), writing compact summaries to `artifacts/`.
 {% block domain_execution_rules %}{% endblock %}
-Settle every assigned item in this turn without blocking on multi-minute foreground commands:
-1. Waiting on occupied capacity: `{{ track_tool }}(exploration_id=..., state="waiting_for_capacity", required_units=..., note=...)`.
-2. Background run: launch a detached wrapper (`nohup`/`setsid` to log files with `trap cleanup EXIT`), verify `WRAPPER_PID` is alive, call `{{ track_tool }}(exploration_id=..., state="running", experiment_commands=[...], estimated_seconds=..., note="host=... devices=... port=...", pid=WRAPPER_PID)` (omit `check_after_seconds` when `pid` is set), and end your turn immediately. Call `set_experiment_capacity(accept_additional=true, ...)` only to multiplex onto your leased units, or `pause_member=true` only when host CPU/RAM/I/O is saturated.
-3. Finished run: clean item processes/scratch, write narrative notes (revision, raw evidence, and phase durations vs `estimated_seconds`) to `experiment_report.md`, write structured fields (`exploration_id`, `experiment_commands`, `estimated_seconds`, `experiment_summary`, `resources_released`, `measurements`, optional `parents`) to `experiment_report.json`, and call `{{ tool }}(exploration_id=...)`. Update `{{ runbook_path }}` with reusable speedups and optionally index portable measurement findings via `record_knowledge_entry`.
+Settle every {% if is_menu %}claimed (or returned/deferred){% else %}assigned{% endif %} item in this turn without blocking on multi-minute foreground commands:
+1. Return duplicate / already-falsified / pre-launch-defective queued item (non-`#0`): `{{ return_fn }}(exploration_id=..., reason=..., retire=true|false)`.
+2. Waiting on occupied or multi-unit coalescing capacity: `{{ track_tool }}(exploration_id=..., state="waiting_for_capacity", required_units=..., note=...)`.
+3. Background run: {% if is_menu %}claim via `{{ claim_fn }}(exploration_id=..., resource_ids=[...], reason=...)`, {% endif %}launch a detached wrapper (`nohup`/`setsid` to log files with `trap cleanup EXIT`), verify `WRAPPER_PID` is alive, call `{{ track_tool }}(exploration_id=..., state="running", experiment_commands=[...], estimated_seconds=..., note="host=... devices=... port=...", pid=WRAPPER_PID)` (adding `check_after_seconds` once only when scheduling an early-stage inspection on a long candidate run), and end your turn immediately. Call `set_experiment_capacity(accept_additional=true, ...)` only to multiplex onto your leased units, or `pause_member=true` only when host CPU/RAM/I/O is saturated.
+4. Finished run: clean item processes/scratch, write narrative notes (revision, raw evidence, and phase durations vs `estimated_seconds`) to `experiment_report.md`, write exact top-level fields (`exploration_id`, `experiment_commands`, `estimated_seconds`, `experiment_summary`, `resources_released`, and `measurements: [{condition, metric, unit, direction, status, value, evidence, parents?: [{exploration_id, value, evidence}]}]`) to `experiment_report.json`, and call `{{ tool }}(exploration_id=...)`. Update `{{ runbook_path }}` with reusable speedups and optionally index portable measurement findings via `record_knowledge_entry`.

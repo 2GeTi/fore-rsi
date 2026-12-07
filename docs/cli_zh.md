@@ -142,7 +142,7 @@ forersi delete --session sglang-throughput
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | 内置工作流名称（`default`、`inference`、`meta_default` 或 `meta_inference`，兼容 `meta-default` 与 `meta-inference` 别名）、通过 `forersi.workflows` entry point 安装的插件名（含 `meta_<plugin>`）、会话产物 `<output-dir>/<session>/meta_workflow`（或工作流包）目录、`<path/to/file.py>[:ClassName]` 文件路径，或 Python `module:ClassName` 类路径 |
+| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | 内置工作流名称（`default` 或 `inference`）、通过 `forersi.workflows` entry point 安装的插件名、包含 `workflow.py`（及可选同级 `.py` 模块、`prompts/`、`knowledge_base/`）的工作流目录、`<path/to/file.py>[:ClassName]` 文件路径，或 Python `module:ClassName` 类路径 |
 | `--task PATH` | 无 | 按当前工作目录解析的 Markdown 任务文件路径，启动后自动交由入口 Agent 读取并启动团队 |
 | `--reference SESSION [SESSION ...]` | 无 | 指定一个或多个已有历史会话名，以只读方式暴露其 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/` 目录，让新团队按任务兼容性自主迁入已验证的 `#0` 基线、`mature` 前沿节点与 `knowledge_base/` 条目作为起点，或只读查阅代码与评测方案，不修改原会话。支持空格分隔多个名称（`--reference s1 s2`）或重复传参 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 入口 Agent 及未单独指定 `harness` 的角色默认使用的原生 CLI 后端（兼容 `antigravity` 别名） |
@@ -206,18 +206,6 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话复用缓存（`--c
 │   └── meta-knowledge/
 │       ├── index.md
 │       └── <category>/<slug>.md
-├── meta_workflow/
-│   ├── manifest.json
-│   ├── changelog.md
-│   ├── revisions/
-│   │   └── v1..v3/
-│   ├── <workflow_slug>/
-│   │   ├── workflow.py
-│   │   ├── prompts/
-│   │   └── knowledge_base/
-│   └── base_patches/
-│       ├── index.md
-│       └── <slug>.{patch,md}
 └── runtime/
     ├── workflow.json
     ├── workflow.log
@@ -238,13 +226,12 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话复用缓存（`--c
 | --- | --- |
 | `report.md` | `default` 工作流实时更新的任务汇总报告，包含探索总表、基线 `#0` 对比与趋势图嵌入 |
 | `report_assets/` | `default` 工作流自动生成的采纳里程碑图与搜索历史图（PNG） |
-| `explorations/lineage.sqlite3` | `default` 工作流存储探索谱系图、指标测量记录与实时团队调度状态的 SQLite 数据库（同目录配套 `explorations/frontier_brief.md`，汇总多跳谱系拓扑图、全量 `mature` 节点的多指标 Pareto 摘要、在途与近期分支及合流参考） |
+| `explorations/lineage.sqlite3` | `default` 工作流存储探索图、指标测量记录与实时团队调度状态的 SQLite 数据库（同目录配套 `explorations/frontier_brief.md`，汇总多跳探索图、全量 `mature` 节点的多指标 Pareto 摘要、在途与近期分支及合流参考） |
 | `explorations/<id>-<name>/` | 单个探索节点的目录，包含 `progress.md`、`record.md`、`experiment_report.md`、`experiment_report.json`、评测产物目录 `artifacts/` 及回收退役工作区时归档的 `workspace.patch` |
 | `shared/` | 跨工作组共享消息空间，沉淀可复用的 `target_profile.md`、`experiment_runbook.md`、稳态剖析 `profiles/` 及共享微基准脚本 `benchmarks/` |
 | `workspaces/<id>-<name>/` | `default` 工作流中与探索节点编号一一对应的候选代码目录与 Git worktree |
 | `watchdog/` | `published.json` 报告顺序索引及历次 Watchdog 巡查生成的 `<watchdog>-review-<n>.md` 报告文件 |
 | `knowledge_base/` | 会话内提炼沉淀的 `knowledge/`（已实证的领域机理与证伪结论）与 `meta-knowledge/`（Watchdog 及团队提炼的研究与协作元知识），与工作流内置基线保持同构的五段式 Markdown 结构 |
-| `meta_workflow/` | `meta_*` 工作流生成的会话级工作流演进产物，包含 `manifest.json`、`changelog.md`、`revisions/v1..v3/` 版本快照、可直接通过 `--workflow <session>/meta_workflow` 复用的 `<workflow_slug>/` 工作流包，以及针对 ForeRSI `base` 的 `base_patches/` 补丁提案 |
 | `runtime/workflow.json` | 会话名称、工作流标识、所选后端、绑定的 `cache_dir`、记录状态，以及宿主进程的 PID 与创建时间戳 |
 | `runtime/workflow.log` | 后台工作流宿主进程的默认 Python 诊断日志文件 |
 | `runtime/usage.json` | 去重后的模型 Token 用量、按成员/角色/模型拆分的估算美元成本（含原生子代理与 `delegate_subagent` 调用）、活跃运行时长与实验算力汇总 |

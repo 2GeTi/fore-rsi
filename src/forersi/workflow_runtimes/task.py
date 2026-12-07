@@ -12,11 +12,10 @@ budget cap, or Checker-confirmed stop condition via `wait_for_stop()`.
 
 import asyncio
 import json
-from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import monotonic
-from typing import Annotated, Literal
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt
 
@@ -25,15 +24,42 @@ from forersi.agent_runtimes.usage import (
     format_usd,
     read_saved_session_usage,
 )
-from forersi.config import WorkflowConfig
+from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.task_state import (
+    TASK_DIR_NAME,
+    TASK_ELAPSED_FILENAME,
+    TASK_STOP_FILENAME,
+    TaskBudgets,
+    TaskStop,
+    parse_task_budgets,
+    read_task_budgets,
+    read_task_stop,
+)
 from forersi.workflow_runtimes.types import RequiredText
 
-TASK_DIR_NAME = "task"
-TASK_STOP_FILENAME = "stop.json"
-TASK_ELAPSED_FILENAME = "elapsed.json"
 DEFAULT_WATCHDOG_INTERVAL_SECONDS = 3600
+
+__all__ = [
+    "DEFAULT_WATCHDOG_INTERVAL_SECONDS",
+    "TASK_DIR_NAME",
+    "TASK_ELAPSED_FILENAME",
+    "TASK_STOP_FILENAME",
+    "AgentTeam",
+    "ExperimentResources",
+    "Resource",
+    "Task",
+    "TaskBudgets",
+    "TaskConstraints",
+    "TaskRevision",
+    "TaskStop",
+    "TaskSubmission",
+    "format_usd_bound",
+    "parse_task_budgets",
+    "read_task_budgets",
+    "read_task_stop",
+]
 
 
 class ExperimentResources(BaseModel):
@@ -89,9 +115,23 @@ class TaskConstraints(BaseModel):
 
 
 class AgentTeam(BaseModel):
-    """Role model/quota allocations, Watchdog cadence, and collaboration guidance for the agent team."""
+    """Role model/quota allocations, context/compaction policy, Watchdog cadence, and team guidance."""
 
     roles: dict[RequiredText, list[AgentAllocation]]
+    context_window_tokens: Annotated[int, Field(strict=True, ge=100_000)] | None = Field(
+        default=None,
+        description=(
+            "Target maximum context window in tokens per team member (defaults to 500000 when "
+            "omitted or null, clamped to each model's physical capacity)."
+        ),
+    )
+    auto_compact_percent: Annotated[int, Field(strict=True, ge=10, le=100)] | None = Field(
+        default=None,
+        description=(
+            "Context-usage percentage at which earlier conversation history auto-compacts "
+            "(defaults to 80 when omitted or null)."
+        ),
+    )
     watchdog_interval_seconds: PositiveInt | None = Field(
         default=DEFAULT_WATCHDOG_INTERVAL_SECONDS,
         description=(
@@ -100,6 +140,24 @@ class AgentTeam(BaseModel):
         ),
     )
     team_comments: list[str]
+
+    @property
+    def effective_context_window_tokens(self) -> int:
+        """Return `context_window_tokens` or `AgentConfig.CONTEXT_WINDOW_TOKENS` (`500_000`)."""
+        return (
+            self.context_window_tokens
+            if self.context_window_tokens is not None
+            else AgentConfig.CONTEXT_WINDOW_TOKENS
+        )
+
+    @property
+    def effective_auto_compact_percent(self) -> int:
+        """Return `auto_compact_percent` or `AgentConfig.AUTO_COMPACT_PERCENT` (`80`)."""
+        return (
+            self.auto_compact_percent
+            if self.auto_compact_percent is not None
+            else AgentConfig.AUTO_COMPACT_PERCENT
+        )
 
 
 class TaskSubmission(BaseModel):
@@ -124,39 +182,6 @@ class TaskRevision:
     revision_number: int
     revision_file_path: Path
     task_submission: TaskSubmission
-
-
-@dataclass(frozen=True)
-class TaskBudgets:
-    """Declared whole-task time, token, and USD cost caps projected for read-only viewers/reports."""
-
-    time_budget: float | None = None
-    token_budget: int | None = None
-    cost_budget: float | None = None
-
-    @property
-    def has_any(self) -> bool:
-        """Return whether at least one whole-task budget cap is configured."""
-        return (
-            self.time_budget is not None
-            or self.token_budget is not None
-            or self.cost_budget is not None
-        )
-
-
-@dataclass(frozen=True)
-class TaskStop:
-    """Latched task-wide stop decision (`deadline`, `budget`, `condition`, or `operator`) persisted to `stop.json`."""
-
-    cause: Literal["deadline", "budget", "condition", "operator"]
-    reason: str
-    revision_number: int
-    evidence: str | None = None
-
-    @property
-    def is_budget_limit(self) -> bool:
-        """Return whether this stop represents a resumable time, token, or cost budget cap."""
-        return self.cause in ("deadline", "budget")
 
 
 class Task:
@@ -391,6 +416,14 @@ class Task:
             return None
         return monotonic() + (budget - self.elapsed_seconds)
 
+    @property
+    def remaining_time_seconds(self) -> float | None:
+        """Return remaining seconds in `constraints.time_budget`, or `None` when unbounded."""
+        revision = self.current_task
+        if revision is None or (budget := revision.task_submission.constraints.time_budget) is None:
+            return None
+        return max(0.0, float(budget) - self.elapsed_seconds)
+
     def budget_status(self) -> dict[str, object] | None:
         """Return live elapsed and remaining time, token, and USD budget telemetry when configured.
 
@@ -522,64 +555,3 @@ def format_usd_bound(amount: float) -> str:
         if rounded >= amount:
             return f"{rounded:.{decimals}f}"
     return f"{amount:.6g}"
-
-
-def parse_task_budgets(payload: Mapping[str, object]) -> TaskBudgets:
-    """Extract `TaskBudgets` from a raw `revision_<N>.json` dictionary without full validation."""
-    raw_constraints = payload.get("constraints")
-    constraints = raw_constraints if isinstance(raw_constraints, Mapping) else {}
-    raw_time = constraints.get("time_budget")
-    raw_tokens = constraints.get("token_budget")
-    raw_cost = constraints.get("cost_budget")
-    return TaskBudgets(
-        time_budget=(
-            float(raw_time)
-            if isinstance(raw_time, (int, float)) and not isinstance(raw_time, bool) and raw_time > 0
-            else None
-        ),
-        token_budget=(
-            int(raw_tokens)
-            if isinstance(raw_tokens, int) and not isinstance(raw_tokens, bool) and raw_tokens > 0
-            else None
-        ),
-        cost_budget=(
-            float(raw_cost)
-            if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and raw_cost > 0
-            else None
-        ),
-    )
-
-
-def read_task_budgets(session_directory: Path) -> TaskBudgets:
-    """Read `TaskBudgets` from the latest `<session>/runtime/task/revision_<N>.json`, if present."""
-    task_dir = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
-    revision_number = 1
-    latest: Path | None = None
-    while (candidate := task_dir / f"revision_{revision_number}.json").is_file():
-        latest = candidate
-        revision_number += 1
-    if latest is None:
-        return TaskBudgets()
-    try:
-        payload = json.loads(latest.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return TaskBudgets()
-    return parse_task_budgets(payload) if isinstance(payload, Mapping) else TaskBudgets()
-
-
-def read_task_stop(session_directory: Path) -> TaskStop | None:
-    """Load `<session>/runtime/task/stop.json` for read-only viewers (`WorkProgressApp`), or `None` if absent."""
-    stop_file = (
-        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME / TASK_STOP_FILENAME
-    )
-    try:
-        contents = stop_file.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-    try:
-        raw = json.loads(contents)
-        if not isinstance(raw, Mapping):
-            raise TypeError("expected a JSON object")
-        return TaskStop(**raw)
-    except (json.JSONDecodeError, TypeError) as error:
-        raise ValueError(f"Invalid task stop record at {stop_file}: {error}") from error

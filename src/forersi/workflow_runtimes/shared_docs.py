@@ -20,6 +20,8 @@ MAX_SHARED_PREVIEW_BYTES = 512 * 1024
 TEXT_EXTENSIONS = frozenset(
     {".md", ".markdown", ".json", ".py", ".sh", ".toml", ".yaml", ".yml", ".txt", ".csv"}
 )
+SHELL_WRAPPER_EXTENSIONS = frozenset({".sh", ".bash", ".ps1", ".cmd", ".bat"})
+PER_ITEM_WRAPPER_RE = re.compile(r"(?:^|[_.-])item[_-]?\d+(?:[_.-]|$)", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +62,10 @@ class SharedDocs:
                 rel = resolved.relative_to(self.directory)
                 if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
                     continue
-                if resolved.suffix.lower() not in TEXT_EXTENSIONS:
+                suffix = resolved.suffix.lower()
+                if suffix not in TEXT_EXTENSIONS:
+                    continue
+                if suffix in SHELL_WRAPPER_EXTENSIONS and PER_ITEM_WRAPPER_RE.search(resolved.stem):
                     continue
                 try:
                     size = resolved.stat().st_size

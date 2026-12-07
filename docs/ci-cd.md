@@ -27,7 +27,7 @@ Before importing `forersi`, the script re-executes inside a short-path disposabl
 
 1. CLI and package provenance: Verify `forersi --version` (plus `fore-rsi` and `frsi` aliases), piped `--help` UTF-8 output, argument validation exit status (`2`), `DefaultWorkflow` resolution, and all registered `AGENT_ENTRY_POINTS` adapters.
 2. Terminal workspace startup: Start a detached `forersi-terminal` server via `TuiRunner`, bind `sessions.sqlite3`, and mount the `Work progress` pane.
-3. Workflow runtime, MCP bridge, store rollback, and reporting: Run a deterministic `BaseWorkflow` through `WorkflowRunner`, publish an `@register_agent_tool` server on `ToolMcpHost`, and call it through the bundled `libexec/forersi/tool_stdio.py` subprocess—asserting that invalid evidence returns an MCP error without mutating `ExplorationPool`, valid `ExperimentReport` metrics and `WatchdogReports` commit cleanly, `write_task_report` emits `report.md` and PNG charts, and `WorkProgressApp` renders the resulting lineage graph headlessly.
+3. Workflow runtime, MCP bridge, store rollback, and reporting: Run a deterministic `BaseWorkflow` through `WorkflowRunner`, publish an `@register_agent_tool` server on `ToolMcpHost`, and call it through the bundled `libexec/forersi/tool_stdio.py` subprocess—asserting that invalid evidence returns an MCP error without mutating `ExplorationPool`, valid `ExperimentReport` metrics and `WatchdogReports` commit cleanly, `write_task_report` emits `report.md` and PNG charts, and `WorkProgressApp` renders the resulting exploration graph headlessly.
 4. Session teardown: Run `forersi list`, `forersi stop`, and `forersi delete`, verifying that the terminal daemon, session output directory, stale cached-repo git worktrees, and `sessions.sqlite3` binding are removed while shared reusable assets in `--cache-dir` remain intact.
 
 ## Continuous Integration (`ci.yaml`)
@@ -39,7 +39,7 @@ pull_request / push (develop, main)
   |
   --> pre-commit (YAML/JSON/TOML, actionlint, Python syntax, ruff; + Linux & Windows-target rustfmt/clippy when terminal/ or docs/assets/ changes)
   --> [skipped when only Markdown docs or tasks/*.md changed]
-        uv build --wheel
+        uv build --wheel --> twine check --strict
           --> clean-room `uv run --isolated --no-project --with dist/*.whl python -P scripts/verify_e2e.py`
 ```
 

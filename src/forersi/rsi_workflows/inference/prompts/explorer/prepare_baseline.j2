@@ -4,5 +4,5 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 {% extends "default/explorer/prepare_baseline.j2" %}
 {% block baseline_domain_guidance %}
-Reference `{{ target_profile_path }}` in `record`: define `target_metrics` across every required concurrency and metric (`tokens/s`, `TTFT`, `ITL`/`TPOT`, P95 interactivity, and accuracy when applicable), and specify warm-server evaluation across sequential concurrencies (with cache reset such as `/flush_cache` where applicable) plus zero-error and output-token-count parity invariants in `experiment_spec`.
+Reference `{{ target_profile_path }}` (when present) in `record`: define `target_metrics` across every required concurrency and metric (`tokens/s`, `TTFT`, `ITL`/`TPOT`, P95 interactivity, and accuracy when applicable), and specify warm-server evaluation across sequential concurrencies (with cache reset such as `/flush_cache` where applicable) plus zero-error and output-token-count parity invariants in `experiment_spec`.
 {% endblock %}

@@ -89,7 +89,7 @@ async def verify_end_to_end(
     await verify_multi_gpu_experimenter_dispatch()
     await verify_scalable_pool_usage_and_reporting()
     await verify_checker_pool_and_subagents()
-    await verify_meta_workflow_evolution_and_forensics()
+    await verify_directory_workflow_and_live_switching()
 
     session_name = "e2e-session"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -275,7 +275,7 @@ async def verify_end_to_end(
         committed = commit_reference_adoption(
             adoption_plan,
             workflow=ref_wf,
-            workgroup_name="workgroup-1",
+            workgroup_name="explorers",
             explorer_name="explorer-1",
             checker_name="checker-1",
             checker_reason="Verified identical evaluation protocol and frontier selection.",
@@ -499,16 +499,16 @@ async def verify_dormant_pane_and_persistent_ipc(
         run_terminal,
     )
 
-    dormant_key = "forersi.agent/workgroup-9/explorer-9"
+    dormant_key = "forersi.agent/explorers/explorer-9"
     dormant_pane = await ensure_terminal_pane(
         session_name,
         key=dormant_key,
         working_directory=tmp_root,
         workspace_id=workspace_id,
-        label="workgroup-9/explorer-9",
-        tokens={"forersi_group": "workgroup-9", "forersi_state": "sleeping"},
+        label="explorers/explorer-9",
+        tokens={"forersi_group": "explorers", "forersi_state": "sleeping"},
         dormant=True,
-        dormant_text="\x1b[1;36mworkgroup-9/explorer-9\x1b[0m\n\nSaved turn summary\n",
+        dormant_text="\x1b[1;36mexplorers/explorer-9\x1b[0m\n\nSaved turn summary\n",
     )
     if os.name != "nt":
         read_res = await call_terminal_rpc(
@@ -525,9 +525,9 @@ async def verify_dormant_pane_and_persistent_ipc(
         key=dormant_key,
         working_directory=tmp_root,
         workspace_id=workspace_id,
-        label="workgroup-9/explorer-9",
+        label="explorers/explorer-9",
         command=[sys.executable, "-c", "import time; print('LIVE_OK', flush=True); time.sleep(30)"],
-        tokens={"forersi_group": "workgroup-9", "forersi_state": "running"},
+        tokens={"forersi_group": "explorers", "forersi_state": "running"},
         dormant=False,
     )
     if (
@@ -544,10 +544,10 @@ async def verify_dormant_pane_and_persistent_ipc(
         key=dormant_key,
         working_directory=tmp_root,
         workspace_id=workspace_id,
-        label="workgroup-9/explorer-9",
-        tokens={"forersi_group": "workgroup-9", "forersi_state": "sleeping"},
+        label="explorers/explorer-9",
+        tokens={"forersi_group": "explorers", "forersi_state": "sleeping"},
         dormant=True,
-        dormant_text="\x1b[1;36mworkgroup-9/explorer-9\x1b[0m\n\nUpdated dormant summary\n",
+        dormant_text="\x1b[1;36mexplorers/explorer-9\x1b[0m\n\nUpdated dormant summary\n",
     )
     if (
         suspended_pane["pane_id"] != dormant_pane["pane_id"]
@@ -580,14 +580,14 @@ async def verify_dormant_pane_and_persistent_ipc(
         pi_rt = PiAgentRuntime(
             AgentConfig(harness="pi", model="openai/gpt-5.4"),
             rt_session_dir,
-            workgroup_name="workgroup-8",
+            workgroup_name="explorers",
             agent_name="explorer-8",
             tool_mcp_host=mcp_host,
         )
         claude_rt = ClaudeCodeAgentRuntime(
             AgentConfig(harness="claude", model="claude-sonnet-4-6"),
             rt_session_dir,
-            workgroup_name="workgroup-8",
+            workgroup_name="checkers",
             agent_name="checker-8",
             tool_mcp_host=mcp_host,
         )
@@ -603,9 +603,9 @@ async def verify_dormant_pane_and_persistent_ipc(
                 key=pi_rt.pane_key,
                 working_directory=tmp_root,
                 workspace_id=workspace_id,
-                label="workgroup-8/explorer-8",
+                label="explorers/explorer-8",
                 command=[sys.executable, "-c", "import time; time.sleep(30)"],
-                tokens={"forersi_group": "workgroup-8", "forersi_state": "running"},
+                tokens={"forersi_group": "explorers", "forersi_state": "running"},
                 dormant=False,
             )
             pi_rt.dormant = False
@@ -681,11 +681,11 @@ async def verify_dormant_pane_and_persistent_ipc(
                 }) + "\n",
                 encoding="utf-8",
             )
-            if latest_member_prompt_tokens(rt_session_dir, "workgroup-8", "explorer-8", "pi") != 1000:
+            if latest_member_prompt_tokens(rt_session_dir, "explorers", "explorer-8", "pi") != 1000:
                 raise AssertionError("Expected active Pi prompt token count of 1000 before reset.")
             if not await pi_rt.reset_conversation():
                 raise AssertionError("Expected `PiAgentRuntime.reset_conversation` to archive `session.jsonl`.")
-            if latest_member_prompt_tokens(rt_session_dir, "workgroup-8", "explorer-8", "pi") != 0:
+            if latest_member_prompt_tokens(rt_session_dir, "explorers", "explorer-8", "pi") != 0:
                 raise AssertionError("Expected active Pi prompt token count to reset to 0.")
             pi_rt.record_file.write_text(
                 json.dumps({"type": "session", "id": "pi-new-id"}) + "\n"
@@ -733,11 +733,11 @@ async def verify_dormant_pane_and_persistent_ipc(
                 claude_rt.get_agent_file_path(".session").write_text(
                     json.dumps(old_session_json), encoding="utf-8"
                 )
-            if latest_member_prompt_tokens(rt_session_dir, "workgroup-8", "checker-8", "claude") != 800:
+            if latest_member_prompt_tokens(rt_session_dir, "checkers", "checker-8", "claude") != 800:
                 raise AssertionError("Expected active Claude prompt token count of 800 before reset.")
             if not await claude_rt.reset_conversation():
                 raise AssertionError("Expected `ClaudeCodeAgentRuntime.reset_conversation` to archive `.session`.")
-            if latest_member_prompt_tokens(rt_session_dir, "workgroup-8", "checker-8", "claude") != 0:
+            if latest_member_prompt_tokens(rt_session_dir, "checkers", "checker-8", "claude") != 0:
                 raise AssertionError("Expected active Claude prompt token count to reset to 0.")
             new_claude_id = claude_rt.native_session_id()
             if not new_claude_id or new_claude_id == old_claude_id:
@@ -745,7 +745,7 @@ async def verify_dormant_pane_and_persistent_ipc(
 
             summary = collect_session_usage(rt_session_dir)
             by_member = {(m.workgroup, m.agent): m.usage.total_tokens for m in summary.members}
-            if by_member.get(("workgroup-8", "explorer-8")) != 1700 or by_member.get(("workgroup-8", "checker-8")) != 950:
+            if by_member.get(("explorers", "explorer-8")) != 1700 or by_member.get(("checkers", "checker-8")) != 950:
                 raise AssertionError(f"Expected monotonic usage across archived conversations, got: {by_member}")
             await ClaudeCodeAgentRuntime.remove_workflow_storage(rt_session_dir)
             if os.name != "nt" and ext_link.is_symlink():
@@ -1013,7 +1013,7 @@ async def verify_dormant_pane_and_persistent_ipc(
 
                 await asyncio.wait_for(
                     asyncio.gather(*(run_one_hl_turn(i, r) for i, r in enumerate(hl_claude_runtimes))),
-                    timeout=20.0,
+                    timeout=30.0,
                 )
             finally:
                 manager.turn_process_semaphore = orig_pty_sem
@@ -1130,49 +1130,45 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         raise AssertionError("Failed to resolve built-in `DefaultWorkflow`.")
     if load_workflow_class("inference") is not forersi.InferenceWorkflow:
         raise AssertionError("Failed to resolve built-in `InferenceWorkflow`.")
-    if load_workflow_class("meta_default") is not forersi.MetaDefaultWorkflow:
-        raise AssertionError("Failed to resolve built-in `MetaDefaultWorkflow`.")
-    if load_workflow_class("meta-inference") is not forersi.MetaInferenceWorkflow:
-        raise AssertionError("Failed to resolve `meta-inference` alias to `MetaInferenceWorkflow`.")
     verify_builtin_workflows_and_prompts()
     for harness_name in AGENT_ENTRY_POINTS:
         get_agent_runtime_class(harness_name)
     verify_windows_launcher_resolution()
 
     quota_err, quota_delay = classify_turn_error(
-        "workgroup-1/explorer-1", RuntimeError("Error: credit balance is too low (HTTP 402)")
+        "explorers/explorer-1", RuntimeError("Error: credit balance is too low (HTTP 402)")
     )
     rpm_substring_err, _ = classify_turn_error(
-        "workgroup-1/explorer-1", RuntimeError("Quota exceeded while fetching build.rpm")
+        "explorers/explorer-1", RuntimeError("Quota exceeded while fetching build.rpm")
     )
     burst_err, burst_delay = classify_turn_error(
-        "workgroup-1/explorer-1", RuntimeError("429 quota exceeded: 60 requests/min")
+        "explorers/explorer-1", RuntimeError("429 quota exceeded: 60 requests/min")
     )
     port_err, port_delay = classify_turn_error(
-        "workgroup-1/explorer-1", ConnectionResetError("Connection reset on 127.0.0.1:42910")
+        "explorers/explorer-1", ConnectionResetError("Connection reset on 127.0.0.1:42910")
     )
     cancel_err, cancel_delay = classify_turn_error(
         "global/coordinator", RuntimeError("Antigravity turn ended: USER_CANCELED.")
     )
     entity_404_err, entity_404_delay = classify_turn_error(
-        "workgroup-1/explorer-1",
+        "explorers/explorer-1",
         RuntimeError(
             "NOT_FOUND (code 404): Requested entity was not found.\n"
             "Error ID: b91bf29b-080c-430a-99ad-d34428c9c814-431"
         ),
     )
     bad_model_err, bad_model_delay = classify_turn_error(
-        "workgroup-1/explorer-1 (gemini-typo)",
+        "explorers/explorer-1 (gemini-typo)",
         RuntimeError("models/gemini-typo is not found for API version v1beta"),
         model_verified=False,
     )
     verified_model_blip_err, _ = classify_turn_error(
-        "workgroup-1/explorer-1 (gemini-4-neon)",
+        "explorers/explorer-1 (gemini-4-neon)",
         RuntimeError("models/gemini-4-neon is not found for API version v1beta"),
         model_verified=True,
     )
     missing_traj_err, missing_traj_delay = classify_turn_error(
-        "workgroup-1/explorer-1",
+        "explorers/explorer-1",
         RuntimeError("trajectory b91bf29b-080c-430a-99ad-d34428c9c814 not found"),
     )
     nested = ExceptionGroup("subflows", [quota_err])
@@ -1277,7 +1273,7 @@ async def verify_agy_post_error_retry_state_machine() -> None:
         runtime = AntigravityAgentRuntime(
             AgentConfig(harness="agy", model="gemini-4-neon"),
             Path(tmp),
-            workgroup_name="workgroup-1",
+            workgroup_name="explorers",
             agent_name="explorer-1",
             tool_mcp_host=ToolMcpHost(),
         )
@@ -1449,7 +1445,7 @@ async def verify_agy_post_error_retry_state_machine() -> None:
         )
         write_private_text(
             Path(tmp) / "runtime" / "workflow" / "checkpoint.json",
-            json.dumps({"retired_records": {"workgroup-1/explorer-1": [str(retired_transcript)]}}),
+            json.dumps({"retired_records": {"explorers/explorer-1": [str(retired_transcript)]}}),
         )
         with closing(sqlite3.connect(agy_store / "conversation_summaries.db")) as conn, conn:
             conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY)")
@@ -1491,7 +1487,7 @@ async def verify_submit_and_failure_reporting() -> None:
     )
     from forersi.rsi_workflows.default.checkpoint import (
         DefaultWorkflowCheckpoint,
-        ExplorationGroupCheckpoint,
+        ExplorerSlotCheckpoint,
     )
     from forersi.rsi_workflows.default.subflows.exploration_subflow import (
         ExplorationSubflow,
@@ -1535,7 +1531,7 @@ async def verify_submit_and_failure_reporting() -> None:
                 task_comments=[],
             )
         )
-        wg = await wf.workgroups.create(workspace_id="w1", workgroup_name="workgroup-1")
+        wg = await wf.workgroups.create(workspace_id="w1", workgroup_name="explorers")
         ex_agent = ExplorerAgent(
             "explorer-1", wg, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf
         )
@@ -1573,7 +1569,7 @@ async def verify_submit_and_failure_reporting() -> None:
         saved = wf.exploration_pool.get(submitted["exploration_id"])
         if (
             saved is None
-            or saved.workgroup_name != "workgroup-1"
+            or saved.workgroup_name != "explorers"
             or saved.explorer_name != "explorer-1"
             or saved.checker_name is not None
             or saved.experiment_spec != "Run baseline benchmark."
@@ -1582,12 +1578,57 @@ async def verify_submit_and_failure_reporting() -> None:
             raise AssertionError(
                 f"Expected `submit_exploration_item` to record workgroup/explorer/spec, got {saved}"
             )
+        from forersi.workflow_runtimes.experiment_report import validate_local_evidence
+
+        item0_dir = wf.exploration_pool.item_directory("0", saved.name)
+        write_private_text(item0_dir / "artifacts" / "bench.json", "{}\n")
+        long_note = "; " + ("metric_detail=" * 25)
+        validate_local_evidence(
+            f"artifacts/bench.json{long_note}",
+            local_roots=(wf.session_directory,),
+            relative_base=item0_dir,
+        )
+        try:
+            validate_local_evidence(
+                f"artifacts/missing.json{long_note}",
+                local_roots=(wf.session_directory,),
+                relative_base=item0_dir,
+            )
+            raise AssertionError("Expected `validate_local_evidence` to reject missing artifact.")
+        except ValueError:
+            pass
 
         # Verify incompatible saved sessions surface `incompatible` in `forersi list`, fail fast on
         # `resume` and `--reference` without booting terminal servers, and clean up via `forersi delete`.
         from forersi.sessions import bind_session_storage, resume_existing_workflow
+        from forersi.sessions.manager import (
+            read_session_bindings,
+            resolve_session_storage,
+            unbind_session_storage,
+        )
         from forersi.ui.tui.tui_runner import TuiRunner
+        from forersi.utils.paths import resolve_project_path
         from forersi.workflow_runtimes import WorkflowRunner
+
+        # Verify relative `--output-dir` bindings canonicalize to absolute paths so `forersi --session`
+        # and `forersi resume --session` work from any working directory (such as `~`).
+        bind_session_storage("rel-path-sess", Path("outputs"))
+        try:
+            rel_bound = read_session_bindings().get("rel-path-sess")
+            expected_abs = resolve_project_path(Path("outputs"))
+            if rel_bound != expected_abs or not rel_bound.is_absolute():
+                raise AssertionError(
+                    f"Expected canonical absolute session binding {expected_abs!r}, got {rel_bound!r}"
+                )
+            prev_cwd = Path.cwd()
+            try:
+                os.chdir(scratch)
+                if resolve_session_storage("rel-path-sess", None) != expected_abs:
+                    raise AssertionError("Cross-directory `resolve_session_storage` returned wrong path.")
+            finally:
+                os.chdir(prev_cwd)
+        finally:
+            unbind_session_storage("rel-path-sess", Path("outputs"))
 
         incompat_out = scratch / "incompat-outputs"
         incompat_dir = WorkflowRunner.session_directory(incompat_out, "incompat-sess")
@@ -1614,11 +1655,33 @@ async def verify_submit_and_failure_reporting() -> None:
             raise AssertionError(
                 f"Expected `forersi list` to report `incompatible`, got: {list_incompat.stdout!r}"
             )
+        # `--reference` reads session stores (`ExplorationPool`, `Task`, `WatchdogReports`) without
+        # loading `checkpoint.json`, so checkpoint-only upgrades remain referenceable while corrupted
+        # stores or invalid harnesses are rejected.
+        resolved_ckpt_diff = WorkflowRunner.resolve_reference_sessions(("incompat-sess",), incompat_out)
+        if len(resolved_ckpt_diff) != 1 or resolved_ckpt_diff[0].name != "incompat-sess":
+            raise AssertionError(
+                f"Expected `resolve_reference_sessions` to allow store-valid reference: {resolved_ckpt_diff}"
+            )
+        bind_session_storage("corrupt-ref", incompat_out)
+        write_private_text(
+            WorkflowRunner.session_record_path(incompat_out, "corrupt-ref"),
+            json.dumps(
+                {
+                    "session_name": "corrupt-ref",
+                    "workflow_name": "default",
+                    "state": "stopped",
+                    "harness": "invalid-harness",
+                }
+            )
+            + "\n",
+        )
         try:
-            WorkflowRunner.resolve_reference_sessions(("incompat-sess",), incompat_out)
-            raise AssertionError("Expected `resolve_reference_sessions` to reject incompatible session.")
+            WorkflowRunner.resolve_reference_sessions(("corrupt-ref",), incompat_out)
+            raise AssertionError("Expected `resolve_reference_sessions` to reject invalid reference.")
         except ValueError:
             pass
+        run_cli(["delete", "--session", "corrupt-ref", "--output-dir", str(incompat_out)])
         try:
             await resume_existing_workflow(
                 Config(session="incompat-sess", session_action="resume", output_dir=incompat_out),
@@ -1775,9 +1838,8 @@ async def verify_submit_and_failure_reporting() -> None:
             explorer=ex_agent,
         )
         stale_conclude_cp = DefaultWorkflowCheckpoint(
-            exploration_groups=[
-                ExplorationGroupCheckpoint(
-                    workgroup_name="workgroup-1",
+            explorer_pool_slots=[
+                ExplorerSlotCheckpoint(
                     explorer_name="explorer-1",
                     stage="conclude",
                     item_id=cand_id,
@@ -1787,18 +1849,18 @@ async def verify_submit_and_failure_reporting() -> None:
         )
         subflow_before = ExplorationSubflow(wf, "w1")
         subflow_before.restore_from_checkpoint(stale_conclude_cp)
-        slot_before = next(iter(subflow_before.slots.values()), None)
+        slot_before = subflow_before.slots.get("explorer-1")
         if slot_before is None or slot_before.stage != "conclude":
             raise AssertionError("Expected unadvanced conclude checkpoint to stay at `conclude`.")
         advanced = wf.exploration_pool.advance_experiment_stage(cand_id)
         subflow_after = ExplorationSubflow(wf, "w1")
         subflow_after.restore_from_checkpoint(stale_conclude_cp)
-        slot_after = next(iter(subflow_after.slots.values()), None)
+        slot_after = subflow_after.slots.get("explorer-1")
         if slot_after is None or slot_after.stage != "implement":
             raise AssertionError(
                 "Expected stale conclude checkpoint after `advance_experiment_stage` to reconcile to `implement`."
             )
-        wf.workgroups.workgroups_by_name["workgroup-1"] = wg
+        wf.workgroups.workgroups_by_name["explorers"] = wg
         rendered_stage2_explore = wf.render_role_prompt(
             "explorer/exploration.j2",
             {
@@ -1817,7 +1879,7 @@ async def verify_submit_and_failure_reporting() -> None:
             },
         )
         if (
-            "Continue iteration on this node after 1 stage(s)" not in rendered_stage2_explore
+            "Continue stage 2 on this node after completed stage(s)" not in rendered_stage2_explore
             or "Checker requested changes" in rendered_stage2_explore
         ):
             raise AssertionError("Expected Stage 2 `exploration.j2` to render stage-continuation guidance.")
@@ -1876,20 +1938,44 @@ async def verify_submit_and_failure_reporting() -> None:
         from forersi.rsi_workflows.default.agents.watchdog.tools import (
             submit_watchdog_report,
         )
+        from forersi.rsi_workflows.default.subflows.experiment_subflow import (
+            ExperimentSubflow,
+        )
+        from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
         from forersi.workflow_runtimes.base_agent import AgentState
 
         global_wg = wf.workgroups.global_workgroup
+        wd_wg = wf.workgroups.ensure("watchdogs")
         coord_agent = CoordinatorAgent(
             "coordinator", global_wg, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf
         )
         wd_agent = WatchdogAgent(
-            "watchdog-1", global_wg, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf
+            "watchdog-1", wd_wg, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf
         )
         wf.coordinator = coord_agent
         wf.agent_scheduler.active_agents.update(
             {coord_agent: "Coordinator", wd_agent: "Watchdog", ex_agent: "Explorer"}
         )
         ex_agent.state = AgentState.RUNNING
+        assert wf.task.current_task is not None
+        base_sub = wf.task.current_task.task_submission
+        wf.task.publish_task(
+            base_sub.model_copy(
+                update={
+                    "agent_team": base_sub.agent_team.model_copy(
+                        update={
+                            "roles": {
+                                "Explorer": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=2)],
+                                "Checker": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)],
+                                "Experimenter": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=2)],
+                                "Watchdog": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)],
+                            },
+                            "watchdog_interval_seconds": 600,
+                        }
+                    )
+                }
+            )
+        )
         wd_agent.review_number = 1
         wd_agent.review_revision = wf.task.current_task
         wd_agent.review_path = wd_agent.reports.start_review("watchdog-1", 1)
@@ -1899,15 +1985,32 @@ async def verify_submit_and_failure_reporting() -> None:
             attempt_number=1,
         )
         wf.exploration = ExplorationSubflow(wf, "w1")
+        wf.experiments = ExperimentSubflow(wf, "w1")
         wf.report_requested.clear()
+        try:
+            await submit_watchdog_report(
+                str(wd_agent.review_path),
+                role_quotas={"Explorer": 0},
+                watchdog=wd_agent,
+            )
+            raise AssertionError("Expected `submit_watchdog_report` to reject zero Explorer quota.")
+        except ToolError:
+            pass
         wd_res = await submit_watchdog_report(
             str(wd_agent.review_path),
             nudges={
                 "global/coordinator": "Must stay out of user-facing Coordinator inbox.",
-                "workgroup-1/explorer-1": "Synthesize unmerged mature branches.",
-                "workgroup-99/retired-9": "Should be ignored cleanly.",
+                "explorers/explorer-1": "Synthesize unmerged mature branches.",
+                "explorers/retired-9": "Should be ignored cleanly.",
             },
             requested_directions=["Synthesize mature leaves into a unified trunk."],
+            role_quotas={"Experimenter": 4},
+            experiment_resource_units={
+                "slot-1": "A100-80GB",
+                "slot-2": "A100-80GB",
+                "slot-3": "A100-80GB",
+                "slot-4": "A100-80GB",
+            },
             watchdog=wd_agent,
         )
         if (
@@ -1917,13 +2020,57 @@ async def verify_submit_and_failure_reporting() -> None:
             != ["Synthesize mature leaves into a unified trunk."]
             or wd_res.get("queued_directions")
             != ["Synthesize mature leaves into a unified trunk."]
+            or wd_res.get("applied_role_quotas") != {"Experimenter": 4}
+            or wd_res.get("applied_experiment_resource_units")
+            != ["slot-1", "slot-2", "slot-3", "slot-4"]
+            or wf.agent_scheduler.max_concurrent_workgroups((wf.agent_roles["Experimenter"],)) != 4
             or len(ex_agent.inbox) != 1
             or "Synthesize unmerged mature branches." not in ex_agent.inbox[0]["message"]
         ):
             raise AssertionError(
-                f"Watchdog direct steering/nudge delivery failed: coord={coord_agent.inbox}, "
-                f"dirs={list(wf.exploration.requested_directions)}, ex={ex_agent.inbox}"
+                f"Watchdog direct steering/rebalancing failed: coord={coord_agent.inbox}, "
+                f"res={wd_res}, dirs={list(wf.exploration.requested_directions)}, ex={ex_agent.inbox}"
             )
+        from forersi.workflow_runtimes.knowledge_base import (
+            record_knowledge_entry,
+            remove_knowledge_entry,
+        )
+
+        dup_kb_md = wf.session_directory / "knowledge_base" / "knowledge" / "kernel" / "dup-note.md"
+        dup_kb_asset = wf.session_directory / "knowledge_base" / "knowledge" / "kernel" / "dup-note" / "probe.py"
+        write_private_text(
+            dup_kb_md,
+            "# Duplicate Kernel Note\n\n"
+            "Epilogue fusion overlaps with the canonical roofline note. "
+            "Measured on C1, fusing the final cast eliminates an extra global write.\n\n"
+            "## Motivation\n\n"
+            "Standalone cast kernels after FP16 GEMM spend an extra round-trip through global memory "
+            "at batch size 1, adding measurable decode latency when the canonical epilogue note "
+            "already covers the same bandwidth-bound bottleneck.\n\n"
+            "## Principles and Analysis\n\nSame roofline bound.\n\n"
+            "## Method\n\nFuse epilogue.\n\n"
+            "## Results and Boundaries\n\n+5% on C1.\n\n"
+            "## References\n\n- #1\n",
+        )
+        write_private_text(dup_kb_asset, "print('asset')\n")
+        await record_knowledge_entry(
+            "knowledge",
+            "kernel/dup-note.md",
+            "Overlapping note slated for Watchdog compaction.",
+            knowledge_base=wf.knowledge_base,
+        )
+        removed_kb = await remove_knowledge_entry(
+            "knowledge",
+            "kernel/dup-note.md",
+            knowledge_base=wf.knowledge_base,
+        )
+        if (
+            removed_kb.get("removed") != "kernel/dup-note.md"
+            or dup_kb_md.exists()
+            or dup_kb_asset.parent.exists()
+            or any(e.slug == "dup-note" for e in wf.knowledge_base.list_session("knowledge"))
+        ):
+            raise AssertionError(f"`remove_knowledge_entry` did not compact entry & assets: {removed_kb}")
         for tmp_agent in (coord_agent, wd_agent, ex_agent):
             wf.agent_scheduler.active_agents.pop(tmp_agent, None)
         wf.coordinator = None
@@ -2084,7 +2231,7 @@ async def verify_submit_and_failure_reporting() -> None:
         wf.exploration = ExplorationSubflow(wf, "w1")
         wf.experiments = ExperimentSubflow(wf, "w1")
 
-        # Finalize a diagnostic through the real submission and review paths with no native agent turn.
+        # Finalize a non-published diagnostic through real `submit_next_action` + `conclude_item` self-check.
         diagnostic_id = wf.exploration_pool.add(
             ExplorationItem(
                 name="Diagnostic",
@@ -2107,27 +2254,30 @@ async def verify_submit_and_failure_reporting() -> None:
             analysis_summary="The diagnostic reproduced a known result.",
             adopted_conditions=[],
             publish=False,
-            routine_retirement=True,
             explorer=ex_agent,
         )
         assert ex_agent.next_action is not None
-        decision = ex_agent.next_action
-        next_round = await wf.exploration.review_continuation(
-            wg,
-            diagnostic_id,
-            decision.summary,
-            decision.publish,
-            NewExplorationRound(),
-            routine_retirement=decision.routine_retirement,
-        )
+        diag_decision = ex_agent.next_action
+        diag_slot = wf.exploration.slot("explorer-1")
+        diag_slot.explorer = ex_agent
+
+        async def return_prepared_decision(*_args: object, **_kwargs: object) -> object:
+            return diag_decision
+
+        orig_conclude_ex = ex_agent.conclude_exploration
+        ex_agent.conclude_exploration = return_prepared_decision  # type: ignore[method-assign]
+        try:
+            next_round = await wf.exploration.conclude_item(diag_slot, diagnostic_id)
+        finally:
+            ex_agent.conclude_exploration = orig_conclude_ex  # type: ignore[method-assign]
         diagnostic_record = wf.exploration_pool.exploration_record_path(diagnostic_id).read_text(encoding="utf-8")
         if (
             next_round != NewExplorationRound()
             or wf.exploration_pool.get(diagnostic_id).status != "retired"
-            or wf.exploration.slot(wg).rounds_without_progress != 1
-            or "Routine retirement after Explorer self-check" not in diagnostic_record
+            or diag_slot.rounds_without_progress != 1
+            or "Retired after Explorer self-check" not in diagnostic_record
         ):
-            raise AssertionError("A routine diagnostic should retire as no progress after Explorer self-check.")
+            raise AssertionError("A `publish=False` node should retire directly after Explorer self-check.")
 
         # Verify budget exhaustion preserves in-flight worktrees/status until explicit `Terminate`.
         inflight_ws = wf.workspaces_directory / "2-Inflight"
@@ -2273,20 +2423,36 @@ async def verify_submit_and_failure_reporting() -> None:
                 "tool": "submit_exploration_item",
                 "comparison_catalog": [],
                 "feedback": None,
-                "workgroup_name": "workgroup-1",
-                "selecting_peers": ["workgroup-2", "workgroup-3"],
+                "explorer_name": "explorer-1",
+                "selecting_peers": ["explorer-2", "explorer-3"],
                 "active_items": active_sibs,
             },
         )
         rendered_chk = wf.render_role_prompt(
-            "checker/check_exploration.j2",
+            "checker/check_publication.j2",
             {
-                "exploration_item": wf.exploration_pool.get(cand_id).model_dump_json(exclude_none=True),
-                "exploration_record_path": wf.exploration_pool.exploration_record_path(cand_id),
-                "node_spend": cand_spend,
-                "active_items": active_sibs,
+                "batch_items": [
+                    {
+                        "exploration_id": cand_id,
+                        "name": "Inflight",
+                        "publish": True,
+                        "is_finish": False,
+                        "conclusion": "Verified +18% throughput.",
+                        "exploration_item": wf.exploration_pool.get(cand_id).model_dump_json(exclude_none=True),
+                        "exploration_record_path": wf.exploration_pool.exploration_record_path(cand_id),
+                        "experiment_report_path": None,
+                        "record_excerpt": "## Record\n",
+                        "workspace_diff_excerpt": "+x = 2",
+                        "experiment_report_excerpt": None,
+                        "in_node_rounds": 1,
+                        "node_spend": cand_spend,
+                    }
+                ],
+                "batch_item_ids": [cand_id],
+                "frontier_brief_excerpt": "# Frontier\n",
+                "target_profile_excerpt": "# Target\n",
                 "stop_conditions": [],
-                "tool": "submit_exploration_check",
+                "tool": "submit_publication_check",
             },
         )
         from forersi.rsi_workflows.default.subflows.experiment_leases import (
@@ -2312,10 +2478,10 @@ async def verify_submit_and_failure_reporting() -> None:
         if (
             "Session budget status:" in rendered_sel
             or "Session resource telemetry:" not in rendered_sel
-            or "Active sibling branches" not in rendered_sel
-            or "Concurrent direction selection:" not in rendered_sel
+            or "Active in-flight branches" not in rendered_sel
+            or "Concurrent Explorers currently selecting" not in rendered_sel
             or "Session resource telemetry:" not in rendered_chk
-            or "Reviewed node usage:" not in rendered_chk
+            or "Node usage:" not in rendered_chk
             or "Configured task budget status" not in rendered_wd
         ):
             raise AssertionError(
@@ -2424,12 +2590,125 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         def __init__(self, *args: object, **kwargs: object) -> None:
             super().__init__(*args, **kwargs)  # type: ignore[arg-type]
             self.dispatched_batches: list[tuple[str, ...]] = []
+            self.reclaimed_batches: list[tuple[str, ...]] = []
 
-        async def run_experiments(self, assignments: object) -> str | None:  # type: ignore[override]
-            pairs = list(assignments)  # type: ignore[call-overload]
-            batch_ids = tuple(eid for eid, _ in pairs)
-            self.dispatched_batches.append(batch_ids)
+        async def reclaim_cleanup_holds(self, cleanup_ids: tuple[str, ...]) -> None:
+            self.reclaimed_batches.append(cleanup_ids)
+            for cid in cleanup_ids:
+                self.workflow.experiments.confirm_cleanup(cid, "verified GPU processes terminated")
+
+        async def run_experiments(  # type: ignore[override]
+            self,
+            assignments: object = (),
+            *,
+            menu_item_ids: object = (),
+            wave_index: int = 1,
+            wave_size: int = 1,
+            wave_peers: object = (),
+        ) -> str | None:
+            from forersi.rsi_workflows.default.subflows.experiment_leases import (
+                free_units as pool_free_units,
+            )
+            from forersi.rsi_workflows.default.subflows.experiment_leases import (
+                reusable_member_units as pool_reusable_units,
+            )
+            from forersi.rsi_workflows.default.subflows.experiment_leases import (
+                unit_warm_level as pool_unit_warm_level,
+            )
+
+            del wave_peers
             team = self.workflow.experiments
+            pairs = list(assignments)  # type: ignore[call-overload]
+            claimed_ids: list[str] = [eid for eid, _ in pairs]
+            menu_ids = list(menu_item_ids)  # type: ignore[call-overload]
+            if menu_ids:
+                now = time.monotonic()
+                free_now = list(pool_free_units(team))
+                remaining_peers = max(1, wave_size - wave_index + 1)
+                target_share = (
+                    max(1, (len(free_now) + remaining_peers - 1) // remaining_peers)
+                    if free_now
+                    else 1
+                )
+                units_claimed = 0
+                # Prefer warm-affine candidates first, then clean menu order (just like an Experimenter).
+                scored_menu = sorted(
+                    menu_ids,
+                    key=lambda cid: (
+                        -max(
+                            (
+                                pool_unit_warm_level(
+                                    team,
+                                    self.workflow.exploration_pool.get(cid),
+                                    u,
+                                    set(free_now),
+                                    now,
+                                )
+                                for u in free_now
+                            ),
+                            default=0,
+                        ),
+                        menu_ids.index(cid),
+                    ),
+                )
+                if wave_size > 1:
+                    strided = [
+                        *scored_menu[wave_index - 1 :: wave_size],
+                        *scored_menu,
+                    ]
+                    scored_menu = list(dict.fromkeys(strided))
+                for cid in scored_menu:
+                    c_entry = team.entries.get(cid)
+                    if c_entry is None or not c_entry.is_team_waiting:
+                        continue
+                    c_item = self.workflow.exploration_pool.get(cid)
+                    needed = max(1, c_item.required_units)
+                    free_now = list(pool_free_units(team))
+                    if len(free_now) >= needed:
+                        if units_claimed >= target_share and claimed_ids:
+                            break
+                        warm_sorted = sorted(
+                            free_now,
+                            key=lambda u: (
+                                -pool_unit_warm_level(team, c_item, u, set(free_now), now),
+                                int(u.removeprefix("gpu")) % wave_size != (wave_index - 1)
+                                if u.startswith("gpu") and wave_size > 1
+                                else False,
+                                free_now.index(u),
+                            ),
+                        )
+                        picked_units = warm_sorted[:needed]
+                        team.claim_member_experiment(
+                            self, cid, picked_units, "Selected from pending menu"
+                        )
+                        claimed_ids.append(cid)
+                        units_claimed += needed
+                    elif (
+                        needed == 1
+                        and not free_now
+                        and team.member_capacity.get(self) == "multiplex_once"
+                    ):
+                        own_reusable = list(pool_reusable_units(team, self))
+                        if own_reusable:
+                            team.claim_member_experiment(
+                                self, cid, own_reusable[:1], "Multiplexed onto leased unit"
+                            )
+                            claimed_ids.append(cid)
+                            break
+                    elif needed > len(free_now) and not claimed_ids:
+                        # Reserve free unit(s) to coalesce multi-GPU candidate `#5` without starvation.
+                        team.track_member_experiment(
+                            self,
+                            cid,
+                            "waiting_for_capacity",
+                            f"Coalescing {needed} GPUs for #{cid}",
+                            required_units=needed,
+                        )
+                        return None
+
+            batch_ids = tuple(claimed_ids)
+            if batch_ids:
+                self.dispatched_batches.append(batch_ids)
             for eid in batch_ids:
                 if eid == "4":
                     team.finish_measurement(
@@ -2444,7 +2723,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                     )
                     self.turn_settled_ids.add(eid)
                 else:
-                    tracked = team.track_member_experiment(
+                    first_tracked = team.track_member_experiment(
                         self,
                         eid,
                         "running",
@@ -2453,9 +2732,20 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                         estimated_seconds=600,
                         pid=os.getpid(),
                     )
+                    if not (200.0 <= float(first_tracked["next_check_in_seconds"]) <= 240.0):  # type: ignore[arg-type]
+                        raise AssertionError(
+                            f"Expected initial long candidate run to schedule one automatic early_progress_check (~210s), got {first_tracked}"
+                        )
+                    tracked = team.track_member_experiment(
+                        self,
+                        eid,
+                        "running",
+                        f"host=zxcpu1 units={team.entries[eid].leased_units}",
+                        pid=os.getpid(),
+                    )
                     if float(tracked["next_check_in_seconds"]) < 650.0:  # type: ignore[arg-type]
                         raise AssertionError(
-                            f"Expected PID-tracked run to avoid 60s polling churn, got {tracked}"
+                            f"Expected post-early-check PID run to avoid polling churn (>=650s), got {tracked}"
                         )
             return None
 
@@ -2492,7 +2782,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         team = wf.experiments
         team.resource_units = dict(units)
         team.pending_team_revision = None
-        exp_wg = team.ensure_experimenter_workgroup("experiments")
+        exp_wg = team.ensure_experimenter_workgroup()
         exp1 = DeterministicExperimenter(
             "experimenter-1", exp_wg, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf
         )
@@ -2531,22 +2821,38 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             watchdog_snapshot,
         )
 
-        # Wave 1: 2 Experimenters receive 2 items each in one turn, saturating all 4 GPUs at once.
+        # Wave 1: 2 Experimenters self-select 2 items each from the menu, saturating all 4 GPUs at once.
         async with asyncio.TaskGroup() as tg:
             team.dispatch_to_idle_experimenters(tg)
-        if exp1.dispatched_batches != [("1", "3")] or exp2.dispatched_batches != [("2", "4")]:
+        wave1_claimed = (*exp1.dispatched_batches[0], *exp2.dispatched_batches[0])
+        if (
+            len(exp1.dispatched_batches) != 1
+            or len(exp2.dispatched_batches) != 1
+            or len(exp1.dispatched_batches[0]) != 2
+            or len(exp2.dispatched_batches[0]) != 2
+            or set(wave1_claimed) != {"1", "2", "3", "4"}
+        ):
             raise AssertionError(
-                f"Expected 2x2 parallel batch across 4 GPUs, got {exp1.dispatched_batches} / {exp2.dispatched_batches}"
+                f"Expected 2x2 parallel menu claim across 4 GPUs, got {exp1.dispatched_batches} / {exp2.dispatched_batches}"
             )
         if len(describe_peer_runs(team, exp2)) != 2:
             raise AssertionError(f"Expected peer_active_runs visibility, got {describe_peer_runs(team, exp2)}")
 
         # Item 4 finished (`gpu3` free), while items 1, 2, 3 occupy `gpu0..gpu2`.
-        # Wave 2 must hold `gpu3` for 3-GPU coalescing on item 5 rather than letting item 6 steal it.
+        # Wave 2 wakes 1 Experimenter on the menu `[#5 (3 GPUs), #6 (1 GPU)]`, which marks `#5` as
+        # `waiting_for_capacity(required_units=3)` to coalesce 3 GPUs; a subsequent dispatch tick
+        # must stay completely quiet (`reserved_free_count == 1`, zero duplicate wakeup).
         async with asyncio.TaskGroup() as tg:
             team.dispatch_to_idle_experimenters(tg)
-        if team.entries["6"].is_active_assignment or team.entries["5"].is_active_assignment:
-            raise AssertionError("Trailing 1-GPU item stole free unit reserved for 3-GPU coalescing.")
+        batches_after_coalesce = (len(exp1.dispatched_batches), len(exp2.dispatched_batches))
+        async with asyncio.TaskGroup() as tg:
+            team.dispatch_to_idle_experimenters(tg)
+        if (
+            team.entries["6"].is_active_assignment
+            or team.entries["5"].is_active_assignment
+            or (len(exp1.dispatched_batches), len(exp2.dispatched_batches)) != batches_after_coalesce
+        ):
+            raise AssertionError("Trailing 1-GPU item stole free unit or busy-looped reserved 3-GPU coalescing.")
 
         # Release items 1 and 3 (`gpu0` and `gpu2`); 3 GPUs (`gpu0, gpu2, gpu3`) are now free for item 5!
         for done_id in ("1", "3"):
@@ -2643,6 +2949,21 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             or free_units(team) != ("gpu0", "gpu1", "gpu2", "gpu3")
         ):
             raise AssertionError("Experimenter `confirm_experiment_cleanup` did not release #5 units.")
+
+        # Verify external shared-cluster contention backoff (`not other_claiming`): returns 30s backoff without raising.
+        team.entries["6"].assign_launch(exp1, ("gpu0",), time.monotonic())
+        ext_deferred = team.track_member_experiment(
+            exp1,
+            "6",
+            "waiting_for_capacity",
+            "External lab jobs temporarily occupy physical A100s",
+        )
+        if (
+            ext_deferred.get("state") != "waiting_for_capacity"
+            or ext_deferred.get("retry_after_seconds") != 30.0
+            or "6" in ordered_waiting_ids(team)
+        ):
+            raise AssertionError(f"Expected 30s external-capacity backoff for #6, got {ext_deferred}")
         team.entries.pop("6", None)
         wf.exploration_pool.update("1", status="mature")
         wf.exploration_pool.update("2", status="mature")
@@ -2709,6 +3030,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             PROCESS_TREE_STALL_SECONDS,
             ExperimentEntry,
             RunningExperiment,
+            sample_process_tree_activity,
             tracked_pid_create_time,
         )
 
@@ -2722,16 +3044,15 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             updated_at=time.monotonic(),
         )
 
-        ranked_before = ordered_waiting_ids(
-            team, active_warm_members=[exp1, exp2], free_pool=free_units(team)
-        )
-        if ranked_before != (hot_reuse_id, critical_synth_id, fast_screen_id, cold_long_id):
+        # Arrival order in `ordered_waiting_ids` stays clean FIFO without Python heuristic re-sorting.
+        ranked_before = ordered_waiting_ids(team)
+        if ranked_before != (cold_long_id, fast_screen_id, hot_reuse_id, critical_synth_id):
             raise AssertionError(
-                f"Expected exact [hot_reuse, high_synthesis, fast_screen, low_full] order, got {ranked_before}"
+                f"Expected arrival FIFO order without Python dispatch-sorting, got {ranked_before}"
             )
 
         # Restrict to 1 free GPU (`gpu0`, `gpu2`, `gpu3` temporarily leased) + both Experimenters idle:
-        # `hot_reuse_id` sharing warm lineage `#2` on `gpu1` must route to `exp2` on `gpu1`.
+        # `wave_size == 1` wakes ONLY warm-affine `exp2` (`gpu1`), which self-selects `hot_reuse_id` onto `gpu1`.
         hold_future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         team.entries["hold"] = ExperimentEntry(
             exploration_id="hold",
@@ -2746,22 +3067,62 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         team.entries.pop("hold", None)
         if not exp2.dispatched_batches or exp1.dispatched_batches:
             raise AssertionError(
-                f"Expected warm-affine Experimenter `exp2` (`gpu1`) to win dispatch, got exp1={exp1.dispatched_batches}, exp2={exp2.dispatched_batches}"
+                f"Expected warm-affine Experimenter `exp2` (`gpu1`) to wake alone, got exp1={exp1.dispatched_batches}, exp2={exp2.dispatched_batches}"
             )
         first_picked = exp2.dispatched_batches[0][0]
         if first_picked != hot_reuse_id or team.entries[first_picked].leased_units != ("gpu1",):
             raise AssertionError(
-                f"Expected `hot_reuse_id` on warm unit `gpu1`, got picked={first_picked}, entry={team.entries.get(first_picked)}"
+                f"Expected `hot_reuse_id` claimed on warm unit `gpu1`, got picked={first_picked}, entry={team.entries.get(first_picked)}"
             )
 
-        # Verify `MAX_FAST_LANE_BYPASSES` promotes an aged item ahead of newer fast-lane items.
-        team.entries[cold_long_id].bypasses = 3
-        ranked_aged = ordered_waiting_ids(
-            team, active_warm_members=[exp1, exp2], free_pool=free_units(team)
+        # Verify atomic `claim_experiment` race protection and `return_queued_experiment` (`retire=True` & `retire=False`).
+        from forersi.rsi_workflows.default.agents.experimenter.tools import (
+            claim_experiment,
+            return_queued_experiment,
         )
-        if ranked_aged[0] != cold_long_id:
+
+        team.busy_members.add(exp1)
+        try:
+            try:
+                await claim_experiment(
+                    exploration_id=first_picked,
+                    resource_ids=["gpu0"],
+                    reason="Concurrent duplicate claim test",
+                    experimenter=exp1,
+                )
+                raise AssertionError("Expected `claim_experiment` to reject item already claimed by `exp2`.")
+            except Exception as claim_err:
+                if "already claimed" not in str(claim_err) or "Remaining unclaimed queued items" not in str(claim_err):
+                    raise AssertionError(f"Unexpected `claim_experiment` contention error: {claim_err}") from claim_err
+        finally:
+            team.busy_members.discard(exp1)
+
+        returned_dup = await return_queued_experiment(
+            exploration_id=fast_screen_id,
+            reason="Duplicate twin of settled #4 screen",
+            retire=True,
+            experimenter=exp1,
+        )
+        if (
+            returned_dup.get("status") != "retired"
+            or fast_screen_id in team.entries
+            or wf.exploration_pool.get(fast_screen_id).status != "retired"
+        ):
+            raise AssertionError(f"Expected `return_queued_experiment(retire=True)` to retire item: {returned_dup}")
+
+        returned_fix = await return_queued_experiment(
+            exploration_id=critical_synth_id,
+            reason="Missing benchmark entry flag in experiment_spec; fix before GPU launch",
+            retire=False,
+            experimenter=exp1,
+        )
+        if (
+            returned_fix.get("status") != "returned_to_explorer"
+            or critical_synth_id in team.entries
+            or wf.exploration_pool.get(critical_synth_id).status != "exploring"
+        ):
             raise AssertionError(
-                f"Expected anti-starvation ceiling to promote `{cold_long_id}` to head, got {ranked_aged}"
+                f"Expected `return_queued_experiment(retire=False)` to return item to Explorer: {returned_fix}"
             )
 
         # Verify unit-scoped warm affinity: unrelated unit `gpu3` scores 0, and overwriting `gpu1`
@@ -2895,6 +3256,44 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             if not describe_member_runs(team, exp1)[0].get("experiment_commands"):
                 raise AssertionError("Expected `experiment_commands` in `describe_member_runs` for post-rotation recovery.")
 
+            from forersi.workflow_runtimes.base_agent import (
+                ExpectedToolCalls,
+                StepToolCalls,
+            )
+
+            team.busy_members.add(exp1)
+            try:
+                exp1.step_tool_calls = StepToolCalls(
+                    ExpectedToolCalls(step="run_experiment", tools=frozenset({"track_experiment"})),
+                    attempt_number=1,
+                )
+                expanded = team.set_member_resources(
+                    exp1, ["gpu0", "gpu1"], "parallel 2-GPU run", exploration_id=bg_base_id
+                )
+                if expanded.get("leased_resources") != ["gpu0", "gpu1"]:
+                    raise AssertionError(f"Expected 2-GPU lease expansion during `run_experiment`, got {expanded}")
+                shrunk = team.set_member_resources(
+                    exp1, ["gpu0"], "release spare GPU", exploration_id=bg_base_id
+                )
+                if shrunk.get("leased_resources") != ["gpu0"]:
+                    raise AssertionError(f"Expected lease shrink back to `gpu0`, got {shrunk}")
+                exp1.step_tool_calls = StepToolCalls(
+                    ExpectedToolCalls(
+                        step="settle_experiments", tools=frozenset({"submit_experiment_report"})
+                    ),
+                    attempt_number=1,
+                )
+                try:
+                    team.set_member_resources(
+                        exp1, ["gpu0", "gpu1"], "disallowed on settle", exploration_id=bg_base_id
+                    )
+                    raise AssertionError("Expected `set_member_resources` to reject `settle_experiments` expansion.")
+                except ValueError:
+                    pass
+            finally:
+                exp1.step_tool_calls = None
+                team.busy_members.discard(exp1)
+
             cap_false = team.set_member_capacity(exp1, False, "gpu0 saturated")
             if cap_false.get("new_dispatches_paused") is not False or exp1 in team.member_capacity:
                 raise AssertionError(f"Expected `accept_additional=False` not to pause free-unit dispatch: {cap_false}")
@@ -2915,18 +3314,18 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             team.set_member_capacity(exp1, False, "host RAM recovered")
             write_private_text(wf.runbook_path, "# Runbook\n- Shared host setup ready.\n")
             append_exp1_prompt_tokens(95_000)
-            if latest_member_prompt_tokens(wf.session_directory, "experiments", "experimenter-1", "pi") != 95_000:
+            if latest_member_prompt_tokens(wf.session_directory, "experimenters", "experimenter-1", "pi") != 95_000:
                 raise AssertionError("Expected 95k prompt tokens on `experimenter-1` before free-unit dispatch.")
 
             async with asyncio.TaskGroup() as tg:
                 team.dispatch_to_idle_experimenters(tg)
             if (
                 team.entries[free_follow_id].leased_units != ("gpu1",)
-                or latest_member_prompt_tokens(wf.session_directory, "experiments", "experimenter-1", "pi") != 95_000
+                or latest_member_prompt_tokens(wf.session_directory, "experimenters", "experimenter-1", "pi") != 95_000
             ):
                 raise AssertionError(
                     "Expected `experimenter-1` to lease free `gpu1` while preserving its 95k (<180k) transcript across active runs: "
-                    f"entry={team.entries.get(free_follow_id)}, tokens={latest_member_prompt_tokens(wf.session_directory, 'experiments', 'experimenter-1', 'pi')}"
+                    f"entry={team.entries.get(free_follow_id)}, tokens={latest_member_prompt_tokens(wf.session_directory, 'experimenters', 'experimenter-1', 'pi')}"
                 )
 
             # Crossing `180k` (`CONTINUOUS_PIPELINE_RESET_TOKENS`) with all active runs PID-tracked rotates safely.
@@ -2936,11 +3335,11 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                 team.dispatch_to_idle_experimenters(tg)
             if (
                 team.entries[pipeline_rot_id].leased_units != ("gpu2",)
-                or latest_member_prompt_tokens(wf.session_directory, "experiments", "experimenter-1", "pi") != 0
+                or latest_member_prompt_tokens(wf.session_directory, "experimenters", "experimenter-1", "pi") != 0
             ):
                 raise AssertionError(
                     "Expected 185k PID-detached pipeline transcript to rotate cleanly onto free `gpu2`: "
-                    f"entry={team.entries.get(pipeline_rot_id)}, tokens={latest_member_prompt_tokens(wf.session_directory, 'experiments', 'experimenter-1', 'pi')}"
+                    f"entry={team.entries.get(pipeline_rot_id)}, tokens={latest_member_prompt_tokens(wf.session_directory, 'experimenters', 'experimenter-1', 'pi')}"
                 )
 
             # Occupy remaining `gpu3`; `mux_item_id` must NOT multiplex onto `exp1` until `accept_additional=True`.
@@ -2967,7 +3366,8 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                     f"Expected one-shot multiplex onto `gpu0` after `accept_additional=True`, got entry={team.entries.get(mux_item_id)}, capacity={team.member_capacity}"
                 )
 
-            # Drain all active background runs on `exp1`, then verify `95k` rotates at the `90k` wave boundary.
+            # Drain all active background runs on `exp1`, then verify ANY non-zero prior transcript (`15k`)
+            # resets cleanly at the start of a fresh experiment wave (`not member_running_ids(exp1)`).
             team.entries.pop("hold-3", None)
             for active_id in (bg_base_id, free_follow_id, pipeline_rot_id, mux_item_id):
                 team.finish_measurement(
@@ -2980,17 +3380,17 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                         estimated_seconds=60,
                     ),
                 )
-            append_exp1_prompt_tokens(95_000)
+            append_exp1_prompt_tokens(15_000)
             team.queue_exploration_item_for_experiment(drained_wave_id)
             async with asyncio.TaskGroup() as tg:
                 team.dispatch_to_idle_experimenters(tg)
             if (
                 team.entries[drained_wave_id].leased_units != ("gpu0",)
-                or latest_member_prompt_tokens(wf.session_directory, "experiments", "experimenter-1", "pi") != 0
+                or latest_member_prompt_tokens(wf.session_directory, "experimenters", "experimenter-1", "pi") != 0
             ):
                 raise AssertionError(
-                    "Expected drained 95k wave-boundary transcript to rotate cleanly: "
-                    f"entry={team.entries.get(drained_wave_id)}, tokens={latest_member_prompt_tokens(wf.session_directory, 'experiments', 'experimenter-1', 'pi')}"
+                    "Expected fresh experiment wave on idle Experimenter to reset transcript cleanly: "
+                    f"entry={team.entries.get(drained_wave_id)}, tokens={latest_member_prompt_tokens(wf.session_directory, 'experimenters', 'experimenter-1', 'pi')}"
                 )
         finally:
             team.busy_members.discard(exp2)
@@ -3008,16 +3408,123 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                         ),
                     )
 
+        # Verify idle Experimenters automatically reclaim `cleanup_pending` holds even when all units are locked.
+        cleanup_item_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Cleanup-Hold-Reclaim",
+                description="Holds all 4 GPUs in cleanup_pending after interrupted stop",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ws),
+                experiment_spec="Run 4-GPU job",
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        team.queue_exploration_item_for_experiment(cleanup_item_id)
+        team.entries[cleanup_item_id].leased_units = ("gpu0", "gpu1", "gpu2", "gpu3")
+        team.finish_measurement(
+            cleanup_item_id,
+            ExperimentReport(
+                text="Task stopped while background experiment was running.",
+                summary="No report",
+                resources_released=False,
+            ),
+        )
+        if not wf.exploration_pool.get(cleanup_item_id).cleanup_pending or free_units(team):
+            raise AssertionError("Expected `cleanup_pending` hold to lock all 4 GPUs before reclaim.")
+        exp1.reclaimed_batches.clear()
+        exp2.reclaimed_batches.clear()
+        async with asyncio.TaskGroup() as tg:
+            team.dispatch_to_idle_experimenters(tg)
+        if (
+            wf.exploration_pool.get(cleanup_item_id).cleanup_pending
+            or cleanup_item_id in team.entries
+            or len(free_units(team)) != 4
+            or not (exp1.reclaimed_batches or exp2.reclaimed_batches)
+        ):
+            raise AssertionError(
+                f"Expected idle Experimenter to auto-reclaim `{cleanup_item_id}`, free={free_units(team)}"
+            )
+
+        # Verify Watchdog queued-experiment cancellation, drain-time estimation, shared-doc hygiene,
+        # and rich running-agent tool formatting.
+        from forersi.agent_runtimes.antigravity.runtime import (
+            format_transcript_tool_call,
+        )
+        from forersi.cli.parser import try_fast_parse_args
+        from forersi.workflow_runtimes.shared_docs import SharedDocs
+
+        dup_queue_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Duplicate-Queued",
+                description="Duplicate queued candidate eligible for Watchdog cancellation",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ws),
+                experiment_spec="Run 1-GPU duplicate benchmark",
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        dup_fut = team.queue_exploration_item_for_experiment(dup_queue_id)
+        if dup_fut is None or team.estimated_queue_drain_seconds() <= 0:
+            raise AssertionError("Expected positive `estimated_queue_drain_seconds` with queued item.")
+        if not team.cancel_queued_experiment(dup_queue_id, "Superseded by #10"):
+            raise AssertionError("Expected `cancel_queued_experiment` to retire unstarted queued item.")
+        await asyncio.sleep(0)
+        if (
+            dup_queue_id in team.entries
+            or not dup_fut.cancelled()
+            or wf.exploration_pool.get(dup_queue_id).status != "retired"
+        ):
+            raise AssertionError("Expected cancelled queued item to settle as `retired`.")
+
+        shared_dir = wf.session_directory / "shared"
+        shared_dir.mkdir(parents=True, exist_ok=True)
+        (shared_dir / "target_profile.md").write_text("# Target Profile\n\nBounds.\n", encoding="utf-8")
+        (shared_dir / "run_item13_valid.sh").write_text("#!/usr/bin/env bash\necho hi\n", encoding="utf-8")
+        shared_keys = [e.key for e in SharedDocs(wf.session_directory).list_entries()]
+        if "shared/target_profile.md" not in shared_keys or "shared/run_item13_valid.sh" in shared_keys:
+            raise AssertionError(f"Expected per-item wrapper filtered from SharedDocs: {shared_keys}")
+
+        tool_line = format_transcript_tool_call(
+            {
+                "name": "read_file",
+                "args": {"Path": '"src/app.py"', "StartLine": "10", "EndLine": "40"},
+            }
+        )
+        if "read_file" not in tool_line or "src/app.py:10-40" not in tool_line:
+            raise AssertionError(f"Expected file path and line range in tool bullet: {tool_line!r}")
+        fast_cfg = try_fast_parse_args(["resume", "--session", "demo-sess"])
+        if fast_cfg is None or fast_cfg.session_action != "resume" or fast_cfg.session != "demo-sess":
+            raise AssertionError(f"Unexpected `try_fast_parse_args` result: {fast_cfg!r}")
+
         # Verify `RunningExperiment.refresh_pid` early wakeups (`overran_estimate` + `stalled_process_tree`
         # with exponential backoff), read-only snapshot purity, and artifact-write liveness reset on a
         # real sleeping child process.
         stall_art_dir = wf.session_directory / "stall-artifacts"
         stall_art_dir.mkdir(parents=True, exist_ok=True)
         sleeper = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", "import time; time.sleep(60)"
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            "import sys, time; sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(60)",
+            stdout=asyncio.subprocess.PIPE,
         )
         try:
+            assert sleeper.stdout is not None
+            ready_line = await asyncio.wait_for(sleeper.stdout.readline(), timeout=10.0)
+            if ready_line.strip() != b"ready":
+                raise AssertionError(f"Sleeper child failed readiness handshake: {ready_line!r}")
             created_stamp = tracked_pid_create_time(sleeper.pid)
+            prev_cpu = sample_process_tree_activity(sleeper.pid, created_stamp)
+            cpu_settle_deadline = time.monotonic() + 2.0
+            while time.monotonic() < cpu_settle_deadline:
+                await asyncio.sleep(0.02)
+                cur_cpu = sample_process_tree_activity(sleeper.pid, created_stamp)
+                if cur_cpu == prev_cpu:
+                    break
+                prev_cpu = cur_cpu
             base_t = 1000.0
             stalled_run = RunningExperiment(
                 started_at=base_t,
@@ -3213,14 +3720,42 @@ def verify_builtin_workflows_and_prompts() -> None:
                 "exploration_record_path": scratch / "record.md",
                 "ancestor_ids": ["0"],
             }
-            checker_ctx: dict[str, object] = {
+            checker_entry = {
+                "exploration_id": "1",
+                "name": "Fused DeltaNet",
+                "publish": True,
+                "is_finish": False,
+                "conclusion": "Verified +20% gain.",
                 "exploration_item": sample_item.model_dump_json(exclude_none=True),
                 "exploration_record_path": scratch / "record.md",
+                "experiment_report_path": scratch / "experiment_report.json",
+                "record_excerpt": "## Record\n",
+                "workspace_diff_excerpt": "+def fused(): pass",
+                "experiment_report_excerpt": "## Report\n",
+                "in_node_rounds": 1,
+                "node_spend": {"turns": 3, "cost_usd": "$0.42"},
+            }
+            checker_ctx: dict[str, object] = {
+                "batch_items": [checker_entry],
+                "batch_item_ids": ["1"],
+                "frontier_brief_excerpt": "# Frontier Brief\n",
+                "target_profile_excerpt": "# Target Profile\n",
                 "stop_conditions": ["Throughput >= 1500 tok/s"],
-                "tool": "submit_exploration_check",
-                "conclusion": "Verified +20% gain.",
-                "reason": "Branch goals completed.",
-                "publish": True,
+                "tool": "submit_publication_check",
+            }
+            checker_finish_batch_ctx: dict[str, object] = {
+                **checker_ctx,
+                "batch_items": [
+                    checker_entry,
+                    {
+                        **checker_entry,
+                        "exploration_id": "2",
+                        "name": "Task Finish Claim",
+                        "publish": False,
+                        "is_finish": True,
+                    },
+                ],
+                "batch_item_ids": ["1", "2"],
             }
             renders = {
                 "common/system": wf.render_role_prompt("common/system.j2"),
@@ -3267,21 +3802,15 @@ def verify_builtin_workflows_and_prompts() -> None:
                 "checker/system": wf.render_role_prompt(
                     "checker/system.j2",
                     {
-                        "workgroup_name": "workgroup-1",
+                        "workgroup_name": "checkers",
                         "exploration_database": wf.exploration_pool.database_path,
                     },
                 ),
-                "checker/check_direction": wf.render_role_prompt(
-                    "checker/check_direction.j2", checker_ctx
+                "checker/check_publication": wf.render_role_prompt(
+                    "checker/check_publication.j2", checker_ctx
                 ),
-                "checker/check_exploration": wf.render_role_prompt(
-                    "checker/check_exploration.j2", checker_ctx
-                ),
-                "checker/check_progress": wf.render_role_prompt(
-                    "checker/check_progress.j2", checker_ctx
-                ),
-                "checker/check_finish": wf.render_role_prompt(
-                    "checker/check_finish.j2", {**checker_ctx, "publish": False}
+                "checker/check_publication_batch": wf.render_role_prompt(
+                    "checker/check_publication.j2", checker_finish_batch_ctx
                 ),
                 "experimenter/system": wf.render_role_prompt("experimenter/system.j2"),
                 "experimenter/study_framework": wf.render_role_prompt(
@@ -3318,6 +3847,55 @@ def verify_builtin_workflows_and_prompts() -> None:
                         "interrupted_note": "running c=16",
                         "tool": "submit_experiment_report",
                         "track_tool": "track_experiment",
+                    },
+                ),
+                "experimenter/run_experiment_menu": wf.render_role_prompt(
+                    "experimenter/run_experiment.j2",
+                    {
+                        "task_file": scratch / "task.md",
+                        "runbook_path": wf.runbook_path,
+                        "shared_cache": wf.shared_cache,
+                        "menu_mode": True,
+                        "menu_entries": [
+                            {
+                                "exploration_item": sample_item,
+                                "ancestor_ids": ["0"],
+                                "exploration_record_path": scratch / "record.md",
+                                "artifacts_directory": scratch / "artifacts",
+                                "report_path": scratch / "experiment_report.json",
+                                "report_markdown_path": scratch / "experiment_report.md",
+                                "evaluation_mode": "screen",
+                                "requested_direction": True,
+                                "coalescing_capacity": False,
+                                "warm_free_units": [{"unit": "gpu1", "warm_level": 2, "last_exploration_id": "0"}],
+                                "node_spend": None,
+                            }
+                        ],
+                        "wave_index": 1,
+                        "wave_size": 2,
+                        "wave_peers": ["experimenters/experimenter-2"],
+                        "artifacts_directory": scratch / "artifacts",
+                        "exploration_item": sample_item,
+                        "ancestor_ids": ["0"],
+                        "exploration_record_path": scratch / "record.md",
+                        "report_path": scratch / "experiment_report.json",
+                        "report_markdown_path": scratch / "experiment_report.md",
+                        "resource_grant": "",
+                        "batch_assignments": [],
+                        "inventory": {"gpu0": "A100-80GB", "gpu1": "A100-80GB"},
+                        "leased_units": [],
+                        "free_units": ["gpu0", "gpu1"],
+                        "allocations": {},
+                        "active_experiments": [],
+                        "peer_active_experiments": [],
+                        "queued_experiments": [],
+                        "comparison_catalog": [],
+                        "resumed_interrupted": False,
+                        "interrupted_note": None,
+                        "tool": "submit_experiment_report",
+                        "track_tool": "track_experiment",
+                        "claim_tool": "claim_experiment",
+                        "return_tool": "return_queued_experiment",
                     },
                 ),
                 "experimenter/run_experiment_batch": wf.render_role_prompt(
@@ -3446,7 +4024,7 @@ def verify_builtin_workflows_and_prompts() -> None:
                         "pool": wf.exploration_pool,
                         "experiment_runtime": {"running": [], "queued": []},
                         "usage_summary": {"total": {}, "by_role": {}, "by_model": {}},
-                        "members": {"workgroup-1/explorer-1": ("ready", ())},
+                        "members": {"explorers/explorer-1": ("ready", ())},
                         "reports": [scratch / "watchdog-1.md"],
                         "review_path": scratch / "watchdog-2.md",
                         "tool": "submit_watchdog_report",
@@ -3456,11 +4034,11 @@ def verify_builtin_workflows_and_prompts() -> None:
             if any(not text.strip() for text in renders.values()):
                 raise AssertionError(f"Empty rendered role prompt in {wf.workflow_name}.")
             if (
-                "Requested publication: `publish=true`" not in renders["checker/check_progress"]
-                or "Requested publication: `publish=false`" not in renders["checker/check_finish"]
+                "`publish=true`" not in renders["checker/check_publication"]
+                or "`publish=false`, `finish=true`" not in renders["checker/check_publication_batch"]
             ):
                 raise AssertionError(f"Missing Checker publication context in {wf.workflow_name}.")
-            synthesis_rule = "Publish as the next trunk"
+            synthesis_rule = "Multi-parent syntheses require full"
             if (
                 synthesis_rule not in renders["explorer/conclude_synthesis"]
                 or synthesis_rule in renders["explorer/conclude_exploration"]
@@ -3471,7 +4049,7 @@ def verify_builtin_workflows_and_prompts() -> None:
                 "explorer/study_framework",
                 "explorer/select_direction",
                 "checker/system",
-                "checker/check_direction",
+                "checker/check_publication",
                 "experimenter/system",
                 "experimenter/study_framework",
                 "watchdog/review",
@@ -3480,6 +4058,19 @@ def verify_builtin_workflows_and_prompts() -> None:
                     raise AssertionError(
                         f"{wf.workflow_name} `{read_key}` did not point agent to knowledge_base `index.md`."
                     )
+            if (
+                "remove_knowledge_entry" not in renders["watchdog/system"]
+                or "remove_knowledge_entry" not in renders["watchdog/review"]
+            ):
+                raise AssertionError(
+                    f"{wf.workflow_name} Watchdog prompts did not expose `remove_knowledge_entry`."
+                )
+            if (
+                "Pending Candidate Menu" not in renders["experimenter/run_experiment_menu"]
+                or "claim_experiment" not in renders["experimenter/run_experiment_menu"]
+                or "return_queued_experiment" not in renders["experimenter/run_experiment_menu"]
+            ):
+                raise AssertionError(f"Experimenter menu self-selection prompt incomplete in {wf.workflow_name}.")
             if (
                 "target_profile.md" not in renders["explorer/study_framework"]
                 or "target_profile.md" not in renders["checker/system"]
@@ -3505,1138 +4096,420 @@ def verify_builtin_workflows_and_prompts() -> None:
                     )
 
 
-async def verify_meta_workflow_evolution_and_forensics() -> None:
-    """Verify Layer-2 `meta_*` isolation, `<= 3` revisions, hot-mounting, forensics, and standalone reuse."""
+async def verify_directory_workflow_and_live_switching() -> None:
+    """Verify standalone workflow directory loading, per-node pinned hot-switching, <1ms rollback, and forensics."""
+    import json
+    from importlib.metadata import entry_points
+    from time import perf_counter
+
     import forersi
     from forersi import (
-        AgentAllocation,
         AgentConfig,
-        KnowledgeBase,
         WorkflowConfig,
-        Workgroup,
+        load_workflow_class_from_directory,
     )
-    from forersi.reporting.task_report import write_task_report
-    from forersi.rsi_workflows import load_workflow_class
-    from forersi.rsi_workflows.default.subflows.exploration_subflow import (
-        ExplorationSubflow,
+    from forersi.config import Config
+    from forersi.rsi_workflows import (
+        WORKFLOW_ENTRY_POINT_GROUP,
+        available_workflow_names,
+        canonicalize_workflow_spec,
+        create_workflow_runner,
+        load_workflow_class,
     )
-    from forersi.rsi_workflows.meta.agents import (
-        MetaArchitectAgent,
-        MetaCheckerAgent,
-        WorkflowEvolutionSubmission,
-    )
+    from forersi.rsi_workflows.default.agents.checker.agent import CheckerAgent
+    from forersi.rsi_workflows.default.agents.explorer.agent import ExplorerAgent
+    from forersi.rsi_workflows.default.agents.watchdog.agent import WatchdogAgent
     from forersi.workflow_runtimes import (
+        AgentAllocation,
         ExplorationItem,
-        WorkflowRunner,
+        ExplorationSubmission,
+        ReferenceSession,
         build_trajectory_digest,
         inspect_session_trajectories,
     )
-
-    with tempfile.TemporaryDirectory(prefix="frsi-meta-") as tmp:
-        scratch = Path(tmp)
-        await run_meta_workflow_checks(
-            scratch,
-            forersi=forersi,
-            AgentAllocation=AgentAllocation,
-            AgentConfig=AgentConfig,
-            KnowledgeBase=KnowledgeBase,
-            Workgroup=Workgroup,
-            WorkflowConfig=WorkflowConfig,
-            write_task_report=write_task_report,
-            load_workflow_class=load_workflow_class,
-            ExplorationSubflow=ExplorationSubflow,
-            MetaArchitectAgent=MetaArchitectAgent,
-            MetaCheckerAgent=MetaCheckerAgent,
-            WorkflowEvolutionSubmission=WorkflowEvolutionSubmission,
-            ExplorationItem=ExplorationItem,
-            WorkflowRunner=WorkflowRunner,
-            build_trajectory_digest=build_trajectory_digest,
-            inspect_session_trajectories=inspect_session_trajectories,
-        )
-
-
-async def run_meta_workflow_checks(
-    scratch: Path,
-    *,
-    forersi: Any,
-    AgentAllocation: Any,
-    AgentConfig: Any,
-    KnowledgeBase: Any,
-    Workgroup: Any,
-    WorkflowConfig: Any,
-    write_task_report: Any,
-    load_workflow_class: Any,
-    ExplorationSubflow: Any,
-    MetaArchitectAgent: Any,
-    MetaCheckerAgent: Any,
-    WorkflowEvolutionSubmission: Any,
-    ExplorationItem: Any,
-    WorkflowRunner: Any,
-    build_trajectory_digest: Any,
-    inspect_session_trajectories: Any,
-) -> None:
-    """Execute deterministic assertions across `MetaWorkflow`, `MetaWorkflowStore`, and `trajectory_digest`."""
-
-    meta_sess = scratch / "meta-session"
-    meta_wf = forersi.MetaDefaultWorkflow(
-        WorkflowConfig(workflow_name="meta_default"),
-        meta_sess,
-        cache_directory=scratch / "cache",
-    )
-    meta_inf = forersi.MetaInferenceWorkflow(
-        WorkflowConfig(workflow_name="meta_inference"),
-        scratch / "meta-inf-session",
-        cache_directory=scratch / "cache",
-    )
-    if (meta_sess / "meta_workflow").exists():
-        raise AssertionError("`MetaDefaultWorkflow` must not create disk files on read-only construction.")
-
-    sample_sub = WorkflowEvolutionSubmission(
-        summary="Add fast screening gate before full benchmark runs.",
-        changed_files=["workflow.py", "prompts/explorer/system.j2"],
-        nudges={"workgroup-1/explorer-1": "Screen on 1-GPU slice first."},
-        suggested_directions=["Fuse norm + projection"],
-    )
-    for mwf in (meta_wf, meta_inf):
-        meta_renders = (
-            mwf.render_meta_prompt("architect/system.j2"),
-            mwf.render_meta_prompt(
-                "architect/bootstrap.j2",
-                {"task_file_path": scratch / "task.md", "checker_feedback": None},
-            ),
-            mwf.render_meta_prompt(
-                "architect/evolve.j2",
-                {
-                    "stage": "probe",
-                    "current_revision": 1,
-                    "target_revision": 2,
-                    "task_file_path": scratch / "task.md",
-                    "digest_json": "{}",
-                    "checker_feedback": None,
-                },
-            ),
-            mwf.render_meta_prompt("checker/system.j2"),
-            mwf.render_meta_prompt(
-                "checker/check_evolution.j2",
-                {
-                    "stage": "probe",
-                    "target_revision": 2,
-                    "task_file_path": scratch / "task.md",
-                    "submission": sample_sub,
-                    "digest_json": "{}",
-                },
-            ),
-        )
-        if any(not text.strip() for text in meta_renders):
-            raise AssertionError(f"Empty rendered meta prompt in {mwf.workflow_name}.")
-        if (mwf.session_directory / "meta_workflow").exists():
-            raise AssertionError("`render_meta_prompt` must remain side-effect free before scaffolding.")
-
-    # Verify Probe Wave 1 Explorer concurrency cap (`4 -> 2 -> 4`, plus `"unlimited" -> 2`) and `effective_team_roles`.
-    derived_roles = meta_wf.effective_team_roles(
-        {
-            "Explorer": [
-                AgentAllocation(model="gpt-5.4", effort="high", quota=4),
-                AgentAllocation(model="claude-sonnet-4-6", effort="high", quota=0),
-            ],
-            "Checker": [AgentAllocation(model="gemini-4-neon", effort="high", quota=2)],
-        }
-    )
-    if (
-        [a.quota for a in derived_roles["MetaArchitect"]] != [1, 0]
-        or derived_roles["MetaArchitect"][0].model != "gpt-5.4"
-        or [a.quota for a in derived_roles["MetaChecker"]] != [1]
-        or derived_roles["MetaChecker"][0].model != "gemini-4-neon"
-    ):
-        raise AssertionError(f"Unexpected `effective_team_roles` derivation: {derived_roles}")
-
-    meta_wf.exploration = ExplorationSubflow(meta_wf, "")
-    async with meta_wf.agent_scheduler.role_quota_update(
-        {
-            "Explorer": [AgentAllocation(model="gpt-5.4", effort="high", quota=4)],
-            "Checker": [AgentAllocation(model="gpt-5.4", effort="high", quota=2)],
-        }
-    ):
-        pass
-    if meta_wf.exploration.explorer_workgroup_quota() != 4:
-        raise AssertionError("Expected unthrottled Explorer quota 4.")
-    meta_wf.set_explorer_quota_cap(2)
-    if meta_wf.exploration.explorer_workgroup_quota() != 2:
-        raise AssertionError("Expected Probe Wave 1 cap to clamp Explorer quota to 2.")
-    async with meta_wf.agent_scheduler.role_quota_update(
-        {
-            "Explorer": [AgentAllocation(model="gpt-5.4", effort="high", quota="unlimited")],
-            "Checker": [AgentAllocation(model="gpt-5.4", effort="high", quota=2)],
-        }
-    ):
-        pass
-    if meta_wf.exploration.explorer_workgroup_quota() != 2:
-        raise AssertionError("Expected Probe Wave 1 cap to clamp `'unlimited'` Explorer quota to 2.")
-    meta_wf.set_explorer_quota_cap(None)
-    if meta_wf.exploration.explorer_workgroup_quota() != "unlimited":
-        raise AssertionError("Expected lifting `explorer_quota_cap` to restore `'unlimited'` quota.")
-
-    # Scaffold `<session>/meta_workflow/evolved_default/`, test source-guard & broken template rejection, then evolve v1 -> v2 -> v3.
-    fake_source_root = scratch / "fake_forersi_src"
-    fake_source_root.mkdir(parents=True, exist_ok=True)
-    guarded_py = fake_source_root / "guarded.py"
-    guarded_py.write_text("VALUE = 1\n", encoding="utf-8")
-    meta_wf.forersi_source_root = fake_source_root
-    meta_wf.refresh_source_guard()
-    manifest = meta_wf.meta_store.ensure_scaffold()
-    guarded_py.write_text("VALUE = 2\n", encoding="utf-8")
-    try:
-        meta_wf.validate_candidate_package()
-    except ValueError as error:
-        if "guarded.py" not in str(error):
-            raise AssertionError(f"Expected dirty source guard failure on `guarded.py`, got: {error}") from error
-    else:
-        raise AssertionError("Expected base-source modification to fail `validate_candidate_package`.")
-    guarded_py.write_text("VALUE = 1\n", encoding="utf-8")
-    meta_wf.validate_candidate_package()
-
-    pkg_dir = meta_wf.meta_store.package_directory(manifest)
-    bad_tpl = pkg_dir / "prompts" / "explorer" / "system.j2"
-    bad_tpl.parent.mkdir(parents=True, exist_ok=True)
-    bad_tpl.write_text("{% if unclosed %}", encoding="utf-8")
-    try:
-        meta_wf.validate_candidate_package()
-    except ValueError as error:
-        if "Jinja2 template error" not in str(error):
-            raise AssertionError(f"Expected Jinja2 error message, got: {error}") from error
-    else:
-        raise AssertionError("Expected broken `.j2` overlay to fail `validate_candidate_package`.")
-
-    orig_wf_py = (pkg_dir / "workflow.py").read_text(encoding="utf-8")
-    (pkg_dir / "workflow.py").write_text(
-        orig_wf_py + "\n    def validate_exploration_submission(self) -> None:\n        pass\n",
-        encoding="utf-8",
-    )
-    bad_tpl.write_text(
-        '{% include "default/explorer/system.j2" %}\n\nEvolved policy: {{ evolved_gate }}\n',
-        encoding="utf-8",
-    )
-    try:
-        meta_wf.validate_candidate_package()
-    except ValueError as error:
-        if "Invalid signature" not in str(error):
-            raise AssertionError(f"Expected hook signature validation error, got: {error}") from error
-    else:
-        raise AssertionError("Expected malformed hook signature to fail `validate_candidate_package`.")
-
-    unknown_tpl = pkg_dir / "prompts" / "explorer" / "implement.j2"
-    unknown_tpl.write_text("Dead overlay target\n", encoding="utf-8")
-    (pkg_dir / "workflow.py").write_text(orig_wf_py, encoding="utf-8")
-    try:
-        meta_wf.validate_candidate_package()
-    except ValueError as error:
-        if "Unknown prompt overlay 'prompts/explorer/implement.j2'" not in str(error):
-            raise AssertionError(f"Expected unknown prompt target error, got: {error}") from error
-    else:
-        raise AssertionError("Expected unknown prompt overlay target to fail `validate_candidate_package`.")
-    finally:
-        unknown_tpl.unlink(missing_ok=True)
-
-    evolved_hooks_src = (
-        "\n    explorer_quota_cap = 3\n\n"
-        "    def has_preflight_marker(self, spec: str) -> bool:\n"
-        "        return 'PREFLIGHT_OK' in spec\n\n"
-        "    def validate_direction_submission(self, submission, record_markdown: str) -> None:\n"
-        "        super().validate_direction_submission(submission, record_markdown)\n"
-        "        if 'FORBIDDEN_KNOB' in submission.description:\n"
-        "            raise ValueError('Evolved policy rejected FORBIDDEN_KNOB proposal.')\n\n"
-        "    def validate_exploration_submission(\n"
-        "        self,\n"
-        "        item,\n"
-        "        *,\n"
-        "        record_markdown: str,\n"
-        "        experiment_spec: str | None,\n"
-        "        evaluation_mode=None,\n"
-        "    ) -> None:\n"
-        "        super().validate_exploration_submission(\n"
-        "            item,\n"
-        "            record_markdown=record_markdown,\n"
-        "            experiment_spec=experiment_spec,\n"
-        "            evaluation_mode=evaluation_mode,\n"
-        "        )\n"
-        "        if experiment_spec and not self.has_preflight_marker(experiment_spec):\n"
-        "            raise ValueError('experiment_spec must include PREFLIGHT_OK check.')\n\n"
-        "    def can_fast_track_screen(\n"
-        "        self,\n"
-        "        item,\n"
-        "        *,\n"
-        "        evaluation_mode=None,\n"
-        "        had_checker_feedback: bool = False,\n"
-        "    ) -> bool:\n"
-        "        if 'BLOCK_FAST_TRACK' in (item.experiment_spec or ''):\n"
-        "            return False\n"
-        "        return super().can_fast_track_screen(\n"
-        "            item,\n"
-        "            evaluation_mode=evaluation_mode,\n"
-        "            had_checker_feedback=had_checker_feedback,\n"
-        "        )\n"
-    )
-    (pkg_dir / "workflow.py").write_text(
-        orig_wf_py.replace(
-            "return {}",
-            'return {"evolved_gate": "FAST_SCREEN_GATE_V1"}',
-        )
-        + evolved_hooks_src,
-        encoding="utf-8",
-    )
-    kb_entry_file = (
-        pkg_dir / "knowledge_base" / "meta-knowledge" / "evaluation" / "fast-screen-gate.md"
-    )
-    kb_entry_file.parent.mkdir(parents=True, exist_ok=True)
-    kb_entry_file.write_text(
-        "# Fast Screen Gate Before Full Runs\n\n"
-        "Validate numerical parity and single-slice latency in a lightweight harness before "
-        "allocating multi-unit cluster evaluations.\n\n"
-        "## Motivation\n\n"
-        "Full-scale benchmark runs occupy scarce accelerators for tens of minutes per candidate, "
-        "so catching compilation, shape, or numerical regressions in a 10-second single-device "
-        "screen prevents wasted queue time across every workgroup.\n\n"
-        "## Principles and Judgment\n\n"
-        "Separate cheap correctness and directional throughput screening from final Comparable "
-        "acceptance runs.\n\n"
-        "## Practice\n\n"
-        "Run a single-condition `reference` screen first, then promote clean winners via "
-        "`advance_experiment`.\n\n"
-        "## Boundaries and Exceptions\n\n"
-        "Skip single-device screening only for changes that strictly target multi-node collective "
-        "routing.\n\n"
-        "## Examples and References\n\n"
-        "- Probe Wave 1 trajectory audit in `meta_workflow/changelog.md`.\n",
-        encoding="utf-8",
-    )
-    KnowledgeBase(pkg_dir).record(
-        "meta-knowledge",
-        "evaluation/fast-screen-gate.md",
-        "Run a fast single-slice reference screen before full benchmark runs.",
-        category_title="Evaluation Discipline",
+    from forersi.workflow_runtimes.task import (
+        AgentTeam,
+        ExperimentResources,
+        Resource,
+        TaskConstraints,
+        TaskSubmission,
     )
 
-    manifest = meta_wf.meta_store.commit_revision(
-        manifest,
-        stage="bootstrap",
-        summary="Bootstrap v1 with fast screen gate.",
-        changed_files=[
-            "workflow.py",
-            "prompts/explorer/system.j2",
-            "knowledge_base/meta-knowledge/evaluation/fast-screen-gate.md",
-        ],
-    )
-    (pkg_dir / "workflow.py").write_text(
-        (pkg_dir / "workflow.py")
-        .read_text(encoding="utf-8")
-        .replace("FAST_SCREEN_GATE_V1", "FAST_SCREEN_GATE_V2"),
-        encoding="utf-8",
-    )
-    manifest = meta_wf.meta_store.commit_revision(
-        manifest,
-        stage="probe",
-        summary="Refine v2 after Probe Wave 1 trajectories.",
-        changed_files=["workflow.py", "prompts/explorer/system.j2"],
-    )
-    (pkg_dir / "workflow.py").write_text(
-        (pkg_dir / "workflow.py")
-        .read_text(encoding="utf-8")
-        .replace("FAST_SCREEN_GATE_V2", "FAST_SCREEN_GATE_ACTIVE"),
-        encoding="utf-8",
-    )
-    manifest = meta_wf.meta_store.commit_revision(
-        manifest,
-        stage="co_evolve",
-        summary="Finalize v3 and converge.",
-        changed_files=["workflow.py"],
-    )
-    if manifest.revision != 3 or not manifest.converged:
-        raise AssertionError(f"Expected converged v3 manifest, got: {manifest}")
-    try:
-        meta_wf.meta_store.commit_revision(
-            manifest, stage="co_evolve", summary="v4 must fail", changed_files=[]
-        )
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("Expected >3 meta revisions to be rejected.")
-
-    # Verify base patch isolation & traversal rejection.
-    try:
-        meta_wf.meta_store.record_base_patch(
-            manifest,
-            slug="bad-patch",
-            title="Invalid traversal",
-            target_files=["../outside.py"],
-            rationale_markdown="Should fail.",
-            unified_diff="--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
-        )
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("Expected `..` patch target to be rejected.")
-
-    patch_rec = meta_wf.meta_store.record_base_patch(
-        manifest,
-        slug="scheduler-slot-telemetry",
-        title="Expose per-slot wait telemetry",
-        target_files=["src/forersi/workflow_runtimes/agent_scheduler.py"],
-        rationale_markdown="Helps diagnose queue contention across heterogeneous allocations.",
-        unified_diff=(
-            "--- a/src/forersi/workflow_runtimes/agent_scheduler.py\n"
-            "+++ b/src/forersi/workflow_runtimes/agent_scheduler.py\n"
-            "@@ -1,3 +1,4 @@\n"
-            " # SPDX-License-Identifier: Apache-2.0\n"
-            "+# Proposed telemetry hook\n"
-        ),
-    )
-    if not (meta_wf.meta_store.directory / patch_rec.patch_file).is_file():
-        raise AssertionError("Expected `.patch` file under `meta_workflow/base_patches/`.")
-
-    # Hot-mount onto live `meta_wf` (`apply_evolved_revision`), verify immutable snapshot isolation + rollback,
-    # verify specialized `meta_inference` cold-bootstrap skip, and load standalone via `<file.py>:ClassName`.
-    await meta_wf.apply_evolved_revision(manifest, sample_sub)
-    if list(meta_wf.exploration.requested_directions) != ["Fuse norm + projection"]:
+    registered_eps = {ep.name: ep for ep in entry_points(group=WORKFLOW_ENTRY_POINT_GROUP)}
+    if tuple(available_workflow_names()) != ("default", "inference") or set(registered_eps) != {
+        "default",
+        "inference",
+    }:
         raise AssertionError(
-            f"Expected `apply_evolved_revision` to enqueue `suggested_directions`, got {list(meta_wf.exploration.requested_directions)}"
+            f"Expected only unified `default` and `inference` workflows, got names={available_workflow_names()}, eps={sorted(registered_eps)}"
         )
-    # Unapproved working-tree edits inside `<slug>/prompts/` must NOT leak onto live Layer-1 renders,
-    # and `restore_working_package()` must roll `<slug>/` back to `revisions/v3/` cleanly.
-    bad_tpl.write_text("{% if broken_unapproved_working_edit %}", encoding="utf-8")
-    live_rendered = meta_wf.render_role_prompt(
-        "explorer/system.j2",
-        {
-            "exploration_database": meta_wf.exploration_pool.database_path,
-            "shared_cache": meta_wf.shared_cache,
-        },
-    )
-    if "FAST_SCREEN_GATE_ACTIVE" not in live_rendered:
-        raise AssertionError("Hot-mounted `meta_wf` did not isolate Layer 1 onto `revisions/v3/` snapshot.")
-    meta_wf.meta_store.restore_working_package(manifest)
-    if "broken_unapproved_working_edit" in bad_tpl.read_text(encoding="utf-8"):
-        raise AssertionError("Expected `restore_working_package` to roll back unapproved `<slug>/` edits.")
+    for ep_name, ep in registered_eps.items():
+        loaded_ep = ep.load()
+        if load_workflow_class(ep_name) is not loaded_ep:
+            raise AssertionError(f"Entry point {ep_name!r} failed workflow loading symmetry.")
 
-    from forersi.rsi_workflows.default.workspaces import (
-        read_bounded_markdown,
-        summarize_workspace_diff,
-    )
+    with tempfile.TemporaryDirectory(prefix="frsi-dir-wf-") as tmp:
+        scratch = Path(tmp).resolve()
+        cand_v1 = scratch / "workspaces" / "1-streamlined-inference"
+        (cand_v1 / "prompts" / "explorer").mkdir(parents=True)
+        (cand_v1 / "knowledge_base" / "knowledge" / "kernel").mkdir(parents=True)
+        (cand_v1 / "helpers.py").write_text(
+            'WORKFLOW_TAG = "CANDIDATE_V1_READY"\n\n\n'
+            'async def quick_estimator(shape: str = "4096") -> dict[str, object]:\n'
+            '    """Estimate theoretical roofline time."""\n'
+            '    return {"shape": shape, "tag": WORKFLOW_TAG}\n',
+            encoding="utf-8",
+        )
+        (cand_v1 / "prompts" / "explorer" / "exploration.j2").write_text(
+            '{% extends "inference/explorer/exploration.j2" %}\n'
+            '{% block extra_context_paths %}{{ super() }}V1_OVERLAY_GUIDANCE: {{ workflow_tag }}\n'
+            '{% endblock %}\n',
+            encoding="utf-8",
+        )
+        from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
 
-    long_md = scratch / "bounded-check.md"
-    long_md.write_text("HEADER_ANCHOR\n" + ("x" * 2000) + "\nTAIL_ANCHOR\n", encoding="utf-8")
-    excerpt = read_bounded_markdown(long_md, max_chars=600)
-    if (
-        excerpt is None
-        or "HEADER_ANCHOR" not in excerpt
-        or "TAIL_ANCHOR" not in excerpt
-        or "truncated" not in excerpt
-    ):
-        raise AssertionError(f"Unexpected `read_bounded_markdown` truncation output: {excerpt!r}")
-    huge_md = scratch / "bounded-huge-check.md"
-    huge_md.write_text("HUGE_HEAD\n" + ("y" * 120_000) + "\nHUGE_TAIL\n", encoding="utf-8")
-    huge_excerpt = read_bounded_markdown(huge_md, max_chars=800)
-    if (
-        huge_excerpt is None
-        or "HUGE_HEAD" not in huge_excerpt
-        or "HUGE_TAIL" not in huge_excerpt
-        or "truncated ~" not in huge_excerpt
-    ):
-        raise AssertionError(f"Unexpected seek-bounded `read_bounded_markdown` output: {huge_excerpt!r}")
-    git_ws = scratch / "diff-check-ws"
+        (cand_v1 / "knowledge_base" / "knowledge" / "kernel" / "warp-reduce.md").write_text(
+            "# Warp Reduction\n\n"
+            "Use warp-level register shuffles before shared-memory staging across decode epilogues. "
+            "Measured at batch size 1, register reductions remove an extra shared-memory barrier.\n\n"
+            "## Motivation\n\n"
+            "Small reductions inside decode epilogues often stage partial sums through shared memory "
+            "even when all 32 lanes of a warp already hold the values in registers, paying unnecessary "
+            "shared-memory traffic and `__syncthreads()` latency on bandwidth-bound steps.\n\n"
+            "## Principles and Analysis\n\nRegister shuffles execute in 1 cycle per step without bank traffic.\n\n"
+            "## Method\n\nUse `__shfl_down_sync` across active lanes before cross-warp staging.\n\n"
+            "## Results and Boundaries\n\nCuts small-reduction latency when data already sits in registers.\n\n"
+            "## References\n\n- CUDA C++ Programming Guide\n",
+            encoding="utf-8",
+        )
+        KnowledgeBase(cand_v1).record(
+            "knowledge",
+            "kernel/warp-reduce.md",
+            "Use warp shuffles before shared-memory staging.",
+        )
+        (cand_v1 / "workflow.py").write_text(
+            "from collections.abc import Mapping, Sequence\n"
+            "from forersi import AgentAllocation, BaseAgent, InferenceWorkflow\n"
+            "from forersi.workflow_runtimes import ExplorationItem, ExplorationSubmission\n"
+            "from .helpers import WORKFLOW_TAG, quick_estimator\n\n\n"
+            "class StreamlinedInferenceWorkflow(InferenceWorkflow):\n"
+            '    workflow_name = "streamlined-inference"\n'
+            "    explorer_quota_cap = 4\n\n"
+            "    def extra_prompt_context(self) -> dict[str, object]:\n"
+            '        return {**super().extra_prompt_context(), "workflow_tag": WORKFLOW_TAG}\n\n'
+            "    def extra_role_tools(self, agent: BaseAgent) -> Sequence[object]:\n"
+            "        base = tuple(super().extra_role_tools(agent))\n"
+            '        return (*base, quick_estimator) if agent.role_name == "Explorer" else base\n\n'
+            "    def role_conversation_reset_tokens(self, role_name: str, *, continuous: bool = False) -> int | None:\n"
+            "        base = super().role_conversation_reset_tokens(role_name, continuous=continuous)\n"
+            '        return 240_000 if role_name == "Experimenter" else base\n\n'
+            "    def effective_watchdog_interval_seconds(self, interval_seconds: int | None, *, time_budget: float | None = None) -> float:\n"
+            "        return min(900.0, super().effective_watchdog_interval_seconds(interval_seconds, time_budget=time_budget))\n\n"
+            "    def effective_team_roles(\n"
+            "        self, roles: Mapping[str, Sequence[AgentAllocation]]\n"
+            "    ) -> dict[str, list[AgentAllocation]]:\n"
+            "        updated = super().effective_team_roles(roles)\n"
+            '        if "Checker" in updated and updated["Checker"]:\n'
+            '            updated["Checker"] = [updated["Checker"][0].model_copy(update={"quota": "unlimited"})]\n'
+            "        return updated\n\n"
+            "    def validate_exploration_submission(\n"
+            "        self, item: ExplorationItem, *, record_markdown: str, experiment_spec: str | None, evaluation_mode: str | None\n"
+            "    ) -> None:\n"
+            "        super().validate_exploration_submission(\n"
+            "            item, record_markdown=record_markdown, experiment_spec=experiment_spec, evaluation_mode=evaluation_mode\n"
+            "        )\n"
+            '        if "FORBIDDEN_V1_TOKEN" in record_markdown:\n'
+            '            raise ValueError("Rejected by candidate v1 policy.")\n\n'
+            "    def validate_conclusion_submission(\n"
+            "        self, item: ExplorationItem, *, action: str, analysis_summary: str, adopted_conditions: Sequence[str], publish: bool, conclusion_markdown: str | None = None\n"
+            "    ) -> None:\n"
+            "        super().validate_conclusion_submission(\n"
+            "            item, action=action, analysis_summary=analysis_summary, adopted_conditions=adopted_conditions, publish=publish, conclusion_markdown=conclusion_markdown\n"
+            "        )\n"
+            '        if publish and "UNVERIFIED_PUBLISH" in analysis_summary:\n'
+            '            raise ValueError("Rejected unverified publish by v1 conclusion policy.")\n',
+            encoding="utf-8",
+        )
 
-    def prepare_and_summarize_git_ws() -> str | None:
-        git_ws.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "init", "-q"], cwd=git_ws, check=True)
-        subprocess.run(["git", "config", "user.email", "e2e@example.com"], cwd=git_ws, check=True)
-        subprocess.run(["git", "config", "user.name", "E2E"], cwd=git_ws, check=True)
-        (git_ws / "kernel.py").write_text("def run():\n    return 1\n", encoding="utf-8")
-        subprocess.run(["git", "add", "kernel.py"], cwd=git_ws, check=True)
-        subprocess.run(["git", "commit", "-qm", "init"], cwd=git_ws, check=True)
-        (git_ws / "kernel.py").write_text("def run():\n    return 2\n", encoding="utf-8")
-        return summarize_workspace_diff(git_ws)
-
-    diff_summary = await asyncio.to_thread(prepare_and_summarize_git_ws)
-    if diff_summary is None or "+    return 2" not in diff_summary or "git status --short" not in diff_summary:
-        raise AssertionError(f"Expected `summarize_workspace_diff` to capture status and diff, got: {diff_summary!r}")
-    if not any(
-        entry.slug == "fast-screen-gate"
-        for entry in meta_wf.knowledge_base.list_builtin("meta-knowledge")
-    ):
-        raise AssertionError("Hot-mounted `meta_wf` did not prepend evolved `knowledge_base/` root.")
-
-    spec = meta_wf.meta_store.workflow_file_spec(manifest)
-    standalone_cls = load_workflow_class(spec)
-    standalone_wf = standalone_cls(
-        WorkflowConfig(workflow_name=spec),
-        scratch / "standalone-evolved-session",
-        cache_directory=scratch / "cache",
-    )
-    standalone_rendered = standalone_wf.render_role_prompt(
-        "explorer/system.j2",
-        {
-            "exploration_database": standalone_wf.exploration_pool.database_path,
-            "shared_cache": standalone_wf.shared_cache,
-        },
-    )
-    if "FAST_SCREEN_GATE_ACTIVE" not in standalone_rendered or not any(
-        entry.slug == "fast-screen-gate"
-        for entry in standalone_wf.knowledge_base.list_builtin("meta-knowledge")
-    ):
-        raise AssertionError("Standalone evolved workflow package did not preserve prompts and knowledge_base.")
-
-    from forersi.workflow_runtimes.exploration_pool import ExplorationSubmission
-
-    for wf_under_test in (meta_wf, standalone_wf):
-        try:
-            wf_under_test.validate_direction_submission(
-                ExplorationSubmission(
-                    name="BadKnob",
-                    description="Try FORBIDDEN_KNOB sweep",
-                    parent_exploration_ids=["0"],
-                ),
-                "# Proposal",
+        # 1) Standalone directory loading (`--workflow <dir>`) works directly without `manifest.json`.
+        canon = canonicalize_workflow_spec(str(cand_v1))
+        standalone_cls = load_workflow_class(str(cand_v1))
+        direct_cls = load_workflow_class_from_directory(cand_v1)
+        if (
+            not canon.endswith("workflow.py")
+            or standalone_cls.__name__ != "StreamlinedInferenceWorkflow"
+            or direct_cls.__name__ != "StreamlinedInferenceWorkflow"
+        ):
+            raise AssertionError(f"Unexpected directory workflow resolution: {canon} -> {standalone_cls}")
+        runner = create_workflow_runner(
+            Config(
+                session="standalone-dir-check",
+                output_dir=scratch / "outputs",
+                cache_dir=scratch / "cache",
+                workflow=WorkflowConfig(workflow_name=str(cand_v1)),
             )
-        except ValueError as error:
-            if "FORBIDDEN_KNOB" not in str(error):
-                raise AssertionError(f"Unexpected direction hook error: {error}") from error
-        else:
-            raise AssertionError(f"Expected `validate_direction_submission` to fire on {wf_under_test}.")
-
-        wf_under_test.validate_direction_submission(
-            ExplorationSubmission(
-                name="CleanFuse",
-                description="Fuse residual norm + projection",
-                parent_exploration_ids=["0"],
-            ),
-            "# Proposal",
         )
-        dummy_item = ExplorationItem(
-            exploration_id="1", name="CleanFuse", description="Fuse", status="exploring"
-        )
-        try:
-            wf_under_test.validate_exploration_submission(
-                dummy_item,
-                record_markdown="# Impl",
-                experiment_spec="python run_bench.py",
-                evaluation_mode="screen",
-            )
-        except ValueError as error:
-            if "PREFLIGHT_OK" not in str(error):
-                raise AssertionError(f"Unexpected exploration hook error: {error}") from error
-        else:
-            raise AssertionError(f"Expected `validate_exploration_submission` to fire on {wf_under_test}.")
-
-        wf_under_test.validate_exploration_submission(
-            dummy_item,
-            record_markdown="# Impl",
-            experiment_spec="python -m py_compile mod.py # PREFLIGHT_OK && python run_bench.py",
-            evaluation_mode="screen",
-        )
-        if wf_under_test.can_fast_track_screen(dummy_item, evaluation_mode="screen") is not False:
-            raise AssertionError("Expected `super().can_fast_track_screen` workspace/spec guards to run.")
-
-    # Verify trajectory digest log-friction parsing, report.md links, and `resume --workflow` override.
-    meta_wf.exploration_pool.add(
-        ExplorationItem(
-            exploration_id="0",
-            name="Baseline",
-            description="Reference baseline.",
-            status="mature",
-        ),
-        task_revision_number=1,
-    )
-    log_file = WorkflowRunner.host_log_path(meta_sess)
-    log_file.parent.mkdir(parents=True, exist_ok=True)
-    log_file.write_text(
-        "2026-01-01 | WARNING | workgroup-1/explorer-1 tool submit_exploration_item rejected "
-        "(step=select_direction, attempt=1): Node name exceeded 28 cells\n"
-        "2026-01-01 | WARNING | Evolved workflow hook can_fast_track_screen failed: division by zero\n",
-        encoding="utf-8",
-    )
-    digest = build_trajectory_digest(meta_sess)
-    friction = digest["tool_and_turn_friction"]
-    assert isinstance(friction, dict)
-    if (
-        friction.get("tool_rejection_counts") != {"submit_exploration_item@select_direction": 1}
-        or len(friction.get("evolved_hook_errors", [])) != 1
-    ):
-        raise AssertionError(f"Unexpected trajectory digest friction summary: {friction}")
-
-    report_md = write_task_report(meta_wf.exploration_pool, "Optimize throughput").read_text(
-        encoding="utf-8"
-    )
-    if (
-        "meta_workflow/evolved_default/README.md" not in report_md
-        or "base_patches/index.md" not in report_md
-    ):
-        raise AssertionError(f"Expected `report.md` to link evolved workflow & base patches:\n{report_md}")
-
-    rec_path = WorkflowRunner.session_record_path(scratch, "resume-switch")
-    rec_path.parent.mkdir(parents=True, exist_ok=True)
-    rec_path.write_text(
-        json.dumps(
+        standalone_wf = runner.workflow
+        rendered_standalone = standalone_wf.render_role_prompt(
+            "explorer/exploration.j2",
             {
-                "session_name": "resume-switch",
-                "workflow_name": "default",
-                "workflow_spec": "default",
-                "harness": "pi",
-                "state": "stopped",
-            }
-        ),
-        encoding="utf-8",
-    )
-    _, resolved_spec, merged_cfg, _ = WorkflowRunner.resolve_saved_config(
-        rec_path,
-        WorkflowConfig(workflow_name=spec),
-        {"--workflow"},
-        default_cache_dir=scratch / "cache",
-    )
-    if resolved_spec != spec or merged_cfg.workflow_name != spec:
-        raise AssertionError("`resolve_saved_config` did not honor `--workflow` override on `resume`.")
-
-    # Verify `inspect_session_trajectories` MCP tool (`digest`, `ephemeral` transcript, and path guard).
-    ephemeral_log = WorkflowRunner.runtime_directory(meta_sess) / "ephemeral_subagents" / "probe-1.md"
-    ephemeral_log.parent.mkdir(parents=True, exist_ok=True)
-    ephemeral_log.write_text("# Subagent Probe\nKernel latency dropped from 42us to 27us.\n", encoding="utf-8")
-    meta_group = Workgroup("meta")
-    architect = MetaArchitectAgent(
-        "metaarchitect-1",
-        meta_group,
-        AgentConfig(harness="pi", model="gpt-5.4"),
-        workflow=meta_wf,
-    )
-    meta_checker = MetaCheckerAgent(
-        "metachecker-1",
-        meta_group,
-        AgentConfig(harness="pi", model="gpt-5.4"),
-        workflow=meta_wf,
-    )
-    if not architect.system_prompt or not meta_checker.system_prompt:
-        raise AssertionError("Expected non-empty system prompts on `MetaArchitect` and `MetaChecker`.")
-    digest_res = await inspect_session_trajectories(mode="digest", caller=architect)
-    transcript_res = await inspect_session_trajectories(
-        mode="transcript",
-        workgroup="ephemeral",
-        agent="probe-1",
-        grep="latency",
-        caller=architect,
-    )
-    if (
-        digest_res.get("session_directory") != str(meta_sess.resolve())
-        or not transcript_res.get("found")
-        or "27us" not in str(transcript_res.get("transcript"))
-    ):
-        raise AssertionError(f"Unexpected `inspect_session_trajectories` output: {transcript_res}")
-
-    # Verify read-only `--reference` session digest and `validate_saved_session` manifest check.
-    from forersi.workflow_runtimes.base_workflow import ReferenceSession
-
-    ref_digest = build_trajectory_digest(
-        scratch / "standalone-evolved-session",
-        reference_sessions=(ReferenceSession(name="meta-ref", directory=meta_sess),),
-    )
-    ref_list = ref_digest.get("reference_sessions")
-    if (
-        not isinstance(ref_list, list)
-        or len(ref_list) != 1
-        or not isinstance(ref_list[0].get("explorations"), dict)
-        or ref_list[0]["explorations"].get("total_items") != 1
-    ):
-        raise AssertionError(f"Unexpected `--reference` digest summary: {ref_list}")
-
-    forersi.MetaDefaultWorkflow.validate_saved_session(meta_sess)
-    corrupt_sess = scratch / "corrupt-meta-session"
-    corrupt_manifest = corrupt_sess / "meta_workflow" / "manifest.json"
-    corrupt_manifest.parent.mkdir(parents=True, exist_ok=True)
-    corrupt_manifest.write_text("{broken json", encoding="utf-8")
-    try:
-        forersi.MetaDefaultWorkflow.validate_saved_session(corrupt_sess)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("Expected corrupted `meta_workflow/manifest.json` to fail `validate_saved_session`.")
-
-    # Verify `revisions/v1..v3/` archival, directory / `.py` `--workflow` resolution,
-    # non-blocking `extra_subflow_workers`, `checkpoint.meta_members`, and `Work progress` TUI views.
-    for rev_idx in (1, 2, 3):
-        snap_wf = meta_wf.meta_store.revision_snapshot_directory(rev_idx) / "workflow.py"
-        if not snap_wf.is_file():
-            raise AssertionError(f"Missing archived revision snapshot: {snap_wf}")
-    from forersi.workflow_runtimes.meta_workflow_store import (
-        resolve_workflow_path_spec,
-    )
-
-    rev2_dir = meta_wf.meta_store.revision_snapshot_directory(2)
-    for manifest_backed in (
-        str(meta_wf.meta_store.directory),
-        str(pkg_dir),
-        str(rev2_dir),
-        str(rev2_dir / "workflow.py"),
-    ):
-        resolved_path_spec = resolve_workflow_path_spec(manifest_backed)
-        if not resolved_path_spec or not resolved_path_spec.endswith(":EvolvedDefaultWorkflow"):
-            raise AssertionError(
-                f"Expected manifest-backed spec {manifest_backed!r} -> *:EvolvedDefaultWorkflow, got {resolved_path_spec!r}"
-            )
-    for target_spec in (
-        str(meta_wf.meta_store.directory),
-        str(pkg_dir),
-        str(rev2_dir),
-        str(pkg_dir / "workflow.py"),
-    ):
-        loaded_dir_cls = load_workflow_class(target_spec)
-        if loaded_dir_cls.__name__ != "EvolvedDefaultWorkflow":
-            raise AssertionError(f"Expected {target_spec!r} to load `EvolvedDefaultWorkflow`, got {loaded_dir_cls}")
-
-    from forersi.rsi_workflows.default.checkpoint import (
-        DefaultWorkflowCheckpoint,
-        load_checkpoint,
-        save_checkpoint,
-    )
-    from forersi.rsi_workflows.default.subflows.experiment_subflow import (
-        ExperimentSubflow,
-    )
-    from forersi.workflow_runtimes.task import TaskSubmission
-
-    meta_inf.exploration = ExplorationSubflow(meta_inf, "")
-    meta_inf.experiments = ExperimentSubflow(meta_inf, "")
-    rev1 = meta_inf.task.publish_task(
-        TaskSubmission.model_validate(
-            {
-                "goal": "Optimize inference latency",
-                "constraints": {
-                    "common_constraints": {},
-                    "resources": {"deployment_resources": {}, "experiment_resources": {}},
-                    "stop_conditions": [],
-                },
-                "agent_team": {"roles": {}, "team_comments": []},
-                "environment_variables": {},
-                "task_comments": [],
-            }
-        )
-    )
-    coros = meta_inf.extra_subflow_workers("", rev1)
-    for coro in coros:
-        coro.close()
-    inf_manifest = meta_inf.meta_store.read_manifest()
-    if (
-        meta_inf.explorer_quota_cap != 2
-        or inf_manifest is None
-        or inf_manifest.active_stage != "probing"
-        or meta_inf.meta_subflow is None
-        or meta_inf.meta_subflow.needs_cold_bootstrap(inf_manifest)
-    ):
-        raise AssertionError(
-            f"Expected cold `meta_inference` `extra_subflow_workers` to skip zero-evidence bootstrap into `probing` (`cap=2`): {inf_manifest}"
-        )
-
-    cold_def = forersi.MetaDefaultWorkflow(
-        WorkflowConfig(workflow_name="meta_default"),
-        scratch / "meta-def-cold-session",
-        cache_directory=scratch / "cache",
-    )
-    for coro in cold_def.extra_subflow_workers("", rev1):
-        coro.close()
-    cold_def_manifest = cold_def.meta_store.read_manifest()
-    if (
-        cold_def.explorer_quota_cap != 2
-        or cold_def_manifest is None
-        or cold_def_manifest.active_stage != "bootstrapping"
-    ):
-        raise AssertionError(
-            f"Expected cold `meta_default` `extra_subflow_workers` to prime `bootstrapping` (`cap=2`): {cold_def_manifest}"
-        )
-
-    # Verify `wait_for_probe_evidence` ignores `--reference` (`reused_from`) and pre-`v1` items until a post-`v1` candidate settles.
-    assert meta_inf.meta_subflow is not None
-    meta_inf.exploration_pool.add(
-        ExplorationItem(exploration_id="0", name="Base", description="Base", status="mature"),
-        task_revision_number=1,
-    )
-    meta_inf.exploration_pool.add(
-        ExplorationItem(
-            exploration_id="1",
-            name="Adopted",
-            description="From --reference",
-            status="mature",
-            reused_from="prior:#1",
-        ),
-        task_revision_number=1,
-    )
-    meta_inf.exploration_pool.add(
-        ExplorationItem(
-            exploration_id="2",
-            name="PreV1",
-            description="Settled before v1",
-            status="mature",
-        ),
-        task_revision_number=1,
-    )
-    probe_wait_task = asyncio.create_task(
-        meta_inf.meta_subflow.wait_for_probe_evidence(
-            pre_v1_progress={"2": ("mature", 0)},
-            friction_watermark=0,
-        )
-    )
-    await asyncio.sleep(0.05)
-    if probe_wait_task.done():
-        raise AssertionError("`wait_for_probe_evidence` woke prematurely on `--reference` / pre-`v1` items.")
-    from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
-
-    meta_inf.exploration_pool.add(
-        ExplorationItem(
-            exploration_id="3",
-            name="PostV1Probe",
-            description="Probed under v1",
-            status="mature",
-            experiment_duration_seconds=1140,
-            measurements=[
-                ExperimentMetricResult(
-                    condition="c16",
-                    metric="throughput",
-                    value=216.5,
-                    unit="tok/s",
-                    direction="higher",
-                    status="valid",
-                    evidence="e.json",
-                )
-            ],
-        ),
-        task_revision_number=1,
-    )
-    meta_inf.request_report_refresh()
-    await asyncio.wait_for(probe_wait_task, timeout=2.0)
-
-    # Verify unified `workflow.py` `explorer_quota_cap`, `--reference` fast-start, report-ready wakeup, and digest headlines.
-    if standalone_wf.explorer_quota_cap != 3 or meta_wf.evolved_explorer_quota_cap() != 3:
-        raise AssertionError(
-            f"Expected declarative `explorer_quota_cap = 3` on `workflow.py` to apply online and standalone: "
-            f"standalone={standalone_wf.explorer_quota_cap}, online={meta_wf.evolved_explorer_quota_cap()}"
-        )
-    scaled_rev = meta_inf.task.publish_task(
-        TaskSubmission.model_validate(
-            {
-                "goal": "Optimize inference latency",
-                "constraints": {
-                    "common_constraints": {},
-                    "resources": {
-                        "deployment_resources": {},
-                        "experiment_resources": {
-                            "units": {f"gpu-{i}": "a100" for i in range(4)}
-                        },
-                    },
-                    "stop_conditions": [],
-                    "time_budget": 7200.0,
-                    "cost_budget": 100.0,
-                },
-                "agent_team": {
-                    "roles": {
-                        "Explorer": [
-                            {"harness": "pi", "model": "gpt-5.4", "effort": "high", "quota": 8}
-                        ],
-                    },
-                    "team_comments": [],
-                },
-                "environment_variables": {},
-                "task_comments": [],
-            }
-        )
-    )
-    from forersi.rsi_workflows.default.subflows.experiment_tracking import (
-        RunningExperiment,
-    )
-    from forersi.rsi_workflows.meta.subflow import summarize_digest_headlines
-    from forersi.workflow_runtimes.base_workflow import ReferenceSession
-
-    pace = meta_inf.pace_telemetry()
-    scaled_digest = build_trajectory_digest(
-        meta_inf.session_directory,
-        reference_sessions=(ReferenceSession("prior-meta", meta_sess),),
-    )
-    headlines = summarize_digest_headlines(scaled_digest)
-    if (
-        not isinstance(pace, dict)
-        or "remaining_seconds" in pace
-        or "time_budget_seconds" in pace
-        or "median_valid_eval_seconds" in pace
-        or not isinstance(scaled_digest.get("budget_status"), dict)
-        or scaled_digest["budget_status"].get("time_budget_seconds") != 7200
-        or not isinstance(headlines.get("explorations"), dict)
-        or headlines["explorations"].get("total_items") != 4
-        or "members" in headlines.get("usage", {})
-        or not isinstance(headlines.get("reference_sessions"), list)
-        or len(headlines["reference_sessions"]) != 1
-    ):
-        raise AssertionError(
-            f"Unexpected non-countdown `pace_telemetry` or digest headlines: "
-            f"pace={pace}, headlines={headlines}"
-        )
-
-    # Verify `RunningExperiment.refresh_pid` wakes immediately when `experiment_report.json` lands on disk.
-    ready_item_dir = scratch / "report-ready-item" / "artifacts"
-    ready_item_dir.mkdir(parents=True, exist_ok=True)
-    (ready_item_dir.parent / "experiment_report.json").write_text("{}", encoding="utf-8")
-    ready_run = RunningExperiment(started_at=10.0, next_check_at=910.0)
-    ready_run.refresh_pid(25.0, artifacts_dir=ready_item_dir)
-    if ready_run.wake_reason != "report_file_ready" or ready_run.next_check_at != 25.0:
-        raise AssertionError(f"Expected `report_file_ready` immediate wake, got: {ready_run}")
-
-    # Verify runtime `TemplateError` fault-isolated fallback on evolved `.j2` overlays.
-    snap_v3_tpl = meta_wf.meta_store.revision_snapshot_directory(3) / "prompts" / "explorer" / "system.j2"
-    orig_snap_tpl = snap_v3_tpl.read_text(encoding="utf-8")
-    try:
-        snap_v3_tpl.write_text("{{ undefined_runtime_overlay_var }}\n", encoding="utf-8")
-        fallback_rendered = meta_wf.render_role_prompt(
-            "explorer/system.j2",
-            {
-                "exploration_database": meta_wf.exploration_pool.database_path,
-                "shared_cache": meta_wf.shared_cache,
+                "task_file": scratch / "task.md",
+                "workspaces_directory": scratch / "ws",
+                "shared_cache": standalone_wf.shared_cache,
+                "tool": "submit_exploration_update",
+                "record_draft_path": scratch / "rec.md",
+                "spec_draft_path": scratch / "spec.md",
+                "comparison_catalog": [],
+                "exploration_item": ExplorationItem(exploration_id="1", name="Test", description="Desc"),
+                "exploration_record_path": scratch / "r.md",
+                "ancestor_ids": ["0"],
+                "feedback": None,
+                "prior_retries": 0,
+                "in_node_rounds": 0,
+                "node_spend": None,
             },
         )
-        if not fallback_rendered.strip():
-            raise AssertionError("Expected base template fallback on evolved `.j2` runtime `UndefinedError`.")
-    finally:
-        snap_v3_tpl.write_text(orig_snap_tpl, encoding="utf-8")
-
-    ref_meta_wf = forersi.MetaInferenceWorkflow(
-        WorkflowConfig(
-            workflow_name="meta_inference",
-            references=(f"inf-ref={meta_inf.session_directory}",),
-        ),
-        scratch / "meta-ref-faststart-session",
-        cache_directory=scratch / "cache",
-    )
-    ref_meta_wf.bind_reference_sessions((ReferenceSession("inf-ref", meta_inf.session_directory),))
-    for coro in ref_meta_wf.extra_subflow_workers("", scaled_rev):
-        coro.close()
-    ref_manifest = ref_meta_wf.meta_store.read_manifest()
-    assert ref_meta_wf.meta_subflow is not None
-    if (
-        not ref_meta_wf.has_settled_reference_trajectories()
-        or ref_meta_wf.explorer_quota_cap is not None
-        or ref_manifest is None
-        or ref_manifest.active_stage != "bootstrapping"
-    ):
-        raise AssertionError(
-            f"Expected settled `--reference` trajectories to trigger unthrottled `bootstrapping`: {ref_manifest}"
-        )
-    ref_v1 = ref_meta_wf.meta_store.commit_revision(
-        ref_manifest,
-        stage="bootstrap",
-        summary="Calibrated v1 from --reference trajectories.",
-        changed_files=["workflow.py"],
-        calibrated_trajectories=True,
-    )
-    if (
-        ref_v1.active_stage != "observing"
-        or ref_meta_wf.meta_subflow.resting_stage(ref_v1) != "observing"
-    ):
-        raise AssertionError(
-            f"Expected `--reference` `v1` bootstrap to transition directly to `observing`, got: {ref_v1}"
-        )
-
-    save_checkpoint(
-        meta_sess,
-        DefaultWorkflowCheckpoint(
-            coordinator_name="coordinator",
-            meta_members={
-                "MetaArchitect": "metaarchitect-1",
-                "MetaChecker": "metachecker-1",
-            },
-        ),
-    )
-    restored_ckpt = load_checkpoint(meta_sess)
-    meta_wf.checkpoint = restored_ckpt
-    if restored_ckpt.meta_members != {
-        "MetaArchitect": "metaarchitect-1",
-        "MetaChecker": "metachecker-1",
-    }:
-        raise AssertionError(f"Expected `meta_members` in checkpoint: {restored_ckpt.meta_members}")
-    if any(wg == "meta" for wg, _ in meta_wf.paused_checkpoint_members()):
-        raise AssertionError("Converged `meta` members must not be marked `PAUSED` on standby mount.")
-
-    import io
-
-    from rich.console import Console
-    from textual.widgets import Static, Tab
-
-    from forersi.ui.tui.work_progress.agent_team_graph import (
-        AgentMemberSnapshot,
-        AgentTeamSnapshot,
-        build_agent_team_snapshot,
-    )
-    from forersi.ui.tui.work_progress.app import WorkProgressApp
-    from forersi.ui.tui.work_progress.brand_logo import EmptyBrandState
-    from forersi.ui.tui.work_progress.exploration_graph import MetaWorkflowNode
-    from forersi.ui.tui.work_progress.overview_tab import active_prenode_activities
-    from forersi.ui.tui.work_progress.workflow_tab import render_workflow_view
-
-    ckpt_team = build_agent_team_snapshot(None, restored_ckpt.model_dump())
-    if {m.agent for m in ckpt_team.members if m.workgroup == "meta"} != {
-        "metaarchitect-1",
-        "metachecker-1",
-    }:
-        raise AssertionError(f"Expected checkpoint team snapshot to retain `meta` members: {ckpt_team}")
-
-    meta_app = WorkProgressApp(meta_sess)
-    async with meta_app.run_test(size=(130, 42)) as pilot:
-        await pilot.pause()
-        if not meta_app.query_one("#workflow-tab", Tab).display:
-            raise AssertionError("Expected `#workflow-tab` visible on `meta_*` session.")
-        masthead_txt = str(meta_app.query_one("#session-status", Static).render())
-        lineage_txt = str(meta_app.graph.canvas_surface.render())
-        if (
-            "Workflow v3" not in masthead_txt
-            or "1 patch" not in masthead_txt
-            or "Workflow v1" not in lineage_txt
-            or "Workflow v2" not in lineage_txt
-            or "Workflow v3" not in lineage_txt
-        ):
+        kb_slugs = [e.slug for e in standalone_wf.knowledge_base.list_builtin("knowledge")]
+        if "V1_OVERLAY_GUIDANCE: CANDIDATE_V1_READY" not in rendered_standalone or "warp-reduce" not in kb_slugs:
             raise AssertionError(
-                f"Expected `Workflow v1..v3` in masthead & Lineage graph:\nmasthead={masthead_txt!r}\nlineage={lineage_txt!r}"
-            )
-        empty_brand = meta_app.query_one("#empty", EmptyBrandState)
-        if empty_brand.display:
-            raise AssertionError("Expected `#empty` hidden when lineage graph nodes exist.")
-
-        meta_app.team_snapshot = AgentTeamSnapshot()
-        meta_app.active_graph_mode = "team"
-        meta_app.user_selected_graph_tab = True
-        meta_app.redraw()
-        await pilot.pause()
-        empty_brand_plain = empty_brand.render().plain
-        if not empty_brand.display or "▀" not in empty_brand_plain:
-            raise AssertionError(
-                f"Expected `#empty` ForeRSI brand lockup when team graph is empty:\n{empty_brand_plain!r}"
+                f"Expected automatic `<dir>/prompts` and `<dir>/knowledge_base` binding: kb={kb_slugs}"
             )
 
-        meta_app.team_snapshot = AgentTeamSnapshot(
-            members=(
-                AgentMemberSnapshot(
-                    "meta",
-                    "metaarchitect-1",
-                    "MetaArchitect",
-                    "retired",
-                ),
-                AgentMemberSnapshot(
-                    "meta",
-                    "metachecker-1",
-                    "MetaChecker",
-                    "retired",
-                ),
-            )
+        # 2) Live hot-switch preserves in-flight node `#1` while new node `#2` adopts `v1`, and rolls back `v2` faults in <1ms.
+        live_sess = scratch / "outputs" / "live-switch-session"
+        live_wf = forersi.InferenceWorkflow(
+            WorkflowConfig(workflow_name="inference"),
+            live_sess,
+            cache_directory=scratch / "cache",
         )
-        meta_app.team_graph.show_team(meta_app.team_snapshot, live=True)
-        team_txt = str(meta_app.team_graph.canvas_surface.render())
-        meta_app.team_graph.show_team(meta_app.team_snapshot, live=False)
-        paused_team_txt = str(meta_app.team_graph.canvas_surface.render())
-        if (
-            "Workflow evolution · v3/3 ✓" not in team_txt
-            or "Converged (v3)" not in team_txt
-            or "Finished" in team_txt
-            or "Converged (v3)" not in paused_team_txt
-        ):
-            raise AssertionError(
-                f"Expected `Workflow evolution` & `Converged (v3)` in live & paused AgentTeamGraph:\n{team_txt}\n---\n{paused_team_txt}"
-            )
-
-        # Verify live probe banner `(probe)` and `bootstrap_workflow` pre-node activity.
-        saved_manifest = meta_app.meta_manifest
-        saved_wf_state = meta_app.workflow_state
-        assert saved_manifest is not None
-        try:
-            meta_app.meta_manifest = saved_manifest.model_copy(
-                update={"revision": 1, "converged": False, "active_stage": "probing"}
-            )
-            meta_app.session_progress = meta_app.session_progress.__class__((2, 2))
-            meta_app.show_session_status()
-            probe_masthead = str(meta_app.query_one("#session-status", Static).render())
-            meta_app.team_snapshot = AgentTeamSnapshot(
-                members=(
-                    AgentMemberSnapshot(
-                        "meta",
-                        "metaarchitect-1",
-                        "MetaArchitect",
-                        "running",
-                        step="bootstrap_workflow",
+        live_roles = {
+            "Explorer": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=6)],
+            "Checker": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)],
+            "Experimenter": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)],
+        }
+        live_wf.task.publish_task(
+            TaskSubmission(
+                goal="Test live hot-switching with active TaskRevision and super() hooks",
+                constraints=TaskConstraints(
+                    common_constraints={},
+                    resources=Resource(
+                        deployment_resources={},
+                        experiment_resources=ExperimentResources(units={"gpu0": "A100"}),
                     ),
-                )
-            )
-            meta_prenode = active_prenode_activities(meta_app.details)
-            if (
-                "2/2 (probe)" not in probe_masthead
-                or "Workflow v1 · Probing" not in probe_masthead
-                or meta_prenode != [("meta (metaarchitect-1)", "Bootstrapping workflow…")]
-            ):
-                raise AssertionError(
-                    f"Unexpected probe masthead or prenode: masthead={probe_masthead!r}, prenode={meta_prenode!r}"
-                )
-
-            meta_app.meta_manifest = saved_manifest.model_copy(
-                update={"revision": 0, "history": [], "converged": False, "active_stage": "probing"}
-            )
-            meta_app.workflow_state = forersi.WorkflowState.RUNNING
-            cold_specs = meta_app.graph.build_meta_chain_specs(meta_app.meta_manifest, live=True)
-            cold_wf_console = Console(file=io.StringIO(), width=120, record=True)
-            cold_wf_console.print(render_workflow_view(meta_app.details))
-            cold_wf_txt = cold_wf_console.export_text()
-            meta_app.team_graph.show_team(
-                AgentTeamSnapshot(
-                    members=(
-                        AgentMemberSnapshot("meta", "metaarchitect-1", "MetaArchitect", "sleeping"),
-                    )
+                    stop_conditions=[],
+                    time_budget=None,
                 ),
-                live=True,
-                completed=False,
+                agent_team=AgentTeam(
+                    roles=live_roles,
+                    watchdog_interval_seconds=1800,
+                    team_comments=[],
+                ),
+                environment_variables={},
+                task_comments=[],
             )
-            cold_team_txt = str(meta_app.team_graph.canvas_surface.render())
-            if (
-                len(cold_specs) != 1
-                or cold_specs[0][2] != "Probing"
-                or "Collecting Probe Wave 1 trajectories before evolving v1" not in cold_wf_txt
-                or "(v0/3)" not in cold_team_txt
-            ):
-                raise AssertionError(
-                    f"Unexpected cold `meta_inference` TUI rendering:\nspecs={cold_specs!r}\nwf={cold_wf_txt!r}\nteam={cold_team_txt!r}"
-                )
-        finally:
-            meta_app.meta_manifest = saved_manifest
-            meta_app.workflow_state = saved_wf_state
+        )
+        async with live_wf.agent_scheduler.role_quota_update(live_roles):
+            pass
+        live_ex_group = live_wf.workgroups.ensure("explorers")
+        live_ex = ExplorerAgent(
+            "explorer-1",
+            live_ex_group,
+            AgentConfig(harness="pi", model="gpt-5.4"),
+            workflow=live_wf,
+        )
+        live_wf.agent_scheduler.dormant_agents[live_ex] = (
+            ExplorerAgent,
+            ("pi", "gpt-5.4", "high"),
+        )
+        live_wf.exploration_pool.add(
+            ExplorationItem(name="Baseline", description="Base", status="mature"),
+            task_revision_number=1,
+        )
+        node1_id = live_wf.exploration_pool.add(
+            ExplorationItem(
+                name="InFlightNode",
+                description="Started before switch",
+                parent_exploration_ids=["0"],
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        live_wf.pin_node_workflow(node1_id)
 
-        await meta_app.action_select_meta_revision(1)
-        await meta_app.action_toggle_meta_file("workflow.py")
-        await meta_app.action_toggle_base_patch("scheduler-slot-telemetry")
-        await pilot.pause()
-        v1_console = Console(file=io.StringIO(), width=120, record=True)
-        v1_console.print(render_workflow_view(meta_app.details))
-        v1_text = v1_console.export_text()
+        await live_wf.activate_workflow_directory(cand_v1)
+        node2_id = live_wf.exploration_pool.add(
+            ExplorationItem(
+                name="PostSwitchNode",
+                description="Started after switch",
+                parent_exploration_ids=["0"],
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        live_wf.pin_node_workflow(node2_id)
+
+        prompt_ctx = {
+            "task_file": scratch / "task.md",
+            "workspaces_directory": scratch / "ws",
+            "shared_cache": live_wf.shared_cache,
+            "tool": "submit_exploration_update",
+            "record_draft_path": scratch / "rec.md",
+            "spec_draft_path": scratch / "spec.md",
+            "comparison_catalog": [],
+            "exploration_item": live_wf.exploration_pool.get(node1_id),
+            "exploration_record_path": scratch / "r.md",
+            "ancestor_ids": ["0"],
+            "feedback": None,
+            "prior_retries": 0,
+            "in_node_rounds": 0,
+            "node_spend": None,
+        }
+        node1_prompt = live_wf.render_role_prompt(
+            "explorer/exploration.j2", prompt_ctx, exploration_id=node1_id
+        )
+        node2_prompt = live_wf.render_role_prompt(
+            "explorer/exploration.j2",
+            {**prompt_ctx, "exploration_item": live_wf.exploration_pool.get(node2_id)},
+            exploration_id=node2_id,
+        )
+        if "V1_OVERLAY_GUIDANCE" in node1_prompt or "V1_OVERLAY_GUIDANCE: CANDIDATE_V1_READY" not in node2_prompt:
+            raise AssertionError("Expected in-flight `#1` to stay on `#0` while new `#2` uses `v1`.")
+
+        # Node `#1` ignores `v1`'s gate; node `#2` enforces `v1`'s gate.
+        live_wf.validate_exploration_submission(
+            live_wf.exploration_pool.get(node1_id),
+            record_markdown="Contains FORBIDDEN_V1_TOKEN safely on pre-switch node",
+            experiment_spec=None,
+            evaluation_mode=None,
+        )
+        caught_v1_gate = False
+        try:
+            live_wf.validate_exploration_submission(
+                live_wf.exploration_pool.get(node2_id),
+                record_markdown="Contains FORBIDDEN_V1_TOKEN on v1 node",
+                experiment_spec=None,
+                evaluation_mode=None,
+            )
+        except ValueError:
+            caught_v1_gate = True
         if (
-            meta_app.details.tab != "workflow-tab"
-            or "revisions/v1" not in v1_text
-            or "FAST_SCREEN_GATE_V1" not in v1_text
-            or "FAST_SCREEN_GATE_ACTIVE" in v1_text
+            not caught_v1_gate
+            or live_wf.explorer_quota_cap != 4
+            or live_wf.agent_scheduler.max_concurrent_role(CheckerAgent) != "unlimited"
+            or live_wf.role_conversation_reset_tokens("Experimenter") != 240_000
+            or live_wf.effective_watchdog_interval_seconds(1800) != 900.0
+            or "quick_estimator" not in live_ex.extra_tool_names
         ):
-            raise AssertionError(f"Expected `revisions/v1/` snapshot code in `workflow-tab`:\n{v1_text}")
+            raise AssertionError(
+                "Expected `v1` super()-chained hooks (`effective_team_roles`, `extra_role_tools`, `role_conversation_reset_tokens`, `effective_watchdog_interval_seconds`, `explorer_quota_cap=4`) on post-switch session."
+            )
 
-        await meta_app.select_node(MetaWorkflowNode(3))
-        await pilot.pause()
-        wf_console = Console(file=io.StringIO(), width=120, record=True)
-        wf_console.print(render_workflow_view(meta_app.details))
-        wf_text = wf_console.export_text()
+        # `validate_conclusion_submission` must NOT drop `node2`'s pinned overlay before Checker
+        # publication review settles the item to a terminal status (`mature` / `retired`).
+        live_wf.validate_conclusion_submission(
+            live_wf.exploration_pool.get(node2_id),
+            action="start_new_round",
+            analysis_summary="Verified +22% throughput gain.",
+            adopted_conditions=["c16"],
+            publish=True,
+        )
+        if node2_id not in live_wf.node_overlays:
+            raise AssertionError(
+                "Expected `node2` workflow overlay to remain pinned across `validate_conclusion_submission` until `Checker` review settles the node."
+            )
+
+        # Faulting `v2` rolls back to `v1` automatically in <1ms with full traceback recorded.
+        cand_v2_buggy = scratch / "workspaces" / "2-buggy-workflow"
+        cand_v2_buggy.mkdir(parents=True)
+        (cand_v2_buggy / "workflow.py").write_text(
+            "from forersi import InferenceWorkflow\n"
+            "from forersi.workflow_runtimes import ExplorationSubmission\n\n\n"
+            "class BuggyInferenceWorkflow(InferenceWorkflow):\n"
+            '    workflow_name = "buggy-inference"\n'
+            "    explorer_quota_cap = 2\n\n"
+            "    def validate_direction_submission(\n"
+            "        self, submission: ExplorationSubmission, record_markdown: str\n"
+            "    ) -> None:\n"
+            "        _ = 1 / 0\n",
+            encoding="utf-8",
+        )
+        await live_wf.activate_workflow_directory(cand_v2_buggy)
+        t0 = perf_counter()
+        live_wf.validate_direction_submission(
+            ExplorationSubmission(name="Probe", description="Check", parent_exploration_ids=["0"]),
+            "# Probe\n",
+        )
+        elapsed_ms = (perf_counter() - t0) * 1000.0
+        switch_state = json.loads(live_wf.active_workflow_state_path().read_text(encoding="utf-8"))
+        if live_wf.overlay_resync_task is not None:
+            await live_wf.overlay_resync_task
         if (
-            meta_app.details.tab != "workflow-tab"
-            or "--workflow" not in wf_text
-            or "FAST_SCREEN_GATE_ACTIVE" not in wf_text
-            or "Proposed telemetry hook" not in wf_text
+            live_wf.active_overlay is None
+            or live_wf.active_overlay.package_dir != cand_v1.resolve()
+            or live_wf.explorer_quota_cap != 4
+            or live_wf.agent_scheduler.max_concurrent_role(CheckerAgent) != "unlimited"
+            or switch_state.get("status") != "rolled_back"
+            or "ZeroDivisionError" not in str(switch_state.get("error"))
+            or elapsed_ms > 50.0
         ):
-            raise AssertionError(f"Expected expanded workflow code & base patch in `workflow-tab`:\n{wf_text}")
+            raise AssertionError(
+                f"Expected immediate rollback from buggy v2 to v1 ({elapsed_ms:.2f}ms): {switch_state}"
+            )
+        # Pinned `node2` keeps `v1` across rework, and releases its pin once settled in `ExplorationPool`.
+        caught_v1_conc = False
+        try:
+            live_wf.validate_conclusion_submission(
+                live_wf.exploration_pool.get(node2_id),
+                action="start_new_round",
+                analysis_summary="UNVERIFIED_PUBLISH",
+                adopted_conditions=["c16"],
+                publish=True,
+            )
+        except ValueError:
+            caught_v1_conc = True
+        live_wf.exploration_pool.update(node2_id, status="mature")
+        if not caught_v1_conc or node2_id in live_wf.node_overlays:
+            raise AssertionError(
+                f"Expected pinned `v1` conclusion gate during rework and automatic pin release on settlement: caught={caught_v1_conc}, pins={live_wf.node_overlays}"
+            )
 
-        meta_app.apply_language("zh")
-        await pilot.pause()
-        zh_console = Console(file=io.StringIO(), width=120, record=True)
-        zh_console.print(render_workflow_view(meta_app.details))
-        zh_text = zh_console.export_text()
-        if "工作流演进" not in zh_text or "独立复用命令" not in zh_text or "底座补丁建议" not in zh_text:
-            raise AssertionError(f"Expected Chinese localization in `workflow-tab`:\n{zh_text}")
+        # 3) Watchdog binds `inspect_session_trajectories` and digests live + `--reference` forensics cleanly.
+        live_wf.bind_reference_sessions([ReferenceSession(name="standalone", directory=standalone_wf.session_directory)])
+        wd_group = live_wf.workgroups.ensure("watchdogs")
+        watchdog = WatchdogAgent("watchdog-1", wd_group, AgentConfig(harness="pi", model="gpt-5.4"), workflow=live_wf)
+        wd_tool_names = {tool.__name__ for tool in watchdog.core_tools}
+        digest = await inspect_session_trajectories(mode="digest", caller=watchdog)
+        direct_digest = build_trajectory_digest(live_sess)
+        if (
+            "inspect_session_trajectories" not in wd_tool_names
+            or digest["explorations"]["total_items"] != 3  # type: ignore[index]
+            or direct_digest["explorations"]["total_items"] != 3  # type: ignore[index]
+            or len(digest.get("reference_sessions", ())) != 1  # type: ignore[arg-type]
+        ):
+            raise AssertionError(f"Unexpected trajectory forensics digest: tools={wd_tool_names}, digest={digest}")
+
+        # 4) Full copied built-in `inference/` package directory (`__init__.py` + `{% extends "inference/..." %}`)
+        # loads standalone AND hot-switches live without `ImportError` or self-extends `TemplateError`.
+        import forersi.rsi_workflows.inference as builtin_inference_pkg
+
+        copied_inf_dir = scratch / "copied-pkg" / "inference"
+        shutil.copytree(
+            Path(builtin_inference_pkg.__file__).resolve().parent,
+            copied_inf_dir,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        (copied_inf_dir / "prompts" / "explorer" / "exploration.j2").write_text(
+            '{% extends "inference/explorer/exploration.j2" %}\n'
+            "{% block extra_context_paths %}{{ super() }}COPIED_PKG_OK\n{% endblock %}\n",
+            encoding="utf-8",
+        )
+        copied_cls = load_workflow_class_from_directory(copied_inf_dir)
+        await live_wf.activate_workflow_directory(copied_inf_dir)
+        copied_rendered = live_wf.render_role_prompt("explorer/exploration.j2", prompt_ctx)
+        if copied_cls.__name__ != "InferenceWorkflow" or "COPIED_PKG_OK" not in copied_rendered:
+            raise AssertionError(
+                f"Expected full copied `inference/` package directory to load and render cleanly, got cls={copied_cls}"
+            )
 
 
 async def verify_scalable_pool_usage_and_reporting() -> None:
@@ -4659,7 +4532,7 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
         ExperimentMetricResult,
         ExplorationItem,
         ExplorationPool,
-        query_explorations,
+        MetricTarget,
     )
 
     with tempfile.TemporaryDirectory(prefix="frsi-scale-pool-") as tmp:
@@ -4731,27 +4604,18 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             ),
             task_revision_number=1,
         )
-        # `pool_a` must detect `pool_b`'s WAL commits and serve filtered queries coherently.
-        total_kv, kv_page = pool_a.query_items(
-            statuses=["retired"], parent_id="0", query="kv paging", limit=3, offset=1
-        )
-        tool_page = await query_explorations(
-            statuses=["retired"],
-            parent_id="#0",
-            query="kv paging",
-            limit=3,
-            offset=1,
-            exploration_pool=pool_a,
-        )
-        if (
-            len(pool_a.list()) != 19
-            or total_kv != 8
-            or len(kv_page) != 3
-            or tool_page.get("total") != 8
-            or len(tool_page.get("items", ())) != 3  # type: ignore[arg-type]
-        ):
+        # `pool_a` must detect `pool_b`'s WAL commits coherently without mutating disk state.
+        observed_items = pool_a.list()
+        retired_kv = [
+            it
+            for it in observed_items
+            if it.status == "retired"
+            and "0" in it.parent_exploration_ids
+            and "kv paging" in it.description.lower()
+        ]
+        if len(observed_items) != 19 or len(retired_kv) != 8:
             raise AssertionError(
-                f"Expected coherent WAL snapshot & query_explorations pagination, got total={total_kv}, tool={tool_page!r}"
+                f"Expected coherent WAL snapshot across 19 items (8 retired KV), got total={len(observed_items)}, kv={len(retired_kv)}"
             )
 
         write_task_report(pool_a, "Maximize c16 throughput.")
@@ -4764,16 +4628,17 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             or "`#2` Node 2" not in brief_text
             or "## Synthesis Reference" not in brief_text
             or "Independent unmerged mature branches:" not in brief_text
-            or "`#18` (#1 + #2, `retired`)" not in brief_text
-            or "query_explorations" not in brief_text
+            or "`#18` (#1 #2, `retired`)" not in brief_text
+            or "Directory layout: node records `explorations/<id>-<slug>/record.md`" not in brief_text
             or "older settled nodes omitted" not in brief_text
             or "# 会话前沿简报" not in zh_brief
+            or "目录约定：节点记录 `explorations/<id>-<slug>/record.md`" not in zh_brief
             or "## 合流参考" not in zh_brief
-            or "`#18` (#1 + #2, `retired`)" not in zh_brief
+            or "`#18` (#1 #2, `retired`)" not in zh_brief
         ):
             raise AssertionError(f"Unexpected `explorations/frontier_brief.md` content:\n{brief_text}\n---\n{zh_brief}")
 
-        # Verify `write_frontier_brief` renders a compact multi-hop `Lineage Graph` (including
+        # Verify `write_frontier_brief` renders a compact multi-hop `Exploration Graph` (including
         # `retired` continuation bridges, multi-parent synthesis edges + secondary-parent merge tags,
         # active branches, and folded terminal `retired`/`rejected` counts), preserves ALL `mature`
         # nodes (>16) as clean single-line entries without inline `(parents; children)` noise, and
@@ -4786,6 +4651,15 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
                 name="Baseline",
                 description="Root",
                 status="mature",
+                target_metrics=[
+                    MetricTarget(
+                        condition="c1",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        expected_value=200.0,
+                    ),
+                ],
                 measurements=[
                     ExperimentMetricResult(
                         condition="c1",
@@ -4878,7 +4752,8 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
                 name="In-Flight Child",
                 description="Active probe on #21",
                 status="experimenting",
-                workgroup_name="workgroup-2",
+                workgroup_name="explorers",
+                explorer_name="explorer-2",
                 parent_exploration_ids=["21"],
             ),
             task_revision_number=1,
@@ -4985,6 +4860,9 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             ),
             task_revision_number=1,
         )
+        pareto_report_en = write_task_report(
+            pareto_pool, "Optimize C1 and C16 throughput"
+        ).read_text(encoding="utf-8")
         en_pareto_brief = write_frontier_brief(
             pareto_pool, "Optimize C1 and C16 throughput"
         ).read_text(encoding="utf-8")
@@ -4995,8 +4873,20 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             "## Live In-Flight Branches", 1
         )[0]
         if (
-            "## Lineage Graph" not in en_pareto_brief
-            or "├── #1 C1 Spike 1 [mature, Pareto]\n│   └── #21 Balanced Dual Coalesce [mature, Pareto] (+1 retired)\n│       ├── #22 In-Flight Child [experimenting, workgroup-2]\n│       └── #27 Unified Coalesce Engine (merge: #21 + #2 + #28) [mature, Pareto]"
+            "## Metric Progress" not in en_pareto_brief
+            or "Baseline 100.0 tok/s (#0) | Strongest 130.0 tok/s (#1, +30% vs baseline, unbeaten across "
+            not in en_pareto_brief
+            or "Expected target 200.0 tok/s (-35% vs target)" not in en_pareto_brief
+            or "★best" not in en_mature_section
+            or "## 核心指标进展" not in zh_pareto_brief
+            or "初始基线 100.0 tok/s（#0） | 当前最强 130.0 tok/s（#1，较基线 +30%，此后 "
+            not in zh_pareto_brief
+            or "预期目标 200.0 tok/s（当前最强较预期 -35%）" not in zh_pareto_brief
+            or "## Metric progress" not in pareto_report_en
+            or "| Condition & metric | Baseline | Strongest node | Expected target |" not in pareto_report_en
+            or "200.0 (-35%)" not in pareto_report_en
+            or "## Exploration Graph" not in en_pareto_brief
+            or "├── #1 C1 Spike 1 [mature, Pareto]\n│   └── #21 Balanced Dual Coalesce [mature, Pareto] (+1 retired)\n│       ├── #22 In-Flight Child [experimenting, explorer-2]\n│       └── #27 Unified Coalesce Engine (merge: #21 #2 #28) [mature, Pareto]"
             not in en_pareto_brief
             or "├── #2 C1 Spike 2 [mature, merged into #27]" not in en_pareto_brief
             or "├── #3 C1 Spike 3 [mature] (+1 rejected)" not in en_pareto_brief
@@ -5007,24 +4897,24 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             or "+1 retired" in en_pareto_brief.splitlines()[en_pareto_brief.splitlines().index("#0 Baseline [mature]")]
             or "## Mature Nodes (24 total)" not in en_pareto_brief
             or any(f"`#{i}`" not in en_mature_section for i in [*range(22), 26, 27])
-            or "(parents:" in en_mature_section
-            or "children:" in en_mature_section
-            or en_mature_section.index("`#27` Unified Coalesce Engine [Pareto] —")
-            > en_mature_section.index("`#21` Balanced Dual Coalesce [Pareto] —")
-            or en_mature_section.index("`#21` Balanced Dual Coalesce [Pareto] —")
-            > en_mature_section.index("`#1` C1 Spike 1 [Pareto] —")
+            or "(parents: #21, #2, #28)" not in en_mature_section
+            or "[record: `" not in en_mature_section
+            or en_mature_section.index("`#27` Unified Coalesce Engine (parents: #21, #2, #28) [Pareto] —")
+            > en_mature_section.index("`#21` Balanced Dual Coalesce (parents: #1) [Pareto] —")
+            or en_mature_section.index("`#21` Balanced Dual Coalesce (parents: #1) [Pareto] —")
+            > en_mature_section.index("`#1` C1 Spike 1 (parents: #0) [Pareto] —")
             or "2/2 metrics, avg +25%, min +25%" not in en_mature_section
-            or "## 谱系拓扑图" not in zh_pareto_brief
-            or "└── #27 Unified Coalesce Engine（合流: #21 + #2 + #28） [mature, Pareto]" not in zh_pareto_brief
+            or "## 探索图" not in zh_pareto_brief
+            or "└── #27 Unified Coalesce Engine（合流: #21 #2 #28） [mature, Pareto]" not in zh_pareto_brief
             or "├── #2 C1 Spike 2 [mature, 已合入 #27]" not in zh_pareto_brief
             or "├── #25 Decode Stall Probe [retired 桥接]\n│   └── #26 Swizzled Decode Stage [mature, 已采纳: c16]"
             not in zh_pareto_brief
             or "└── #28 Register Spill Probe [retired 桥接, 已合入 #27]" not in zh_pareto_brief
             or "## 成熟节点（全量 24 个）" not in zh_pareto_brief
-            or "（父节点:" in zh_pareto_brief.split("## 成熟节点（全量 24 个）", 1)[-1].split("## 在途活跃分支", 1)[0]
+            or "(父节点: #21, #2, #28)" not in zh_pareto_brief.split("## 成熟节点（全量 24 个）", 1)[-1].split("## 在途活跃分支", 1)[0]
         ):
             raise AssertionError(
-                f"Expected multi-hop Lineage Graph, retired bridge + merge links, and clean Mature Nodes:\n"
+                f"Expected multi-hop Exploration Graph, retired bridge + merge links, and clean Mature Nodes:\n"
                 f"{en_pareto_brief}\n---\n{zh_pareto_brief}"
             )
 
@@ -5367,7 +5257,7 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             )
             + "\n",
         )
-        codex_stem = encode_member_stem("workgroup-1", "explorer-1")
+        codex_stem = encode_member_stem("explorers", "explorer-1")
         codex_record = codex_dir / f"{codex_stem}.id"
         agy_dir = harnesses / "agy"
         agy_cid_1 = "00000000-0000-0000-0000-000000000911"
@@ -5414,7 +5304,7 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
                     "Expected `member_subagent_files` to return child subagent rollouts."
                 )
             codex_single = collect_single_member_usage(
-                sess, workgroup="workgroup-1", agent="explorer-1", harness="codex"
+                sess, workgroup="explorers", agent="explorer-1", harness="codex"
             )
             write_private_text(
                 agy_tp_1,
@@ -5444,10 +5334,10 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
                 )
                 + "\n",
             )
-            write_private_text(agy_dir / f"{encode_member_stem('workgroup-2', 'explorer-2')}.id", agy_cid_1 + "\n")
-            write_private_text(agy_dir / f"{encode_member_stem('workgroup-3', 'explorer-3')}.id", agy_cid_2 + "\n")
+            write_private_text(agy_dir / f"{encode_member_stem('explorers', 'explorer-2')}.id", agy_cid_1 + "\n")
+            write_private_text(agy_dir / f"{encode_member_stem('explorers', 'explorer-3')}.id", agy_cid_2 + "\n")
             agy_single_1 = collect_single_member_usage(
-                sess, workgroup="workgroup-2", agent="explorer-2", harness="agy"
+                sess, workgroup="explorers", agent="explorer-2", harness="agy"
             )
             # Mutating sibling `explorer-3` must not invalidate `explorer-2`'s `MEMBER_USAGE_CACHE` entry.
             write_private_text(
@@ -5466,10 +5356,10 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
                 + "\n",
             )
             agy_single_1_cached = collect_single_member_usage(
-                sess, workgroup="workgroup-2", agent="explorer-2", harness="agy"
+                sess, workgroup="explorers", agent="explorer-2", harness="agy"
             )
             agy_single_2 = collect_single_member_usage(
-                sess, workgroup="workgroup-3", agent="explorer-3", harness="agy"
+                sess, workgroup="explorers", agent="explorer-3", harness="agy"
             )
             full_usage = collect_session_usage(sess)
         finally:
@@ -5733,10 +5623,10 @@ def build_e2e_workflow_class() -> type:
             claude_rt = get_agent_runtime_class("claude")
             agy_rt = get_agent_runtime_class("antigravity")
             claude_session = claude_rt.member_file_path(
-                self.session_directory, "workgroup-2", "explorer-2", ".session"
+                self.session_directory, "explorers", "explorer-2", ".session"
             )
             agy_explorer_id = agy_rt.member_file_path(
-                self.session_directory, "workgroup-2", "explorer-2", ".id"
+                self.session_directory, "explorers", "explorer-2", ".id"
             )
             write_private_text(
                 claude_session,
@@ -5751,13 +5641,13 @@ def build_e2e_workflow_class() -> type:
             write_private_text(agy_explorer_id, "00000000-0000-0000-0000-000000000022\n")
             os.utime(claude_session, (100.0, 100.0))
             os.utime(agy_explorer_id, (200.0, 200.0))
-            if find_saved_member_harnesses(self.session_directory, "workgroup-2", "explorer-2") != (
+            if find_saved_member_harnesses(self.session_directory, "explorers", "explorer-2") != (
                 "antigravity",
                 "claude",
             ):
                 raise AssertionError("Saved-member discovery did not sort most-recent backend first.")
             os.utime(claude_session, (300.0, 300.0))
-            if find_saved_member_harnesses(self.session_directory, "workgroup-2", "explorer-2") != (
+            if find_saved_member_harnesses(self.session_directory, "explorers", "explorer-2") != (
                 "claude",
                 "antigravity",
             ):
@@ -5767,20 +5657,19 @@ def build_e2e_workflow_class() -> type:
                 "00000000-0000-0000-0000-000000000023\n",
             )
             write_private_text(
-                agy_rt.member_file_path(self.session_directory, "watchdog", "watchdog-3", ".id"),
+                agy_rt.member_file_path(self.session_directory, "watchdogs", "watchdog-3", ".id"),
                 "00000000-0000-0000-0000-000000000003\n",
             )
             write_private_text(
                 self.workflow_runtime_directory / "checkpoint.json",
-                '{"exploration_groups": [{"workgroup_name": "workgroup-2", "explorer_name": "explorer-2"}]}\n',
+                '{"explorer_pool_slots": [{"explorer_name": "explorer-2"}]}\n',
             )
             scanned = load_checkpoint(self.session_directory)
             if (
-                scanned.workgroup_sequence < 2
-                or scanned.agent_name_counters.get("explorer") != 2
+                scanned.agent_name_counters.get("explorer") != 2
                 or scanned.agent_name_counters.get("checker") != 2
                 or scanned.checker_pool_agents != ["checker-2"]
-                or scanned.watchdog != ("watchdog", "watchdog-3", 0)
+                or scanned.watchdog_pool_agents != {"watchdog-3": 0}
             ):
                 raise AssertionError(f"Multi-harness checkpoint scan failed: {scanned}")
 
@@ -5925,7 +5814,7 @@ def build_e2e_workflow_class() -> type:
                 status="experimenting",
                 experiment_spec="Evaluate full c=1 and c=16 AgentX workload against baseline #0.",
                 estimated_seconds=480,
-                workgroup_name="workgroup-1",
+                workgroup_name="explorers",
                 explorer_name="explorer-1",
                 checker_name="checker-1",
                 experimenter_name="experimenter-1",
@@ -5945,7 +5834,7 @@ def build_e2e_workflow_class() -> type:
                                 "effort": "xhigh",
                             },
                             {
-                                "workgroup": "workgroup-1",
+                                "workgroup": "explorers",
                                 "agent": "explorer-1",
                                 "role": "Explorer",
                                 "state": "sleeping",
@@ -5963,7 +5852,7 @@ def build_e2e_workflow_class() -> type:
                                 "effort": "xhigh",
                             },
                             {
-                                "workgroup": "experiments",
+                                "workgroup": "experimenters",
                                 "agent": "experimenter-1",
                                 "role": "Experimenter",
                                 "state": "ready",
@@ -6037,18 +5926,21 @@ def build_e2e_workflow_class() -> type:
                 def active_usage_node_ids(self) -> tuple[str, ...]:
                     return self.bound_node_ids
 
-            wg1 = await self.workgroups.create(
-                workspace_id=workspace_id, workgroup_name="workgroup-1"
+            wg_expl = await self.workgroups.create(
+                workspace_id=workspace_id, workgroup_name="explorers"
+            )
+            wg_chk = await self.workgroups.create(
+                workspace_id=workspace_id, workgroup_name="checkers"
             )
             wg_exp = await self.workgroups.create(
-                workspace_id=workspace_id, workgroup_name="experiments"
+                workspace_id=workspace_id, workgroup_name="experimenters"
             )
             agy_uuid = "11111111-2222-3333-4444-555555555555"
             claude_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
             codex_uuid = "01960000-0000-7000-8000-000000000001"
             e2e_agent = TeamProbeAgent(
                 "explorer-1",
-                wg1,
+                wg_expl,
                 AgentConfig(harness="agy", model="gemini-3.1-pro"),
                 workflow=self,
                 node_ids=(candidate_id,),
@@ -6068,7 +5960,7 @@ def build_e2e_workflow_class() -> type:
 
             checker_peer = TeamProbeAgent(
                 "checker-1",
-                wg1,
+                wg_chk,
                 AgentConfig(harness="claude", model="claude-opus-4-6"),
                 workflow=self,
                 role_override="Checker",
@@ -6100,7 +5992,7 @@ def build_e2e_workflow_class() -> type:
 
             retired_peer = TeamProbeAgent(
                 "explorer-2",
-                wg1,
+                wg_expl,
                 AgentConfig(harness="pi", model="gpt-5.4"),
                 workflow=self,
             )
@@ -6108,13 +6000,13 @@ def build_e2e_workflow_class() -> type:
             pi_session_file = retired_peer.agent_runtime.get_agent_file_path("") / "session.jsonl"
             write_private_text(pi_session_file, '{"type":"session","id":"pi-1"}\n')
 
-            wg1.agents.update(
+            wg_expl.agents.update(
                 {
                     "explorer-1": e2e_agent,
-                    "checker-1": checker_peer,
                     "explorer-2": retired_peer,
                 }
             )
+            wg_chk.agents["checker-1"] = checker_peer
             wg_exp.agents["experimenter-1"] = exp_peer
             states_path = self.runtime_directory / "agent_states.json"
             prior_states_text = states_path.read_text(encoding="utf-8")
@@ -6125,10 +6017,10 @@ def build_e2e_workflow_class() -> type:
                 for row in saved_states
             }
             if (
-                state_ids.get("workgroup-1/explorer-1") != ("agy", agy_uuid)
-                or state_ids.get("workgroup-1/checker-1") != ("claude", claude_uuid)
-                or state_ids.get("experiments/experimenter-1") != ("codex", codex_uuid)
-                or state_ids.get("workgroup-1/explorer-2") != ("pi", "pi-1")
+                state_ids.get("explorers/explorer-1") != ("agy", agy_uuid)
+                or state_ids.get("checkers/checker-1") != ("claude", claude_uuid)
+                or state_ids.get("experimenters/experimenter-1") != ("codex", codex_uuid)
+                or state_ids.get("explorers/explorer-2") != ("pi", "pi-1")
             ):
                 raise AssertionError(f"Unexpected `agent_states.json` session IDs: {state_ids}")
 
@@ -6204,19 +6096,19 @@ def build_e2e_workflow_class() -> type:
                         or active_payload["total_matching"] != 3
                         or active_payload["truncated"] is not False
                         or len(all_rows) != 4
-                        or [r["member"] for r in filtered_payload["members"]] != ["experiments/experimenter-1"]
+                        or [r["member"] for r in filtered_payload["members"]] != ["experimenters/experimenter-1"]
                         or paged_payload["total_matching"] != 3
                         or paged_payload["truncated"] is not True
                         or len(paged_payload["members"]) != 2
-                        or by_member["workgroup-1/explorer-1"]["is_self"] is not True
-                        or by_member["workgroup-1/explorer-1"]["active_node_ids"] != [candidate_id]
-                        or by_member["workgroup-1/explorer-1"]["native_session_id"] != agy_uuid
-                        or by_member["workgroup-1/checker-1"]["is_self"] is not False
-                        or by_member["workgroup-1/checker-1"]["native_session_id"] != claude_uuid
-                        or by_member["experiments/experimenter-1"]["active_step"] != "run_experiment"
-                        or by_member["experiments/experimenter-1"]["native_session_id"] != codex_uuid
-                        or all_by_member["workgroup-1/explorer-2"]["native_session_id"] != "pi-1"
-                        or all_by_member["workgroup-1/explorer-2"]["transcript_path"]
+                        or by_member["explorers/explorer-1"]["is_self"] is not True
+                        or by_member["explorers/explorer-1"]["active_node_ids"] != [candidate_id]
+                        or by_member["explorers/explorer-1"]["native_session_id"] != agy_uuid
+                        or by_member["checkers/checker-1"]["is_self"] is not False
+                        or by_member["checkers/checker-1"]["native_session_id"] != claude_uuid
+                        or by_member["experimenters/experimenter-1"]["active_step"] != "run_experiment"
+                        or by_member["experimenters/experimenter-1"]["native_session_id"] != codex_uuid
+                        or all_by_member["explorers/explorer-2"]["native_session_id"] != "pi-1"
+                        or all_by_member["explorers/explorer-2"]["transcript_path"]
                         != str(pi_session_file.resolve())
                     ):
                         raise AssertionError(f"Unexpected `list_team_members` payload: {active_rows}")
@@ -6571,6 +6463,29 @@ def build_e2e_workflow_class() -> type:
                             raise AssertionError(
                                 f"Expected `max_subagents=0` rebuild to disallow Task,Agent: {claude_cmd}"
                             )
+                        if (
+                            agy_live.agent_config.context_window_tokens != 500_000
+                            or agy_live.agent_config.auto_compact_percent != 80
+                        ):
+                            raise AssertionError(
+                                f"Expected 500K/80% default context policy, got {agy_live.agent_config!r}"
+                            )
+                        from forersi.agent_runtimes.claude_code.context_window import (
+                            upgrade_claude_1m_variant,
+                        )
+
+                        if (
+                            upgrade_claude_1m_variant(
+                                "claude-opus-4-6",
+                                target=500_000,
+                                effective_env={"ANTHROPIC_API_KEY": "sk-test"},
+                                oauth_account={},
+                            )
+                            != "claude-opus-4-6[1m]"
+                        ):
+                            raise AssertionError(
+                                "Expected 500K target (>200K) to activate `[1m]` on entitled Claude models."
+                            )
                         if codex_live.subagent_settings() != ["-c", "agents.max_threads=1"]:
                             raise AssertionError(
                                 f"Unexpected Codex `max_subagents=1` flags: {codex_live.subagent_settings()}"
@@ -6603,7 +6518,7 @@ def build_e2e_workflow_class() -> type:
                         agy_store / "brain" / sub2_id / ".system_generated" / "logs" / "transcript.jsonl"
                     )
                     peer_agy_file = AntigravityAgentRuntime.member_file_path(
-                        self.session_directory, "workgroup-3", "explorer-3", ".id"
+                        self.session_directory, "explorers", "explorer-3", ".id"
                     )
                     claude_member_stem = claude_live.get_agent_file_path("").stem
                     claude_proj_dir = (
@@ -6823,8 +6738,9 @@ def build_e2e_workflow_class() -> type:
                         "{}\n",
                     )
             finally:
-                self.workgroups.workgroups_by_name.pop("workgroup-1", None)
-                self.workgroups.workgroups_by_name.pop("experiments", None)
+                self.workgroups.workgroups_by_name.pop("explorers", None)
+                self.workgroups.workgroups_by_name.pop("checkers", None)
+                self.workgroups.workgroups_by_name.pop("experimenters", None)
                 agy_id_file.unlink(missing_ok=True)
                 claude_session_file.unlink(missing_ok=True)
                 shutil.rmtree(pi_session_file.parent, ignore_errors=True)
@@ -7057,7 +6973,7 @@ def build_e2e_workflow_class() -> type:
                 }
             )
             claude_exp1_member = claude_rt.member_file_path(
-                self.session_directory, "workgroup-1", "explorer-1", ".session"
+                self.session_directory, "explorers", "explorer-1", ".session"
             )
             write_private_text(
                 claude_exp1_member,
@@ -7115,7 +7031,7 @@ def build_e2e_workflow_class() -> type:
 
             pi_rt = get_agent_runtime_class("pi")
             pi_checker_dir = pi_rt.member_file_path(
-                self.session_directory, "workgroup-1", "checker-1"
+                self.session_directory, "checkers", "checker-1"
             )
             write_private_text(
                 pi_checker_dir / "session.jsonl",
@@ -7158,9 +7074,9 @@ def build_e2e_workflow_class() -> type:
             from types import SimpleNamespace
 
             for wg_name, member_name, harness_name, target_nodes in (
-                ("workgroup-1", "explorer-1", "claude", (candidate_id,)),
-                ("workgroup-1", "checker-1", "pi", (candidate_id,)),
-                ("workgroup-2", "explorer-2", "claude", (sibling_id, merged_id)),
+                ("explorers", "explorer-1", "claude", (candidate_id,)),
+                ("checkers", "checker-1", "pi", (candidate_id,)),
+                ("explorers", "explorer-2", "claude", (sibling_id, merged_id)),
             ):
                 stub_agent = SimpleNamespace(
                     workgroup=SimpleNamespace(workgroup_name=wg_name),
@@ -7281,8 +7197,9 @@ async def verify_checker_pool_and_subagents() -> None:
             "if not disallowed or any(tok in disallowed[0].split(',') for tok in ('Edit', 'Write', 'Bash')):\n"
             "    raise SystemExit(2)\n"
             "prompt = sys.stdin.read().strip()\n"
-            f"bg = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            f"open({str(bg_child_pid_file)!r}, 'w', encoding='utf-8').write(str(bg.pid))\n"
+            f"bg = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(60)'])\n"
+            f"with open({str(bg_child_pid_file)!r}, 'w', encoding='utf-8') as pf:\n"
+            "    pf.write(str(bg.pid))\n"
             "model = 'claude-sonnet-4-6'\n"
             "if '--model' in args:\n"
             "    model = args[args.index('--model') + 1]\n"
@@ -7325,7 +7242,7 @@ async def verify_checker_pool_and_subagents() -> None:
         if os.name == "nt":
             shim_exe = bin_dir / "claude.cmd"
             shim_exe.write_text(
-                f'@"{sys.executable}" "{shim_py}" %*\r\n', encoding="utf-8"
+                f'@"{sys.executable}" -I -S "{shim_py}" %*\r\n', encoding="utf-8"
             )
         else:
             shim_exe = bin_dir / "claude"
@@ -7473,12 +7390,12 @@ async def verify_checker_pool_and_subagents() -> None:
         async with wf.agent_scheduler.role_quota_update(roles):
             pass
         if (
-            wf.exploration.explorer_workgroup_quota() != 4
+            wf.exploration.explorer_pool_quota() != 4
             or wf.checker_pool.checker_quota() != 2
         ):
             raise AssertionError(
                 f"Expected decoupled quotas (4 Explorers, 2 Checkers), got "
-                f"{wf.exploration.explorer_workgroup_quota()!r} / {wf.checker_pool.checker_quota()!r}"
+                f"{wf.exploration.explorer_pool_quota()!r} / {wf.checker_pool.checker_quota()!r}"
             )
 
         class HeadlessExplorer(ExplorerAgent):
@@ -7523,13 +7440,14 @@ async def verify_checker_pool_and_subagents() -> None:
         wf.agent_scheduler.quotas[HeadlessExplorer] = wf.agent_scheduler.quotas[ExplorerAgent]
         wf.agent_scheduler.quotas[HeadlessChecker] = wf.agent_scheduler.quotas[CheckerAgent]
 
-        # Verify occupancy-balanced multi-model dispatch across 4 Explorer slots (2 Claude + 2 GPT).
+        # Verify occupancy-balanced multi-model dispatch across 4 Explorer slots (2 Claude + 2 GPT)
+        # inside the shared `explorers` pool.
+        explorers_wg = wf.workgroups.ensure("explorers")
         spawned_explorers: list[HeadlessExplorer] = []
-        for idx in range(1, 5):
-            wg = await wf.workgroups.create(workspace_id="w1", workgroup_name=f"workgroup-{idx}")
+        for _ in range(4):
             ex = await wf.agent_scheduler.create_agent(
                 agent_class=HeadlessExplorer,
-                workgroup=wg,
+                workgroup=explorers_wg,
                 workflow=wf,
                 workspace_id="w1",
                 is_entry_agent=False,
@@ -7561,7 +7479,7 @@ async def verify_checker_pool_and_subagents() -> None:
                 name="Fused QKV Kernel",
                 description="Fuse QKV projection and RoPE",
                 parent_exploration_ids=["0"],
-                workgroup_name="workgroup-1",
+                workgroup_name="explorers",
                 explorer_name=spawned_explorers[0].agent_name,
                 status="exploring",
             ),
@@ -7572,9 +7490,9 @@ async def verify_checker_pool_and_subagents() -> None:
                 name="Persistent MoE Dispatch",
                 description="Overlap MoE dispatch",
                 parent_exploration_ids=["0"],
-                workgroup_name="workgroup-2",
+                workgroup_name="explorers",
                 explorer_name=spawned_explorers[1].agent_name,
-                status="pending_confirmation",
+                status="exploring",
             ),
             task_revision_number=1,
         )
@@ -7644,18 +7562,20 @@ async def verify_checker_pool_and_subagents() -> None:
                     f"Expected surplus Claude Checker retired on scale-down, got {wf.checker_pool.members}"
                 )
 
-            # Verify `CheckerPool.review_direction`:
-            # 1) Single proposer (`active_direction_proposers_count() == 0`) dispatches immediately (no coalesce wait).
-            # 2) Concurrent proposers coalesce into one side-by-side batch turn, validating `exploration_id`
-            #    in `submit_direction_check` and resolving approved vs duplicate-rejected verdicts independently.
+            # Verify `CheckerPool.review_publication`:
+            # 1) Single concluder (`active_concluders_count() == 0`) dispatches immediately (no coalesce wait)
+            #    and resets the Checker conversation cleanly on release.
+            # 2) Concurrent `publish=True` candidates coalesce into one side-by-side batch turn, validating
+            #    `exploration_id` in `submit_publication_check` and resolving independent verdicts.
             from mcp.server.mcpserver.exceptions import ToolError
 
             from forersi.rsi_workflows.default.agents.checker.tools import (
-                submit_direction_check,
+                PublicationCheck,
+                submit_publication_check,
             )
             from forersi.workflow_runtimes.base_agent import StepToolCalls
 
-            wf.checker_pool.direction_coalesce_window_seconds = 5.0
+            wf.checker_pool.publication_coalesce_window_seconds = 5.0
             sole_checker = wf.checker_pool.members[0]
             batch_prompts: list[str] = []
 
@@ -7666,24 +7586,33 @@ async def verify_checker_pool_and_subagents() -> None:
                 batch_prompts.append(prompt)
                 sole_checker.step_tool_calls = StepToolCalls(expected_calls, attempt_number=1)
                 try:
-                    batch_ids = sole_checker.active_direction_batch_ids
+                    batch_ids = sole_checker.active_batch_ids
                     if len(batch_ids) == 1:
-                        await submit_direction_check(
-                            True, "Strong standalone hypothesis.", checker=sole_checker
+                        await submit_publication_check(
+                            True,
+                            "Verified +22% throughput with clean parity.",
+                            made_progress=True,
+                            checker=sole_checker,
                         )
                     else:
                         try:
-                            await submit_direction_check(
-                                True, "Missing exploration_id in batch must fail.", checker=sole_checker
+                            await submit_publication_check(
+                                True,
+                                "Missing exploration_id in batch must fail.",
+                                made_progress=True,
+                                checker=sole_checker,
                             )
                         except ToolError:
                             pass
                         else:
-                            raise AssertionError("Expected batch `submit_direction_check` without ID to fail.")
+                            raise AssertionError(
+                                "Expected batch `submit_publication_check` without ID to fail."
+                            )
                         try:
-                            await submit_direction_check(
+                            await submit_publication_check(
                                 True,
                                 "Unknown ID must fail.",
+                                made_progress=True,
                                 exploration_id="999",
                                 checker=sole_checker,
                             )
@@ -7691,27 +7620,32 @@ async def verify_checker_pool_and_subagents() -> None:
                             pass
                         else:
                             raise AssertionError("Expected unknown `exploration_id` to fail.")
-                        await submit_direction_check(
+                        await submit_publication_check(
                             True,
-                            "Strongest fused design in batch.",
+                            "Verified mature promotion.",
+                            made_progress=True,
                             exploration_id=batch_ids[0],
                             checker=sole_checker,
                         )
                         try:
-                            await submit_direction_check(
+                            await submit_publication_check(
                                 False,
                                 "Duplicate decision for same ID must fail.",
+                                made_progress=False,
                                 exploration_id=batch_ids[0],
                                 checker=sole_checker,
                             )
                         except ToolError:
                             pass
                         else:
-                            raise AssertionError("Expected duplicate `exploration_id` decision to fail.")
+                            raise AssertionError(
+                                "Expected duplicate `exploration_id` decision to fail."
+                            )
                         for extra_id in batch_ids[1:]:
-                            await submit_direction_check(
+                            await submit_publication_check(
                                 False,
-                                f"Duplicates #{batch_ids[0]}; pivot to uncovered scheduling bottleneck.",
+                                f"Unverified C16 regression vs #{batch_ids[0]}; add C16 measurement.",
+                                made_progress=False,
                                 exploration_id=extra_id,
                                 checker=sole_checker,
                             )
@@ -7722,62 +7656,93 @@ async def verify_checker_pool_and_subagents() -> None:
             wf.exploration_pool.update(
                 id2, code_workspace_path=str(wf.workspaces_directory / "2-moe")
             )
+            resets_before = sole_checker.reset_calls
             orig_req_sub = sole_checker.request_submission
             sole_checker.request_submission = scripted_request_submission  # type: ignore[method-assign]
             try:
                 t_solo = time.monotonic()
-                solo_verdict = await wf.checker_pool.review_direction(claude_ex, id2)
+                solo_verdict, solo_stopped = await wf.checker_pool.review_publication(
+                    claude_ex, id2, "Verified MoE overlap.", publish=True
+                )
                 solo_elapsed = time.monotonic() - t_solo
                 if (
-                    solo_verdict != (True, "Strong standalone hypothesis.")
+                    solo_verdict
+                    != PublicationCheck(
+                        approved=True,
+                        made_progress=True,
+                        reason="Verified +22% throughput with clean parity.",
+                    )
+                    or solo_stopped is not False
                     or solo_elapsed >= 4.0
-                    or "concurrent direction proposals side by side" in batch_prompts[-1]
+                    or sole_checker.reset_calls <= resets_before
                 ):
                     raise AssertionError(
-                        f"Expected 0s fast path for lone proposer, got elapsed={solo_elapsed:.3f}s, verdict={solo_verdict}"
+                        f"Expected 0s fast path + conversation reset for lone publication, "
+                        f"got elapsed={solo_elapsed:.3f}s, verdict={solo_verdict}, resets={sole_checker.reset_calls}"
                     )
 
-                wf.checker_pool.direction_coalesce_window_seconds = 0.25
-                wf.exploration_pool.update(id2, status="pending_confirmation")
+                wf.checker_pool.publication_coalesce_window_seconds = 5.0
                 id3 = wf.exploration_pool.add(
                     ExplorationItem(
-                        name="Duplicate MoE Dispatch",
-                        description="Same MoE overlap mechanism",
+                        name="Incomplete MoE Candidate",
+                        description="Missing C16 benchmark",
                         parent_exploration_ids=["0"],
                         code_workspace_path=str(wf.workspaces_directory / "3-dup"),
-                        workgroup_name="workgroup-3",
+                        workgroup_name="explorers",
                         explorer_name=second_claude_ex.agent_name,
-                        status="pending_confirmation",
+                        status="exploring",
                     ),
                     task_revision_number=1,
                 )
                 assert id3 is not None
-                wf.exploration.slot(gpt_ex.workgroup).proposing_direction = True
-                rev_a = asyncio.create_task(wf.checker_pool.review_direction(claude_ex, id2))
-                await asyncio.sleep(0.03)
-                wf.exploration.slot(gpt_ex.workgroup).proposing_direction = False
-                rev_b = asyncio.create_task(wf.checker_pool.review_direction(second_claude_ex, id3))
-                verdict_a, verdict_b = await asyncio.gather(rev_a, rev_b)
+                gpt_slot = wf.exploration.slot(gpt_ex.agent_name)
+                gpt_slot.concluding_item = True
+                rev_a = asyncio.create_task(
+                    wf.checker_pool.review_publication(
+                        claude_ex, id2, "Verified MoE overlap.", publish=True
+                    )
+                )
+                coalesce_deadline = time.monotonic() + 5.0
+                while not (
+                    sole_checker in wf.checker_pool.busy
+                    and any(
+                        entry.spec.exploration_id == id2
+                        for entry in wf.checker_pool.pending_publications
+                    )
+                ):
+                    if time.monotonic() >= coalesce_deadline or rev_a.done():
+                        raise AssertionError(
+                            "Dispatcher did not park `rev_a` inside the publication coalesce window."
+                        )
+                    await asyncio.sleep(0.01)
+                gpt_slot.concluding_item = False
+                rev_b = asyncio.create_task(
+                    wf.checker_pool.review_publication(
+                        second_claude_ex, id3, "Claimed mature without C16.", publish=True
+                    )
+                )
+                (verdict_a, _), (verdict_b, _) = await asyncio.gather(rev_a, rev_b)
                 if (
                     len(batch_prompts) != 2
-                    or "Review 2 concurrent direction proposals side by side" not in batch_prompts[-1]
-                    or verdict_a != (True, "Strongest fused design in batch.")
+                    or f"Candidate `#{id2}`" not in batch_prompts[-1]
+                    or f"Candidate `#{id3}`" not in batch_prompts[-1]
+                    or verdict_a is None
+                    or verdict_a["approved"] is not True
                     or verdict_b is None
-                    or verdict_b[0] is not False
-                    or f"Duplicates #{id2}" not in verdict_b[1]
+                    or verdict_b["approved"] is not False
+                    or f"vs #{id2}" not in verdict_b["reason"]
                 ):
                     raise AssertionError(
-                        f"Unexpected coalesced batch review outcome: prompts={len(batch_prompts)}, a={verdict_a}, b={verdict_b}"
+                        f"Unexpected coalesced publication batch outcome: prompts={len(batch_prompts)}, a={verdict_a}, b={verdict_b}"
                     )
             finally:
-                wf.exploration.slot(gpt_ex.workgroup).proposing_direction = False
-                wf.exploration_pool.update(id2, status="pending_confirmation")
+                wf.exploration.slot(gpt_ex.agent_name).concluding_item = False
                 sole_checker.request_submission = orig_req_sub  # type: ignore[method-assign]
                 await wf.checker_pool.close()
         finally:
             wf.agent_scheduler.create_agent = orig_create  # type: ignore[method-assign]
 
-        # Exercise `query_explorations` and `delegate_subagent` end-to-end over loopback HTTP + stdio MCP.
+        # Exercise `delegate_subagent` end-to-end over loopback HTTP + stdio MCP (confirming `query_explorations` is absent).
         import forersi.agent_runtimes.tool_stdio as tool_stdio_mod
 
         prev_claude_exe = os.environ.get("FORERSI_CLAUDE_EXECUTABLE")
@@ -7803,19 +7768,8 @@ async def verify_checker_pool_and_subagents() -> None:
                 ):
                     await mcp_session.initialize()
                     tool_names = {t.name for t in (await mcp_session.list_tools()).tools}
-                    if "delegate_subagent" not in tool_names or "query_explorations" not in tool_names:
-                        raise AssertionError(f"Missing subagent/query tools on Explorer MCP: {tool_names}")
-
-                    q_res = await mcp_session.call_tool(
-                        "query_explorations",
-                        {"statuses": ["exploring"], "query": "QKV", "limit": 5},
-                    )
-                    q_payload = json.loads(q_res.content[0].text)
-                    if (
-                        q_payload["total"] != 1
-                        or q_payload["items"][0]["exploration_id"] != id1
-                    ):
-                        raise AssertionError(f"Unexpected `query_explorations` payload: {q_payload}")
+                    if "delegate_subagent" not in tool_names or "query_explorations" in tool_names:
+                        raise AssertionError(f"Unexpected tool surface on Explorer MCP: {tool_names}")
 
                     sub_started = time.monotonic()
                     sub_res = await mcp_session.call_tool(
@@ -7841,7 +7795,8 @@ async def verify_checker_pool_and_subagents() -> None:
                     ):
                         raise AssertionError(f"Unexpected `delegate_subagent` output: {sub_payload}")
                     spawned_bg_pid = int(bg_child_pid_file.read_text(encoding="utf-8").strip())
-                    for _ in range(25):
+                    bg_reap_deadline = time.monotonic() + 5.0
+                    while time.monotonic() < bg_reap_deadline:
                         try:
                             bg_proc = psutil.Process(spawned_bg_pid)
                             if (
@@ -7931,7 +7886,7 @@ async def verify_checker_pool_and_subagents() -> None:
                     ):
                         raise AssertionError(f"`delegate_subagent(harness='pi')` failed: {pi_sub_res}")
 
-                    # Verify `delegate_subagent(timeout_seconds=1)` live `active_subagents` state,
+                    # Verify `delegate_subagent(timeout_seconds=3)` live `active_subagents` state,
                     # process-tree timeout cleanup, `[TIMED OUT]` audit log, and partial usage.
                     bg_child_pid_file.unlink(missing_ok=True)
                     timeout_task = asyncio.create_task(
@@ -7942,13 +7897,13 @@ async def verify_checker_pool_and_subagents() -> None:
                                 "harness": "claude",
                                 "model": "claude-sonnet-4-6",
                                 "working_directory": str(root),
-                                "timeout_seconds": 1,
+                                "timeout_seconds": 3,
                             },
                         )
                     )
                     saw_live_subagent = False
                     states_path = wf.runtime_directory / "agent_states.json"
-                    poll_deadline = time.monotonic() + 2.0
+                    poll_deadline = time.monotonic() + 5.0
                     while time.monotonic() < poll_deadline and not timeout_task.done():
                         if states_path.is_file():
                             live_states = json.loads(states_path.read_text(encoding="utf-8"))
@@ -7967,17 +7922,17 @@ async def verify_checker_pool_and_subagents() -> None:
                             ):
                                 saw_live_subagent = True
                                 break
-                        await asyncio.sleep(0.03)
+                        await asyncio.sleep(0.02)
                     to_started = time.monotonic()
                     timeout_res = await timeout_task
                     if (
                         not saw_live_subagent
                         or not timeout_res.is_error
-                        or "timed out after 1s" not in timeout_res.content[0].text
-                        or (time.monotonic() - to_started) > 10.0
+                        or "timed out after 3s" not in timeout_res.content[0].text
+                        or (time.monotonic() - to_started) > 15.0
                     ):
                         raise AssertionError(
-                            f"Expected live `active_subagents=1` and 1s timeout error, got "
+                            f"Expected live `active_subagents=1` and 3s timeout error, got "
                             f"saw={saw_live_subagent}, res={timeout_res}"
                         )
                     post_states = json.loads(states_path.read_text(encoding="utf-8"))
@@ -7993,12 +7948,13 @@ async def verify_checker_pool_and_subagents() -> None:
                     timed_out_logs = [
                         p
                         for p in (wf.runtime_directory / "ephemeral_subagents").glob("*.md")
-                        if "[TIMED OUT after 1s]" in p.read_text(encoding="utf-8")
+                        if "[TIMED OUT after 3s]" in p.read_text(encoding="utf-8")
                     ]
                     if not timed_out_logs or "Partial analysis before hang" not in timed_out_logs[0].read_text(encoding="utf-8"):
-                        raise AssertionError("Expected `[TIMED OUT after 1s]` audit log with partial output.")
+                        raise AssertionError("Expected `[TIMED OUT after 3s]` audit log with partial output.")
                     hung_bg_pid = int(bg_child_pid_file.read_text(encoding="utf-8").strip())
-                    for _ in range(25):
+                    hung_reap_deadline = time.monotonic() + 5.0
+                    while time.monotonic() < hung_reap_deadline:
                         try:
                             hung_proc = psutil.Process(hung_bg_pid)
                             if (
@@ -8051,11 +8007,12 @@ async def verify_checker_pool_and_subagents() -> None:
         if "Frontier Brief" not in brief_md or "Fused QKV Kernel" not in brief_md:
             raise AssertionError(f"Unexpected `frontier_brief.md` content:\n{brief_md}")
 
-        # Verify TUI `AgentTeamGraph` renders `Review pool` (`审核池`), reused Checker item priority, and `<= 122` cols.
+        # Verify TUI `AgentTeamGraph` renders `Review pool` (`审查池`), `Exploration pool` (`探索池`),
+        # batch `check_publication` activity, multiple Explorers in `explorers`, and `<= 122` cols.
         write_private_text(sess / "report.md", "# Report\n")
         wf.exploration_pool.update(id1, checker_name="checker-1")
         wf.exploration_pool.update(id2, checker_name="checker-1")
-        reused_pending_snap = build_agent_team_snapshot(
+        reused_pub_snap = build_agent_team_snapshot(
             {
                 "members": [
                     {
@@ -8063,18 +8020,19 @@ async def verify_checker_pool_and_subagents() -> None:
                         "agent": "checker-1",
                         "role": "Checker",
                         "state": "running",
-                        "step": "check_direction",
+                        "step": "check_publication",
                         "model": "gpt-5.4",
+                        "item_ids": [id1, id2],
                     }
                 ]
             },
             {"checker_pool_agents": ["checker-1"]},
             items=wf.exploration_pool.list(),
         )
-        if reused_pending_snap.members[0].item_id != id2:
+        if reused_pub_snap.members[0].item_ids != (id1, id2):
             raise AssertionError(
-                f"Expected reused `checker-1` running `check_direction` to show pending #{id2}, "
-                f"got {reused_pending_snap.members[0]!r}"
+                f"Expected `checker-1` running `check_publication` to display batch `item_ids={(id1, id2)}`, "
+                f"got {reused_pub_snap.members[0]!r}"
             )
         team_snap = build_agent_team_snapshot(
             {
@@ -8087,16 +8045,24 @@ async def verify_checker_pool_and_subagents() -> None:
                         "model": "gpt-5.4",
                     },
                     {
+                        "workgroup": "watchdogs",
+                        "agent": "watchdog-1",
+                        "role": "Watchdog",
+                        "state": "sleeping",
+                        "model": "gpt-5.4",
+                    },
+                    {
                         "workgroup": "checkers",
                         "agent": "checker-1",
                         "role": "Checker",
                         "state": "running",
-                        "step": "check_exploration",
+                        "step": "check_publication",
                         "model": "gpt-5.4",
                         "effort": "high",
+                        "item_ids": [id1],
                     },
                     {
-                        "workgroup": "workgroup-1",
+                        "workgroup": "explorers",
                         "agent": "explorer-1",
                         "role": "Explorer",
                         "state": "running",
@@ -8109,15 +8075,16 @@ async def verify_checker_pool_and_subagents() -> None:
                 ]
             },
             {
+                "watchdog_pool_agents": {"watchdog-1": 1},
                 "checker_pool_agents": ["checker-1", "checker-2"],
-                "exploration_groups": [
+                "explorer_pool_slots": [
                     {
-                        "workgroup_name": "workgroup-1",
                         "explorer_name": "explorer-1",
                         "stage": "implement",
                         "item_id": id1,
                     }
                 ],
+                "pending_conclusion_items": [id2],
             },
             items=wf.exploration_pool.list(),
             explorer_slots=(1, 4),
@@ -8131,19 +8098,29 @@ async def verify_checker_pool_and_subagents() -> None:
             if (
                 team_graph.canvas_width > 122
                 or "Review pool 1/2" not in en_text
-                or f"Reviewing #{id1} code & spec…" not in en_text
+                or "Exploration pool 1/4" not in en_text
+                or f"To conclude #{id2}" not in en_text
+                or f"Auditing #{id1} publication…" not in en_text
                 or "sub 2/5" not in en_text
-                or "Pending groups (×3)" not in en_text
+                or "Pending explorers (×3)" not in en_text
                 or "checker  —" in en_text
             ):
                 raise AssertionError(
-                    f"Unexpected `Review pool` TUI rendering (w={team_graph.canvas_width}):\n{en_text}"
+                    f"Unexpected `AgentTeamGraph` TUI rendering (w={team_graph.canvas_width}):\n{en_text}"
                 )
             tui_app.apply_language("zh")
             team_graph.show_team(team_snap, live=True)
             zh_text = str(team_graph.canvas_surface.render())
-            if "审核池 1/2" not in zh_text or "子代理 2/5" not in zh_text:
-                raise AssertionError(f"Expected Chinese `审核池 1/2` and `子代理 2/5` in TUI, got:\n{zh_text}")
+            if (
+                "审查池 1/2" not in zh_text
+                or "探索池 1/4" not in zh_text
+                or "巡检池" not in zh_text
+                or "待启动探索者（×3）" not in zh_text
+                or "子代理 2/5" not in zh_text
+            ):
+                raise AssertionError(
+                    f"Expected Chinese `审查池 1/2`, `探索池 1/4`, `巡检池`, and `子代理 2/5` in TUI, got:\n{zh_text}"
+                )
 
         # Verify 20-way concurrent locked Git worktree + dirty-overlay provisioning (including
         # intra-repo symlinks), CoW directory cloning, automatic candidate checkout provisioning,
@@ -8245,20 +8222,21 @@ async def verify_checker_pool_and_subagents() -> None:
             ExplorationItem(
                 name="Fast Probe",
                 description="Single-unit 120s screen",
-                status="approved",
+                status="exploring",
                 parent_exploration_ids=["0"],
                 code_workspace_path=str(probe_ws),
             ),
             task_revision_number=1,
-            record_entry="## Approved Direction\n",
+            record_entry="## Candidate Direction\n",
         )
         assert probe_id is not None
         claude_ex.agent_runtime.agent_config.max_subagents = 5
 
         async def record_fast_probe(item_id: str, feedback: str | None) -> bool:
+            del feedback
             if not (probe_ws / "engine.py").is_file() or not (probe_ws / ".git").is_file():
                 raise AssertionError(
-                    "Expected `implement_and_review_item` to auto-provision candidate worktree before `explore_item`."
+                    "Expected `implement_item` to auto-provision candidate worktree before `explore_item`."
                 )
             write_private_text(probe_ws / "engine.py", "VERSION = 3\n")
             wf.exploration_pool.update(
@@ -8273,101 +8251,57 @@ async def verify_checker_pool_and_subagents() -> None:
         from forersi.rsi_workflows.default.subflows.exploration_subflow import (
             NewExplorationRound,
         )
+        from forersi.workflow_runtimes import ExperimentReport
 
-        probe_slot = wf.exploration.slot(claude_ex.workgroup)
+        probe_slot = wf.exploration.slot(claude_ex.agent_name)
+        probe_slot.explorer = claude_ex
         probe_slot.begin_round(
             NewExplorationRound(suggested_direction="Coordinator requested fast screen")
         )
-        probe_slot.enter_direction_review(probe_id)
         claude_ex.explore_hook = record_fast_probe
         try:
-            step_res = await wf.exploration.implement_and_review_item(claude_ex.workgroup, probe_id)
+            step_res = await wf.exploration.implement_item(probe_slot, probe_id)
         finally:
             claude_ex.explore_hook = None
         fast_item = wf.exploration_pool.get(probe_id)
-        fast_rec = wf.exploration_pool.exploration_record_path(
-            probe_id, name="Fast Probe"
-        ).read_text(encoding="utf-8")
         probe_entry = wf.experiments.entries.get(probe_id)
         probe_hint = probe_entry.hint if probe_entry is not None else None
         if (
-            not isinstance(step_res, asyncio.Future)
+            not isinstance(step_res, NewExplorationRound)
+            or probe_id not in wf.exploration.in_flight_experiments
             or fast_item.checker_name is not None
             or fast_item.status != "queued_for_experiment"
-            or "Exploration preflight — fast-tracked" not in fast_rec
             or probe_hint is None
             or probe_hint.priority != "high"
             or probe_hint.evaluation_mode != "screen"
         ):
             raise AssertionError(
-                f"Expected fast-probe to bypass `CheckerPool` with `priority='high'`, got {fast_item}, hint={probe_hint}"
+                f"Expected `implement_item` to detach async experiment immediately without Checker gate, "
+                f"got res={step_res!r}, item={fast_item}, hint={probe_hint}"
+            )
+        wf.experiments.finish_measurement(
+            probe_id,
+            ExperimentReport(
+                text="Probe 1-GPU screen finished.",
+                summary="1280 tok/s",
+                resources_released=True,
+                experiment_commands=["python engine.py"],
+                estimated_seconds=20,
+            ),
+        )
+        await asyncio.sleep(0.02)
+        if probe_id not in wf.exploration.ready_to_conclude:
+            raise AssertionError(
+                f"Expected settled async experiment #{probe_id} to land in `ready_to_conclude`, "
+                f"got {list(wf.exploration.ready_to_conclude)}"
             )
 
-        # High-cost / high-risk cases MUST NOT bypass `CheckerPool`, while qualitative
-        # `evaluation_mode="screen"` on an unmeasured stage-0 isolated probe MUST bypass.
-        if not wf.exploration.can_bypass_implementation_review(
-            probe_id, evaluation_mode="screen", had_checker_feedback=False
-        ):
-            raise AssertionError("`evaluation_mode='screen'` isolated probe should bypass Checker review.")
-        if wf.exploration.can_bypass_implementation_review(
-            probe_id, evaluation_mode="full", had_checker_feedback=False
-        ):
-            raise AssertionError("`evaluation_mode='full'` benchmark must never bypass Checker review.")
-        if wf.exploration.can_bypass_implementation_review(
-            probe_id, evaluation_mode=None, had_checker_feedback=False
-        ):
-            raise AssertionError("Unclassified (`evaluation_mode=None`) run must not bypass Checker review.")
-        if wf.exploration.can_bypass_implementation_review(
-            "0", evaluation_mode="screen", had_checker_feedback=False
-        ):
-            raise AssertionError("Baseline #0 must never bypass Checker review.")
-        if wf.exploration.can_bypass_implementation_review(
-            probe_id, evaluation_mode="screen", had_checker_feedback=True
-        ):
-            raise AssertionError("Rework after Checker feedback must never bypass Checker review.")
-        wf.exploration_pool.update(probe_id, required_units=2)
-        if wf.exploration.can_bypass_implementation_review(
-            probe_id, evaluation_mode="screen", had_checker_feedback=False
-        ):
-            raise AssertionError("Multi-unit (`required_units=2`) run must never bypass Checker review.")
-        wf.exploration_pool.update(probe_id, required_units=1, estimated_seconds=120)
-        if wf.exploration.can_bypass_implementation_review(
-            probe_id, evaluation_mode="screen", had_checker_feedback=False
-        ):
-            raise AssertionError("Already-measured retry (`estimated_seconds` set) must never bypass Checker review.")
-        wf.exploration_pool.update(probe_id, estimated_seconds=None, prior_stage_durations=[0])
-        if wf.exploration.can_bypass_implementation_review(
-            probe_id, evaluation_mode="screen", had_checker_feedback=False
-        ):
-            raise AssertionError("Stage 2+ (`prior_stage_durations` non-empty) must never bypass Checker review.")
-        wf.exploration_pool.update(
-            probe_id, prior_stage_durations=[], parent_exploration_ids=["0", id1]
-        )
-        if wf.exploration.can_bypass_implementation_review(
-            probe_id, evaluation_mode="screen", had_checker_feedback=False
-        ):
-            raise AssertionError("Multi-parent synthesis must never bypass Checker review.")
-        wf.exploration_pool.update(
-            probe_id, parent_exploration_ids=["0"], code_workspace_path=str(base_ws)
-        )
-        if wf.exploration.can_bypass_implementation_review(
-            probe_id, evaluation_mode="screen", had_checker_feedback=False
-        ):
-            raise AssertionError("Shared baseline `#0` checkout must never bypass Checker review.")
+        # Verify tree-lookahead parent eligibility: branching from an unscreened `exploring` parent
+        # fails, whereas a Stage-1-evaluated (`prior_stage_evaluations` non-empty) parent is allowed!
+        from mcp.server.mcpserver.exceptions import ToolError
 
-        # Exercise `ExplorationSubflow.run()` + `ExperimentSubflow.run()` end-to-end across
-        # `#0` setup, parallel `WorkgroupSlot` coroutines, `advance_experiment` in-node stage
-        # promotion, unified `conclude_item`, and `NoViableDirectionFound` completion.
-        from forersi.rsi_workflows.default.agents.experimenter import ExperimenterAgent
-        from forersi.rsi_workflows.default.agents.experimenter.tools import (
-            submit_experiment_report,
-        )
         from forersi.rsi_workflows.default.agents.explorer.tools import (
-            ConclusionDecision,
-            report_no_viable_direction,
             submit_exploration_item,
-            submit_exploration_update,
-            submit_next_action,
         )
         from forersi.workflow_runtimes.base_agent import (
             ExpectedToolCalls,
@@ -8375,8 +8309,84 @@ async def verify_checker_pool_and_subagents() -> None:
         )
         from forersi.workflow_runtimes.experiment_report import (
             ExperimentMetricResult,
-            ExperimentReportSubmission,
             MetricTarget,
+        )
+
+        rec_lookahead = wf.session_directory / "lookahead-rec.md"
+        write_private_text(rec_lookahead, "## Lookahead Child\nBuild on Stage-1 winner.\n")
+        claude_ex.record_draft_path = rec_lookahead
+        claude_ex.spec_draft_path = None
+        claude_ex.current_exploration_item_id = None
+        claude_ex.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="select_direction", tools=frozenset({"submit_exploration_item"})),
+            attempt_number=1,
+        )
+        try:
+            await submit_exploration_item(
+                name="Unscreened Child",
+                description="Should reject unscreened exploring parent",
+                parent_exploration_ids=[id1],
+                code_workspace_path=None,
+                explorer=claude_ex,
+            )
+        except ToolError:
+            pass
+        else:
+            raise AssertionError("Expected unscreened `exploring` parent to be rejected.")
+        from forersi.workflow_runtimes.experiment_report import StageEvaluationRecord
+
+        wf.exploration_pool.update(
+            id1,
+            code_workspace_path=str(probe_ws),
+            prior_stage_durations=[20],
+            prior_stage_evaluations=[
+                StageEvaluationRecord(
+                    stage=1,
+                    duration_seconds=20,
+                    measurements=[
+                        ExperimentMetricResult(
+                            condition="c16",
+                            metric="tok_s",
+                            unit="tok/s",
+                            direction="higher",
+                            status="reference",
+                            value=1290.0,
+                            evidence="probe.json",
+                        )
+                    ],
+                )
+            ],
+        )
+        claude_ex.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="select_direction", tools=frozenset({"submit_exploration_item"})),
+            attempt_number=1,
+        )
+        lookahead_sub = await submit_exploration_item(
+            name="Lookahead Child",
+            description="Valid lookahead branch off Stage-1 screened parent",
+            parent_exploration_ids=[id1],
+            code_workspace_path=None,
+            explorer=claude_ex,
+        )
+        if wf.exploration_pool.get(lookahead_sub["exploration_id"]).parent_exploration_ids != [id1]:
+            raise AssertionError("Expected Stage-1-screened in-flight parent to pass lookahead check.")
+
+        # Exercise `ExplorationSubflow.run()` + `ExperimentSubflow.run()` end-to-end across
+        # `#0` setup, async decoupled `explorers` + `experimenters` + `checkers` pools,
+        # `advance_experiment` in-node stage promotion, batch `review_publications`, and completion.
+        from forersi.rsi_workflows.default.agents.checker.tools import PublicationCheck
+        from forersi.rsi_workflows.default.agents.experimenter import ExperimenterAgent
+        from forersi.rsi_workflows.default.agents.experimenter.tools import (
+            submit_experiment_report,
+        )
+        from forersi.rsi_workflows.default.agents.explorer.tools import (
+            ConclusionDecision,
+            report_no_viable_direction,
+            submit_exploration_update,
+            submit_next_action,
+        )
+        from forersi.workflow_runtimes.experiment_report import (
+            ExperimentReportSubmission,
         )
 
         sub_sess = sess.parent / "slot-subflow-session"
@@ -8386,7 +8396,7 @@ async def verify_checker_pool_and_subagents() -> None:
         sub_wf.experiments = ExperimentSubflow(sub_wf, "w1")
         slot_roles = {
             "Explorer": [
-                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=2)
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=4)
             ],
             "Checker": [
                 AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1)
@@ -8397,7 +8407,7 @@ async def verify_checker_pool_and_subagents() -> None:
         }
         sub_rev = sub_wf.task.publish_task(
             TaskSubmission(
-                goal="Verify WorkgroupSlot and ExperimentEntry lifecycle",
+                goal="Verify decoupled ExplorerSlot, CheckerPool, and ExperimentSubflow lifecycle",
                 constraints=TaskConstraints(
                     common_constraints={},
                     resources=Resource(
@@ -8421,24 +8431,38 @@ async def verify_checker_pool_and_subagents() -> None:
         sub_wf.experiments.request_team_update(None, sub_rev)
 
         proposed_candidate = False
-        reviewed_impl_ids: list[str] = []
-        propose_calls_by_group: dict[str, int] = {}
+        candidate_proposed = asyncio.Event()
+        explorer_parked_once = asyncio.Event()
+        reviewed_pub_ids: list[str] = []
+        propose_calls_by_agent: dict[str, int] = {}
+        explorer_reset_calls = 0
+        max_pre_baseline_explorers = 0
 
-        def bind_noop_runtime(agent_obj: Any) -> None:
+        def bind_noop_runtime(agent_obj: Any, *, count_explorer_resets: bool = False) -> None:
             async def noop_async(*s_args: Any, **s_kwargs: Any) -> None:
                 return None
 
+            async def track_reset() -> None:
+                nonlocal explorer_reset_calls
+                explorer_reset_calls += 1
+
             agent_obj.agent_runtime.start = noop_async
             agent_obj.agent_runtime.close = noop_async
-            agent_obj.agent_runtime.reset_conversation = noop_async
+            agent_obj.agent_runtime.reset_conversation = (
+                track_reset if count_explorer_resets else noop_async
+            )
 
         class SlotExplorer(ExplorerAgent):
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 super().__init__(*args, **kwargs)
-                bind_noop_runtime(self)
+                bind_noop_runtime(self, count_explorer_resets=True)
 
             async def study_framework(self, task_file: Path) -> None:
                 del task_file
+                if "0" not in self.workflow.exploration.in_flight_experiments:
+                    raise AssertionError(
+                        "Expected cold-start `#0` baseline to be queued onto `ExperimentSubflow` before `study_framework` runs."
+                    )
                 write_private_text(self.workflow.target_profile_path, "# Target Profile\n")
 
             async def prepare_baseline(
@@ -8482,9 +8506,15 @@ async def verify_checker_pool_and_subagents() -> None:
                 self, feedback: str | None, required_parent_exploration_id: str | None
             ) -> str | None:
                 del feedback
-                nonlocal proposed_candidate
-                wg_name = self.workgroup.workgroup_name
-                propose_calls_by_group[wg_name] = propose_calls_by_group.get(wg_name, 0) + 1
+                nonlocal max_pre_baseline_explorers, proposed_candidate
+                if not self.workflow.exploration.baseline_settled:
+                    live_slots = sum(
+                        1 for s in self.workflow.exploration.slots.values() if not s.dormant
+                    )
+                    max_pre_baseline_explorers = max(max_pre_baseline_explorers, live_slots)
+                propose_calls_by_agent[self.agent_name] = (
+                    propose_calls_by_agent.get(self.agent_name, 0) + 1
+                )
                 self.current_exploration_item_id = None
                 self.required_parent_exploration_id = required_parent_exploration_id
                 self.reported_no_viable_direction = False
@@ -8522,6 +8552,7 @@ async def verify_checker_pool_and_subagents() -> None:
                         )
                     finally:
                         self.step_tool_calls = None
+                    candidate_proposed.set()
                     return self.current_exploration_item_id
 
                 self.step_tool_calls = StepToolCalls(
@@ -8535,6 +8566,7 @@ async def verify_checker_pool_and_subagents() -> None:
                     await report_no_viable_direction("No further viable work.", explorer=self)
                 finally:
                     self.step_tool_calls = None
+                explorer_parked_once.set()
                 return None
 
             async def explore_item(
@@ -8625,39 +8657,24 @@ async def verify_checker_pool_and_subagents() -> None:
                 super().__init__(*args, **kwargs)
                 bind_noop_runtime(self)
 
-            async def review_directions(
+            async def review_publications(
                 self,
-                exploration_item_ids: tuple[str, ...],
+                candidates: Any,
                 *,
                 on_decided: Any = None,
-            ) -> dict[str, tuple[bool, str]]:
-                verdicts: dict[str, tuple[bool, str]] = {}
-                for eid in exploration_item_ids:
-                    verdicts[eid] = (True, "Approved direction.")
+            ) -> dict[str, PublicationCheck]:
+                decisions: dict[str, PublicationCheck] = {}
+                for spec in candidates:
+                    reviewed_pub_ids.append(spec.exploration_id)
+                    verdict = PublicationCheck(
+                        approved=True,
+                        made_progress=True,
+                        reason=f"Verified publication for #{spec.exploration_id}.",
+                    )
+                    decisions[spec.exploration_id] = verdict
                     if on_decided is not None:
-                        on_decided(eid, verdicts[eid])
-                return verdicts
-
-            async def review_exploration(
-                self, exploration_item_id: str
-            ) -> dict[str, Any] | None:
-                reviewed_impl_ids.append(exploration_item_id)
-                return {
-                    "result": "approve",
-                    "reason": "Implementation verified.",
-                    "priority": None,
-                    "evaluation_mode": None,
-                }
-
-            async def review_progress(
-                self, exploration_item_id: str, reason: str, *, publish: bool
-            ) -> dict[str, Any] | None:
-                del exploration_item_id, reason, publish
-                return {
-                    "approved": True,
-                    "made_progress": True,
-                    "reason": "Verified progress.",
-                }
+                        on_decided(spec.exploration_id, verdict)
+                return decisions
 
         class SlotExperimenter(ExperimenterAgent):
             def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -8668,19 +8685,59 @@ async def verify_checker_pool_and_subagents() -> None:
                 del task_file
                 write_private_text(self.workflow.runbook_path, "# Experiment Runbook\n")
 
-            async def run_experiments(self, assignments: Any) -> str | None:
-                for eid, _ in assignments:
+            async def run_experiments(
+                self,
+                assignments: Any = (),
+                *,
+                menu_item_ids: Any = (),
+                **kwargs: Any,
+            ) -> str | None:
+                from forersi.rsi_workflows.default.agents.experimenter.tools import (
+                    claim_experiment,
+                )
+                from forersi.rsi_workflows.default.subflows.experiment_leases import (
+                    free_units as pool_free_units,
+                )
+
+                del kwargs
+                target_ids = [eid for eid, _ in assignments]
+                if not target_ids and menu_item_ids:
+                    for mid in menu_item_ids:
+                        free_now = list(pool_free_units(self.workflow.experiments))
+                        if not free_now:
+                            break
+                        await claim_experiment(
+                            exploration_id=str(mid),
+                            resource_ids=free_now[:1],
+                            reason="Claimed from candidate menu",
+                            experimenter=self,
+                        )
+                        target_ids.append(str(mid))
+                for eid in target_ids:
                     item = self.workflow.exploration_pool.get(eid)
                     if eid == "0":
-                        await asyncio.sleep(0.04)
+                        await asyncio.wait_for(candidate_proposed.wait(), timeout=5.0)
                         status_val: Any = "valid"
                         measured_val = 1000.0
                     elif not item.prior_stage_durations:
+                        await asyncio.wait_for(explorer_parked_once.wait(), timeout=5.0)
                         status_val = "reference"
                         measured_val = 1280.0
                     else:
                         status_val = "valid"
                         measured_val = 1300.0
+                        from forersi.rsi_workflows.default.agents.experimenter.tools import (
+                            track_experiment,
+                        )
+
+                        await track_experiment(
+                            exploration_id=eid,
+                            state="running",
+                            note="host=zxcpu1 CUDA_VISIBLE_DEVICES=2 port=30102",
+                            experiment_commands=["python engine.py"],
+                            estimated_seconds=10,
+                            experimenter=self,
+                        )
                     rep_md = self.workflow.exploration_pool.item_file(
                         eid, "experiment_report.md", name=item.name
                     )
@@ -8734,7 +8791,7 @@ async def verify_checker_pool_and_subagents() -> None:
         sub_wf.agent_scheduler.create_agent = create_slot_agent  # type: ignore[method-assign]
         exp_runner = asyncio.create_task(sub_wf.experiments.run())
         try:
-            await asyncio.wait_for(sub_wf.exploration.run(), timeout=10.0)
+            await asyncio.wait_for(sub_wf.exploration.run(), timeout=20.0)
         finally:
             sub_wf.shutting_down = True
             exp_runner.cancel()
@@ -8742,6 +8799,7 @@ async def verify_checker_pool_and_subagents() -> None:
 
         settled_0 = sub_wf.exploration_pool.get("0")
         settled_1 = sub_wf.exploration_pool.get("1")
+        warm_notes = [st.note for st in sub_wf.experiments.unit_warm_states.values()]
         if (
             settled_0.status != "mature"
             or settled_1.status != "mature"
@@ -8749,14 +8807,203 @@ async def verify_checker_pool_and_subagents() -> None:
             or len(settled_1.prior_stage_durations) != 1
             or not sub_wf.exploration.baseline_settled
             or bool(sub_wf.experiments.entries)
-            or reviewed_impl_ids != ["0", "1"]
-            or propose_calls_by_group.get("workgroup-1", 0) < 2
+            or sorted(reviewed_pub_ids) != ["0", "1"]
+            or max_pre_baseline_explorers > ExplorationSubflow.COLD_START_SCOUT_EXPLORERS
+            or len(propose_calls_by_agent) != 4
+            or explorer_reset_calls < 4
+            or "host=zxcpu1 CUDA_VISIBLE_DEVICES=2 port=30102" not in warm_notes
+            or not settled_1.code_workspace_path
+            or not Path(settled_1.code_workspace_path).is_dir()
         ):
             raise AssertionError(
                 f"Unexpected `ExplorationSubflow.run()` + `ExperimentSubflow.run()` end state: "
                 f"#0={settled_0.status}, #1={settled_1.status} (stages={settled_1.prior_stage_durations}, "
-                f"adopted={settled_1.adopted_conditions}), reviewed_impl={reviewed_impl_ids}, "
-                f"proposes={propose_calls_by_group}, entries={list(sub_wf.experiments.entries)}"
+                f"adopted={settled_1.adopted_conditions}), reviewed_pub={reviewed_pub_ids}, "
+                f"max_pre_baseline={max_pre_baseline_explorers}, proposes={propose_calls_by_agent}, "
+                f"resets={explorer_reset_calls}, warm_notes={warm_notes}, "
+                f"entries={list(sub_wf.experiments.entries)}"
+            )
+
+        # Verify async conclusion context (`record_excerpt` + `workspace_diff_excerpt`), author-affinity
+        # `pop_ready_conclusion`, trajectory digest `metric_progress`, and Watchdog startup/stagnation wakes.
+        from forersi.rsi_workflows.default.workspaces import (
+            read_bounded_markdown,
+            summarize_workspace_diff,
+        )
+        from forersi.workflow_runtimes.trajectory_digest import build_trajectory_digest
+
+        item1_rec_path = sub_wf.exploration_pool.exploration_record_path("1", name=settled_1.name)
+        conc_rendered = sub_wf.render_role_prompt(
+            "explorer/conclude_exploration.j2",
+            {
+                "task_file": sub_wf.task.current_revision_file,
+                "feedback": None,
+                "exploration_item": settled_1,
+                "exploration_record_path": item1_rec_path,
+                "record_excerpt": read_bounded_markdown(item1_rec_path, max_chars=6_000),
+                "workspace_diff_excerpt": summarize_workspace_diff(
+                    settled_1.code_workspace_path, max_chars=4_000
+                ),
+                "experiment_report_excerpt": "Measured 1300.0 tok/s.",
+                "comparison_catalog": sub_wf.exploration_pool.comparison_catalog(),
+                "record_draft_path": sub_sess / "conc-draft.md",
+                "tool": "submit_next_action",
+            },
+        )
+        if "Two-stage fused kernel." not in conc_rendered or "engine.py" not in conc_rendered:
+            raise AssertionError(
+                f"Expected inline `record.md` and workspace diff in `conclude_exploration.j2`:\n{conc_rendered}"
+            )
+        sub_digest = build_trajectory_digest(sub_sess)
+        digest_progress = sub_digest["explorations"]["metric_progress"]  # type: ignore[index]
+        if not digest_progress or digest_progress[0]["best_source"] != "#1":
+            raise AssertionError(f"Expected `metric_progress` in trajectory digest, got {digest_progress}")
+
+        sub_wf.consume_watchdog_wake_reasons()
+        sub_wf.exploration.record_settlement_telemetry()
+        early_reasons = sub_wf.consume_watchdog_wake_reasons()
+        if not any("Early first-wave check" in r for r in early_reasons):
+            raise AssertionError(f"Expected early first-wave Watchdog wake after 2nd settled node, got {early_reasons}")
+        scheduled = sub_wf.configure_watchdog_wakeup(
+            next_review_after_seconds=180,
+            wake_after_settled_nodes=2,
+        )
+        if scheduled != {"next_review_after_seconds": 180, "wake_after_settled_nodes": 2} or (
+            sub_wf.watchdog_next_interval_seconds != 180.0
+        ):
+            raise AssertionError(f"Expected Watchdog self-scheduled wakeup, got {scheduled}")
+        sub_wf.exploration.record_settlement_telemetry()
+        if sub_wf.consume_watchdog_wake_reasons():
+            raise AssertionError("Watchdog should not wake before `wake_after_settled_nodes` is reached.")
+        sub_wf.exploration.record_settlement_telemetry()
+        scheduled_reasons = sub_wf.consume_watchdog_wake_reasons()
+        if not any("Watchdog-scheduled condition reached (2 newly settled" in r for r in scheduled_reasons):
+            raise AssertionError(
+                f"Expected Watchdog wake after self-scheduled 2 settled nodes, got {scheduled_reasons}"
+            )
+        if sub_wf.watchdog_wake_settled_target is not None:
+            raise AssertionError("Expected `watchdog_wake_settled_target` to clear after firing.")
+
+        # Verify:
+        # (a) Multi-unit coalescing hold does NOT freeze free GPUs away from 1-unit candidates,
+        # (b) External shared-cluster contention (`free >= eff_req` while peer runs) schedules a
+        #     60s retry backoff instead of deadlocking at `retry_not_before == 0.0`, and
+        # (c) Parallel Watchdog shards rebalancing quotas do not drop sibling shard interventions.
+        from forersi.rsi_workflows.default.agents.watchdog.agent import WatchdogAgent
+        from forersi.rsi_workflows.default.agents.watchdog.tools import (
+            submit_watchdog_report,
+        )
+        from forersi.rsi_workflows.default.subflows.experiment_tracking import (
+            RunningExperiment,
+        )
+
+        sub_wf.shutting_down = False
+        sub_wf.experiments.resource_units = {"gpu0": "A100", "gpu1": "A100"}
+        exp_member = sub_wf.experiments.members[0]
+        id_active = sub_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Active Peer Run",
+                description="Running on gpu0",
+                status="exploring",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(settled_1.code_workspace_path),
+                experiment_spec="Run peer.",
+                required_units=1,
+            ),
+            task_revision_number=1,
+        )
+        id_multi = sub_wf.exploration_pool.add(
+            ExplorationItem(
+                name="MultiUnit Coalesce",
+                description="Needs 2 GPUs",
+                status="exploring",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(settled_1.code_workspace_path),
+                experiment_spec="Run 2-GPU benchmark.",
+                required_units=2,
+            ),
+            task_revision_number=1,
+        )
+        id_fast = sub_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Fast Single Screen",
+                description="Needs 1 GPU",
+                status="exploring",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(settled_1.code_workspace_path),
+                experiment_spec="Run 60s 1-GPU screen.",
+                required_units=1,
+            ),
+            task_revision_number=1,
+        )
+        assert id_active and id_multi and id_fast
+        sub_wf.experiments.queue_exploration_item_for_experiment(id_active)
+        sub_wf.experiments.queue_exploration_item_for_experiment(id_multi)
+        sub_wf.experiments.queue_exploration_item_for_experiment(id_fast, evaluation_mode="screen")
+        sub_wf.experiments.entries[id_active].start_running(
+            exp_member,
+            ("gpu0",),
+            RunningExperiment(started_at=time.monotonic(), next_check_at=time.monotonic() + 300.0, note="peer"),
+        )
+        # `id_multi` needs 2 units while only `gpu1` is free -> internal coalescing (`retry_not_before == 0.0`),
+        # yet `id_fast` (1 unit) MUST remain actionable on `gpu1`!
+        sub_wf.experiments.defer_member_experiment(
+            exp_member, sub_wf.experiments.entries[id_multi], "Waiting for 2 GPUs", required_units=2
+        )
+        usable_free, has_coal = sub_wf.experiments.usable_menu_free_units()
+        act_ids = sub_wf.experiments.actionable_menu_ids(
+            exp_member, (id_multi, id_fast), usable_free=usable_free, has_coalescing_hold=has_coal
+        )
+        if usable_free != ("gpu1",) or not has_coal or act_ids != (id_fast,):
+            raise AssertionError(
+                f"Expected 1-unit screen #{id_fast} to remain actionable on free `gpu1` during 2-unit coalescing, got free={usable_free}, coal={has_coal}, act={act_ids}"
+            )
+        # Deferring 1-unit `id_fast` while `gpu1` IS internally free (external cluster contention)
+        # must set a positive `retry_not_before` timer even while `id_active` runs on `gpu0`!
+        sub_wf.experiments.defer_member_experiment(
+            exp_member, sub_wf.experiments.entries[id_fast], "External host RAM busy", required_units=1
+        )
+        if sub_wf.experiments.entries[id_fast].retry_not_before <= time.monotonic():
+            raise AssertionError(
+                "Expected external-cluster contention deferral to schedule `retry_not_before > now` instead of deadlocking."
+            )
+        sub_wf.experiments.entries[id_fast].retry_not_before = 0.0
+
+        # Parallel Watchdog shards: Shard 2 publishes a quota rebalance (`revision_2`), then Shard 1
+        # (still bound to `review_revision = sub_rev`) submits `cancel_queued_experiments` + `requested_directions`.
+        wd_wg = sub_wf.workgroups.ensure("watchdogs")
+        wd1 = WatchdogAgent("watchdog-1", wd_wg, AgentConfig(harness="codex", model="gpt-5.4"), workflow=sub_wf)
+        bind_noop_runtime(wd1)
+        wd1.review_number = 1
+        wd1.review_path = wd1.reports.start_review("watchdog-1", 1)
+        wd1.review_revision = sub_rev
+        await sub_wf.apply_watchdog_rebalance(
+            reviewed_revision=sub_rev,
+            role_quotas={"Explorer": 3},
+        )
+        if sub_wf.task.current_task is sub_rev:
+            raise AssertionError("Expected Shard 2 quota rebalance to advance `TaskRevision`.")
+        write_private_text(wd1.review_path, "# Watchdog Shard 1\n")
+        wd1.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="review_workflow", tools=frozenset({"submit_watchdog_report"})),
+            attempt_number=1,
+        )
+        try:
+            wd_res = await submit_watchdog_report(
+                report_path=str(wd1.review_path),
+                cancel_queued_experiments={id_multi: "Superseded 2-GPU run"},
+                requested_directions=["Synthesize #1 + fast screen"],
+                watchdog=wd1,
+            )
+        finally:
+            wd1.step_tool_calls = None
+        if (
+            wd_res.get("cancelled_queued_experiments") != [id_multi]
+            or wd_res.get("queued_directions") != ["Synthesize #1 + fast screen"]
+            or id_multi in sub_wf.experiments.entries
+        ):
+            raise AssertionError(
+                f"Expected parallel Watchdog Shard 1 interventions to survive Shard 2 quota rebalance, got {wd_res}"
             )
 
 
@@ -8880,7 +9127,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "from #1, #2" not in canvas_text
             or "c16 out_tput 1250 tok/s (+25%)" not in canvas_text
             or "c32 p99_lat 120 ms (↓40%)" not in canvas_text
-            or "c32 p99_lat 150 ms (ref)" not in canvas_text
+            or "c32 p99_lat 150 ms" not in canvas_text
+            or "(ref)" in canvas_text
             or "← #" in canvas_text
             or "┼►" not in canvas_text and "├►" not in canvas_text
             or "Watchdog #1" not in canvas_text
@@ -8900,18 +9148,31 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         zoom_reset = app.query_one("#graph-zoom-reset", Button)
         await pilot.click(zoom_out)
         await pilot.pause()
-        if str(zoom_reset.label) != "75%" or "(+25%)" not in str(graph.canvas_surface.render()):
-            raise AssertionError("Expected 75% zoom to preserve fitted headline metric percentages.")
+        canvas_75 = str(graph.canvas_surface.render())
+        if (
+            str(zoom_reset.label) != "75%"
+            or "(+25%)" not in canvas_75
+            or "#1 #2" not in canvas_75
+            or "from #0" in canvas_75
+        ):
+            raise AssertionError(
+                f"Expected 75% zoom to preserve metric percentages and clean multi-parent `#1 #2`, got:\n{canvas_75}"
+            )
         await pilot.press("minus")
         await pilot.pause()
+        canvas_50 = str(graph.canvas_surface.render())
         if (
             str(zoom_reset.label) != "50%"
             or not zoom_out.disabled
             or graph.canvas_width >= original_width
             or graph.canvas_height >= original_height
-            or "►" not in str(graph.canvas_surface.render())
+            or "►" not in canvas_50
+            or "+25%" not in canvas_50
+            or "Fused QKV Rope" not in canvas_50
         ):
-            raise AssertionError("Expected a compact lineage graph with links at the lower zoom limit.")
+            raise AssertionError(
+                f"Expected 50% mini-cards to preserve full titles, deltas, and links:\n{canvas_50}"
+            )
 
         from forersi.agent_runtimes.codex.app_server import CodexAppServer
 
@@ -8947,6 +9208,20 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or app.selected != selected
         ):
             raise AssertionError("Expected zoom-in to retain the selected node and enlarge the graph.")
+        if graph.max_scroll_x > 0:
+            start_sx = graph.scroll_x
+            if not graph.pan_horizontal_by(12) or round(graph.scroll_x) <= round(start_sx):
+                raise AssertionError("Expected horizontal canvas pan on wide lineage graph.")
+            gx, gy = graph.region.x + 6, graph.region.y + 3
+            prev_sx = graph.scroll_x
+            await pilot.mouse_down(offset=(gx + 10, gy))
+            await pilot.hover(offset=(gx + 2, gy))
+            await pilot.mouse_up(offset=(gx + 2, gy))
+            await pilot.pause()
+            if round(graph.scroll_x) <= round(prev_sx) or app.selected != selected:
+                raise AssertionError(
+                    "Expected click-and-drag on ExplorationGraph to pan horizontally without changing selection."
+                )
 
         await pilot.press("0")
         await pilot.pause()
@@ -8978,6 +9253,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "1250 (+25%)" not in overview_text
             or "120 (+40%)" not in overview_text
             or "#3" not in overview_text
+            or "← #1 #2" not in overview_text
+            or "#1+#2" in overview_text
             or "Explorations" not in overview_text
             or "Show " in overview_text and "branches" in overview_text
             or "Knowledge base" in overview_text
@@ -9030,7 +9307,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or ("$0.69" not in cost_text and "$0.70" not in cost_text)
             or "gpt-5.4" not in cost_text
             or "gemini-4-neon" not in cost_text
-            or "workgroup-2/explorer-2" not in cost_text
+            or "explorers/explorer-2" not in cost_text
         ):
             raise AssertionError(f"Expected `Cost & usage` KPI, budgets, share bars, and members in TUI, got:\n{cost_text}")
         from forersi.workflow_runtimes.task import TaskStop
@@ -9048,9 +9325,14 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         node_header_console.print(render_proposal_view(app.details, node_1))
         node_header_text = node_header_console.export_text()
         if (
-            "Cost $0.69" not in node_header_text and "Cost $0.70" not in node_header_text
-        ) or "257K tok" not in node_header_text:
-            raise AssertionError(f"Expected per-node cost chip in node header, got:\n{node_header_text}")
+            ("Cost $0.69" not in node_header_text and "Cost $0.70" not in node_header_text)
+            or "257K tok" not in node_header_text
+            or "gpt-5.4" not in node_header_text
+            or "Detailed logic" not in node_header_text
+        ):
+            raise AssertionError(
+                f"Expected per-node model, cost chip, and inline Detailed logic in Proposal view, got:\n{node_header_text}"
+            )
 
         app.apply_language("zh")
         zh_cost_console = Console(file=io.StringIO(), width=120, record=True)
@@ -9130,7 +9412,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or graphs_h_team != graphs_h_before
             or app.team_graph.canvas_width > 122
             or "Control & oversight" not in team_canvas_text
-            or "Exploration groups" not in team_canvas_text
+            or "Exploration pool" not in team_canvas_text
             or "Experiment pool" not in team_canvas_text
             or "coordinator" not in team_canvas_text
             or "explorer-1" not in team_canvas_text
@@ -9166,7 +9448,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             app.team_snapshot = AgentTeamSnapshot(
                 members=(
                     AgentMemberSnapshot(
-                        "workgroup-1",
+                        "explorers",
                         "explorer-1",
                         "Explorer",
                         "running",
@@ -9174,7 +9456,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         item_ids=("1",),
                     ),
                     AgentMemberSnapshot(
-                        "workgroup-2", "explorer-2", "Explorer", "running", step="select_direction"
+                        "explorers", "explorer-2", "Explorer", "running", step="select_direction"
                     ),
                 )
             )
@@ -9184,13 +9466,13 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             if (
                 "Implementing #1…" not in live_team_text
                 or "Selecting direction…" not in live_team_text
-                or prenode != [("workgroup-2 (explorer-2)", "Selecting direction…")]
+                or prenode != [("explorers (explorer-2)", "Selecting direction…")]
             ):
                 raise AssertionError(f"Unexpected live step labels: team={live_team_text!r}, prenode={prenode!r}")
         finally:
             app.task_stop, app.workflow_state, app.team_snapshot = saved_stop, saved_state, saved_snap
             app.team_graph.show_team(app.team_snapshot, live=False)
-        await pilot.click("#lineage-graph-tab")
+        await pilot.click("#exploration-graph-tab")
         await pilot.pause()
         if app.query_one("#graphs").region.height != graphs_h_before:
             raise AssertionError("Expected `#panel-divider` height to stay constant across `#graph-tabs` switches.")
@@ -9210,7 +9492,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             not app.details.spec_expanded
             or not app.details.commands_expanded
             or "#1  Fused QKV Rope" not in body_text
-            or "Team workgroup-1 (explorer-1 / checker-1)" not in body_text
+            or "Explorer explorer-1 (claude-opus-5-5)" not in body_text
+            or "Checker checker-1 (gemini-4-neon)" not in body_text
             or "Experimenter experimenter-1" not in body_text
             or "Parents #0" not in body_text
             or "vs #0" not in body_text

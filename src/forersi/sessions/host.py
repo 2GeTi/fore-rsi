@@ -187,17 +187,26 @@ async def resume_existing_workflow(
         runtime_class = get_agent_runtime_class(merged_workflow.harness_or_default)
 
         setup_logging(replace(config.logging, file=None))
+        server_ready = False
         if standby:
-            if not workflow_supports_standby(workflow_spec) or not await runtime_class.can_open_standby(
-                model=merged_workflow.entry_model
-            ):
+            if not workflow_supports_standby(workflow_spec):
+                can_standby = False
+            else:
+                await reset_stopped_terminal_session(name)
+                can_standby, _ = await asyncio.gather(
+                    runtime_class.can_open_standby(model=merged_workflow.entry_model),
+                    start_terminal_server_shielded(terminal),
+                )
+                server_ready = True
+            if not can_standby:
                 from forersi.agent_runtimes.saved_transcript import (
                     discover_saved_members,
                     mount_saved_member_panes,
                 )
 
-                await reset_stopped_terminal_session(name)
-                await terminal.start_server(saved=True)
+                if not server_ready:
+                    await reset_stopped_terminal_session(name)
+                    await terminal.start_server(saved=True)
                 bind_session_storage(name, config.output_dir)
                 workspace_id = await terminal.prepare()
                 paused = (
@@ -217,7 +226,8 @@ async def resume_existing_workflow(
             from forersi.workflow_runtimes.task import Task
 
             default_harness = canonical_harness_name(merged_workflow.harness_or_default)
-            targets: list[tuple[str, str | None]] = [(default_harness, merged_workflow.entry_model)]
+            first_model = merged_workflow.entry_model if default_harness == "pi" else None
+            targets: list[tuple[str, str | None]] = [(default_harness, first_model)]
             if (saved_revision := Task(session_dir, auto_start_clock=False).current_task) is not None:
                 for role_name, allocations in saved_revision.task_submission.agent_team.roles.items():
                     if role_name == "Coordinator":
@@ -229,18 +239,40 @@ async def resume_existing_workflow(
                                 if allocation.harness is not None
                                 else default_harness
                             )
-                            pair = (role_harness, allocation.model)
+                            model_check = allocation.model if role_harness == "pi" else None
+                            pair = (role_harness, model_check)
                             if pair not in targets:
                                 targets.append(pair)
             env_before = dict(os.environ)
-            for target_harness, target_model in targets:
-                target_runtime = get_agent_runtime_class(target_harness)
-                executable = await target_runtime.ensure_installed()
-                await target_runtime.ensure_authenticated(executable, model=target_model)
+            resolved_targets = [
+                (
+                    target_runtime := get_agent_runtime_class(target_harness),
+                    await target_runtime.ensure_installed(),
+                    target_model,
+                )
+                for target_harness, target_model in targets
+            ]
+            standby_live = bool(session.get("standby_live"))
+            if not standby_live:
+                await reset_stopped_terminal_session(name)
+                *auth_ok, _ = await asyncio.gather(
+                    *(rt.can_open_standby(model=tm) for rt, _, tm in resolved_targets),
+                    start_terminal_server_shielded(terminal),
+                )
+                server_ready = True
+            else:
+                auth_ok = list(
+                    await asyncio.gather(
+                        *(rt.can_open_standby(model=tm) for rt, _, tm in resolved_targets)
+                    )
+                )
+            for (target_runtime, executable, target_model), ok in zip(resolved_targets, auth_ok):
+                if not ok:
+                    await target_runtime.ensure_authenticated(executable, model=target_model)
             env_changed = dict(os.environ) != env_before
 
             # Wake an already-open standby host once foreground CLI/auth checks pass, or restart on overrides/new env.
-            if session.get("standby_live"):
+            if standby_live:
                 if not has_cli_overrides and not env_changed:
                     setup_logging(config.logging)
                     if await request_standby_resume(session_dir):
@@ -252,10 +284,12 @@ async def resume_existing_workflow(
                     existing_terminal = await find_terminal_session(name)
                     await stop_workflow_and_terminal(name, config.output_dir, existing_terminal)
 
-        await reset_stopped_terminal_session(name)
+        if not server_ready:
+            await reset_stopped_terminal_session(name)
         started = False
         try:
-            await start_terminal_server_shielded(terminal)
+            if not server_ready:
+                await start_terminal_server_shielded(terminal)
             bind_session_storage(name, config.output_dir)
             workspace_id = await terminal.prepare()
             await start_interactive_host(

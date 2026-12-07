@@ -241,6 +241,39 @@ pub(crate) fn poll_local_stream_read_count(
     }
 }
 
+pub(crate) fn wait_local_stream_readable(
+    stream: &LocalStream,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsFd, AsRawFd};
+
+        let LocalStream::UdSocket(socket) = stream;
+        let timeout_ms = timeout.as_millis().clamp(1, 100) as libc::c_int;
+        let mut poll_fd = libc::pollfd {
+            fd: socket.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = stream;
+        std::thread::sleep(timeout.min(std::time::Duration::from_millis(2)));
+        Ok(())
+    }
+}
+
 #[cfg(unix)]
 fn probe_stream_closed(stream: &mut LocalStream) -> io::Result<bool> {
     stream.set_nonblocking(true)?;

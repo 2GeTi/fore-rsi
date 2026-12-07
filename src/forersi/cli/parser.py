@@ -7,10 +7,14 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import version
-from typing import Annotated
+from pathlib import Path
+from typing import Annotated, Literal, cast
 
 from forersi.cli.validation import validate_config
 from forersi.config import Config
+
+SessionActionLiteral = Literal["run", "resume", "list", "stop", "delete"]
+SESSION_ACTIONS: frozenset[str] = frozenset({"run", "resume", "list", "stop", "delete"})
 
 
 def parse_args(args: Sequence[str] | None = None) -> Config:
@@ -26,6 +30,9 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
     if arguments == ["--version"]:
         print(f"forersi {version('forersi')}")
         raise SystemExit(0)
+    if (fast_options := try_fast_parse_args(arguments)) is not None:
+        validate_config(fast_options, arguments)
+        return fast_options
 
     import tyro
 
@@ -55,6 +62,49 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
 
     validate_config(command_line.options, arguments)
     return command_line.options
+
+
+def try_fast_parse_args(arguments: list[str]) -> Config | None:
+    """Parse common session-management invocations without importing `tyro` (~75 ms).
+
+    Handles zero-flag and basic `--session` / `--output-dir` / `--cache-dir` invocations for
+    `forersi`, `forersi list`, `forersi resume`, `forersi stop`, and `forersi delete`, returning
+    `None` whenever unfamiliar flags, `--help`, or workflow overrides require full Tyro parsing.
+    """
+    config = Config()
+    action_seen = False
+    idx = 0
+    limit = len(arguments)
+    while idx < limit:
+        token = arguments[idx]
+        if not token.startswith("-"):
+            if action_seen or token not in SESSION_ACTIONS:
+                return None
+            config.session_action = cast(SessionActionLiteral, token)
+            action_seen = True
+            idx += 1
+            continue
+        option, has_eq, inline_value = token.partition("=")
+        normalized = option.replace("_", "-")
+        if normalized not in ("--session", "--output-dir", "--cache-dir"):
+            return None
+        if has_eq:
+            if not inline_value:
+                return None
+            value = inline_value
+            idx += 1
+        else:
+            if idx + 1 >= limit or arguments[idx + 1].startswith("-"):
+                return None
+            value = arguments[idx + 1]
+            idx += 2
+        if normalized == "--session":
+            config.session = value
+        elif normalized == "--output-dir":
+            config.output_dir = Path(value)
+        else:
+            config.cache_dir = Path(value)
+    return config
 
 
 def coalesce_repeated_option(arguments: list[str], option_name: str) -> list[str]:

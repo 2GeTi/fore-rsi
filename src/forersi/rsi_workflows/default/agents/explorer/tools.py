@@ -10,7 +10,7 @@ directly to the Explorer LLM; candidate workspace claim and reclamation policies
 `rsi_workflows.default.workspaces`.
 """
 
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -20,11 +20,13 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
 
 from forersi.reporting import BASELINE_ID
+from forersi.reporting.frontier_brief import write_frontier_brief
 from forersi.workflow_runtimes.experiment_report import (
     MetricTarget,
     validate_local_evidence,
 )
 from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
     ExplorationSubmission,
 )
@@ -65,7 +67,6 @@ class ConclusionDecision:
     action: NextAction
     summary: str
     publish: bool
-    routine_retirement: bool = False
 
 
 class ParentNote(BaseModel):
@@ -100,7 +101,9 @@ async def submit_exploration_item(
     when a baseline benchmark applies), then pass `name` (<= 14 Chinese or <= 28 English chars),
     `description` (2-3 plain-language bullets), `parent_exploration_ids`, `code_workspace_path`
     (absolute path for `#0`, or `null` to auto-allocate `<session>/workspaces/<id>-<name>`),
-    `required_units`, and `target_metrics`. Returns the registered `exploration_id`,
+    `required_units` (minimum units required by one candidate instance—`1` for single-device
+    deliverables; `Experimenter` dynamically claims extra idle units when parallelizing conditions),
+    and `target_metrics`. Returns the registered `exploration_id`,
     `code_workspace_path`, and `exploration_record_path`.
     """
     explorer.require_tool_submission(submit_exploration_item.__name__)
@@ -166,8 +169,15 @@ async def submit_exploration_item(
             parent = items_by_id.get(parent_id)
             if parent is None:
                 raise ToolError(f"Parent {parent_id!r} is not in this exploration pool.")
-            # Parallel branches may fork checkouts from `#0`'s clean read-only tree while `#0` runs.
+            # Parallel branches may fork checkouts from `#0` or `mature` nodes, or look ahead from
+            # an in-flight node that already completed at least one positive screening stage.
             if parent.status == "mature" or parent_id == BASELINE_ID:
+                continue
+            if (
+                parent.status in ACTIVE_EXPLORATION_STATUSES
+                and parent.prior_stage_evaluations
+                and parent.code_workspace_path
+            ):
                 continue
             # Allow continuations to build on a retired parent that completed analysis or experiments.
             if (
@@ -178,20 +188,35 @@ async def submit_exploration_item(
                 continue
             if parent_id == required_parent_id:
                 raise ToolError(f"Continuation parent {parent_id!r} must be mature or a completed retired item.")
-            raise ToolError(f"Parent {parent_id!r} is not mature. Choose a mature item in this pool.")
+            raise ToolError(
+                f"Parent {parent_id!r} is not mature (or a Stage-1-verified in-flight lookahead node). "
+                "Choose a mature item in this pool."
+            )
         if checkout is not None:
             check_workspace_claim(
                 checkout, existing_items, required_parent_id, explorer.workspaces_directory
             )
+        normalized_name = " ".join(item.name.split()).casefold()
+        for existing_item in existing_items:
+            if existing_item.status == "rejected":
+                continue
+            if " ".join(existing_item.name.split()).casefold() == normalized_name:
+                raise ToolError(
+                    f"Direction name {item.name!r} duplicates existing item #{existing_item.exploration_id} "
+                    f"({existing_item.status}, parents={existing_item.parent_exploration_ids}): "
+                    f"{existing_item.description}. Re-check active in-flight siblings "
+                    f"{exploration_pool.active_items_summary()} and either pursue an orthogonal direction "
+                    "or give a genuinely distinct mechanism its own specific name."
+                )
         try:
             explorer.workflow.validate_direction_submission(item, record_text)
         except ValueError as error:
             raise ToolError(str(error)) from error
-        status = "pending_confirmation"
+        status = "exploring"
 
     # Stage 2: Reserve or auto-allocate `<session>/workspaces/<id>-<name>` and register the node in SQLite.
     subflow = getattr(explorer.workflow, "exploration", None)
-    slot = subflow.slots.get(explorer.workgroup) if subflow is not None else None
+    slot = subflow.slot_for_explorer(explorer) if subflow is not None else None
     round_started_at = slot.round_started_at if slot is not None else None
     exploration_item = ExplorationItem(
         **(
@@ -200,6 +225,7 @@ async def submit_exploration_item(
                 "code_workspace_path": str(checkout) if checkout is not None else None,
                 "workgroup_name": explorer.workgroup.workgroup_name,
                 "explorer_name": explorer.agent_name,
+                "explorer_model": explorer.agent_runtime.agent_config.model,
                 "started_at_seconds": round(round_started_at, 3)
                 if round_started_at is not None
                 else None,
@@ -209,7 +235,7 @@ async def submit_exploration_item(
     )
     try:
         with ExitStack() as rollback:
-            if status == "pending_confirmation" and checkout is not None and not checkout.exists():
+            if not exploration_pool.is_empty() and checkout is not None and not checkout.exists():
                 checkout.mkdir(parents=True, exist_ok=True)
                 rollback.callback(
                     release_empty_checkout, str(checkout), explorer.workspaces_directory
@@ -225,7 +251,14 @@ async def submit_exploration_item(
         raise ToolError(str(error)) from error
     if slot is not None:
         slot.round_started_at = None
+    explorer.workflow.pin_node_workflow(exploration_item_id)
     explorer.current_exploration_item_id = exploration_item_id
+    with suppress(OSError, ValueError):
+        write_frontier_brief(
+            exploration_pool,
+            revision.task_submission.goal,
+            usage=explorer.workflow.cached_usage_summary,
+        )
     exploration_record_path = exploration_pool.exploration_record_path(exploration_item_id, name=item.name)
     return {
         "exploration_id": exploration_item_id,
@@ -294,13 +327,14 @@ async def submit_exploration_update(
     *,
     explorer: "ExplorerAgent",
 ) -> dict[str, str]:
-    """Submit an item's Markdown implementation notes and optional experiment spec for Checker review.
+    """Submit an item's Markdown implementation notes and optional experiment spec.
 
     Write implementation notes directly to your assigned `record` `.md` file, and when
     `has_experiment=True`, write the evaluation request directly to your assigned `spec` `.md` file
     (pass `has_experiment=False` when no measurement run is needed). Optionally set
     `evaluation_mode` to `"screen"` for a fast targeted single-unit `reference` probe or `"full"`
-    for full task evaluation.
+    for full task evaluation; queued experiments run asynchronously on `experimenters` while you
+    proceed to the next task.
     """
     explorer.require_tool_submission(submit_exploration_update.__name__)
     exploration_item_id = explorer.current_exploration_item_id
@@ -320,9 +354,7 @@ async def submit_exploration_update(
     elif not checkout.is_dir():
         raise ToolError(f"Prepare the registered workspace directory {checkout} before submitting.")
 
-    # Stage 2: Read `.md` draft files, verify parent note citations, and persist to `ExplorationPool`.
-    # Invariant: `submitted_parent_entries` are stashed on `explorer` and written to parent records only
-    # after Checker approves the implementation in `ExplorationSubflow.implement_and_review_item`.
+    # Stage 2: Read `.md` draft files, run workflow submission checks, and persist to `ExplorationPool`.
     try:
         if exploration_id != exploration_item_id:
             raise ValueError(f"Submission must target active exploration {exploration_item_id!r}, not {exploration_id!r}.")
@@ -392,6 +424,11 @@ async def submit_exploration_update(
                 required_units=effective_units,
                 target_metrics=target_metrics,
             )
+            if parent_entries:
+                exploration_pool.update(
+                    exploration_item_id,
+                    parent_entries=parent_entries,
+                )
         else:
             extra: dict[str, object] = {"required_units": effective_units}
             if not has_experiment:
@@ -401,12 +438,12 @@ async def submit_exploration_update(
             exploration_pool.update(
                 exploration_item_id,
                 record_entry=record,
+                parent_entries=parent_entries or None,
                 experiment_spec=experiment_spec,
                 **extra,
             )
     except (OSError, ValidationError, ValueError) as error:
         raise ToolError(str(error)) from error
-    explorer.submitted_parent_entries = parent_entries
     explorer.submitted_evaluation_mode = evaluation_mode if has_experiment else None
     return {"exploration_id": exploration_item_id}
 
@@ -417,17 +454,16 @@ async def submit_next_action(
     analysis_summary: RequiredText,
     adopted_conditions: list[SingleLineText],
     publish: bool,
-    routine_retirement: bool = False,
     *,
     explorer: "ExplorerAgent",
 ) -> dict[str, str]:
     """Record an item's conclusion, adopted conditions, and requested next workflow action.
 
-    Optionally write detailed quantitative diagnostics directly to your assigned `conclusion` `.md`
-    file before calling this tool; pass a 1-2 sentence plain-language `analysis_summary`,
-    `adopted_conditions` (`valid`-measured conditions only, or `[]`), `publish` (`true` or `false`),
-    and `action`. Set `routine_retirement` only after self-checking a diagnostic-only
-    retirement with no new finding or fixable blocker. The subflow decides whether it needs review.
+    Write concise quantitative diagnostics and mechanism failure boundaries directly to your
+    assigned `conclusion` `.md` file before calling this tool; pass a 1-2 sentence plain-language
+    `analysis_summary`, `adopted_conditions` (`valid`-measured conditions only, or `[]`),
+    `publish` (`true` to promote a verified checkout or structural foundation to `mature` via batch
+    Checker review, `false` to self-retire), and `action`.
     """
     explorer.require_tool_submission(submit_next_action.__name__)
     item_id = explorer.current_exploration_item_id
@@ -440,15 +476,8 @@ async def submit_next_action(
     try:
         if exploration_id != item_id:
             raise ValueError(f"Submission must target active exploration {item_id!r}, not {exploration_id!r}.")
-        if routine_retirement and (
-            item_id == BASELINE_ID or action != "start_new_round" or publish or adopted_conditions
-        ):
-            raise ValueError(
-                "routine_retirement requires a non-baseline item, start_new_round, publish=false, "
-                "and no adopted conditions."
-            )
         conclusion_record = read_markdown_draft(
-            explorer.record_draft_path, required=routine_retirement, label="conclusion record"
+            explorer.record_draft_path, required=False, label="conclusion record"
         )
         if action in ("retry_experiment", "advance_experiment"):
             if item_id == BASELINE_ID and action == "advance_experiment":
@@ -484,6 +513,15 @@ async def submit_next_action(
         adoptable_conditions = item.adoptable_conditions if item.experiment_result else []
         if unknown := set(adopted_conditions).difference(adoptable_conditions):
             raise ValueError(f"Only conditions with valid measurements can be adopted. Check: {', '.join(sorted(unknown))}.")
+        dedup_adopted = list(dict.fromkeys(adopted_conditions))
+        explorer.workflow.validate_conclusion_submission(
+            item,
+            action=action,
+            analysis_summary=analysis_summary,
+            adopted_conditions=dedup_adopted,
+            publish=publish,
+            conclusion_markdown=conclusion_record,
+        )
         record = f"\n**Next action — {action}:** {analysis_summary}\n"
         if conclusion_record:
             record += f"\n{conclusion_record}\n"
@@ -491,7 +529,7 @@ async def submit_next_action(
             item_id,
             record_entry=record,
             analysis_summary=analysis_summary,
-            adopted_conditions=list(dict.fromkeys(adopted_conditions)),
+            adopted_conditions=dedup_adopted,
         )
     except (OSError, ValidationError, ValueError) as error:
         raise ToolError(str(error)) from error
@@ -499,7 +537,6 @@ async def submit_next_action(
         action=action,
         summary=analysis_summary,
         publish=publish,
-        routine_retirement=routine_retirement,
     )
     return {"action": action}
 

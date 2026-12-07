@@ -1,7 +1,0 @@
-{#
-SPDX-License-Identifier: Apache-2.0
-SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
-#}
-{% extends "default/checker/check_exploration.j2" %}
-{% block domain_exploration_checks %}  4. Inference hot-path, VRAM, CUDA-Graph, & task-governed fidelity: trace code against `{{ target_profile_path }}` to rule out silent eager fallbacks, hidden copies, or off-concurrency regressions; verify peak VRAM at target `context_length`, zero host-device syncs (`.item()`, `.cpu()`, `torch.cuda.synchronize()`, `CUDA_LAUNCH_BLOCKING`) in captured regions, clean `/flush_cache` resets, and task-fixed fidelity (no truncated `max_tokens`, premature EOS, dropped requests, or violations of task-fixed precision, KV/state fidelity, or `context_length`—allowing representation changes left open by the task); require fast 1-GPU parity/latency screening (`required_units: 1`, `status: "reference"`) on unscreened custom kernels.
-{% endblock %}

@@ -115,6 +115,9 @@ class AgentRuntime(ABC):
         self.last_stream_activity_at = 0.0
         self.last_assistant_activity_at = 0.0
         self.step_completed_event = asyncio.Event()
+        self.last_headless_preview_at = 0.0
+        self.headless_preview_dirty = False
+        self.headless_preview_task: asyncio.Task[None] | None = None
 
     # -------------------------------------------------------------------------
     # Core workflow lifecycle (startup, turn dispatch, settlement, teardown)
@@ -482,6 +485,45 @@ class AgentRuntime(ABC):
         self.last_stream_activity_at = now
         if assistant_output:
             self.last_assistant_activity_at = now
+        if (
+            self.headless_active
+            and self.turn_in_progress
+            and not self.can_attach_pane_mid_turn
+            and not self.closed
+            and self.workspace_id is not None
+            and get_pane_activation_manager(self.terminal_session_name).is_pane_viewed(self.pane_id)
+        ):
+            self.headless_preview_dirty = True
+            if self.headless_preview_task is None or self.headless_preview_task.done():
+                self.headless_preview_task = asyncio.create_task(
+                    self.refresh_viewed_headless_pane()
+                )
+
+    async def refresh_viewed_headless_pane(self) -> None:
+        """Stream coalesced live transcript updates into a viewed headless agent pane (~2.5 Hz)."""
+        while self.headless_preview_dirty and not self.closed:
+            elapsed = time.monotonic() - self.last_headless_preview_at
+            if elapsed < 0.4:
+                await asyncio.sleep(0.4 - elapsed)
+            if (
+                self.closed
+                or not self.headless_active
+                or not self.turn_in_progress
+                or self.workspace_id is None
+                or not get_pane_activation_manager(self.terminal_session_name).is_pane_viewed(
+                    self.pane_id
+                )
+            ):
+                self.headless_preview_dirty = False
+                return
+            self.headless_preview_dirty = False
+            self.last_headless_preview_at = time.monotonic()
+            with suppress(Exception):
+                pane = await self.mount_dormant_pane(
+                    self.workspace_id,
+                    initial_state=self.current_pane_state,
+                )
+                self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
 
     def notify_step_completed(self) -> None:
         """Mark that all required workflow MCP submissions for the active step have been committed."""
@@ -771,14 +813,14 @@ class AgentRuntime(ABC):
             )
         else:
             policy = (
-                f"Subagent policy: Delegate parallel research, coding, or verification subtasks "
-                f"to native CLI subagents or `delegate_subagent` (`max_subagents={limit}` "
-                f"concurrent; use `delegate_subagent` for cross-backend calls or when your CLI "
-                f"lacks a native subagent tool or exact model/effort selector). Select subagent "
-                f"models and effort by subtask complexity rather than defaulting to `inherit`—"
-                f"keep core architecture, direction trade-offs, and causal attribution on your "
-                f"lead or flagship tier, use capable fast coding tiers for searches, checks, and "
-                f"implementation/debug loops, and avoid ultra-light tiers on nontrivial code."
+                f"Subagent policy: Keep architectural design and core code changes coherent in this "
+                f"main session; delegate high-volume read/analysis work—such as large error logs, "
+                f"broad codebase or literature searches, and isolated traceback triage—to native CLI "
+                f"subagents or `delegate_subagent` (`max_subagents={limit}` concurrent; use "
+                f"`delegate_subagent` for cross-backend calls or when your CLI lacks a native "
+                f"subagent tool or exact model/effort selector) so only concise conclusions return "
+                f"to your main context. Match subagent model and effort to subtask complexity rather "
+                f"than defaulting to `inherit`."
             )
         return f"{base.rstrip()}\n\n{policy}" if base and base.strip() else policy
 
@@ -898,8 +940,23 @@ class AgentRuntime(ABC):
             "forersi_member": self.agent_name,
             AGENT_STATE_METADATA_KEY: initial_state,
         }
-        rendered = format_dormant_member_transcript(
-            self.workflow_directory, self.workgroup_name, self.agent_name
+        model_name, effort_name = self.model_selection()
+        model_parts = [part for part in (model_name, effort_name) if part]
+        if len(model_parts) == 2 and model_parts[0].endswith(f"-{model_parts[1]}"):
+            model_parts = [model_parts[0]]
+        model_label = " ".join(model_parts)
+        live_headless = (
+            self.headless_active
+            and self.turn_in_progress
+            and initial_state == "running"
+        )
+        rendered = await asyncio.to_thread(
+            format_dormant_member_transcript,
+            self.workflow_directory,
+            self.workgroup_name,
+            self.agent_name,
+            model_label=model_label,
+            live_headless=live_headless,
         )
         pane = await ensure_terminal_pane(
             self.terminal_session_name,

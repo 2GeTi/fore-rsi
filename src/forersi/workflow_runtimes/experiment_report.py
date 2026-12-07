@@ -33,7 +33,7 @@ MAX_EXPERIMENT_REPORT_MARKDOWN_BYTES = 1024 * 1024
 
 
 class MetricTarget(BaseModel):
-    """Canonical `(condition, metric, unit, direction)` key declared for comparable runs."""
+    """Canonical `(condition, metric, unit, direction)` key and optional expected target value."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
@@ -45,6 +45,13 @@ class MetricTarget(BaseModel):
     )
     unit: SingleLineText
     direction: Literal["higher", "lower"]
+    expected_value: FiniteFloat | None = Field(
+        default=None,
+        description=(
+            "Optional quantitative target or ceiling for this metric (task/theoretical target on "
+            "baseline #0, or pre-run expected outcome on a candidate exploration)."
+        ),
+    )
 
     def comparison_key(self) -> tuple[str, str, str, str]:
         """Return the 4-tuple comparison key shared with `reporting.comparison_key`."""
@@ -251,19 +258,22 @@ def validate_local_evidence(
 
     for reference in evidence_path_candidates(evidence):
         path = Path(strip_evidence_locator(reference))
-        if path.is_absolute():
-            candidate = path.resolve()
-            if not any(candidate.is_relative_to(root) for root in resolved_roots):
+        try:
+            if path.is_absolute():
+                candidate = path.resolve()
+                if not any(candidate.is_relative_to(root) for root in resolved_roots):
+                    continue
+            elif resolved_base is not None and path.parts and path.parts[0] == "artifacts":
+                candidate = (resolved_base / path).resolve()
+                if not candidate.is_relative_to(resolved_base):
+                    raise ValueError(f"Evidence path escapes the item directory: {reference}")
+            else:
                 continue
-        elif resolved_base is not None and path.parts and path.parts[0] == "artifacts":
-            candidate = (resolved_base / path).resolve()
-            if not candidate.is_relative_to(resolved_base):
-                raise ValueError(f"Evidence path escapes the item directory: {reference}")
-        else:
+            if candidate.exists():
+                return
+            missing = candidate
+        except OSError:
             continue
-        if candidate.exists():
-            return
-        missing = candidate
 
     if missing is not None:
         raise ValueError(f"Evidence path does not exist: {missing}")
@@ -282,10 +292,17 @@ def evidence_path_candidates(evidence: str) -> list[str]:
     if text[0] in "`\"'":
         reference, closing, _ = text[1:].partition(text[0])
         return [reference] if closing else []
-    # Check the full string first (paths may contain spaces), then the leading token before prose notes.
+    # Check the full string first (paths may contain spaces), then delimiter-trimmed prefixes and the leading token.
     candidates = [text]
+    for sep in ("; ", " — ", " (", ", "):
+        if sep in text:
+            head = text.partition(sep)[0].strip().rstrip(",;:)")
+            if head and head not in candidates:
+                candidates.append(head)
     if len(words := text.split(maxsplit=1)) == 2:
-        candidates.append(words[0].rstrip(",;:)"))
+        token = words[0].rstrip(",;:)")
+        if token and token not in candidates:
+            candidates.append(token)
     return candidates
 
 

@@ -27,6 +27,8 @@ def resolve_claude_launch_context(
     *,
     requested_model: str | None,
     resuming_in_place: bool,
+    context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
+    auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
 ) -> tuple[str | None, int | None, dict[str, str]]:
     """Resolve `(--model, --autocompact, env_overrides)` for one Claude Code member launch.
 
@@ -36,12 +38,12 @@ def resolve_claude_launch_context(
         load settings.json (user -> project -> local) + os.environ + .claude.json oauthAccount
             --> determine configured model (CLI/role `requested_model`, or env/settings on fresh/fork)
             --> upgrade eligible 200K-default models (`opus-4-6`, `sonnet-4-6`/`4-5`, `opus`, `sonnet`)
-                to `[1m]` when active credentials allow 1M without billing errors
+                to `[1m]` when `target > 200K` and active credentials allow 1M without billing errors
             --> recognized non-Claude gateway model?
                 +-- Yes --> set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` = `min(target, model_capacity)`
                 +-- No  --> rely on Claude Code's native model window
             --> set `--autocompact` = `min(target, capacity)` when `capacity` is known (`>= 100K`)
-                and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=60` unless already configured by the operator
+                and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=80` unless already configured by the operator
     """
     settings, effective_env, oauth_account = load_claude_context_settings(
         profile, working_directory
@@ -49,11 +51,7 @@ def resolve_claude_launch_context(
     disable_1m = (
         effective_env.get("CLAUDE_CODE_DISABLE_1M_CONTEXT", "").strip().lower() in TRUTHY_VALUES
     )
-    target = (
-        min(AgentConfig.CONTEXT_WINDOW_TOKENS, 200_000)
-        if disable_1m
-        else AgentConfig.CONTEXT_WINDOW_TOKENS
-    )
+    target = min(context_window_tokens, 200_000) if disable_1m else context_window_tokens
 
     configured_model = requested_model
     if configured_model is None and not resuming_in_place:
@@ -91,7 +89,7 @@ def resolve_claude_launch_context(
         env_overrides["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(clamped_window)
 
     if "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE" not in effective_env:
-        env_overrides["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = str(AgentConfig.AUTO_COMPACT_PERCENT)
+        env_overrides["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = str(auto_compact_percent)
 
     auto_compact_window: int | None = None
     if (
@@ -153,8 +151,8 @@ def upgrade_claude_1m_variant(
     effective_env: dict[str, str],
     oauth_account: dict[str, Any],
 ) -> str | None:
-    """Append `[1m]` when `model` requires it for 1M context and the active credentials allow it."""
-    if model is None or target < 1_000_000:
+    """Append `[1m]` when `target > 200K` requires extended context and active credentials allow it."""
+    if model is None or target <= 200_000:
         return model
     stripped = model.strip()
     lowered = stripped.lower()

@@ -22,6 +22,7 @@ from starlette.responses import Response, StreamingResponse
 
 from forersi.agent_runtimes.authentication import (
     CANCELLED_SIGN_IN,
+    cached_account_auth_probe,
     prompt_login_choice,
     run_auth_probe,
     run_interactive_login,
@@ -119,6 +120,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.workflow_turn: str | None = None
         self.failure: str | None = None
         self.launched_max_subagents: int | None = agent_config.max_subagents
+        self.launched_context_settings: tuple[int, int] = (
+            agent_config.context_window_tokens,
+            agent_config.auto_compact_percent,
+        )
+        self.launched_tool_names: tuple[str, ...] = tuple(tool.__name__ for tool in self.tools)
         self.config_restart_pending = False
         self.headless_executable: Path | None = None
         self.headless_runner_task: asyncio.Task[None] | None = None
@@ -238,6 +244,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             Path.cwd(),
             requested_model=self.agent_config.model,
             resuming_in_place=resuming_in_place,
+            context_window_tokens=self.agent_config.context_window_tokens,
+            auto_compact_percent=self.agent_config.auto_compact_percent,
         )
         self.profile_environment.update(context_env)
 
@@ -245,6 +253,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if self.agent_config.max_subagents == 0:
             disallowed_tools.extend(["Task", "Agent"])
         self.launched_max_subagents = self.agent_config.max_subagents
+        self.launched_context_settings = (
+            self.agent_config.context_window_tokens,
+            self.agent_config.auto_compact_percent,
+        )
+        self.launched_tool_names = tuple(tool.__name__ for tool in self.tools)
         self.config_restart_pending = False
         options = [
             *session_arguments,
@@ -308,6 +321,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             Path.cwd(),
             requested_model=self.agent_config.model,
             resuming_in_place=resuming_in_place,
+            context_window_tokens=self.agent_config.context_window_tokens,
+            auto_compact_percent=self.agent_config.auto_compact_percent,
         )
         self.profile_environment.update(context_env)
 
@@ -315,6 +330,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if self.agent_config.max_subagents == 0:
             disallowed_tools.extend(["Task", "Agent"])
         self.launched_max_subagents = self.agent_config.max_subagents
+        self.launched_context_settings = (
+            self.agent_config.context_window_tokens,
+            self.agent_config.auto_compact_percent,
+        )
+        self.launched_tool_names = tuple(tool.__name__ for tool in self.tools)
         self.config_restart_pending = False
 
         options = [
@@ -625,11 +645,20 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             return had_session
 
     def refresh_agent_config(self) -> None:
-        """Rewrite `.instructions.md` and schedule a resume restart if `max_subagents=0` toggled."""
+        """Rewrite `.instructions.md` and schedule a resume restart if subagent or tool flags changed."""
         instructions = self.get_agent_file_path(".instructions.md")
         if instructions.is_file() and (prompt := self.effective_system_prompt()) is not None:
             write_private_text(instructions, prompt)
-        if (self.launched_max_subagents == 0) != (self.agent_config.max_subagents == 0):
+        current_tools = tuple(tool.__name__ for tool in self.tools)
+        current_context = (
+            self.agent_config.context_window_tokens,
+            self.agent_config.auto_compact_percent,
+        )
+        if (
+            (self.launched_max_subagents == 0) != (self.agent_config.max_subagents == 0)
+            or self.launched_context_settings != current_context
+            or self.launched_tool_names != current_tools
+        ):
             self.config_restart_pending = True
 
     def launch_environment(self) -> dict[str, str]:
@@ -1037,20 +1066,36 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     @classmethod
     async def is_authenticated(cls, executable: Path, environment: dict[str, str]) -> bool:
         """Return whether `claude auth status --json` reports `loggedIn: true`."""
-        returncode, stdout, _ = await run_auth_probe(
-            [str(executable), "auth", "status", "--json"],
-            environment=environment,
+
+        async def probe() -> bool:
+            returncode, stdout, _ = await run_auth_probe(
+                [str(executable), "auth", "status", "--json"],
+                environment=environment,
+            )
+            if returncode != 0:
+                return False
+            start = stdout.find("{")
+            end = stdout.rfind("}")
+            if start == -1 or end == -1 or end < start:
+                return False
+            try:
+                return json.loads(stdout[start : end + 1]).get("loggedIn") is True
+            except json.JSONDecodeError:
+                return False
+
+        if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+            return await probe()
+        config_dir = Path(
+            environment.get("CLAUDE_CONFIG_DIR")
+            or os.environ.get("CLAUDE_CONFIG_DIR")
+            or (Path.home() / ".claude")
+        ).expanduser()
+        watched = (
+            config_dir / "settings.json",
+            config_dir / ".claude.json",
+            Path.home() / ".claude.json",
         )
-        if returncode != 0:
-            return False
-        start = stdout.find("{")
-        end = stdout.rfind("}")
-        if start == -1 or end == -1 or end < start:
-            return False
-        try:
-            return json.loads(stdout[start : end + 1]).get("loggedIn") is True
-        except json.JSONDecodeError:
-            return False
+        return await cached_account_auth_probe("claude", executable, watched, probe)
 
     @classmethod
     async def run_ephemeral_subagent(

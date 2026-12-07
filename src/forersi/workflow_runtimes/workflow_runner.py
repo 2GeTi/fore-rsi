@@ -252,10 +252,14 @@ class WorkflowRunner:
         return True
 
     @staticmethod
-    def validate_saved_session_directory(session_directory: Path) -> None:
-        """Validate `runtime/workflow.json`, harness name, and workflow stores in `session_directory`."""
+    def validate_reference_session_directory(session_directory: Path) -> dict[str, object]:
+        """Validate `runtime/workflow.json`, harness name, and cross-workflow stores in `session_directory`.
+
+        Called by `resolve_reference_sessions` (`--reference`, which reads session stores,
+        `workspaces/`, `shared/`, and `knowledge_base/` read-only without loading `checkpoint.json`)
+        and by `validate_saved_session_directory` ahead of workflow-specific checkpoint validation.
+        """
         from forersi.agent_runtimes import canonical_harness_name
-        from forersi.rsi_workflows import load_workflow_class
         from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
         record_file = (
@@ -265,12 +269,37 @@ class WorkflowRunner:
         if not isinstance(record, dict):
             raise TypeError("Workflow record must contain a JSON object.")
         canonical_harness_name(str(record.get("harness") or AgentConfig.harness))
+        BaseWorkflow.validate_saved_session(session_directory)
+        return record
+
+    @staticmethod
+    def validate_saved_session_directory(session_directory: Path) -> None:
+        """Validate `runtime/workflow.json`, harness name, stores, and resumable workflow checkpoint."""
+        from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+
+        record = WorkflowRunner.validate_reference_session_directory(session_directory)
         spec = str(record.get("workflow_spec") or record.get("workflow_name") or "")
+        if spec in ("default", "inference"):
+            from forersi.rsi_workflows.default.checkpoint import load_checkpoint
+
+            try:
+                load_checkpoint(session_directory)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                raise ValueError(
+                    f"Session {session_directory.name!r} uses an incompatible or corrupted saved format "
+                    f"and cannot be opened ({error}); delete it with "
+                    f"'forersi delete --session {session_directory.name}' or choose a new session name."
+                ) from error
+            return
+
+        from forersi.rsi_workflows import load_workflow_class
+
         try:
             workflow_cls = load_workflow_class(spec) if spec else BaseWorkflow
         except (ImportError, AttributeError, ValueError):
             workflow_cls = BaseWorkflow
-        workflow_cls.validate_saved_session(session_directory)
+        if workflow_cls is not BaseWorkflow:
+            workflow_cls.validate_saved_session(session_directory)
 
     @staticmethod
     def read_workflow_session(session_directory: Path) -> dict[str, object] | None:
@@ -379,7 +408,7 @@ class WorkflowRunner:
                 raise ValueError(f"Referenced session {name!r} does not exist.")
             ref_dir = WorkflowRunner.session_directory(ref_output_dir, name).resolve()
             try:
-                WorkflowRunner.validate_saved_session_directory(ref_dir)
+                WorkflowRunner.validate_reference_session_directory(ref_dir)
             except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
                 raise ValueError(
                     f"Referenced session {name!r} uses an incompatible or corrupted format ({error}); "
@@ -870,7 +899,7 @@ class WorkflowRunner:
 
 
 def parse_saved_reference_sessions(raw: object) -> tuple[ReferenceSession, ...]:
-    """Parse persisted `references` entries from `runtime/workflow.json` into `ReferenceSession`s."""
+    """Parse persisted `references` entries from `runtime/workflow.json` into live `ReferenceSession`s."""
     if not isinstance(raw, list):
         return ()
     parsed: list[ReferenceSession] = []
@@ -880,5 +909,7 @@ def parse_saved_reference_sessions(raw: object) -> tuple[ReferenceSession, ...]:
         name = entry.get("name")
         directory = entry.get("directory")
         if isinstance(name, str) and name and isinstance(directory, str) and directory:
-            parsed.append(ReferenceSession(name=name, directory=Path(directory).expanduser().resolve()))
+            resolved_dir = Path(directory).expanduser().resolve()
+            if resolved_dir.is_dir():
+                parsed.append(ReferenceSession(name=name, directory=resolved_dir))
     return tuple(parsed)

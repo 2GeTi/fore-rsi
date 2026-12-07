@@ -37,12 +37,6 @@ from forersi.workflow_runtimes.knowledge_base import (
     KnowledgeBase,
     KnowledgeEntry,
 )
-from forersi.workflow_runtimes.meta_workflow_store import (
-    BASE_PATCHES_DIR_NAME,
-    CHANGELOG_FILENAME,
-    META_WORKFLOW_DIR_NAME,
-    MetaWorkflowStore,
-)
 from forersi.workflow_runtimes.task import TaskBudgets, read_task_budgets
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 
@@ -168,6 +162,7 @@ def write_task_report(
         if baseline_index is not None and 0 <= baseline_index < len(items)
         else ""
     )
+    write_frontier_brief(pool, goal, outcome=outcome, items=items, usage=usage)
 
     needs_assets = bool(groups)
     assets_directory = directory / REPORT_ASSETS_DIRECTORY
@@ -196,6 +191,7 @@ def write_task_report(
             else []
         )
         condition_tables = build_condition_tables(comparisons, explorations)
+        metric_progress = build_metric_progress_rows(pool.comparison_catalog(), is_zh=is_zh)
         efficiency_cost = build_efficiency_cost_context(
             usage,
             is_zh=is_zh,
@@ -218,7 +214,6 @@ def write_task_report(
             if watchdog_paths
             else None
         )
-        meta_workflow = format_meta_workflow_report(directory)
         contents = render_prompt(
             REPORT_TEMPLATE,
             {
@@ -226,7 +221,7 @@ def write_task_report(
                 "is_zh": is_zh,
                 "outcome": outcome,
                 "latest_watchdog": latest_watchdog,
-                "meta_workflow": meta_workflow,
+                "metric_progress": metric_progress,
                 "efficiency_cost": efficiency_cost,
                 "explorations": explorations,
                 "knowledge_entries": knowledge_entries,
@@ -242,7 +237,6 @@ def write_task_report(
                 active_files.add(asset.name)
                 asset.replace(assets_directory / asset.name)
         write_private_text(report_path, contents.rstrip() + "\n")
-        write_frontier_brief(pool, goal, outcome=outcome, items=items)
         if assets_directory.is_dir():
             for existing in assets_directory.iterdir():
                 if (
@@ -359,6 +353,71 @@ def render_comparisons(
             }
         )
     return sections
+
+
+def build_metric_progress_rows(
+    catalog: Sequence[dict[str, object]],
+    *,
+    is_zh: bool,
+) -> list[dict[str, str]]:
+    """Format compact baseline, strongest-node, and expected-target summary rows for `report.md`."""
+    rows: list[dict[str, str]] = []
+    has_any_signal = any(
+        entry.get("baseline_value") is not None
+        or entry.get("best_value") is not None
+        or entry.get("expected_value") is not None
+        for entry in catalog
+    )
+    if not has_any_signal:
+        return rows
+    for entry in catalog:
+        unit = str(entry.get("unit") or "")
+        arrow = "↑" if entry.get("direction") == "higher" else "↓"
+        unit_lbl = f" ({unit})" if unit else ""
+        label = f"{entry['condition']} · {entry['metric']}{unit_lbl} {arrow}"
+
+        bval = entry.get("baseline_value")
+        bsrc = entry.get("baseline_source")
+        if bval is not None:
+            src_note = f" ({bsrc})" if bsrc and bsrc != "#0" else ""
+            baseline_cell = f"{bval}{src_note}"
+        else:
+            baseline_cell = "—"
+
+        best_val = entry.get("best_value")
+        best_src = entry.get("best_source")
+        best_vs_base = entry.get("best_vs_baseline")
+        settled_since = int(entry.get("settled_since_best") or 0)
+        if best_val is not None and best_src is not None:
+            parts = [str(best_src)]
+            if best_vs_base:
+                parts.append(str(best_vs_base))
+            if settled_since >= 3:
+                parts.append(
+                    f"此后 {settled_since} 个结项节点未刷新"
+                    if is_zh
+                    else f"unbeaten for {settled_since} nodes"
+                )
+            best_cell = f"{best_val} ({', '.join(parts)})"
+        else:
+            best_cell = "—"
+
+        exp_val = entry.get("expected_value")
+        best_vs_exp = entry.get("best_vs_expected")
+        if exp_val is not None:
+            expected_cell = f"{exp_val} ({best_vs_exp})" if best_vs_exp else str(exp_val)
+        else:
+            expected_cell = "—"
+
+        rows.append(
+            {
+                "label": label,
+                "baseline": baseline_cell,
+                "best": best_cell,
+                "expected": expected_cell,
+            }
+        )
+    return rows
 
 
 def build_condition_tables(
@@ -638,38 +697,6 @@ def format_knowledge_report_entries(
             }
         )
     return formatted
-
-
-def format_meta_workflow_report(session_directory: Path) -> dict[str, object] | None:
-    """Build relative Markdown links from `MetaWorkflowStore` when `<session>/meta_workflow/` exists."""
-    store = MetaWorkflowStore(session_directory)
-    try:
-        manifest = store.read_manifest()
-    except (OSError, ValueError):
-        return None
-    if manifest is None:
-        return None
-    patch_count = len(manifest.base_patches)
-    if manifest.revision <= 0 and patch_count == 0:
-        return None
-    readme_rel = f"{META_WORKFLOW_DIR_NAME}/{manifest.workflow_slug}/README.md"
-    changelog_rel = f"{META_WORKFLOW_DIR_NAME}/{CHANGELOG_FILENAME}"
-    patches_rel = f"{META_WORKFLOW_DIR_NAME}/{BASE_PATCHES_DIR_NAME}/index.md"
-    return {
-        "slug": manifest.workflow_slug,
-        "revision": manifest.revision,
-        "converged": manifest.converged,
-        "readme_url": quote(readme_rel),
-        "changelog_url": (
-            quote(changelog_rel) if store.changelog_path.is_file() else None
-        ),
-        "patch_count": patch_count,
-        "patches_url": (
-            quote(patches_rel)
-            if patch_count > 0 and (session_directory / patches_rel).is_file()
-            else None
-        ),
-    }
 
 
 def escape_markdown_cell(text: str) -> str:

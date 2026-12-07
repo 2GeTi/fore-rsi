@@ -27,7 +27,7 @@ uv run --no-sync python scripts/verify_e2e.py
 
 1. CLI 与包元数据校验：核对 `forersi --version`（含 `fore-rsi` 与 `frsi` 命令别名）、管道重定向下的 `--help` UTF-8 输出、冲突参数退出状态码（`2`）、`DefaultWorkflow` 加载，以及全部 `AGENT_ENTRY_POINTS` 运行时适配类导入。
 2. 终端工作区启动：通过 `TuiRunner` 拉起后台 `forersi-terminal` 服务，写入 `sessions.sqlite3` 绑定并挂载 `Work progress` 窗格。
-3. 工作流引擎、MCP 桥接、存储回滚与报告渲染：通过 `WorkflowRunner` 运行确定性的 `BaseWorkflow`，在 `ToolMcpHost` 发布 `@register_agent_tool` 工具并经随包分发的 `libexec/forersi/tool_stdio.py` 子进程发起真实 MCP 调用——验证缺失证据文件返回错误且不污染 `ExplorationPool`，随后提交有效 `ExperimentReport` 指标与 `WatchdogReports` 报告，调用 `write_task_report` 生成 `report.md` 与 PNG 趋势图，并以无头模式挂载 `WorkProgressApp` 校验谱系图渲染。
+3. 工作流引擎、MCP 桥接、存储回滚与报告渲染：通过 `WorkflowRunner` 运行确定性的 `BaseWorkflow`，在 `ToolMcpHost` 发布 `@register_agent_tool` 工具并经随包分发的 `libexec/forersi/tool_stdio.py` 子进程发起真实 MCP 调用——验证缺失证据文件返回错误且不污染 `ExplorationPool`，随后提交有效 `ExperimentReport` 指标与 `WatchdogReports` 报告，调用 `write_task_report` 生成 `report.md` 与 PNG 趋势图，并以无头模式挂载 `WorkProgressApp` 校验探索图渲染。
 4. 会话停止与清理：依次执行 `forersi list`、`forersi stop` 与 `forersi delete`，确认后台终端进程、会话产物目录、共享缓存仓库中的失效 git worktree 登记以及 `sessions.sqlite3` 记录全部清理干净，同时保留 `--cache-dir` 中的可复用缓存。
 
 ## 持续集成（`ci.yaml`）
@@ -39,7 +39,7 @@ pull_request / push (develop, main)
   |
   --> pre-commit（YAML/JSON/TOML、actionlint、Python 语法、ruff；涉及 terminal/ 或 docs/assets/ 时含 Linux 与 Windows 目标 rustfmt/clippy）
   --> [仅修改 Markdown 文档或 tasks/*.md 时自动跳过]
-        uv build --wheel
+        uv build --wheel --> twine check --strict
           --> 仓库外净室执行 `uv run --isolated --no-project --with dist/*.whl python -P scripts/verify_e2e.py`
 ```
 

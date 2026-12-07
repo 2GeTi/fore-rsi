@@ -1,0 +1,55 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+{% if batch_items | length > 1 %}
+Review {{ batch_items | length }} candidates ({{ batch_item_ids | tojson }}) side by side in one shared-context batch, calling `{{ tool }}(exploration_id=..., approved=..., made_progress=..., reason=..., task_stop=...)` once for every candidate in `{{ batch_item_ids | tojson }}`.
+{% else %}
+Review candidate `#{{ batch_items[0].exploration_id }}` (**{{ batch_items[0].name }}**) and submit your verdict via `{{ tool }}(approved=..., made_progress=..., reason=..., task_stop=...)`.
+{% endif %}
+{% if pace_telemetry is defined and pace_telemetry %}
+Session resource telemetry: {{ pace_telemetry | tojson }}
+{% endif %}{% if target_profile_excerpt is defined and target_profile_excerpt %}
+
+Target profile (`{{ target_profile_path }}`):
+{{ target_profile_excerpt }}
+{% endif %}{% if frontier_brief_excerpt is defined and frontier_brief_excerpt %}
+
+Frontier brief (`{{ frontier_brief_path }}`):
+{{ frontier_brief_excerpt }}
+{% endif %}
+{% for entry in batch_items %}
+
+---
+### Candidate `#{{ entry.exploration_id }}` — {{ entry.name }} (`publish={{ entry.publish | tojson }}`, `finish={{ entry.is_finish | tojson }}`, rounds={{ entry.in_node_rounds }})
+{% if entry.node_spend %}Node usage: {{ entry.node_spend | tojson }}
+{% endif %}Metadata: {{ entry.exploration_item }}
+Explorer conclusion: {{ entry.conclusion }}
+{% if entry.workspace_diff_excerpt %}
+
+Workspace diff (`git status` / `git diff HEAD`):
+```diff
+{{ entry.workspace_diff_excerpt }}
+```
+{% endif %}{% if entry.record_excerpt %}
+
+Working record (`{{ entry.exploration_record_path }}`):
+{{ entry.record_excerpt }}
+{% endif %}{% if entry.experiment_report_excerpt %}
+
+Raw experiment report (`experiment_report.md`{% if entry.experiment_report_path %}, JSON: `{{ entry.experiment_report_path }}`{% endif %}):
+{{ entry.experiment_report_excerpt }}
+{% endif %}
+{% endfor %}
+
+Verification criteria across the batch (treat the diff excerpt above only as a change map—for `mature` promotions, read the full modified/new files in `code_workspace_path`, untouched caller/callee boundaries, `{{ knowledge_base.directory }}/knowledge/index.md`, and raw `experiment_report.json` / `artifacts/` evidence on disk rather than relying on diff hunks alone):
+- Baseline `#0` (`exploration_id == "0"`): approve only when the starting source tree is unedited and `target_metrics` / baseline measurements establish a clean, reproducible evaluation protocol (reject and require `retry_experiment` if `#0` failed over a fixable flag, port, or memory configuration).
+- `mature` promotion (`publish=true` on `#1..#N`):
+  - Full `valid` promotions & syntheses: verify task constraints, clean modular code structure inside owning modules (rejecting runtime monkey-patch piles, `try/except` error-swallowing shims, unverified `0`-hit fast paths, magic-number capacity regressions, and unpruned dead parent scaffolding), zero data leakage/overfitting, parity on fixed invariants, and genuine net gains evaluated against `#0`, contributing parents, AND the current strongest node per metric in `{{ frontier_brief_path }}` (confirming paired/multi-seed or holdout stability when near evaluation noise, and rejecting blanket multi-condition `adopted_conditions` when a branch suffers a severe regression on another core target condition—require in-node repair or strict condition scoping so flawed leaves do not fragment the `mature` frontier).
+  - Structural foundations & fast-screened bases (`adopted_conditions=[]`): a clean, correctness-verified cross-module architecture scaffold (even at neutral immediate metrics) or decisive `reference` screen winner may publish as `mature` (`adopted_conditions=[]`) so parallel branches can build on its full workspace directory.
+- Branch/task `finish=true`: approve only when whole-task `stop_conditions` are genuinely satisfied or distinct viable directions are exhausted; reject with concrete next steps if unresolved high-leverage bottlenecks or unmerged complementary `mature` leaves remain.
+- Set `made_progress=true` when `approved=true` and the node delivered a verified `mature` checkout, reusable `shared/` estimation/evaluation tooling, or rigorously attributed empirical bounds; set `made_progress=false` otherwise.
+{% if stop_conditions %}
+Whole-task stop conditions (confirmable via `task_stop` only when `approved=true` and backed by `valid` measurements when experiments apply): {{ stop_conditions | tojson }}
+{% endif %}

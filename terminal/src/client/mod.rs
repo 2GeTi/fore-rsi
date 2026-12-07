@@ -301,6 +301,15 @@ fn run_client_with_mode(
     })?;
     loop_config.host_escape_disambiguation_active =
         terminal_guard.host_escape_disambiguation_active();
+    loop_config.kitty_graphics_enabled &= terminal_guard.host_kitty_graphics_supported();
+    loop_config.pixel_geometry_fallback = loop_config.kitty_graphics_enabled;
+    loop_config.pixel_geometry_enabled =
+        loop_config.kitty_graphics_enabled || attach_escape.is_some();
+    let (cell_width_px, cell_height_px, exact_cell_size) = if loop_config.pixel_geometry_enabled {
+        (cell_width_px, cell_height_px, exact_cell_size)
+    } else {
+        (0, 0, false)
+    };
     loop_config.host_sgr_pixel_mouse = terminal_guard.host_sgr_pixel_mouse();
     loop_config.initial_host_input = terminal_guard.take_buffered_host_input();
 

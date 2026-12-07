@@ -17,7 +17,7 @@ Optimize BF16 streaming inference for `Qwen/Qwen3.5-35B-A3B` on a single NVIDIA 
 
 ## Agent team
 
-Use backend `agy` with model `gemini-4-neon` and `high` reasoning effort across all roles: 4 Explorers (paired with 4 Checkers) and up to 2 Experimenters.
+Use backend `agy` with model `gemini-4-neon` and `high` reasoning effort across all roles: 4 Explorers, an elastic Checker pool (`quota = "unlimited"`), up to 4 Experimenters (matching the 4 concurrent GPU permits), and 1 Watchdog, with a 500K-token context window per member (`context_window_tokens = 500000`) and 80% auto-compaction (`auto_compact_percent = 80`).
 
 ## Launch a candidate
 

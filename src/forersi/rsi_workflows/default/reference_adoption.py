@@ -4,7 +4,7 @@
 """Selective migration of baseline `#0`, `mature` frontier nodes, and knowledge from `--reference` sessions.
 
 When a session starts with `--reference <session> [...]` and an empty `ExplorationPool`,
-`ExplorationSubflow` lets `workgroup-1`'s `Explorer` propose which `mature` nodes (and
+`ExplorationSubflow` lets `explorers/explorer-1` propose which `mature` nodes (and
 optional session `knowledge_base/` entries) from compatible reference sessions should be
 adopted directly into the new pool, verified by `Checker` before any node is committed:
 
@@ -21,6 +21,8 @@ adopted directly into the new pool, verified by `Checker` before any node is com
 
 from __future__ import annotations
 
+import json
+import re
 import shutil
 import sqlite3
 from contextlib import ExitStack, suppress
@@ -32,7 +34,7 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.reporting import BASELINE_ID, compute_ancestors_map
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import remove_directory_tree, write_private_text
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
@@ -358,6 +360,7 @@ def commit_reference_adoption(
     workgroup_name: str,
     explorer_name: str,
     checker_name: str,
+    checker_model: str | None = None,
     checker_reason: str,
 ) -> list[str]:
     """Materialize approved `plan` checkouts, pool records, artifacts, and knowledge entries.
@@ -409,11 +412,12 @@ def commit_reference_adoption(
                 dest_workspace=dest_ws,
             )
             source_record_path = node.source_item_dir / "record.md"
-            source_record = (
+            raw_source_record = (
                 source_record_path.read_text(encoding="utf-8", errors="replace").strip()
                 if source_record_path.is_file()
                 else ""
             )
+            source_record = strip_adoption_provenance(raw_source_record)
             provenance = (
                 f"**Adopted from reference session `{node.reference.name}` "
                 f"(exploration `#{node.source_id}` -> `#{node.new_id}`):**\n\n"
@@ -422,7 +426,12 @@ def commit_reference_adoption(
                 f"- Reference record: `{source_record_path}`\n"
             )
             combined_record = (
-                f"{provenance}\n---\n\n{source_record}" if source_record else provenance
+                f"{source_record}\n\n---\n\n{provenance}" if source_record else provenance
+            )
+            origin_model = resolve_reference_explorer_model(
+                src_item,
+                node.reference.directory,
+                reference_dirs={ref.name: ref.directory for ref in workflow.reference_sessions},
             )
 
             # Reset `estimated_seconds`, `prior_stage_durations`, and `experiment_duration_seconds`
@@ -449,8 +458,11 @@ def commit_reference_adoption(
                 adopted_conditions=src_item.adopted_conditions,
                 workgroup_name=workgroup_name,
                 explorer_name=explorer_name,
+                explorer_model=origin_model,
                 checker_name=checker_name,
+                checker_model=checker_model,
                 experimenter_name=None,
+                experimenter_model=src_item.experimenter_model,
             )
             assigned_id = pool.add(
                 adopted_item,
@@ -608,7 +620,7 @@ def import_reference_knowledge(reference_dir: Path, dest_kb: KnowledgeBase) -> i
                 imported += 1
             except (OSError, ValueError) as error:
                 target_path.unlink(missing_ok=True)
-                shutil.rmtree(target_assets_dir, ignore_errors=True)
+                remove_directory_tree(target_assets_dir, ignore_errors=True)
                 logger.warning(
                     "Skipped importing reference {} entry '{}': {}",
                     kind,
@@ -647,3 +659,96 @@ def copy_reference_shared_docs(reference_dir: Path, dest_shared_dir: Path) -> in
                     shutil.copy2(resolved, target)
                     copied += 1
     return copied
+
+
+ADOPTION_HEADER_RE = re.compile(
+    r"^\*\*Adopted from reference session `[^`]+`[^\n]*\n(?:.*?\n)?---\s*\n+",
+    flags=re.DOTALL,
+)
+ADOPTION_FOOTER_RE = re.compile(
+    r"\n+---\s*\n+\*\*Adopted from reference session `[^`]+`.*$",
+    flags=re.DOTALL,
+)
+
+
+def strip_adoption_provenance(markdown_text: str) -> str:
+    """Remove stacked `**Adopted from reference session ...**` blocks so the node's own record leads."""
+    cleaned = markdown_text.strip()
+    while ADOPTION_HEADER_RE.match(cleaned):
+        cleaned = ADOPTION_HEADER_RE.sub("", cleaned, count=1).strip()
+    cleaned = ADOPTION_FOOTER_RE.sub("", cleaned).strip()
+    return cleaned
+
+
+def resolve_reference_explorer_model(
+    source_item: ExplorationItem,
+    reference_dir: Path,
+    *,
+    reference_dirs: dict[str, Path],
+) -> str | None:
+    """Resolve the original Explorer model that produced `source_item` in `reference_dir`."""
+    if source_item.explorer_model:
+        return source_item.explorer_model
+    target_dir = reference_dir
+    agent_name = source_item.explorer_name
+    workgroup_name = source_item.workgroup_name
+    if source_item.reused_from:
+        ref_session, _, ref_id = source_item.reused_from.rpartition(" #")
+        upstream_dir = reference_dirs.get(ref_session.strip())
+        if upstream_dir is None:
+            return None
+        with suppress(OSError, ValueError, FileNotFoundError):
+            upstream_item = ExplorationPool(upstream_dir, read_only=True).get(ref_id.strip())
+            if upstream_item.explorer_model:
+                return upstream_item.explorer_model
+            if upstream_item.reused_from:
+                return None
+            target_dir = upstream_dir
+            agent_name = upstream_item.explorer_name
+            workgroup_name = upstream_item.workgroup_name
+    if not agent_name:
+        return None
+    return lookup_saved_member_model(target_dir, workgroup_name, agent_name)
+
+
+def lookup_saved_member_model(
+    session_dir: Path,
+    workgroup_name: str | None,
+    agent_name: str,
+) -> str | None:
+    """Read `(workgroup_name, agent_name)`'s primary model from saved `agent_states.json` or `usage.json`."""
+    states_path = session_dir / "runtime" / "agent_states.json"
+    with suppress(OSError, ValueError):
+        states = json.loads(states_path.read_text(encoding="utf-8"))
+        for entry in states.get("members", ()):
+            if not isinstance(entry, dict):
+                continue
+            if (
+                entry.get("agent") == agent_name
+                and (not workgroup_name or entry.get("workgroup") == workgroup_name)
+                and (model := str(entry.get("model") or "").strip())
+            ):
+                return model
+    usage_path = session_dir / "runtime" / "usage.json"
+    with suppress(OSError, ValueError):
+        usage = json.loads(usage_path.read_text(encoding="utf-8"))
+        for entry in usage.get("members", ()):
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("agent") == agent_name and (
+                not workgroup_name or entry.get("workgroup") == workgroup_name
+            ):
+                by_model = entry.get("by_model")
+                if isinstance(by_model, dict) and by_model:
+                    best = max(
+                        by_model.items(),
+                        key=lambda kv: int(kv[1].get("total_tokens", 0))
+                        if isinstance(kv[1], dict)
+                        else 0,
+                    )[0]
+                    if best:
+                        return str(best)
+                models = entry.get("models")
+                if isinstance(models, list) and models and models[0]:
+                    return str(models[0])
+    return None

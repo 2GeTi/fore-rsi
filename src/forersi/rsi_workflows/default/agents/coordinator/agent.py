@@ -18,7 +18,6 @@ from forersi.workflow_runtimes.base_agent import (
     ExpectedToolCalls,
     first_recoverable_fault,
 )
-from forersi.workflow_runtimes.exploration_pool import query_explorations
 from forersi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import (
@@ -70,7 +69,6 @@ class CoordinatorAgent(BaseAgent):
                     confirm_experiment_cleanup,
                 )
             ),
-            register_agent_tool(query_explorations, exploration_pool=workflow.exploration_pool),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts(

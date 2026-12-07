@@ -7,7 +7,7 @@
   {%- if item.is_baseline and group.baseline is not none -%}{{ group.baseline }}{{ ('（对照 #' ~ group.baseline_source ~ '）' if is_zh else ' (control #' ~ group.baseline_source ~ ')') if group.baseline_source != item.id else '' }}
   {%- elif result is none -%}—
   {%- elif result.measurement.status == 'failed' -%}{{ '失败' if is_zh else 'Failed' }}
-  {%- elif result.measurement.status == 'reference' -%}{{ '参考' if is_zh else 'Ref' }} ({{ result.measurement.value if result.measurement.value is not none else ('无数值' if is_zh else 'no value') }})
+  {%- elif result.measurement.status == 'reference' -%}{{ '快筛/局部' if is_zh else 'Screen' }} ({{ result.measurement.value if result.measurement.value is not none else ('无数值' if is_zh else 'no value') }})
   {%- elif result.improvement_label is not none -%}{{ result.measurement.value }} ({{ result.improvement_label }})
   {%- else -%}{{ result.measurement.value }}
   {%- endif -%}
@@ -25,8 +25,14 @@
 {% if latest_watchdog %}
 - {{ '最新独立巡查：' if is_zh else 'Latest independent review: ' }}{{ report_link(('巡查报告 #' if is_zh else 'Watchdog #') ~ latest_watchdog.number, latest_watchdog.url) }}
 {% endif %}
-{% if meta_workflow %}
-- {{ '二层演进工作流：' if is_zh else 'Evolved workflow: ' }}{{ report_link(meta_workflow.slug ~ ' v' ~ meta_workflow.revision, meta_workflow.readme_url) }}{% if meta_workflow.converged %} ({{ '已收敛' if is_zh else 'converged' }}){% endif %}{% if meta_workflow.changelog_url %} · {{ report_link('演进日志' if is_zh else 'Changelog', meta_workflow.changelog_url) }}{% endif %}{% if meta_workflow.patches_url %} · {{ report_link(('基础补丁 (' if is_zh else 'Base patches (') ~ meta_workflow.patch_count ~ ')', meta_workflow.patches_url) }}{% endif %}
+{% if metric_progress %}
+## {{ '核心指标进展' if is_zh else 'Metric progress' }}
+
+| {{ '工况与指标' if is_zh else 'Condition & metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '当前最强节点' if is_zh else 'Strongest node' }} | {{ '预期目标' if is_zh else 'Expected target' }} |
+| --- | ---: | ---: | ---: |
+{% for row in metric_progress -%}
+| {{ markdown_cell(row.label) }} | {{ markdown_cell(row.baseline) }} | {{ markdown_cell(row.best) }} | {{ markdown_cell(row.expected) }} |
+{% endfor %}
 {% endif %}
 {% if efficiency_cost %}
 ## {{ '效率与成本' if is_zh else 'Efficiency and cost' }}

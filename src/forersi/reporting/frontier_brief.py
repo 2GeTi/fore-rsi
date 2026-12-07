@@ -10,14 +10,21 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from forersi.agent_runtimes.usage import (
+    SessionUsageSummary,
+    format_token_count,
+    format_usd,
+)
 from forersi.utils.paths import write_private_text
 from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
-    PROGRESS_FILENAME,
+    EXPLORATION_RECORD_FILENAME,
     ExplorationItem,
     ExplorationPool,
+    format_seconds,
 )
+from forersi.workflow_runtimes.task import read_task_budgets
 
 from . import (
     BASELINE_ID,
@@ -29,6 +36,7 @@ from . import (
     format_improvement_percent,
     group_measurements,
     improvement_percent,
+    relative_improvement_percent,
 )
 
 __all__ = ["FRONTIER_BRIEF_FILENAME", "write_frontier_brief"]
@@ -62,6 +70,7 @@ def write_frontier_brief(
     *,
     outcome: str | None = None,
     items: Sequence[ExplorationItem] | None = None,
+    usage: SessionUsageSummary | None = None,
 ) -> Path:
     """Write a compact `<session>/explorations/frontier_brief.md` index without Matplotlib.
 
@@ -94,6 +103,12 @@ def write_frontier_brief(
     ]
 
     active_count = sum(counts[st] for st in ACTIVE_EXPLORATION_STATUSES)
+    budget_line = format_budget_brief_line(
+        directory,
+        pool=pool,
+        usage=usage,
+        is_zh=is_zh,
+    )
     if is_zh:
         lines: list[str] = [
             "# 会话前沿简报",
@@ -104,7 +119,10 @@ def write_frontier_brief(
                 f"（成熟 {counts['mature']}、在途 {active_count}、"
                 f"未采纳 {counts['retired']}、已驳回 {counts['rejected']}）"
             ),
+            "目录约定：节点记录 `explorations/<id>-<slug>/record.md`、成熟代码目录 `workspaces/<id>-<slug>/`、共享脚手架 `shared/`、分类知识库 `knowledge_base/`（直接用文件工具或 `git diff` 按需读取）。",
         ]
+        if budget_line:
+            lines.append(budget_line)
         if outcome:
             lines.append(f"当前状态：{compact_report_cell(outcome, max_chars=180)}")
         lines.append("")
@@ -118,35 +136,77 @@ def write_frontier_brief(
                 f"({counts['mature']} mature, {active_count} active, "
                 f"{counts['retired']} retired, {counts['rejected']} rejected)"
             ),
+            "Directory layout: node records `explorations/<id>-<slug>/record.md`, mature checkouts `workspaces/<id>-<slug>/`, shared tools `shared/`, knowledge base `knowledge_base/` (inspect directly via file tools or `git diff`).",
         ]
+        if budget_line:
+            lines.append(budget_line)
         if outcome:
             lines.append(f"Outcome: {compact_report_cell(outcome, max_chars=180)}")
         lines.append("")
 
     if catalog:
-        lines.append("## 基准对照指标" if is_zh else "## Canonical Comparison Baselines")
+        lines.append("## 核心指标进展" if is_zh else "## Metric Progress")
         lines.append("")
         for entry in catalog:
+            unit = str(entry["unit"])
             bval = entry.get("baseline_value")
             bsrc = entry.get("baseline_source")
+            best_val = entry.get("best_value")
+            best_src = entry.get("best_source")
+            best_vs_base = entry.get("best_vs_baseline")
+            settled_since = int(entry.get("settled_since_best") or 0)
+            exp_val = entry.get("expected_value")
+            best_vs_exp = entry.get("best_vs_expected")
             if is_zh:
                 dir_note = "越高越好" if entry["direction"] == "higher" else "越低越好"
                 base_note = (
-                    f"{bval} {entry['unit']}（来自 {bsrc}）".strip()
+                    f"{bval} {unit}（{bsrc}）".strip()
                     if bval is not None
                     else "待 #0 实测"
                 )
+                if best_val is not None and best_src is not None:
+                    delta_clause = f"，较基线 {best_vs_base}" if best_vs_base else ""
+                    streak_clause = (
+                        f"，此后 {settled_since} 个结项节点未刷新"
+                        if settled_since >= 3
+                        else ""
+                    )
+                    best_note = f"{best_val} {unit}（{best_src}{delta_clause}{streak_clause}）".strip()
+                else:
+                    best_note = "暂无有效实测"
+                if exp_val is not None:
+                    gap_clause = f"（当前最强较预期 {best_vs_exp}）" if best_vs_exp else ""
+                    exp_note = f"{exp_val} {unit}{gap_clause}".strip()
+                else:
+                    exp_note = "见 shared/target_profile.md 理论上限"
                 lines.append(
-                    f"- `{entry['condition']} / {entry['metric']}`（{entry['unit']}，{dir_note}）：{base_note}"
+                    f"- `{entry['condition']} / {entry['metric']}`（{unit}，{dir_note}）："
+                    f"初始基线 {base_note} | 当前最强 {best_note} | 预期目标 {exp_note}"
                 )
             else:
                 base_note = (
-                    f"{bval} {entry['unit']} from {bsrc}".strip()
+                    f"{bval} {unit} ({bsrc})".strip()
                     if bval is not None
                     else "pending #0"
                 )
+                if best_val is not None and best_src is not None:
+                    delta_clause = f", {best_vs_base} vs baseline" if best_vs_base else ""
+                    streak_clause = (
+                        f", unbeaten across {settled_since} subsequent settled nodes"
+                        if settled_since >= 3
+                        else ""
+                    )
+                    best_note = f"{best_val} {unit} ({best_src}{delta_clause}{streak_clause})".strip()
+                else:
+                    best_note = "no valid run yet"
+                if exp_val is not None:
+                    gap_clause = f" ({best_vs_exp} vs target)" if best_vs_exp else ""
+                    exp_note = f"{exp_val} {unit}{gap_clause}".strip()
+                else:
+                    exp_note = "see shared/target_profile.md ceiling"
                 lines.append(
-                    f"- `{entry['condition']} / {entry['metric']}` ({entry['unit']}, {entry['direction']} is better): {base_note}"
+                    f"- `{entry['condition']} / {entry['metric']}` ({unit}, {entry['direction']} is better): "
+                    f"Baseline {base_note} | Strongest {best_note} | Expected target {exp_note}"
                 )
         lines.append("")
 
@@ -188,6 +248,9 @@ def write_frontier_brief(
         lines.append("")
         for item in selected_mature:
             eid = item.exploration_id or ""
+            parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or (
+                "根节点" if is_zh else "root"
+            )
             badges: list[str] = []
             if eid in metrics.pareto_ids:
                 badges.append("Pareto")
@@ -204,12 +267,27 @@ def write_frontier_brief(
                 metrics=metrics,
                 is_zh=is_zh,
             )
-            rel_progress = (
-                pool.item_directory(eid, item.name).relative_to(directory) / PROGRESS_FILENAME
+            brief_desc = compact_report_cell(
+                item.analysis_summary or item.description, max_chars=150
             )
+            rel_record = (
+                pool.item_directory(eid, item.name).relative_to(directory)
+                / EXPLORATION_RECORD_FILENAME
+            )
+            ws_label = ""
+            if item.code_workspace_path:
+                ws_path = Path(item.code_workspace_path)
+                rel_ws = (
+                    ws_path.relative_to(directory).as_posix()
+                    if ws_path.is_relative_to(directory)
+                    else str(ws_path)
+                )
+                ws_label = f" | code: `{rel_ws}`"
+            parent_lbl = f"{'父节点' if is_zh else 'parents'}: {parents}"
             lines.append(
-                f"- `#{eid}` {item.name}{badge_str} — "
-                f"{compact_report_cell(metrics_text, max_chars=150)} [{rel_progress.as_posix()}]"
+                f"- `#{eid}` {item.name} ({parent_lbl}){badge_str} — "
+                f"{compact_report_cell(metrics_text, max_chars=150)} — {brief_desc} "
+                f"[record: `{rel_record.as_posix()}`{ws_label}]"
             )
         lines.append("")
 
@@ -222,9 +300,30 @@ def write_frontier_brief(
             parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or (
                 "根节点" if is_zh else "root"
             )
-            owner = item.workgroup_name or "unassigned"
+            owner = item.explorer_name or item.workgroup_name or "unassigned"
+            lookahead_note = ""
+            if item.prior_stage_evaluations and item.code_workspace_path:
+                latest_stage = item.prior_stage_evaluations[-1]
+                stage_vals = "; ".join(
+                    f"{m.condition}/{m.metric}={m.value:g} {m.unit}".strip()
+                    for m in latest_stage.measurements[:3]
+                )
+                ws_p = Path(item.code_workspace_path)
+                rel_ws = (
+                    ws_p.relative_to(directory).as_posix()
+                    if ws_p.is_relative_to(directory)
+                    else str(ws_p)
+                )
+                lookahead_lbl = (
+                    f"阶段{latest_stage.stage}已筛查可前瞻分支"
+                    if is_zh
+                    else f"lookahead stage {latest_stage.stage}"
+                )
+                lookahead_note = (
+                    f" [{lookahead_lbl}{f': {stage_vals}' if stage_vals else ''} | code: `{rel_ws}`]"
+                )
             lines.append(
-                f"- `#{eid}` {item.name} (`{item.status}`, {owner}, {'父节点' if is_zh else 'parents'}: {parents}) — "
+                f"- `#{eid}` {item.name} (`{item.status}`, {owner}, {'父节点' if is_zh else 'parents'}: {parents}){lookahead_note} — "
                 f"{compact_report_cell(item.description, max_chars=140)}"
             )
         lines.append("")
@@ -260,9 +359,9 @@ def write_frontier_brief(
         if len(settled_items) > len(recent_settled):
             omitted = len(settled_items) - len(recent_settled)
             lines.append(
-                f"- （其余 {omitted} 个较早结项节点已折叠；可调用 `query_explorations` 按关键词/父节点/指标检索，或按需查看 `report.md`。）"
+                f"- （其余 {omitted} 个较早结项节点已折叠；可按目录约定查看 `explorations/<id>-<slug>/record.md` 或 `report.md`。）"
                 if is_zh
-                else f"- ({omitted} older settled nodes omitted; call `query_explorations` or inspect `report.md` for earlier branches.)"
+                else f"- ({omitted} older settled nodes omitted; inspect `explorations/<id>-<slug>/record.md` or `report.md` on demand.)"
             )
         lines.append("")
 
@@ -277,6 +376,56 @@ def write_frontier_brief(
 
     write_private_text(brief_path, "\n".join(lines).rstrip() + "\n")
     return brief_path
+
+
+def format_budget_brief_line(
+    session_directory: Path,
+    *,
+    pool: ExplorationPool,
+    usage: SessionUsageSummary | None,
+    is_zh: bool,
+) -> str | None:
+    """Format remaining time, token, and USD budgets concisely when configured on the task."""
+    budgets = read_task_budgets(session_directory)
+    if (
+        budgets is None
+        or (
+            budgets.time_budget is None
+            and budgets.token_budget is None
+            and budgets.cost_budget is None
+        )
+    ):
+        return None
+    elapsed = (
+        usage.active_seconds
+        if usage is not None and usage.active_seconds is not None
+        else (pool.sample_elapsed_seconds() or 0.0)
+    )
+    clauses: list[str] = []
+    if budgets.time_budget is not None:
+        rem_t = max(0, round(budgets.time_budget - elapsed))
+        clauses.append(
+            f"时长剩余 {format_seconds(rem_t)} / {format_seconds(round(budgets.time_budget))}"
+            if is_zh
+            else f"time remaining {format_seconds(rem_t)} / {format_seconds(round(budgets.time_budget))}"
+        )
+    if budgets.token_budget is not None:
+        used_tok = usage.total.total_tokens if usage is not None else 0
+        rem_tok = max(0, budgets.token_budget - used_tok)
+        clauses.append(
+            f"Token 剩余 {format_token_count(rem_tok)} / {format_token_count(budgets.token_budget)}"
+            if is_zh
+            else f"tokens remaining {format_token_count(rem_tok)} / {format_token_count(budgets.token_budget)}"
+        )
+    if budgets.cost_budget is not None:
+        used_usd = usage.total.cost_usd if usage is not None else 0.0
+        rem_usd = max(0.0, budgets.cost_budget - used_usd)
+        clauses.append(
+            f"费用剩余 {format_usd(rem_usd)} / {format_usd(budgets.cost_budget)}"
+            if is_zh
+            else f"cost remaining {format_usd(rem_usd)} / {format_usd(budgets.cost_budget)}"
+        )
+    return ("预算余量：" if is_zh else "Budget status: ") + " | ".join(clauses)
 
 
 def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSummary:
@@ -300,9 +449,30 @@ def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSu
     oriented_by_id: dict[str, dict[ComparisonKey, float]] = {}
     gains_by_id: dict[str, dict[ComparisonKey, tuple[float, str]]] = {}
     headlines_by_id: dict[str, dict[ComparisonKey, str]] = {}
+    status_by_id = {
+        item.exploration_id: item.status for item in items if item.exploration_id is not None
+    }
     for key, obs_list in sorted(comparable.items()):
         condition, metric, unit, direction = key
         base = baselines_by_key.get(key)
+        best_obs = None
+        best_oriented: float | None = None
+        for obs in obs_list:
+            if obs.measurement.status != "valid" or obs.measurement.value is None:
+                continue
+            oriented_val = obs.measurement.value if direction == "higher" else -obs.measurement.value
+            if best_obs is None or best_oriented is None or oriented_val > best_oriented:
+                best_obs = obs
+                best_oriented = oriented_val
+            elif (
+                oriented_val == best_oriented
+                and status_by_id.get(obs.exploration_id) == "mature"
+                and status_by_id.get(best_obs.exploration_id) != "mature"
+            ):
+                best_obs = obs
+
+        best_id = best_obs.exploration_id if best_obs is not None else None
+        best_val = best_obs.measurement.value if best_obs is not None else None
         for obs in obs_list:
             if obs.measurement.status != "valid" or obs.measurement.value is None:
                 continue
@@ -315,7 +485,20 @@ def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSu
                 if obs.exploration_id == BASELINE_ID
                 else improvement_percent(obs.measurement, base)
             )
-            gain_str = f" ({format_improvement_percent(gain)})" if gain is not None else ""
+            vs_best = (
+                relative_improvement_percent(obs.measurement, best_val)
+                if obs.exploration_id != BASELINE_ID and best_val is not None
+                else None
+            )
+            annotations: list[str] = []
+            if gain is not None:
+                annotations.append(format_improvement_percent(gain))
+            if obs.exploration_id != BASELINE_ID and best_id is not None:
+                if obs.exploration_id == best_id or (vs_best is not None and abs(vs_best) < 0.005):
+                    annotations.append("★best")
+                elif vs_best is not None:
+                    annotations.append(f"vs #{best_id} {format_improvement_percent(vs_best)}")
+            gain_str = f" ({', '.join(annotations)})" if annotations else ""
             clause = f"{condition}/{metric}={val} {unit}{gain_str}".strip()
             headlines_by_id.setdefault(obs.exploration_id, {})[key] = clause
             if gain is not None:
@@ -481,7 +664,7 @@ def render_frontier_lineage_graph(
         parents = list(dict.fromkeys(node.parent_exploration_ids))
         primary_parent = primary_parent_by_id.get(nid)
         if len(parents) >= 2:
-            merge_expr = " + ".join(f"#{p}" for p in parents)
+            merge_expr = " ".join(f"#{p}" for p in parents)
             origin = f"（合流: {merge_expr}）" if is_zh else f" (merge: {merge_expr})"
         elif primary_parent is None and parents:
             from_expr = ", ".join(f"#{p}" for p in parents)
@@ -502,8 +685,8 @@ def render_frontier_lineage_graph(
                 )
         elif node.status in ACTIVE_EXPLORATION_STATUSES:
             tags.append(node.status)
-            if node.workgroup_name:
-                tags.append(node.workgroup_name)
+            if owner_tag := (node.explorer_name or node.workgroup_name):
+                tags.append(owner_tag)
         elif node.status == "retired" and nid != BASELINE_ID:
             # Every non-#0 `retired` node inside `backbone_ids` is a transitive ancestor of at
             # least one `mature` or `active` node (either as primary parent or secondary synthesis
@@ -556,7 +739,7 @@ def render_frontier_lineage_graph(
                 stack.append((children[idx], child_prefix, next_connector, next_child_prefix))
 
     return [
-        "## 谱系拓扑图" if is_zh else "## Lineage Graph",
+        "## 探索图" if is_zh else "## Exploration Graph",
         "",
         "```text",
         *tree_lines,
@@ -668,7 +851,7 @@ def render_synthesis_reference_lines(
         )
         for item in synthesis_attempts[-MAX_FRONTIER_RECENT_SETTLED:]:
             eid = item.exploration_id or ""
-            parents = " + ".join(f"#{p}" for p in item.parent_exploration_ids)
+            parents = " ".join(f"#{p}" for p in item.parent_exploration_ids)
             note = (
                 item.experiment_summary
                 or item.analysis_summary

@@ -142,7 +142,7 @@ forersi delete --session sglang-throughput
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | Built-in workflow (`default`, `inference`, `meta_default`, or `meta_inference`; `meta-default` and `meta-inference` aliases are also accepted), installed `forersi.workflows` plugin (including `meta_<plugin>`), session `<output-dir>/<session>/meta_workflow` (or package) directory, `<path/to/file.py>[:ClassName]` module, or Python `module:ClassName` target |
+| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | Built-in workflow (`default` or `inference`), installed `forersi.workflows` plugin, workflow directory containing `workflow.py` (with optional sibling `.py` modules, `prompts/`, and `knowledge_base/`), `<path/to/file.py>[:ClassName]` module, or Python `module:ClassName` target |
 | `--task PATH` | None | Markdown task file resolved relative to the current working directory and sent automatically to the entry agent at startup |
 | `--reference SESSION [SESSION ...]` | None | One or more existing prior session names exposed read-only (`report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, `shared/`) so the new team can selectively adopt compatible `mature` frontier nodes and `knowledge_base/` entries as its starting point or inspect code and findings without mutating earlier sessions. Accepts space-separated names (`--reference s1 s2`) or repeated `--reference` flags |
 | `--harness {pi,codex,claude,agy}` | `pi` | Default native agent CLI runtime for the entry agent and roles without an explicit `harness` allocation (`antigravity` is also accepted as an alias) |
@@ -206,18 +206,6 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
 │   └── meta-knowledge/
 │       ├── index.md
 │       └── <category>/<slug>.md
-├── meta_workflow/
-│   ├── manifest.json
-│   ├── changelog.md
-│   ├── revisions/
-│   │   └── v1..v3/
-│   ├── <workflow_slug>/
-│   │   ├── workflow.py
-│   │   ├── prompts/
-│   │   └── knowledge_base/
-│   └── base_patches/
-│       ├── index.md
-│       └── <slug>.{patch,md}
 └── runtime/
     ├── workflow.json
     ├── workflow.log
@@ -238,13 +226,12 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
 | --- | --- |
 | `report.md` | Live task report with exploration table, baseline `#0` comparisons, and chart embeds (`default` workflow) |
 | `report_assets/` | Generated PNG milestone and search charts (`default` workflow) |
-| `explorations/lineage.sqlite3` | SQLite database backing the exploration lineage graph, measurements, and live scheduling status, paired with `explorations/frontier_brief.md` rendering the multi-hop lineage graph, all `mature` nodes with Pareto multi-metric summaries, active and recent branches, and synthesis context (`default` workflow) |
+| `explorations/lineage.sqlite3` | SQLite database backing the exploration graph, measurements, and live scheduling status, paired with `explorations/frontier_brief.md` rendering the multi-hop exploration graph, all `mature` nodes with Pareto multi-metric summaries, active and recent branches, and synthesis context (`default` workflow) |
 | `explorations/<id>-<name>/` | Per-exploration directory containing `progress.md`, `record.md`, `experiment_report.md`, `experiment_report.json`, per-item `artifacts/`, and `workspace.patch` when a retired workspace is reclaimed |
 | `shared/` | Cross-workgroup message space holding reusable `target_profile.md`, `experiment_runbook.md`, steady-state `profiles/`, and shared `benchmarks/` |
 | `workspaces/<id>-<name>/` | Isolated candidate checkouts and linked Git worktrees matching exploration IDs (`default` workflow) |
 | `watchdog/` | `published.json` index and Watchdog Markdown review files (`<watchdog>-review-<n>.md`) |
 | `knowledge_base/` | Optional session-distilled `knowledge/` (verified domain mechanisms and falsified hypotheses) and `meta-knowledge/` (Watchdog and team process lessons), sharing the same 5-section Markdown layout as built-in workflow baselines |
-| `meta_workflow/` | Session-scoped Layer-2 workflow deliverable (`meta_*` workflows) containing `manifest.json`, `changelog.md`, `revisions/v1..v3/`, the runnable `<workflow_slug>/` package reusable via `--workflow <session>/meta_workflow`, and `base_patches/` unified diffs targeting ForeRSI's `base` |
 | `runtime/workflow.json` | Session name, workflow target, selected harness, bound `cache_dir`, recorded state, and host process PID and creation timestamp |
 | `runtime/workflow.log` | Default Python diagnostic log for the detached workflow host |
 | `runtime/usage.json` | Deduplicated LLM token counts, estimated USD cost by member/role/model (including native subagents and `delegate_subagent` calls), active runtime, and experiment compute summary |

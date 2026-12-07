@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Structured session trajectory forensics and bounded transcript inspection for meta-workflows.
+"""Structured session trajectory forensics and bounded transcript inspection.
 
 `build_trajectory_digest` distills token/cost telemetry, compute occupancy, exploration outcomes,
 Checker rejection patterns, `runtime/workflow.log` tool/step friction, Watchdog audits, and
@@ -16,8 +16,6 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
-
-from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes.saved_transcript import (
     discover_saved_members,
@@ -100,8 +98,12 @@ async def inspect_session_trajectories(
         refs = workflow.reference_sessions if target_dir == workflow.session_directory.resolve() else ()
         return build_trajectory_digest(target_dir, reference_sessions=refs)
     if mode != "transcript":
+        from mcp.server.mcpserver.exceptions import ToolError
+
         raise ToolError("`mode` must be 'digest' or 'transcript'.")
     if not workgroup or not agent:
+        from mcp.server.mcpserver.exceptions import ToolError
+
         raise ToolError("`mode='transcript'` requires both `workgroup` and `agent`.")
 
     bounded_chars = max(1_000, min(tail_chars, 40_000))
@@ -225,6 +227,8 @@ def resolve_allowed_session_directory(
     candidate = Path(session_path).expanduser().resolve()
     allowed = {current, *(ref.directory.resolve() for ref in reference_sessions)}
     if candidate not in allowed:
+        from mcp.server.mcpserver.exceptions import ToolError
+
         raise ToolError(
             f"Session path {session_path!r} is outside the current session and attached `--reference` sessions."
         )
@@ -252,12 +256,14 @@ def summarize_explorations(
     node_usage = by_node or {}
 
     attempts_by_id: dict[str, int] = {}
+    metric_progress: list[dict[str, object]] = []
     if (
         session_directory is not None
         and pool_dir is not None
         and (pool_dir / EXPLORATION_DB_FILENAME).is_file()
     ):
         pool = ExplorationPool(session_directory, read_only=True)
+        metric_progress = pool.comparison_catalog()
         for item in items:
             eid = item.exploration_id
             if eid and (count := pool.archived_attempt_count(eid, name=item.name)) > 0:
@@ -357,6 +363,7 @@ def summarize_explorations(
         "status_counts": dict(counts),
         "multi_stage_screened_items": multi_stage_count,
         "total_failed_attempts": sum(attempts_by_id.values()),
+        "metric_progress": metric_progress,
         "active_items": active,
         "high_cost_or_retry_items": high_cost_or_retry,
         "recent_rejected_directions": rejected,
@@ -471,7 +478,7 @@ def summarize_artifacts(session_directory: Path) -> dict[str, object]:
 
 
 def summarize_reference_session(name: str, directory: Path) -> dict[str, object]:
-    """Build an O(1) forensic summary of an attached `--reference` session for `v1` bootstrap mining."""
+    """Build an O(1) forensic summary of an attached `--reference` session."""
     resolved = directory.resolve()
     items = read_existing_explorations(resolved)
     usage = read_saved_session_usage(resolved) or collect_session_usage(resolved, items=items)

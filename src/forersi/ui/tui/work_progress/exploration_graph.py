@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from graphlib import TopologicalSorter
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Protocol
+from typing import ClassVar, Protocol
 
 from rich.text import Text
 from textual import events
@@ -48,10 +48,9 @@ from .i18n import (
     STATUS_STYLES,
     DisplayStatus,
     compact_metric_unit,
+    compact_model_badge,
+    resolve_node_role_model,
 )
-
-if TYPE_CHECKING:
-    from forersi.workflow_runtimes.meta_workflow_store import MetaWorkflowManifest
 
 __all__ = [
     "ANIMATION_INTERVAL_SECONDS",
@@ -63,24 +62,16 @@ __all__ = [
     "LINE_RIGHT",
     "LINE_UP",
     "BakedCometBox",
+    "CanvasPanScrollView",
     "CanvasSurfaceProxy",
     "ExplorationGraph",
     "GraphNode",
-    "MetaWorkflowNode",
     "bake_comet_box",
     "node_midpoint",
     "nodes_equal",
 ]
 
-
-@dataclass(frozen=True, slots=True)
-class MetaWorkflowNode:
-    """Graph node representing one Layer-2 workflow revision (`v1..v3`) on `ExplorationGraph`."""
-
-    revision: int
-
-
-type GraphNode = ExplorationItem | Path | MetaWorkflowNode
+type GraphNode = ExplorationItem | Path
 
 BOX_WIDTH = 38
 INNER_WIDTH = BOX_WIDTH - 4
@@ -135,7 +126,130 @@ BOX_LINE_GLYPHS: dict[int, str] = {
 }
 
 
-class ExplorationGraph(ScrollView):
+HORIZONTAL_WHEEL_CELLS = 6
+
+
+class CanvasPanScrollView(ScrollView):
+    """2D scrollable graph canvas with macOS trackpad horizontal scroll and grab-to-pan.
+
+    Disables accidental ASCII box-border text selection (`ALLOW_SELECT = False`), accelerates
+    horizontal wheel events to `HORIZONTAL_WHEEL_CELLS` without lag, maps vertical scroll to
+    horizontal panning whenever modifier keys (`Shift`/`Ctrl`/`Option`) are held or vertical
+    content fits (`max_scroll_y <= 0`), and supports click-and-drag 2D viewport panning.
+    """
+
+    ALLOW_SELECT = False
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        ("h,left_square_bracket", "pan_horizontal(-16)", ""),
+        ("l,right_square_bracket", "pan_horizontal(16)", ""),
+        ("H", "pan_horizontal(-40)", ""),
+        ("L", "pan_horizontal(40)", ""),
+    ]
+
+    def __init__(self) -> None:
+        """Initialize drag-pan state above `ScrollView`."""
+        super().__init__()
+        self.pan_anchor: tuple[int, int] | None = None
+        self.pan_scroll_start: tuple[float, float] = (0.0, 0.0)
+        self.pan_active = False
+        self.pan_suppress_click = False
+
+    def pan_horizontal_by(self, delta_x: int) -> bool:
+        """Scroll horizontally by `delta_x` cells immediately when horizontal overflow exists."""
+        if self.max_scroll_x <= 0:
+            return False
+        target_x = max(0.0, min(float(self.max_scroll_x), self.scroll_x + delta_x))
+        if round(target_x) == round(self.scroll_x):
+            return False
+        self.scroll_to(x=target_x, animate=False, immediate=True)
+        return True
+
+    def action_pan_horizontal(self, delta_x: int) -> None:
+        """Pan the viewport horizontally via `h`/`l` or `[`/`]` without changing node selection."""
+        self.pan_horizontal_by(delta_x)
+
+    def on_mouse_scroll_left(self, event: events.MouseScrollLeft) -> None:
+        """Scroll left crisply on two-finger horizontal trackpad swipes."""
+        if self.allow_horizontal_scroll and self.pan_horizontal_by(-HORIZONTAL_WHEEL_CELLS):
+            event.prevent_default()
+            event.stop()
+
+    def on_mouse_scroll_right(self, event: events.MouseScrollRight) -> None:
+        """Scroll right crisply on two-finger horizontal trackpad swipes."""
+        if self.allow_horizontal_scroll and self.pan_horizontal_by(HORIZONTAL_WHEEL_CELLS):
+            event.prevent_default()
+            event.stop()
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        """Pan left when modifiers are held or when the canvas only overflows horizontally."""
+        if self.allow_horizontal_scroll and (
+            event.shift
+            or event.ctrl
+            or event.meta
+            or (self.max_scroll_y <= 0 and self.max_scroll_x > 0)
+        ):
+            if self.pan_horizontal_by(-HORIZONTAL_WHEEL_CELLS):
+                event.prevent_default()
+            event.stop()
+
+    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        """Pan right when modifiers are held or when the canvas only overflows horizontally."""
+        if self.allow_horizontal_scroll and (
+            event.shift
+            or event.ctrl
+            or event.meta
+            or (self.max_scroll_y <= 0 and self.max_scroll_x > 0)
+        ):
+            if self.pan_horizontal_by(HORIZONTAL_WHEEL_CELLS):
+                event.prevent_default()
+            event.stop()
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        """Arm 2D click-and-drag panning when pressing left button inside the content area."""
+        if event.button != 1:
+            return
+        content = self.scrollable_content_region
+        if event.x >= content.width or event.y >= content.height:
+            return
+        self.pan_anchor = (event.screen_x, event.screen_y)
+        self.pan_scroll_start = (self.scroll_x, self.scroll_y)
+        self.pan_active = False
+        self.pan_suppress_click = False
+        self.capture_mouse()
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        """Pan `(scroll_x, scroll_y)` smoothly once pointer drag exceeds click jitter."""
+        if self.pan_anchor is None:
+            return
+        if event.button == 0 and not self.pan_active:
+            return
+        dx = event.screen_x - self.pan_anchor[0]
+        dy = event.screen_y - self.pan_anchor[1]
+        if not self.pan_active and abs(dx) < 2 and abs(dy) < 1:
+            return
+        self.pan_active = True
+        target_x = max(0.0, min(float(self.max_scroll_x), self.pan_scroll_start[0] - dx))
+        target_y = max(0.0, min(float(self.max_scroll_y), self.pan_scroll_start[1] - dy))
+        self.scroll_to(x=target_x, y=target_y, animate=False, immediate=True)
+        event.prevent_default()
+        event.stop()
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        """Release mouse capture and suppress synthetic click selection after an active drag pan."""
+        if self.pan_anchor is None:
+            return
+        was_panning = self.pan_active
+        self.pan_anchor = None
+        self.pan_active = False
+        self.release_mouse()
+        if was_panning:
+            self.pan_suppress_click = True
+            event.prevent_default()
+            event.stop()
+
+
+class ExplorationGraph(CanvasPanScrollView):
     """Virtualized scrollable canvas rendering the exploration DAG and Watchdog report chain.
 
     Mounted inside `WorkProgressApp`. Uses Textual's line-virtualized `ScrollView` (`render_line`)
@@ -156,6 +270,7 @@ class ExplorationGraph(ScrollView):
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [
+        *CanvasPanScrollView.BINDINGS,
         *((key, f"move_node('{key}')", "") for key in ("left", "right", "up", "down")),
         ("minus", "app.zoom_graph(-1)", ""),
         ("plus,equals_sign", "app.zoom_graph(1)", ""),
@@ -201,7 +316,6 @@ class ExplorationGraph(ScrollView):
         selected: GraphNode | None = None,
         hidden=frozenset(),
         watchdog_reports: Sequence[Path] = (),
-        meta_manifest: MetaWorkflowManifest | None = None,
     ) -> None:
         """Compute parent-aligned DAG geometry, rasterize orthogonal arrows, and render cards.
 
@@ -217,14 +331,19 @@ class ExplorationGraph(ScrollView):
         """
         old_size = (self.canvas_width, self.canvas_height)
         scale = self.zoom_percent / 100
+        is_mini = self.zoom_percent <= 50
+        is_compact = self.zoom_percent < 100
         box_width = self.box_width
         # Leave room for edge lanes, merge collectors, and arrowheads at compact zooms.
-        gutter_width = max(7, round(GUTTER_WIDTH * scale))
+        gutter_width = (
+            7 if is_mini else (9 if is_compact else max(7, round(GUTTER_WIDTH * scale)))
+        )
         column_step = box_width + gutter_width
-        card_height = max(4, round(CARD_HEIGHT * scale))
-        watchdog_height = max(4, round(WATCHDOG_CARD_HEIGHT * scale))
-        row_gap = max(1, round(ROW_GAP * scale))
-        body_row_limit = None if scale >= 1 else (1 if self.zoom_percent >= 75 else 0)
+        card_height = (
+            3 if is_mini else (4 if is_compact else max(4, round(CARD_HEIGHT * scale)))
+        )
+        watchdog_height = 3 if is_mini else max(4, round(WATCHDOG_CARD_HEIGHT * scale))
+        row_gap = 1 if scale <= 1 else max(1, round(ROW_GAP * scale))
         by_id = {item.exploration_id: item for item in items}
         statuses: dict[str, DisplayStatus] = {
             key: self.app.display_status(item) for key, item in by_id.items()
@@ -233,9 +352,8 @@ class ExplorationGraph(ScrollView):
         self.selected = selected
         selected_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
         selected_report = selected if isinstance(selected, Path) else None
-        selected_meta_rev = selected.revision if isinstance(selected, MetaWorkflowNode) else None
         body_rows_by_key: dict[str, tuple[tuple[str, str], ...]] = {
-            key: self.card_body_rows(item, statuses.get(key))[:body_row_limit]
+            key: self.zoom_card_body_rows(item, statuses.get(key))
             for key, item in by_id.items()
             if key is not None
         }
@@ -261,7 +379,7 @@ class ExplorationGraph(ScrollView):
             if source not in column_sources[source_x]:
                 column_sources[source_x].append(source)
         source_channels: dict[tuple[int, object], int] = {}
-        usable_channels = gutter_width - 5
+        usable_channels = max(1, gutter_width - 5)
         for source_x, group in column_sources.items():
             ordered = sorted(group, key=lambda key: node_midpoint(positions[key][1], heights[key]))
             start_lane = max(0, (usable_channels - min(len(ordered), usable_channels)) // 2)
@@ -388,6 +506,21 @@ class ExplorationGraph(ScrollView):
                 key, item, status_label=status_label, glyph=glyph
             )
             body_rows = body_rows_by_key.get(key, ())
+            header_left = ""
+            header_right = ""
+            header_right_style = "dim"
+            if is_mini:
+                header_left, header_right, header_right_style = self.mini_card_rails(
+                    key, item, status=status, status_label=label, glyph=glyph
+                )
+            elif item is not None:
+                model_tag = compact_model_badge(
+                    resolve_node_role_model(self.app, item, "explorer"),
+                    max_cells=12 if is_compact else 16,
+                )
+                if model_tag:
+                    header_right = model_tag
+                    header_right_style = "dim"
             card = RenderedCard(
                 node=item,
                 x=x,
@@ -405,6 +538,10 @@ class ExplorationGraph(ScrollView):
                 body_rows=body_rows,
                 working=working,
                 width=box_width,
+                mini=is_mini,
+                header_left=header_left,
+                header_right=header_right,
+                header_right_style=header_right_style,
             )
             self.cards.append(card)
             if working:
@@ -417,60 +554,11 @@ class ExplorationGraph(ScrollView):
             default=0,
         )
 
-        # Stage 4: Append Layer-2 `Workflow v1 ──► v2 ──► v3` and `Watchdog` chains below the DAG.
-        meta_width = 0
-        chains_bottom = dag_bottom
-        if meta_manifest is not None:
-            meta_specs = self.build_meta_chain_specs(meta_manifest, live=live)
-            if meta_specs:
-                meta_y = chains_bottom + 2 if chains_bottom else CANVAS_PAD_Y
-                for index, (m_node, m_color, m_status, m_glyph, m_tag, m_working) in enumerate(
-                    meta_specs
-                ):
-                    x = CANVAS_PAD_X + index * column_step
-                    card = RenderedCard(
-                        node=m_node,
-                        x=x,
-                        y=meta_y,
-                        height=watchdog_height,
-                        selected=(m_node.revision == selected_meta_rev),
-                        color=m_color,
-                        muted=False,
-                        id_prefix="",
-                        title=self.app.tr("Workflow v{revision}").format(
-                            revision=m_node.revision
-                        ),
-                        status_label=m_status,
-                        status_glyph=m_glyph,
-                        lineage_tag=m_tag,
-                        lineage_style="dim",
-                        body_rows=(),
-                        working=m_working,
-                        width=box_width,
-                    )
-                    self.cards.append(card)
-                    if m_working:
-                        self.active_nodes.append(card)
-                    self.paint_card(card)
-                    self.node_regions[Region(x, meta_y, box_width, watchdog_height)] = m_node
-                    if index > 0:
-                        prev_end = x - gutter_width
-                        arrow_x = x - 2
-                        wire_y = node_midpoint(meta_y, watchdog_height)
-                        self.edge_arrows.add((arrow_x, wire_y))
-                        self.draw_routed_edge(
-                            (prev_end, wire_y),
-                            (arrow_x - 1, wire_y),
-                            prev_end + 3,
-                            set(),
-                        )
-                meta_width = (len(meta_specs) - 1) * column_step + box_width + 2 * CANVAS_PAD_X
-                chains_bottom = meta_y + watchdog_height
-
+        # Stage 4: Append `Watchdog` review chain below the DAG.
         watchdog_width = 0
-        total_height = chains_bottom + (CANVAS_PAD_Y if chains_bottom else 0)
+        total_height = dag_bottom + (CANVAS_PAD_Y if dag_bottom else 0)
         if watchdog_reports:
-            chain_y = chains_bottom + 2 if chains_bottom else CANVAS_PAD_Y
+            chain_y = dag_bottom + 2 if dag_bottom else CANVAS_PAD_Y
             for index, report_path in enumerate(watchdog_reports):
                 x = CANVAS_PAD_X + index * column_step
                 number = index + 1
@@ -492,6 +580,10 @@ class ExplorationGraph(ScrollView):
                     body_rows=(),
                     working=False,
                     width=box_width,
+                    mini=is_mini,
+                    header_left="✓" if is_mini else "",
+                    header_right=self.app.tr("Published") if is_mini else "",
+                    header_right_style="dim",
                 )
                 self.cards.append(card)
                 self.paint_card(card)
@@ -512,68 +604,11 @@ class ExplorationGraph(ScrollView):
             )
             total_height = chain_y + watchdog_height + CANVAS_PAD_Y
 
-        self.canvas_width = max(dag_width, meta_width, watchdog_width)
+        self.canvas_width = max(dag_width, watchdog_width)
         self.canvas_height = total_height
         self.canvas_rows = [self.build_canvas_row(y) for y in range(self.canvas_height)]
         self.sync_animation_timer()
         self.flush_canvas(layout_changed=(self.canvas_width, self.canvas_height) != old_size)
-
-    def build_meta_chain_specs(
-        self,
-        manifest: MetaWorkflowManifest,
-        *,
-        live: bool,
-    ) -> list[tuple[MetaWorkflowNode, str, str, str, str, bool]]:
-        """Build `(node, color, status_label, glyph, tag, working)` entries for `Workflow v1..v3`."""
-        stage_names = {
-            "bootstrap": "Bootstrap",
-            "probe": "Post-probe",
-            "co_evolve": "Co-evolve",
-        }
-        specs: list[tuple[MetaWorkflowNode, str, str, str, str, bool]] = []
-        for record in manifest.history:
-            final_converged = manifest.converged and record.revision == manifest.revision
-            color = COLOR_GREEN if final_converged else COLOR_LAVENDER
-            tag = (
-                self.app.tr("Converged")
-                if final_converged
-                else self.app.tr("{count} files").format(count=len(record.changed_files))
-            )
-            specs.append(
-                (
-                    MetaWorkflowNode(record.revision),
-                    color,
-                    self.app.tr(stage_names.get(record.stage, "Post-probe")),
-                    "✓",
-                    tag,
-                    False,
-                )
-            )
-        if live and manifest.is_evolving_round and manifest.revision < manifest.max_revisions:
-            next_rev = manifest.revision + 1
-            is_bootstrap = manifest.resolved_active_stage() == "bootstrapping"
-            specs.append(
-                (
-                    MetaWorkflowNode(next_rev),
-                    COLOR_LAVENDER,
-                    self.app.tr("Bootstrapping…" if is_bootstrap else "Evolving…"),
-                    "●",
-                    self.app.team_graph.localize_group_badge("meta"),
-                    True,
-                )
-            )
-        elif not specs:
-            specs.append(
-                (
-                    MetaWorkflowNode(1),
-                    COLOR_LAVENDER,
-                    self.app.tr("Probing") if live else self.app.tr("Paused"),
-                    "◌",
-                    self.app.team_graph.localize_group_badge("meta"),
-                    False,
-                )
-            )
-        return specs
 
     def update_selection(self, selected: GraphNode | None) -> None:
         """Update deselected/selected card borders and connected lineage wires without re-layout."""
@@ -902,10 +937,22 @@ class ExplorationGraph(ScrollView):
         glyph: str = "",
     ) -> tuple[str, str]:
         """Return `(badge_text, style)` showing `Baseline` on `#0` or parent `#ID`s on child nodes."""
+        if self.zoom_percent <= 50:
+            return ("", "dim")
         if key == BASELINE_ID:
             return (self.app.tr("Baseline"), "dim")
         if item is None or not item.parent_exploration_ids:
             return ("", "dim")
+        if self.zoom_percent < 100:
+            if len(item.parent_exploration_ids) <= 1:
+                return ("", "dim")
+            parents = item.parent_exploration_ids
+            compact = (
+                " ".join(f"#{pid}" for pid in parents[:3])
+                if len(parents) <= 3
+                else " ".join(f"#{pid}" for pid in parents[:2]) + " …"
+            )
+            return (compact, "dim")
         left_cells = Text(f"{glyph} {status_label}".strip(), no_wrap=True).cell_len
         max_cells = max(10, self.box_width - 4 - min(left_cells, 16) - 2)
         return (
@@ -916,6 +963,87 @@ class ExplorationGraph(ScrollView):
             ),
             "dim",
         )
+
+    def zoom_card_body_rows(
+        self,
+        item: ExplorationItem | None,
+        status: DisplayStatus | None,
+    ) -> tuple[tuple[str, str], ...]:
+        """Return zoom-appropriate body rows (`0` at 50%, `0..1` at 75%, `1..3` at 100%+)."""
+        if self.zoom_percent <= 50:
+            return ()
+        rows = self.card_body_rows(item, status)
+        if self.zoom_percent < 100:
+            if item is None:
+                return ()
+            has_signal = bool(
+                item.measurements
+                or item.cleanup_pending
+                or item.branch_stop_reason
+                or (status == "experimenting" and item.estimated_seconds)
+            )
+            return rows[:1] if has_signal else ()
+        return rows
+
+    def mini_card_rails(
+        self,
+        key: str,
+        item: ExplorationItem | None,
+        *,
+        status: DisplayStatus | None,
+        status_label: str,
+        glyph: str,
+    ) -> tuple[str, str, str]:
+        """Return `(header_left, header_right, header_right_style)` for `50%` 3-row mini cards."""
+        left = f"#{key} {glyph}".strip()
+        if item is None:
+            return (left, "", "dim")
+        if key == BASELINE_ID:
+            return (left, self.app.tr("Baseline"), "dim")
+
+        valid_measured = [
+            m for m in item.measurements if m.status == "valid" and m.value is not None
+        ]
+        if valid_measured:
+            chosen = select_card_measurements(
+                valid_measured, self.app.baselines, is_baseline=False, max_rows=1
+            )
+            if chosen:
+                lead = chosen[0]
+                gain = improvement_percent(lead, self.app.baselines.get(comparison_key(lead)))
+                if gain is not None:
+                    if gain > 0.05:
+                        delta = (
+                            f"↓{format_improvement_percent(abs(gain)).lstrip('+')}"
+                            if lead.direction == "lower"
+                            else format_improvement_percent(gain)
+                        )
+                        return (left, delta, f"bold {COLOR_GREEN}")
+                    if gain < -0.05:
+                        delta = (
+                            f"↑{format_improvement_percent(abs(gain)).lstrip('+')}"
+                            if lead.direction == "lower"
+                            else format_improvement_percent(gain)
+                        )
+                        return (left, delta, COLOR_ROSE)
+                    return (left, "0%", "dim")
+                return (left, format_card_metric(lead.value, lead.unit, sig_figs=3), COLOR_SKY)
+
+        if any(m.status == "reference" and m.value is not None for m in item.measurements):
+            return (left, self.app.tr("Screen"), COLOR_SKY)
+        if any(m.status == "failed" for m in item.measurements):
+            return (left, self.app.tr("Failed"), COLOR_ROSE)
+        if len(item.parent_exploration_ids) >= 2:
+            parents = item.parent_exploration_ids
+            merge_tag = (
+                " ".join(f"#{pid}" for pid in parents[:2])
+                if len(parents) <= 2
+                else f"#{parents[0]} …"
+            )
+            return (left, merge_tag, "dim")
+        if status in ACTIVE_STATUSES or status == "queued_for_experiment":
+            return (left, status_label, "dim")
+        return (left, "", "dim")
 
     def card_footer(
         self,
@@ -996,12 +1124,11 @@ class ExplorationGraph(ScrollView):
                 is_baseline=True,
                 max_rows=2,
             )
-            ref_label = self.app.tr("(ref)")
             return tuple(
                 (
-                    format_reference_card_footer(
+                    format_unscored_card_footer(
                         measurement,
-                        ref_label=ref_label,
+                        total_count=1,
                         multi_condition=multi_condition,
                         language=language,
                         inner_width=inner_width,
@@ -1082,6 +1209,10 @@ class ExplorationGraph(ScrollView):
     @property
     def box_width(self) -> int:
         """Return the terminal cells reserved for cards and skip rails at the current zoom."""
+        if self.zoom_percent == 50:
+            return 26
+        if self.zoom_percent == 75:
+            return 32
         return BOX_WIDTH * self.zoom_percent // 100
 
     def change_zoom(self, step: int) -> bool:
@@ -1140,6 +1271,9 @@ class ExplorationGraph(ScrollView):
 
     def on_click(self, event: events.Click) -> None:
         """Select the exploration or Watchdog card containing the clicked canvas cell."""
+        if self.pan_suppress_click:
+            self.pan_suppress_click = False
+            return
         point = Offset(
             event.x + int(self.scroll_offset.x),
             event.y + int(self.scroll_offset.y) - self.vertical_pad_offset(),
@@ -1207,6 +1341,10 @@ class RenderedCard:
     body_rows: tuple[tuple[str, str], ...]
     working: bool
     width: int = BOX_WIDTH
+    mini: bool = False
+    header_left: str = ""
+    header_right: str = ""
+    header_right_style: str = ""
     baked: BakedCometBox | None = field(default=None, repr=False)
     painted_tick: int | None = None
 
@@ -1412,14 +1550,14 @@ def format_parent_lineage_tag(
     spaced = prefix + ", ".join(refs)
     if Text(spaced, no_wrap=True).cell_len <= max_cells:
         return spaced
-    compact = prefix + ",".join(refs)
+    compact = prefix + " ".join(refs)
     if Text(compact, no_wrap=True).cell_len <= max_cells:
         return compact
     for count in range(len(refs) - 1, 0, -1):
-        truncated = f"{prefix}{','.join(refs[:count])} +{len(refs) - count}"
+        truncated = f"{prefix}{' '.join(refs[:count])} …"
         if Text(truncated, no_wrap=True).cell_len <= max_cells:
             return truncated
-    return f"{prefix}{refs[0]}" + (f" +{len(refs) - 1}" if len(refs) > 1 else "")
+    return f"{prefix}{refs[0]}" + (" …" if len(refs) > 1 else "")
 
 
 def compact_condition_label(condition: str) -> str:
@@ -1587,12 +1725,28 @@ def format_metric_tag(
     return full_tag, short_metric
 
 
-def fit_card_candidates(candidates: Sequence[str], *, inner_width: int = INNER_WIDTH) -> str:
-    """Return the first candidate fitting within `inner_width` cells without mid-unit truncation."""
+def fit_card_candidates(
+    candidates: Sequence[str],
+    *,
+    inner_width: int = INNER_WIDTH,
+    preserve_suffix: str = "",
+) -> str:
+    """Return the first candidate fitting within `inner_width`, keeping `preserve_suffix` intact."""
     for candidate in candidates:
         if Text(candidate, no_wrap=True).cell_len <= inner_width:
             return candidate
-    return candidates[-1]
+    fallback = candidates[-1]
+    if preserve_suffix:
+        suffix_t = Text(preserve_suffix, no_wrap=True)
+        if suffix_t.cell_len < inner_width and fallback.endswith(preserve_suffix):
+            stem = fallback[: -len(preserve_suffix)].rstrip()
+            budget = inner_width - suffix_t.cell_len - 1
+            if budget >= 2:
+                stem_t = Text(stem, no_wrap=True)
+                stem_t.truncate(budget, overflow="ellipsis")
+                return f"{stem_t.plain} {preserve_suffix}"
+            return preserve_suffix
+    return fallback
 
 
 def format_scored_metric_row(
@@ -1620,7 +1774,7 @@ def format_scored_metric_row(
         style = "dim"
         change = "(0%)"
 
-    full_tag, _ = format_metric_tag(
+    full_tag, short_metric = format_metric_tag(
         measurement, multi_condition=multi_condition, language=language
     )
     val_full = format_card_metric(measurement.value, measurement.unit, sig_figs=4)
@@ -1630,9 +1784,12 @@ def format_scored_metric_row(
             f"{full_tag} {val_full} {change}",
             f"{full_tag} {val_compact} {change}",
             f"{full_tag} {val_compact}{change}",
+            f"{short_metric} {val_compact} {change}",
             f"{full_tag} {change}",
+            f"{short_metric} {change}",
         ),
         inner_width=inner_width,
+        preserve_suffix=change,
     )
     return text, style
 
@@ -1667,31 +1824,6 @@ def format_unscored_card_footer(
             f"{full_tag} {val_compact} {more}",
             f"{short_metric} {val_compact} {more}",
             f"{full_tag} {val_compact}",
-        ),
-        inner_width=inner_width,
-    )
-
-
-def format_reference_card_footer(
-    measurement: ExperimentMetricResult,
-    *,
-    ref_label: str,
-    multi_condition: bool,
-    language: UiLanguage,
-    inner_width: int = INNER_WIDTH,
-) -> str:
-    """Build a reference-only footer (`C=16 输出吞吐 75.6 tok/s (参考)`) within `inner_width`."""
-    full_tag, short_metric = format_metric_tag(
-        measurement, multi_condition=multi_condition, language=language
-    )
-    val_full = format_card_metric(measurement.value, measurement.unit, sig_figs=4)
-    val_compact = format_card_metric(measurement.value, measurement.unit, sig_figs=3)
-    return fit_card_candidates(
-        (
-            f"{full_tag} {val_full} {ref_label}",
-            f"{full_tag} {val_compact} {ref_label}",
-            f"{short_metric} {val_compact} {ref_label}",
-            f"{full_tag} {ref_label}",
         ),
         inner_width=inner_width,
     )
@@ -1969,6 +2101,27 @@ def bake_comet_box(
 
 def bake_node_card(card: RenderedCard) -> BakedCometBox:
     """Pre-bake static and animated frames for an `ExplorationGraph` card with multi-row metrics."""
+    if card.mini:
+        clean_title = " ".join((card.title or card.status_label).split())
+        title_style = "bold" if card.selected else ("dim" if card.muted else "")
+        mini_row = padded_card_line(Text(clean_title, style=title_style, no_wrap=True), card.width)
+
+        def build_mini_interior(_spinner: str | None) -> list[Text]:
+            return [mini_row]
+
+        return bake_comet_box(
+            width=card.width,
+            height=card.height,
+            color=card.color,
+            selected=card.selected,
+            muted=card.muted,
+            working=card.working,
+            interior_builder=build_mini_interior,
+            header_left=card.header_left,
+            header_right=card.header_right,
+            header_right_style=card.header_right_style,
+        )
+
     title_row = format_title_row(card)
     rendered_body = [
         format_body_row(text, style, width=card.width, muted=card.muted, selected=card.selected)
@@ -1986,6 +2139,9 @@ def bake_node_card(card: RenderedCard) -> BakedCometBox:
         muted=card.muted,
         working=card.working,
         interior_builder=build_interior,
+        header_left=card.header_left,
+        header_right=card.header_right,
+        header_right_style=card.header_right_style,
     )
 
 
@@ -2160,8 +2316,13 @@ def layout(
                 if body_row_counts is not None and str(key) in body_row_counts
                 else count_default_body_rows(by_id.get(str(key)))
             )
-            min_card_h = max(card_height, 4 + (row_count or 0))
-            in_deg_h = 2 * (in_deg // 2) + 3
+            base_chrome_rows = 2 if card_height <= 3 else 4
+            min_card_h = max(card_height, base_chrome_rows + (row_count or 0))
+            in_deg_h = (
+                (3 if in_deg <= 3 else in_deg + 1)
+                if card_height <= 3
+                else 2 * (in_deg // 2) + 3
+            )
             heights[key] = max(min_card_h, in_deg_h)
 
     max_depth = max(columns)

@@ -14,7 +14,12 @@ import forersi
 from forersi.utils.terminal import run_terminal
 
 
-async def prepare_progress_runtime(session_name: str) -> Path | None:
+async def prepare_progress_runtime(
+    session_name: str,
+    *,
+    known_session_dir: Path | None = None,
+    server_running: bool = False,
+) -> Path | None:
     """Stage `work-progress-pane.pyz` inside the terminal session directory on macOS.
 
     Called by `TuiRunner.start_server()`. Returns `None` on non-macOS platforms, where the pane
@@ -28,7 +33,7 @@ async def prepare_progress_runtime(session_name: str) -> Path | None:
 
     Archive preparation flow:
         `sys.platform != "darwin"` --> return `None`
-        query `session info --json`:
+        resolve `session_dir` (direct path when `known_session_dir` is supplied, else `session info --json`):
             +-- non-editable & `.pyz` exists & server running --> reuse `target`
             +-- editable & `.pyz` newer than all `forersi/**/*.py` with matching member set
             |                                                 --> reuse `target`
@@ -36,18 +41,26 @@ async def prepare_progress_runtime(session_name: str) -> Path | None:
     """
     if sys.platform != "darwin":
         return None
-    result = await run_terminal(
-        ["session", "info", "--json"], session_name, capture_output=True
-    )
-    session = json.loads(result.stdout)
-    target = Path(session["session_dir"]) / "work-progress-pane.pyz"
+    if known_session_dir is not None:
+        session_dir = known_session_dir
+        running = server_running
+    else:
+        result = await run_terminal(
+            ["session", "info", "--json"], session_name, capture_output=True
+        )
+        session = json.loads(result.stdout)
+        session_dir = Path(session["session_dir"])
+        running = bool(session["running"])
+    target = session_dir / "work-progress-pane.pyz"
+    stamp_path = session_dir / "work-progress-pane.stamp.json"
     origin = distribution("forersi").read_text("direct_url.json")
     editable = bool(origin and json.loads(origin).get("dir_info", {}).get("editable"))
-    if not editable and session["running"] and target.is_file():
+    if not editable and running and target.is_file():
         return target
 
     sources: list[tuple[Path, str]] = []
     editable_roots: tuple[str, ...] = ()
+    max_source_mtime_ns = 0
     if editable:
         package = Path(forersi.__file__).resolve().parent
         editable_roots = tuple(
@@ -55,11 +68,16 @@ async def prepare_progress_runtime(session_name: str) -> Path | None:
             for entry in sys.path
             if entry and Path(entry).resolve() == package.parent
         )
-        sources = [
-            (source, source.relative_to(package.parent).as_posix())
-            for source in package.rglob("*.py")
-        ]
-        if archive_matches_sources(target, sources):
+        for source in package.rglob("*.py"):
+            mtime_ns = source.stat().st_mtime_ns
+            max_source_mtime_ns = max(max_source_mtime_ns, mtime_ns)
+            sources.append((source, source.relative_to(package.parent).as_posix()))
+        if archive_matches_sources(
+            target,
+            sources,
+            max_source_mtime_ns=max_source_mtime_ns,
+            stamp_path=stamp_path,
+        ):
             return target
 
     # Switch out of the project working directory immediately so UI imports never probe cwd.
@@ -85,19 +103,40 @@ async def prepare_progress_runtime(session_name: str) -> Path | None:
             )
         staged.close()
         Path(staged.name).replace(target)
+    if editable:
+        write_archive_stamp(stamp_path, target, len(sources), max_source_mtime_ns)
     return target
 
 
-def archive_matches_sources(target: Path, sources: list[tuple[Path, str]]) -> bool:
+def archive_matches_sources(
+    target: Path,
+    sources: list[tuple[Path, str]],
+    *,
+    max_source_mtime_ns: int | None = None,
+    stamp_path: Path | None = None,
+) -> bool:
     """Return `True` when `target` is newer than every file in `sources` with the identical `.py` member set."""
     try:
         target_mtime_ns = target.stat().st_mtime_ns
-        max_source_mtime_ns = max(
-            (source.stat().st_mtime_ns for source, _ in sources),
-            default=0,
+        resolved_max_mtime_ns = (
+            max_source_mtime_ns
+            if max_source_mtime_ns is not None
+            else max((source.stat().st_mtime_ns for source, _ in sources), default=0)
         )
-        if target_mtime_ns < max_source_mtime_ns:
+        if target_mtime_ns < resolved_max_mtime_ns:
             return False
+        if stamp_path is not None and stamp_path.is_file():
+            try:
+                stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(stamp, dict)
+                    and stamp.get("archive_mtime_ns") == target_mtime_ns
+                    and stamp.get("source_count") == len(sources)
+                    and stamp.get("max_source_mtime_ns") == resolved_max_mtime_ns
+                ):
+                    return True
+            except (OSError, ValueError):
+                pass
         with ZipFile(target, "r") as archive:
             names = archive.namelist()
     except (OSError, BadZipFile):
@@ -105,4 +144,30 @@ def archive_matches_sources(target: Path, sources: list[tuple[Path, str]]) -> bo
     if "__main__.py" not in names:
         return False
     bundled_py = {name for name in names if name.startswith("forersi/") and name.endswith(".py")}
-    return bundled_py == {arcname for _, arcname in sources}
+    matched = bundled_py == {arcname for _, arcname in sources}
+    if matched and stamp_path is not None:
+        write_archive_stamp(stamp_path, target, len(sources), resolved_max_mtime_ns)
+    return matched
+
+
+def write_archive_stamp(
+    stamp_path: Path,
+    target: Path,
+    source_count: int,
+    max_source_mtime_ns: int,
+) -> None:
+    """Record `(archive_mtime_ns, source_count, max_source_mtime_ns)` so repeat opens skip `ZipFile` scans."""
+    try:
+        stamp_path.write_text(
+            json.dumps(
+                {
+                    "archive_mtime_ns": target.stat().st_mtime_ns,
+                    "source_count": source_count,
+                    "max_source_mtime_ns": max_source_mtime_ns,
+                },
+                separators=(",", ":"),
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass

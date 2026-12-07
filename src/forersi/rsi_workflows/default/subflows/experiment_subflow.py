@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Coordinate the Experimenter team, measurement dispatch, and experiment report settlement.
+"""Coordinate the Experimenter team, menu self-selection, and experiment report settlement.
 
 When the task enables `Experimenter` allocations, `ExperimentSubflow` reuses an existing
 `shared/experiment_runbook.md` (or prepares one once on the first resident `Experimenter`),
 starts resident `Experimenter`s from clean zero-context conversations up to the configured
 quota, tracks each queued or active run in a single cohesive `ExperimentEntry` inside
-`self.entries`, delegates shared-pool exclusivity and warm lineage ranking to
-`experiment_leases.py` and checkpoint/fault recovery to `experiment_recovery.py`, and dispatches
-approved experiments with baseline `#0` priority and multi-unit anti-starvation coalescing.
+`self.entries`, delegates shared-pool exclusivity and warm lineage tracking to
+`experiment_leases.py` and checkpoint/fault recovery to `experiment_recovery.py`, settles
+mandatory `#0` and resumed interrupted runs first, and wakes idle `Experimenter`s to inspect the
+full pending candidate menu and atomically claim or return queued items themselves.
 When `Experimenter` is omitted, entries use `mode="external"` and wait for operator reports
 relayed via the Coordinator.
 """
@@ -47,9 +48,9 @@ from forersi.workflow_runtimes.workgroup import Workgroup
 
 from ..agents.experimenter import ExperimenterAgent
 from ..checkpoint import (
+    EXPERIMENTERS_WORKGROUP_NAME,
     DefaultWorkflowCheckpoint,
     EvaluationMode,
-    ExperimenterGroupCheckpoint,
     ExperimentQueueHint,
     InterruptedRunCheckpoint,
     QueuePriority,
@@ -60,6 +61,7 @@ from .experiment_leases import (
     describe_member_runs,
     describe_member_warm_state,
     describe_peer_runs,
+    describe_warm_units,
     detach_member_warm_ownership,
     free_units,
     free_units_excluding,
@@ -68,13 +70,11 @@ from .experiment_leases import (
     member_warm_affinity,
     ordered_waiting_ids,
     queued_experiment_summaries,
-    record_fast_lane_dispatch,
     record_unit_warm_state,
     resolve_queue_blocker,
     resource_assignments,
     reusable_member_units,
     unblock_satisfied_deferrals,
-    unit_warm_level,
     validate_lease_units,
 )
 from .experiment_recovery import (
@@ -90,7 +90,9 @@ from .experiment_recovery import (
     snapshot_interrupted_runs,
 )
 from .experiment_tracking import (
+    AUTO_EARLY_CHECK_MIN_ESTIMATE_SECONDS,
     DEFAULT_CHECK_INTERVAL_SECONDS,
+    EXTERNAL_CAPACITY_BACKOFF_SECONDS,
     MAX_CHECK_INTERVAL_SECONDS,
     MIN_CHECK_INTERVAL_SECONDS,
     MIN_OVERRUN_CHECK_SECONDS,
@@ -111,7 +113,6 @@ if TYPE_CHECKING:
     from ..workflow import DefaultWorkflow
 
 CONTINUOUS_PIPELINE_RESET_TOKENS = 180_000
-EXPERIMENTS_WORKGROUP_NAME = "experiments"
 
 type ExperimentTrackingState = Literal["running", "waiting_for_capacity"]
 
@@ -126,7 +127,9 @@ class ExperimentSubflow:
                     once when absent; start zero-context resident Experimenters) --> `adopt_interrupted_runs`
         [idle Experimenter between turns]
             --> Priority 1: `check_member_experiments` (PID exited or `next_check_at` elapsed)
-            --> Priority 2: capacity-aware `measure_exploration_items` (`#0` first, anti-starvation FIFO)
+            --> Priority 2: `#0` / resumed `measure_exploration_items`, else candidate menu `select_and_measure_menu`
+                +-- `claim_experiment`          --> atomically lease free/multiplexed units on chosen item
+                +-- `return_queued_experiment`  --> retire duplicate/falsified item or return fixable spec defect
                 +-- `submit_experiment_report`  --> release lease to shared pool & resolve Future
                 +-- `track_experiment(running)` --> keep lease in `entry.running`; free turn
                 +-- `track_experiment(waiting_for_capacity)` --> return lease to pool & coalesce units
@@ -149,11 +152,13 @@ class ExperimentSubflow:
         self.dormant_members: list[ExperimenterAgent] = []
         self.busy_members: set[ExperimenterAgent] = set()
         self.member_capacity: dict[ExperimenterAgent, MemberCapacityMode] = {}
-        self.saved_experimenter_groups: deque[ExperimenterGroupCheckpoint] = deque()
+        self.saved_experimenter_names: deque[str] = deque()
 
         self.pending_team_revision: TaskRevision | None = None
         self.starting_groups: set[asyncio.Task[object]] = set()
         self.runbook_study_attempted = False
+        self.cleanup_in_progress = False
+        self.last_cleanup_attempt_at = 0.0
         self.consecutive_team_failures = 0
         self.consecutive_experiment_failures = 0
         self.dispatch_requested = asyncio.Event()
@@ -216,8 +221,8 @@ class ExperimentSubflow:
                                 entry.deferred_by.clear()
 
                         # Invariant: Even while new measurement claims are paused for a team resize,
-                        # idle Experimenters still check draining background runs.
-                        if self.can_start_measurements or has_active:
+                        # idle Experimenters still check draining background runs and clear cleanup holds.
+                        if self.can_start_measurements or has_active or has_cleanup:
                             self.dispatch_to_idle_experimenters(tasks)
 
                         blocker = resolve_queue_blocker(self)
@@ -414,7 +419,221 @@ class ExperimentSubflow:
         if member not in self.busy_members:
             return False
         calls = member.active_step_calls
-        return calls is None or (calls.step != "settle_experiments" and calls.attempt_number == 1)
+        return calls is None or (
+            calls.expected.step != "settle_experiments" and calls.attempt_number == 1
+        )
+
+    def claim_member_experiment(
+        self,
+        member: ExperimenterAgent,
+        exploration_id: str,
+        resource_ids: list[str],
+        reason: str,
+    ) -> dict[str, object]:
+        """Atomically claim a queued candidate from the menu onto `member` with `resource_ids`."""
+        if (stop_reason := self.workflow.task.stop_reason) is not None:
+            raise ValueError(stop_reason)
+        if member not in self.members or member.state in (AgentState.RETIRED, AgentState.FAILED):
+            raise ValueError("Only active resident Experimenters may claim experiments.")
+        clean_id = exploration_id.strip()
+        entry = self.entries.get(clean_id)
+        remaining_ids = [
+            str(row["exploration_id"])
+            for row in queued_experiment_summaries(self, member, exclude_id=clean_id)
+        ]
+        if entry is None:
+            raise ValueError(
+                f"Exploration item {clean_id!r} is no longer in the experiment queue. "
+                f"Remaining unclaimed queued items: {remaining_ids}; free resources: {list(free_units(self))}."
+            )
+        if entry.is_active_assignment:
+            if entry.owner is member:
+                updated = self.set_member_resources(
+                    member, resource_ids, reason, exploration_id=clean_id
+                )
+                return {**updated, **self.item_menu_paths(clean_id)}
+            holder = entry.owner.get_full_name() if entry.owner is not None else "another Experimenter"
+            raise ValueError(
+                f"Item #{clean_id} was already claimed by {holder} on {list(entry.leased_units)}. "
+                f"Remaining unclaimed queued items: {remaining_ids}; free resources: {list(free_units(self))}."
+            )
+        if not self.can_start_measurements:
+            raise ValueError("New experiment claims are paused while the team resizes.")
+        if not entry.is_team_waiting:
+            raise ValueError(
+                f"Item #{clean_id} cannot be claimed in phase {entry.phase!r}. "
+                f"Remaining unclaimed queued items: {remaining_ids}; free resources: {list(free_units(self))}."
+            )
+        if not self.accepts_experiment_member(entry, member):
+            raise ValueError(
+                f"Interrupted item #{clean_id} is reserved for {entry.resume_pin.owner if entry.resume_pin else 'its prior owner'}."
+            )
+        if not self.can_expand_member_lease(member):
+            raise ValueError("Claim new experiments during an initial menu or launch turn, not a settle-only retry.")
+
+        free_before = set(free_units(self))
+        requested = validate_lease_units(
+            self, member, clean_id, resource_ids, allow_new_free_units=True
+        )
+        item = self.exploration_pool.get(clean_id)
+        total_units = max(1, len(self.resource_units))
+        raw_need = max(1, item.required_units)
+        needed = 1 if raw_need > total_units else raw_need
+        if len(requested) < needed:
+            raise ValueError(
+                f"Item #{clean_id} requires at least {needed} resource unit(s), got {list(requested)}. "
+                "Claim enough units or call track_experiment(..., state='waiting_for_capacity', required_units=...)."
+            )
+        if not any(unit in free_before for unit in requested) and self.member_capacity.get(member) == "multiplex_once":
+            self.member_capacity.pop(member, None)
+
+        entry.assign_launch(member, requested, monotonic(), note=reason.strip())
+        member.turn_claimed_ids.add(clean_id)
+        member.record_turn_node_id(clean_id)
+        notice = f"{member.get_full_name()} claimed item {clean_id} on {', '.join(requested)}. {reason.strip()}"
+        self.exploration_pool.update(
+            clean_id,
+            status="experimenting",
+            experimenter_name=member.agent_name,
+            experimenter_model=member.agent_runtime.agent_config.model,
+            experiment_summary=None,
+            record_entry=f"\n{notice}\n",
+        )
+        self.workflow.save_checkpoint()
+        self.dispatch_requested.set()
+        if hasattr(self.workflow, "exploration"):
+            self.workflow.exploration.wake_dispatcher()
+        return {
+            "exploration_id": clean_id,
+            "leased_resources": list(requested),
+            "free_resources": list(free_units(self)),
+            "active_leases": resource_assignments(self),
+            "peer_active_runs": describe_peer_runs(self, member),
+            **self.item_menu_paths(clean_id),
+        }
+
+    def return_member_queued_experiment(
+        self,
+        member: ExperimenterAgent,
+        exploration_id: str,
+        reason: str,
+        *,
+        retire: bool = True,
+    ) -> dict[str, object]:
+        """Return or retire an unstarted queued/claimed candidate without spending GPU runtime."""
+        from ..workspaces import reclaim_retired_workspaces
+
+        if (stop_reason := self.workflow.task.stop_reason) is not None:
+            raise ValueError(stop_reason)
+        if member not in self.members or member.state in (AgentState.RETIRED, AgentState.FAILED):
+            raise ValueError("Only active resident Experimenters may return queued experiments.")
+        clean_id = exploration_id.strip()
+        clean_reason = reason.strip()
+        if not clean_id or not clean_reason:
+            raise ValueError("Both exploration_id and a concrete reason are required.")
+        if clean_id == BASELINE_ID:
+            raise ValueError("Baseline #0 must be measured or reported via submit_experiment_report, not returned.")
+
+        entry = self.entries.get(clean_id)
+        if entry is None:
+            raise ValueError(f"Exploration item {clean_id!r} is no longer in the experiment queue.")
+        if entry.resume_pin is not None:
+            raise ValueError(
+                f"Item #{clean_id} is an interrupted run holding a resume pin; inspect and settle it directly."
+            )
+        if entry.phase == "running":
+            raise ValueError(
+                f"Item #{clean_id} already has a tracked running job; stop it and call submit_experiment_report instead."
+            )
+        if entry.phase == "cleanup_pending":
+            raise ValueError(
+                f"Item #{clean_id} is awaiting cleanup confirmation; call confirm_experiment_cleanup instead."
+            )
+        if entry.phase == "launching" and entry.owner is not member:
+            holder = entry.owner.get_full_name() if entry.owner is not None else "another Experimenter"
+            raise ValueError(f"Item #{clean_id} is currently claimed by {holder}.")
+
+        self.exploration_pool.get(clean_id)
+        had_leased = bool(entry.leased_units)
+        self.entries.pop(clean_id, None)
+        member.turn_claimed_ids.discard(clean_id)
+        member.turn_settled_ids.add(clean_id)
+        member.record_turn_node_id(clean_id)
+        actor = member.get_full_name()
+
+        if retire:
+            entry.completion.cancel()
+            stop_note = f"Retired from experiment queue by {actor}: {clean_reason}"
+            self.exploration_pool.update(
+                clean_id,
+                status="retired",
+                cleanup_pending=False,
+                experiment_summary=f"Retired from queue ({member.agent_name}): {clean_reason}"[:240],
+                branch_stop_reason=stop_note,
+                record_entry=f"\n**Retired from experiment queue ({actor}):** {clean_reason}\n",
+            )
+            exploration = getattr(self.workflow, "exploration", None)
+            protected = (
+                exploration.active_continuation_parent_ids()
+                if exploration is not None
+                else ()
+            )
+            reclaim_retired_workspaces(
+                self.exploration_pool,
+                self.workflow.workspaces_directory,
+                protected_parent_ids=protected,
+                shared_cache=self.workflow.shared_cache,
+            )
+        else:
+            self.exploration_pool.update(
+                clean_id,
+                status="exploring",
+                cleanup_pending=False,
+                experiment_result=(
+                    f"Returned unmeasured before hardware launch by {actor}:\n\n{clean_reason}"
+                ),
+                experiment_summary=f"Returned before launch: {clean_reason}"[:240],
+                measurements=[],
+                record_entry=f"\n**Returned to Explorer before launch ({actor}):** {clean_reason}\n",
+            )
+            if not entry.completion.done():
+                entry.completion.set_result(clean_id)
+
+        if had_leased:
+            unblock_satisfied_deferrals(self, released_owner=member, exclude_item_id=clean_id)
+        self.workflow.save_checkpoint()
+        self.workflow.request_report_refresh()
+        self.dispatch_requested.set()
+        if hasattr(self.workflow, "exploration"):
+            self.workflow.exploration.wake_dispatcher()
+        return {
+            "exploration_id": clean_id,
+            "status": "retired" if retire else "returned_to_explorer",
+            "free_resources": list(free_units(self)),
+            "queued_count": len(self.unassigned_waiting_ids),
+        }
+
+    def item_menu_paths(self, item_id: str) -> dict[str, str]:
+        """Return workspace, artifact, record, and report file paths for `item_id`."""
+        item = self.exploration_pool.get(item_id)
+        artifacts_dir = (
+            self.exploration_pool.item_directory(item_id, item.name) / "artifacts"
+        ).resolve()
+        return {
+            "code_workspace_path": str(item.code_workspace_path or ""),
+            "artifacts_directory": str(artifacts_dir),
+            "exploration_record_path": str(
+                self.exploration_pool.exploration_record_path(item_id, name=item.name)
+            ),
+            "report_path": str(
+                self.exploration_pool.item_file(item_id, EXPERIMENT_REPORT_FILENAME, name=item.name)
+            ),
+            "report_markdown_path": str(
+                self.exploration_pool.item_file(
+                    item_id, EXPERIMENT_REPORT_MARKDOWN_FILENAME, name=item.name
+                )
+            ),
+        }
 
     def set_member_resources(
         self,
@@ -444,6 +663,8 @@ class ExperimentSubflow:
         )
         prior_units = entry.leased_units
         entry.leased_units = requested
+        if entry.phase == "launching" and reason.strip():
+            entry.launch_note = reason.strip()
         if entry.phase == "running" and entry.running is not None:
             added_units = set(requested) - set(prior_units)
             if added_units:
@@ -470,6 +691,7 @@ class ExperimentSubflow:
             "leased_resources": list(requested),
             "free_resources": list(free_units(self)),
             "active_leases": resource_assignments(self),
+            "peer_active_runs": describe_peer_runs(self, member),
         }
 
     def set_member_capacity(
@@ -563,7 +785,7 @@ class ExperimentSubflow:
     ) -> asyncio.Future[str] | None:
         """Enqueue an approved exploration item for measurement and return its completion `Future`.
 
-        Called by `ExplorationSubflow.implement_and_review_item`.
+        Called by `ExplorationSubflow.implement_item` and baseline measurement setup.
 
         Routing flow:
             `Experimenter` role present --> `ExperimentEntry(mode='team', phase='queued')`
@@ -631,7 +853,7 @@ class ExperimentSubflow:
         return completion
 
     async def watch_running_experiments(self) -> None:
-        """Poll tracked local PIDs and reminder timers, waking idle owners when runs become due."""
+        """Poll tracked local PIDs, reminder timers, and external-capacity backoff deadlines."""
         while not self.workflow.task.should_stop:
             self.tracking_changed.clear()
             running_entries = [
@@ -639,12 +861,39 @@ class ExperimentSubflow:
                 for entry in self.entries.values()
                 if entry.phase == "running" and entry.running is not None
             ]
-            if not running_entries:
+            backoff_entries = [
+                entry
+                for entry in self.entries.values()
+                if entry.is_team_waiting and entry.retry_not_before > 0.0
+            ]
+            cleanup_retry_at = (
+                self.last_cleanup_attempt_at + EXTERNAL_CAPACITY_BACKOFF_SECONDS
+                if (
+                    self.last_cleanup_attempt_at > 0.0
+                    and not self.cleanup_in_progress
+                    and bool(self.pool_cleanup_pending_ids())
+                )
+                else 0.0
+            )
+            if not running_entries and not backoff_entries and cleanup_retry_at <= 0.0:
                 await self.tracking_changed.wait()
                 continue
 
             now = monotonic()
             next_wakeup: float | None = None
+            if cleanup_retry_at > 0.0:
+                if now >= cleanup_retry_at:
+                    self.last_cleanup_attempt_at = 0.0
+                    self.dispatch_requested.set()
+                else:
+                    next_wakeup = cleanup_retry_at
+            for b_entry in backoff_entries:
+                if now >= b_entry.retry_not_before:
+                    b_entry.retry_not_before = 0.0
+                    b_entry.deferred_by.clear()
+                    self.dispatch_requested.set()
+                elif next_wakeup is None or b_entry.retry_not_before < next_wakeup:
+                    next_wakeup = b_entry.retry_not_before
             for entry in running_entries:
                 run = entry.running
                 if run is None:
@@ -684,15 +933,14 @@ class ExperimentSubflow:
                 await asyncio.wait_for(self.tracking_changed.wait(), timeout=delay)
 
     def dispatch_to_idle_experimenters(self, tasks: asyncio.TaskGroup) -> None:
-        """Dispatch due background checks or capacity-matched FIFO batches across idle Experimenters.
+        """Dispatch due checks, mandatory `#0`/resumed pins, or candidate menu waves to idle Experimenters.
 
-        Priority & anti-starvation scheduling:
-            1. `check_member_experiments`  — tracked PID exited or `next_check_at` elapsed
-            2. `measure_exploration_items` — queue-order matching across idle Experimenters
-               (spreading items evenly across lightest-loaded members and batching multiple
-               free-unit items onto the same turn when free units exceed idle Experimenters),
-               while reserving `free_units` for waiting multi-unit items whenever draining
-               active runs can satisfy their `required_units`
+        Priority scheduling:
+            1. `check_member_experiments`    — tracked PID exited or `next_check_at` elapsed
+            2. `measure_exploration_items`   — mandatory `#0` baseline and `resume_pin` recovery runs
+            3. `select_and_measure_menu`     — candidate menu self-selection across free/multiplexed units
+               (honoring multi-unit `waiting_for_capacity` coalescing reservations)
+            4. `reclaim_member_cleanup_holds` — verify and release `cleanup_pending` resource locks
         """
         idle_entries = [
             (len(self.member_running_ids(member)), index, member)
@@ -702,6 +950,7 @@ class ExperimentSubflow:
         ]
         idle_entries.sort(key=lambda row: (row[0], row[1]))
 
+        idle_for_cleanup: list[ExperimenterAgent] = []
         available_members: list[ExperimenterAgent] = []
         member_order: dict[ExperimenterAgent, int] = {}
         for _, index, member in idle_entries:
@@ -711,137 +960,313 @@ class ExperimentSubflow:
                 self.busy_members.add(member)
                 tasks.create_task(self.check_member_experiments(member, due_ids))
                 continue
+            idle_for_cleanup.append(member)
             if self.can_start_measurements:
                 available_members.append(member)
                 member_order[member] = index
 
-        if not available_members or not self.resource_units:
+        if not idle_for_cleanup or not self.resource_units:
             return
 
         total_units = len(self.resource_units)
-        healthy_pool_size = total_units - len(cleanup_blocked_units(self))
-        active_non_cleanup = sum(1 for e in self.entries.values() if e.is_active_assignment)
-        reserved_free_count = 0
-        batches: dict[ExperimenterAgent, list[str]] = {}
         now = monotonic()
-        considered: set[str] = set()
+        pinned_batches: dict[ExperimenterAgent, list[str]] = {}
 
-        while available_members and not self.workflow.task.should_stop:
-            free = free_units(self)
-            usable_free = free[reserved_free_count:] if reserved_free_count < len(free) else ()
-            item_id = next(
-                (
-                    cid
-                    for cid in ordered_waiting_ids(
-                        self,
-                        active_warm_members=available_members,
-                        free_pool=usable_free,
-                        now=now,
-                    )
-                    if cid not in considered
-                ),
-                None,
-            )
-            if item_id is None:
+        # Stage 1: Settle mandatory non-choice head items (`#0` baseline & `resume_pin` recoveries).
+        mandatory_ids = [
+            cid
+            for cid in ordered_waiting_ids(self, now=now)
+            if cid == BASELINE_ID or self.entries[cid].resume_pin is not None
+        ]
+        for item_id in mandatory_ids:
+            if not available_members or self.workflow.task.should_stop:
                 break
-            considered.add(item_id)
             entry = self.entries[item_id]
             item = self.exploration_pool.get(item_id)
             raw_need = max(1, item.required_units)
             needed = 1 if raw_need > total_units else raw_need
-
+            free = free_units(self)
             ordered_candidates = sorted(
                 available_members,
                 key=lambda m: (
-                    -member_warm_affinity(self, item, m, usable_free, now),
-                    len(self.member_running_ids(m)) + len(batches.get(m, ())),
+                    -member_warm_affinity(self, item, m, free, now),
+                    len(self.member_running_ids(m)) + len(pinned_batches.get(m, ())),
                     member_order[m],
                 ),
             )
             matched_member: ExperimenterAgent | None = None
             initial_lease: tuple[str, ...] = ()
-            used_multiplex = False
-            free_set = set(usable_free)
-            warm_free_entries = sorted(
-                (-lvl, idx, unit)
-                for idx, unit in enumerate(usable_free)
-                if (lvl := unit_warm_level(self, item, unit, free_set, now)) >= 1
-            )
-            preferred_warm = tuple(unit for _, _, unit in warm_free_entries)
             for member in ordered_candidates:
-                if member in entry.deferred_by:
+                if member in entry.deferred_by or not self.accepts_experiment_member(entry, member):
                     continue
-                if not self.accepts_experiment_member(entry, member):
-                    continue
-                existing_batch = batches.get(member, ())
-                if existing_batch and (
-                    item_id == BASELINE_ID or BASELINE_ID in existing_batch
-                ):
+                existing_batch = pinned_batches.get(member, ())
+                if existing_batch and (item_id == BASELINE_ID or BASELINE_ID in existing_batch):
                     continue
                 cap_mode = self.member_capacity.get(member, "normal")
-                has_existing_load = bool(self.member_running_ids(member)) or bool(existing_batch)
-                if (
-                    cap_mode == "paused"
-                    and has_existing_load
-                    and entry.resume_pin is None
-                ):
+                has_load = bool(self.member_running_ids(member)) or bool(existing_batch)
+                if cap_mode == "paused" and has_load and entry.resume_pin is None:
                     continue
                 pinned_for_item = interrupted_item_units(self, item_id, member)
-                member_warm = tuple(
-                    unit
-                    for unit in preferred_warm
-                    if (st := self.unit_warm_states.get(unit)) is not None and st.owner is member
-                )
-                combined_free = tuple(
-                    dict.fromkeys((*pinned_for_item, *member_warm, *preferred_warm, *usable_free))
-                )
+                combined_free = tuple(dict.fromkeys((*pinned_for_item, *free)))
                 if len(combined_free) >= needed:
                     matched_member = member
                     initial_lease = combined_free[:needed]
                     break
-                # Multiplex onto a member's already-leased units ONLY when the Experimenter
-                # proactively advertised headroom via `set_experiment_capacity(accept_additional=True)`,
-                # has no unstarted batch item queued in this wave, and no earlier multi-unit item
-                # is coalescing units (`reserved_free_count == 0`).
-                if (
-                    needed == 1
-                    and not existing_batch
-                    and reserved_free_count == 0
-                    and cap_mode == "multiplex_once"
-                ):
-                    own_units = reusable_member_units(self, member)
-                    accessible = tuple(dict.fromkeys((*combined_free, *own_units)))
-                    if accessible:
-                        matched_member = member
-                        initial_lease = accessible[:1]
-                        used_multiplex = True
-                        break
-
             if matched_member is not None:
-                record_fast_lane_dispatch(self, item_id)
-                if self.member_capacity.get(matched_member) == "multiplex_once":
-                    self.member_capacity.pop(matched_member, None)
-                if used_multiplex:
-                    available_members.remove(matched_member)
                 entry.assign_launch(matched_member, initial_lease, monotonic())
-                batches.setdefault(matched_member, []).append(item_id)
-                active_non_cleanup += 1
-            elif (
-                needed > len(usable_free)
-                and needed <= healthy_pool_size
-                and active_non_cleanup > 0
-            ):
-                # Reserve currently free units so active runs drain into a full multi-unit grant
-                # instead of letting trailing 1-unit items starve `item_id`.
-                reserved_free_count = min(len(free), reserved_free_count + needed)
+                pinned_batches.setdefault(matched_member, []).append(item_id)
 
-        if not batches:
-            return
-        for member, item_ids in batches.items():
+        for member, item_ids in pinned_batches.items():
             self.busy_members.add(member)
+            if member in available_members:
+                available_members.remove(member)
             tasks.create_task(self.measure_exploration_items(member, tuple(item_ids)))
-        if hasattr(self.workflow, "exploration"):
+
+        # Stage 2: Wake idle Experimenters into a candidate menu self-selection wave.
+        waiting_candidates = [
+            cid
+            for cid in ordered_waiting_ids(self, now=now)
+            if cid != BASELINE_ID and self.entries[cid].resume_pin is None
+        ]
+        woke_menu = False
+        if available_members and waiting_candidates and not self.workflow.task.should_stop:
+            usable_free, has_coalescing = self.usable_menu_free_units()
+            actionable_by_member: dict[ExperimenterAgent, tuple[str, ...]] = {}
+            actionable_union: set[str] = set()
+            for member in available_members:
+                act_ids = self.actionable_menu_ids(
+                    member,
+                    waiting_candidates,
+                    usable_free=usable_free,
+                    has_coalescing_hold=has_coalescing,
+                )
+                if act_ids:
+                    actionable_by_member[member] = act_ids
+                    actionable_union.update(act_ids)
+
+            if actionable_by_member and actionable_union:
+                eligible_members = list(actionable_by_member)
+                multiplex_slots = (
+                    sum(
+                        1
+                        for m in eligible_members
+                        if self.member_capacity.get(m) == "multiplex_once"
+                        and bool(reusable_member_units(self, m))
+                    )
+                    if not has_coalescing
+                    else 0
+                )
+                capacity_slots = len(usable_free) + multiplex_slots
+                wave_size = min(len(eligible_members), len(actionable_union), capacity_slots)
+                if wave_size > 0:
+                    def member_wave_key(m: ExperimenterAgent) -> tuple[int, int, int, int]:
+                        best_warm = max(
+                            (
+                                member_warm_affinity(
+                                    self,
+                                    self.exploration_pool.get(cid),
+                                    m,
+                                    usable_free,
+                                    now,
+                                )
+                                for cid in actionable_by_member[m]
+                            ),
+                            default=0,
+                        )
+                        mux_rank = (
+                            0
+                            if not usable_free and self.member_capacity.get(m) == "multiplex_once"
+                            else 1
+                        )
+                        return (-best_warm, mux_rank, len(self.member_running_ids(m)), member_order[m])
+
+                    wave_members = sorted(eligible_members, key=member_wave_key)[:wave_size]
+                    menu_snapshot = tuple(waiting_candidates)
+                    for wave_idx, member in enumerate(wave_members):
+                        self.busy_members.add(member)
+                        peers = tuple(
+                            peer.get_full_name() for peer in wave_members if peer is not member
+                        )
+                        tasks.create_task(
+                            self.select_and_measure_menu(
+                                member,
+                                menu_snapshot,
+                                wave_index=wave_idx + 1,
+                                wave_size=len(wave_members),
+                                wave_peers=peers,
+                            )
+                        )
+                    woke_menu = True
+
+        unassigned_members = [m for m in idle_for_cleanup if m not in self.busy_members]
+        cleanup_ids = self.pool_cleanup_pending_ids()
+        if (
+            cleanup_ids
+            and unassigned_members
+            and not self.cleanup_in_progress
+            and (
+                self.last_cleanup_attempt_at <= 0.0
+                or (now - self.last_cleanup_attempt_at) >= EXTERNAL_CAPACITY_BACKOFF_SECONDS
+            )
+        ):
+            reclaimer = unassigned_members[0]
+            if hasattr(reclaimer, "reclaim_cleanup_holds"):
+                self.cleanup_in_progress = True
+                self.busy_members.add(reclaimer)
+                tasks.create_task(self.reclaim_member_cleanup_holds(reclaimer, cleanup_ids))
+
+        if (pinned_batches or woke_menu) and hasattr(self.workflow, "exploration"):
             self.workflow.exploration.wake_dispatcher()
+
+    def usable_menu_free_units(self) -> tuple[tuple[str, ...], bool]:
+        """Return `(free_units, has_coalescing_hold)` without freezing free units away from 1-unit menu items."""
+        free = free_units(self)
+        if not free:
+            return (), False
+        total_units = max(1, len(self.resource_units))
+        healthy_pool_size = total_units - len(cleanup_blocked_units(self))
+        active_non_cleanup = sum(1 for e in self.entries.values() if e.is_active_assignment)
+        if active_non_cleanup <= 0:
+            return free, False
+        has_coalescing = False
+        for item_id, entry in self.entries.items():
+            if not entry.is_team_waiting or not entry.deferred_by:
+                continue
+            raw_need = max(1, self.exploration_pool.get(item_id).required_units)
+            needed = 1 if raw_need > total_units else raw_need
+            if needed > 1 and needed <= healthy_pool_size and len(free) < needed:
+                has_coalescing = True
+                break
+        return free, has_coalescing
+
+    def actionable_menu_ids(
+        self,
+        member: ExperimenterAgent,
+        candidate_ids: tuple[str, ...] | list[str],
+        *,
+        usable_free: tuple[str, ...],
+        has_coalescing_hold: bool,
+    ) -> tuple[str, ...]:
+        """Return candidate IDs in `candidate_ids` that `member` can currently claim or act upon."""
+        cap_mode = self.member_capacity.get(member, "normal")
+        if cap_mode == "paused" and bool(self.member_running_ids(member)):
+            return ()
+        total_units = max(1, len(self.resource_units))
+        can_multiplex = (
+            not has_coalescing_hold
+            and cap_mode == "multiplex_once"
+            and bool(reusable_member_units(self, member))
+        )
+        actionable: list[str] = []
+        for cid in candidate_ids:
+            entry = self.entries.get(cid)
+            if entry is None or not entry.is_team_waiting or member in entry.deferred_by:
+                continue
+            item = self.exploration_pool.get(cid)
+            raw_need = max(1, item.required_units)
+            needed = 1 if raw_need > total_units else raw_need
+            if len(usable_free) >= needed or (needed == 1 and can_multiplex):
+                actionable.append(cid)
+        return tuple(actionable)
+
+    def has_actionable_menu_capacity(self, member: ExperimenterAgent) -> bool:
+        """Return True while at least one unclaimed candidate can still be claimed by `member`."""
+        if not self.can_start_measurements:
+            return False
+        waiting_candidates = [
+            cid
+            for cid in ordered_waiting_ids(self)
+            if cid != BASELINE_ID and self.entries[cid].resume_pin is None
+        ]
+        if not waiting_candidates:
+            return False
+        usable_free, has_coalescing = self.usable_menu_free_units()
+        return bool(
+            self.actionable_menu_ids(
+                member,
+                waiting_candidates,
+                usable_free=usable_free,
+                has_coalescing_hold=has_coalescing,
+            )
+        )
+
+    async def select_and_measure_menu(
+        self,
+        member: ExperimenterAgent,
+        menu_item_ids: tuple[str, ...],
+        *,
+        wave_index: int = 1,
+        wave_size: int = 1,
+        wave_peers: tuple[str, ...] = (),
+    ) -> None:
+        """Wake `member` to self-select, claim, launch, or return items from `menu_item_ids`."""
+        failure_reason: str | None = None
+        member.turn_settled_ids.clear()
+        member.turn_claimed_ids.clear()
+        try:
+            if not self.can_start_measurements:
+                return
+            if (
+                self.workflow.has_experiment_runbook()
+                and not member.agent_runtime.has_active_foreground_work()
+                and not member.agent_runtime.awaiting_background_tasks
+            ):
+                running_ids = self.member_running_ids(member)
+                if not running_ids:
+                    with suppress(OSError, RuntimeError):
+                        await member.reset_conversation()
+                elif all(
+                    (run := self.entries[rid].running) is not None and run.pid is not None
+                    for rid in running_ids
+                    if rid in self.entries
+                ):
+                    await member.reset_conversation_if_bloated(
+                        max_prompt_tokens=CONTINUOUS_PIPELINE_RESET_TOKENS,
+                        continuous=True,
+                    )
+            failure_reason = await member.run_experiments(
+                (),
+                menu_item_ids=menu_item_ids,
+                wave_index=wave_index,
+                wave_size=wave_size,
+                wave_peers=wave_peers,
+            )
+            self.consecutive_team_failures = 0
+        except AgentQuotaExhaustedError as error:
+            await failover_exhausted_experimenter(self, member, error)
+        except AgentTransientTurnError as error:
+            await recover_transient_experimenter(self, member, error)
+        except BaseException as error:
+            if first_recoverable_fault(error) is not None:
+                self.workflow.shutting_down = True
+            raise
+        finally:
+            self.busy_members.discard(member)
+            for item_id in tuple(member.turn_claimed_ids):
+                entry = self.entries.get(item_id)
+                if entry is not None and entry.phase == "launching" and entry.owner is member:
+                    if self.workflow.is_resumable_shutdown:
+                        record_fast_shutdown_interruption(self, item_id, fallback_owner=member)
+                    else:
+                        self.finish_measurement(
+                            item_id,
+                            member.unsettled_report(failure_reason or "Measurement interrupted."),
+                        )
+            if (
+                failure_reason is not None
+                and not member.turn_settled_ids
+                and not member.turn_claimed_ids
+                and not self.workflow.shutting_down
+            ):
+                backoff = monotonic() + EXTERNAL_CAPACITY_BACKOFF_SECONDS
+                for cid in menu_item_ids:
+                    if (c_entry := self.entries.get(cid)) is not None and c_entry.is_team_waiting:
+                        c_entry.retry_not_before = max(c_entry.retry_not_before, backoff)
+                self.tracking_changed.set()
+            settle_failed_member_runs(self, member)
+            self.workflow.save_checkpoint()
+            if not self.workflow.shutting_down:
+                self.dispatch_requested.set()
 
     async def measure_exploration_items(
         self,
@@ -859,6 +1284,7 @@ class ExperimentSubflow:
         """
         failure_reason: str | None = None
         member.turn_settled_ids.clear()
+        member.turn_claimed_ids.clear()
         try:
             if not self.can_start_measurements:
                 for item_id in exploration_item_ids:
@@ -882,6 +1308,7 @@ class ExperimentSubflow:
                     item_id,
                     status="experimenting",
                     experimenter_name=member.agent_name,
+                    experimenter_model=member.agent_runtime.agent_config.model,
                     experiment_summary=None,
                     record_entry=f"\n{record_note}\n",
                 )
@@ -894,14 +1321,16 @@ class ExperimentSubflow:
             ):
                 running_ids = self.member_running_ids(member)
                 if not running_ids:
-                    await member.reset_conversation_if_bloated()
+                    with suppress(OSError, RuntimeError):
+                        await member.reset_conversation()
                 elif all(
                     (run := self.entries[rid].running) is not None and run.pid is not None
                     for rid in running_ids
                     if rid in self.entries
                 ):
                     await member.reset_conversation_if_bloated(
-                        max_prompt_tokens=CONTINUOUS_PIPELINE_RESET_TOKENS
+                        max_prompt_tokens=CONTINUOUS_PIPELINE_RESET_TOKENS,
+                        continuous=True,
                     )
             failure_reason = await member.run_experiments(assignments)
             self.consecutive_team_failures = 0
@@ -915,7 +1344,7 @@ class ExperimentSubflow:
             raise
         finally:
             self.busy_members.discard(member)
-            for item_id in exploration_item_ids:
+            for item_id in (*exploration_item_ids, *tuple(member.turn_claimed_ids)):
                 entry = self.entries.get(item_id)
                 if entry is not None and entry.phase == "launching" and entry.owner is member:
                     if self.workflow.is_resumable_shutdown:
@@ -938,6 +1367,7 @@ class ExperimentSubflow:
         """Run a status-check turn on `member` for due or exited background experiments."""
         failure_reason: str | None = None
         member.turn_settled_ids.clear()
+        member.turn_claimed_ids.clear()
         try:
             if not self.workflow.task.should_stop:
                 failure_reason = await member.check_experiments(due_ids)
@@ -974,6 +1404,48 @@ class ExperimentSubflow:
             if not self.workflow.shutting_down:
                 self.dispatch_requested.set()
 
+    async def reclaim_member_cleanup_holds(
+        self,
+        member: ExperimenterAgent,
+        cleanup_ids: tuple[str, ...],
+    ) -> None:
+        """Dispatch an idle Experimenter to verify and release `cleanup_pending` resource holds."""
+        try:
+            if not self.workflow.task.should_stop:
+                await member.reclaim_cleanup_holds(cleanup_ids)
+                self.consecutive_team_failures = 0
+        except AgentQuotaExhaustedError as error:
+            await failover_exhausted_experimenter(self, member, error)
+        except AgentTransientTurnError as error:
+            await recover_transient_experimenter(self, member, error)
+        except BaseException as error:
+            if first_recoverable_fault(error) is not None:
+                self.workflow.shutting_down = True
+            raise
+        finally:
+            self.cleanup_in_progress = False
+            self.busy_members.discard(member)
+            still_held = self.pool_cleanup_pending_ids()
+            if still_held:
+                self.last_cleanup_attempt_at = monotonic()
+                self.tracking_changed.set()
+            else:
+                self.last_cleanup_attempt_at = 0.0
+            self.workflow.save_checkpoint()
+            if not self.workflow.shutting_down:
+                self.dispatch_requested.set()
+
+    def pool_cleanup_pending_ids(self) -> tuple[str, ...]:
+        """Return sorted exploration IDs holding `cleanup_pending` resources in `ExplorationPool`."""
+        held: list[str] = []
+        for item_id, entry in self.entries.items():
+            if entry.mode != "team" or entry.phase != "cleanup_pending":
+                continue
+            with suppress(FileNotFoundError):
+                if self.exploration_pool.get(item_id).cleanup_pending:
+                    held.append(item_id)
+        return tuple(sorted(held, key=lambda key: (0, int(key)) if key.isdecimal() else (1, key)))
+
     def track_member_experiment(
         self,
         member: ExperimenterAgent,
@@ -992,7 +1464,23 @@ class ExperimentSubflow:
         if (stop_reason := self.workflow.task.stop_reason) is not None:
             raise ValueError(stop_reason)
         entry = self.entries.get(exploration_id)
-        if entry is None or not entry.is_active_assignment or entry.owner is not member:
+        if entry is None:
+            raise ValueError(
+                f"Exploration item {exploration_id!r} is not an active unsettled or queued experiment."
+            )
+        if entry.is_team_waiting:
+            if state == "waiting_for_capacity":
+                return self.defer_member_experiment(
+                    member, entry, note, required_units=required_units
+                )
+            if not resource_ids:
+                raise ValueError(
+                    f"Item #{exploration_id} has not been claimed yet; call claim_experiment(exploration_id={exploration_id!r}, "
+                    "resource_ids=[...], reason=...) first or pass resource_ids=[...] to claim and track in one call."
+                )
+            self.claim_member_experiment(member, exploration_id, resource_ids, note)
+            entry = self.entries[exploration_id]
+        elif not entry.is_active_assignment or entry.owner is not member:
             raise ValueError(
                 f"Exploration item {exploration_id!r} is not an active unsettled assignment on your session."
             )
@@ -1044,21 +1532,40 @@ class ExperimentSubflow:
             else None
         )
 
-        # Stage: When a local wrapper PID is tracked (`watch_running_experiments` polls OS exit every
-        # 2s and samples process-tree/artifact activity every 15s), bound the fallback reminder to
-        # the estimate overrun horizon (or `PID_STALL_CHECK_INTERVAL_SECONDS` when unestimated)
-        # unless the Experimenter explicitly requested `check_after_seconds`.
+        # Stage: Schedule one automatic early-progress inspection (`early_progress_check`) on long
+        # candidate runs (`>= 240s`) when not already inspected; otherwise bound the fallback
+        # reminder to the estimate overrun horizon so OS `pid` exit wakes within 2s without churn.
+        prior_early_done = existing is not None and (
+            existing.early_check_woken or existing.early_check_scheduled
+        )
+        early_check_scheduled = False
         if check_after_seconds is not None:
             interval = max(
                 MIN_CHECK_INTERVAL_SECONDS,
                 min(MAX_CHECK_INTERVAL_SECONDS, float(check_after_seconds)),
             )
+            early_check_scheduled = True
         elif tracked_pid is not None:
-            if remaining_estimate is not None:
+            if (
+                exploration_id != BASELINE_ID
+                and not prior_early_done
+                and resolved_estimate is not None
+                and resolved_estimate >= AUTO_EARLY_CHECK_MIN_ESTIMATE_SECONDS
+                and (now - started_at) < 90.0
+            ):
+                interval = min(240.0, max(90.0, float(resolved_estimate) * 0.35))
+                early_check_scheduled = True
+            elif remaining_estimate is not None and remaining_estimate > 0:
                 interval = min(
                     MAX_CHECK_INTERVAL_SECONDS,
                     max(MIN_OVERRUN_CHECK_SECONDS, remaining_estimate * 1.25 + 30.0),
                 )
+            elif (
+                remaining_estimate is not None
+                and existing is not None
+                and not existing.overrun_woken
+            ):
+                interval = MIN_OVERRUN_CHECK_SECONDS
             else:
                 interval = PID_STALL_CHECK_INTERVAL_SECONDS
         else:
@@ -1107,6 +1614,11 @@ class ExperimentSubflow:
                 last_activity_at=now,
                 last_activity_signature=existing.last_activity_signature if same_pid else None,
                 stall_wake_count=existing.stall_wake_count if same_pid else 0,
+                early_check_scheduled=early_check_scheduled,
+                early_check_woken=bool(
+                    existing is not None and (existing.early_check_woken or existing.early_check_scheduled)
+                    and not early_check_scheduled
+                ),
                 overrun_woken=overrun_deadline is not None and now >= overrun_deadline,
                 wake_reason="pid_exited" if pid_exited else None,
             ),
@@ -1186,10 +1698,16 @@ class ExperimentSubflow:
     ) -> dict[str, object]:
         """Return an unstarted experiment's pre-lease to the shared pool and wait for capacity."""
         exploration_id = entry.exploration_id
-        if entry.phase == "running":
+        if (
+            entry.phase == "running"
+            and entry.running is not None
+            and entry.running.pid is not None
+            and is_tracked_pid_running(entry.running.pid, entry.running.pid_created_at)
+        ):
             raise ValueError(
-                f"Experiment {exploration_id!r} is already running in the background; "
-                "keep tracking it with state='running' or submit its report."
+                f"Background process {entry.running.pid} for experiment {exploration_id!r} is still alive; "
+                "terminate it first before deferring to waiting_for_capacity, keep tracking with state='running', "
+                "or submit its report."
             )
         total_units = len(self.resource_units)
         if required_units is not None and required_units < 1:
@@ -1211,14 +1729,27 @@ class ExperimentSubflow:
             )
             for other_id, other in self.entries.items()
         )
-        if not other_claiming:
-            raise ValueError(
-                f"All configured resource units ({', '.join(self.resource_units)}) are currently free; "
-                f"claim the units you need with set_experiment_resources and run item {exploration_id!r} now, "
-                "or submit a blocker report."
-            )
+        free_after_release = len(free_units_excluding(self, exploration_id))
+        waiting_on_peer_lease = other_claiming and free_after_release < eff_req
+        now = monotonic()
+        backoff_until = 0.0 if waiting_on_peer_lease else now + EXTERNAL_CAPACITY_BACKOFF_SECONDS
 
-        prior_pin = entry.defer_to_queue(member)
+        had_running = entry.running is not None
+        had_leased = bool(entry.leased_units)
+        healthy_peers = [
+            m
+            for m in self.members
+            if m.state not in (AgentState.RETIRED, AgentState.FAILED)
+        ]
+        prior_pin = entry.defer_to_queue(
+            member,
+            peers=healthy_peers,
+            backoff_until=backoff_until,
+        )
+        member.turn_claimed_ids.discard(exploration_id)
+        member.record_turn_node_id(exploration_id)
+        if had_running or backoff_until > 0.0:
+            self.tracking_changed.set()
         if self.member_capacity.get(member) == "multiplex_once":
             self.member_capacity.pop(member, None)
         unit_word = "unit" if eff_req == 1 else "units"
@@ -1233,25 +1764,29 @@ class ExperimentSubflow:
             pool_updates["required_units"] = eff_req
         self.exploration_pool.update(exploration_id, **pool_updates)
         member.turn_settled_ids.add(exploration_id)
-        if prior_pin is not None and prior_pin.units:
+        if had_leased or (prior_pin is not None and prior_pin.units):
             unblock_satisfied_deferrals(self, exclude_item_id=exploration_id)
         self.workflow.save_checkpoint()
         self.dispatch_requested.set()
         if hasattr(self.workflow, "exploration"):
             self.workflow.exploration.wake_dispatcher()
-        return {
+        result: dict[str, object] = {
             "exploration_id": exploration_id,
             "state": "waiting_for_capacity",
             "required_units": eff_req,
             "free_resources": list(free_units(self)),
         }
+        if backoff_until > 0.0:
+            result["retry_after_seconds"] = EXTERNAL_CAPACITY_BACKOFF_SECONDS
+        return result
 
     def list_member_experiments(self, member: ExperimenterAgent) -> dict[str, object]:
-        """Return live status of shared free resources, active leases, `member`'s runs, peer runs, and queue."""
+        """Return live status of shared free resources, warm units, active leases, runs, and menu."""
         mode = self.member_capacity.get(member, "normal")
         return {
             "your_leased_resources": list(member_leased_units(self, member)),
             "your_warm_state": describe_member_warm_state(self, member),
+            "warm_resources": describe_warm_units(self),
             "accepting_additional_concurrent": mode == "multiplex_once",
             "new_dispatches_paused": mode == "paused",
             "free_resources": list(free_units(self)),
@@ -1280,6 +1815,11 @@ class ExperimentSubflow:
         held_units = entry.claimed_units(self.resource_units)
         had_explicit_units = bool(
             entry.leased_units or (entry.resume_pin is not None and entry.resume_pin.units)
+        )
+        running_warm_note = (
+            entry.running.note
+            if entry.running is not None and entry.running.note
+            else ""
         )
         if entry.running is not None:
             self.tracking_changed.set()
@@ -1387,13 +1927,21 @@ class ExperimentSubflow:
                     for unit in held_units:
                         self.unit_warm_states.pop(unit, None)
                 else:
+                    preserved_warm_note = running_warm_note or next(
+                        (
+                            st.note
+                            for u in held_units
+                            if (st := self.unit_warm_states.get(u)) is not None and st.note
+                        ),
+                        report.summary or "",
+                    )
                     record_unit_warm_state(
                         self,
                         held_units,
                         owner=owner,
                         item_id=exploration_item_id,
                         parent_ids=item.parent_exploration_ids,
-                        note=report.summary or "",
+                        note=preserved_warm_note,
                     )
         unblock_satisfied_deferrals(self, released_owner=owner)
         if not entry.completion.done():
@@ -1510,6 +2058,92 @@ class ExperimentSubflow:
             else:
                 self.exploration_pool.update(item_id, branch_stop_reason=reason)
 
+    def cancel_queued_experiment(self, exploration_item_id: str, reason: str) -> bool:
+        """Retire an unstarted `queued_for_experiment` item (`Watchdog` deduplication/pruning).
+
+        Refuses to cancel baseline `#0`, active/running hardware jobs, or interrupted runs holding a
+        `resume_pin`, returning `False` cleanly whenever the item has already launched or settled.
+        """
+        from ..workspaces import reclaim_retired_workspaces
+
+        clean_id = exploration_item_id.strip()
+        clean_reason = reason.strip()
+        if not clean_id or clean_id == BASELINE_ID or not clean_reason:
+            return False
+        entry = self.entries.get(clean_id)
+        if entry is None or entry.phase != "queued" or entry.resume_pin is not None:
+            return False
+        try:
+            item = self.exploration_pool.get(clean_id)
+        except KeyError:
+            return False
+        if item.status != "queued_for_experiment":
+            return False
+
+        self.entries.pop(clean_id, None)
+        entry.completion.cancel()
+        stop_note = f"Retired from experiment queue by Watchdog: {clean_reason}"
+        self.exploration_pool.update(
+            clean_id,
+            status="retired",
+            experiment_summary=None if item.experiment_result is None else item.experiment_summary,
+            branch_stop_reason=stop_note,
+            record_entry=f"\n**Retired from experiment queue (Watchdog):** {clean_reason}\n",
+        )
+        exploration = getattr(self.workflow, "exploration", None)
+        protected = (
+            exploration.active_continuation_parent_ids()
+            if exploration is not None
+            else ()
+        )
+        reclaim_retired_workspaces(
+            self.exploration_pool,
+            self.workflow.workspaces_directory,
+            protected_parent_ids=protected,
+            shared_cache=self.workflow.shared_cache,
+        )
+        self.workflow.save_checkpoint()
+        self.workflow.request_report_refresh()
+        self.dispatch_requested.set()
+        if exploration is not None:
+            exploration.wake_dispatcher()
+        return True
+
+    def estimated_queue_drain_seconds(self) -> float:
+        """Estimate wall-clock seconds needed for `resource_units` to drain active + queued runs."""
+        if not self.entries:
+            return 0.0
+        measured = sorted(
+            float(item.experiment_duration_seconds)
+            for item in self.exploration_pool.list()
+            if item.experiment_duration_seconds is not None and item.experiment_duration_seconds > 0
+        )
+        default_full = measured[len(measured) // 2] if measured else 300.0
+        default_screen = min(default_full, 120.0)
+        now = monotonic()
+        total_unit_seconds = 0.0
+        for item_id, entry in self.entries.items():
+            if entry.phase not in ("queued", "launching", "running"):
+                continue
+            try:
+                item = self.exploration_pool.get(item_id)
+            except KeyError:
+                continue
+            units = max(1, len(entry.leased_units) or item.required_units)
+            est = (
+                float(item.estimated_seconds)
+                if item.estimated_seconds is not None and item.estimated_seconds > 0
+                else (default_screen if entry.hint.evaluation_mode == "screen" else default_full)
+            )
+            if entry.phase == "running" and entry.running is not None:
+                elapsed = max(0.0, now - entry.running.started_at)
+                rem = max(30.0, est - elapsed)
+            else:
+                rem = est
+            total_unit_seconds += rem * units
+        capacity = max(1, len(self.resource_units))
+        return total_unit_seconds / capacity
+
     # ------------------------------------------------------------------
     # Checkpoint persistence, member ownership queries, and startup
     # ------------------------------------------------------------------
@@ -1542,9 +2176,10 @@ class ExperimentSubflow:
         return snapshots
 
     def has_runnable_team_work(self) -> bool:
-        """Return True when any team entry is queued, launching, or running."""
+        """Return True when any team entry is queued, launching, running, or awaiting cleanup."""
         return any(
-            entry.mode == "team" and entry.phase != "cleanup_pending"
+            entry.mode == "team"
+            and (entry.phase != "cleanup_pending" or bool(self.pool_cleanup_pending_ids()))
             for entry in self.entries.values()
         )
 
@@ -1625,18 +2260,8 @@ class ExperimentSubflow:
 
     @property
     def unassigned_waiting_ids(self) -> tuple[str, ...]:
-        """Return unassigned queued IDs ordered against currently available Experimenters and free units."""
-        active_members = [
-            m
-            for m in self.members
-            if m not in self.busy_members
-            and m.state not in (AgentState.RETIRED, AgentState.FAILED)
-        ]
-        return ordered_waiting_ids(
-            self,
-            active_warm_members=active_members,
-            free_pool=free_units(self),
-        )
+        """Return unassigned queued IDs (`#0`/resumed first, then candidate arrival order)."""
+        return ordered_waiting_ids(self)
 
     def read_experiment_report(
         self,
@@ -1677,13 +2302,17 @@ class ExperimentSubflow:
         self.workflow.validate_experiment_report(item, report)
         return report
 
-    def ensure_experimenter_workgroup(self, workgroup_name: str) -> Workgroup:
-        """Return or register the shared `Workgroup` hosting `Experimenter` members."""
-        if workgroup_name in self.workflow.workgroups:
-            return self.workflow.workgroups[workgroup_name]
-        group = Workgroup(workgroup_name)
-        self.workflow.workgroups.workgroups_by_name[workgroup_name] = group
-        return group
+    def ensure_experimenter_workgroup(self, workgroup_name: str = EXPERIMENTERS_WORKGROUP_NAME) -> Workgroup:
+        """Return or register the shared `experimenters` pool `Workgroup`."""
+        return self.workflow.workgroups.ensure(workgroup_name)
+
+    def snapshot_agent_names(self) -> list[str]:
+        """Return active, dormant, and saved `experimenters` member names for `checkpoint.json`."""
+        seen: list[str] = [member.agent_name for member in (*self.members, *self.dormant_members)]
+        for pending in self.saved_experimenter_names:
+            if pending not in seen:
+                seen.append(pending)
+        return seen
 
     def retain_retired_group_records(self, group: Workgroup) -> None:
         """Merge `group.retired_records` into `global_workgroup` before removing an empty group."""
@@ -1695,11 +2324,11 @@ class ExperimentSubflow:
                 )
 
     async def start_experimenter(self) -> ExperimenterAgent | None:
-        """Reactivate a dormant `ExperimenterAgent` if available, else launch and seed one in `experiments`.
+        """Reactivate a dormant `ExperimenterAgent` if available, else launch and seed one in `experimenters`.
 
         Launch flow:
             reactivate healthy `dormant_members` first (discarding `FAILED` / model-exhausted ones)
-                --> else claim `saved_experimenter_groups` identity (or allocate fresh in `experiments`)
+                --> else claim `saved_experimenter_names` identity (or allocate fresh in `experimenters`)
                 --> `agent_scheduler.create_agent(ExperimenterAgent)`
                 --> run `study_framework` once if `shared/experiment_runbook.md` is absent
                 +-- [cancel / quota failure] --> discard member & restore unclaimed saved entry
@@ -1717,18 +2346,12 @@ class ExperimentSubflow:
                 self.dormant_members.remove(dormant)
                 await dormant.workgroup.discard_member(dormant)
 
-        active_identities = {
-            (member.workgroup.workgroup_name, member.agent_name) for member in self.members
-        }
-        target_group_name = EXPERIMENTS_WORKGROUP_NAME
+        active_names = {member.agent_name for member in (*self.members, *self.dormant_members)}
         saved_member_name: str | None = None
-        claimed_saved: ExperimenterGroupCheckpoint | None = None
-        while self.saved_experimenter_groups:
-            saved = self.saved_experimenter_groups.popleft()
-            if (saved.workgroup_name, saved.experimenter_name) not in active_identities:
-                target_group_name = saved.workgroup_name
-                saved_member_name = saved.experimenter_name
-                claimed_saved = saved
+        while self.saved_experimenter_names:
+            candidate_name = self.saved_experimenter_names.popleft()
+            if candidate_name not in active_names:
+                saved_member_name = candidate_name
                 break
         created_group: Workgroup | None = None
         persisted_member_name: str | None = None
@@ -1737,7 +2360,7 @@ class ExperimentSubflow:
 
         async def create_and_seed() -> ExperimenterAgent | None:
             nonlocal created_group, persisted_member_name
-            group = created_group = self.ensure_experimenter_workgroup(target_group_name)
+            group = created_group = self.ensure_experimenter_workgroup(EXPERIMENTERS_WORKGROUP_NAME)
             member = await self.workflow.agent_scheduler.create_agent(
                 agent_class=ExperimenterAgent,
                 workgroup=group,
@@ -1805,19 +2428,13 @@ class ExperimentSubflow:
                 )
                 if (
                     not failed_by_quota
-                    and claimed_saved is not None
-                    and claimed_saved.experimenter_name not in live_names
+                    and saved_member_name is not None
+                    and saved_member_name not in live_names
                 ):
-                    self.saved_experimenter_groups.appendleft(claimed_saved)
+                    self.saved_experimenter_names.appendleft(saved_member_name)
                 elif (
                     not failed_by_quota
-                    and created_group is not None
                     and persisted_member_name is not None
                     and persisted_member_name not in live_names
                 ):
-                    self.saved_experimenter_groups.appendleft(
-                        ExperimenterGroupCheckpoint(
-                            workgroup_name=created_group.workgroup_name,
-                            experimenter_name=persisted_member_name,
-                        )
-                    )
+                    self.saved_experimenter_names.appendleft(persisted_member_name)

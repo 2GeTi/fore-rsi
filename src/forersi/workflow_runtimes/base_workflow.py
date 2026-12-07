@@ -3,6 +3,8 @@
 
 """Base workflow runtime and reusable cache layout shared by built-in and custom workflows."""
 
+from __future__ import annotations
+
 import asyncio
 import json
 import time
@@ -11,11 +13,10 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal, TypeVar
 
 from loguru import logger
 
-from forersi.agent_runtimes.tool_mcp import ToolMcpHost
 from forersi.agent_runtimes.usage import (
     MemberUsage,
     SessionUsageSummary,
@@ -28,17 +29,20 @@ from forersi.agent_runtimes.usage import (
 )
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import resolve_project_path, write_private_text
-from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
-from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
 from forersi.workflow_runtimes.workspace_provisioning import (
     prune_git_common_dir,
     prune_git_worktrees,
 )
 
 if TYPE_CHECKING:
+    from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
+    from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
+    from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+    from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
+
+AgentT = TypeVar("AgentT", bound="BaseAgent")
 
 
 @dataclass(frozen=True)
@@ -184,13 +188,17 @@ class BaseWorkflow(ABC):
         )
         self.shared_cache = SharedCache(self.cache_directory)
         self.reference_sessions: tuple[ReferenceSession, ...] = ()
+        from forersi.agent_runtimes.tool_mcp import ToolMcpHost
+        from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
+        from forersi.workflow_runtimes.workgroup import Workgroups
+
         self.subflow_tasks = asyncio.TaskGroup()
-        self.tool_mcp_host = ToolMcpHost()
-        self.agent_scheduler = AgentScheduler(
+        self.tool_mcp_host: ToolMcpHost = ToolMcpHost()
+        self.agent_scheduler: AgentScheduler = AgentScheduler(
             role_classes=self.agent_roles,
             default_harness=self.default_agent_config.harness,
         )
-        self.workgroups = Workgroups(self)
+        self.workgroups: Workgroups = Workgroups(self)
         self.resume = False
         self.standby = False
         self.prior_state: WorkflowState | None = None
@@ -211,6 +219,21 @@ class BaseWorkflow(ABC):
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
         """Bind read-only prior sessions supplied via `--reference` onto this workflow."""
         self.reference_sessions = tuple(reference_sessions)
+
+    def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
+        """Return additional workflow-bound MCP tools registered on `agent` alongside its core tools."""
+        _ = agent
+        return ()
+
+    def role_conversation_reset_tokens(
+        self,
+        role_name: str,
+        *,
+        continuous: bool = False,
+    ) -> int | None:
+        """Return custom prompt-token rotation threshold for `role_name`, or `None` for runtime defaults."""
+        _ = (role_name, continuous)
+        return None
 
     @classmethod
     def validate_saved_session(cls, session_directory: Path) -> None:
@@ -236,7 +259,7 @@ class BaseWorkflow(ABC):
         self,
         *,
         active_seconds: float | None = None,
-        items: Sequence["ExplorationItem"] | None = None,
+        items: Sequence[ExplorationItem] | None = None,
     ) -> SessionUsageSummary:
         """Collect deduplicated LLM token usage, USD cost, and runtime metrics for this session."""
         summary = collect_session_usage(
@@ -478,6 +501,8 @@ class BaseWorkflow(ABC):
         include_retired: bool = False,
     ) -> list[dict[str, object]]:
         """Return live team member identities, active steps/nodes, harnesses, and native session IDs."""
+        from forersi.workflow_runtimes.base_agent import AgentState
+
         role_filter = role.strip().lower() if role and role.strip() else None
         wg_filter = workgroup.strip() if workgroup and workgroup.strip() else None
         node_filter = node_id.strip() if node_id and node_id.strip() else None
@@ -627,7 +652,7 @@ class BaseWorkflow(ABC):
         self,
         *,
         active_seconds: float | None = None,
-        items: Sequence["ExplorationItem"] | None = None,
+        items: Sequence[ExplorationItem] | None = None,
     ) -> SessionUsageSummary:
         """Collect session usage and persist `<session>/runtime/usage.json` when non-empty."""
         if self.pending_usage_handle is not None:
@@ -743,7 +768,7 @@ class BaseWorkflow(ABC):
         except Exception as exc:  # noqa: BLE001
             logger.warning("Skipping post-run transcript pane mount for {}: {}", session_name, exc)
 
-    async def start_entry_agent[AgentT: BaseAgent](
+    async def start_entry_agent(
         self,
         agent_class: type[AgentT],
         workspace_id: str,

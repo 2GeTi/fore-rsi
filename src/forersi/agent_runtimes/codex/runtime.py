@@ -108,6 +108,10 @@ class CodexAgentRuntime(AgentRuntime):
         self.saved_thread_id: str | None = None
         self.pending_subagent_thread_ids: set[str] = set()
         self.launched_max_subagents: int | None = agent_config.max_subagents
+        self.launched_context_settings: tuple[int, int] = (
+            agent_config.context_window_tokens,
+            agent_config.auto_compact_percent,
+        )
         self.launched_system_prompt: str | None = None
         self.config_restart_pending = False
 
@@ -248,6 +252,10 @@ class CodexAgentRuntime(AgentRuntime):
         if (effective_prompt := self.effective_system_prompt()) is not None:
             settings.extend(["-c", f"developer_instructions={json.dumps(effective_prompt)}"])
         self.launched_max_subagents = self.agent_config.max_subagents
+        self.launched_context_settings = (
+            self.agent_config.context_window_tokens,
+            self.agent_config.auto_compact_percent,
+        )
         self.launched_system_prompt = effective_prompt
         self.config_restart_pending = False
         await server.start(await self.ensure_installed(), settings)
@@ -292,9 +300,14 @@ class CodexAgentRuntime(AgentRuntime):
         ]
 
     def refresh_agent_config(self) -> None:
-        """Schedule an `app_server` restart on the next idle boundary when subagent or prompt config changes."""
+        """Schedule an `app_server` restart on the next idle boundary when subagent, context, or prompt config changes."""
+        current_context = (
+            self.agent_config.context_window_tokens,
+            self.agent_config.auto_compact_percent,
+        )
         if self.app_server is not None and (
             self.launched_max_subagents != self.agent_config.max_subagents
+            or self.launched_context_settings != current_context
             or self.launched_system_prompt != self.effective_system_prompt()
         ):
             self.config_restart_pending = True
@@ -549,6 +562,8 @@ class CodexAgentRuntime(AgentRuntime):
             thread_id=existing,
             model=self.agent_config.model,
             effort=self.agent_config.effort,
+            context_window_tokens=self.agent_config.context_window_tokens,
+            auto_compact_percent=self.agent_config.auto_compact_percent,
         )
         if existing is None:
             try:

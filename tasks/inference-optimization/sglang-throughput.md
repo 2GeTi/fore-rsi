@@ -15,7 +15,7 @@ English | [简体中文](sglang-throughput_zh.md)
 
 ## Agent team
 
-4 Explorers, 4 Checkers, up to 2 Experimenters.
+4 Explorers, an elastic Checker pool (`quota = "unlimited"`), up to 4 Experimenters, and 1 Watchdog; 500K-token context window per member (`context_window_tokens = 500000`) with 80% auto-compaction (`auto_compact_percent = 80`).
 
 ## Measurement rules
 
