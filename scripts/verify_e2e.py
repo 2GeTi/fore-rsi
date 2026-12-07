@@ -3601,7 +3601,8 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             ),
             task_revision_number=1,
         )
-        wf.exploration.enqueue_pending_implementation(deferred_impl_id)
+        wf.exploration.enqueue_pending_implementation(deferred_impl_id, high_priority=True)
+        wf.exploration.pending_implementation_items.append(dup_queue_id)
         if (
             not wf.exploration.has_pending_implementations()
             or wf.exploration.snapshot_pending_implementations() != [deferred_impl_id]
@@ -3610,6 +3611,14 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         exp_wg.agents[exp1.agent_name] = exp1
         exp1.add_to_inbox("Watchdog nudge preserved across pause/resume.")
         wf.save_checkpoint()
+        from forersi.rsi_workflows.default.checkpoint import (
+            load_checkpoint,
+            save_checkpoint,
+        )
+
+        injected_ckpt = load_checkpoint(wf.session_directory)
+        injected_ckpt.pending_implementation_items.append(dup_queue_id)
+        save_checkpoint(wf.session_directory, injected_ckpt)
 
         resumed_wf = forersi.DefaultWorkflow(
             WorkflowConfig(workflow_name="default"),
@@ -3622,8 +3631,24 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         resumed_wf.subflows_restored = False
         resumed_wf.prepare_resumed_identities()
         resumed_wf.ensure_subflows_restored()
+        if list(resumed_wf.exploration.pending_implementation_items) != [deferred_impl_id]:
+            raise AssertionError(
+                "Expected `restore_from_checkpoint` to prune retired/stale IDs from "
+                f"`pending_implementation_items`, got {list(resumed_wf.exploration.pending_implementation_items)}"
+            )
+        if resumed_wf.experiments.restored_hints.get(deferred_impl_id) is None or (
+            resumed_wf.experiments.restored_hints[deferred_impl_id].priority != "high"
+        ):
+            raise AssertionError(
+                "Expected `high_priority` hint on deferred implementation to persist across checkpoint restore."
+            )
         restored_exp_group = resumed_wf.workgroups.ensure("experimenters")
-        restored_notices = restored_exp_group.pop_saved_inbox(exp1.agent_name)
+        if exp1.agent_name in restored_exp_group.saved_member_names:
+            restored_exp_group.saved_member_names.remove(exp1.agent_name)
+        restored_notices = restored_exp_group.pop_saved_inbox(
+            "experimenter-99",
+            role_prefix="experimenter",
+        )
         popped_impl = resumed_wf.exploration.pop_pending_implementation(
             preferred_explorer="explorer-2"
         )
@@ -3632,7 +3657,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             for entry in restored_notices
         ):
             raise AssertionError(
-                f"Checkpoint restore lost deferred implementation or unread agent inbox: "
+                f"Checkpoint restore lost deferred implementation or failover agent inbox: "
                 f"popped_impl={popped_impl!r}, notices={restored_notices}"
             )
         for watcher in resumed_wf.exploration.in_flight_experiments.values():
@@ -3642,6 +3667,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         exp_wg.agents.pop(exp1.agent_name, None)
         exp1.take_inbox()
         wf.exploration.pop_pending_implementation(preferred_explorer="explorer-2")
+        wf.experiments.restored_hints.pop(deferred_impl_id, None)
         wf.exploration_pool.update(
             deferred_impl_id,
             status="retired",
