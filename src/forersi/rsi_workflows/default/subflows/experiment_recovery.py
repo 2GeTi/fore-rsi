@@ -478,8 +478,7 @@ async def failover_exhausted_experimenter(
             entry.resume_pin.owner = None
 
     await discard_experimenter_member(subflow, member, clear_saved_name=True)
-    if subflow.pending_team_revision is None:
-        subflow.pending_team_revision = subflow.workflow.task.current_task
+    subflow.schedule_team_recovery()
     subflow.workflow.save_checkpoint()
     subflow.dispatch_requested.set()
     logger.warning(
@@ -508,8 +507,7 @@ async def recover_transient_experimenter(
     await discard_experimenter_member(subflow, member)
     if saved_name not in subflow.saved_experimenter_names:
         subflow.saved_experimenter_names.appendleft(saved_name)
-    if subflow.pending_team_revision is None:
-        subflow.pending_team_revision = subflow.workflow.task.current_task
+    subflow.schedule_team_recovery()
     subflow.workflow.save_checkpoint()
     subflow.dispatch_requested.set()
     logger.warning(
@@ -539,8 +537,7 @@ def settle_failed_member_runs(subflow: ExperimentSubflow, member: ExperimenterAg
     settle_abandoned_member_affinities(
         subflow, member, "Experimenter failed before resuming interrupted measurement."
     )
-    if subflow.pending_team_revision is None:
-        subflow.pending_team_revision = subflow.workflow.task.current_task
+    subflow.schedule_team_recovery()
 
 
 def settle_abandoned_member_affinities(
