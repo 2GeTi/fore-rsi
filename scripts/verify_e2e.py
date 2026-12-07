@@ -949,6 +949,10 @@ async def verify_dormant_pane_and_persistent_ipc(
                 os.environ["FORERSI_CLAUDE_EXECUTABLE"] = str(claude_hl_exe)
                 os.environ["PATH"] = f"{headless_bin}{os.pathsep}{prev_path_env}"
 
+                observed_hl_tps: list[Path] = []
+                hl_agy_rt.on_model_selection_changed = lambda: observed_hl_tps.extend(
+                    hl_agy_rt.conversation_files()
+                )
                 await hl_agy_rt.start(workspace_id, initial_state="sleeping", is_entry=False, system_prompt="AgyHL")
                 await hl_agy_rt.send_message("Turn 1 headless Agy", mode="queue")
                 if (
@@ -958,6 +962,17 @@ async def verify_dormant_pane_and_persistent_ipc(
                 ):
                     raise AssertionError("Expected `AntigravityAgentRuntime` background turn to run headlessly without PTY permit.")
                 await hl_agy_rt.wait_for_settle()
+                turn1_files = hl_agy_rt.conversation_files()
+                if (
+                    not turn1_files
+                    or not turn1_files[0].is_relative_to(rt_session_dir.resolve())
+                    or not observed_hl_tps
+                    or observed_hl_tps[-1] != turn1_files[0]
+                ):
+                    raise AssertionError(
+                        f"Expected headless `agy` turn settle to migrate `transcript.jsonl` into `{rt_session_dir}` "
+                        f"before notifying state publishers, got files={turn1_files}, published={observed_hl_tps}"
+                    )
                 await hl_agy_rt.send_message("Turn 2 headless Agy", mode="queue")
                 await hl_agy_rt.wait_for_settle()
                 agy_calls = [
@@ -8507,6 +8522,15 @@ async def verify_checker_pool_and_subagents() -> None:
                     duration_seconds=20,
                     measurements=[
                         ExperimentMetricResult(
+                            condition="c1",
+                            metric="tok_s",
+                            unit="tok/s",
+                            direction="higher",
+                            status="reference",
+                            value=None,
+                            evidence="skipped in fast screen",
+                        ),
+                        ExperimentMetricResult(
                             condition="c16",
                             metric="tok_s",
                             unit="tok/s",
@@ -8514,11 +8538,19 @@ async def verify_checker_pool_and_subagents() -> None:
                             status="reference",
                             value=1290.0,
                             evidence="probe.json",
-                        )
+                        ),
                     ],
                 )
             ],
         )
+        lookahead_brief = write_frontier_brief(
+            wf.exploration_pool,
+            "Optimize QKV fused kernel throughput",
+        ).read_text(encoding="utf-8")
+        if "lookahead stage 1: c16/tok_s=1290 tok/s" not in lookahead_brief:
+            raise AssertionError(
+                f"Expected `write_frontier_brief` to skip null stage measurements cleanly:\n{lookahead_brief}"
+            )
         claude_ex.step_tool_calls = StepToolCalls(
             ExpectedToolCalls(step="select_direction", tools=frozenset({"submit_exploration_item"})),
             attempt_number=1,

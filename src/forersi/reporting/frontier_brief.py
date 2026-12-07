@@ -304,10 +304,12 @@ def write_frontier_brief(
             lookahead_note = ""
             if item.prior_stage_evaluations and item.code_workspace_path:
                 latest_stage = item.prior_stage_evaluations[-1]
-                stage_vals = "; ".join(
+                measured_stage_vals = [
                     f"{m.condition}/{m.metric}={m.value:g} {m.unit}".strip()
-                    for m in latest_stage.measurements[:3]
-                )
+                    for m in latest_stage.measurements
+                    if m.value is not None
+                ]
+                stage_vals = "; ".join(measured_stage_vals[:3])
                 ws_p = Path(item.code_workspace_path)
                 rel_ws = (
                     ws_p.relative_to(directory).as_posix()
