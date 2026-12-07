@@ -2082,8 +2082,19 @@ async def verify_submit_and_failure_reporting() -> None:
         await wf.apply_watchdog_rebalance(
             reviewed_revision=wf.task.current_task,
             role_quotas={"Experimenter": 2},
+            experiment_resource_units={"slot-1": "A100", "slot-2": "A100"},
         )
         assert wf.experiments.pending_team_revision is not None
+        if (
+            set(wf.experiments.resource_units) != {"slot-1", "slot-2"}
+            or wf.experiments.planned_retiring_members() != frozenset({online_m3})
+            or not wf.experiments.can_start_measurements
+        ):
+            raise AssertionError(
+                f"Expected synchronous `resource_units` update and targeted surplus retirement (`online_m3`) "
+                f"without blocking retained members: units={wf.experiments.resource_units}, "
+                f"retiring={wf.experiments.planned_retiring_members()}, can_start={wf.experiments.can_start_measurements}"
+            )
         if not wf.experiments.should_run_team_preparation(wf.experiments.pending_team_revision):
             raise AssertionError("Expected online scale-down (`3 -> 2`) to run without waiting for active runs.")
         await wf.experiments.prepare_experiment_team(wf.experiments.pending_team_revision)

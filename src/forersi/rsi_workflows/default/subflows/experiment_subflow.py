@@ -16,7 +16,7 @@ relayed via the Coordinator.
 """
 
 import asyncio
-from collections import deque
+from collections import Counter, deque
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -156,6 +156,7 @@ class ExperimentSubflow:
 
         self.pending_team_revision: TaskRevision | None = None
         self.prepared_team_revision: TaskRevision | None = None
+        self.retiring_in_flight: set[ExperimenterAgent] = set()
         self.starting_groups: set[asyncio.Task[object]] = set()
         self.runbook_study_attempted = False
         self.cleanup_in_progress = False
@@ -262,12 +263,7 @@ class ExperimentSubflow:
         """
         if self.workflow.task.should_stop:
             return
-        self.resource_units = derive_resource_units(revision.task_submission)
-        for entry in self.entries.values():
-            if entry.leased_units:
-                entry.leased_units = tuple(
-                    unit for unit in entry.leased_units if unit in self.resource_units
-                )
+        self.sync_resource_units(revision)
 
         enabled = bool(
             self.workflow.effective_team_roles(
@@ -328,6 +324,15 @@ class ExperimentSubflow:
                 self.workflow.shutting_down = True
             raise
 
+    def sync_resource_units(self, revision: "TaskRevision") -> None:
+        """Synchronously update `resource_units` and prune removed unit IDs from held leases."""
+        self.resource_units = derive_resource_units(revision.task_submission)
+        for entry in self.entries.values():
+            if entry.leased_units:
+                entry.leased_units = tuple(
+                    unit for unit in entry.leased_units if unit in self.resource_units
+                )
+
     def target_team_size_for(self, revision: "TaskRevision") -> int:
         """Return the desired resident Experimenter pool size for `revision`."""
         effective_roles = self.workflow.effective_team_roles(
@@ -360,6 +365,45 @@ class ExperimentSubflow:
             )
             is not None
         )
+
+    def planned_retiring_members(self) -> frozenset[ExperimenterAgent]:
+        """Return the subset of `self.members` slated to drain and retire under `pending_team_revision`."""
+        planned: set[ExperimenterAgent] = set(self.retiring_in_flight)
+        scheduler = self.workflow.agent_scheduler
+        for member in self.members:
+            cfg = member.agent_runtime.agent_config
+            if (
+                member.state == AgentState.FAILED
+                or (canonical_harness_name(cfg.harness), cfg.model) in scheduler.exhausted_models
+            ):
+                planned.add(member)
+        revision = self.pending_team_revision
+        if revision is None:
+            return frozenset(planned)
+
+        target_size = self.target_team_size_for(revision)
+        ordered = [
+            *(m for m in self.members if not self.is_member_retirable(m)),
+            *(m for m in self.members if self.is_member_retirable(m)),
+        ]
+        slot_counts = Counter(scheduler.active_agents.values())
+        for member in reversed(ordered):
+            if member in planned:
+                continue
+            slot = scheduler.active_agents.get(member)
+            if slot is None:
+                planned.add(member)
+                continue
+            role, settings = slot
+            limit = scheduler.quotas.get(role, {}).get(settings, 0)
+            if limit != "unlimited" and slot_counts[slot] > int(limit):
+                planned.add(member)
+                slot_counts[slot] -= 1
+        remaining = [m for m in ordered if m not in planned]
+        if len(remaining) > target_size:
+            for member in remaining[max(0, target_size) :]:
+                planned.add(member)
+        return frozenset(planned)
 
     def should_run_team_preparation(self, revision: "TaskRevision") -> bool:
         """Return True when `revision` needs its initial sync or now has a newly idle surplus member to retire."""
@@ -398,15 +442,24 @@ class ExperimentSubflow:
                 cfg.model,
             ) in scheduler.exhausted_models
             if retiring.state == AgentState.FAILED or model_exhausted:
-                await discard_experimenter_member(self, retiring)
+                self.retiring_in_flight.add(retiring)
+                try:
+                    await discard_experimenter_member(self, retiring)
+                finally:
+                    self.retiring_in_flight.discard(retiring)
             else:
-                await retiring.park_in_place()
-                if retiring not in self.dormant_members:
-                    self.dormant_members.append(retiring)
-                self.members.remove(retiring)
-                self.member_capacity.pop(retiring, None)
-                detach_member_warm_ownership(self, retiring)
-                clear_member_deferrals(self, retiring)
+                self.retiring_in_flight.add(retiring)
+                try:
+                    await retiring.park_in_place()
+                    if retiring not in self.dormant_members:
+                        self.dormant_members.append(retiring)
+                    if retiring in self.members:
+                        self.members.remove(retiring)
+                    self.member_capacity.pop(retiring, None)
+                    detach_member_warm_ownership(self, retiring)
+                    clear_member_deferrals(self, retiring)
+                finally:
+                    self.retiring_in_flight.discard(retiring)
             settle_abandoned_member_affinities(
                 self, retiring, "Experimenter retired before resuming interrupted measurement."
             )
@@ -817,6 +870,7 @@ class ExperimentSubflow:
             if same_roles and same_resources:
                 return
         self.consecutive_team_failures = 0
+        self.sync_resource_units(revision)
         self.pending_team_revision = revision
         self.prepared_team_revision = None
         if not same_roles:
@@ -829,7 +883,9 @@ class ExperimentSubflow:
 
     def validate_execution_mode(self, submission: "TaskSubmission") -> None:
         """Reject removing `Experimenter` from `agent_team.roles` while team entries remain unsettled."""
-        team_measures = submission.agent_team.roles.get(ExperimenterAgent.role_name)
+        team_measures = self.workflow.effective_team_roles(submission.agent_team.roles).get(
+            ExperimenterAgent.role_name
+        )
         if not team_measures and any(e.mode == "team" for e in self.entries.values()):
             raise ValueError(
                 "Finish the team measurements before switching to external execution. "
@@ -872,7 +928,9 @@ class ExperimentSubflow:
         revision = self.workflow.task.current_task
         assert revision is not None
         team_measures = bool(
-            revision.task_submission.agent_team.roles.get(ExperimenterAgent.role_name)
+            self.workflow.effective_team_roles(revision.task_submission.agent_team.roles).get(
+                ExperimenterAgent.role_name
+            )
         )
         owner_label = "Experimenter queue" if team_measures else "External operator"
         units_line = (
@@ -1017,6 +1075,8 @@ class ExperimentSubflow:
         idle_for_cleanup: list[ExperimenterAgent] = []
         available_members: list[ExperimenterAgent] = []
         member_order: dict[ExperimenterAgent, int] = {}
+        retiring_set = self.planned_retiring_members()
+        can_claim = self.can_start_measurements
         for _, index, member in idle_entries:
             if self.workflow.task.should_stop:
                 return
@@ -1025,7 +1085,7 @@ class ExperimentSubflow:
                 tasks.create_task(self.check_member_experiments(member, due_ids))
                 continue
             idle_for_cleanup.append(member)
-            if self.can_start_measurements:
+            if can_claim and member not in retiring_set:
                 available_members.append(member)
                 member_order[member] = index
 
@@ -2332,7 +2392,10 @@ class ExperimentSubflow:
             ):
                 return False
             target_size = self.target_team_size_for(revision)
-            if target_size <= 0 or len(self.members) > target_size:
+            if target_size <= 0:
+                return False
+            retiring_set = self.planned_retiring_members()
+            if self.members and all(member in retiring_set for member in self.members):
                 return False
         return True
 
