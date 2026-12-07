@@ -421,7 +421,7 @@ def resolve_queue_blocker(subflow: ExperimentSubflow) -> str | None:
     has_active = any(e.is_active_assignment for e in subflow.entries.values())
     if (
         not waiting
-        or subflow.pending_team_revision is not None
+        or not subflow.can_start_measurements
         or has_external
         or subflow.busy_members
         or has_active
