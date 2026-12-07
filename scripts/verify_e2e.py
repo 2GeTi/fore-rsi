@@ -5522,12 +5522,36 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
                     f"Expected `bind_agy_member_conversations` to migrate active + history trees and link `brain/<uuid>`: "
                     f"owned1={owned_tp_1.is_file()}, owned2={owned_tp_2.is_file()}, rendered={rendered_ex2!r}"
                 )
+            agy_cid_live = str(uuid4())
+            write_private_text(ex2_id_file, agy_cid_live + "\n")
+            bind_agy_member_conversations(ex2_id_file, agy_cid_live, in_flight=True)
+            live_native_brain = Path.home() / ".gemini" / "antigravity-cli" / "brain" / agy_cid_live
+            live_native_tp = live_native_brain / ".system_generated" / "logs" / "transcript.jsonl"
+            live_owned_tp = (
+                agy_dir
+                / "conversations"
+                / ex2_stem
+                / agy_cid_live
+                / ".system_generated"
+                / "logs"
+                / "transcript.jsonl"
+            )
+            write_private_text(
+                live_native_tp,
+                json.dumps({"type": "USER_INPUT", "step_index": 1, "content": "Live first turn"}) + "\n",
+            )
+            if not is_link_or_junction(live_native_brain) or not live_owned_tp.is_file():
+                raise AssertionError(
+                    "Expected `in_flight=True` binding to pre-link `brain/<uuid>` into workflow-owned conversations."
+                )
             await AntigravityAgentRuntime.remove_workflow_storage(sess)
             if (
                 is_link_or_junction(agy_tp_1.parents[2])
                 or agy_tp_1.parents[2].exists()
                 or is_link_or_junction(agy_tp_2.parents[2])
                 or agy_tp_2.parents[2].exists()
+                or is_link_or_junction(live_native_brain)
+                or live_native_brain.exists()
             ):
                 raise AssertionError("`remove_workflow_storage` left residual `brain/<uuid>` links or directories.")
         finally:
@@ -9372,6 +9396,38 @@ async def verify_checker_pool_and_subagents() -> None:
                 "Expected external-cluster contention deferral to schedule `retry_not_before > now` instead of deadlocking."
             )
         sub_wf.experiments.entries[id_fast].retry_not_before = 0.0
+        sub_wf.experiments.entries[id_fast].deferred_by.clear()
+
+        # Verify 2-Experimenter menu coordination: an in-flight uncommitted menu Experimenter
+        # covers 1 actionable item without waking a duplicate second Experimenter, and `BaseAgent`
+        # settles `tool_submission_status` as `"submitted"` when a peer drains `completion_check`.
+        from forersi.workflow_runtimes.base_agent import StepToolCalls
+
+        sub_wf.experiments.active_menu_members.add(exp_member)
+        sub_wf.experiments.busy_members.add(exp_member)
+        exp_member.turn_claimed_ids.clear()
+        exp_member.turn_settled_ids.clear()
+        try:
+            async with asyncio.TaskGroup() as menu_tg:
+                sub_wf.experiments.dispatch_to_idle_experimenters(menu_tg)
+                if len(sub_wf.experiments.active_menu_members) != 1:
+                    raise AssertionError(
+                        "Expected 1 uncommitted menu Experimenter to cover 1 actionable candidate without duplicate wake."
+                    )
+        finally:
+            sub_wf.experiments.active_menu_members.discard(exp_member)
+            sub_wf.experiments.busy_members.discard(exp_member)
+
+        exp_member.step_tool_calls = StepToolCalls(
+            exp_member.dispatch_tools,
+            attempt_number=1,
+            completion_check=lambda: True,
+        )
+        if exp_member.tool_submission_status(max_attempts=3) != "submitted":
+            raise AssertionError(
+                "Expected `tool_submission_status` to settle as `'submitted'` when `completion_check()` is satisfied."
+            )
+        exp_member.step_tool_calls = None
 
         # Parallel Watchdog shards: Shard 2 publishes a quota rebalance (`revision_2`), then Shard 1
         # (still bound to `review_revision = sub_rev`) submits `cancel_queued_experiments` + `requested_directions`.

@@ -11,14 +11,12 @@ import os
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
-from uuid import UUID
 
 from forersi.agent_runtimes.ephemeral import (
     spawn_headless_tree,
     terminate_ephemeral_tree,
     wait_for_leader_exit,
 )
-from forersi.utils.paths import write_private_text
 
 from .native_status import RUNNER_DIR_ENV
 
@@ -299,13 +297,5 @@ def apply_agy_headless_stream_line(
 
 
 def bind_stream_conversation_id(runtime: AntigravityAgentRuntime, raw_id: object) -> None:
-    """Persist a newly reported `conversation_id` UUID from `stream-json` onto `runtime`."""
-    if not isinstance(raw_id, str) or not raw_id.strip():
-        return
-    try:
-        normalized = str(UUID(raw_id.strip()))
-    except ValueError:
-        return
-    if normalized != runtime.conversation_id:
-        runtime.conversation_id = normalized
-        write_private_text(runtime.id_file, normalized + "\n")
+    """Persist and own a newly reported `conversation_id` UUID from `stream-json` onto `runtime`."""
+    runtime.bind_conversation_id(raw_id)
