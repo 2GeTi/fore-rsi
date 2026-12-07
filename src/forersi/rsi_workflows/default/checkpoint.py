@@ -28,6 +28,7 @@ __all__ = [
     "ExperimentQueueHint",
     "ExplorerSlotCheckpoint",
     "ExplorerSlotStage",
+    "InboxNoticeCheckpoint",
     "InterruptedRunCheckpoint",
     "QueuePriority",
     "checkpoint_file_path",
@@ -98,6 +99,15 @@ class InterruptedRunCheckpoint(BaseModel):
     note: str = ""
 
 
+class InboxNoticeCheckpoint(BaseModel):
+    """Unread workflow or Watchdog notice persisted for an agent's next turn on resume."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sender: str = "workflow"
+    message: str
+
+
 class DefaultWorkflowCheckpoint(BaseModel):
     """Complete serializable orchestration checkpoint for `DefaultWorkflow`."""
 
@@ -112,10 +122,12 @@ class DefaultWorkflowCheckpoint(BaseModel):
     experimenter_pool_agents: list[str] = Field(default_factory=list)
     explorer_pool_slots: list[ExplorerSlotCheckpoint] = Field(default_factory=list)
     pending_conclusion_items: list[str] = Field(default_factory=list)
+    pending_implementation_items: list[str] = Field(default_factory=list)
     pending_continuation_parents: list[str] = Field(default_factory=list)
     requested_directions: list[str] = Field(default_factory=list)
     experiment_queue_hints: dict[str, ExperimentQueueHint] = Field(default_factory=dict)
     interrupted_runs: dict[str, InterruptedRunCheckpoint] = Field(default_factory=dict)
+    pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
 
 
