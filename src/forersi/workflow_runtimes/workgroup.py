@@ -10,7 +10,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING
 
-from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent, InboxMessage
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -34,6 +34,7 @@ class Workgroup:
         self.saved_member_names: list[str] = list(dict.fromkeys(saved_member_names))
         self.agents: dict[str, BaseAgent] = {}
         self.retired_records: dict[str, tuple[Path, ...]] = {}
+        self.saved_inboxes: dict[str, list[InboxMessage]] = {}
 
     def member[AgentT: BaseAgent](self, role: type[AgentT]) -> AgentT:
         """Return the active member of `role` in a workgroup with one instance per role."""
@@ -55,6 +56,57 @@ class Workgroup:
             ):
                 return self.saved_member_names.pop(idx)
         return None
+
+    def pop_saved_inbox(
+        self,
+        agent_name: str,
+        *,
+        role_prefix: str | None = None,
+    ) -> list[InboxMessage]:
+        """Pop unread inbox notices for `agent_name`, falling back to retired same-role failover buffers."""
+        if saved := self.saved_inboxes.pop(agent_name, None):
+            return list(saved)
+        if not role_prefix or not self.saved_inboxes:
+            return []
+        if not (agent_name == role_prefix or agent_name.startswith(f"{role_prefix}-")):
+            return []
+        reserved_names = {
+            *self.agents.keys(),
+            *self.saved_member_names,
+            *self.saved_agent_names.values(),
+        }
+        for candidate_name in tuple(self.saved_inboxes):
+            if candidate_name in reserved_names:
+                continue
+            if candidate_name == role_prefix or (
+                candidate_name.startswith(f"{role_prefix}-")
+                and candidate_name.removeprefix(f"{role_prefix}-").isdecimal()
+            ):
+                orphaned = self.saved_inboxes.pop(candidate_name, None)
+                if orphaned:
+                    return list(orphaned)
+        return []
+
+    def stash_saved_inbox(
+        self,
+        agent_name: str,
+        messages: Sequence[InboxMessage],
+        *,
+        prepend: bool = False,
+    ) -> None:
+        """Preserve unread inbox notices for `agent_name` across member replacement or resume."""
+        cleaned: list[InboxMessage] = [
+            {"sender": str(entry["sender"]), "message": str(entry["message"])}
+            for entry in messages
+            if entry.get("message")
+        ]
+        if not cleaned:
+            return
+        existing = self.saved_inboxes.setdefault(agent_name, [])
+        if prepend:
+            existing[:0] = cleaned
+        else:
+            existing.extend(cleaned)
 
     async def start_members(
         self,
@@ -149,6 +201,8 @@ class Workgroup:
         try:
             await agent.close()
         finally:
+            if unread := agent.take_inbox():
+                self.stash_saved_inbox(agent.agent_name, unread, prepend=True)
             key = agent.get_full_name()
             current_files = agent.agent_runtime.conversation_files() or prior_files
             self.retired_records[key] = tuple(

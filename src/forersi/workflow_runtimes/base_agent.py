@@ -242,7 +242,10 @@ class BaseAgent:
         self.state = AgentState.READY
         self.active_step_name: str | None = None
         self.last_unexpected_tool_error: str | None = None
-        self.inbox: list[InboxMessage] = []
+        self.inbox: list[InboxMessage] = workgroup.pop_saved_inbox(
+            agent_name,
+            role_prefix=self.role_name.lower(),
+        )
         self.last_dispatched_inbox: list[InboxMessage] = []
         self.step_tool_calls: StepToolCalls | None = None
         self.subagent_condition = asyncio.Condition()

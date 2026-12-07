@@ -288,6 +288,8 @@ class AgentScheduler:
             workflow.publish_agent_states()
         except BaseException as error:
             workgroup.agents.pop(agent_name, None)
+            if unread := agent.take_inbox():
+                workgroup.stash_saved_inbox(agent_name, unread, prepend=True)
             try:
                 await agent.set_state(AgentState.FAILED)
             finally:

@@ -3564,6 +3564,19 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         dup_fut = team.queue_exploration_item_for_experiment(dup_queue_id)
         if dup_fut is None or team.estimated_queue_drain_seconds() <= 0:
             raise AssertionError("Expected positive `estimated_queue_drain_seconds` with queued item.")
+        # Verify parallel makespan (`estimated_queue_drain_seconds`) vs earliest new-run completion
+        # (`estimated_new_run_completion_seconds`): 1 occupied GPU out of 4 must not divide a 1200s
+        # job by 4 into 300s makespan, nor claim all 4 GPUs are blocked for 1200s when 3 GPUs are free.
+        wf.exploration_pool.update(dup_queue_id, estimated_seconds=1200)
+        if (
+            abs(team.estimated_queue_drain_seconds() - 1200.0) > 1e-6
+            or team.estimated_new_run_completion_seconds() >= 200.0
+        ):
+            raise AssertionError(
+                f"Unexpected unit-load projections on 1/4 occupied units: "
+                f"drain={team.estimated_queue_drain_seconds()}, "
+                f"new_run={team.estimated_new_run_completion_seconds()}"
+            )
         if not team.cancel_queued_experiment(dup_queue_id, "Superseded by #10"):
             raise AssertionError("Expected `cancel_queued_experiment` to retire unstarted queued item.")
         await asyncio.sleep(0)
@@ -3573,6 +3586,93 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             or wf.exploration_pool.get(dup_queue_id).status != "retired"
         ):
             raise AssertionError("Expected cancelled queued item to settle as `retired`.")
+
+        # Verify deferred `pending_implementation_items` preemption ordering (`ready_to_conclude` >
+        # `pending_implementation_items`) and durable `pending_agent_inboxes` across checkpoint resume
+        # and workgroup member replacement.
+        deferred_impl_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Deferred-After-Select",
+                description="Registered during select_direction while an async measurement settled",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ws),
+                explorer_name="explorer-2",
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        wf.exploration.enqueue_pending_implementation(deferred_impl_id, high_priority=True)
+        wf.exploration.pending_implementation_items.append(dup_queue_id)
+        if (
+            not wf.exploration.has_pending_implementations()
+            or wf.exploration.snapshot_pending_implementations() != [deferred_impl_id]
+        ):
+            raise AssertionError("Expected `Deferred-After-Select` queued in `pending_implementation_items`.")
+        exp_wg.agents[exp1.agent_name] = exp1
+        exp1.add_to_inbox("Watchdog nudge preserved across pause/resume.")
+        wf.save_checkpoint()
+        from forersi.rsi_workflows.default.checkpoint import (
+            load_checkpoint,
+            save_checkpoint,
+        )
+
+        injected_ckpt = load_checkpoint(wf.session_directory)
+        injected_ckpt.pending_implementation_items.append(dup_queue_id)
+        save_checkpoint(wf.session_directory, injected_ckpt)
+
+        resumed_wf = forersi.DefaultWorkflow(
+            WorkflowConfig(workflow_name="default"),
+            scratch / "session",
+            cache_directory=scratch / "cache",
+        )
+        resumed_wf.resume = True
+        resumed_wf.exploration = ExplorationSubflow(resumed_wf, "ws-resume")
+        resumed_wf.experiments = ExperimentSubflow(resumed_wf, "ws-resume")
+        resumed_wf.subflows_restored = False
+        resumed_wf.prepare_resumed_identities()
+        resumed_wf.ensure_subflows_restored()
+        if list(resumed_wf.exploration.pending_implementation_items) != [deferred_impl_id]:
+            raise AssertionError(
+                "Expected `restore_from_checkpoint` to prune retired/stale IDs from "
+                f"`pending_implementation_items`, got {list(resumed_wf.exploration.pending_implementation_items)}"
+            )
+        if resumed_wf.experiments.restored_hints.get(deferred_impl_id) is None or (
+            resumed_wf.experiments.restored_hints[deferred_impl_id].priority != "high"
+        ):
+            raise AssertionError(
+                "Expected `high_priority` hint on deferred implementation to persist across checkpoint restore."
+            )
+        restored_exp_group = resumed_wf.workgroups.ensure("experimenters")
+        if exp1.agent_name in restored_exp_group.saved_member_names:
+            restored_exp_group.saved_member_names.remove(exp1.agent_name)
+        restored_notices = restored_exp_group.pop_saved_inbox(
+            "experimenter-99",
+            role_prefix="experimenter",
+        )
+        popped_impl = resumed_wf.exploration.pop_pending_implementation(
+            preferred_explorer="explorer-2"
+        )
+        if popped_impl != deferred_impl_id or not any(
+            "Watchdog nudge preserved across pause/resume." in entry["message"]
+            for entry in restored_notices
+        ):
+            raise AssertionError(
+                f"Checkpoint restore lost deferred implementation or failover agent inbox: "
+                f"popped_impl={popped_impl!r}, notices={restored_notices}"
+            )
+        for watcher in resumed_wf.exploration.in_flight_experiments.values():
+            watcher.cancel()
+        await asyncio.gather(*resumed_wf.exploration.in_flight_experiments.values(), return_exceptions=True)
+        resumed_wf.exploration.in_flight_experiments.clear()
+        exp_wg.agents.pop(exp1.agent_name, None)
+        exp1.take_inbox()
+        wf.exploration.pop_pending_implementation(preferred_explorer="explorer-2")
+        wf.experiments.restored_hints.pop(deferred_impl_id, None)
+        wf.exploration_pool.update(
+            deferred_impl_id,
+            status="retired",
+            branch_stop_reason="Cleaned up after E2E deferral check",
+        )
 
         shared_dir = wf.session_directory / "shared"
         shared_dir.mkdir(parents=True, exist_ok=True)

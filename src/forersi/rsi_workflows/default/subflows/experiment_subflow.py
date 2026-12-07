@@ -959,14 +959,25 @@ class ExperimentSubflow:
             status="queued_for_experiment",
             record_entry=record,
         )
+        saved_hint = self.restored_hints.pop(exploration_item_id, None)
+        resolved_priority = (
+            priority
+            if priority is not None
+            else (saved_hint.priority if saved_hint is not None else "normal")
+        )
+        resolved_eval_mode = (
+            evaluation_mode
+            if evaluation_mode is not None
+            else (saved_hint.evaluation_mode if saved_hint is not None else None)
+        )
         completion: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         entry = ExperimentEntry(
             exploration_id=exploration_item_id,
             completion=completion,
             mode="team" if team_measures else "external",
             hint=ExperimentQueueHint(
-                priority=priority or "normal",
-                evaluation_mode=evaluation_mode,
+                priority=resolved_priority,
+                evaluation_mode=resolved_eval_mode,
             ),
         )
         if team_measures and exploration_item_id == BASELINE_ID:
@@ -2255,9 +2266,21 @@ class ExperimentSubflow:
         return True
 
     def estimated_queue_drain_seconds(self) -> float:
-        """Estimate wall-clock seconds needed for `resource_units` to drain active + queued runs."""
-        if not self.entries:
+        """Estimate parallel makespan seconds for `resource_units` to drain active + queued runs."""
+        loads, _ = self.projected_unit_loads()
+        return max(loads, default=0.0)
+
+    def estimated_new_run_completion_seconds(self) -> float:
+        """Estimate earliest wall-clock seconds until a newly queued 1-unit screen run could finish."""
+        loads, default_screen = self.projected_unit_loads()
+        if not loads:
             return 0.0
+        return min(loads) + default_screen
+
+    def projected_unit_loads(self) -> tuple[list[float], float]:
+        """Project remaining wall-clock load across `resource_units` for active + queued runs."""
+        if not self.entries:
+            return [], 0.0
         measured = sorted(
             float(item.experiment_duration_seconds)
             for item in self.exploration_pool.list()
@@ -2265,16 +2288,28 @@ class ExperimentSubflow:
         )
         default_full = measured[len(measured) // 2] if measured else 300.0
         default_screen = min(default_full, 120.0)
+        unit_keys = tuple(self.resource_units) if self.resource_units else ("default",)
+        capacity = max(1, len(unit_keys))
+        unit_loads: dict[str, float] = dict.fromkeys(unit_keys, 0.0)
         now = monotonic()
-        total_unit_seconds = 0.0
+        queued_loads: list[tuple[int, float]] = []
+        found = False
         for item_id, entry in self.entries.items():
+            if entry.phase == "cleanup_pending":
+                leased_clean = [u for u in entry.leased_units if u in unit_loads]
+                if leased_clean:
+                    found = True
+                    for unit_id in leased_clean:
+                        unit_loads[unit_id] = max(unit_loads[unit_id], 30.0)
+                continue
             if entry.phase not in ("queued", "launching", "running"):
                 continue
             try:
                 item = self.exploration_pool.get(item_id)
-            except KeyError:
+            except (FileNotFoundError, KeyError):
                 continue
-            units = max(1, len(entry.leased_units) or item.required_units)
+            found = True
+            units = min(capacity, max(1, len(entry.leased_units) or item.required_units))
             est = (
                 float(item.estimated_seconds)
                 if item.estimated_seconds is not None and item.estimated_seconds > 0
@@ -2285,9 +2320,23 @@ class ExperimentSubflow:
                 rem = max(30.0, est - elapsed)
             else:
                 rem = est
-            total_unit_seconds += rem * units
-        capacity = max(1, len(self.resource_units))
-        return total_unit_seconds / capacity
+            pinned_units = (
+                [u for u in entry.leased_units if u in unit_loads]
+                if entry.phase in ("running", "launching")
+                else []
+            )
+            if pinned_units:
+                for unit_id in pinned_units:
+                    unit_loads[unit_id] = max(unit_loads[unit_id], rem)
+            else:
+                queued_loads.append((units, rem))
+        loads = list(unit_loads.values())
+        for units, rem in queued_loads:
+            loads.sort()
+            start_at = loads[units - 1]
+            for idx in range(units):
+                loads[idx] = start_at + rem
+        return (loads if found else []), default_screen
 
     # ------------------------------------------------------------------
     # Checkpoint persistence, member ownership queries, and startup

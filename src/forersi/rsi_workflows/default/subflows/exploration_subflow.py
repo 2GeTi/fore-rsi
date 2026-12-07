@@ -44,6 +44,7 @@ from ..agents.explorer import ExplorerAgent
 from ..checkpoint import (
     EXPLORERS_WORKGROUP_NAME,
     DefaultWorkflowCheckpoint,
+    ExperimentQueueHint,
     ExplorerSlotCheckpoint,
     ExplorerSlotStage,
 )
@@ -285,6 +286,7 @@ class ExplorationSubflow:
         self.slots: dict[str, ExplorerSlot] = {}
         self.in_flight_experiments: dict[str, asyncio.Task[None]] = {}
         self.ready_to_conclude: deque[str] = deque()
+        self.pending_implementation_items: deque[str] = deque()
         self.pending_continuation_parents: deque[str] = deque()
         self.requested_directions: deque[str] = deque()
         self.state_changed = asyncio.Event()
@@ -357,6 +359,7 @@ class ExplorationSubflow:
                         not running_drivers
                         and not self.in_flight_experiments
                         and not self.ready_to_conclude
+                        and not self.has_pending_implementations()
                         and not self.has_continuation_parents()
                         and not self.requested_directions
                         and quota != 0
@@ -456,6 +459,66 @@ class ExplorationSubflow:
                 return alt_id
         return None
 
+    def can_implement_deferred_item(self, item_id: str) -> bool:
+        """Return True when `item_id` is an unstarted `exploring` candidate unbound to any active slot."""
+        if item_id == BASELINE_ID:
+            return False
+        if any(not slot.dormant and slot.item_id == item_id for slot in self.slots.values()):
+            return False
+        try:
+            item = self.workflow.exploration_pool.get(item_id)
+        except (FileNotFoundError, KeyError):
+            return False
+        return (
+            item.status in ("exploring", "approved", "pending_confirmation")
+            and item.experiment_result is None
+        )
+
+    def has_pending_implementations(self) -> bool:
+        """Prune stale or claimed head entries and return True if a deferred proposal awaits coding."""
+        while self.pending_implementation_items and not self.can_implement_deferred_item(
+            self.pending_implementation_items[0]
+        ):
+            self.pending_implementation_items.popleft()
+        return bool(self.pending_implementation_items)
+
+    def enqueue_pending_implementation(
+        self,
+        item_id: str,
+        *,
+        high_priority: bool = False,
+    ) -> None:
+        """Defer an unstarted `exploring` proposal (`item_id`) behind Priority-1 conclusions."""
+        if item_id not in self.pending_implementation_items and self.can_implement_deferred_item(
+            item_id
+        ):
+            self.pending_implementation_items.append(item_id)
+        if high_priority and (exp_subflow := getattr(self.workflow, "experiments", None)) is not None:
+            existing = exp_subflow.restored_hints.get(item_id)
+            exp_subflow.restored_hints[item_id] = ExperimentQueueHint(
+                priority="high",
+                evaluation_mode=existing.evaluation_mode if existing is not None else None,
+            )
+
+    def pop_pending_implementation(self, *, preferred_explorer: str | None = None) -> str | None:
+        """Pop the next deferred `exploring` proposal, preferring `preferred_explorer`'s own node."""
+        if not self.pending_implementation_items:
+            return None
+        if preferred_explorer:
+            pool = self.workflow.exploration_pool
+            for idx, cand_id in enumerate(self.pending_implementation_items):
+                if not self.can_implement_deferred_item(cand_id):
+                    continue
+                with suppress(FileNotFoundError, KeyError):
+                    if pool.get(cand_id).explorer_name == preferred_explorer:
+                        del self.pending_implementation_items[idx]
+                        return cand_id
+        while self.pending_implementation_items:
+            alt_id = self.pending_implementation_items.popleft()
+            if self.can_implement_deferred_item(alt_id):
+                return alt_id
+        return None
+
     def is_viable_continuation_parent(self, parent_id: str) -> bool:
         """Return True when `parent_id` is a valid, unclaimed `mature` or completed `retired` parent."""
         if any(
@@ -515,11 +578,17 @@ class ExplorationSubflow:
                 self.requested_directions.remove(direction)
             self.requested_directions.appendleft(direction)
 
-    def claim_next_round_assignment(self) -> NewExplorationRound:
+    def claim_next_round_assignment(
+        self,
+        *,
+        ignore_pending_implementations: bool = False,
+    ) -> NewExplorationRound:
         """Claim the next Priority-2 assignment when no ready conclusions or backpressure block."""
         if any(self.can_conclude_item(cid) for cid in self.ready_to_conclude):
             return NewExplorationRound()
         if not self.can_start_new_direction():
+            return NewExplorationRound()
+        if not ignore_pending_implementations and self.has_pending_implementations():
             return NewExplorationRound()
         if (parent_id := self.pop_continuation_parent()) is not None:
             return NewExplorationRound(required_parent_exploration_id=parent_id)
@@ -588,7 +657,8 @@ class ExplorationSubflow:
                         if has_conclusions or (
                             can_open
                             and (
-                                self.has_continuation_parents()
+                                self.has_pending_implementations()
+                                or self.has_continuation_parents()
                                 or bool(self.requested_directions)
                             )
                         ):
@@ -639,6 +709,22 @@ class ExplorationSubflow:
                 self.workflow.save_checkpoint()
                 return "task_stopped"
 
+            # Priority 1.5: Implement any proposal deferred when an async conclusion preempted it.
+            if (
+                slot.direction_feedback is None
+                and (
+                    deferred_id := self.pop_pending_implementation(
+                        preferred_explorer=slot.explorer_name
+                    )
+                )
+                is not None
+            ):
+                self.stash_round_assignment(slot)
+                slot.enter_implement(deferred_id)
+                slot.fresh_node_session = False
+                self.workflow.save_checkpoint()
+                return await self.drive_item(slot, deferred_id, reset_on_entry=True)
+
             if (
                 slot.direction_feedback is None
                 and slot.required_parent_exploration_id is None
@@ -672,6 +758,29 @@ class ExplorationSubflow:
                 await self.reclaim_workspaces_if_needed()
                 return selected
             if selected is None:
+                return "task_stopped"
+            # Re-check Priority-1 conclusions and queue backpressure before starting implementation:
+            # `select_direction` already persisted `selected` (`status='exploring'`) in `ExplorationPool`,
+            # so deferring `selected` onto `pending_implementation_items` loses zero research tokens while
+            # preventing settled GPU measurements from starving behind a new coding turn.
+            if (
+                ready_id := self.pop_ready_conclusion(preferred_explorer=slot.explorer_name)
+            ) is not None:
+                seeded_high = bool(slot.suggested_direction)
+                slot.required_parent_exploration_id = None
+                slot.suggested_direction = None
+                self.enqueue_pending_implementation(selected, high_priority=seeded_high)
+                slot.enter_conclude(ready_id)
+                slot.fresh_node_session = False
+                self.workflow.save_checkpoint()
+                self.wake_dispatcher()
+                return await self.drive_item(slot, ready_id, reset_on_entry=True)
+            if not self.can_start_new_direction():
+                seeded_high = bool(slot.suggested_direction)
+                slot.begin_round(NewExplorationRound())
+                self.enqueue_pending_implementation(selected, high_priority=seeded_high)
+                slot.waiting_on_backpressure = True
+                self.workflow.save_checkpoint()
                 return "task_stopped"
             slot.enter_implement(selected)
             self.workflow.save_checkpoint()
@@ -790,6 +899,11 @@ class ExplorationSubflow:
         finally:
             slot.proposing_direction = False
             explorer.current_exploration_item_id = None
+            if pending_suggestion is not None and explorer.inbox:
+                notice_text = f"Consider this requested direction: {pending_suggestion}"
+                explorer.inbox = [
+                    entry for entry in explorer.inbox if entry.get("message") != notice_text
+                ]
 
         if self.workflow.task.should_stop:
             if exploration_item_id is not None:
@@ -1212,7 +1326,7 @@ class ExplorationSubflow:
         if (
             remaining is not None
             and (waiting > 0 or bool(exp_subflow.entries))
-            and exp_subflow.estimated_queue_drain_seconds() >= remaining * 0.85
+            and exp_subflow.estimated_new_run_completion_seconds() >= remaining * 0.85
         ):
             # When active + queued hardware work already fills >= 85% of the remaining time budget,
             # avoid spending tokens opening new branches that cannot drain before deadline.
@@ -1278,13 +1392,15 @@ class ExplorationSubflow:
         has_conclusions = conclude_ready_count > 0
         unclaimed_conclusions = self.unclaimed_ready_conclusions(conclude_ready_count)
         can_open = self.can_start_new_direction()
+        has_pending_implementations = self.has_pending_implementations()
         has_pending_continuations = self.has_continuation_parents()
         search_open = (
             (has_conclusions if can_open else unclaimed_conclusions > 0)
             or (
                 can_open
                 and (
-                    has_pending_continuations
+                    has_pending_implementations
+                    or has_pending_continuations
                     or bool(self.requested_directions)
                     or not self.has_idle_search_slots()
                 )
@@ -1296,7 +1412,9 @@ class ExplorationSubflow:
             return
 
         priority2_demand = (
-            len(self.pending_continuation_parents) + len(self.requested_directions)
+            len(self.pending_implementation_items)
+            + len(self.pending_continuation_parents)
+            + len(self.requested_directions)
             if can_open
             else 0
         )
@@ -1323,12 +1441,14 @@ class ExplorationSubflow:
             (s for s in self.slots.values() if s.dormant),
             key=lambda s: explorer_sort_key(s.explorer_name),
         )
+        unclaimed_implementations = len(self.pending_implementation_items) if can_open else 0
         while len(active_slots) < target_count and not self.workflow.task.should_stop:
             if not can_open:
                 if unclaimed_conclusions <= 0:
                     break
             elif (
                 not has_conclusions
+                and not self.has_pending_implementations()
                 and not self.has_continuation_parents()
                 and not self.requested_directions
                 and self.has_idle_search_slots()
@@ -1344,8 +1464,11 @@ class ExplorationSubflow:
             if not can_open or unclaimed_conclusions > 0:
                 unclaimed_conclusions = max(0, unclaimed_conclusions - 1)
                 assignment = NewExplorationRound()
+            elif unclaimed_implementations > 0:
+                unclaimed_implementations -= 1
+                assignment = NewExplorationRound()
             else:
-                assignment = self.claim_next_round_assignment()
+                assignment = self.claim_next_round_assignment(ignore_pending_implementations=True)
             slot.begin_round(assignment)
             slot.driver_task = tasks.create_task(self.run_slot(slot))
             slot.driver_task.add_done_callback(lambda done_task: self.wake_dispatcher())
@@ -1630,6 +1753,11 @@ class ExplorationSubflow:
         has_conclusions = conclude_ready_count > 0
         unclaimed_conclusions = self.unclaimed_ready_conclusions(conclude_ready_count)
         can_open = self.can_start_new_direction()
+        unclaimed_implementations = (
+            len(self.pending_implementation_items)
+            if (can_open and self.has_pending_implementations())
+            else 0
+        )
         current = self.current_search_state()
 
         for slot in self.slots.values():
@@ -1639,8 +1767,13 @@ class ExplorationSubflow:
                 if not can_open or unclaimed_conclusions > 0:
                     unclaimed_conclusions = max(0, unclaimed_conclusions - 1)
                     slot.begin_round(NewExplorationRound())
+                elif unclaimed_implementations > 0:
+                    unclaimed_implementations -= 1
+                    slot.begin_round(NewExplorationRound())
                 else:
-                    slot.begin_round(self.claim_next_round_assignment())
+                    slot.begin_round(
+                        self.claim_next_round_assignment(ignore_pending_implementations=True)
+                    )
                 woke_any = True
                 continue
             if slot.idle_search_state is not None and (
@@ -1648,7 +1781,8 @@ class ExplorationSubflow:
                 or (
                     can_open
                     and (
-                        self.has_continuation_parents()
+                        self.has_pending_implementations()
+                        or self.has_continuation_parents()
                         or bool(self.requested_directions)
                         or slot.idle_search_state != current
                     )
@@ -1658,20 +1792,34 @@ class ExplorationSubflow:
                 if not can_open or unclaimed_conclusions > 0:
                     unclaimed_conclusions = max(0, unclaimed_conclusions - 1)
                     slot.begin_round(NewExplorationRound())
+                elif unclaimed_implementations > 0:
+                    unclaimed_implementations -= 1
+                    slot.begin_round(NewExplorationRound())
                 else:
-                    slot.begin_round(self.claim_next_round_assignment())
+                    slot.begin_round(
+                        self.claim_next_round_assignment(ignore_pending_implementations=True)
+                    )
                 woke_any = True
         return woke_any
 
     def clear_idle_search_states(self) -> None:
         """Wake all parked idle search slots explicitly (e.g. `resume_workflow`)."""
         woke = False
+        unclaimed_implementations = (
+            len(self.pending_implementation_items) if self.has_pending_implementations() else 0
+        )
         for slot in self.slots.values():
             if slot.idle_search_state is not None or slot.waiting_on_backpressure:
                 self.stash_round_assignment(slot)
                 slot.idle_search_state = None
                 slot.waiting_on_backpressure = False
-                slot.begin_round(self.claim_next_round_assignment())
+                if unclaimed_implementations > 0:
+                    unclaimed_implementations -= 1
+                    slot.begin_round(NewExplorationRound())
+                else:
+                    slot.begin_round(
+                        self.claim_next_round_assignment(ignore_pending_implementations=True)
+                    )
                 woke = True
         if woke or any(s.dormant for s in self.slots.values()):
             self.wake_dispatcher()
@@ -1712,6 +1860,9 @@ class ExplorationSubflow:
     def restore_from_checkpoint(self, checkpoint: DefaultWorkflowCheckpoint) -> None:
         """Restore `explorers` pool slots, async experiments, and `ready_to_conclude` on resume."""
         self.slots.clear()
+        self.pending_implementation_items = deque(
+            dict.fromkeys(checkpoint.pending_implementation_items)
+        )
         self.pending_continuation_parents = deque(
             dict.fromkeys(checkpoint.pending_continuation_parents)
         )
@@ -1790,7 +1941,7 @@ class ExplorationSubflow:
                     cp.completed_stages = len(item.prior_stage_durations)
             reconciled_slots.append(cp)
 
-        # Ensure any remaining `exploring` items are either in `ready_to_conclude` or bound to a slot.
+        # Ensure any remaining `exploring` items are in `ready_to_conclude`, bound to a slot, or deferred.
         self.ready_to_conclude = deque(
             cid
             for cid in self.ready_to_conclude
@@ -1798,12 +1949,24 @@ class ExplorationSubflow:
             and cid not in claimed_items
             and items_by_id[cid].status in ("exploring", "approved")
         )
+        self.pending_implementation_items = deque(
+            cid
+            for cid in self.pending_implementation_items
+            if cid != BASELINE_ID
+            and cid in items_by_id
+            and cid not in claimed_items
+            and cid not in self.in_flight_experiments
+            and cid not in self.ready_to_conclude
+            and items_by_id[cid].status in ("exploring", "approved", "pending_confirmation")
+            and items_by_id[cid].experiment_result is None
+        )
         known_names = {cp.explorer_name for cp in reconciled_slots}
         for item_id, item in items_by_id.items():
             if (
                 item_id in claimed_items
                 or item_id in self.in_flight_experiments
                 or item_id in self.ready_to_conclude
+                or item_id in self.pending_implementation_items
                 or item.status not in ("exploring", "approved", "pending_confirmation")
             ):
                 continue
@@ -1858,11 +2021,17 @@ class ExplorationSubflow:
             elif (
                 cp.idle_search
                 and not self.ready_to_conclude
+                and not self.pending_implementation_items
                 and not self.pending_continuation_parents
                 and not self.requested_directions
             ):
                 slot.idle_search_state = search_state_now
             self.slots[cp.explorer_name] = slot
+        self.pending_implementation_items = deque(
+            cid
+            for cid in dict.fromkeys(self.pending_implementation_items)
+            if self.can_implement_deferred_item(cid)
+        )
         self.pending_continuation_parents = deque(
             cid
             for cid in dict.fromkeys(self.pending_continuation_parents)
@@ -1882,10 +2051,15 @@ class ExplorationSubflow:
         """Return `ready_to_conclude` item IDs for `checkpoint.json`."""
         return list(self.ready_to_conclude)
 
+    def snapshot_pending_implementations(self) -> list[str]:
+        """Return deferred `pending_implementation_items` IDs for `checkpoint.json`."""
+        return [cid for cid in self.pending_implementation_items if self.can_implement_deferred_item(cid)]
+
     def clear_group_states(self) -> None:
         """Clear persistent slot and conclusion queues when the session finalizes completely."""
         self.slots.clear()
         self.ready_to_conclude.clear()
+        self.pending_implementation_items.clear()
         self.pending_continuation_parents.clear()
 
     # ------------------------------------------------------------------
@@ -1921,6 +2095,7 @@ class ExplorationSubflow:
         if (
             self.in_flight_experiments
             or self.ready_to_conclude
+            or self.has_pending_implementations()
             or self.has_continuation_parents()
             or self.requested_directions
         ):
