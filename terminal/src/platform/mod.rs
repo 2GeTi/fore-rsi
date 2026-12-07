@@ -375,12 +375,18 @@ pub fn launch_server_daemon_command(command: &mut std::process::Command) -> std:
     command.spawn().map(|child| child.id())
 }
 
-/// Starts the daemon through launchd, so quitting the terminal app that
-/// started it does not take the server down (herdr#4920). Over SSH, or when
-/// launchd cannot carry the command exactly, it spawns a detached child.
-/// Returns the child's pid, or 0 when launchd started it.
+/// Starts the daemon through launchd for bundled `.app` installs, or spawns a
+/// `setsid()` detached child directly for unbundled CLI/wheel installs so child
+/// panes inherit the launching terminal/IDE app's macOS TCC permissions on
+/// protected folders (`~/Desktop`, `~/Documents`, `~/Downloads`).
 #[cfg(target_os = "macos")]
 pub fn launch_server_daemon_command(command: &mut std::process::Command) -> std::io::Result<u32> {
+    let bundled_app = std::path::Path::new(command.get_program())
+        .components()
+        .any(|part| part.as_os_str().to_string_lossy().ends_with(".app"));
+    if !bundled_app {
+        return command.spawn().map(|child| child.id());
+    }
     match macos::spawn_launchd_job(command) {
         Ok(_label) => Ok(0),
         Err(err) => {

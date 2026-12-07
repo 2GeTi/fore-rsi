@@ -123,7 +123,7 @@ forersi --session sglang-throughput \
 
 常用启动参数均可按需调整或省略以使用默认值：
 
-- `--workflow`：工作流名称，推理优化使用 `inference`，需要边执行任务边在线演进专属工作流时使用 `meta_default` 或 `meta_inference`，通用研发与探索任务省略即使用默认的 `default`。
+- `--workflow`：工作流标识，推理优化使用 `inference`，传入含 `workflow.py` 的工作流目录或 `.py` 文件可运行自定义或演进产出的工作流，通用研发与探索任务省略即使用默认的 `default`。
 - `--harness`：原生 Agent CLI 后端，默认为 `pi`，也可选择 `codex`、`claude` 或 `agy`。
 - `--model`（及可选 `--effort`）：入口 Coordinator 使用的模型（如 `gpt-5.4`、`claude-opus-4-6`、`gemini-4-neon`；省略时使用所选后端的默认模型）与推理强度（如 `high`）。
 
@@ -197,10 +197,10 @@ forersi delete --session sglang-throughput
 
 ### 工作流层：演进 Workflow
 
-真实系统的第一层探索与评测往往耗时数小时乃至数十小时，不可能把整轮任务当作黑盒反复重头试错。ForeRSI 的工作流层（`--workflow meta_default --task task.md` 或 `--workflow meta_inference --task task.md`）支持在第一层持续推进任务的同时在线共演化工作流，最多不超三次迭代即收敛到位：
+工作流演进不另起一套专用元引擎，而是与第一层任务工作流完全同构：把待演进的只读工作流源码目录（`workflow.py`、角色与子流程模块、`prompts/` 及 `knowledge_base/`）作为基线 `#0`，在派生的隔离候选目录（`workspaces/<id>-<name>/`）中并行探索、评测与合版：
 
-1. 轻量探测与深度轨迹归因：`MetaArchitect` 与 `MetaChecker` 在受控探测并发下与 `#0` 基线预热并发生成面向当前任务的初始工作流（`v1`），随后结合结构化轨迹取证——Token 与算力占用比、快筛分级比例、Checker 驳回原因、工具校验报错及成员对话记录——完成主跃迁改版（`v2`）并放开全量团队并发，必要时在中后期再做最多一次精调（`v3`）后静默挂起。
-2. 新工作流代码空间隔离与基础补丁提案：二层演进仅在会话产物 `<output-dir>/<session>/meta_workflow/` 内新建并修改专属工作流包（`<slug>/workflow.py`、`.j2` 提示词覆盖层、`knowledge_base/` 及 `revisions/v1..v3/` 版本快照），在线热挂载至当前会话而不丢弃 `#0` 基线、`mature` 前沿节点或热缓存，在终端 `Work progress` 中实时展示 `Workflow v1..v3` 演进链与代码差异，并支持后续直接通过 `--workflow <output-dir>/<session>/meta_workflow` 独立复用；凡涉及 ForeRSI 自身 `base` 代码的改进建议，统一以 `.patch` 补丁形式输出至 `<session>/meta_workflow/base_patches/`，交由人类在基础设施层审阅采纳。
+1. 全链路过程归因与分层快检：结合结构化轨迹取证（`inspect_session_trajectories`，核查算力有效利用率、Token 开销、快筛比例、审查驳回与工具报错）以及零模型开销干跑与卡点单步重演，区分工作流系统性卡点与单分支试错运气，在极少整场实跑预算下验准编排与提示词改动。
+2. 演化产物开箱即用与故障隔离热切换：产出的每个 `mature` 工作流目录与手写内置工作流结构完全一致——既可直接通过 `forersi --workflow <dir>` 独立运行任务或作为下一轮演进的 `#0` 基线，也可在线热切换进正在运行的会话（在途分支按启动时版本收口，异常毫秒级自动回退）。
 
 ### 基础设施层：演进底层基础设施
 
@@ -213,8 +213,7 @@ forersi delete --session sglang-throughput
 
 - `default`（默认通用工作流）：面向通用软件工程、算法研发与科学探索任务的五角色闭环工作流。
 - `inference`（定制化推理工作流）：围绕“一个模型 × 一个芯片 × 一个特定集群负载状态，交付一套极致定制化推理代码”的理念构建。通用推理框架为兼容数百种模型、硬件与部署拓扑，在热路径上保留了大量动态分发、兼容分支与保守分块开销；`inference` 在启动阶段锁定目标模型的精确层结构、芯片微架构与实机互连拓扑以及目标并发与请求负载分布，深入算子融合、CUDA Graph、KV/循环状态池、调度与集合通信剥离冗余通用层，并将多路验证有效的分支持续合并收敛为一套完整可交付的定制推理代码与启动配置。
-- `meta_default` 与 `meta_inference`（二层在线工作流演进）：在任务层团队运行的同时协同调度 `MetaArchitect` 与 `MetaChecker`（`--workflow meta_default --task task.md` 或 `--workflow meta_inference --task task.md`），通过短程探测与轨迹取证在最多三次迭代内于 `<output-dir>/<session>/meta_workflow/` 下演进并热挂载专属工作流包，并将针对 ForeRSI `base` 的改进提案沉淀至 `meta_workflow/base_patches/`。
-- 自定义工作流：支持使用 Python 按自身领域需求定义角色分工、协作子流程与专属 MCP 工具（继承 `DefaultWorkflow` 的插件工作流也可直接通过 `meta_<name>` 开启二层演进），架构设计与扩展方法见[自定义工作流](docs/workflows_zh.md)。
+- 自定义与演进工作流目录：向 `--workflow` 直接传入任意包含 `workflow.py`（及可选同级 `.py` 模块、`prompts/`、`knowledge_base/`）的工作流目录、`<file.py>[:ClassName]` 或 `module:ClassName`——包括工作流演进产出的 `mature` 目录（`workspaces/<id>-<name>/`），架构设计与扩展方法见[自定义工作流](docs/workflows_zh.md)。
 
 ## 文档导航
 

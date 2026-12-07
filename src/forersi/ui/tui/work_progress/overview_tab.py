@@ -43,12 +43,13 @@ from .i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
     COLOR_GREEN,
-    COLOR_LAVENDER,
     COLOR_ROSE,
     COLOR_SKY,
     STATUS_STYLES,
     DisplayStatus,
     compact_metric_unit,
+    compact_model_badge,
+    resolve_node_role_model,
 )
 
 if TYPE_CHECKING:
@@ -88,8 +89,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
     app = details.app
     items: list[ExplorationItem] = app.items
     goal = clean_goal_display(app.task_goal)
-    meta_manifest = app.meta_manifest
-    if not goal and not items and meta_manifest is None:
+    if not goal and not items:
         return Text(app.empty_message(), style="dim")
 
     parts: list[RenderableType] = []
@@ -146,30 +146,6 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                     style=Style(color=COLOR_BLUE, meta={"@click": "app.toggle_goal"}),
                 )
             )
-
-    # Section 2b: Concise Layer-2 workflow evolution link (shown only on `meta_*` sessions).
-    if meta_manifest is not None:
-        from .workflow_tab import format_meta_stage_summary
-
-        if parts:
-            parts.append(Text(""))
-        stage_text, stage_color = format_meta_stage_summary(
-            app, meta_manifest, live=app.show_live_progress
-        )
-        wf_line = Text("  ")
-        wf_line.append(stage_text, style=f"bold {stage_color}")
-        wf_line.append(f"  ({meta_manifest.workflow_slug})", style="dim")
-        if patch_n := len(meta_manifest.base_patches):
-            patch_tpl = "{count} patch" if patch_n == 1 else "{count} patches"
-            wf_line.append(
-                f" · {app.tr(patch_tpl).format(count=patch_n)}",
-                style=COLOR_LAVENDER,
-            )
-        wf_line.append(
-            f"  ▸ {app.tr('Inspect workflow →')}",
-            style=Style(color=COLOR_BLUE, meta={"@click": "app.show_workflow"}),
-        )
-        parts.append(MaxWidthBlock(wf_line, max_width=PROSE_MAX_WIDTH))
 
     # Section 3: Condition-grouped benchmark tables (shown when numeric measurements exist).
     active_conditions = active_benchmark_conditions(details)
@@ -292,6 +268,15 @@ def render_overview_measurements(
                         best_col_gain = g
                 obs_by_item.append((key, item_map, best_col_gain))
 
+            expected_by_key: dict[ComparisonKey, float] = {}
+            for base_item in items:
+                if base_item.exploration_id == BASELINE_ID:
+                    for target in base_item.target_metrics:
+                        if target.expected_value is not None:
+                            expected_by_key[target.comparison_key()] = target.expected_value
+                    break
+            has_expected_in_chunk = any(key in expected_by_key for key, _, _ in obs_by_item)
+
             for item in row_items:
                 eid = item.exploration_id or ""
                 status = app.display_status(item)
@@ -336,6 +321,20 @@ def render_overview_measurements(
                         )
                     )
                 table.add_row(*cells)
+                if eid == BASELINE_ID and has_expected_in_chunk:
+                    target_cells: list[RenderableType] = [
+                        Text(f"◎ {app.tr('Expected target')}", style="dim", no_wrap=True)
+                    ]
+                    for key, _, _ in obs_by_item:
+                        exp_v = expected_by_key.get(key)
+                        target_cells.append(
+                            Text(
+                                format_overview_number(exp_v) if exp_v is not None else "—",
+                                style="dim",
+                                no_wrap=True,
+                            )
+                        )
+                    table.add_row(*target_cells)
             blocks.append(MaxWidthBlock(table, max_width=avail_width, indent="  "))
 
     return blocks
@@ -447,7 +446,6 @@ def active_prenode_activities(details: ProgressDetails) -> list[tuple[str, str]]
             "prepare_baseline",
             "check_reference_adoption",
             "select_direction",
-            "check_direction",
             "resume_guidance",
             "bootstrap_workflow",
             "evolve_workflow_probe",
@@ -557,11 +555,13 @@ def append_overview_branch_rows(
         elif item.parent_exploration_ids:
             parents = item.parent_exploration_ids
             lineage = (
-                "+".join(f"#{pid}" for pid in parents[:2])
-                if len(parents) <= 2
-                else f"#{parents[0]}+{len(parents) - 1}"
+                " ".join(f"#{pid}" for pid in parents[:3])
+                if len(parents) <= 3
+                else " ".join(f"#{pid}" for pid in parents[:2]) + " …"
             )
             meta_parts.append(f"← {lineage}")
+        if model_badge := compact_model_badge(resolve_node_role_model(app, item, "explorer")):
+            meta_parts.append(model_badge)
 
         status_text = app.exploration_status_label(status, item)
         inactive = app.inactive_exploration_label(status, item)

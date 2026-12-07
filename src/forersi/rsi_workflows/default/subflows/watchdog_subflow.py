@@ -1,135 +1,161 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Periodic Watchdog supervision loop for the built-in `default` workflow.
+"""Scalable `watchdogs` pool (`watchdog-1..W`) driven by anomalies, milestones, and active pool changes.
 
-Maintains at most one resident `WatchdogAgent` in the dedicated `watchdog` workgroup,
-scheduling progress reviews every `watchdog_interval_seconds` and retiring or replacing
-the session cleanly at review boundaries when task revisions alter role allocations.
+Deterministic stall/PID/overrun tracking runs continuously in Python background watchers;
+`run_watchdog_subflow` wakes `1..W` `WatchdogAgent` members inside the `watchdogs` pool only when
+subflows flag structural anomalies, milestone thresholds are reached, or active pool state changed
+across `effective_watchdog_interval_seconds`—resetting conversations before each audit wave and
+skipping blind sweeps when zero pool activity occurred.
 """
 
 import asyncio
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from loguru import logger
 
+from forersi.agent_runtimes import canonical_harness_name
 from forersi.workflow_runtimes.base_agent import (
+    AgentState,
     AgentTransientTurnError,
     extract_quota_errors,
 )
 
 from ..agents.watchdog.agent import WatchdogAgent
+from ..checkpoint import WATCHDOGS_WORKGROUP_NAME
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task import TaskRevision
+    from forersi.workflow_runtimes.workgroup import Workgroup
 
     from ..workflow import DefaultWorkflow
 
+WATCHDOG_SHARD_FOCUSES: tuple[str, ...] = (
+    "Shard 1 (Progress vs #0, strongest node, & expected ceiling; cross-branch evaluation parity; multi-parent synthesis)",
+    "Shard 2 (Live physical hardware vs units vs Experimenter quota alignment, queue opportunity cost, warm reuse, & token/compute efficiency)",
+    "Shard 3 (Research & code depth, anti-patch-stacking git diff hygiene, mechanism diversity, & knowledge-base compaction)",
+)
+
 
 async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -> None:
-    """Keep one resident `WatchdogAgent` running scheduled reviews while its role is enabled.
+    """Supervise `1..W` `WatchdogAgent` members in `watchdogs` while `Watchdog` quota is nonzero.
 
-    Supervised as a background task by `DefaultWorkflow.run_workflow`.
-
-    Scheduling and review flow:
-        [Watchdog enabled] --> start/reactivate zero-context `watchdog` workgroup
-            --> wait until `last_review_at + interval` (or early anomaly wake)
-            +-- review due       --> `watchdog.review_progress(revision)` --> reset `last_review_at`
-            +-- task updated     --> keep session & schedule if still eligible; else park dormant at boundary
-            +-- role disabled    --> park `watchdog` members (`RETIRED`, pane kept open) --> wait on `workflow.task.changed`
-
-        [inside `review_progress`] --> inspect transcripts & pool --> write Markdown report
-            --> optionally message teammates --> publish report path via `submit_watchdog_report`
+    Scheduling and audit flow:
+        [Watchdog enabled] --> ensure `watchdogs` pool up to `min(quota, 3)`
+            --> wait until early anomaly/milestone wake (after `min_cooldown`) or `interval`
+            +-- zero pool changes & no wake reasons --> extend `last_review_at` without LLM call
+            +-- anomaly / milestone / active delta  --> reset conversations & run `1..W` shard audits
+            +-- role disabled or quota shrunk       --> park surplus/all `watchdogs` members dormant
     """
     scheduler = workflow.agent_scheduler
     loop = asyncio.get_running_loop()
     last_review_at = loop.time()
-    group = None
+    last_audited_seq = workflow.report_dirty_seq
+    group: Workgroup | None = None
+
     while not workflow.task.submissions_closed and not workflow.task.should_stop:
-        # Stage 1: Re-evaluate role eligibility at startup, after wakeups, and after each review.
         task_changed = workflow.task.changed
         quota_changed = scheduler.quota_changed
         revision = task_for_review(workflow)
+
         if group is not None and group.agents:
             await group.discard_failed_members()
             if revision is None:
                 await group.park_members()
-            elif group.has_active_members((WatchdogAgent,)) and not scheduler.can_reuse_workgroup(group):
-                await group.close_members()
-                continue
+            else:
+                await reconcile_watchdog_pool_members(workflow, group)
+
         if revision is None:
             await wait_for_any_event(task_changed, quota_changed)
             last_review_at = loop.time()
             continue
 
-        # Stage 2: Ensure the `watchdog` workgroup has a live active `WatchdogAgent` session.
         if group is None:
-            saved_wd = workflow.checkpoint.watchdog
-            saved_names = (
-                {WatchdogAgent.role_name: saved_wd[1]} if saved_wd is not None else None
+            saved_names = list(workflow.checkpoint.watchdog_pool_agents)
+            group = workflow.workgroups.ensure(
+                WATCHDOGS_WORKGROUP_NAME,
+                saved_member_names=saved_names,
             )
-            group = workflow.workgroups.workgroups_by_name.get("watchdog")
-            if group is None:
-                group = await workflow.workgroups.create(
-                    workspace_id=workspace_id,
-                    workgroup_name="watchdog",
-                    saved_agent_names=saved_names,
-                )
-            elif saved_names and not group.saved_agent_names:
-                group.saved_agent_names.update(saved_names)
-        if group.agents and not group.has_active_members((WatchdogAgent,)):
-            await group.reactivate_members(workflow)
-        if not group.has_active_members((WatchdogAgent,)):
-            try:
-                await group.start_members(workflow, (WatchdogAgent,), workspace_id=workspace_id)
-            except AgentTransientTurnError as error:
-                logger.warning("Watchdog startup deferred after transient error: {}", error)
-                await group.discard_failed_members()
-                last_review_at = loop.time()
-                continue
-            except BaseException as error:
-                if not isinstance(error, asyncio.CancelledError) and (
-                    quota_errors := extract_quota_errors(error)
-                ):
-                    for item in quota_errors:
-                        if item.agent is not None:
-                            await scheduler.report_quota_exhausted(item.agent)
-                    group.saved_agent_names.pop(WatchdogAgent.role_name, None)
-                    await group.close_members()
-                    workflow.save_checkpoint()
-                    if scheduler.has_healthy_role_quota(WatchdogAgent):
-                        logger.warning(
-                            "Watchdog quota exhausted on startup; failing over to remaining healthy model slot: {}",
-                            quota_errors[0],
-                        )
-                        continue
-                    if scheduler.has_healthy_quota(workflow.exploration_roles):
-                        logger.warning(
-                            "Watchdog paused after model quota exhaustion while exploration team continues: {}",
-                            quota_errors[0],
-                        )
-                        await wait_for_any_event(task_changed, quota_changed)
-                        last_review_at = loop.time()
-                        continue
-                    workflow.shutting_down = True
-                raise
-            watchdog = group.member(WatchdogAgent)
-            if workflow.checkpoint.watchdog is not None:
-                watchdog.review_number = max(
-                    watchdog.review_number, workflow.checkpoint.watchdog[2]
-                )
-            workflow.save_checkpoint()
-            continue
 
-        # Stage 3: Wait until the next scheduled review timestamp—or wake early once a minimum
-        # cooldown elapses when subflows signal repeated anomalies (e.g. cold-group churn or
-        # consecutive experiment failures). Do not reset `last_review_at` on intermediate task edits.
+        target_size = desired_watchdog_count(workflow)
+        active_watchdogs = [
+            m
+            for m in group.members_of_role(WatchdogAgent)
+            if m.state not in (AgentState.RETIRED, AgentState.FAILED)
+        ]
+        if len(active_watchdogs) < target_size:
+            if group.agents:
+                await group.reactivate_members(workflow)
+                active_watchdogs = [
+                    m
+                    for m in group.members_of_role(WatchdogAgent)
+                    if m.state not in (AgentState.RETIRED, AgentState.FAILED)
+                ]
+            while len(active_watchdogs) < target_size and not workflow.task.should_stop:
+                try:
+                    spawned = await scheduler.create_agent(
+                        agent_class=WatchdogAgent,
+                        workgroup=group,
+                        workflow=workflow,
+                        workspace_id=workspace_id,
+                        is_entry_agent=False,
+                    )
+                except AgentTransientTurnError as error:
+                    logger.warning("Watchdog startup deferred after transient error: {}", error)
+                    await group.discard_failed_members()
+                    last_review_at = loop.time()
+                    break
+                except BaseException as error:
+                    if not isinstance(error, asyncio.CancelledError) and (
+                        quota_errors := extract_quota_errors(error)
+                    ):
+                        for item in quota_errors:
+                            if item.agent is not None:
+                                await scheduler.report_quota_exhausted(item.agent)
+                        await group.discard_failed_members()
+                        workflow.save_checkpoint()
+                        if scheduler.has_healthy_role_quota(WatchdogAgent):
+                            logger.warning(
+                                "Watchdog quota exhausted on startup; failing over to healthy slot: {}",
+                                quota_errors[0],
+                            )
+                            target_size = desired_watchdog_count(workflow)
+                            continue
+                        if scheduler.has_healthy_quota(workflow.exploration_roles):
+                            logger.warning(
+                                "Watchdog paused after model quota exhaustion while exploration continues: {}",
+                                quota_errors[0],
+                            )
+                            await wait_for_any_event(task_changed, quota_changed)
+                            last_review_at = loop.time()
+                            break
+                        workflow.shutting_down = True
+                    raise
+                saved_num = workflow.checkpoint.watchdog_pool_agents.get(spawned.agent_name, 0)
+                spawned.review_number = max(spawned.review_number, saved_num)
+                active_watchdogs.append(spawned)
+                workflow.save_checkpoint()
+            if not active_watchdogs:
+                continue
+
         interval = revision.task_submission.agent_team.watchdog_interval_seconds
         time_budget = revision.task_submission.constraints.time_budget
-        effective_interval = workflow.effective_watchdog_interval_seconds(
+        default_interval = workflow.effective_watchdog_interval_seconds(
             interval, time_budget=time_budget
         )
-        min_cooldown = min(600.0, effective_interval / 3.0)
+        effective_interval = (
+            workflow.watchdog_next_interval_seconds
+            if workflow.watchdog_next_interval_seconds is not None
+            else default_interval
+        )
+        has_completed_audit = any(wd.review_number > 0 for wd in active_watchdogs)
+        min_cooldown = (
+            min(180.0, effective_interval / 4.0)
+            if has_completed_audit
+            else min(60.0, effective_interval / 4.0)
+        )
         next_review_at = last_review_at + effective_interval
         now = loop.time()
 
@@ -160,11 +186,59 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                 await asyncio.gather(*waiters, return_exceptions=True)
             continue
 
-        # Stage 4: Run one scheduled or anomaly-triggered review turn.
-        watchdog = group.member(WatchdogAgent)
         wake_reasons = workflow.consume_watchdog_wake_reasons()
+        if not wake_reasons and workflow.report_dirty_seq <= last_audited_seq:
+            # Skip blind timer sweeps when zero pool items or knowledge entries changed.
+            last_review_at = loop.time()
+            continue
+
+        workflow.watchdog_next_interval_seconds = None
+        workflow.watchdog_wake_settled_target = None
+        if hasattr(workflow, "exploration"):
+            workflow.exploration.settled_since_watchdog = 0
+
+        active_watchdogs = [
+            m
+            for m in group.members_of_role(WatchdogAgent)
+            if m.state not in (AgentState.RETIRED, AgentState.FAILED)
+        ]
+        if not active_watchdogs:
+            continue
+        wave_size = 1 if len(workflow.exploration_pool.list()) < 6 else len(active_watchdogs)
+        selected = active_watchdogs[:wave_size]
+        captured_seq = workflow.report_dirty_seq
+
+        async def run_member_audit(
+            member: WatchdogAgent,
+            shard: str | None,
+            active_revision: int = revision,
+            reasons: tuple[str, ...] = wake_reasons,
+        ) -> bool:
+            if not workflow.shutting_down:
+                with suppress(OSError, RuntimeError):
+                    await member.reset_conversation()
+            return await member.review_progress(
+                active_revision,
+                wake_reasons=reasons,
+                shard_focus=shard,
+            )
+
         try:
-            ok = await watchdog.review_progress(revision, wake_reasons=wake_reasons)
+            outcomes = await asyncio.gather(
+                *(
+                    run_member_audit(
+                        wd,
+                        WATCHDOG_SHARD_FOCUSES[idx % len(WATCHDOG_SHARD_FOCUSES)]
+                        if len(selected) > 1
+                        else None,
+                    )
+                    for idx, wd in enumerate(selected)
+                ),
+                return_exceptions=True,
+            )
+            for res in outcomes:
+                if isinstance(res, BaseException):
+                    raise res
         except AgentTransientTurnError as error:
             logger.warning("Watchdog review interrupted by transient error: {}", error)
             await group.discard_failed_members()
@@ -177,18 +251,17 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                 for item in quota_errors:
                     if item.agent is not None:
                         await scheduler.report_quota_exhausted(item.agent)
-                group.saved_agent_names.pop(WatchdogAgent.role_name, None)
                 await group.close_members()
                 workflow.save_checkpoint()
                 if scheduler.has_healthy_role_quota(WatchdogAgent):
                     logger.warning(
-                        "Watchdog quota exhausted during review; failing over to remaining healthy model slot: {}",
+                        "Watchdog quota exhausted during review; failing over to healthy slot: {}",
                         quota_errors[0],
                     )
                     continue
                 if scheduler.has_healthy_quota(workflow.exploration_roles):
                     logger.warning(
-                        "Watchdog paused after model quota exhaustion while exploration team continues: {}",
+                        "Watchdog paused after model quota exhaustion while exploration continues: {}",
                         quota_errors[0],
                     )
                     await wait_for_any_event(task_changed, quota_changed)
@@ -196,27 +269,65 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                     continue
                 workflow.shutting_down = True
             raise
+
+        last_audited_seq = max(last_audited_seq, captured_seq)
         workflow.save_checkpoint()
-        if ok:
-            await watchdog.reset_conversation_if_bloated()
-        else:
-            logger.warning(
-                "{} did not submit a report for task revision {}.",
-                watchdog.agent_name,
-                revision.revision_number,
-            )
+        for wd, ok in zip(selected, outcomes, strict=False):
+            if not ok:
+                logger.warning(
+                    "{} did not submit a report for task revision {}.",
+                    wd.agent_name,
+                    revision.revision_number,
+                )
         last_review_at = loop.time()
 
 
+def desired_watchdog_count(workflow: "DefaultWorkflow") -> int:
+    """Return active Watchdog pool size (`1..3`) bounded by configured `Watchdog` role quota."""
+    quota = workflow.agent_scheduler.max_concurrent_role(WatchdogAgent)
+    if quota == "unlimited":
+        return len(WATCHDOG_SHARD_FOCUSES)
+    return max(0, min(int(quota), len(WATCHDOG_SHARD_FOCUSES)))
+
+
+async def reconcile_watchdog_pool_members(
+    workflow: "DefaultWorkflow",
+    group: "Workgroup",
+) -> None:
+    """Retire over-quota or model-exhausted `Watchdog` members cleanly between audit waves."""
+    scheduler = workflow.agent_scheduler
+    target = desired_watchdog_count(workflow)
+    while True:
+        live = [
+            m
+            for m in group.members_of_role(WatchdogAgent)
+            if m.state not in (AgentState.RETIRED, AgentState.FAILED)
+        ]
+        if not live:
+            return
+        victim = scheduler.select_agent_to_retire(live, capacity=target)
+        if victim is None:
+            return
+        cfg = victim.agent_runtime.agent_config
+        if (
+            victim.state == AgentState.FAILED
+            or (canonical_harness_name(cfg.harness), cfg.model) in scheduler.exhausted_models
+        ):
+            await group.discard_member(victim)
+        else:
+            await victim.park_in_place()
+        workflow.save_checkpoint()
+
+
 def task_for_review(workflow: "DefaultWorkflow") -> "TaskRevision | None":
-    """Return `workflow.task.current_task` when `Watchdog` is declared with a nonzero quota, else `None`."""
+    """Return `workflow.task.current_task` when `Watchdog` is declared with nonzero quota, else `None`."""
     revision = workflow.task.current_task
     if (
         revision is not None
         and workflow.effective_team_roles(revision.task_submission.agent_team.roles).get(
             WatchdogAgent.role_name
         )
-        and workflow.agent_scheduler.max_concurrent_workgroups((WatchdogAgent,)) != 0
+        and workflow.agent_scheduler.max_concurrent_role(WatchdogAgent) != 0
     ):
         return revision
     return None

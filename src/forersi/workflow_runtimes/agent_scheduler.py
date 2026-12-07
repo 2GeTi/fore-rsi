@@ -96,6 +96,8 @@ class AgentScheduler:
             role: {(self.default_harness, None, None): 1} for role in self.role_classes.values()
         }
         self.subagent_limits: dict[Slot, int | None] = {}
+        self.context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS
+        self.auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT
         self.exhausted_models: set[tuple[CanonicalHarness, str | None]] = set()
         self.quota_changed = asyncio.Event()
         self.on_capacity_change: Callable[[], None] | None = None
@@ -226,14 +228,21 @@ class AgentScheduler:
                     model=model,
                     effort=effort,
                     max_subagents=slot_max_subagents,
+                    context_window_tokens=self.context_window_tokens,
+                    auto_compact_percent=self.auto_compact_percent,
                 )
                 role_prefix = agent_class.role_name.lower()
                 role_saved = workgroup.saved_agent_names.get(agent_class.role_name)
-                saved_name = (
-                    saved_agent_name
-                    if saved_agent_name is not None and saved_agent_name not in workgroup.agents
-                    else (role_saved if role_saved not in workgroup.agents else None)
-                )
+                if saved_agent_name is not None and saved_agent_name not in workgroup.agents:
+                    saved_name: str | None = saved_agent_name
+                    if saved_name in workgroup.saved_member_names:
+                        workgroup.saved_member_names.remove(saved_name)
+                elif (pooled_saved := workgroup.pop_saved_member_name(role_prefix)) is not None:
+                    saved_name = pooled_saved
+                elif role_saved is not None and role_saved not in workgroup.agents:
+                    saved_name = role_saved
+                else:
+                    saved_name = None
                 if saved_name is not None:
                     agent_name = saved_name
                     if saved_name == role_prefix:
@@ -357,6 +366,9 @@ class AgentScheduler:
     async def role_quota_update(
         self,
         role_allocations: Mapping[str, Sequence[AgentAllocation]],
+        *,
+        context_window_tokens: int | None = None,
+        auto_compact_percent: int | None = None,
     ) -> AsyncIterator[None]:
         """Validate `role_allocations` before the caller commits, then publish new quotas.
 
@@ -411,15 +423,45 @@ class AgentScheduler:
             self.exhausted_models -= refreshed_models
             subagents_changed = self.subagent_limits != updated_subagents
             self.subagent_limits = updated_subagents
+            next_window = (
+                context_window_tokens
+                if context_window_tokens is not None
+                else self.context_window_tokens
+            )
+            next_compact = (
+                auto_compact_percent
+                if auto_compact_percent is not None
+                else self.auto_compact_percent
+            )
+            context_changed = (
+                next_window != self.context_window_tokens
+                or next_compact != self.auto_compact_percent
+            )
+            self.context_window_tokens = next_window
+            self.auto_compact_percent = next_compact
             for member, slot in (*self.active_agents.items(), *self.dormant_agents.items()):
                 if slot[0] not in self.entry_roles or slot[0].role_name in role_allocations:
+                    cfg = member.agent_runtime.agent_config
                     new_cap = updated_subagents.get(slot, AgentConfig.DEFAULT_MAX_SUBAGENTS)
-                    if member.agent_runtime.agent_config.max_subagents != new_cap:
-                        member.agent_runtime.agent_config.max_subagents = new_cap
+                    cap_changed = cfg.max_subagents != new_cap
+                    member_ctx_changed = (
+                        cfg.context_window_tokens != next_window
+                        or cfg.auto_compact_percent != next_compact
+                    )
+                    if cap_changed or member_ctx_changed:
+                        cfg.max_subagents = new_cap
+                        cfg.context_window_tokens = next_window
+                        cfg.auto_compact_percent = next_compact
                         member.agent_runtime.refresh_agent_config()
-                        async with member.subagent_condition:
-                            member.subagent_condition.notify_all()
-            if self.quotas != updated or self.exhausted_models != prior_exhausted or subagents_changed:
+                        if cap_changed:
+                            async with member.subagent_condition:
+                                member.subagent_condition.notify_all()
+            if (
+                self.quotas != updated
+                or self.exhausted_models != prior_exhausted
+                or subagents_changed
+                or context_changed
+            ):
                 self.quota_changed.set()
                 self.quota_changed = asyncio.Event()
                 self.scheduler_condition.notify_all()
@@ -504,6 +546,10 @@ class AgentScheduler:
     def has_healthy_quota(self, roles: Sequence[type[BaseAgent]]) -> bool:
         """Return whether every role in `roles` retains non-exhausted nonzero quota."""
         return all(self.has_healthy_role_quota(role) for role in Counter(roles))
+
+    def max_concurrent_role(self, role: type[BaseAgent]) -> Quota:
+        """Return healthy concurrent member capacity for `role`."""
+        return self.max_concurrent_workgroups((role,))
 
     def max_concurrent_workgroups(self, roles: Sequence[type[BaseAgent]]) -> Quota:
         """Return how many workgroups with member composition `roles` fit within healthy quotas."""

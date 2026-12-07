@@ -8,17 +8,24 @@ collaborating roles (`Coordinator`, `Explorer`, `Checker`, `Experimenter`, `Watc
 and keeps `<session>/report.md` synchronized with live and terminal pool updates.
 """
 
+from __future__ import annotations
+
 import asyncio
 import json
+import math
 import sqlite3
+import traceback
 from collections.abc import Coroutine, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 from typing import Any, ClassVar, Literal
 
+from jinja2 import TemplateError
 from loguru import logger
 
+from forersi.agent_runtimes.tool_mcp import AgentTool
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     format_token_count,
@@ -28,8 +35,9 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
 from forersi.reporting.task_report import write_task_report
+from forersi.rsi_workflows import load_workflow_class_from_directory
 from forersi.utils.paths import write_private_text
-from forersi.utils.prompt_renderer import render_prompt_from_dirs
+from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
 from forersi.utils.terminal import run_terminal
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import (
@@ -63,28 +71,42 @@ from .agents.explorer import ExplorerAgent
 from .agents.explorer.tools import NextAction
 from .agents.watchdog.agent import WatchdogAgent
 from .checkpoint import (
+    CHECKERS_WORKGROUP_NAME,
+    EXPERIMENTERS_WORKGROUP_NAME,
+    EXPLORERS_WORKGROUP_NAME,
+    WATCHDOGS_WORKGROUP_NAME,
     DefaultWorkflowCheckpoint,
     EvaluationMode,
-    ExperimenterGroupCheckpoint,
     load_checkpoint,
     save_checkpoint,
 )
-from .subflows.checker_pool import CHECKERS_WORKGROUP_NAME, CheckerPool
+from .subflows.checker_pool import CheckerPool
 from .subflows.experiment_subflow import ExperimentSubflow
 from .subflows.exploration_subflow import ExplorationSubflow
 from .subflows.watchdog_subflow import run_watchdog_subflow
-from .workspaces import inside_directory, reclaim_retired_workspaces, same_directory
+from .workspaces import reclaim_retired_workspaces
+
+WORKFLOW_SWITCH_REQUEST_NAME = ".workflow-switch"
+ACTIVE_WORKFLOW_STATE_NAME = "active_workflow.json"
+OVERLAY_HOOK_RUNTIME_ERRORS = (
+    ArithmeticError,
+    AttributeError,
+    LookupError,
+    OSError,
+    RuntimeError,
+    TypeError,
+)
 
 
 class DefaultWorkflow(BaseWorkflow):
     """Coordinate the five-role feedback loop from Coordinator task intake through final reporting.
 
-    Role responsibilities:
+        Role responsibilities:
         Coordinator  --> parse user prompts / `--task` file into versioned `TaskSubmission`s
-        Explorer     --> study codebase, propose directions, implement changes, conclude items
-        Checker      --> study task/codebase/knowledge base, review feasibility, work, progress, & stops
-        Experimenter --> lease shared test resources, run approved commands, verify cleanup & metrics
-        Watchdog     --> audit records and transcripts on a timer, remind peers, publish reviews
+        Explorer     --> study codebase/literature, propose directions, implement changes, conclude items
+        Checker      --> verify task invariants, cross-condition trade-offs, `mature` promotions, & stops
+        Experimenter --> self-select from pending menu, lease resources, run commands, & report metrics
+        Watchdog     --> run live diagnostic checks, steer peers, rebalance quotas/resources, & curate KB
     """
 
     workflow_name = "default"
@@ -149,9 +171,16 @@ class DefaultWorkflow(BaseWorkflow):
         self.report_outcome: str | None = None
         self.watchdog_wake = asyncio.Event()
         self.watchdog_wake_reasons: list[str] = []
+        self.watchdog_next_interval_seconds: float | None = None
+        self.watchdog_wake_settled_target: int | None = None
         self.exploration_pool.on_update = self.request_report_refresh
         self.knowledge_base.on_update = self.request_report_refresh
+        self.base_knowledge_roots = tuple(Path(p).resolve() for p in self.knowledge_base_dirs)
         self.explorer_quota_cap: int | None = type(self).explorer_quota_cap
+        self.active_overlay: WorkflowOverlay | None = None
+        self.overlay_fallback_stack: list[WorkflowOverlay] = []
+        self.rolled_back_overlays: set[type[DefaultWorkflow]] = set()
+        self.node_overlays: dict[str, WorkflowOverlay | None] = {}
         self.checker_pool: CheckerPool | None = None
         self.exploration: ExplorationSubflow
         self.experiments: ExperimentSubflow
@@ -210,10 +239,13 @@ class DefaultWorkflow(BaseWorkflow):
         if self.resume:
             self.prepare_resumed_identities()
             if (existing_revision := self.task.current_task) is not None:
-                team_roles = self.effective_team_roles(
-                    existing_revision.task_submission.agent_team.roles
-                )
-                async with self.agent_scheduler.role_quota_update(team_roles):
+                saved_team = existing_revision.task_submission.agent_team
+                team_roles = self.effective_team_roles(saved_team.roles)
+                async with self.agent_scheduler.role_quota_update(
+                    team_roles,
+                    context_window_tokens=saved_team.effective_context_window_tokens,
+                    auto_compact_percent=saved_team.effective_auto_compact_percent,
+                ):
                     pass
 
         needs_operator_update = self.resume and (
@@ -222,26 +254,36 @@ class DefaultWorkflow(BaseWorkflow):
         self.can_clear_task_stop = self.resume
 
         # Stage 1: Launch the user-facing Coordinator (paused in standby so Work progress keeps focus).
-        coordinator = await self.start_entry_agent(
-            CoordinatorAgent,
-            workspace_id,
-            focus_pane=not self.standby,
-            initial_state=AgentState.PAUSED if self.standby else None,
-        )
-        self.coordinator = coordinator
         if self.standby:
             from forersi.agent_runtimes.saved_transcript import (
                 mount_saved_member_panes,
             )
 
-            await mount_saved_member_panes(
-                self.session_directory.name,
-                self.session_directory,
-                workspace_id,
-                paused_members=self.paused_checkpoint_members(),
-                skip_members=((coordinator.workgroup.workgroup_name, coordinator.agent_name),),
+            expected_coord = self.checkpoint.coordinator_name or CoordinatorAgent.role_name.lower()
+            coordinator, _ = await asyncio.gather(
+                self.start_entry_agent(
+                    CoordinatorAgent,
+                    workspace_id,
+                    focus_pane=False,
+                    initial_state=AgentState.PAUSED,
+                ),
+                mount_saved_member_panes(
+                    self.session_directory.name,
+                    self.session_directory,
+                    workspace_id,
+                    paused_members=self.paused_checkpoint_members(),
+                    skip_members=((self.workgroups.global_workgroup.workgroup_name, expected_coord),),
+                ),
             )
+            self.coordinator = coordinator
         else:
+            coordinator = await self.start_entry_agent(
+                CoordinatorAgent,
+                workspace_id,
+                focus_pane=True,
+                initial_state=None,
+            )
+            self.coordinator = coordinator
             self.save_checkpoint()
         if self.resume and (self.standby or not needs_operator_update):
             coordinator.add_to_inbox(self.build_resume_notice(needs_operator_update))
@@ -251,6 +293,7 @@ class DefaultWorkflow(BaseWorkflow):
             operator_stop_waiter,
             self.subflow_tasks.create_task(self.watch_resume_requests()),
             self.subflow_tasks.create_task(self.watch_stop_requests()),
+            self.subflow_tasks.create_task(self.watch_workflow_switches()),
             self.subflow_tasks.create_task(coordinator.receive_task()),
         ]
         if not self.standby and needs_operator_update:
@@ -349,18 +392,15 @@ class DefaultWorkflow(BaseWorkflow):
         paused: set[tuple[str, str]] = set()
         if self.checkpoint.coordinator_name:
             paused.add((self.config.GLOBAL_WORKGROUP_NAME, self.checkpoint.coordinator_name))
-        if self.checkpoint.watchdog is not None:
-            wg_name, wd_name, _ = self.checkpoint.watchdog
-            paused.add((wg_name, wd_name))
-        for meta_agent_name in self.checkpoint.meta_members.values():
-            paused.add(("meta", meta_agent_name))
+        for wd_name in self.checkpoint.watchdog_pool_agents:
+            paused.add((WATCHDOGS_WORKGROUP_NAME, wd_name))
         for checker_name in self.checkpoint.checker_pool_agents:
             paused.add((CHECKERS_WORKGROUP_NAME, checker_name))
-        for exp_member in self.checkpoint.experimenter_groups:
-            paused.add((exp_member.workgroup_name, exp_member.experimenter_name))
-        for group in self.checkpoint.exploration_groups:
-            if group.explorer_name:
-                paused.add((group.workgroup_name, group.explorer_name))
+        for exp_name in self.checkpoint.experimenter_pool_agents:
+            paused.add((EXPERIMENTERS_WORKGROUP_NAME, exp_name))
+        for slot in self.checkpoint.explorer_pool_slots:
+            if slot.explorer_name:
+                paused.add((EXPLORERS_WORKGROUP_NAME, slot.explorer_name))
         return paused
 
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
@@ -499,7 +539,8 @@ class DefaultWorkflow(BaseWorkflow):
                 )
         updated_ckpt = checkpoint.model_copy(
             update={
-                "exploration_groups": [],
+                "explorer_pool_slots": [],
+                "pending_conclusion_items": [],
                 "experiment_queue_hints": {},
                 "interrupted_runs": {},
             }
@@ -591,7 +632,6 @@ class DefaultWorkflow(BaseWorkflow):
     def prepare_resumed_identities(self) -> None:
         """Load `checkpoint.json` and restore sequence counters, Coordinator name, and transcripts."""
         self.checkpoint = load_checkpoint(self.session_directory)
-        self.workgroups.workgroup_sequence = self.checkpoint.workgroup_sequence
         self.agent_scheduler.agent_name_counters.update(self.checkpoint.agent_name_counters)
         if self.checkpoint.coordinator_name is not None:
             self.workgroups.global_workgroup.saved_agent_names[
@@ -601,6 +641,14 @@ class DefaultWorkflow(BaseWorkflow):
             self.workgroups.global_workgroup.retired_records[member_name] = tuple(
                 Path(path) for path in paths
             )
+        state_file = self.active_workflow_state_path()
+        if state_file.is_file():
+            with suppress(OSError, ValueError, TypeError, json.JSONDecodeError):
+                payload = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(payload, dict) and payload.get("status") == "active":
+                    raw_dir = str(payload.get("workflow_dir") or "").strip()
+                    if raw_dir and Path(raw_dir).is_dir():
+                        self.mount_workflow_overlay(Path(raw_dir))
 
     def build_resume_notice(self, needs_operator_update: bool) -> str:
         """Build a concise inbox summary orienting the resumed Coordinator."""
@@ -662,20 +710,15 @@ class DefaultWorkflow(BaseWorkflow):
         self.task.flush_elapsed()
         if not hasattr(self, "exploration") or not hasattr(self, "experiments"):
             return
-        watchdog_entry = self.checkpoint.watchdog
-        if (wd_group := self.workgroups.workgroups_by_name.get("watchdog")) is not None:
-            wd_name = wd_group.saved_agent_names.get(WatchdogAgent.role_name)
-            if wd_name is not None:
-                review_num = watchdog_entry[2] if watchdog_entry is not None else 0
-                if wd_group.agents:
-                    review_num = max(review_num, wd_group.member(WatchdogAgent).review_number)
-                watchdog_entry = ("watchdog", wd_name, review_num)
-
-        meta_members = dict(self.checkpoint.meta_members)
-        if (meta_group := self.workgroups.workgroups_by_name.get("meta")) is not None:
-            meta_members.update(meta_group.saved_agent_names)
-            for agent in meta_group.agents.values():
-                meta_members[agent.role_name] = agent.agent_name
+        watchdog_agents = dict(self.checkpoint.watchdog_pool_agents)
+        if (wd_group := self.workgroups.workgroups_by_name.get(WATCHDOGS_WORKGROUP_NAME)) is not None:
+            for member_name in wd_group.saved_member_names:
+                watchdog_agents.setdefault(member_name, 0)
+            for wd_member in wd_group.members_of_role(WatchdogAgent):
+                watchdog_agents[wd_member.agent_name] = max(
+                    watchdog_agents.get(wd_member.agent_name, 0),
+                    wd_member.review_number,
+                )
 
         retired_records: dict[str, list[str]] = {
             name: list(paths) for name, paths in self.checkpoint.retired_records.items()
@@ -691,56 +734,33 @@ class DefaultWorkflow(BaseWorkflow):
         if not self.subflows_restored:
             self.checkpoint = self.checkpoint.model_copy(
                 update={
-                    "workgroup_sequence": self.workgroups.workgroup_sequence,
                     "agent_name_counters": dict(self.agent_scheduler.agent_name_counters),
                     "coordinator_name": self.workgroups.global_workgroup.saved_agent_names.get(
                         CoordinatorAgent.role_name, self.checkpoint.coordinator_name
                     ),
-                    "meta_members": meta_members,
+                    "watchdog_pool_agents": watchdog_agents,
                     "retired_records": retired_records,
                 }
             )
             save_checkpoint(self.session_directory, self.checkpoint)
             return
 
-        experimenter_groups = [
-            ExperimenterGroupCheckpoint(
-                workgroup_name=member.workgroup.workgroup_name,
-                experimenter_name=member.agent_name,
-            )
-            for member in self.experiments.members
-        ]
-        seen_members = {
-            (entry.workgroup_name, entry.experimenter_name) for entry in experimenter_groups
-        }
-        for pending in self.experiments.saved_experimenter_groups:
-            key = (pending.workgroup_name, pending.experimenter_name)
-            if key not in seen_members:
-                seen_members.add(key)
-                experimenter_groups.append(pending)
-
         self.checkpoint = DefaultWorkflowCheckpoint(
-            workgroup_sequence=self.workgroups.workgroup_sequence,
             agent_name_counters=dict(self.agent_scheduler.agent_name_counters),
             coordinator_name=self.workgroups.global_workgroup.saved_agent_names.get(
                 CoordinatorAgent.role_name, self.checkpoint.coordinator_name
             ),
-            baseline_workgroup=(
-                self.exploration.baseline_group.workgroup_name
-                if self.exploration.baseline_group is not None
-                else self.checkpoint.baseline_workgroup
-            ),
             baseline_settled=self.exploration.baseline_settled,
             baseline_attempts=self.exploration.baseline_attempts,
-            watchdog=watchdog_entry,
-            meta_members=meta_members,
+            watchdog_pool_agents=watchdog_agents,
             checker_pool_agents=(
                 self.checker_pool.snapshot_agent_names()
                 if self.checker_pool is not None
                 else []
             ),
-            experimenter_groups=experimenter_groups,
-            exploration_groups=self.exploration.snapshot_group_checkpoints(),
+            experimenter_pool_agents=self.experiments.snapshot_agent_names(),
+            explorer_pool_slots=self.exploration.snapshot_slot_checkpoints(),
+            pending_conclusion_items=self.exploration.snapshot_pending_conclusions(),
             requested_directions=list(self.exploration.requested_directions),
             experiment_queue_hints=self.experiments.snapshot_queue_hints(),
             interrupted_runs=self.experiments.snapshot_interrupted_runs(),
@@ -773,6 +793,39 @@ class DefaultWorkflow(BaseWorkflow):
         reasons = tuple(self.watchdog_wake_reasons)
         self.watchdog_wake_reasons.clear()
         return reasons
+
+    def configure_watchdog_wakeup(
+        self,
+        *,
+        next_review_after_seconds: int | None = None,
+        wake_after_settled_nodes: int | None = None,
+        validate_only: bool = False,
+    ) -> dict[str, int]:
+        """Validate or record Watchdog-chosen time and settled-node wakeup conditions for its next audit."""
+        if next_review_after_seconds is not None and (
+            isinstance(next_review_after_seconds, bool)
+            or not isinstance(next_review_after_seconds, int)
+            or next_review_after_seconds < 60
+        ):
+            raise ValueError("next_review_after_seconds must be an integer >= 60 seconds.")
+        if wake_after_settled_nodes is not None and (
+            isinstance(wake_after_settled_nodes, bool)
+            or not isinstance(wake_after_settled_nodes, int)
+            or wake_after_settled_nodes < 1
+        ):
+            raise ValueError("wake_after_settled_nodes must be an integer >= 1.")
+        if validate_only:
+            return {}
+        scheduled: dict[str, int] = {}
+        if next_review_after_seconds is not None:
+            self.watchdog_next_interval_seconds = float(next_review_after_seconds)
+            scheduled["next_review_after_seconds"] = next_review_after_seconds
+        if wake_after_settled_nodes is not None:
+            self.watchdog_wake_settled_target = wake_after_settled_nodes
+            if hasattr(self, "exploration"):
+                self.exploration.settled_since_watchdog = 0
+            scheduled["wake_after_settled_nodes"] = wake_after_settled_nodes
+        return scheduled
 
     async def deliver_agent_notice(
         self,
@@ -827,16 +880,495 @@ class DefaultWorkflow(BaseWorkflow):
                 continue
             await self.deliver_agent_notice(member, f"{header}\n{text}", sender=watchdog, steer=True)
 
-    def effective_team_roles(
+    async def apply_watchdog_rebalance(
+        self,
+        *,
+        reviewed_revision: TaskRevision | None,
+        role_quotas: Mapping[str, int | Literal["unlimited"]] | None = None,
+        experiment_resource_units: Mapping[str, str] | None = None,
+        validate_only: bool = False,
+    ) -> dict[str, object]:
+        """Validate or commit live Watchdog role-quota and `experiment_resources.units` adjustments."""
+        if not role_quotas and experiment_resource_units is None:
+            return {}
+        current_rev = self.task.current_task
+        if (
+            current_rev is None
+            or reviewed_revision is not current_rev
+            or self.task.should_stop
+            or self.task.submissions_closed
+        ):
+            return {}
+
+        submission = current_rev.task_submission
+        updated_roles = {r: list(allocs) for r, allocs in submission.agent_team.roles.items()}
+        applied_quotas: dict[str, int | str] = {}
+        required_role_names = {r.role_name for r in self.exploration_roles}
+
+        for raw_role, target_quota in (role_quotas or {}).items():
+            role_name = raw_role.strip()
+            if role_name in (CoordinatorAgent.role_name, WatchdogAgent.role_name):
+                raise ValueError(
+                    "Watchdog may rebalance Explorer, Checker, or Experimenter quotas, not Coordinator or Watchdog."
+                )
+            if role_name not in self.agent_scheduler.role_classes:
+                valid = ", ".join(
+                    sorted(
+                        k
+                        for k in self.agent_scheduler.role_classes
+                        if k not in (CoordinatorAgent.role_name, WatchdogAgent.role_name)
+                    )
+                )
+                raise ValueError(f"Unknown rebalance role {role_name!r} (valid: {valid}).")
+            if target_quota != "unlimited" and (
+                isinstance(target_quota, bool)
+                or not isinstance(target_quota, int)
+                or target_quota < 0
+            ):
+                raise ValueError(
+                    f"Quota for {role_name!r} must be a non-negative integer or 'unlimited', got {target_quota!r}."
+                )
+            if role_name in required_role_names and target_quota == 0:
+                raise ValueError(f"{role_name} quota must remain at least 1 while the session is active.")
+
+            existing_allocs = updated_roles.get(role_name, [])
+            if not existing_allocs:
+                if target_quota == 0:
+                    continue
+                raise ValueError(
+                    f"Role {role_name!r} is omitted from agent_team.roles (external/disabled mode) and cannot be enabled without operator authorization."
+                )
+            elif target_quota == "unlimited":
+                updated_roles[role_name] = [
+                    existing_allocs[0].model_copy(update={"quota": "unlimited"}),
+                    *existing_allocs[1:],
+                ]
+            elif len(existing_allocs) == 1:
+                updated_roles[role_name] = [
+                    existing_allocs[0].model_copy(update={"quota": target_quota})
+                ]
+            else:
+                weights = [
+                    1 if alloc.quota == "unlimited" else max(0, int(alloc.quota))
+                    for alloc in existing_allocs
+                ]
+                total_w = sum(weights)
+                if total_w <= 0:
+                    weights = [1] * len(existing_allocs)
+                    total_w = len(existing_allocs)
+                exact = [target_quota * w / total_w for w in weights]
+                floors = [int(val) for val in exact]
+                remainder = target_quota - sum(floors)
+                order = sorted(
+                    range(len(existing_allocs)),
+                    key=lambda idx: (-(exact[idx] - floors[idx]), idx),
+                )
+                for idx in order[:remainder]:
+                    floors[idx] += 1
+                updated_roles[role_name] = [
+                    alloc.model_copy(update={"quota": floors[idx]})
+                    for idx, alloc in enumerate(existing_allocs)
+                ]
+            applied_quotas[role_name] = target_quota
+
+        updated_resources = submission.constraints.resources
+        applied_units: list[str] | None = None
+        if experiment_resource_units is not None:
+            clean_units = {
+                k.strip(): v.strip()
+                for k, v in experiment_resource_units.items()
+                if k.strip() and v.strip()
+            }
+            if not clean_units:
+                raise ValueError(
+                    "experiment_resource_units must contain at least one non-empty unit ID and description."
+                )
+            updated_exp_res = updated_resources.experiment_resources.model_copy(
+                update={"units": clean_units}
+            )
+            updated_resources = updated_resources.model_copy(
+                update={"experiment_resources": updated_exp_res}
+            )
+            applied_units = list(clean_units)
+
+        updated_team = submission.agent_team.model_copy(update={"roles": updated_roles})
+        updated_constraints = submission.constraints.model_copy(
+            update={"resources": updated_resources}
+        )
+        updated_submission = submission.model_copy(
+            update={"agent_team": updated_team, "constraints": updated_constraints}
+        )
+        if hasattr(self, "experiments"):
+            self.experiments.validate_execution_mode(updated_submission)
+        effective_roles = self.effective_team_roles(updated_roles)
+        if validate_only or updated_submission == submission:
+            return {}
+
+        prior_quota_event = self.agent_scheduler.quota_changed
+        async with self.agent_scheduler.role_quota_update(
+            effective_roles,
+            context_window_tokens=updated_team.effective_context_window_tokens,
+            auto_compact_percent=updated_team.effective_auto_compact_percent,
+        ):
+            new_revision = self.task.publish_task(updated_submission)
+        if self.agent_scheduler.quota_changed is prior_quota_event:
+            prior_quota_event.set()
+            self.agent_scheduler.quota_changed = asyncio.Event()
+        if hasattr(self, "experiments"):
+            self.experiments.request_team_update(current_rev, new_revision)
+        if self.checker_pool is not None:
+            await self.checker_pool.reconcile_idle_members()
+        if hasattr(self, "exploration"):
+            self.exploration.publish_explorer_slots()
+            self.exploration.wake_dispatcher()
+        out: dict[str, object] = {"rebalanced_task_revision": new_revision.revision_number}
+        if applied_quotas:
+            out["applied_role_quotas"] = applied_quotas
+        if applied_units is not None:
+            out["applied_experiment_resource_units"] = applied_units
+        return out
+
+    # ------------------------------------------------------------------
+    # Live fault-isolated workflow directory switching & customization hooks
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def workflow_switch_request_path(session_directory: Path) -> Path:
+        """Return `<session>/runtime/.workflow-switch` polled for live workflow directory switches."""
+        return WorkflowRunner.runtime_directory(session_directory) / WORKFLOW_SWITCH_REQUEST_NAME
+
+    def active_workflow_state_path(self) -> Path:
+        """Return `<session>/runtime/active_workflow.json` recording active/rolled-back switches."""
+        return WorkflowRunner.runtime_directory(self.session_directory) / ACTIVE_WORKFLOW_STATE_NAME
+
+    def pin_node_workflow(self, exploration_id: str) -> None:
+        """Pin the workflow version active when `exploration_id` starts so in-flight rules stay consistent."""
+        if exploration_id and exploration_id != BASELINE_ID:
+            self.node_overlays.setdefault(exploration_id, self.active_overlay)
+
+    def overlay_for_node(self, exploration_id: str | None) -> WorkflowOverlay | None:
+        """Return the pinned `WorkflowOverlay` for an in-flight node, or `self.active_overlay` for new work."""
+        if exploration_id and exploration_id in self.node_overlays:
+            pinned = self.node_overlays[exploration_id]
+            if pinned is None:
+                return None
+            if pinned.workflow_cls not in self.rolled_back_overlays:
+                return pinned
+        return self.active_overlay
+
+    def mount_workflow_overlay(self, candidate_dir: Path) -> WorkflowOverlay:
+        """Load `<candidate_dir>/workflow.py` in an isolated namespace and activate it onto `self`."""
+        loaded_cls = load_workflow_class_from_directory(candidate_dir)
+        if not issubclass(loaded_cls, DefaultWorkflow):
+            raise TypeError(
+                f"Candidate workflow {candidate_dir} ({loaded_cls.__name__}) must subclass DefaultWorkflow."
+            )
+        delegate = object.__new__(loaded_cls)
+        delegate.__dict__ = self.__dict__
+        resolved_dir = candidate_dir.expanduser().resolve()
+        extra_prompts = tuple(Path(p).resolve() for p in getattr(loaded_cls, "prompts_dirs", ()))
+        merged_prompts = tuple(dict.fromkeys((*extra_prompts, *(Path(p).resolve() for p in type(self).prompts_dirs))))
+        extra_kb = tuple(Path(p).resolve() for p in getattr(loaded_cls, "knowledge_base_dirs", ()))
+        merged_kb = tuple(dict.fromkeys((*extra_kb, *self.base_knowledge_roots)))
+        overlay = WorkflowOverlay(
+            package_dir=resolved_dir,
+            workflow_cls=loaded_cls,
+            delegate=delegate,
+            prompts_dirs=merged_prompts,
+            knowledge_base_dirs=merged_kb,
+        )
+        # Smoke-render core system prompts before switching so broken templates never mount.
+        overlay_ctx = dict(self.extra_prompt_context())
+        extra_fn = getattr(loaded_cls, "extra_prompt_context", None)
+        if callable(extra_fn) and extra_fn is not DefaultWorkflow.extra_prompt_context:
+            extra_map = extra_fn(delegate)
+            if isinstance(extra_map, Mapping):
+                overlay_ctx.update(extra_map)
+        test_ctx = {
+            **overlay_ctx,
+            "role_name": CoordinatorAgent.role_name,
+            "workgroup_name": CHECKERS_WORKGROUP_NAME,
+            "exploration_database": self.exploration_pool.database_path.resolve(),
+            "shared_cache": self.shared_cache,
+        }
+        for tpl in (
+            "common/system.j2",
+            "explorer/system.j2",
+            "checker/system.j2",
+            "experimenter/system.j2",
+            "watchdog/system.j2",
+        ):
+            render_prompt_from_dirs(tpl, overlay.prompts_dirs, test_ctx)
+
+        if self.active_overlay is not None and self.active_overlay.package_dir != overlay.package_dir:
+            self.overlay_fallback_stack.append(self.active_overlay)
+        self.active_overlay = overlay
+        self.apply_active_overlay_assets()
+        self.write_workflow_switch_state("active", workflow_dir=resolved_dir, class_name=loaded_cls.__name__)
+        logger.info("Activated live workflow directory {} ({})", resolved_dir, loaded_cls.__name__)
+        return overlay
+
+    async def activate_workflow_directory(self, candidate_dir: Path) -> WorkflowOverlay:
+        """Hot-switch this live session to `candidate_dir` while keeping in-flight nodes on their start version."""
+        for item in self.exploration_pool.list():
+            if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
+                self.pin_node_workflow(item.exploration_id)
+        overlay = self.mount_workflow_overlay(candidate_dir)
+        await self.sync_live_overlay_team()
+        return overlay
+
+    async def watch_workflow_switches(self) -> None:
+        """Watch `<session>/runtime/.workflow-switch` for live workflow directory switch requests."""
+        request_file = self.workflow_switch_request_path(self.session_directory)
+        while not self.shutting_down:
+            if request_file.is_file():
+                raw_target = ""
+                try:
+                    raw_target = request_file.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    raw_target = ""
+                finally:
+                    request_file.unlink(missing_ok=True)
+                if raw_target:
+                    try:
+                        await self.activate_workflow_directory(Path(raw_target))
+                    except Exception as error:  # noqa: BLE001
+                        tb = traceback.format_exc()
+                        logger.warning("Rejected live workflow switch to {}: {}", raw_target, error)
+                        self.write_workflow_switch_state(
+                            "rejected",
+                            workflow_dir=Path(raw_target).expanduser(),
+                            error=tb,
+                        )
+            await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
+
+    def apply_active_overlay_assets(self) -> None:
+        """Synchronize `knowledge_base.builtin_roots`, `explorer_quota_cap`, tools, and idle prompts."""
+        overlay = self.active_overlay
+        if overlay is None:
+            self.knowledge_base.builtin_roots = self.base_knowledge_roots
+            cap = type(self).explorer_quota_cap
+        else:
+            self.knowledge_base.builtin_roots = overlay.knowledge_base_dirs
+            raw_cap = getattr(overlay.workflow_cls, "explorer_quota_cap", None)
+            cap = raw_cap if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap >= 1 else None
+        if self.explorer_quota_cap != cap:
+            self.explorer_quota_cap = cap
+            if hasattr(self, "exploration"):
+                self.exploration.publish_explorer_slots()
+                self.exploration.wake_dispatcher()
+        for member in (*self.agent_scheduler.active_agents, *self.agent_scheduler.dormant_agents):
+            member.sync_extra_role_tools(self.extra_role_tools(member))
+        common_prompt = self.render_role_prompt("common/system.j2")
+        db_path = self.exploration_pool.database_path.resolve()
+        for member in (*self.agent_scheduler.active_agents, *self.agent_scheduler.dormant_agents):
+            if isinstance(member, ExplorerAgent) and member.current_exploration_item_id is not None:
+                continue
+            role_prompt: str | None = None
+            if isinstance(member, ExplorerAgent):
+                role_prompt = self.render_role_prompt(
+                    "explorer/system.j2",
+                    {"exploration_database": db_path, "shared_cache": self.shared_cache},
+                )
+            elif isinstance(member, CheckerAgent):
+                role_prompt = self.render_role_prompt(
+                    "checker/system.j2",
+                    {"workgroup_name": member.workgroup.workgroup_name, "exploration_database": db_path},
+                )
+            elif isinstance(member, ExperimenterAgent):
+                role_prompt = self.render_role_prompt("experimenter/system.j2")
+            elif isinstance(member, WatchdogAgent):
+                role_prompt = self.render_role_prompt("watchdog/system.j2")
+            if role_prompt is not None:
+                member.update_system_prompt(merge_prompts([common_prompt, role_prompt]))
+
+    async def sync_live_overlay_team(self) -> None:
+        """Apply updated `effective_team_roles` and wake pool schedulers after a live workflow switch."""
+        current_rev = self.task.current_task
+        if current_rev is None:
+            return
+        prior_quota_event = self.agent_scheduler.quota_changed
+        team = current_rev.task_submission.agent_team
+        effective_roles = self.effective_team_roles(team.roles)
+        async with self.agent_scheduler.role_quota_update(
+            effective_roles,
+            context_window_tokens=team.effective_context_window_tokens,
+            auto_compact_percent=team.effective_auto_compact_percent,
+        ):
+            pass
+        if self.agent_scheduler.quota_changed is prior_quota_event:
+            prior_quota_event.set()
+            self.agent_scheduler.quota_changed = asyncio.Event()
+        if hasattr(self, "experiments"):
+            self.experiments.request_team_update(None, current_rev)
+        if self.checker_pool is not None:
+            await self.checker_pool.reconcile_idle_members()
+        if hasattr(self, "exploration"):
+            self.exploration.publish_explorer_slots()
+            self.exploration.wake_dispatcher()
+
+    def rollback_overlay(self, failed_overlay: WorkflowOverlay, hook_name: str, error: BaseException) -> None:
+        """Roll back a faulting `WorkflowOverlay` in `<1ms` to the previous stable version or `#0` root."""
+        tb = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        self.rolled_back_overlays.add(failed_overlay.workflow_cls)
+        if self.active_overlay is failed_overlay:
+            next_overlay: WorkflowOverlay | None = None
+            while self.overlay_fallback_stack:
+                candidate = self.overlay_fallback_stack.pop()
+                if candidate.workflow_cls not in self.rolled_back_overlays:
+                    next_overlay = candidate
+                    break
+            self.active_overlay = next_overlay
+            self.apply_active_overlay_assets()
+        logger.warning(
+            "Evolved workflow hook {} failed ({}); rolled back {} immediately: {}",
+            hook_name,
+            type(error).__name__,
+            failed_overlay.package_dir,
+            error,
+        )
+        self.write_workflow_switch_state(
+            "rolled_back",
+            workflow_dir=failed_overlay.package_dir,
+            class_name=failed_overlay.workflow_cls.__name__,
+            fallback_dir=self.active_overlay.package_dir if self.active_overlay is not None else None,
+            error=tb,
+        )
+
+    def write_workflow_switch_state(
+        self,
+        status: Literal["active", "rolled_back", "rejected"],
+        *,
+        workflow_dir: Path,
+        class_name: str = "",
+        fallback_dir: Path | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Persist `<session>/runtime/active_workflow.json` for companion/outer workflow inspection."""
+        if self.storage_abandoned:
+            return
+        payload = {
+            "status": status,
+            "workflow_dir": str(workflow_dir),
+            "class_name": class_name,
+            "fallback_dir": str(fallback_dir) if fallback_dir is not None else None,
+            "error": error,
+        }
+        with suppress(OSError):
+            write_private_text(self.active_workflow_state_path(), json.dumps(payload, indent=2) + "\n")
+
+    def invoke_overlay_hook(
+        self,
+        hook_name: str,
+        default_fn: Any,
+        *args: object,
+        overlay: WorkflowOverlay | None = None,
+        propagate_value_error: bool = True,
+        **kwargs: object,
+    ) -> Any:
+        """Invoke `hook_name` on `overlay` when overridden, rolling back in `<1ms` on unhandled errors."""
+        target_overlay = self.active_overlay if overlay is None else overlay
+        if target_overlay is None or target_overlay.workflow_cls in self.rolled_back_overlays:
+            return default_fn(*args, **kwargs)
+        candidate_fn = getattr(target_overlay.workflow_cls, hook_name, None)
+        root_fn = getattr(type(self), hook_name, None)
+        base_fn = getattr(DefaultWorkflow, hook_name, None)
+        if not callable(candidate_fn) or candidate_fn is root_fn or candidate_fn is base_fn:
+            return default_fn(*args, **kwargs)
+        try:
+            return candidate_fn(target_overlay.delegate, *args, **kwargs)
+        except ValueError as error:
+            if propagate_value_error:
+                raise
+            self.rollback_overlay(target_overlay, hook_name, error)
+        except OVERLAY_HOOK_RUNTIME_ERRORS as error:
+            self.rollback_overlay(target_overlay, hook_name, error)
+        return default_fn(*args, **kwargs)
+
+    def base_effective_team_roles(
         self,
         roles: Mapping[str, Sequence[AgentAllocation]],
     ) -> dict[str, list[AgentAllocation]]:
-        """Return non-entry team role allocations derived from `TaskSubmission.agent_team.roles`."""
+        """Return baseline non-entry role allocations from `TaskSubmission.agent_team.roles`."""
         return {
             role_name: list(allocations)
             for role_name, allocations in roles.items()
             if role_name != CoordinatorAgent.role_name
         }
+
+    def effective_team_roles(
+        self,
+        roles: Mapping[str, Sequence[AgentAllocation]],
+    ) -> dict[str, list[AgentAllocation]]:
+        """Return non-entry team role allocations derived from `TaskSubmission.agent_team.roles`."""
+        base_roles = self.base_effective_team_roles(roles)
+        overlay = self.active_overlay
+        if overlay is None:
+            return base_roles
+        raw = self.invoke_overlay_hook(
+            "effective_team_roles",
+            lambda r: r,
+            base_roles,
+            overlay=overlay,
+            propagate_value_error=False,
+        )
+        try:
+            return normalize_team_role_allocations(
+                raw,
+                allowed_roles=self.agent_roles,
+                exploration_roles=self.exploration_roles,
+            )
+        except (TypeError, ValueError) as error:
+            self.rollback_overlay(overlay, "effective_team_roles", error)
+            return base_roles
+
+    def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
+        """Return workflow-injected extra MCP tools for `agent`, delegating to `active_overlay` when set."""
+        overlay = self.active_overlay
+        if overlay is None:
+            return super().extra_role_tools(agent)
+        raw = self.invoke_overlay_hook(
+            "extra_role_tools",
+            super().extra_role_tools,
+            agent,
+            overlay=overlay,
+            propagate_value_error=False,
+        )
+        if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+            self.rollback_overlay(
+                overlay,
+                "extra_role_tools",
+                TypeError(f"extra_role_tools expected Sequence, got {type(raw).__name__}"),
+            )
+            return super().extra_role_tools(agent)
+        return tuple(tool for tool in raw if callable(tool))
+
+    def role_conversation_reset_tokens(
+        self,
+        role_name: str,
+        *,
+        continuous: bool = False,
+    ) -> int | None:
+        """Return conversation token rotation threshold for `role_name`."""
+        overlay = self.active_overlay
+        if overlay is None:
+            return super().role_conversation_reset_tokens(role_name, continuous=continuous)
+        result = self.invoke_overlay_hook(
+            "role_conversation_reset_tokens",
+            super().role_conversation_reset_tokens,
+            role_name,
+            overlay=overlay,
+            propagate_value_error=False,
+            continuous=continuous,
+        )
+        if result is None or (isinstance(result, int) and not isinstance(result, bool) and result >= 1):
+            return result
+        self.rollback_overlay(
+            overlay,
+            "role_conversation_reset_tokens",
+            ValueError(f"Invalid reset token threshold: {result!r}"),
+        )
+        return super().role_conversation_reset_tokens(role_name, continuous=continuous)
 
     def extra_subflow_workers(
         self,
@@ -851,13 +1383,15 @@ class DefaultWorkflow(BaseWorkflow):
         submission: ExplorationSubmission,
         record_markdown: str,
     ) -> None:
-        """Validate a candidate direction proposal before SQLite registration.
-
-        Subclasses and Layer-2 evolved `workflow.py` packages may override this hook and raise
-        `ValueError` with an actionable message to reject malformed or invariant-violating
-        proposals inside `submit_exploration_item` without consuming a `Checker` review turn.
-        """
-        _ = (submission, record_markdown)
+        """Validate a candidate direction proposal before SQLite registration."""
+        if self.active_overlay is not None:
+            self.invoke_overlay_hook(
+                "validate_direction_submission",
+                lambda _s, _r: None,
+                submission,
+                record_markdown,
+                overlay=self.active_overlay,
+            )
 
     def validate_exploration_submission(
         self,
@@ -867,26 +1401,34 @@ class DefaultWorkflow(BaseWorkflow):
         experiment_spec: str | None,
         evaluation_mode: EvaluationMode | None,
     ) -> None:
-        """Validate an Explorer's implementation notes and `experiment_spec` before review/dispatch.
-
-        Subclasses and Layer-2 evolved `workflow.py` packages may override this hook and raise
-        `ValueError` inside `submit_exploration_update` to enforce deterministic task invariants
-        (such as mandatory zero-GPU preflight checks or resource/memory bounds) before queueing.
-        """
-        _ = (item, record_markdown, experiment_spec, evaluation_mode)
+        """Validate an Explorer's implementation notes and `experiment_spec` before review/dispatch."""
+        overlay = self.overlay_for_node(item.exploration_id)
+        if overlay is not None:
+            self.invoke_overlay_hook(
+                "validate_exploration_submission",
+                lambda *_a, **_kw: None,
+                item,
+                overlay=overlay,
+                record_markdown=record_markdown,
+                experiment_spec=experiment_spec,
+                evaluation_mode=evaluation_mode,
+            )
 
     def validate_experiment_report(
         self,
         item: ExplorationItem,
         report: ExperimentReport,
     ) -> None:
-        """Validate a parsed `ExperimentReport` before persisting measurements into `ExplorationPool`.
-
-        Subclasses and Layer-2 evolved `workflow.py` packages may override this hook and raise
-        `ValueError` inside `submit_experiment_report` / `relay_experiment_result` when task-level
-        fidelity or measurement completeness invariants are unmet.
-        """
-        _ = (item, report)
+        """Validate a parsed `ExperimentReport` before persisting measurements into `ExplorationPool`."""
+        overlay = self.overlay_for_node(item.exploration_id)
+        if overlay is not None:
+            self.invoke_overlay_hook(
+                "validate_experiment_report",
+                lambda _i, _r: None,
+                item,
+                report,
+                overlay=overlay,
+            )
 
     def validate_conclusion_submission(
         self,
@@ -898,13 +1440,34 @@ class DefaultWorkflow(BaseWorkflow):
         publish: bool,
         conclusion_markdown: str | None = None,
     ) -> None:
-        """Validate an Explorer's conclusion, retry/advance request, or adoption before pool update.
+        """Validate an Explorer's conclusion, retry/advance request, or adoption before pool update."""
+        overlay = self.overlay_for_node(item.exploration_id)
+        if overlay is not None:
+            self.invoke_overlay_hook(
+                "validate_conclusion_submission",
+                lambda *_a, **_kw: None,
+                item,
+                overlay=overlay,
+                action=action,
+                analysis_summary=analysis_summary,
+                adopted_conditions=adopted_conditions,
+                publish=publish,
+                conclusion_markdown=conclusion_markdown,
+            )
+        if action in ("finish", "continue_exploration", "start_new_round") and item.exploration_id:
+            self.node_overlays.pop(item.exploration_id, None)
 
-        Subclasses and Layer-2 evolved `workflow.py` packages may override this hook and raise
-        `ValueError` inside `submit_next_action` to enforce stage-promotion, retry-ceiling, or
-        publication/adoption invariants deterministically.
-        """
-        _ = (item, action, analysis_summary, adopted_conditions, publish, conclusion_markdown)
+    def base_watchdog_interval_seconds(
+        self,
+        interval_seconds: int | None,
+        *,
+        time_budget: float | None = None,
+    ) -> float:
+        """Return default Watchdog audit cadence in seconds (`<= time_budget / 3` when bounded)."""
+        base_interval = float(interval_seconds if interval_seconds is not None else 3600)
+        if time_budget is not None:
+            return min(base_interval, max(300.0, time_budget / 3.0))
+        return base_interval
 
     def effective_watchdog_interval_seconds(
         self,
@@ -913,79 +1476,67 @@ class DefaultWorkflow(BaseWorkflow):
         time_budget: float | None = None,
     ) -> float:
         """Return effective Watchdog audit cadence in seconds (`<= time_budget / 3` when bounded)."""
-        base_interval = float(interval_seconds if interval_seconds is not None else 3600)
-        if time_budget is not None:
-            return min(base_interval, max(300.0, time_budget / 3.0))
-        return base_interval
-
-    def can_fast_track_screen(
-        self,
-        item: ExplorationItem,
-        *,
-        evaluation_mode: EvaluationMode | None = None,
-        had_checker_feedback: bool = False,
-    ) -> bool:
-        """Return True when a first-stage single-parent, single-unit `"screen"` probe passes preflight.
-
-        Risk-tiered gating keeps `CheckerPool` mandatory on baseline `#0`, prior Checker reworks,
-        stage promotions (`prior_stage_durations`), retries (`attempt` archives / `estimated_seconds`),
-        multi-parent syntheses, multi-unit jobs, full or unclassified sweeps, zero-run milestones,
-        and shared/parent checkouts, while fast-tracking unmeasured stage-0 `"screen"` probes.
-        """
-        item_id = item.exploration_id
-        if not item_id or item_id == BASELINE_ID or had_checker_feedback or evaluation_mode != "screen":
-            return False
-        pool = self.exploration_pool
-        item_dir = pool.item_directory(item_id, item.name)
+        overlay = self.active_overlay
+        if overlay is None:
+            return self.base_watchdog_interval_seconds(interval_seconds, time_budget=time_budget)
+        result = self.invoke_overlay_hook(
+            "effective_watchdog_interval_seconds",
+            self.base_watchdog_interval_seconds,
+            interval_seconds,
+            overlay=overlay,
+            propagate_value_error=False,
+            time_budget=time_budget,
+        )
         if (
-            len(item.parent_exploration_ids) != 1
-            or not (item.experiment_spec and item.experiment_spec.strip())
-            or (item.required_units or 1) != 1
-            or item.prior_stage_durations
-            or item.experiment_result is not None
-            or item.estimated_seconds is not None
-            or not item.code_workspace_path
-            or pool.archived_attempt_count(item_id, name=item.name) > 0
+            not isinstance(result, bool)
+            and isinstance(result, (int, float))
+            and math.isfinite(result)
+            and result >= 60.0
         ):
-            return False
+            return float(result)
+        self.rollback_overlay(
+            overlay,
+            "effective_watchdog_interval_seconds",
+            ValueError(f"Invalid Watchdog interval: {result!r}"),
+        )
+        return self.base_watchdog_interval_seconds(interval_seconds, time_budget=time_budget)
 
-        checkout = Path(item.code_workspace_path)
-        if checkout.is_symlink() or not checkout.is_dir():
-            return False
-        resolved_checkout = checkout.resolve()
-        code_root = self.workspaces_directory.resolve()
-        if not inside_directory(resolved_checkout, code_root) or same_directory(
-            resolved_checkout, code_root
-        ):
-            return False
-        if not any(entry.name != ".git" for entry in resolved_checkout.iterdir()):
-            return False
-        if pool.shares_workspace_checkout(item_id, resolved_checkout):
-            return False
-
-        record_file = item_dir / "record.md"
-        return record_file.is_file() and record_file.stat().st_size > 0
-
-    def active_prompts_dirs(self) -> tuple[Path, ...]:
-        """Return ordered Jinja2 prompt search roots active for this workflow instance."""
+    def active_prompts_dirs(self, *, exploration_id: str | None = None) -> tuple[Path, ...]:
+        """Return ordered Jinja2 prompt search roots active for `exploration_id` or this workflow."""
+        overlay = self.overlay_for_node(exploration_id)
+        if overlay is not None:
+            return overlay.prompts_dirs
         return self.prompts_dirs
 
     def render_role_prompt(
         self,
         template: str,
         context: Mapping[str, object] | None = None,
+        *,
+        exploration_id: str | None = None,
     ) -> str:
-        """Render role template `template` across `self.active_prompts_dirs()` with workflow context.
+        """Render role template `template` across active or node-pinned prompt roots with fault fallback."""
+        overlay = self.overlay_for_node(exploration_id)
+        base_ctx = self.extra_prompt_context()
+        if overlay is not None:
+            extra = self.invoke_overlay_hook(
+                "extra_prompt_context",
+                lambda: base_ctx,
+                overlay=overlay,
+                propagate_value_error=False,
+            )
+            if isinstance(extra, Mapping):
+                base_ctx = {**base_ctx, **extra, "pace_telemetry": base_ctx["pace_telemetry"]}
+        merged_context = {**base_ctx, **(context or {})}
+        if overlay is not None:
+            try:
+                return render_prompt_from_dirs(template, overlay.prompts_dirs, merged_context)
+            except TemplateError as error:
+                self.rollback_overlay(overlay, f"render_role_prompt({template})", error)
+        return render_prompt_from_dirs(template, self.prompts_dirs, merged_context)
 
-        Called by `Coordinator`, `Explorer`, `Checker`, `Experimenter`, and `Watchdog` so domain
-        or meta-evolved workflows override only the templates and context variables that differ
-        while inheriting shared role orchestration and fallback templates.
-        """
-        merged_context = {**self.extra_prompt_context(), **(context or {})}
-        return render_prompt_from_dirs(template, self.active_prompts_dirs(), merged_context)
-
-    def extra_prompt_context(self) -> dict[str, object]:
-        """Return workflow-scoped Jinja2 variables merged into every `render_role_prompt` call."""
+    def base_prompt_context(self) -> dict[str, object]:
+        """Return base workflow-scoped Jinja2 variables merged into `render_role_prompt`."""
         return {
             "overview_report_path": self.overview_report_path,
             "frontier_brief_path": self.frontier_brief_path,
@@ -997,6 +1548,10 @@ class DefaultWorkflow(BaseWorkflow):
             "reference_sessions": self.reference_sessions,
             "pace_telemetry": self.pace_telemetry(),
         }
+
+    def extra_prompt_context(self) -> dict[str, object]:
+        """Return workflow-scoped Jinja2 variables merged into every `render_role_prompt` call."""
+        return self.base_prompt_context()
 
     def pace_telemetry(self) -> dict[str, object] | None:
         """Return O(1) factual session runtime, experiment compute, token/USD spend, and cache rate.
@@ -1288,3 +1843,59 @@ class DefaultWorkflow(BaseWorkflow):
                 self.report_flushed_seq = max(self.report_flushed_seq, captured_seq)
                 self.on_usage_updated(usage_snapshot)
                 return True
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowOverlay:
+    """Isolated candidate workflow directory hot-mounted onto a live `DefaultWorkflow` session."""
+
+    package_dir: Path
+    workflow_cls: type[DefaultWorkflow]
+    delegate: DefaultWorkflow
+    prompts_dirs: tuple[Path, ...]
+    knowledge_base_dirs: tuple[Path, ...]
+
+
+def normalize_team_role_allocations(
+    raw_roles: object,
+    *,
+    allowed_roles: Mapping[str, type[BaseAgent]],
+    exploration_roles: Sequence[type[BaseAgent]],
+) -> dict[str, list[AgentAllocation]]:
+    """Validate and normalize a `Mapping[str, Sequence[AgentAllocation]]` returned by `effective_team_roles`."""
+    if not isinstance(raw_roles, Mapping):
+        raise TypeError(
+            f"effective_team_roles must return a Mapping[str, Sequence[AgentAllocation]], got {type(raw_roles).__name__}."
+        )
+    normalized: dict[str, list[AgentAllocation]] = {}
+    for role_name, raw_allocs in raw_roles.items():
+        if not isinstance(role_name, str) or role_name == CoordinatorAgent.role_name:
+            continue
+        if role_name not in allowed_roles:
+            valid = ", ".join(sorted(k for k in allowed_roles if k != CoordinatorAgent.role_name))
+            raise ValueError(
+                f"Unknown role {role_name!r} in effective_team_roles (valid: {valid})."
+            )
+        if isinstance(raw_allocs, (str, bytes)) or not isinstance(raw_allocs, Sequence):
+            raise TypeError(
+                f"effective_team_roles[{role_name!r}] must be a Sequence[AgentAllocation]."
+            )
+        parsed_list: list[AgentAllocation] = []
+        for item in raw_allocs:
+            if isinstance(item, AgentAllocation):
+                parsed_list.append(item)
+            elif isinstance(item, Mapping):
+                parsed_list.append(AgentAllocation.model_validate(dict(item)))
+            else:
+                raise TypeError(
+                    f"Invalid allocation {item!r} in effective_team_roles[{role_name!r}]."
+                )
+        normalized[role_name] = parsed_list
+
+    for req_role in exploration_roles:
+        allocs = normalized.get(req_role.role_name, ())
+        if not any(a.quota == "unlimited" or a.quota > 0 for a in allocs):
+            raise ValueError(
+                f"effective_team_roles must retain nonzero quota for {req_role.role_name!r}."
+            )
+    return normalized

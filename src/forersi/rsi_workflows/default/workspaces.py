@@ -93,7 +93,7 @@ def reclaim_retired_workspaces(
     pruned_git = False
     for item in reversed(items):
         if (
-            item.status != "retired"
+            item.status not in ("retired", "rejected")
             or item.cleanup_pending
             or item.exploration_id is None
             or item.exploration_id in protected_ids
@@ -212,10 +212,10 @@ def require_populated_checkout(checkout: Path) -> None:
 
 
 def release_empty_checkout(checkout_path: str | None, workspaces_directory: Path) -> None:
-    """Remove an empty directory under `workspaces_directory` when a direction proposal is rejected or rolled back.
+    """Remove an empty directory under `workspaces_directory` when a proposal rolls back before implementation.
 
-    Called by `submit_exploration_item`, `submit_direction_check`, and
-    `ExplorationSubflow.retire_pending_direction`; never follows symlinks or deletes files.
+    Called by `submit_exploration_item` and `ExplorationSubflow.retire_pending_direction`; never
+    follows symlinks or deletes files.
     """
     if not checkout_path:
         return
@@ -282,8 +282,8 @@ def summarize_workspace_diff(
 ) -> str | None:
     """Return a bounded `git status --short` and `git diff HEAD` snapshot for `checkout_path`.
 
-    Called by `CheckerAgent.request_review` during `check_exploration` so zero-context Checkers
-    can verify routine candidate edits in a single turn while inspecting large files on demand.
+    Called by `CheckerAgent.review_publications` so batch publication reviewers inspect candidate
+    diffs side by side in a single turn while reading full source files on demand.
     """
     if not checkout_path or max_chars <= 0:
         return None

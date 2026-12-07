@@ -3,13 +3,14 @@
 
 """Explorer role driving baseline preparation, direction proposals, implementation, and conclusions.
 
-When `shared/target_profile.md` is not yet on disk, `workgroup-1`'s `ExplorerAgent` distills a
-reusable target profile once before registering baseline `#0` (or adopting `--reference` nodes);
-all exploration workgroups start from clean zero-context conversations, consult `shared/` and
-`knowledge_base/` on demand, write long Markdown notes directly to `.md` draft files, and submit
-lightweight structured metadata via MCP tool parameters.
+When `shared/target_profile.md` is not yet on disk, `explorer-1` in `explorers` distills a reusable
+target profile once before registering baseline `#0` (or adopting `--reference` nodes); each new
+exploration node starts from a clean zero-context conversation, keeps one coherent session within
+that node's coding loop, consults `frontier_brief.md`, `shared/`, and `knowledge_base/` via native
+file tools, writes Markdown notes to `.md` draft files, and submits typed metadata via MCP tools.
 """
 
+import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,11 +24,10 @@ from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
 )
-from forersi.workflow_runtimes.exploration_pool import query_explorations
 from forersi.workflow_runtimes.knowledge_base import record_knowledge_entry
 from forersi.workflow_runtimes.workgroup import Workgroup
 
-from ...workspaces import read_bounded_markdown
+from ...workspaces import read_bounded_markdown, summarize_workspace_diff
 from .tools import (
     ConclusionDecision,
     report_no_viable_direction,
@@ -44,12 +44,12 @@ if TYPE_CHECKING:
 
 
 class ExplorerAgent(BaseAgent):
-    """Own one Explorer conversation; `ExplorationPool` and `ExplorationSubflow` own durable items.
+    """Own one Explorer conversation in `explorers`; `ExplorationPool` and `ExplorationSubflow` own items.
 
-    Step progression across persistent zero-context workgroups:
-        [workgroup-1] `study_framework` (when `target_profile.md` absent) --> `prepare_baseline` (`#0`)
-                          --> [optional `#0` measurement & `conclude_exploration`] --> candidate rounds
-        [workgroup-k] `propose_direction` --> `explore_item` --> [experiment] --> `conclude_exploration`
+    Step progression across per-node Explorer sessions:
+        [explorer-1] `study_framework` (when `target_profile.md` absent) --> `prepare_baseline` (`#0`)
+                         --> [optional `#0` measurement & `conclude_exploration`] --> candidate rounds
+        [explorer-k] `propose_direction` --> `explore_item` --> [async GPU queue] --> `conclude_exploration`
     """
 
     role_name = "Explorer"
@@ -62,7 +62,7 @@ class ExplorerAgent(BaseAgent):
         *,
         workflow: "DefaultWorkflow",
     ) -> None:
-        """Bind Explorer MCP tools to `self` and configure workgroup-scoped system instructions."""
+        """Bind Explorer MCP tools to `self` and configure pool-scoped system instructions."""
         self.workflow = workflow
         self.workspaces_directory = workflow.workspaces_directory
         self.drafts_directory = workflow.workflow_runtime_directory / "drafts"
@@ -71,7 +71,6 @@ class ExplorerAgent(BaseAgent):
         self.reported_no_viable_direction = False
         self.record_draft_path: Path | None = None
         self.spec_draft_path: Path | None = None
-        self.submitted_parent_entries: dict[str, str] = {}
         self.submitted_evaluation_mode: EvaluationMode | None = None
         self.next_action: ConclusionDecision | None = None
         self.staged_reference_adoption: ReferenceAdoptionPlan | None = None
@@ -90,7 +89,6 @@ class ExplorerAgent(BaseAgent):
             workflow=workflow,
             tools=[
                 *(register_agent_tool(tool, explorer=self) for tool in tools),
-                register_agent_tool(query_explorations, exploration_pool=workflow.exploration_pool),
                 register_agent_tool(record_knowledge_entry, knowledge_base=workflow.knowledge_base),
             ],
         )
@@ -137,7 +135,7 @@ class ExplorerAgent(BaseAgent):
         if not self.workflow.has_target_profile() and not self.workflow.task.should_stop:
             await self.run_unstructured_turn(
                 f"Write the distilled codebase and target profile directly to `{self.workflow.target_profile_path}` "
-                "now so all workgroups can consult it on demand.",
+                "now so all Explorers, Checkers, Experimenters, and Watchdogs can consult it on demand.",
                 step="study_framework",
             )
 
@@ -149,7 +147,7 @@ class ExplorerAgent(BaseAgent):
     ) -> None:
         """Prepare the starting `#0` checkout or stage compatible `--reference` nodes for review.
 
-        Called on `workgroup-1`'s Explorer by `initialize_empty_pool`.
+        Called on the lead `Explorer` in `explorers` by `initialize_empty_pool`.
         """
         self.workspaces_directory.mkdir(parents=True, exist_ok=True)
         self.staged_reference_adoption = None
@@ -184,10 +182,22 @@ class ExplorerAgent(BaseAgent):
         self.reported_no_viable_direction = False
         prefix = f"{self.workgroup.workgroup_name}-{self.agent_name}"
         selecting_peers = (
-            self.workflow.exploration.selecting_peer_names(exclude=self.workgroup)
+            self.workflow.exploration.selecting_peer_names(exclude=self)
             if hasattr(self.workflow, "exploration")
             else []
         )
+        explorer_lane: str | None = None
+        if hasattr(self.workflow, "exploration"):
+            slot_names = sorted(
+                {self.agent_name, *self.workflow.exploration.slots.keys()},
+                key=lambda name: (0, int(name.rsplit("-", 1)[-1]))
+                if "-" in name and name.rsplit("-", 1)[-1].isdecimal()
+                else (1, name),
+            )
+            quota = self.workflow.exploration.explorer_pool_quota()
+            lane_total = max(len(slot_names), quota if isinstance(quota, int) else 0)
+            if lane_total > 1 and self.agent_name in slot_names:
+                explorer_lane = f"{slot_names.index(self.agent_name) + 1}/{lane_total}"
         if await self.request_step(
             "select_direction",
             submit_exploration_item,
@@ -195,7 +205,8 @@ class ExplorerAgent(BaseAgent):
             record_draft_path=self.drafts_directory / f"{prefix}-record.md",
             exploration_item_id=required_parent_exploration_id,
             feedback=feedback,
-            workgroup_name=self.workgroup.workgroup_name,
+            explorer_name=self.agent_name,
+            explorer_lane=explorer_lane,
             selecting_peers=selecting_peers,
             active_items=self.workflow.exploration_pool.active_items_summary(),
         ):
@@ -203,13 +214,8 @@ class ExplorerAgent(BaseAgent):
         return None
 
     async def explore_item(self, exploration_item_id: str, feedback: str | None) -> bool:
-        """Implement or revise `exploration_item_id` and submit its `.md` notes + metadata for review.
-
-        Called by `ExplorationSubflow.implement_and_review_item`; populates
-        `self.submitted_parent_entries` for deferred parent attribution upon Checker approval.
-        """
+        """Implement or revise `exploration_item_id` and submit its `.md` notes + optional spec."""
         self.current_exploration_item_id = exploration_item_id
-        self.submitted_parent_entries = {}
         self.submitted_evaluation_mode = None
         ancestors = sorted(
             self.workflow.exploration_pool.ancestor_ids(exploration_item_id),
@@ -290,8 +296,26 @@ class ExplorerAgent(BaseAgent):
             item_dir = exploration_pool.item_directory(
                 exploration_item_id, exploration_item.name
             )
+            record_path = exploration_pool.exploration_record_path(
+                exploration_item_id,
+                name=exploration_item.name,
+            )
             prior_retries = exploration_pool.archived_attempt_count(
                 exploration_item_id, name=exploration_item.name
+            )
+            record_excerpt = (
+                read_bounded_markdown(record_path, max_chars=6_000)
+                if step == "conclude_exploration"
+                else None
+            )
+            workspace_diff_excerpt = (
+                await asyncio.to_thread(
+                    summarize_workspace_diff,
+                    exploration_item.code_workspace_path,
+                    max_chars=4_000,
+                )
+                if step == "conclude_exploration" and exploration_item_id != "0"
+                else None
             )
             experiment_report_excerpt = (
                 read_bounded_markdown(item_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME, max_chars=6_000)
@@ -300,15 +324,20 @@ class ExplorerAgent(BaseAgent):
             )
             context.update(
                 exploration_item=exploration_item,
-                exploration_record_path=exploration_pool.exploration_record_path(
-                    exploration_item_id, name=exploration_item.name,
-                ),
+                exploration_record_path=record_path,
+                record_excerpt=record_excerpt,
+                workspace_diff_excerpt=workspace_diff_excerpt,
                 experiment_report_excerpt=experiment_report_excerpt,
                 prior_retries=prior_retries,
                 in_node_rounds=len(exploration_item.prior_stage_durations) + prior_retries,
                 node_spend=self.workflow.node_spend_telemetry(exploration_item_id),
             )
-        prompt = self.workflow.render_role_prompt(f"explorer/{step}.j2", context)
+        pinned_node_id = exploration_item_id if step != "select_direction" else None
+        prompt = self.workflow.render_role_prompt(
+            f"explorer/{step}.j2",
+            context,
+            exploration_id=pinned_node_id,
+        )
         choices = [name, *(alternative.__name__ for alternative in alternatives)]
         expected = ExpectedToolCalls(step=step, tools=frozenset(choices), require_all=False)
         self.record_draft_path = record_draft_path

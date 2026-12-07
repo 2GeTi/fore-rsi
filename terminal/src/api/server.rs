@@ -725,18 +725,17 @@ fn read_request_line_buffered(
                 }
             }
             LocalStreamReadCount::Pending => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     break Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "timed out reading api request",
                     ));
                 }
-                let sleep_dur = if buffer.is_empty() {
-                    Duration::from_millis(15)
-                } else {
-                    Duration::from_millis(2)
-                };
-                std::thread::sleep(sleep_dur);
+                crate::ipc::wait_local_stream_readable(
+                    stream,
+                    deadline.saturating_duration_since(now),
+                )?;
             }
         }
     };
@@ -946,6 +945,7 @@ fn stream_subscriptions(
         if should_stop_connection(&mut stream, running)? {
             return Ok(());
         }
+        let observed_sequence = event_hub.current_sequence();
 
         for subscription in &mut subscriptions {
             let events = match subscription.poll_batch(api_tx, event_hub) {
@@ -973,7 +973,7 @@ fn stream_subscriptions(
                 }
             }
         }
-        std::thread::sleep(CONNECTION_POLL_INTERVAL);
+        event_hub.wait_after(observed_sequence, CONNECTION_POLL_INTERVAL);
     }
 }
 

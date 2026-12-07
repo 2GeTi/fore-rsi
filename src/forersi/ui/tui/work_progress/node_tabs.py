@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -42,6 +43,7 @@ from .i18n import (
     COLOR_SKY,
     STATUS_STYLES,
     compact_metric_unit,
+    resolve_node_role_model,
 )
 
 if TYPE_CHECKING:
@@ -104,19 +106,27 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
         parts.append(DisclosureBody(MaxWidthBlock(callout, max_width=PROSE_MAX_WIDTH)))
         parts.append(Text(""))
 
-    # Section 2: Plain-language proposal summary constrained to comfortable reading width.
+    # Section 2: Concise plain-language executive lead followed inline by detailed logic (`record.md`).
     parts.append(
         MaxWidthBlock(details.cached_markdown(item.description), max_width=PROSE_MAX_WIDTH)
     )
+    if inline_record := extract_inline_record_markdown(details, item):
+        parts.append(Text(""))
+        parts.append(section_heading(app.tr("Detailed logic")))
+        parts.append(
+            MaxWidthBlock(
+                details.cached_markdown(inline_record),
+                max_width=PROSE_MAX_WIDTH,
+                indent="  ",
+            )
+        )
 
-    # Section 3: Grouped collapsible engineering details (`Experiment request`, `Commands`, `Technical record`).
+    # Section 3: Collapsible operational disclosures (`Experiment request`, `Commands`).
     disclosures: list[list[RenderableType]] = []
     if item.experiment_spec:
         disclosures.append(render_collapsible_spec(details, item.experiment_spec))
     if item.experiment_commands:
         disclosures.append(render_collapsible_commands(details, item.experiment_commands))
-    if record_group := render_collapsible_record(details, item):
-        disclosures.append(record_group)
     append_disclosure_groups(parts, disclosures)
     return Group(*parts)
 
@@ -195,17 +205,31 @@ def render_node_header_block(
     header.append(f"   {glyph} {app.exploration_status_label(status, item)}", style=status_style)
 
     subtitle_parts: list[str] = []
+    explorer_model = resolve_node_role_model(app, item, "explorer")
+    checker_model = resolve_node_role_model(app, item, "checker")
+    experimenter_model = resolve_node_role_model(app, item, "experimenter")
     if item.reused_from:
-        subtitle_parts.append(app.tr("Reused {source}").format(source=item.reused_from))
-    elif item.workgroup_name or item.explorer_name:
-        wg_label = localize_workgroup(details, item.workgroup_name) if item.workgroup_name else ""
-        members = " / ".join(m for m in (item.explorer_name, item.checker_name) if m)
-        owner_text = f"{wg_label} ({members})" if (wg_label and members) else (wg_label or members)
-        subtitle_parts.append(f"{app.tr('Team')} {owner_text}")
-    if item.experimenter_name:
-        subtitle_parts.append(f"{app.tr('Experimenter')} {item.experimenter_name}")
+        reused_text = app.tr("Reused {source}").format(source=item.reused_from)
+        if explorer_model:
+            reused_text = f"{reused_text} ({explorer_model})"
+        subtitle_parts.append(reused_text)
+    else:
+        if item.explorer_name or explorer_model:
+            subtitle_parts.append(
+                format_role_owner(app.tr("Explorer"), item.explorer_name, explorer_model)
+            )
+        elif item.workgroup_name:
+            subtitle_parts.append(f"{app.tr('Team')} {localize_workgroup(details, item.workgroup_name)}")
+        if item.checker_name or checker_model:
+            subtitle_parts.append(
+                format_role_owner(app.tr("Checker"), item.checker_name, checker_model)
+            )
+    if item.experimenter_name or experimenter_model:
+        subtitle_parts.append(
+            format_role_owner(app.tr("Experimenter"), item.experimenter_name, experimenter_model)
+        )
     if item.parent_exploration_ids:
-        parent_ids = ", ".join("#" + parent_id for parent_id in item.parent_exploration_ids)
+        parent_ids = " ".join("#" + parent_id for parent_id in item.parent_exploration_ids)
         subtitle_parts.append(f"{app.tr('Parents')} {parent_ids}")
     if timing := format_experiment_timing(details, item):
         subtitle_parts.append(f"{app.tr('Duration')} {timing}")
@@ -403,7 +427,7 @@ def format_measured_value_cell(details: ProgressDetails, result: ExperimentMetri
         )
         return Text(val_str, style=COLOR_ROSE, no_wrap=True)
     if result.status == "reference":
-        status_label = app.tr("Reference only")
+        status_label = app.tr("Screening / partial")
         val_str = (
             status_label
             if result.value is None
@@ -574,32 +598,6 @@ def render_collapsible_commands(
     return [header, DisclosureBody(MaxWidthBlock(cmd_text, max_width=TABLE_MAX_WIDTH))]
 
 
-def render_collapsible_record(
-    details: ProgressDetails,
-    item: ExplorationItem,
-) -> list[RenderableType]:
-    """Render a clickable toggle for the node's detailed `record.md` engineering notes."""
-    record_path = details.item_record_path(item)
-    if record_path is None or (
-        record_path not in details.file_cache and not record_path.is_file()
-    ):
-        return []
-    header = details.collapsible_header(
-        details.app.tr("Technical record"),
-        expanded=details.record_expanded,
-        action="app.toggle_record",
-    )
-    if not details.record_expanded:
-        return [header]
-    cached = details.file_cache.get(record_path)
-    body: RenderableType = (
-        cached[3]
-        if cached is not None and cached[3] is not None
-        else Text(details.app.tr("Loading report…"), style="dim")
-    )
-    return [header, DisclosureBody(MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH))]
-
-
 def render_collapsible_controls(
     details: ProgressDetails,
     control_entries: list[tuple[str, str, list]],
@@ -628,12 +626,67 @@ def render_collapsible_controls(
 
 
 def localize_workgroup(details: ProgressDetails, workgroup_name: str) -> str:
-    """Localize `workgroup-N` to `工作组-N` in Chinese mode, matching the left sidebar."""
-    if details.app.language == "zh" and workgroup_name.startswith("workgroup-"):
-        suffix = workgroup_name.removeprefix("workgroup-")
-        if suffix:
-            return f"工作组-{suffix}"
-    return workgroup_name
+    """Localize pool names (`探索池`, `审查池`, `实验池`, `巡检池`, `全局`, `元演化`) in Chinese mode."""
+    return details.app.team_graph.localize_group_badge(workgroup_name)
+
+
+def format_role_owner(role_label: str, agent_name: str | None, model_name: str) -> str:
+    """Format `<Role> <agent> (<model>)` cleanly for node header attribution."""
+    if agent_name and model_name:
+        return f"{role_label} {agent_name} ({model_name})"
+    if model_name:
+        return f"{role_label} {model_name}"
+    return f"{role_label} {agent_name}"
+
+
+INLINE_ADOPTION_HEADER_RE = re.compile(
+    r"^\*\*Adopted from reference session `[^`]+`[^\n]*\n(?:.*?\n)?---\s*\n+",
+    flags=re.DOTALL,
+)
+
+
+def extract_inline_record_markdown(details: ProgressDetails, item: ExplorationItem) -> str:
+    """Return cleaned `record.md` technical logic for inline display below `item.description`."""
+    record_path = details.item_record_path(item)
+    if record_path is None:
+        return ""
+    cached = details.file_cache.get(record_path)
+    raw = cached[2] if cached is not None else ""
+    if not raw and record_path.is_file():
+        try:
+            raw = record_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+    cleaned = raw.lstrip("\ufeff").strip()
+    if not cleaned:
+        return ""
+
+    # When a historical session prepended a batch adoption preamble above `---`, surface the
+    # node's own technical design body first and keep a single quiet provenance note below.
+    if match := INLINE_ADOPTION_HEADER_RE.match(cleaned):
+        preamble_first_line = cleaned[: match.end()].splitlines()[0].strip()
+        remainder = cleaned[match.end() :].strip()
+        if remainder:
+            cleaned = f"{remainder}\n\n---\n\n{preamble_first_line}"
+
+    first_line, _, rest = cleaned.partition("\n")
+    if heading_match := re.match(r"^#{1,3}[ \t]+(.+)$", first_line.strip()):
+        heading_title = heading_match.group(1).strip()
+        item_title = (item.name or "").strip()
+        if item_title and (
+            heading_title == item_title
+            or heading_title.startswith((f"{item_title}（", f"{item_title} ("))
+            or (
+                bool(item.exploration_id)
+                and f"#{item.exploration_id}" in heading_title
+                and item_title in heading_title
+            )
+        ):
+            cleaned = rest.strip()
+
+    if not cleaned or " ".join(cleaned.split()) == " ".join(item.description.split()):
+        return ""
+    return cleaned
 
 
 def compact_workspace_path(details: ProgressDetails, raw_path: str) -> str:

@@ -182,6 +182,8 @@ class CodexAppServer:
         thread_id: str | None,
         model: str | None,
         effort: str | None,
+        context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
+        auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
     ) -> CodexThread:
         """Resume `thread_id` or start a new paginated thread and return `CodexThread`.
 
@@ -199,16 +201,18 @@ class CodexAppServer:
         )
         overrides: dict[str, Any] = {}
         if native["model_context_window"] is None:
-            window = self.resolve_context_window(native, active_model)
+            window = self.resolve_context_window(
+                native,
+                active_model,
+                target=context_window_tokens,
+            )
             if window is not None:
                 overrides["model_context_window"] = window
         if (
             native["model_auto_compact_token_limit"] is None
             and native.get("model_post_turn_compact_threshold_percent") is None
         ):
-            overrides["model_post_turn_compact_threshold_percent"] = (
-                AgentConfig.AUTO_COMPACT_PERCENT
-            )
+            overrides["model_post_turn_compact_threshold_percent"] = auto_compact_percent
 
         parameters: dict[str, Any] = {"config": overrides, "cwd": cwd}
         if effort is not None:
@@ -629,8 +633,10 @@ class CodexAppServer:
         self,
         native: dict[str, Any],
         active_model: str | None,
+        *,
+        target: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
     ) -> int | None:
-        """Resolve `min(CONTEXT_WINDOW_TOKENS, max_capacity)` for `active_model` in Codex.
+        """Resolve `min(target, max_capacity)` for `active_model` in Codex.
 
         Priority order:
             `model_catalog_json` set?
@@ -640,7 +646,6 @@ class CodexAppServer:
                                 +-- Miss --> `resolve_model_context_window(active_model, target=target)`
                                              (`None` when unrecognized so Codex keeps its native window)
         """
-        target = AgentConfig.CONTEXT_WINDOW_TOKENS
         if catalog_setting := native.get("model_catalog_json"):
             catalog_path = Path(str(catalog_setting)).expanduser()
             if not catalog_path.is_absolute():

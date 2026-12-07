@@ -20,7 +20,7 @@ from forersi.agent_runtimes import (
     get_agent_runtime_class,
 )
 from forersi.agent_runtimes.usage_store import decode_member_entry, workgroup_rank
-from forersi.config import WorkflowConfig
+from forersi.config import WorkflowConfig, read_ui_language, ui_language_path
 from forersi.utils.terminal import (
     call_terminal_rpc,
     ensure_terminal_pane,
@@ -80,8 +80,8 @@ async def mount_saved_member_panes(
         }
         if paused_members is not None and (workgroup_name, agent_name) in paused_members:
             tokens["forersi_state"] = "paused"
-        rendered = format_dormant_member_transcript(
-            session_directory, workgroup_name, agent_name
+        rendered = await asyncio.to_thread(
+            format_dormant_member_transcript, session_directory, workgroup_name, agent_name
         )
         pkey = preview_pane_key(workgroup_name, agent_name)
         pane = await ensure_terminal_pane(
@@ -155,13 +155,29 @@ def format_dormant_member_transcript(
     session_directory: Path,
     workgroup_name: str,
     agent_name: str,
+    *,
+    model_label: str = "",
+    live_headless: bool = False,
 ) -> str:
-    """Build the ANSI-styled header and saved transcript body rendered in a dormant pane."""
-    header = f"\x1b[1;36m{workgroup_name}/{agent_name}\x1b[0m"
+    """Build the ANSI-styled header, saved transcript body, and optional live footer."""
+    badge = f" \x1b[2m· {model_label}\x1b[0m" if model_label else ""
+    header = f"\x1b[1;36m{workgroup_name}/{agent_name}\x1b[0m{badge}"
     body = render_saved_member_transcript(session_directory, workgroup_name, agent_name).strip()
+    is_zh = read_ui_language(ui_language_path()) == "zh"
+    if live_headless:
+        live_notice = (
+            "\x1b[36m● 后台回合实时执行中（推理与工具步骤实时流式刷新；本轮结束后自动切换为交互式终端）\x1b[0m"
+            if is_zh
+            else "\x1b[36m● Running live turn (streaming steps; interactive CLI attaches when turn completes)\x1b[0m"
+        )
+        if body:
+            return f"{header}\n\n{body}\n\n{live_notice}\n"
+        starting = "正在启动本轮推理…" if is_zh else "Starting turn…"
+        return f"{header}\n\n\x1b[2m({starting})\x1b[0m\n\n{live_notice}\n"
     if body:
         return f"{header}\n\n{body}\n"
-    return f"{header}\n\n\x1b[2m(No saved transcript)\x1b[0m\n"
+    empty_label = "暂无历史记录" if is_zh else "No saved transcript"
+    return f"{header}\n\n\x1b[2m({empty_label})\x1b[0m\n"
 
 
 def render_saved_member_transcript(
@@ -276,7 +292,7 @@ def render_saved_member_transcript(
 
 
 def workgroup_order(workgroup_name: str) -> str:
-    """Return a zero-free numeric sort token ordering `global`, `watchdog`, `checkers`, `experiments`, and `workgroup-N`."""
+    """Return a zero-free numeric sort token ordering `global`, `watchdogs`, `explorers`, `checkers`, and `experimenters`."""
     return str(workgroup_rank(workgroup_name))
 
 
@@ -312,11 +328,9 @@ def agent_sort_key(agent_name: str) -> tuple[int, str, int]:
     role_rank = {
         "coordinator": 0,
         "watchdog": 1,
-        "metaarchitect": 2,
-        "metachecker": 3,
-        "explorer": 4,
-        "checker": 5,
-        "experimenter": 6,
+        "explorer": 2,
+        "checker": 3,
+        "experimenter": 4,
     }
     if match := re.fullmatch(r"([a-z0-9_]+)-(\d+)", agent_name):
         prefix, number = match[1], int(match[2])
@@ -365,8 +379,25 @@ def extract_content_text(content: object) -> str:
             if isinstance(item, str) and item.strip():
                 parts.append(item.strip())
             elif isinstance(item, dict):
-                text = item.get("text")
-                if isinstance(text, str) and text.strip():
-                    parts.append(text.strip())
+                block_type = item.get("type")
+                if block_type == "thinking" and isinstance(thought := item.get("thinking"), str):
+                    lines = [ln.strip() for ln in thought.splitlines() if ln.strip()]
+                    if lines:
+                        parts.append(f"  \x1b[2;3m· {lines[-1][:120]}\x1b[0m")
+                elif block_type in ("tool_use", "toolCall") and isinstance(
+                    tool_name := item.get("name"), str
+                ):
+                    raw_in = item.get("input") or item.get("arguments")
+                    hint = ""
+                    if isinstance(raw_in, dict):
+                        for key in ("file_path", "path", "command", "pattern", "description"):
+                            if isinstance(val := raw_in.get(key), str) and val.strip():
+                                hint = f" \x1b[2m{val.strip()[:72]}\x1b[0m"
+                                break
+                    parts.append(f"  \x1b[32m• {tool_name}\x1b[0m{hint}")
+                else:
+                    text = item.get("text")
+                    if isinstance(text, str) and text.strip():
+                        parts.append(text.strip())
         return "\n".join(parts)
     return ""

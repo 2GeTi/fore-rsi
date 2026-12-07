@@ -5,14 +5,67 @@
 
 import asyncio
 import getpass
+import json
 import os
 import sys
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
+from pathlib import Path
 
+from forersi.config import user_state_dir
+from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 
 CANCELLED_SIGN_IN = "forersi: Sign-in was not completed; session was not started."
+AUTH_PROBE_CACHE_FILENAME = "auth_probe_cache.json"
+AUTH_PROBE_CACHE_TTL_SECONDS = 1800.0
+
+
+async def cached_account_auth_probe(
+    harness: str,
+    executable: Path,
+    watched_paths: Sequence[Path],
+    probe: Callable[[], Awaitable[bool]],
+) -> bool:
+    """Reuse a recent verified account-auth result when binary and config file mtimes are unchanged.
+
+    Avoids multi-second remote network checks (such as `agy models` ~2.1s or Node CLI cold starts)
+    on repeat `standby` / `resume` / `run` opens while immediately re-probing whenever the CLI
+    binary or local credential/settings files change on disk or the 30-minute TTL expires.
+    """
+    resolved_exec = executable.resolve()
+    exec_mtime_ns = stat_mtime_ns(resolved_exec)
+    if exec_mtime_ns < 0:
+        return await probe()
+    resolved_watched = tuple(path.expanduser() for path in watched_paths)
+    watched_mtimes = {str(path): stat_mtime_ns(path) for path in resolved_watched}
+    cache_key = f"{harness}:{resolved_exec}"
+    cache_file = user_state_dir() / AUTH_PROBE_CACHE_FILENAME
+    entries = read_auth_probe_cache(cache_file)
+    now = time.time()
+    cached = entries.get(cache_key)
+    if (
+        isinstance(cached, dict)
+        and isinstance(verified_at := cached.get("verified_at"), (int, float))
+        and 0.0 <= now - float(verified_at) <= AUTH_PROBE_CACHE_TTL_SECONDS
+        and cached.get("executable_mtime_ns") == exec_mtime_ns
+        and cached.get("watched_mtimes") == watched_mtimes
+    ):
+        return True
+
+    ok = await probe()
+    if ok:
+        entries[cache_key] = {
+            "verified_at": time.time(),
+            "executable_mtime_ns": exec_mtime_ns,
+            "watched_mtimes": watched_mtimes,
+        }
+        write_auth_probe_cache(cache_file, entries)
+    elif cache_key in entries:
+        entries.pop(cache_key, None)
+        write_auth_probe_cache(cache_file, entries)
+    return ok
 
 
 async def run_auth_probe(
@@ -84,6 +137,9 @@ async def run_interactive_login(
                 process.terminate()
             await process.wait()
         raise
+    finally:
+        with suppress(OSError):
+            (user_state_dir() / AUTH_PROBE_CACHE_FILENAME).unlink(missing_ok=True)
 
 
 async def prompt_login_choice(heading: str, options: Sequence[str]) -> int:
@@ -134,3 +190,28 @@ async def prompt_secret(prompt: str) -> str:
     if not value:
         raise SystemExit(CANCELLED_SIGN_IN)
     return value
+
+
+def stat_mtime_ns(path: Path) -> int:
+    """Return `path.stat().st_mtime_ns`, or `-1` when `path` is absent or unreadable."""
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return -1
+
+
+def read_auth_probe_cache(cache_file: Path) -> dict[str, object]:
+    """Read `auth_probe_cache.json`, returning an empty dict when absent or malformed."""
+    if not cache_file.is_file():
+        return {}
+    try:
+        parsed = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def write_auth_probe_cache(cache_file: Path, entries: Mapping[str, object]) -> None:
+    """Persist `entries` privately (`0o600`) to `auth_probe_cache.json`."""
+    with suppress(OSError):
+        write_private_text(cache_file, json.dumps(dict(entries), separators=(",", ":")))

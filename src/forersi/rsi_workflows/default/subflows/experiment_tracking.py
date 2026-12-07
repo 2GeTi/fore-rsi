@@ -25,7 +25,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ACTIVITY_SAMPLE_INTERVAL_SECONDS",
+    "AUTO_EARLY_CHECK_MIN_ESTIMATE_SECONDS",
     "DEFAULT_CHECK_INTERVAL_SECONDS",
+    "EXTERNAL_CAPACITY_BACKOFF_SECONDS",
     "MAX_CHECK_INTERVAL_SECONDS",
     "MIN_CHECK_INTERVAL_SECONDS",
     "MIN_OVERRUN_CHECK_SECONDS",
@@ -46,6 +48,8 @@ __all__ = [
 ]
 
 DEFAULT_CHECK_INTERVAL_SECONDS = 60.0
+AUTO_EARLY_CHECK_MIN_ESTIMATE_SECONDS = 240.0
+EXTERNAL_CAPACITY_BACKOFF_SECONDS = 30.0
 PID_STALL_CHECK_INTERVAL_SECONDS = 300.0
 PROCESS_TREE_STALL_SECONDS = 180.0
 ACTIVITY_SAMPLE_INTERVAL_SECONDS = 15.0
@@ -73,6 +77,8 @@ class RunningExperiment:
     last_activity_at: float = 0.0
     last_activity_signature: tuple[object, ...] | None = None
     stall_wake_count: int = 0
+    early_check_scheduled: bool = False
+    early_check_woken: bool = False
     overrun_woken: bool = False
     report_ready_woken: bool = False
     wake_reason: str | None = None
@@ -118,6 +124,15 @@ class RunningExperiment:
             self.wake_reason = "pid_exited"
             self.next_check_at = min(self.next_check_at, now)
             return
+
+        if (
+            self.early_check_scheduled
+            and not self.early_check_woken
+            and now >= self.next_check_at
+        ):
+            self.early_check_woken = True
+            if self.wake_reason is None:
+                self.wake_reason = "early_progress_check"
 
         if (
             estimated_seconds is not None
@@ -183,11 +198,12 @@ class ExperimentEntry:
     owner: ExperimenterAgent | None = None
     leased_units: tuple[str, ...] = ()
     started_at: float | None = None
+    launch_note: str = ""
     running: RunningExperiment | None = None
     resume_pin: InterruptedRunCheckpoint | None = None
     hint: ExperimentQueueHint = field(default_factory=ExperimentQueueHint)
     deferred_by: set[ExperimenterAgent] = field(default_factory=set)
-    bypasses: int = 0
+    retry_not_before: float = 0.0
 
     @property
     def is_team_waiting(self) -> bool:
@@ -217,6 +233,8 @@ class ExperimentEntry:
         owner: ExperimenterAgent,
         units: tuple[str, ...],
         now: float,
+        *,
+        note: str = "",
     ) -> None:
         """Transition a `queued` entry to `launching` on `owner` with initial `units`."""
         self.mode = "team"
@@ -224,8 +242,9 @@ class ExperimentEntry:
         self.owner = owner
         self.leased_units = units
         self.started_at = now
+        self.launch_note = note
         self.running = None
-        self.bypasses = 0
+        self.retry_not_before = 0.0
 
     def cancel_unstarted_launch(self) -> None:
         """Roll a `launching` entry back to `queued` when dispatch aborts before the LLM turn runs."""
@@ -233,6 +252,7 @@ class ExperimentEntry:
         self.owner = None
         self.leased_units = ()
         self.started_at = None
+        self.launch_note = ""
         self.running = None
 
     def start_running(
@@ -247,20 +267,33 @@ class ExperimentEntry:
         self.owner = owner
         self.leased_units = units
         self.started_at = run.started_at
+        self.launch_note = ""
         self.running = run
         self.resume_pin = None
-        self.bypasses = 0
 
-    def defer_to_queue(self, member: ExperimenterAgent) -> InterruptedRunCheckpoint | None:
-        """Release pre-leased units back to the shared pool and record `member`'s capacity deferral."""
+    def defer_to_queue(
+        self,
+        member: ExperimenterAgent,
+        *,
+        peers: Collection[ExperimenterAgent] = (),
+        backoff_until: float = 0.0,
+    ) -> InterruptedRunCheckpoint | None:
+        """Release pre-leased units back to the shared pool and record capacity deferral or backoff."""
         prior_pin = self.resume_pin
         self.phase = "queued"
         self.owner = None
         self.leased_units = ()
         self.started_at = None
+        self.launch_note = ""
         self.running = None
         self.resume_pin = None
-        self.deferred_by.add(member)
+        if backoff_until > 0.0:
+            self.retry_not_before = backoff_until
+            self.deferred_by.clear()
+        else:
+            self.retry_not_before = 0.0
+            self.deferred_by.add(member)
+            self.deferred_by.update(peers)
         return prior_pin
 
     def hold_for_cleanup(self, locked_units: tuple[str, ...]) -> None:
@@ -268,6 +301,7 @@ class ExperimentEntry:
         self.phase = "cleanup_pending"
         self.owner = None
         self.leased_units = locked_units
+        self.launch_note = ""
         self.running = None
         self.resume_pin = None
         self.deferred_by.clear()

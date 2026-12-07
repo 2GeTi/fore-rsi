@@ -14,6 +14,7 @@ from pathlib import Path
 from loguru import logger
 
 from forersi.config import Config, session_index_path
+from forersi.utils.paths import resolve_project_path
 from forersi.utils.terminal import run_terminal
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -151,7 +152,8 @@ def session_startup(name: str) -> Iterator[None]:
 def resolve_session_storage(session_name: str | None, output_dir: Path) -> Path:
     """Return the bound output directory for `session_name`, or `output_dir` for a new session."""
     name = session_name if session_name is not None else Config.DEFAULT_SESSION_NAME
-    return read_session_bindings().get(name, output_dir)
+    bound = read_session_bindings().get(name)
+    return resolve_project_path(bound) if bound is not None else resolve_project_path(output_dir)
 
 
 def get_workflow_session_directory(session_name: str) -> Path:
@@ -159,22 +161,30 @@ def get_workflow_session_directory(session_name: str) -> Path:
     output_dir = read_session_bindings().get(session_name)
     if output_dir is None:
         raise ValueError(f"Session {session_name!r} has no saved storage binding.")
-    return WorkflowRunner.session_directory(output_dir, session_name)
+    return WorkflowRunner.session_directory(resolve_project_path(output_dir), session_name)
 
 
 def bind_session_storage(session_name: str | None, output_dir: Path) -> bool:
-    """Bind `session_name` to `output_dir` in `sessions.sqlite3`; return True if newly created."""
+    """Bind `session_name` to canonical absolute `output_dir` in `sessions.sqlite3`; return True if newly created."""
     name = session_name if session_name is not None else Config.DEFAULT_SESSION_NAME
+    resolved_output_dir = resolve_project_path(output_dir)
     with open_session_index() as index:
         inserted = index.execute(
             "INSERT INTO sessions (session_name, output_dir) VALUES (?, ?) "
             "ON CONFLICT(session_name) DO NOTHING",
-            (name, str(output_dir)),
+            (name, str(resolved_output_dir)),
         )
         row = index.execute(
             "SELECT output_dir FROM sessions WHERE session_name = ?", (name,)
         ).fetchone()
-        if Path(row[0]) != output_dir:
+        existing_dir = Path(row[0])
+        if not existing_dir.is_absolute():
+            index.execute(
+                "UPDATE sessions SET output_dir = ? WHERE session_name = ?",
+                (str(resolved_output_dir), name),
+            )
+            existing_dir = resolved_output_dir
+        if resolve_project_path(existing_dir) != resolved_output_dir:
             raise RuntimeError(
                 f"Session {name!r} was bound to {row[0]!r} by another startup. "
                 "Run the command again to use that location."
@@ -184,10 +194,11 @@ def bind_session_storage(session_name: str | None, output_dir: Path) -> bool:
 
 def unbind_session_storage(name: str, output_dir: Path) -> None:
     """Delete the `(name, output_dir)` binding after session deletion or startup rollback."""
+    resolved_output_dir = resolve_project_path(output_dir)
     with open_session_index() as index:
         index.execute(
-            "DELETE FROM sessions WHERE session_name = ? AND output_dir = ?",
-            (name, str(output_dir)),
+            "DELETE FROM sessions WHERE session_name = ? AND output_dir IN (?, ?)",
+            (name, str(resolved_output_dir), str(output_dir)),
         )
 
 

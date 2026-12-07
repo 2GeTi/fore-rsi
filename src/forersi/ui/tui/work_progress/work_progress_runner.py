@@ -25,7 +25,7 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
     packages remain importable without prepending the project's working directory to `sys.path`,
     using `archive` (`.pyz`) on macOS when provided by `prepare_progress_runtime()`.
     """
-    from forersi.workflow_runtimes.task import read_task_stop
+    from forersi.workflow_runtimes.task_state import read_task_stop
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     entry = [str(archive)] if archive is not None else ["-m", __name__]
@@ -78,7 +78,8 @@ def run_embedded_page() -> None:
     entry_path = Path(sys.argv[0]) if sys.argv and sys.argv[0].endswith(".pyz") else None
     while True:
         try:
-            result = WorkProgressApp(session_dir).run()
+            app = WorkProgressApp(session_dir)
+            result = app.run()
         except (ValidationError, sqlite3.Error, ValueError, KeyError, IndexError):
             logger.exception(
                 "Session {!r} uses an incompatible or corrupted format; stopping viewer.",
@@ -91,7 +92,13 @@ def run_embedded_page() -> None:
             if entry_path is not None and entry_path.is_file() and zipfile.is_zipfile(entry_path):
                 os.execv(sys.executable, [sys.executable, "-P", *sys.argv])
             continue
-        if result == "reload":
+        if result == "reload" or app.return_code not in (None, 0):
+            if app.return_code not in (None, 0):
+                logger.warning(
+                    "Work progress viewer exited with return_code={}; restarting in place.",
+                    app.return_code,
+                )
+                time.sleep(0.5)
             if entry_path is None or (entry_path.is_file() and zipfile.is_zipfile(entry_path)):
                 os.execv(sys.executable, [sys.executable, "-P", *sys.argv])
             time.sleep(0.3)

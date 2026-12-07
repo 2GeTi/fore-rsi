@@ -40,8 +40,9 @@ async def submit_task(
     quota, and optional harness: 'pi', 'codex', 'claude', or 'agy', or null to inherit the session
     default --harness) for both Explorer and Checker, and include a Watchdog allocation (quota 1, with
     watchdog_interval_seconds defaulting to 3600 when no cadence is stated) unless the user or task
-    explicitly disables Watchdog monitoring. Use quota 0 to pause a role. Keep credentials in the host
-    environment.
+    explicitly disables Watchdog monitoring. Set agent_team.context_window_tokens and
+    agent_team.auto_compact_percent when stated (defaulting to 500000 and 80 when null). Use quota 0 to
+    pause a role. Keep credentials in the host environment.
 
     The tool returns revision_number after publication and quota application. An unchanged declaration
     returns the same revision number and can retry a blocked experiment allocation.
@@ -95,7 +96,12 @@ async def submit_task(
 
     try:
         # Commit quotas and the persisted revision atomically under `role_quota_update`.
-        async with workflow.agent_scheduler.role_quota_update(effective_roles):
+        team = task_submission.agent_team
+        async with workflow.agent_scheduler.role_quota_update(
+            effective_roles,
+            context_window_tokens=team.effective_context_window_tokens,
+            auto_compact_percent=team.effective_auto_compact_percent,
+        ):
             previous = workflow.task.current_task
             task_revision = workflow.task.publish_task(
                 task_submission,

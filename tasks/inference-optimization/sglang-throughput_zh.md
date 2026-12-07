@@ -16,7 +16,7 @@
 
 ## Agent 团队
 
-4 个 Explorer、4 个 Checker、最多 2 个 Experimenter。
+4 个 Explorer、共享弹性 Checker 审查池（`quota = "unlimited"`）、最多 4 个 Experimenter 与 1 个 Watchdog；单成员上下文窗口设为 500K token（`context_window_tokens = 500000`），80% 自动压缩（`auto_compact_percent = 80`）。
 
 ## 测量规范
 

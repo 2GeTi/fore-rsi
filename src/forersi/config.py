@@ -41,14 +41,16 @@ type UiLanguage = Literal["en", "zh"]
 class AgentConfig:
     """Launch settings supplied when constructing a native agent runtime."""
 
-    CONTEXT_WINDOW_TOKENS: ClassVar[int] = 1_000_000
-    AUTO_COMPACT_PERCENT: ClassVar[int] = 60
+    CONTEXT_WINDOW_TOKENS: ClassVar[int] = 500_000
+    AUTO_COMPACT_PERCENT: ClassVar[int] = 80
     DEFAULT_MAX_SUBAGENTS: ClassVar[int] = 5
 
     harness: str = "pi"
     model: str | None = None
     effort: ReasoningEffort | None = None
     max_subagents: int | None = DEFAULT_MAX_SUBAGENTS
+    context_window_tokens: int = CONTEXT_WINDOW_TOKENS
+    auto_compact_percent: int = AUTO_COMPACT_PERCENT
 
 
 @dataclass
@@ -67,7 +69,7 @@ class WorkflowConfig:
     STOP_POLL_INTERVAL_SECONDS: ClassVar[float] = 0.1
     STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
 
-    # Built-in workflow (default, inference), plugin entry point, or module:ClassName target.
+    # Built-in workflow (default, inference), workflow directory, .py file, plugin, or module:ClassName target.
     workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = "default"
     # Markdown task file to start with. Omit to describe the task in the conversation.
     task: Annotated[Path | None, arg(prefix_name=False, help_behavior_hint="")] = None
