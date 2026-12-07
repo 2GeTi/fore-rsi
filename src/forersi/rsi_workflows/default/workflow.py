@@ -304,6 +304,11 @@ class DefaultWorkflow(BaseWorkflow):
             self.coordinator = coordinator
             self.save_checkpoint()
         if self.resume and (self.standby or not needs_operator_update):
+            coordinator.inbox = [
+                entry
+                for entry in coordinator.inbox
+                if not str(entry.get("message", "")).startswith("[Session recovery]")
+            ]
             coordinator.add_to_inbox(self.build_resume_notice(needs_operator_update))
 
         operator_stop_waiter = self.subflow_tasks.create_task(self.stop_requested.wait())

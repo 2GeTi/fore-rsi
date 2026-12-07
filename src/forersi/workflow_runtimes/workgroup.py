@@ -57,10 +57,35 @@ class Workgroup:
                 return self.saved_member_names.pop(idx)
         return None
 
-    def pop_saved_inbox(self, agent_name: str) -> list[InboxMessage]:
-        """Pop and return unread inbox notices preserved for `agent_name`, or `[]`."""
-        saved = self.saved_inboxes.pop(agent_name, None)
-        return list(saved) if saved else []
+    def pop_saved_inbox(
+        self,
+        agent_name: str,
+        *,
+        role_prefix: str | None = None,
+    ) -> list[InboxMessage]:
+        """Pop unread inbox notices for `agent_name`, falling back to retired same-role failover buffers."""
+        if saved := self.saved_inboxes.pop(agent_name, None):
+            return list(saved)
+        if not role_prefix or not self.saved_inboxes:
+            return []
+        if not (agent_name == role_prefix or agent_name.startswith(f"{role_prefix}-")):
+            return []
+        reserved_names = {
+            *self.agents.keys(),
+            *self.saved_member_names,
+            *self.saved_agent_names.values(),
+        }
+        for candidate_name in tuple(self.saved_inboxes):
+            if candidate_name in reserved_names:
+                continue
+            if candidate_name == role_prefix or (
+                candidate_name.startswith(f"{role_prefix}-")
+                and candidate_name.removeprefix(f"{role_prefix}-").isdecimal()
+            ):
+                orphaned = self.saved_inboxes.pop(candidate_name, None)
+                if orphaned:
+                    return list(orphaned)
+        return []
 
     def stash_saved_inbox(
         self,

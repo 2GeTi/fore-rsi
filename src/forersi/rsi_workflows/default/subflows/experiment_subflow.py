@@ -959,14 +959,25 @@ class ExperimentSubflow:
             status="queued_for_experiment",
             record_entry=record,
         )
+        saved_hint = self.restored_hints.pop(exploration_item_id, None)
+        resolved_priority = (
+            priority
+            if priority is not None
+            else (saved_hint.priority if saved_hint is not None else "normal")
+        )
+        resolved_eval_mode = (
+            evaluation_mode
+            if evaluation_mode is not None
+            else (saved_hint.evaluation_mode if saved_hint is not None else None)
+        )
         completion: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         entry = ExperimentEntry(
             exploration_id=exploration_item_id,
             completion=completion,
             mode="team" if team_measures else "external",
             hint=ExperimentQueueHint(
-                priority=priority or "normal",
-                evaluation_mode=evaluation_mode,
+                priority=resolved_priority,
+                evaluation_mode=resolved_eval_mode,
             ),
         )
         if team_measures and exploration_item_id == BASELINE_ID:
@@ -2277,15 +2288,20 @@ class ExperimentSubflow:
         )
         default_full = measured[len(measured) // 2] if measured else 300.0
         default_screen = min(default_full, 120.0)
-        capacity = max(1, len(self.resource_units))
-        loads = [0.0] * capacity
+        unit_keys = tuple(self.resource_units) if self.resource_units else ("default",)
+        capacity = max(1, len(unit_keys))
+        unit_loads: dict[str, float] = dict.fromkeys(unit_keys, 0.0)
         now = monotonic()
-        ordered_entries = sorted(
-            self.entries.items(),
-            key=lambda pair: 0 if pair[1].phase in ("running", "launching") else 1,
-        )
+        queued_loads: list[tuple[int, float]] = []
         found = False
-        for item_id, entry in ordered_entries:
+        for item_id, entry in self.entries.items():
+            if entry.phase == "cleanup_pending":
+                leased_clean = [u for u in entry.leased_units if u in unit_loads]
+                if leased_clean:
+                    found = True
+                    for unit_id in leased_clean:
+                        unit_loads[unit_id] = max(unit_loads[unit_id], 30.0)
+                continue
             if entry.phase not in ("queued", "launching", "running"):
                 continue
             try:
@@ -2304,6 +2320,18 @@ class ExperimentSubflow:
                 rem = max(30.0, est - elapsed)
             else:
                 rem = est
+            pinned_units = (
+                [u for u in entry.leased_units if u in unit_loads]
+                if entry.phase in ("running", "launching")
+                else []
+            )
+            if pinned_units:
+                for unit_id in pinned_units:
+                    unit_loads[unit_id] = max(unit_loads[unit_id], rem)
+            else:
+                queued_loads.append((units, rem))
+        loads = list(unit_loads.values())
+        for units, rem in queued_loads:
             loads.sort()
             start_at = loads[units - 1]
             for idx in range(units):
