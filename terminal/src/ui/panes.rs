@@ -562,9 +562,63 @@ fn render_dormant_ansi_text(frame: &mut Frame, area: Rect, raw: &str) {
         lines.push(Line::from(spans));
     }
     let visible_rows = area.height as usize;
-    let start = lines.len().saturating_sub(visible_rows);
-    let visible = Text::from(lines[start..].to_vec());
-    frame.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), area);
+    let width = (area.width as usize).max(1);
+    let row_heights: Vec<usize> = lines
+        .iter()
+        .map(|line| {
+            let line_width: usize = line
+                .spans
+                .iter()
+                .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
+                .sum();
+            if line_width == 0 {
+                1
+            } else {
+                line_width.div_ceil(width)
+            }
+        })
+        .collect();
+    let total_rows: usize = row_heights.iter().sum();
+    if total_rows <= visible_rows {
+        frame.render_widget(
+            Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
+
+    let pin_header = lines.len() >= 2 && row_heights[0] == 1 && visible_rows >= 4;
+    let budget = if pin_header {
+        visible_rows.saturating_sub(2)
+    } else {
+        visible_rows
+    };
+    let mut used = 0usize;
+    let mut start = lines.len();
+    while start > usize::from(pin_header) {
+        let next_h = row_heights[start - 1];
+        if used + next_h > budget && start < lines.len() {
+            break;
+        }
+        used += next_h;
+        start -= 1;
+        if used >= budget {
+            break;
+        }
+    }
+    let mut selected: Vec<Line<'static>> = Vec::with_capacity(lines.len() - start + 2);
+    if pin_header && start > 0 {
+        selected.push(lines[0].clone());
+        selected.push(Line::from(Span::styled(
+            "─".repeat(width.min(72)),
+            Style::default().add_modifier(Modifier::DIM),
+        )));
+    }
+    selected.extend_from_slice(&lines[start..]);
+    frame.render_widget(
+        Paragraph::new(Text::from(selected)).wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn apply_ansi_sgr(mut style: Style, params: &str) -> Style {

@@ -15,9 +15,12 @@ from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
-from forersi.workflow_runtimes.exploration_pool import query_explorations
-from forersi.workflow_runtimes.knowledge_base import record_knowledge_entry
+from forersi.workflow_runtimes.knowledge_base import (
+    record_knowledge_entry,
+    remove_knowledge_entry,
+)
 from forersi.workflow_runtimes.task import TaskRevision
+from forersi.workflow_runtimes.trajectory_digest import inspect_session_trajectories
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import Workgroup
 
@@ -45,8 +48,9 @@ class WatchdogAgent(BaseAgent):
         self.review_revision: TaskRevision | None = None
         tools = [
             register_agent_tool(submit_watchdog_report, watchdog=self),
-            register_agent_tool(query_explorations, exploration_pool=workflow.exploration_pool),
             register_agent_tool(record_knowledge_entry, knowledge_base=workflow.knowledge_base),
+            register_agent_tool(remove_knowledge_entry, knowledge_base=workflow.knowledge_base),
+            register_agent_tool(inspect_session_trajectories, caller=self),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts([
@@ -59,6 +63,7 @@ class WatchdogAgent(BaseAgent):
         revision: TaskRevision,
         *,
         wake_reasons: tuple[str, ...] = (),
+        shard_focus: str | None = None,
     ) -> bool:
         """Allocate `<session>/watchdog/<agent>-review-<n>.md`, prompt `watchdog/review.j2`, and await publication.
 
@@ -78,11 +83,23 @@ class WatchdogAgent(BaseAgent):
             active_seconds=self.workflow.task.elapsed_seconds,
             items=self.workflow.exploration_pool.list(),
         )
+        role_quotas_snapshot: dict[str, int | str] = {}
+        for role_name, allocs in revision.task_submission.agent_team.roles.items():
+            if any(alloc.quota == "unlimited" for alloc in allocs):
+                role_quotas_snapshot[role_name] = "unlimited"
+            else:
+                role_quotas_snapshot[role_name] = sum(int(alloc.quota) for alloc in allocs)
         prompt = self.workflow.render_role_prompt("watchdog/review.j2", {
             "revision": revision.revision_number,
             "task_file": revision.revision_file_path.resolve(),
             "wake_reasons": wake_reasons,
+            "shard_focus": shard_focus,
             "pool": self.workflow.exploration_pool,
+            "comparison_catalog": self.workflow.exploration_pool.comparison_catalog(),
+            "team_configuration": {
+                "role_quotas": role_quotas_snapshot,
+                "experiment_resource_units": dict(self.workflow.experiments.resource_units),
+            },
             "experiment_runtime": watchdog_snapshot(self.workflow.experiments),
             "budget_status": self.workflow.task.budget_status(),
             "usage_summary": {

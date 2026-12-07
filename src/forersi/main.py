@@ -37,12 +37,10 @@ async def main(args: Sequence[str] | None = None) -> None:
     name = config.session if config.session is not None else Config.DEFAULT_SESSION_NAME
 
     from forersi.logging import setup_logging
-    from forersi.sessions import (
+    from forersi.sessions.manager import (
         delete_session,
         list_sessions,
         resolve_session_storage,
-        resume_existing_workflow,
-        run_new_workflow,
         session_startup,
         stop_session,
     )
@@ -62,6 +60,7 @@ async def main(args: Sequence[str] | None = None) -> None:
             raise SystemExit(f"forersi: {error}") from None
         return
 
+    from forersi.sessions.host import resume_existing_workflow, run_new_workflow
     from forersi.ui.tui.tui_runner import TuiRunner, nested_forersi_blocked
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 

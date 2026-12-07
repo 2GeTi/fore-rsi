@@ -236,9 +236,9 @@ class PiAgentRuntime(AgentRuntime):
             "--extension",
             str(ipc_extension),
             "--forersi-context-window",
-            str(AgentConfig.CONTEXT_WINDOW_TOKENS),
+            str(self.agent_config.context_window_tokens),
             "--forersi-auto-compact-percent",
-            str(AgentConfig.AUTO_COMPACT_PERCENT),
+            str(self.agent_config.auto_compact_percent),
         ]
         if "socket_path" in endpoint:
             launch_arguments.extend(["--forersi-ipc-socket", endpoint["socket_path"]])

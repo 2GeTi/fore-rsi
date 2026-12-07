@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Shared resource-pool lease exclusivity, warm lineage affinity, and dispatch ordering."""
+"""Shared resource-pool lease exclusivity, warm lineage state, and pending queue snapshots."""
 
 from __future__ import annotations
 
@@ -19,29 +19,27 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 
 from ..agents.experimenter import ExperimenterAgent
-from .experiment_tracking import ExperimentEntry, UnitWarmState
+from .experiment_tracking import UnitWarmState
 
 if TYPE_CHECKING:
     from .experiment_subflow import ExperimentSubflow
 
 __all__ = [
-    "MAX_FAST_LANE_BYPASSES",
     "WARM_REUSE_WINDOW_SECONDS",
     "cleanup_blocked_units",
     "clear_member_deferrals",
     "describe_member_runs",
     "describe_member_warm_state",
     "describe_peer_runs",
+    "describe_warm_units",
     "detach_member_warm_ownership",
     "free_units",
     "free_units_excluding",
     "interrupted_item_units",
-    "item_dispatch_key",
     "member_leased_units",
     "member_warm_affinity",
     "ordered_waiting_ids",
     "queued_experiment_summaries",
-    "record_fast_lane_dispatch",
     "record_unit_warm_state",
     "resolve_queue_blocker",
     "resource_assignments",
@@ -52,162 +50,31 @@ __all__ = [
     "watchdog_snapshot",
 ]
 
-MAX_FAST_LANE_BYPASSES = 3
 WARM_REUSE_WINDOW_SECONDS = 900.0
 
 
 # ------------------------------------------------------------------
-# Deterministic dispatch ordering and warm lineage affinity
+# Queue arrival order (`#0` / resumed head) and warm lineage state
 # ------------------------------------------------------------------
 
 
 def ordered_waiting_ids(
     subflow: ExperimentSubflow,
     *,
-    active_warm_members: Sequence[ExperimenterAgent] = (),
-    free_pool: Collection[str] = (),
     now: float | None = None,
 ) -> tuple[str, ...]:
-    """Order unassigned queued IDs by `#0`/resumed head, dispatch tuple, and FIFO arrival."""
+    """Return unassigned queued IDs with mandatory `#0`/resumed items first and candidates in arrival order."""
     stamp = monotonic() if now is None else now
     head: list[str] = []
-    candidates: list[tuple[tuple[int, int, int, int, int, int], int, str]] = []
-    for queue_index, (item_id, entry) in enumerate(subflow.entries.items()):
-        if not entry.is_team_waiting:
+    candidates: list[str] = []
+    for item_id, entry in subflow.entries.items():
+        if not entry.is_team_waiting or entry.retry_not_before > stamp:
             continue
         if item_id == BASELINE_ID or entry.resume_pin is not None:
             head.append(item_id)
-            continue
-        item = subflow.exploration_pool.get(item_id)
-        key = item_dispatch_key(
-            subflow,
-            item,
-            entry=entry,
-            active_warm_members=active_warm_members,
-            free_pool=free_pool,
-            now=stamp,
-        )
-        candidates.append((key, queue_index, item_id))
-    candidates.sort()
-    return (*head, *(row[2] for row in candidates))
-
-
-def item_dispatch_key(
-    subflow: ExperimentSubflow,
-    item: ExplorationItem,
-    *,
-    entry: ExperimentEntry | None = None,
-    active_warm_members: Sequence[ExperimenterAgent] = (),
-    free_pool: Collection[str] = (),
-    now: float | None = None,
-) -> tuple[int, int, int, int, int, int]:
-    """Return deterministic dispatch tuple `(starved_gate, -hot_unit, -hot_owner, tier, mode, est)`.
-
-    Orders `#0`/resumed items first in `ordered_waiting_ids`, then:
-        1. `starved_gate`: promotes runnable items bypassed `>= MAX_FAST_LANE_BYPASSES` times
-        2. `-hot_unit` / `-hot_owner`: grabs ephemeral warm state (`advance_experiment` on the
-           same node `3`, or direct child `2`) while its physical unit is still free in `free_pool`
-        3. `tier`: compounds high-leverage work (`high` priority, multi-parent syntheses, and
-           fast stage screens `0`; targeted `"screen"` checks, stage promotions, and coalescing
-           multi-unit runs `1`; normal full evaluations `2`; `low` priority `3`)
-        4. `mode` / `est`: runs fast screens ahead of full benchmarks before FIFO tie-breaking
-    """
-    stamp = monotonic() if now is None else now
-    item_id = item.exploration_id or ""
-    resolved = entry if entry is not None else subflow.entries.get(item_id)
-    bypasses = resolved.bypasses if resolved is not None else 0
-    starved_gate = 0 if bypasses >= MAX_FAST_LANE_BYPASSES else 1
-
-    free_set = set(free_pool)
-    best_free_unit = max(
-        (unit_warm_level(subflow, item, u, free_set, stamp) for u in free_pool),
-        default=0,
-    )
-    hot_unit = best_free_unit if best_free_unit >= 2 else 0
-    idle_set = set(active_warm_members)
-    hot_owner = (
-        1
-        if hot_unit >= 2
-        and any(
-            (st := subflow.unit_warm_states.get(u)) is not None
-            and st.owner in idle_set
-            and unit_warm_level(subflow, item, u, free_set, stamp) == best_free_unit
-            for u in free_pool
-        )
-        else 0
-    )
-
-    priority = resolved.hint.priority if resolved is not None else "normal"
-    eval_mode = resolved.hint.evaluation_mode if resolved is not None else None
-    is_synthesis = len(item.parent_exploration_ids) > 1
-    is_stage_promo = any(s > 0 for s in item.prior_stage_durations)
-    is_coalescing = bool(resolved is not None and resolved.deferred_by) or (
-        max(1, item.required_units) > 1 and bypasses >= 1
-    )
-    is_screen = eval_mode == "screen"
-    if priority == "high" or is_synthesis or (is_stage_promo and is_screen):
-        tier = 0
-    elif is_screen or is_stage_promo or is_coalescing:
-        tier = 1
-    elif priority == "low":
-        tier = 3
-    else:
-        tier = 2
-
-    mode_rank = 0 if is_screen else (1 if eval_mode is None else 2)
-    est_rank = item.estimated_seconds if item.estimated_seconds is not None else 300
-    return (starved_gate, -hot_unit, -hot_owner, tier, mode_rank, est_rank)
-
-
-def record_fast_lane_dispatch(subflow: ExperimentSubflow, dispatched_id: str) -> None:
-    """Increment anti-starvation counters only on older runnable items bypassed by `dispatched_id`."""
-    dispatched_entry = subflow.entries.get(dispatched_id)
-    if dispatched_entry is None:
-        return
-    dispatched_entry.bypasses = 0
-    if dispatched_id == BASELINE_ID or dispatched_entry.resume_pin is not None:
-        return
-    total_units = max(1, len(subflow.resource_units))
-    healthy_pool_size = max(1, total_units - len(cleanup_blocked_units(subflow)))
-    free_pool = free_units(subflow)
-    now = monotonic()
-    active_members = [
-        m
-        for m in subflow.members
-        if m not in subflow.busy_members and m.state not in (AgentState.RETIRED, AgentState.FAILED)
-    ]
-    dispatched_key = item_dispatch_key(
-        subflow,
-        subflow.exploration_pool.get(dispatched_id),
-        entry=dispatched_entry,
-        active_warm_members=active_members,
-        free_pool=free_pool,
-        now=now,
-    )
-    for older_id, older_entry in subflow.entries.items():
-        if older_id == dispatched_id:
-            break
-        if (
-            not older_entry.is_team_waiting
-            or older_id == BASELINE_ID
-            or older_entry.resume_pin is not None
-        ):
-            continue
-        older_item = subflow.exploration_pool.get(older_id)
-        raw_need = max(1, older_item.required_units)
-        older_need = 1 if raw_need > total_units else raw_need
-        if older_need > healthy_pool_size:
-            continue
-        older_key = item_dispatch_key(
-            subflow,
-            older_item,
-            entry=older_entry,
-            active_warm_members=active_members,
-            free_pool=free_pool,
-            now=now,
-        )
-        if dispatched_key < older_key:
-            older_entry.bypasses += 1
+        else:
+            candidates.append(item_id)
+    return (*head, *candidates)
 
 
 def unit_warm_level(
@@ -284,6 +151,28 @@ def detach_member_warm_ownership(subflow: ExperimentSubflow, member: Experimente
     for warm in subflow.unit_warm_states.values():
         if warm.owner is member:
             warm.owner = None
+
+
+def describe_warm_units(subflow: ExperimentSubflow) -> list[dict[str, object]] | None:
+    """Return fresh warm lineage snapshots across all shared resource units, or `None`."""
+    now = monotonic()
+    free_set = set(free_units(subflow))
+    snapshots: list[dict[str, object]] = []
+    for unit, warm in subflow.unit_warm_states.items():
+        if unit not in subflow.resource_units:
+            continue
+        age = now - warm.updated_at
+        if unit in free_set and age > WARM_REUSE_WINDOW_SECONDS:
+            continue
+        snapshots.append({
+            "unit": unit,
+            "is_free": unit in free_set,
+            "last_owner": warm.owner.get_full_name() if warm.owner is not None else None,
+            "last_exploration_id": warm.last_item_id,
+            "age_seconds": int(max(0.0, age)),
+            "note": warm.note,
+        })
+    return snapshots or None
 
 
 def describe_member_warm_state(
@@ -499,6 +388,7 @@ def unblock_satisfied_deferrals(
         needed = 1 if raw_need > total_units else raw_need
         if free_count >= needed:
             entry.deferred_by.clear()
+            entry.retry_not_before = 0.0
 
 
 def clear_member_deferrals(subflow: ExperimentSubflow, member: ExperimenterAgent) -> None:
@@ -633,7 +523,11 @@ def describe_peer_runs(
             note = entry.running.note
         else:
             started = entry.started_at if entry.started_at is not None else now
-            note = "launching in parallel turn"
+            note = (
+                f"launching: {entry.launch_note}"
+                if entry.launch_note
+                else "launching in parallel turn"
+            )
         entries.append({
             "owner": entry.owner.get_full_name(),
             "exploration_id": item_id,
@@ -653,37 +547,58 @@ def queued_experiment_summaries(
     *,
     exclude_id: str | None = None,
 ) -> list[dict[str, object]]:
-    """Return concise metadata for unassigned queued items in dispatch priority order."""
+    """Return candidate menu metadata for unassigned queued items in arrival order."""
     entries: list[dict[str, object]] = []
-    active_members = [
-        m
-        for m in subflow.members
-        if m not in subflow.busy_members and m.state not in (AgentState.RETIRED, AgentState.FAILED)
-    ]
-    ordered = ordered_waiting_ids(
-        subflow,
-        active_warm_members=active_members or ([member] if member is not None else ()),
-        free_pool=free_units(subflow),
-    )
+    now = monotonic()
+    free_set = set(free_units(subflow))
+    ordered = ordered_waiting_ids(subflow, now=now)
     for item_id in ordered:
         if item_id == exclude_id:
             continue
         entry = subflow.entries[item_id]
         item = subflow.exploration_pool.get(item_id)
+        warm_matches = [
+            {
+                "unit": unit,
+                "warm_level": lvl,
+                "last_exploration_id": (
+                    st.last_item_id if (st := subflow.unit_warm_states.get(unit)) is not None else None
+                ),
+            }
+            for unit in free_set
+            if (lvl := unit_warm_level(subflow, item, unit, free_set, now)) >= 1
+        ]
+        warm_matches.sort(key=lambda w: (-int(w["warm_level"]), str(w["unit"])))  # type: ignore[arg-type]
         row: dict[str, object] = {
             "exploration_id": item_id,
             "name": item.name,
+            "description": item.description,
             "parents": list(item.parent_exploration_ids),
-            "priority": entry.hint.priority,
             "required_units": item.required_units,
             "prior_stages": len(item.prior_stage_durations),
+            "code_workspace_path": item.code_workspace_path,
+            "exploration_record_path": str(
+                subflow.exploration_pool.exploration_record_path(item_id, name=item.name)
+            ),
         }
+        if item.prior_stage_durations:
+            row["prior_stage_durations"] = list(item.prior_stage_durations)
+        if item.target_metrics:
+            row["target_metrics"] = [
+                t.model_dump(exclude_none=True) for t in item.target_metrics
+            ]
+        if entry.hint.priority == "high":
+            row["requested_direction"] = True
         if entry.hint.evaluation_mode is not None:
             row["evaluation_mode"] = entry.hint.evaluation_mode
         if item.estimated_seconds is not None:
             row["estimated_seconds"] = item.estimated_seconds
+        if warm_matches:
+            row["warm_free_units"] = warm_matches
         if item.experiment_spec:
-            row["spec_preview"] = " ".join(item.experiment_spec.split())[:140]
+            row["spec_preview"] = " ".join(item.experiment_spec.split())[:180]
+        if entry.deferred_by:
+            row["coalescing_capacity"] = True
         if member is not None:
             row["deferred_on_you"] = member in entry.deferred_by
         entries.append(row)

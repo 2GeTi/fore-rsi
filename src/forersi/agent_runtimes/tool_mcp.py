@@ -15,14 +15,16 @@ from functools import cache, partial, update_wrapper
 from inspect import signature
 from pathlib import Path
 from secrets import token_urlsafe
-
-import anyio
-from anyio.abc import TaskGroup, TaskStatus
-from mcp.server import MCPServer
-from starlette.routing import Mount, Router
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from typing import TYPE_CHECKING
 
 from forersi.utils.paths import write_private_text
+
+if TYPE_CHECKING:
+    import anyio
+    from anyio.abc import TaskGroup, TaskStatus
+    from mcp.server import MCPServer
+    from starlette.routing import Router
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 type AgentTool = Callable[..., Awaitable[dict[str, object]]]
 
@@ -54,6 +56,8 @@ class ToolMcpHost:
 
     def __init__(self) -> None:
         """Initialize an idle router; the loopback socket binds lazily on the first `publish()`."""
+        from starlette.routing import Router
+
         self.mcp_router = Router()
         self.task_group: TaskGroup | None = None
         self.server_origin: str | None = None
@@ -67,6 +71,8 @@ class ToolMcpHost:
         Entered by `WorkflowRunner.run()` around `workflow.run()`. Cancels all active routes and
         shuts down the loopback socket when the workflow exits.
         """
+        import anyio
+
         async with anyio.create_task_group() as task_group:
             self.task_group = task_group
             try:
@@ -101,6 +107,8 @@ class ToolMcpHost:
         Called by `AgentRuntime.close()` and `rollback_failed_start()`. Shielded from outer task
         cancellation so route removal and `.mcp-url` cleanup complete deterministically.
         """
+        import anyio
+
         with anyio.CancelScope(shield=True):
             async with self.host_lock:
                 endpoint = self.tool_endpoints.get(server)
@@ -134,8 +142,15 @@ class ToolMcpHost:
         signaling `task_status.started(url)`, and unlinks `address_file` on teardown only if it
         still points to this endpoint's URL.
         """
+        import anyio
+        from starlette.routing import Mount
+
         path = f"/{token_urlsafe(24)}"
-        endpoint = ToolServerEndpoint(f"{server_origin}{path}/mcp")
+        endpoint = ToolServerEndpoint(
+            url=f"{server_origin}{path}/mcp",
+            stop_event=anyio.Event(),
+            closed_event=anyio.Event(),
+        )
         route = Mount(
             path,
             app=observe_mcp_tools_list(
@@ -195,6 +210,8 @@ def create_tool_mcp(tools: Sequence[AgentTool]) -> MCPServer:
     Called by `AgentRuntime.__init__` to package one workflow member's peer-messaging and role
     tools before `ToolMcpHost.publish()` mounts the server.
     """
+    from mcp.server import MCPServer
+
     server = MCPServer("forersi")
     for tool in tools:
         server.add_tool(tool, structured_output=True)
@@ -206,9 +223,9 @@ class ToolServerEndpoint:
     """Capability URL, `tools/list` readiness flag, and shutdown events for one mounted `MCPServer`."""
 
     url: str
+    stop_event: anyio.Event
+    closed_event: anyio.Event
     tools_listed: asyncio.Event = field(default_factory=asyncio.Event)
-    stop_event: anyio.Event = field(default_factory=anyio.Event)
-    closed_event: anyio.Event = field(default_factory=anyio.Event)
 
 
 def observe_mcp_tools_list(app: ASGIApp, endpoint: ToolServerEndpoint) -> ASGIApp:
@@ -290,6 +307,7 @@ def is_tools_list_payload(raw_body: bytes) -> bool:
 @cache
 def local_mcp_server_class() -> type:
     """Import `uvicorn` on demand and return the `LocalMcpServer` subclass."""
+    import anyio
     import uvicorn
 
     class LocalMcpServer(uvicorn.Server):

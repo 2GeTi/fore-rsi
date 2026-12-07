@@ -1326,31 +1326,31 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         ));
         snap.panes.push(make_member(
             "pane_watchdog",
-            "watchdog",
+            "watchdogs",
             "1",
-            "watchdog",
+            "watchdog-1",
             "sleeping",
             false,
         ));
         snap.panes.push(make_member(
             "pane_experimenter_2",
-            "experiments",
-            "2",
+            "experimenters",
+            "5",
             "experimenter-2",
             "ready",
             false,
         ));
         snap.panes.push(make_member(
             "pane_experimenter_1",
-            "experiments",
-            "2",
+            "experimenters",
+            "5",
             "experimenter-1",
             "sleeping",
             false,
         ));
         snap.panes.push(make_member(
             "pane_exp",
-            "workgroup-1",
+            "explorers",
             "3",
             "explorer-1",
             "ready",
@@ -1508,9 +1508,9 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         assert!(zh_text.contains("◈ 工作进展"), "{zh_text}");
         assert!(zh_text.contains("全局"), "{zh_text}");
         assert!(zh_text.contains("coordinator  运行中"), "{zh_text}");
-        assert!(zh_text.contains("巡查"), "{zh_text}");
-        assert!(zh_text.contains("watchdog  休眠"), "{zh_text}");
-        assert!(zh_text.contains("实验组"), "{zh_text}");
+        assert!(zh_text.contains("巡检池"), "{zh_text}");
+        assert!(zh_text.contains("watchdog-1  休眠"), "{zh_text}");
+        assert!(zh_text.contains("实验池"), "{zh_text}");
         let exp1_pos = zh_text
             .find("experimenter-1  休眠")
             .expect("experimenter-1 row");
@@ -1518,7 +1518,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .find("experimenter-2  就绪")
             .expect("experimenter-2 row");
         assert!(exp1_pos < exp2_pos, "{zh_text}");
-        assert!(zh_text.contains("工作组-1"), "{zh_text}");
+        assert!(zh_text.contains("探索池"), "{zh_text}");
         assert!(zh_text.contains("explorer-1  就绪"), "{zh_text}");
         assert!(zh_text.contains("EN/中文"), "{zh_text}");
         assert!(zh_text.contains("后台运行"), "{zh_text}");

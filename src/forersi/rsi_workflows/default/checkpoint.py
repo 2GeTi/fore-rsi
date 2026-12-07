@@ -18,29 +18,34 @@ from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.watchdog_reports import WATCHDOG_DIR_NAME
 
 __all__ = [
+    "CHECKERS_WORKGROUP_NAME",
     "CHECKPOINT_FILENAME",
+    "EXPERIMENTERS_WORKGROUP_NAME",
+    "EXPLORERS_WORKGROUP_NAME",
+    "WATCHDOGS_WORKGROUP_NAME",
     "DefaultWorkflowCheckpoint",
     "EvaluationMode",
     "ExperimentQueueHint",
-    "ExperimenterGroupCheckpoint",
-    "ExplorationGroupCheckpoint",
+    "ExplorerSlotCheckpoint",
+    "ExplorerSlotStage",
     "InterruptedRunCheckpoint",
     "QueuePriority",
-    "WorkgroupStage",
     "checkpoint_file_path",
     "load_checkpoint",
     "save_checkpoint",
 ]
 
 CHECKPOINT_FILENAME = "checkpoint.json"
+EXPLORERS_WORKGROUP_NAME = "explorers"
+CHECKERS_WORKGROUP_NAME = "checkers"
+EXPERIMENTERS_WORKGROUP_NAME = "experimenters"
+WATCHDOGS_WORKGROUP_NAME = "watchdogs"
 
-type WorkgroupStage = Literal[
+type ExplorerSlotStage = Literal[
     "select_direction",
-    "review_direction",
     "implement",
-    "await_experiment",
     "conclude",
-    "review_continuation",
+    "review_publication",
 ]
 type QueuePriority = Literal["high", "normal", "low"]
 type EvaluationMode = Literal["screen", "full"]
@@ -55,59 +60,25 @@ class ExperimentQueueHint(BaseModel):
     evaluation_mode: EvaluationMode | None = None
 
 
-class DefaultWorkflowCheckpoint(BaseModel):
-    """Complete serializable orchestration checkpoint for `DefaultWorkflow`."""
+class ExplorerSlotCheckpoint(BaseModel):
+    """Saved identity, counters, and step position for one member of the `explorers` pool."""
 
     model_config = ConfigDict(extra="forbid")
 
-    workgroup_sequence: int = 0
-    agent_name_counters: dict[str, int] = Field(default_factory=dict)
-    coordinator_name: str | None = None
-    baseline_workgroup: str | None = None
-    baseline_settled: bool = False
-    baseline_attempts: int = 0
-    watchdog: tuple[str, str, int] | None = None
-    meta_members: dict[str, str] = Field(default_factory=dict)
-    checker_pool_agents: list[str] = Field(default_factory=list)
-    experimenter_groups: list[ExperimenterGroupCheckpoint] = Field(default_factory=list)
-    exploration_groups: list[ExplorationGroupCheckpoint] = Field(default_factory=list)
-    requested_directions: list[str] = Field(default_factory=list)
-    experiment_queue_hints: dict[str, ExperimentQueueHint] = Field(default_factory=dict)
-    interrupted_runs: dict[str, InterruptedRunCheckpoint] = Field(default_factory=dict)
-    retired_records: dict[str, list[str]] = Field(default_factory=dict)
-
-
-class ExplorationGroupCheckpoint(BaseModel):
-    """Saved identity, review counters, and step position for one Explorer workgroup."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    workgroup_name: str
-    explorer_name: str | None = None
+    explorer_name: str
     dormant: bool = False
     idle_search: bool = False
     finish_review_attempts: int = 0
     rounds_without_progress: int = 0
-    stage: WorkgroupStage = "select_direction"
+    stage: ExplorerSlotStage = "select_direction"
     item_id: str | None = None
     completed_stages: int | None = None
-    awaiting_implementation_review: bool = False
     suggested_direction: str | None = None
     required_parent_exploration_id: str | None = None
     direction_feedback: str | None = None
-    submitted_parent_entries: dict[str, str] = Field(default_factory=dict)
-    submitted_evaluation_mode: EvaluationMode | None = None
     continuation_conclusion: str | None = None
     continuation_publish: bool = False
-
-
-class ExperimenterGroupCheckpoint(BaseModel):
-    """Saved workgroup and member identity for one resident Experimenter."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    workgroup_name: str
-    experimenter_name: str
+    continuation_is_finish: bool = False
 
 
 class InterruptedRunCheckpoint(BaseModel):
@@ -127,19 +98,41 @@ class InterruptedRunCheckpoint(BaseModel):
     note: str = ""
 
 
+class DefaultWorkflowCheckpoint(BaseModel):
+    """Complete serializable orchestration checkpoint for `DefaultWorkflow`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent_name_counters: dict[str, int] = Field(default_factory=dict)
+    coordinator_name: str | None = None
+    baseline_settled: bool = False
+    baseline_attempts: int = 0
+    watchdog_pool_agents: dict[str, int] = Field(default_factory=dict)
+    checker_pool_agents: list[str] = Field(default_factory=list)
+    experimenter_pool_agents: list[str] = Field(default_factory=list)
+    explorer_pool_slots: list[ExplorerSlotCheckpoint] = Field(default_factory=list)
+    pending_conclusion_items: list[str] = Field(default_factory=list)
+    requested_directions: list[str] = Field(default_factory=list)
+    experiment_queue_hints: dict[str, ExperimentQueueHint] = Field(default_factory=dict)
+    interrupted_runs: dict[str, InterruptedRunCheckpoint] = Field(default_factory=dict)
+    retired_records: dict[str, list[str]] = Field(default_factory=dict)
+
+
 def load_checkpoint(session_directory: Path) -> DefaultWorkflowCheckpoint:
-    """Load `<session>/runtime/workflow/checkpoint.json` and reconcile sequence floors across harnesses.
+    """Load `<session>/runtime/workflow/checkpoint.json` and reconcile sequence floors across pools.
 
     Called by `DefaultWorkflow` when resuming or opening an existing session in standby mode.
 
     Recovery flow:
         read `checkpoint.json` (or initialize default)
             --> scan `<session>/runtime/harnesses/<backend>/member-*`
-            --> reconcile `workgroup_sequence`, `agent_name_counters`, `coordinator_name`, & `watchdog`
+            --> reconcile `agent_name_counters`, `coordinator_name`, & pool rosters
     """
     path = checkpoint_file_path(session_directory)
     if path.is_file():
         raw_parsed = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw_parsed, dict):
+            raw_parsed.pop("meta_members", None)
         checkpoint = DefaultWorkflowCheckpoint.model_validate(raw_parsed)
     else:
         checkpoint = DefaultWorkflowCheckpoint()
@@ -153,9 +146,8 @@ def load_checkpoint(session_directory: Path) -> DefaultWorkflowCheckpoint:
             if subdir.is_dir():
                 discovered_members |= scan_harness_members(subdir)
 
+    known_explorers = {slot.explorer_name for slot in checkpoint.explorer_pool_slots}
     for workgroup_name, agent_name in sorted(discovered_members):
-        if match := re.fullmatch(r"workgroup-(\d+)", workgroup_name):
-            checkpoint.workgroup_sequence = max(checkpoint.workgroup_sequence, int(match[1]))
         if agent_name == "coordinator":
             checkpoint.agent_name_counters["coordinator"] = max(
                 checkpoint.agent_name_counters.get("coordinator", 0), 1
@@ -166,45 +158,41 @@ def load_checkpoint(session_directory: Path) -> DefaultWorkflowCheckpoint:
                 checkpoint.agent_name_counters.get(role_prefix, 0), index
             )
         if (
-            workgroup_name == "global"
+            workgroup_name == WorkflowConfig.GLOBAL_WORKGROUP_NAME
             and (agent_name == "coordinator" or agent_name.startswith("coordinator-"))
             and checkpoint.coordinator_name is None
         ):
             checkpoint.coordinator_name = agent_name
-        if (
-            workgroup_name == "watchdog"
-            and agent_name.startswith("watchdog-")
-            and checkpoint.watchdog is None
-        ):
-            checkpoint.watchdog = (
-                workgroup_name,
-                agent_name,
+        elif workgroup_name == WATCHDOGS_WORKGROUP_NAME and agent_name.startswith("watchdog-"):
+            checkpoint.watchdog_pool_agents[agent_name] = max(
+                checkpoint.watchdog_pool_agents.get(agent_name, 0),
                 max_watchdog_review_number(session_directory, agent_name),
             )
-        if (
-            workgroup_name == "checkers"
+        elif (
+            workgroup_name == CHECKERS_WORKGROUP_NAME
             and agent_name.startswith("checker-")
             and agent_name not in checkpoint.checker_pool_agents
         ):
             checkpoint.checker_pool_agents.append(agent_name)
-        if workgroup_name == "meta":
-            if (
-                agent_name.startswith("metaarchitect-")
-                and "MetaArchitect" not in checkpoint.meta_members
-            ):
-                checkpoint.meta_members["MetaArchitect"] = agent_name
-            elif (
-                agent_name.startswith("metachecker-")
-                and "MetaChecker" not in checkpoint.meta_members
-            ):
-                checkpoint.meta_members["MetaChecker"] = agent_name
+        elif (
+            workgroup_name == EXPERIMENTERS_WORKGROUP_NAME
+            and agent_name.startswith("experimenter-")
+            and agent_name not in checkpoint.experimenter_pool_agents
+        ):
+            checkpoint.experimenter_pool_agents.append(agent_name)
+        elif (
+            workgroup_name == EXPLORERS_WORKGROUP_NAME
+            and agent_name.startswith("explorer-")
+            and agent_name not in known_explorers
+        ):
+            known_explorers.add(agent_name)
+            checkpoint.explorer_pool_slots.append(
+                ExplorerSlotCheckpoint(explorer_name=agent_name)
+            )
 
-    if checkpoint.watchdog is not None:
-        wg_name, wd_name, saved_num = checkpoint.watchdog
-        checkpoint.watchdog = (
-            wg_name,
-            wd_name,
-            max(saved_num, max_watchdog_review_number(session_directory, wd_name)),
+    for wd_name, saved_num in list(checkpoint.watchdog_pool_agents.items()):
+        checkpoint.watchdog_pool_agents[wd_name] = max(
+            saved_num, max_watchdog_review_number(session_directory, wd_name)
         )
     return checkpoint
 

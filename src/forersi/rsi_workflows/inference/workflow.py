@@ -64,7 +64,10 @@ class InferenceWorkflow(DefaultWorkflow):
 
     def extra_prompt_context(self) -> dict[str, object]:
         """Expose session `target_profile.md` and persistent inference compiler cache paths."""
+        cache_dir = getattr(self, "inference_cache_directory", None)
+        if cache_dir is None:
+            cache_dir = self.shared_cache.workflow_dir(self.workflow_name).resolve()
         return {
             **super().extra_prompt_context(),
-            "inference_cache_dir": self.inference_cache_directory,
+            "inference_cache_dir": cache_dir,
         }

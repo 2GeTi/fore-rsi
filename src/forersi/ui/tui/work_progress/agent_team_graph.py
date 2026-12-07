@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 
 from rich.text import Text
 from textual.geometry import Region, Size
-from textual.scroll_view import ScrollView
 from textual.strip import Strip
 from textual.timer import Timer
 
@@ -23,6 +22,7 @@ from .exploration_graph import (
     LINE_RIGHT,
     LINE_UP,
     BakedCometBox,
+    CanvasPanScrollView,
     CanvasSurfaceProxy,
     bake_comet_box,
     node_midpoint,
@@ -76,7 +76,7 @@ class AgentMemberSnapshot:
     model: str | None = None
     effort: str | None = None
     item_ids: tuple[str, ...] = ()
-    group_stage: str | None = None
+    slot_stage: str | None = None
     leased_units: tuple[str, ...] = ()
     monitoring_gpu: bool = False
     active_subagents: int = 0
@@ -96,6 +96,8 @@ class AgentTeamSnapshot:
     pending_explorer_slots: int = 0
     explorer_slots: tuple[int, int | str] | None = None
     queued_experiment_ids: tuple[str, ...] = ()
+    pending_conclusion_ids: tuple[str, ...] = ()
+    experiment_authors: tuple[tuple[str, str], ...] = ()
     watchdog_review_count: int = 0
 
 
@@ -112,14 +114,14 @@ class TeamPlacedCard:
     painted_tick: int | None = field(default=None, repr=False)
 
 
-class AgentTeamGraph(ScrollView):
-    """Virtualized 3-zone canvas rendering ForeRSI's Control, Exploration Workgroups, and Experiment Pool.
+class AgentTeamGraph(CanvasPanScrollView):
+    """Virtualized 3-zone canvas rendering ForeRSI's Control, Exploration Pool, and Experiment Pool.
 
     Zones fit side-by-side inside a standard 120-col pane without horizontal scrolling:
-        Zone 0 (`Control & oversight`, x=2, w=32)  : `coordinator`, `watchdog-1`, & shared `Review pool`
-        Zone 1 (`Exploration groups`, x=37, w=40)  : `workgroup-k` cards (`explorer-k`)
-        Bus    (`x=77..82`, w=6)                   : live `#ID` wires for actively running experiments
-        Zone 2 (`Experiment pool`, x=83, w=35)     : resident `experimenter-1..M` workers & GPU leases
+        Zone 0 (`Control & oversight`, x=2, w=32)  : `coordinator`, `watchdog-1..W`, & `Review pool`
+        Zone 1 (`Exploration pool`, x=37, w=40)    : `explorer-1..K` cards in `explorers`
+        Bus    (`x=77..83`, w=7)                   : live `#ID` wires for actively running experiments
+        Zone 2 (`Experiment pool`, x=84, w=34)     : `experimenter-1..M` workers & GPU leases
 
     Uses `ScrollView` line virtualization (`render_line`), cached per-row `Strip`s, pre-baked
     `BakedCometBox` frames, and viewport culling so animation ticks run in O(visible_rows).
@@ -185,10 +187,6 @@ class AgentTeamGraph(ScrollView):
             (m for m in snapshot.members if m.role == "Watchdog"),
             key=lambda m: member_number_key(m.agent),
         )
-        meta_members = sorted(
-            (m for m in snapshot.members if m.workgroup == "meta"),
-            key=lambda m: (0 if m.role == "MetaArchitect" else 1, member_number_key(m.agent)),
-        )
         pool_checkers = sorted(
             (m for m in snapshot.members if m.role == "Checker" and m.workgroup == "checkers"),
             key=lambda m: member_number_key(m.agent),
@@ -197,10 +195,11 @@ class AgentTeamGraph(ScrollView):
             (m for m in snapshot.members if m.role == "Experimenter"),
             key=lambda m: member_number_key(m.agent),
         )
-        workgroups: dict[str, AgentMemberSnapshot] = {
-            m.workgroup: m for m in snapshot.members if m.role == "Explorer"
-        }
-        ordered_wg_names = sorted(workgroups, key=member_number_key)
+        explorers = sorted(
+            (m for m in snapshot.members if m.role == "Explorer"),
+            key=lambda m: member_number_key(m.agent),
+        )
+        author_by_item = dict(snapshot.experiment_authors)
 
         shared_model = resolve_uniform_model_tag(snapshot.members)
         ctrl_title = Text(self.app.tr("Control & oversight"))
@@ -238,42 +237,6 @@ class AgentTeamGraph(ScrollView):
             self.place_card(card)
             ctrl_y += card.height + TEAM_ROW_GAP
 
-        if meta_members:
-            busy_meta_count = sum(
-                1
-                for m in meta_members
-                if live
-                and effective_member_state(m.state, live=live, completed=completed)
-                in ("running", "queued")
-            )
-            meta_manifest = getattr(self.app, "meta_manifest", None)
-            if meta_manifest is not None and meta_manifest.revision > 0:
-                meta_suffix = f"v{meta_manifest.revision}/{meta_manifest.max_revisions}" + (
-                    " ✓" if meta_manifest.converged else ""
-                )
-            else:
-                meta_suffix = f"{busy_meta_count}/{len(meta_members)}"
-            meta_hdr = Text(
-                f"{self.app.tr('Workflow evolution')} · {meta_suffix}",
-                style="bold dim",
-                no_wrap=True,
-            )
-            meta_hdr.truncate(CTRL_WIDTH, overflow="ellipsis", pad=True)
-            self.box_lines[CTRL_X, ctrl_y] = (CTRL_WIDTH, meta_hdr)
-            ctrl_y += 1
-            for meta_member in meta_members:
-                card = self.build_singleton_card(
-                    meta_member,
-                    x=CTRL_X,
-                    y=ctrl_y,
-                    width=CTRL_WIDTH,
-                    live=live,
-                    completed=completed,
-                    shared_model=shared_model,
-                )
-                self.place_card(card)
-                ctrl_y += card.height + TEAM_ROW_GAP
-
         if pool_checkers:
             busy_ck_count = sum(
                 1
@@ -303,13 +266,13 @@ class AgentTeamGraph(ScrollView):
                 self.place_card(ck_card)
                 ctrl_y += ck_card.height + TEAM_ROW_GAP
 
-        # Zone 1: Exploration workgroups (`explorer-1..K`).
+        # Zone 1: Exploration pool (`explorer-1..K`).
         wg_y = cards_top_y
-        wg_mid_by_item: dict[str, list[int]] = {}
-        for wg_name in ordered_wg_names:
-            wg_card, wg_item_id = self.build_workgroup_card(
-                wg_name,
-                workgroups[wg_name],
+        explorer_mid_by_agent: dict[str, int] = {}
+        explorer_mid_by_item: dict[str, list[int]] = {}
+        for explorer in explorers:
+            ex_card, ex_item_id = self.build_explorer_card(
+                explorer,
                 x=WG_X,
                 y=wg_y,
                 width=WG_WIDTH,
@@ -318,16 +281,18 @@ class AgentTeamGraph(ScrollView):
                 queued_ids=snapshot.queued_experiment_ids,
                 shared_model=shared_model,
             )
-            self.place_card(wg_card)
-            if wg_item_id is not None:
-                wg_mid_by_item.setdefault(wg_item_id, []).append(node_midpoint(wg_y, wg_card.height))
-            wg_y += wg_card.height + TEAM_ROW_GAP
+            self.place_card(ex_card)
+            mid_y = node_midpoint(wg_y, ex_card.height)
+            explorer_mid_by_agent[explorer.agent] = mid_y
+            if ex_item_id is not None:
+                explorer_mid_by_item.setdefault(ex_item_id, []).append(mid_y)
+            wg_y += ex_card.height + TEAM_ROW_GAP
 
         if live and snapshot.pending_explorer_slots > 0:
             self.paint_pending_slots_box(WG_X, wg_y, WG_WIDTH, snapshot.pending_explorer_slots)
             wg_y += PENDING_BOX_HEIGHT + TEAM_ROW_GAP
 
-        # Zone 2: Resident Experiment pool (`experimenter-1..M`) + live `#ID` experiment connectors.
+        # Zone 2: Experiment pool (`experimenter-1..M`) + live `#ID` experiment connectors.
         exp_y = cards_top_y
         live_links: list[tuple[int, int]] = []
         busy_exp_count = 0
@@ -347,11 +312,18 @@ class AgentTeamGraph(ScrollView):
             exp_mid = node_midpoint(exp_y, exp_card.height)
             if live and exp_member.item_ids:
                 for eid in exp_member.item_ids:
-                    for src_mid in wg_mid_by_item.get(eid, ()):
+                    src_mids = explorer_mid_by_item.get(eid)
+                    if (
+                        not src_mids
+                        and (author := author_by_item.get(eid))
+                        and (author_mid := explorer_mid_by_agent.get(author)) is not None
+                    ):
+                        src_mids = [author_mid]
+                    for src_mid in src_mids or ():
                         live_links.append((src_mid, exp_mid))
             exp_y += exp_card.height + TEAM_ROW_GAP
 
-        # Route clean per-experiment wires across the 6-col bus (`BUS_X0 .. EXP_X - 1`).
+        # Route clean per-experiment wires across the bus (`BUS_X0 .. EXP_X - 1`).
         usable_tracks = max(1, BUS_WIDTH - 3)
         for idx, (src_y, dst_y) in enumerate(live_links):
             pivot_x = BUS_X0 + 1 + (idx % usable_tracks)
@@ -365,12 +337,13 @@ class AgentTeamGraph(ScrollView):
                 pivot_x,
             )
 
-        has_wg_col = bool(ordered_wg_names or (live and snapshot.pending_explorer_slots > 0))
+        has_wg_col = bool(explorers or (live and snapshot.pending_explorer_slots > 0))
         has_exp_col = bool(experimenters)
         self.header_row = self.build_zone_header_row(
             shared_model=shared_model,
-            wg_count=len(ordered_wg_names),
+            explorer_count=len(explorers),
             explorer_slots=snapshot.explorer_slots,
+            ready_conclusion_ids=snapshot.pending_conclusion_ids if live else (),
             has_wg_col=has_wg_col,
             exp_busy=busy_exp_count,
             exp_total=len(experimenters),
@@ -395,8 +368,9 @@ class AgentTeamGraph(ScrollView):
         self,
         *,
         shared_model: str,
-        wg_count: int,
+        explorer_count: int,
         explorer_slots: tuple[int, int | str] | None,
+        ready_conclusion_ids: tuple[str, ...],
         has_wg_col: bool,
         exp_busy: int,
         exp_total: int,
@@ -418,10 +392,18 @@ class AgentTeamGraph(ScrollView):
             if explorer_slots is not None:
                 active_s, quota_s = explorer_slots
                 quota_txt = "∞" if quota_s == "unlimited" else str(quota_s)
-                wg_title = f"{self.app.tr('Exploration groups')} {active_s}/{quota_txt}"
+                wg_title = f"{self.app.tr('Exploration pool')} {active_s}/{quota_txt}"
             else:
-                wg_title = f"{self.app.tr('Exploration groups')} ({wg_count})"
+                wg_title = f"{self.app.tr('Exploration pool')} ({explorer_count})"
             wg_cell = Text(wg_title, style="bold dim", no_wrap=True)
+            if ready_conclusion_ids:
+                r_str = ", ".join(f"#{rid}" for rid in ready_conclusion_ids[:2])
+                if len(ready_conclusion_ids) > 2:
+                    r_str += "…"
+                wg_cell.append(
+                    f" · {self.app.tr('To conclude')} {r_str}",
+                    style=COLOR_SKY,
+                )
             wg_cell.truncate(WG_WIDTH, overflow="ellipsis", pad=True)
             row.append_text(wg_cell)
             if has_exp_col:
@@ -454,7 +436,7 @@ class AgentTeamGraph(ScrollView):
         shared_model: str,
         watchdog_reviews: int = 0,
     ) -> TeamPlacedCard:
-        """Build a four-row Coordinator, Watchdog, or Meta-evolution card with its model in the border."""
+        """Build a four-row Coordinator or Watchdog card with its model in the border."""
         eff_state = effective_member_state(member.state, live=live, completed=completed)
         working = live and eff_state in ("running", "queued")
         color = (
@@ -462,7 +444,7 @@ class AgentTeamGraph(ScrollView):
             if eff_state == "failed"
             else (
                 COLOR_LAVENDER
-                if member.role == "Coordinator" or (member.workgroup == "meta" and working)
+                if member.role == "Coordinator"
                 else (COLOR_SKY if working else "default")
             )
         )
@@ -482,14 +464,7 @@ class AgentTeamGraph(ScrollView):
             reviews_note = self.app.tr("{count} reviews").format(count=watchdog_reviews)
             status_text = f"{status_text} · {reviews_note}"
 
-        manifest = getattr(self.app, "meta_manifest", None) if member.workgroup == "meta" else None
-        meta_converged = bool(
-            manifest is not None
-            and not working
-            and eff_state != "failed"
-            and (manifest.converged or manifest.resolved_active_stage() == "converged")
-        )
-        base_glyph = "✕" if eff_state == "failed" else ("✓" if meta_converged else "○")
+        base_glyph = "✕" if eff_state == "failed" else "○"
         status_style = (
             "dim"
             if muted
@@ -582,9 +557,8 @@ class AgentTeamGraph(ScrollView):
             x=x, y=y, width=width, height=TEAM_CARD_HEIGHT, working=working, baked=baked
         )
 
-    def build_workgroup_card(
+    def build_explorer_card(
         self,
-        wg_name: str,
         explorer: AgentMemberSnapshot,
         *,
         x: int,
@@ -595,12 +569,12 @@ class AgentTeamGraph(ScrollView):
         queued_ids: tuple[str, ...],
         shared_model: str = "",
     ) -> tuple[TeamPlacedCard, str | None]:
-        """Build a `workgroup-k` card for `explorer`."""
+        """Build an `explorer-k` card inside the shared `explorers` pool."""
         ex_state = effective_member_state(explorer.state, live=live, completed=completed)
         working = live and ex_state in ("running", "queued")
 
         item_id = explorer.item_id
-        stage = explorer.group_stage
+        stage = explorer.slot_stage
         awaiting_exp = live and stage == "await_experiment" and item_id is not None
         is_queued = awaiting_exp and item_id in queued_ids
 
@@ -617,9 +591,13 @@ class AgentTeamGraph(ScrollView):
         else:
             color, muted = "default", True
 
-        wg_title = self.localize_group_badge(wg_name)
+        wg_title = self.localize_group_badge(explorer.workgroup)
         item_badge = f"#{item_id}" if item_id is not None else ""
-        badge_style = COLOR_SKY if awaiting_exp and not is_queued else (COLOR_AMBER if is_queued else f"bold {COLOR_BLUE}")
+        badge_style = (
+            COLOR_SKY
+            if awaiting_exp and not is_queued
+            else (COLOR_AMBER if is_queued else f"bold {COLOR_BLUE}")
+        )
 
         ex_label = self.describe_member_activity(explorer, ex_state, queued_ids=queued_ids)
         ex_model = format_member_model(explorer)
@@ -739,8 +717,8 @@ class AgentTeamGraph(ScrollView):
         )
 
     def paint_pending_slots_box(self, x: int, y: int, width: int, count: int) -> None:
-        """Render a compact 3-row dashed card for pending workgroup slots."""
-        title = self.app.tr("Pending groups (×{count})").format(count=count)
+        """Render a compact 3-row dashed card for pending explorer pool slots."""
+        title = self.app.tr("Pending explorers (×{count})").format(count=count)
         sub = self.app.tr("Starts once baseline #0 is registered")
         lbl = f"┄ {title} "
         fill = max(0, width - 2 - Text(lbl).cell_len)
@@ -769,21 +747,19 @@ class AgentTeamGraph(ScrollView):
             self.box_lines[card.x, card.y + offset] = (card.width, line)
 
     def localize_group_badge(self, workgroup: str) -> str:
-        """Return localized sidebar group name (`全局`, `巡查`, `实验组`, `工作组-N`)."""
+        """Return localized sidebar pool name (`全局`, `巡检池`, `探索池`, `审查池`, `实验池`)."""
         if self.app.language != "zh":
             return workgroup
         if workgroup == "global":
             return "全局"
-        if workgroup == "watchdog":
-            return "巡查"
-        if workgroup == "meta":
-            return "元演化"
+        if workgroup == "watchdogs":
+            return "巡检池"
+        if workgroup == "explorers":
+            return "探索池"
         if workgroup == "checkers":
-            return "审核池"
-        if workgroup == "experiments":
-            return "实验组"
-        if workgroup.startswith("workgroup-"):
-            return f"工作组-{workgroup.removeprefix('workgroup-')}"
+            return "审查池"
+        if workgroup == "experimenters":
+            return "实验池"
         return workgroup
 
     def describe_member_activity(
@@ -793,7 +769,7 @@ class AgentTeamGraph(ScrollView):
         *,
         queued_ids: tuple[str, ...] = (),
     ) -> str:
-        """Translate `(role, eff_state, step, group_stage, item_ids)` into a concise status label."""
+        """Translate `(role, eff_state, step, slot_stage, item_ids)` into a concise status label."""
         step = member.step or ""
         active_ids = member.item_ids
         item_tag = ", ".join(f"#{eid}" for eid in active_ids) if active_ids else ""
@@ -814,16 +790,10 @@ class AgentTeamGraph(ScrollView):
                 "prepare_baseline": self.app.tr("Preparing #0 baseline…"),
                 "check_reference_adoption": self.app.tr("Reviewing reference adoption…"),
                 "select_direction": self.app.tr("Selecting direction…"),
-                "check_direction": self.app.tr("Reviewing direction…"),
                 "exploration": (
                     self.app.tr("Implementing {item}…").format(item=item_tag)
                     if item_tag
                     else self.app.tr("Implementing…")
-                ),
-                "check_exploration": (
-                    self.app.tr("Reviewing {item} code & spec…").format(item=item_tag)
-                    if item_tag
-                    else self.app.tr("Reviewing code & spec…")
                 ),
                 "run_experiment": (
                     self.app.tr("Running {item}…").format(item=item_tag)
@@ -836,23 +806,12 @@ class AgentTeamGraph(ScrollView):
                     if item_tag
                     else self.app.tr("Analyzing results…")
                 ),
-                "check_progress": (
-                    self.app.tr("Auditing {item} conclusion…").format(item=item_tag)
+                "check_publication": (
+                    self.app.tr("Auditing {item} publication…").format(item=item_tag)
                     if item_tag
-                    else self.app.tr("Auditing conclusion…")
-                ),
-                "check_finish": (
-                    self.app.tr("Reviewing {item} finish…").format(item=item_tag)
-                    if item_tag
-                    else self.app.tr("Reviewing finish…")
+                    else self.app.tr("Auditing publication batch…")
                 ),
                 "review_workflow": self.app.tr("Cross-branch review…"),
-                "bootstrap_workflow": self.app.tr("Bootstrapping workflow…"),
-                "evolve_workflow_probe": self.app.tr("Evolving workflow…"),
-                "evolve_workflow_co_evolve": self.app.tr("Evolving workflow…"),
-                "check_evolution_bootstrap": self.app.tr("Auditing workflow…"),
-                "check_evolution_probe": self.app.tr("Auditing workflow…"),
-                "check_evolution_co_evolve": self.app.tr("Auditing workflow…"),
             }
             label = step_map.get(step, self.app.tr("Running…"))
             if member.active_subagents > 0:
@@ -867,17 +826,8 @@ class AgentTeamGraph(ScrollView):
                 return f"{label} · {sub_note}"
             return label
 
-        if member.workgroup == "meta" and eff_state != "failed":
-            manifest = getattr(self.app, "meta_manifest", None)
-            if manifest is not None and (
-                manifest.converged or manifest.resolved_active_stage() == "converged"
-            ):
-                return self.app.tr("Converged (v{revision})").format(
-                    revision=manifest.revision
-                )
-
         if eff_state != "paused":
-            if member.role == "Explorer" and member.group_stage == "await_experiment" and item_tag:
+            if member.role == "Explorer" and member.slot_stage == "await_experiment" and item_tag:
                 if member.item_id in queued_ids:
                     return self.app.tr("Queued {item} for experiment").format(item=item_tag)
                 return self.app.tr("Waiting on {item} experiment").format(item=item_tag)
@@ -885,20 +835,6 @@ class AgentTeamGraph(ScrollView):
                 if member.monitoring_gpu:
                     return self.app.tr("Running {item}…").format(item=item_tag)
                 return self.app.tr("Monitoring {item}").format(item=item_tag)
-            if member.workgroup == "meta" and eff_state in ("sleeping", "retired", "ready"):
-                manifest = getattr(self.app, "meta_manifest", None)
-                if manifest is not None:
-                    stage = manifest.resolved_active_stage()
-                    if stage == "probing":
-                        return self.app.tr("Standby · probing (v{revision}/{limit})").format(
-                            revision=manifest.revision,
-                            limit=manifest.max_revisions,
-                        )
-                    if stage == "observing":
-                        return self.app.tr("Standby · observing (v{revision}/{limit})").format(
-                            revision=manifest.revision,
-                            limit=manifest.max_revisions,
-                        )
 
         state_labels = {
             "ready": "Ready",
@@ -1078,43 +1014,42 @@ def build_agent_team_snapshot(
     watchdog_review_count: int = 0,
 ) -> AgentTeamSnapshot:
     """Merge live `agent_states.json`, `checkpoint.json`, and active pool experiment items."""
-    group_meta: dict[str, tuple[str | None, str | None]] = {}
+    slot_meta: dict[str, tuple[str | None, str | None]] = {}
     experimenter_items: dict[str, list[str]] = {}
     experimenter_units: dict[str, list[str]] = {}
+    pending_conclusion_ids: list[str] = []
     pending_slots = 0
     saved_members: dict[tuple[str, str], tuple[str, str]] = {}
 
     if isinstance(raw_checkpoint, Mapping):
         if coord_name := raw_checkpoint.get("coordinator_name"):
             saved_members["global", str(coord_name)] = ("Coordinator", "paused")
-        if isinstance(wd := raw_checkpoint.get("watchdog"), list) and len(wd) >= 2:
-            saved_members[str(wd[0]), str(wd[1])] = ("Watchdog", "paused")
-        if isinstance(meta_map := raw_checkpoint.get("meta_members"), Mapping):
-            for role_key, ag_name in meta_map.items():
-                if ag_name:
-                    saved_members["meta", str(ag_name)] = (str(role_key), "paused")
+        if isinstance(wd_pool := raw_checkpoint.get("watchdog_pool_agents"), Mapping):
+            for wd_name in wd_pool:
+                if wd_name:
+                    saved_members["watchdogs", str(wd_name)] = ("Watchdog", "paused")
         if isinstance(ck_pool := raw_checkpoint.get("checker_pool_agents"), list):
             for ck_name in ck_pool:
                 if ck_name:
                     saved_members["checkers", str(ck_name)] = ("Checker", "paused")
-        if isinstance(exp_groups := raw_checkpoint.get("experimenter_groups"), list):
-            for entry in exp_groups:
-                if isinstance(entry, Mapping):
-                    wg = str(entry.get("workgroup_name") or "experiments")
-                    ag = str(entry.get("experimenter_name") or "")
-                    if ag:
-                        saved_members[wg, ag] = ("Experimenter", "paused")
-        if isinstance(expl_groups := raw_checkpoint.get("exploration_groups"), list):
-            for entry in expl_groups:
+        if isinstance(exp_pool := raw_checkpoint.get("experimenter_pool_agents"), list):
+            for exp_name in exp_pool:
+                if exp_name:
+                    saved_members["experimenters", str(exp_name)] = ("Experimenter", "paused")
+        if isinstance(expl_slots := raw_checkpoint.get("explorer_pool_slots"), list):
+            for entry in expl_slots:
                 if not isinstance(entry, Mapping):
                     continue
-                wg = str(entry.get("workgroup_name") or "")
+                ex = str(entry.get("explorer_name") or "")
                 stage = str(entry.get("stage") or "") or None
                 item_id = str(entry["item_id"]) if entry.get("item_id") is not None else None
-                if wg:
-                    group_meta[wg] = (stage, item_id)
-                if ex := str(entry.get("explorer_name") or ""):
-                    saved_members[wg, ex] = ("Explorer", "paused")
+                if ex:
+                    slot_meta[ex] = (stage, item_id)
+                    saved_members["explorers", ex] = ("Explorer", "paused")
+        if isinstance(ready_list := raw_checkpoint.get("pending_conclusion_items"), list):
+            for raw_id in ready_list:
+                if raw_id is not None and str(raw_id) and str(raw_id) not in pending_conclusion_ids:
+                    pending_conclusion_ids.append(str(raw_id))
         if isinstance(runs := raw_checkpoint.get("interrupted_runs"), Mapping):
             for item_id_key, run_val in runs.items():
                 if not isinstance(run_val, Mapping):
@@ -1135,31 +1070,38 @@ def build_agent_team_snapshot(
                             unit_bucket.append(str(u))
 
     queued_ids: list[str] = []
-    checker_pending_items: dict[str, tuple[tuple[int, int | str], str]] = {}
+    experiment_authors: dict[str, str] = {}
     checker_active_items: dict[str, tuple[tuple[int, int | str], str]] = {}
     for item in items:
         eid = item.exploration_id
         if eid is None:
             continue
+        if item.explorer_name:
+            experiment_authors[eid] = item.explorer_name
         if item.status == "queued_for_experiment":
             queued_ids.append(eid)
+            if (
+                eid == "0"
+                and item.explorer_name
+                and slot_meta.get(item.explorer_name, (None, None))[1] is None
+            ):
+                slot_meta[item.explorer_name] = ("await_experiment", eid)
         elif item.status == "experimenting":
             if item.experimenter_name:
                 id_bucket = experimenter_items.setdefault(item.experimenter_name, [])
                 if eid not in id_bucket:
                     id_bucket.append(eid)
-            if item.workgroup_name and group_meta.get(item.workgroup_name, (None, None))[1] is None:
-                group_meta[item.workgroup_name] = ("await_experiment", eid)
-        elif item.checker_name and item.status in ("pending_confirmation", "approved", "exploring"):
+            if (
+                eid == "0"
+                and item.explorer_name
+                and slot_meta.get(item.explorer_name, (None, None))[1] is None
+            ):
+                slot_meta[item.explorer_name] = ("await_experiment", eid)
+        elif item.checker_name and item.status in ("exploring", "mature"):
             recency_key: tuple[int, int | str] = (1, int(eid)) if eid.isdecimal() else (0, eid)
-            target_map = (
-                checker_pending_items
-                if item.status == "pending_confirmation"
-                else checker_active_items
-            )
-            prior = target_map.get(item.checker_name)
+            prior = checker_active_items.get(item.checker_name)
             if prior is None or recency_key > prior[0]:
-                target_map[item.checker_name] = (recency_key, eid)
+                checker_active_items[item.checker_name] = (recency_key, eid)
 
     def resolve_exp_leases(agent_name: str) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
         ids = tuple(
@@ -1188,7 +1130,7 @@ def build_agent_team_snapshot(
         if not wg or not ag or not role:
             continue
         seen.add((wg, ag))
-        stage, wg_item_id = group_meta.get(wg, (None, None))
+        stage, slot_item_id = slot_meta.get(ag, (None, None)) if role == "Explorer" else (None, None)
         exp_item_ids, units, monitoring_gpu = resolve_exp_leases(ag)
         step_name = str(raw["step"]) if raw.get("step") else None
         raw_ids = raw.get("item_ids")
@@ -1204,14 +1146,13 @@ def build_agent_team_snapshot(
                 member_item_ids = ()
             elif live_item_ids:
                 member_item_ids = live_item_ids
-            elif step_name in ("check_exploration", "check_progress", "check_finish"):
-                ck_match = checker_active_items.get(ag) or checker_pending_items.get(ag)
-                member_item_ids = (ck_match[1],) if ck_match is not None else ()
             else:
-                ck_match = checker_pending_items.get(ag) or checker_active_items.get(ag)
+                ck_match = checker_active_items.get(ag)
                 member_item_ids = (ck_match[1],) if ck_match is not None else ()
+        elif role == "Explorer":
+            member_item_ids = live_item_ids or ((slot_item_id,) if slot_item_id is not None else ())
         else:
-            member_item_ids = (wg_item_id,) if wg_item_id is not None else live_item_ids
+            member_item_ids = live_item_ids
         members.append(
             AgentMemberSnapshot(
                 workgroup=wg,
@@ -1222,7 +1163,7 @@ def build_agent_team_snapshot(
                 model=str(raw["model"]) if raw.get("model") else None,
                 effort=str(raw["effort"]) if raw.get("effort") else None,
                 item_ids=member_item_ids,
-                group_stage=stage,
+                slot_stage=stage,
                 leased_units=units if role == "Experimenter" else (),
                 monitoring_gpu=monitoring_gpu if role == "Experimenter" else False,
                 active_subagents=(
@@ -1243,12 +1184,14 @@ def build_agent_team_snapshot(
         for (wg, ag), (role, fallback_state) in saved_members.items():
             if (wg, ag) in seen:
                 continue
-            stage, wg_item_id = group_meta.get(wg, (None, None))
+            stage, slot_item_id = (
+                slot_meta.get(ag, (None, None)) if role == "Explorer" else (None, None)
+            )
             exp_item_ids, units, monitoring_gpu = resolve_exp_leases(ag)
             saved_item_ids = (
                 exp_item_ids
                 if role == "Experimenter"
-                else ((wg_item_id,) if wg_item_id is not None else ())
+                else ((slot_item_id,) if slot_item_id is not None else ())
             )
             members.append(
                 AgentMemberSnapshot(
@@ -1257,25 +1200,27 @@ def build_agent_team_snapshot(
                     role=role,
                     state=live_default or fallback_state,
                     item_ids=saved_item_ids,
-                    group_stage=stage,
+                    slot_stage=stage,
                     leased_units=units if role == "Experimenter" else (),
                     monitoring_gpu=monitoring_gpu if role == "Experimenter" else False,
                 )
             )
 
     if explorer_slots is not None and isinstance(explorer_slots[1], int):
-        active_wgs = {
-            m.workgroup
+        active_explorers = {
+            m.agent
             for m in members
             if m.role == "Explorer" and m.state != "retired"
         }
-        pending_slots = max(0, explorer_slots[1] - len(active_wgs))
+        pending_slots = max(0, explorer_slots[1] - len(active_explorers))
 
     return AgentTeamSnapshot(
         members=tuple(members),
         pending_explorer_slots=pending_slots,
         explorer_slots=explorer_slots,
         queued_experiment_ids=tuple(queued_ids),
+        pending_conclusion_ids=tuple(pending_conclusion_ids),
+        experiment_authors=tuple(experiment_authors.items()),
         watchdog_review_count=watchdog_review_count,
     )
 
@@ -1338,7 +1283,7 @@ def format_left_right_box_line(*, left: Text, right: Text, width: int) -> Text:
 
 
 def member_number_key(name: str) -> tuple[int, str]:
-    """Sort `workgroup-2` / `explorer-2` numerically by trailing `-<N>` suffix."""
+    """Sort `explorer-2` / `experimenter-2` numerically by trailing `-<N>` suffix."""
     head, sep, tail = name.rpartition("-")
     if sep and tail.isdecimal():
         return (int(tail), head)

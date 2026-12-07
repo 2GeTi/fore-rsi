@@ -22,6 +22,7 @@ from starlette.responses import JSONResponse, Response
 
 from forersi.agent_runtimes.authentication import (
     CANCELLED_SIGN_IN,
+    cached_account_auth_probe,
     prompt_login_choice,
     prompt_secret,
     run_auth_probe,
@@ -353,7 +354,9 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def launch_environment(self) -> dict[str, str]:
         """Return pane environment variables configuring compaction, status reporting, and hooks."""
-        compact_tokens = AgentConfig.CONTEXT_WINDOW_TOKENS * AgentConfig.AUTO_COMPACT_PERCENT // 100
+        compact_tokens = (
+            self.agent_config.context_window_tokens * self.agent_config.auto_compact_percent // 100
+        )
         environment = {
             "HERDR_AGENT": self.harness_name,
             "AGY_CLI_AUTO_COMPACT_OVERRIDE": os.environ.get(
@@ -1712,13 +1715,23 @@ class AntigravityAgentRuntime(AgentRuntime):
     @classmethod
     async def has_account_login(cls, executable: Path) -> bool:
         """Return whether `agy models` succeeds with at least one tabular model row."""
-        returncode, stdout, stderr = await run_auth_probe([str(executable), "models"])
-        return (
-            returncode == 0
-            and "Error:" not in stdout
-            and "Error:" not in stderr
-            and any("\t" in line for line in stdout.splitlines())
+        agy_dir = Path.home() / ".gemini" / "antigravity-cli"
+        watched = (
+            agy_dir / "settings.json",
+            agy_dir / "antigravity_state.pbtxt",
+            agy_dir / "jetski_state.pbtxt",
         )
+
+        async def probe() -> bool:
+            returncode, stdout, stderr = await run_auth_probe([str(executable), "models"])
+            return (
+                returncode == 0
+                and "Error:" not in stdout
+                and "Error:" not in stderr
+                and any("\t" in line for line in stdout.splitlines())
+            )
+
+        return await cached_account_auth_probe("agy", executable, watched, probe)
 
     @staticmethod
     def configured_model_provider() -> str | None:
@@ -1802,7 +1815,7 @@ def sanitize_composer_prompt(message: str) -> str:
 
 
 def format_native_transcript(conversation_id: str, *, server_name: str = "") -> str:
-    """Reconstruct chronological user prompts, tool bullets, and responses for `conversation_id`."""
+    """Reconstruct chronological user prompts, thoughts, detailed tool steps, and responses."""
     native_root = Path.home() / ".gemini"
     for store in ("antigravity-cli", "antigravity"):
         transcript_path = (
@@ -1814,7 +1827,8 @@ def format_native_transcript(conversation_id: str, *, server_name: str = "") -> 
             raw_lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             continue
-        parts: list[str] = []
+        blocks: list[str] = []
+        tool_group: list[str] = []
         for raw_line in raw_lines:
             stripped_line = raw_line.strip()
             if not stripped_line:
@@ -1829,31 +1843,177 @@ def format_native_transcript(conversation_id: str, *, server_name: str = "") -> 
             if entry_type == "USER_INPUT":
                 raw_content = entry.get("content")
                 if isinstance(raw_content, str) and (prompt := extract_user_request(raw_content)):
-                    parts.append(f"\n> {prompt}\n")
+                    if tool_group:
+                        blocks.append("\n".join(tool_group))
+                        tool_group.clear()
+                    prompt_lines = [ln.strip() for ln in prompt.splitlines() if ln.strip()]
+                    if prompt_lines:
+                        head = prompt_lines[0][:140]
+                        extra = (
+                            f" \x1b[2m(+{len(prompt_lines) - 1} lines)\x1b[0m"
+                            if len(prompt_lines) > 1
+                            else ""
+                        )
+                        blocks.append(f"\x1b[1;36m❯ {head}\x1b[0m{extra}")
             elif entry_type == "PLANNER_RESPONSE":
+                raw_thinking = entry.get("thinking")
+                raw_content = entry.get("content")
+                has_content = isinstance(raw_content, str) and bool(raw_content.strip())
+                if (
+                    isinstance(raw_thinking, str)
+                    and not has_content
+                    and (thought := extract_thinking_headline(raw_thinking))
+                ):
+                    tool_group.append(f"  \x1b[2;3m· {thought}\x1b[0m")
                 tool_calls = entry.get("tool_calls")
                 if isinstance(tool_calls, list):
                     for call in tool_calls:
-                        if not isinstance(call, dict):
-                            continue
-                        summary = ""
-                        args = call.get("args")
-                        if isinstance(args, dict):
-                            raw_summary = args.get("toolSummary")
-                            if isinstance(raw_summary, str):
-                                summary = decode_transcript_arg(raw_summary)
-                        if not summary:
-                            raw_name = call.get("name")
-                            if isinstance(raw_name, str) and raw_name.strip():
-                                summary = format_tool_label(raw_name, mcp_server_name=server_name)
-                        if summary:
-                            parts.append(f"\n  • {summary}\n")
-                raw_content = entry.get("content")
-                if isinstance(raw_content, str) and (content := raw_content.strip()):
-                    parts.append(f"\n{content}\n")
-        if parts:
-            return "".join(parts)
+                        if isinstance(call, dict) and (
+                            bullet := format_transcript_tool_call(call, server_name=server_name)
+                        ):
+                            tool_group.append(bullet)
+                if has_content:
+                    if tool_group:
+                        blocks.append("\n".join(tool_group))
+                        tool_group.clear()
+                    assert isinstance(raw_content, str)
+                    blocks.append(raw_content.strip())
+        if tool_group:
+            blocks.append("\n".join(tool_group))
+            tool_group.clear()
+        if blocks:
+            return "\n\n".join(blocks)
     return ""
+
+
+def extract_thinking_headline(raw_thinking: str) -> str:
+    """Return a concise single-line progress thought from an `agy` `thinking` block."""
+    candidates = [
+        line.strip(" -*#\t>")
+        for line in raw_thinking.splitlines()
+        if line.strip(" -*#\t>")
+    ]
+    if not candidates:
+        return ""
+    chosen = candidates[-1]
+    return chosen if len(chosen) <= 120 else chosen[:119].rstrip() + "…"
+
+
+def format_transcript_tool_call(call: dict[str, object], *, server_name: str = "") -> str:
+    """Render one `transcript.jsonl` tool call as a single-line ANSI bullet with target context."""
+    raw_name = str(call.get("name") or "").strip()
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    assert isinstance(args, dict)
+
+    if raw_name == "update_focus":
+        focus = decode_transcript_arg(str(args.get("focus") or ""))
+        if focus:
+            return f"  \x1b[36m◆ {focus}\x1b[0m"
+    if raw_name == "update_steps":
+        return ""
+    if raw_name == "call_mcp_tool":
+        mcp_tool = decode_transcript_arg(str(args.get("ToolName") or ""))
+        label = mcp_tool or format_tool_label(raw_name, mcp_server_name=server_name)
+        detail = summarize_mcp_arguments(args.get("Arguments"))
+        suffix = f" \x1b[2m{detail}\x1b[0m" if detail else ""
+        return f"  \x1b[35m• {label}\x1b[0m{suffix}"
+    if raw_name in ("read_file", "edit_file", "write_file", "view_file_outline"):
+        target = compact_transcript_path(decode_transcript_arg(str(args.get("Path") or "")))
+        start = args.get("StartLine")
+        end = args.get("EndLine")
+        span = ""
+        if start is not None and end is not None:
+            span = f":{decode_transcript_arg(str(start))}-{decode_transcript_arg(str(end))}"
+        elif start is not None:
+            span = f":{decode_transcript_arg(str(start))}"
+        verb_color = "33" if raw_name in ("edit_file", "write_file") else "32"
+        detail = f" \x1b[2m{target}{span}\x1b[0m" if target else ""
+        return f"  \x1b[{verb_color}m• {raw_name}\x1b[0m{detail}"
+    if raw_name == "run_command":
+        summary = decode_transcript_arg(str(args.get("toolSummary") or ""))
+        cmd = " ".join(decode_transcript_arg(str(args.get("CommandLine") or "")).split())
+        if len(cmd) > 76:
+            cmd = cmd[:75].rstrip() + "…"
+        title = summary or "run_command"
+        cmd_hint = f" \x1b[2m$ {cmd}\x1b[0m" if cmd else ""
+        return f"  \x1b[34m• {title}\x1b[0m{cmd_hint}"
+    if raw_name in ("grep_search", "find_by_name", "list_dir"):
+        query = (
+            decode_transcript_arg(str(args.get("Query") or ""))
+            or decode_transcript_arg(str(args.get("Pattern") or ""))
+        )
+        scope = compact_transcript_path(
+            decode_transcript_arg(
+                str(
+                    args.get("SearchPath")
+                    or args.get("SearchDirectory")
+                    or args.get("DirectoryPath")
+                    or ""
+                )
+            )
+        )
+        parts = [part for part in (f"{query!r}" if query else "", scope) if part]
+        detail = f" \x1b[2m{' in '.join(parts)}\x1b[0m" if parts else ""
+        return f"  \x1b[32m• {raw_name}\x1b[0m{detail}"
+    if raw_name == "invoke_subagent":
+        role = decode_transcript_arg(str(args.get("Role") or args.get("TypeName") or "subagent"))
+        brief = " ".join(decode_transcript_arg(str(args.get("Prompt") or "")).split())[:72]
+        suffix = f" \x1b[2m{brief}…\x1b[0m" if brief else ""
+        return f"  \x1b[35m• subagent [{role}]\x1b[0m{suffix}"
+
+    raw_summary = args.get("toolSummary")
+    summary = decode_transcript_arg(raw_summary) if isinstance(raw_summary, str) else ""
+    if not summary and raw_name:
+        summary = format_tool_label(raw_name, mcp_server_name=server_name)
+    return f"  • {summary}" if summary else ""
+
+
+def compact_transcript_path(raw_path: str) -> str:
+    """Shorten absolute workspace paths to readable relative or last-3-segment labels."""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return ""
+    try:
+        path = Path(cleaned)
+        cwd = Path.cwd()
+        if path.is_absolute() and path.is_relative_to(cwd):
+            rel = path.relative_to(cwd).as_posix()
+            return rel if len(rel) <= 72 else "…/" + "/".join(path.parts[-3:])
+        if len(path.parts) > 3:
+            return "…/" + "/".join(path.parts[-3:])
+    except OSError:
+        pass
+    return cleaned if len(cleaned) <= 72 else "…" + cleaned[-71:]
+
+
+def summarize_mcp_arguments(raw_args: object) -> str:
+    """Extract compact high-signal fields (`exploration_id`, `state`, `title`, `publish`) from MCP args."""
+    parsed: object = raw_args
+    if isinstance(raw_args, str):
+        unwrapped = decode_transcript_arg(raw_args)
+        if unwrapped.startswith("{"):
+            with suppress(json.JSONDecodeError):
+                parsed = json.loads(unwrapped)
+    if not isinstance(parsed, dict):
+        return ""
+    highlights: list[str] = []
+    for key in (
+        "exploration_id",
+        "parent_exploration_ids",
+        "title",
+        "state",
+        "status",
+        "decision",
+        "publish",
+        "mode",
+    ):
+        if key in parsed and parsed[key] not in (None, "", [], {}):
+            val = str(parsed[key])
+            if len(val) > 36:
+                val = val[:35] + "…"
+            short_key = "id" if key == "exploration_id" else ("parents" if key == "parent_exploration_ids" else key)
+            highlights.append(f"{short_key}={val}")
+    return ", ".join(highlights[:4])
 
 
 def decode_transcript_arg(value: str) -> str:

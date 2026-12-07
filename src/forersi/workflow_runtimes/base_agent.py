@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, ClassVar, Literal, TypedDict
 
 import httpx2
 from loguru import logger
-from mcp.server.mcpserver.exceptions import ToolError
 from websockets.exceptions import WebSocketException
 
 from forersi.agent_runtimes import (
@@ -345,6 +344,8 @@ class BaseAgent:
             while True:
                 limit = self.agent_runtime.agent_config.max_subagents
                 if limit is not None and limit <= 0:
+                    from mcp.server.mcpserver.exceptions import ToolError
+
                     raise ToolError(
                         f"Subagents are disabled for {self.get_full_name()} (max_subagents=0)."
                     )
@@ -746,6 +747,8 @@ class BaseAgent:
 
     def require_tool_submission(self, tool_name: str, *, allow_multiple: bool = False) -> None:
         """Guard a role MCP tool so it succeeds only during the step that requested it."""
+        from mcp.server.mcpserver.exceptions import ToolError
+
         calls = self.active_step_calls
         if calls is None or tool_name not in calls.expected.tools:
             raise ToolError(f"The current step is not requesting {tool_name}.")
@@ -929,6 +932,7 @@ class BaseAgent:
 
     def observe_tool_submission(self, tool: AgentTool) -> AgentTool:
         """Wrap `tool` to record accepted submissions and `ToolError` rejections per step attempt."""
+        from mcp.server.mcpserver.exceptions import ToolError
 
         @wraps(tool)
         async def observed(*args: object, **kwargs: object) -> dict[str, object]:

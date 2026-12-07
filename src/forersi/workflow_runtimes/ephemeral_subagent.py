@@ -16,8 +16,6 @@ from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from mcp.server.mcpserver.exceptions import ToolError
-
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
@@ -60,6 +58,8 @@ async def delegate_subagent(
     outside native tier aliases. Counts toward `max_subagents`, kills hung runs after
     `timeout_seconds`, and attributes token/cost usage.
     """
+    from mcp.server.mcpserver.exceptions import ToolError
+
     if timeout_seconds < 1:
         raise ToolError("timeout_seconds must be at least 1 second.")
     try:

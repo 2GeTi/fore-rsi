@@ -157,8 +157,7 @@ class PaneActivationManager:
 
     async def settle_idle_member(self, runtime: AgentRuntime) -> None:
         """Release or hand off turn permits and hibernate unviewed idle runtimes."""
-        if os.name == "nt":
-            await self.refresh_snapshot_views()
+        await self.refresh_snapshot_views()
         if self.is_pane_viewed(runtime.pane_id):
             self.release_turn_permit(runtime)
             if runtime.headless_active:

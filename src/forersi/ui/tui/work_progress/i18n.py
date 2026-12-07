@@ -1,12 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Display status badges, colors, and English/Chinese UI translations for `Work progress`."""
+"""Display status badges, colors, model labels, and English/Chinese UI translations."""
 
-from typing import Literal
+import json
+import re
+from contextlib import suppress
+from pathlib import Path
+from typing import Any, Literal
 
 from forersi.config import UiLanguage
-from forersi.workflow_runtimes.exploration_pool import ExplorationItemStatus
+from forersi.workflow_runtimes.exploration_pool import (
+    ExplorationItem,
+    ExplorationItemStatus,
+    ExplorationPool,
+)
 
 type DisplayStatus = ExplorationItemStatus | Literal["blocked"]
 
@@ -61,6 +69,191 @@ def compact_metric_unit(unit: str) -> str:
     )
 
 
+MODEL_EFFORT_PAREN_RE = re.compile(r"\s*\((?:low|medium|high|xhigh|max)\)\s*$", flags=re.IGNORECASE)
+MODEL_EFFORT_SUFFIX_RE = re.compile(
+    r"^(gemini-[0-9a-z.-]+?)-(?:low|medium|high|xhigh|max)$",
+    flags=re.IGNORECASE,
+)
+
+
+def clean_model_label(raw_model: str | None) -> str:
+    """Normalize display or transcript model strings into clean canonical model IDs."""
+    if not raw_model:
+        return ""
+    cleaned = MODEL_EFFORT_PAREN_RE.sub("", raw_model.strip()).strip()
+    lower = cleaned.lower()
+    if lower in ("gemini 4 neon", "gemini-4-neon"):
+        return "gemini-4-neon"
+    if lower in ("gemini 4 hydrogen", "gemini-4-hydrogen"):
+        return "gemini-4-hydrogen"
+    if match := MODEL_EFFORT_SUFFIX_RE.match(cleaned):
+        return match.group(1).lower()
+    return cleaned
+
+
+def compact_model_badge(raw_model: str | None, *, max_cells: int = 14) -> str:
+    """Shorten a model ID (`gemini-4-neon` -> `neon`, `claude-opus-4-6` -> `opus-4.6`) for cards."""
+    cleaned = clean_model_label(raw_model)
+    if not cleaned:
+        return ""
+    lower = cleaned.lower()
+    aliases = {
+        "gemini-4-neon": "neon",
+        "gemini-4-hydrogen": "hydrogen",
+        "claude-opus-4-6": "opus-4.6",
+        "claude-4.6-opus": "opus-4.6",
+        "claude-sonnet-4-6": "sonnet-4.6",
+        "claude-4.6-sonnet": "sonnet-4.6",
+        "claude-haiku-4-5": "haiku-4.5",
+        "gemini-3.1-pro-preview": "gemini-3.1-pro",
+        "gemini-3-flash-preview": "gemini-3-flash",
+    }
+    short = aliases.get(lower, cleaned)
+    if len(short) > max_cells:
+        return short[: max(1, max_cells - 1)] + "…"
+    return short
+
+
+def resolve_node_role_model(
+    app: Any,
+    item: ExplorationItem | None,
+    role: Literal["explorer", "checker", "experimenter"],
+) -> str:
+    """Resolve the model used by `item`'s `explorer`, `checker`, or `experimenter`."""
+    if item is None:
+        return ""
+    direct = {
+        "explorer": item.explorer_model,
+        "checker": item.checker_model,
+        "experimenter": item.experimenter_model,
+    }[role]
+    if direct:
+        return clean_model_label(direct)
+
+    if role == "explorer" and item.reused_from:
+        return resolve_cached_reference_model(app, item.reused_from)
+
+    agent_name = {
+        "explorer": item.explorer_name,
+        "checker": item.checker_name,
+        "experimenter": item.experimenter_name,
+    }[role]
+    if not agent_name:
+        return ""
+    expected_wg = {
+        "explorer": item.workgroup_name or "explorers",
+        "checker": "checkers",
+        "experimenter": "experimenters",
+    }[role]
+
+    team_snapshot = getattr(app, "team_snapshot", None)
+    if team_snapshot is not None:
+        for member in team_snapshot.members:
+            if (
+                member.agent == agent_name
+                and (not expected_wg or member.workgroup == expected_wg)
+                and member.model
+            ):
+                return clean_model_label(member.model)
+
+    usage_summary = getattr(app, "usage_summary", None)
+    if usage_summary is not None:
+        for member in usage_summary.members:
+            if member.agent == agent_name and (
+                not expected_wg or member.workgroup == expected_wg
+            ):
+                if member.by_model:
+                    best = max(member.by_model.items(), key=lambda kv: kv[1].total_tokens)[0]
+                    return clean_model_label(best)
+                if member.models:
+                    return clean_model_label(member.models[0])
+    return ""
+
+
+def resolve_cached_reference_model(app: Any, reused_from: str) -> str:
+    """Look up a reused node's original creator model from sibling `<output_dir>/<ref_session>` once."""
+    cache: dict[str, str] | None = getattr(app, "reference_model_cache", None)
+    if cache is None:
+        cache = {}
+        with suppress(AttributeError):
+            app.reference_model_cache = cache
+    if reused_from in cache:
+        return cache[reused_from]
+
+    result = ""
+    session_dir: Path | None = getattr(app, "session_directory", None)
+    if session_dir is not None:
+        output_root = session_dir.parent
+        current_ref = reused_from
+        visited: set[str] = set()
+        for _ in range(4):
+            if current_ref in visited:
+                break
+            visited.add(current_ref)
+            ref_session, sep, ref_id = current_ref.rpartition(" #")
+            if not sep or not ref_session.strip() or not ref_id.strip():
+                break
+            ref_dir = output_root / ref_session.strip()
+            if not ref_dir.is_dir():
+                break
+            src_item: ExplorationItem | None = None
+            with suppress(OSError, ValueError, FileNotFoundError):
+                src_item = ExplorationPool(ref_dir, read_only=True).get(ref_id.strip())
+            if src_item is None:
+                break
+            if src_item.explorer_model:
+                result = clean_model_label(src_item.explorer_model)
+                break
+            if src_item.reused_from:
+                current_ref = src_item.reused_from
+                continue
+            if src_item.explorer_name:
+                result = read_saved_agent_model(
+                    ref_dir, src_item.workgroup_name, src_item.explorer_name
+                )
+            break
+    cache[reused_from] = result
+    return result
+
+
+def read_saved_agent_model(
+    session_dir: Path,
+    workgroup_name: str | None,
+    agent_name: str,
+) -> str:
+    """Read `(workgroup_name, agent_name)`'s primary model from a saved session directory."""
+    with suppress(OSError, ValueError):
+        states = json.loads((session_dir / "runtime" / "agent_states.json").read_text("utf-8"))
+        for entry in states.get("members", ()):
+            if (
+                isinstance(entry, dict)
+                and entry.get("agent") == agent_name
+                and (not workgroup_name or entry.get("workgroup") == workgroup_name)
+                and (raw := str(entry.get("model") or "").strip())
+            ):
+                return clean_model_label(raw)
+    with suppress(OSError, ValueError):
+        usage = json.loads((session_dir / "runtime" / "usage.json").read_text("utf-8"))
+        for entry in usage.get("members", ()):
+            if isinstance(entry, dict) and entry.get("agent") == agent_name and (
+                not workgroup_name or entry.get("workgroup") == workgroup_name
+            ):
+                by_model = entry.get("by_model")
+                if isinstance(by_model, dict) and by_model:
+                    best = max(
+                        by_model.items(),
+                        key=lambda kv: int(kv[1].get("total_tokens", 0))
+                        if isinstance(kv[1], dict)
+                        else 0,
+                    )[0]
+                    if best:
+                        return clean_model_label(str(best))
+                models = entry.get("models")
+                if isinstance(models, list) and models and models[0]:
+                    return clean_model_label(str(models[0]))
+    return ""
+
+
 ZH_TRANSLATIONS: dict[str, str] = {
     "No explorations to display": "暂无可显示的探索节点",
     "No team members to display": "暂无可显示的团队成员",
@@ -80,12 +273,12 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Collapse goal": "收起",
     "Explorations": "探索进展",
     "Benchmark comparison": "实测对比",
+    "Expected target": "预期目标",
     "Details →": "详情 →",
     "{count} nodes": "共 {count} 个",
     "Node": "节点",
     "Adopted {conditions}": "已采纳：{conditions}",
     "control #{source}": "对照 #{source}",
-    "ref": "参考",
     "Experiment cleanup unconfirmed": "待确认资源清理",
     "Verify jobs stopped before reusing resources: {nodes}": (
         "复用设备前请核实作业已停止并释放资源：{nodes}"
@@ -151,12 +344,14 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "prior stages: {stages}": "前序阶段：{stages}",
     "prior stages: {count}": "已完成 {count} 个前序阶段",
     "Adopted conditions": "采纳工况",
-    "Lineage": "探索谱系",
+    "Exploration graph": "探索图",
     "Agent team": "Agent 团队",
-    "Control & oversight": "全局与巡查",
-    "Review pool": "审核池",
-    "Experiment pool": "实验组",
-    "Pending groups (×{count})": "待扩容工作组（×{count}）",
+    "Control & oversight": "全局与巡检",
+    "Review pool": "审查池",
+    "Experiment pool": "实验池",
+    "Exploration pool": "探索池",
+    "To conclude": "待结项",
+    "Pending explorers (×{count})": "待启动探索者（×{count}）",
     "Starts once baseline #0 is registered": "基线 #0 登记通过后启动",
     "Parsing task…": "解析任务需求…",
     "Handling escalation…": "处理巡查上报…",
@@ -166,21 +361,16 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Studying framework…": "熟悉代码库与评估规范…",
     "Preparing #0 baseline…": "准备 #0 基线…",
     "Selecting direction…": "拟定新探索方向…",
-    "Reviewing direction…": "审核探索方向…",
     "Implementing {item}…": "代码实现 {item}…",
     "Implementing…": "代码实现中…",
-    "Reviewing {item} code & spec…": "审核 {item} 实现与实验方案…",
-    "Reviewing code & spec…": "审核实现与实验方案…",
     "Running {item}…": "运行 {item} 实验…",
     "Running experiment…": "实验运行中…",
     "Checking running experiments…": "巡检后台实验中…",
     "Concluding {item}…": "分析 {item} 实验结果…",
     "Analyzing results…": "分析实验结果…",
-    "Auditing {item} conclusion…": "复核 {item} 结论…",
-    "Auditing conclusion…": "复核阶段结论…",
-    "Reviewing {item} finish…": "审核 {item} 结项…",
-    "Reviewing finish…": "审核分支结项…",
-    "Cross-branch review…": "跨分支巡查与总结…",
+    "Auditing {item} publication…": "终审 {item} 发布…",
+    "Auditing publication batch…": "批量终审候选发布…",
+    "Cross-branch review…": "跨分支巡检与总结…",
     "Running…": "运行中…",
     "sub {active}/{limit}": "子代理 {active}/{limit}",
     "sub {active}": "子代理 {active}",
@@ -193,18 +383,20 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Finished": "已结束",
     "{count} reviews": "已发 {count} 份报告",
     "Team": "负责组",
-    "Experimenter": "实验执行",
+    "Explorer": "探索",
+    "Checker": "审查",
+    "Experimenter": "实验",
+    "Detailed logic": "详细逻辑",
     "Conclusion": "方案结论",
     "Experiment request": "实验需求",
     "Commands": "执行命令",
     "Parent controls": "父节点实测对照",
-    "Technical record": "工程记录",
     "Measurements": "测量指标",
     "Default config OOM (see child control)": "默认参数显存不足（由子分支补测基线）",
     "Baseline failed ({count})": "默认配置评测失败（{count}项）",
     "Evaluation failed ({count})": "评测失败（{count}项）",
     "Revising for retry": "修复重试实现中",
-    "(ref)": "(参考)",
+    "Screen": "快筛",
     "Running · est. {duration}": "评测中 · 预计 {duration}",
     "Stage {stage} · implementing": "第 {stage} 阶段 · 实现中",
     "Awaiting direction review": "等待方向审核",
@@ -220,9 +412,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "vs #{id}": "较 #{id}",
     "Control baseline": "对照基线",
     "Failed": "失败",
-    "Reference only": "仅供参考",
+    "Screening / partial": "快筛/局部",
     "Branch stop reason": "分支停止原因",
-    "Exploration groups": "探索组",
     "Paused": "已暂停",
     "New explorations paused": "新探索已暂停",
     "Stopped": "已停止",
@@ -242,50 +433,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Terminating task…": "正在终止任务…",
     "Pending confirmation": "待确认",
     "Reviewing reference adoption…": "审核历史引用迁移…",
-    "Bootstrapping workflow…": "初始化工作流…",
-    "Evolving workflow…": "演进工作流…",
-    "Auditing workflow…": "审核工作流…",
-    "Workflow": "工作流演进",
-    "Workflow evolution": "工作流演进",
-    "Workflow v{revision}": "工作流 v{revision}",
-    "Workflow v{current}→v{target}": "工作流 v{current}→v{target}",
-    "probe": "探测期",
-    "Probing": "探测采样",
-    "Observing": "轨迹观察",
-    "Converged": "已收敛",
-    "Bootstrapping…": "初始化中…",
-    "Evolving…": "演进中…",
-    "{count} patch": "{count} 个补丁",
-    "{count} patches": "{count} 个补丁",
-    "Click to inspect evolved workflow code, revisions, and base patches": (
-        "点击查看演进工作流代码、版本记录与基础补丁"
-    ),
-    "Bootstrap": "初始引导",
-    "Post-probe": "探测跃迁",
-    "Co-evolve": "协同收敛",
-    "{count} files": "{count} 个文件",
-    "Standby · probing (v{revision}/{limit})": "待命 · 探测采样 (v{revision}/{limit})",
-    "Standby · observing (v{revision}/{limit})": "待命 · 轨迹观察 (v{revision}/{limit})",
-    "Converged (v{revision})": "已收敛 (v{revision})",
-    "Inspect workflow →": "查看工作流演进 →",
-    "Base workflow": "底座工作流",
-    "Seeded from": "继承自",
-    "Session artifact": "会话产物目录",
-    "Reuse standalone": "独立复用命令",
-    "Revisions ({count}/{limit})": "演进版本 ({count}/{limit})",
-    "Bootstrapping initial workflow v1 alongside #0 warm-up…": (
-        "正在与 #0 基线预热并发初始化 v1 工作流…"
-    ),
-    "Collecting Probe Wave 1 trajectories before evolving v1…": (
-        "正在采集首波探测轨迹，完成后演进 v1 工作流…"
-    ),
-    "at {count} nodes": "节点数 {count}",
-    "cap {cap}": "并发上限 {cap}",
-    "Package files ({count})": "工作流包文件 ({count})",
-    "Base patches ({count})": "底座补丁建议 ({count})",
-    "Installed ForeRSI base files are verified untouched; any proposed base runtime improvements appear under meta_workflow/base_patches/.": (
-        "已校验 ForeRSI 底座源码未被修改；涉及底座运行时的改进建议将写入 meta_workflow/base_patches/ 供人工审阅。"
-    ),
     "Approved": "已批准",
     "Rejected": "已拒绝",
     "Exploring": "探索中",

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Two-pane Textual viewer for exploration lineage, Watchdog reviews, cost/usage, and knowledge."""
+"""Two-pane Textual viewer for the exploration graph, Watchdog reviews, cost/usage, and knowledge."""
 
 import asyncio
 import json
@@ -9,7 +9,6 @@ import os
 import subprocess
 import sys
 from collections.abc import Mapping
-from math import ceil
 from pathlib import Path
 from typing import Literal
 
@@ -22,7 +21,8 @@ from rich.theme import Theme
 from textual import events, on
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
-from textual.scrollbar import ScrollBar, ScrollBarRender
+from textual.scrollbar import ScrollBar, ScrollBarRender, ScrollTo
+from textual.widget import Widget
 from textual.widgets import Button, Static, Tab, Tabs
 
 from forersi.agent_runtimes.usage import (
@@ -60,13 +60,9 @@ from forersi.workflow_runtimes.knowledge_base import (
     KnowledgeBase,
     KnowledgeEntry,
 )
-from forersi.workflow_runtimes.meta_workflow_store import (
-    MetaWorkflowManifest,
-    MetaWorkflowStore,
-)
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocEntry, SharedDocs
-from forersi.workflow_runtimes.task import (
+from forersi.workflow_runtimes.task_state import (
     TASK_DIR_NAME,
     TaskBudgets,
     TaskStop,
@@ -86,7 +82,6 @@ from .details import SESSION_TABS, ProgressDetails
 from .exploration_graph import (
     ExplorationGraph,
     GraphNode,
-    MetaWorkflowNode,
     nodes_equal,
 )
 from .i18n import (
@@ -225,8 +220,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         )
         self.team_state_sig: object = None
         self.team_snapshot = AgentTeamSnapshot()
+        self.reference_model_cache: dict[str, str] = {}
         self.usage_poll_tick = 0
-        self.active_graph_mode: Literal["lineage", "team"] = "lineage"
+        self.active_graph_mode: Literal["exploration", "team"] = "exploration"
         self.user_selected_graph_tab = False
         self.graph_tabs_ready = False
         self.entry_archive_path = (
@@ -259,11 +255,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.meta_knowledge_entries: list[KnowledgeEntry] = []
         self.shared_docs = SharedDocs(self.session_directory)
         self.shared_entries: list[SharedDocEntry] = []
-        self.meta_store = MetaWorkflowStore(self.session_directory)
-        self.meta_manifest_sig: tuple[int, int] | None = None
-        self.meta_manifest: MetaWorkflowManifest | None = None
-        self.meta_package_files: list[tuple[str, Path]] = []
-        self.meta_revision_files: dict[int, list[tuple[str, Path]]] = {}
         self.language_path = ui_language_path()
         self.language_mtime_ns: int | None = None
         self.language = self.poll_language_file()
@@ -296,16 +287,16 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             with Vertical(id="graphs"):
                 with Horizontal(id="graph-bar"):
                     graph_tabs = Tabs(
-                        Tab(self.tr("Lineage"), id="lineage-graph-tab"),
+                        Tab(self.tr("Exploration graph"), id="exploration-graph-tab"),
                         Tab(self.tr("Agent team"), id="team-graph-tab"),
                         id="graph-tabs",
                     )
                     graph_tabs.can_focus = False
                     yield graph_tabs
                 yield EmptyBrandState(self.tr("No explorations to display"), id="empty")
-                lineage_graph = ExplorationGraph()
-                lineage_graph.display = False
-                yield lineage_graph
+                exploration_graph = ExplorationGraph()
+                exploration_graph.display = False
+                yield exploration_graph
                 team_graph = AgentTeamGraph()
                 team_graph.display = False
                 yield team_graph
@@ -410,13 +401,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             knowledge_entries,
             meta_knowledge_entries,
             shared_entries,
-            next_meta_sig,
-            meta_manifest,
-            meta_package_files,
-            meta_revision_files,
             team_snapshot,
         ) = await asyncio.to_thread(self.poll_disk_snapshot)
-        self.meta_manifest_sig = next_meta_sig
         state = (
             None
             if workflow is None
@@ -427,6 +413,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             str(workflow["stop_reason"])
             if workflow is not None and workflow.get("stop_reason")
             else None
+        )
+        clock_changed = round(usage.active_seconds or 0.0) != round(
+            self.usage_summary.active_seconds or 0.0
         )
         if (
             task_goal,
@@ -440,13 +429,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             usage.total,
             usage.experiment_seconds,
             usage.experiment_unit_seconds,
-            round(usage.active_seconds or 0.0),
             knowledge_entries,
             meta_knowledge_entries,
             shared_entries,
-            meta_manifest,
-            meta_package_files,
-            meta_revision_files,
             team_snapshot,
         ) != (
             self.task_goal,
@@ -460,13 +445,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             self.usage_summary.total,
             self.usage_summary.experiment_seconds,
             self.usage_summary.experiment_unit_seconds,
-            round(self.usage_summary.active_seconds or 0.0),
             self.knowledge_entries,
             self.meta_knowledge_entries,
             self.shared_entries,
-            self.meta_manifest,
-            self.meta_package_files,
-            self.meta_revision_files,
             self.team_snapshot,
         ):
             (
@@ -482,9 +463,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 self.knowledge_entries,
                 self.meta_knowledge_entries,
                 self.shared_entries,
-                self.meta_manifest,
-                self.meta_package_files,
-                self.meta_revision_files,
                 self.team_snapshot,
             ) = (
                 task_goal,
@@ -499,9 +477,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 knowledge_entries,
                 meta_knowledge_entries,
                 shared_entries,
-                meta_manifest,
-                meta_package_files,
-                meta_revision_files,
                 team_snapshot,
             )
             changed = True
@@ -523,9 +498,13 @@ class WorkProgressApp(App[None], inherit_bindings=False):
 
         if changed or (
             self.selected is None
-            and (self.items or self.report_paths or self.meta_manifest is not None)
+            and (self.items or self.report_paths)
         ):
             self.redraw()
+        elif clock_changed:
+            self.update_cost_badge()
+            if self.details_visible and self.details.tab == "cost-tab":
+                self.details.show_selection()
         await self.sync_sidebar_resume_metadata()
         if self.details_visible:
             await self.details.refresh_file()
@@ -544,10 +523,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         list[KnowledgeEntry],
         list[KnowledgeEntry],
         list[SharedDocEntry],
-        tuple[int, int] | None,
-        MetaWorkflowManifest | None,
-        list[tuple[str, Path]],
-        dict[int, list[tuple[str, Path]]],
         AgentTeamSnapshot,
     ]:
         """Execute all synchronous session disk reads inside a single background thread."""
@@ -570,9 +545,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         knowledge_entries = self.knowledge_base.list_session(KNOWLEDGE_KIND)
         meta_knowledge_entries = self.knowledge_base.list_session(META_KNOWLEDGE_KIND)
         shared_entries = self.shared_docs.list_entries()
-        next_meta_sig, meta_manifest, meta_package_files, meta_revision_files = (
-            self.read_meta_snapshot()
-        )
         team_snapshot = self.read_team_snapshot(len(paths))
 
         raw_state = None if workflow is None else str(workflow.get("state", WorkflowState.UNKNOWN))
@@ -598,51 +570,25 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             knowledge_entries,
             meta_knowledge_entries,
             shared_entries,
-            next_meta_sig,
-            meta_manifest,
-            meta_package_files,
-            meta_revision_files,
             team_snapshot,
         )
-
-    def read_meta_snapshot(
-        self,
-    ) -> tuple[
-        tuple[int, int] | None,
-        MetaWorkflowManifest | None,
-        list[tuple[str, Path]],
-        dict[int, list[tuple[str, Path]]],
-    ]:
-        """Read `<session>/meta_workflow/manifest.json` and active/revision file lists when modified."""
-        sig = file_stat_signature(self.meta_store.manifest_path)
-        if sig is None:
-            return (None, None, [], {})
-        if sig == self.meta_manifest_sig:
-            return (sig, self.meta_manifest, self.meta_package_files, self.meta_revision_files)
-        try:
-            manifest = self.meta_store.read_manifest()
-        except (OSError, ValueError, KeyError, TypeError):
-            return (
-                self.meta_manifest_sig,
-                self.meta_manifest,
-                self.meta_package_files,
-                self.meta_revision_files,
-            )
-        if manifest is None:
-            return (None, None, [], {})
-        pkg_files = self.meta_store.list_package_files(manifest)
-        rev_files = {
-            record.revision: self.meta_store.list_package_files(manifest, revision=record.revision)
-            for record in manifest.history
-        }
-        return (sig, manifest, pkg_files, rev_files)
 
     def read_team_snapshot(self, watchdog_count: int) -> AgentTeamSnapshot:
         """Read `runtime/agent_states.json` + `checkpoint.json` + pool into `AgentTeamSnapshot`."""
         states_sig = file_stat_signature(self.agent_states_path)
         ckpt_sig = file_stat_signature(self.checkpoint_path)
         items_sig = tuple(
-            (it.exploration_id, it.status, it.workgroup_name, it.experimenter_name)
+            (
+                it.exploration_id,
+                it.status,
+                it.workgroup_name,
+                it.explorer_name,
+                it.explorer_model,
+                it.checker_name,
+                it.checker_model,
+                it.experimenter_name,
+                it.experimenter_model,
+            )
             for it in self.items
         )
         slots_sig = self.session_progress.explorer_slots
@@ -718,59 +664,38 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             selection = self.selected
         if isinstance(selection, Path) and selection in self.report_paths:
             pass
-        elif isinstance(selection, MetaWorkflowNode) and self.meta_manifest is not None:
-            max_rev = max(
-                1,
-                self.meta_manifest.revision
-                + (1 if self.show_live_progress and self.meta_manifest.is_evolving_round else 0),
-            )
-            if selection.revision > max_rev:
-                selection = MetaWorkflowNode(max_rev)
         else:
             old_id = selection.exploration_id if isinstance(selection, ExplorationItem) else None
             selection = next((item for item in visible if item.exploration_id == old_id), None)
             if selection is None:
-                selection = (
-                    visible[0]
-                    if visible
-                    else (
-                        next(iter(self.report_paths), None)
-                        or (
-                            MetaWorkflowNode(max(1, self.meta_manifest.revision))
-                            if self.meta_manifest is not None
-                            else None
-                        )
-                    )
-                )
+                selection = visible[0] if visible else next(iter(self.report_paths), None)
         if not nodes_equal(selection, self.selected):
             self.details.reset_node_state()
         self.selected = selection
-        has_graph_nodes = bool(
-            visible or self.report_paths or self.meta_manifest is not None
-        )
+        has_graph_nodes = bool(visible or self.report_paths)
         has_team_nodes = bool(
             self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
         )
         if not self.user_selected_graph_tab:
             self.active_graph_mode = (
-                "team" if (not has_graph_nodes and has_team_nodes) else "lineage"
+                "team" if (not has_graph_nodes and has_team_nodes) else "exploration"
             )
         target_graph_tab = (
-            "team-graph-tab" if self.active_graph_mode == "team" else "lineage-graph-tab"
+            "team-graph-tab" if self.active_graph_mode == "team" else "exploration-graph-tab"
         )
         graph_tabs = self.query_one("#graph-tabs", Tabs)
         if graph_tabs.active != target_graph_tab:
             with graph_tabs.prevent(Tabs.TabActivated):
                 graph_tabs.active = target_graph_tab
 
-        self.graph.show_items(
-            self.items, selection, hidden, self.report_paths, self.meta_manifest
-        )
-        self.team_graph.show_team(
-            self.team_snapshot,
-            live=self.show_live_progress,
-            completed=self.workflow_state == WorkflowState.COMPLETED,
-        )
+        if self.active_graph_mode == "team":
+            self.team_graph.show_team(
+                self.team_snapshot,
+                live=self.show_live_progress,
+                completed=self.workflow_state == WorkflowState.COMPLETED,
+            )
+        else:
+            self.graph.show_items(self.items, selection, hidden, self.report_paths)
         self.sync_upper_graph_visibility(has_graph_nodes=has_graph_nodes, has_team_nodes=has_team_nodes)
         self.details.sync_tabs_for_selection(node_clicked=node_clicked)
         self.apply_split()
@@ -801,7 +726,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.sync_graph_zoom_controls()
 
     def action_zoom_graph(self, step: int) -> None:
-        """Rescale the lineage graph and retain the selected node."""
+        """Rescale the exploration graph and retain the selected node."""
         if not self.graph.display:
             return
         self.graph.focus()
@@ -824,21 +749,28 @@ class WorkProgressApp(App[None], inherit_bindings=False):
 
     @on(Tabs.TabActivated, "#graph-tabs")
     def on_graph_tab_activated(self, event: Tabs.TabActivated) -> None:
-        """Switch upper canvas between `Lineage` and `Agent team` when `#graph-tabs` is clicked."""
+        """Switch upper canvas between `Exploration graph` and `Agent team` when `#graph-tabs` is clicked."""
         event.stop()
         if not self.graph_tabs_ready or event.tab.id is None:
             return
         self.user_selected_graph_tab = True
-        self.active_graph_mode = "team" if event.tab.id == "team-graph-tab" else "lineage"
+        self.active_graph_mode = "team" if event.tab.id == "team-graph-tab" else "exploration"
         hidden = {
             item.exploration_id
             for item in self.items
             if self.display_status(item) == self.hidden_status
         }
+        if self.active_graph_mode == "team":
+            self.team_graph.show_team(
+                self.team_snapshot,
+                live=self.show_live_progress,
+                completed=self.workflow_state == WorkflowState.COMPLETED,
+            )
+        else:
+            self.graph.show_items(self.items, self.selected, hidden, self.report_paths)
         has_graph_nodes = bool(
             any(item.exploration_id not in hidden for item in self.items)
             or self.report_paths
-            or self.meta_manifest is not None
         )
         has_team_nodes = bool(
             self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
@@ -885,13 +817,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.details.controls_expanded = not self.details.controls_expanded
         self.details.show_selection()
 
-    async def action_toggle_record(self) -> None:
-        """Expand or collapse the node's detailed `record.md` engineering notes inside `ProgressDetails`."""
-        self.details.record_expanded = not self.details.record_expanded
-        self.details.show_selection()
-        if self.details.record_expanded:
-            await self.details.refresh_file()
-
     async def action_toggle_knowledge_entry(self, entry_key: str) -> None:
         """Expand or collapse one session knowledge or meta-knowledge article inside `ProgressDetails`."""
         if entry_key in self.details.expanded_knowledge_keys:
@@ -909,26 +834,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             self.details.show_selection()
             return
         self.details.expanded_shared_keys.add(entry_key)
-        self.details.show_selection()
-        await self.details.refresh_file()
-
-    async def action_toggle_meta_file(self, rel_path: str) -> None:
-        """Expand or collapse one generated file under `<session>/meta_workflow/<slug>/`."""
-        if rel_path in self.details.expanded_meta_files:
-            self.details.expanded_meta_files.remove(rel_path)
-            self.details.show_selection()
-            return
-        self.details.expanded_meta_files.add(rel_path)
-        self.details.show_selection()
-        await self.details.refresh_file()
-
-    async def action_toggle_base_patch(self, slug: str) -> None:
-        """Expand or collapse one proposed base patch under `<session>/meta_workflow/base_patches/`."""
-        if slug in self.details.expanded_base_patches:
-            self.details.expanded_base_patches.remove(slug)
-            self.details.show_selection()
-            return
-        self.details.expanded_base_patches.add(slug)
         self.details.show_selection()
         await self.details.refresh_file()
 
@@ -962,9 +867,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         if self.display_status(target) == self.hidden_status:
             self.hidden_status = None
             self.redraw(target, node_clicked=True)
-        if target.exploration_id is not None and self.active_graph_mode != "lineage":
+        if target.exploration_id is not None and self.active_graph_mode != "exploration":
             self.user_selected_graph_tab = True
-            self.active_graph_mode = "lineage"
+            self.active_graph_mode = "exploration"
             self.redraw(target, node_clicked=True)
         self.details.node_tab = target_tab
         await self.select_node(target)
@@ -977,31 +882,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.details.show_selection()
         if not self.details_visible:
             await self.action_toggle_details()
-
-    async def action_show_workflow(self) -> None:
-        """Open the session-wide `Workflow` evolution tab when clicked in `#masthead` or `Overview`."""
-        if self.meta_manifest is None:
-            return
-        self.details.tab = "workflow-tab"
-        self.details.pinned_session_tab = True
-        self.apply_split()
-        self.details.show_selection()
-        if not self.details_visible:
-            await self.action_toggle_details()
-        else:
-            await self.details.refresh_file()
-
-    async def action_select_meta_revision(self, revision: int) -> None:
-        """Select `Workflow v<revision>` in `Lineage` and inspect its snapshot in `Workflow`."""
-        if self.meta_manifest is None:
-            return
-        target = MetaWorkflowNode(revision)
-        self.selected = target
-        self.graph.update_selection(target)
-        self.details.tab = "workflow-tab"
-        self.details.pinned_session_tab = True
-        self.details.show_selection()
-        await self.details.refresh_file()
 
     # -------------------------------------------------------------------------
     # Single-row status + filter masthead, blocker diagnostics, and filtering
@@ -1202,17 +1082,10 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         if self.show_live_progress and (slots := self.session_progress.explorer_slots) is not None:
             active, quota = slots
             quota_text = quota if quota != "unlimited" else "∞"
-            label = f"{self.tr('Exploration groups')} {active}/{quota_text}"
+            label = f"{self.tr('Exploration pool')} {active}/{quota_text}"
             if quota == 0:
                 label += f" ({self.tr('New explorations paused' if active else 'Paused')})"
-            elif self.is_meta_probe_capped(quota):
-                label += f" ({self.tr('probe')})"
             segments.append(Text(label, style="bold"))
-
-        if self.meta_manifest is not None:
-            wf_badge, wf_tip = self.format_meta_masthead_badge(self.meta_manifest)
-            segments.append(wf_badge)
-            details.append(wf_tip)
 
         if self.show_live_progress and self.session_progress.experiment_blocker:
             title = self.tr("Experiment team blocked")
@@ -1232,35 +1105,6 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         status.update(line)
         status.tooltip = Text("\n\n".join(details)) if details else None
         self.update_cost_badge()
-
-    def is_meta_probe_capped(self, quota: int | str) -> bool:
-        """Return whether `quota` is currently throttled by Layer-2 Probe Wave 1 (`cap=2`)."""
-        manifest = self.meta_manifest
-        return bool(
-            manifest is not None
-            and not manifest.converged
-            and manifest.revision <= 1
-            and quota == 2
-        )
-
-    def format_meta_masthead_badge(self, manifest: MetaWorkflowManifest) -> tuple[Text, str]:
-        """Build the clickable `Workflow v1..v3` status pill and tooltip for `#masthead`."""
-        from .workflow_tab import format_meta_stage_summary
-
-        click = {"@click": "app.show_workflow"}
-        stage_text, stage_color = format_meta_stage_summary(
-            self, manifest, live=self.show_live_progress
-        )
-        badge = Text(no_wrap=True)
-        badge.append(stage_text, Style(color=stage_color, bold=True, meta=click))
-        if patch_count := len(manifest.base_patches):
-            tpl = "{count} patch" if patch_count == 1 else "{count} patches"
-            badge.append(
-                f" · {self.tr(tpl).format(count=patch_count)}",
-                Style(dim=True, meta=click),
-            )
-        tip = self.tr("Click to inspect evolved workflow code, revisions, and base patches")
-        return (badge, tip)
 
     def update_cost_badge(self) -> None:
         """Render the right-aligned clickable `#session-cost` summary in `#masthead`."""
@@ -1456,10 +1300,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         """Update all static headings and tab titles to `language`."""
         self.language = language
         for tab_id, label in (
-            ("lineage-graph-tab", "Lineage"),
+            ("exploration-graph-tab", "Exploration graph"),
             ("team-graph-tab", "Agent team"),
             ("overview-tab", "Overview"),
-            ("workflow-tab", "Workflow"),
             ("cost-tab", "Cost & usage"),
             ("shared-tab", "Message space"),
             ("knowledge-tab", "Task knowledge"),
@@ -1471,7 +1314,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.redraw()
 
     def empty_message(self) -> str:
-        """Return the localized placeholder for an empty lineage or overview."""
+        """Return the localized placeholder for an empty exploration graph or overview."""
         if self.items and self.hidden_status:
             return self.tr(
                 "All explorations are hidden by the active status filter (click the filter dot above to show)"
@@ -1535,8 +1378,26 @@ class ProgressDivider(Static):
             event.stop()
 
 
+def scrollbar_thumb_metrics(
+    track_size: int,
+    virtual_size: float,
+    window_size: float,
+    position: float,
+) -> tuple[int, int, float]:
+    """Compute `(start_index, thumb_len, scroll_per_cell)` shared by rendering and mouse dragging."""
+    if track_size <= 0 or window_size <= 0 or virtual_size <= window_size:
+        return (0, 0, 0.0)
+    max_scroll = float(virtual_size - window_size)
+    thumb_len = max(1, min(track_size, round(window_size * track_size / virtual_size)))
+    travel = max(0, track_size - thumb_len)
+    ratio = max(0.0, min(1.0, position / max_scroll)) if max_scroll > 0 else 0.0
+    start_index = max(0, min(travel, round(travel * ratio)))
+    scale_per_cell = (max_scroll / travel) if travel > 0 else 0.0
+    return (start_index, thumb_len, scale_per_cell)
+
+
 class ThinScrollBarRender(ScrollBarRender):
-    """Render 1/8-cell hairline scrollbars (`▕` vertical, `▁` horizontal) instead of full-cell blocks."""
+    """Render half-cell scrollbars (`▐` vertical, `▀` horizontal) locked 1:1 to mouse drag."""
 
     @classmethod
     def render_bar(
@@ -1550,40 +1411,100 @@ class ThinScrollBarRender(ScrollBarRender):
         back_color: Color = DEFAULT_SCROLLBAR_BACK,
         bar_color: Color = DEFAULT_SCROLLBAR_BAR,
     ) -> Segments:
-        """Draw a subtle 1/8-cell thumb while preserving Textual's grab and page-scroll hit targets."""
+        """Draw constant-length rounded thumb cells aligned directly with mouse hit coordinates."""
         width_thickness = thickness if vertical else 1
         blank = " " * width_thickness
-        thumb_glyph = ("▕" if vertical else "▁") * width_thickness
+        thumb_glyph = ("▐" if vertical else "▀") * width_thickness
         int_size = int(size)
-        if (
-            int_size > 0
-            and window_size > 0
-            and virtual_size > window_size
-        ):
-            bar_ratio = virtual_size / int_size
-            thumb_size = max(1.0, window_size / bar_ratio)
-            position_ratio = position / (virtual_size - window_size)
-            thumb_pos = (int_size - thumb_size) * position_ratio
-            start_index = max(0, min(int_size - 1, int(thumb_pos)))
-            end_index = max(start_index + 1, min(int_size, ceil(thumb_pos + thumb_size)))
-
-            upper_seg = Segment(blank, Style(bgcolor=back_color, meta={"@mouse.down": "scroll_up"}))
-            lower_seg = Segment(blank, Style(bgcolor=back_color, meta={"@mouse.down": "scroll_down"}))
+        start_index, thumb_len, _ = scrollbar_thumb_metrics(
+            int_size, virtual_size, window_size, position
+        )
+        if thumb_len > 0:
+            track_seg = Segment(blank, Style(bgcolor=back_color))
             thumb_seg = Segment(
                 thumb_glyph,
                 Style(color=bar_color, bgcolor=back_color, meta={"@mouse.down": "grab"}),
             )
-            segments = [upper_seg] * int_size
-            segments[start_index:end_index] = [thumb_seg] * (end_index - start_index)
-            segments[end_index:] = [lower_seg] * (int_size - end_index)
+            end_index = start_index + thumb_len
+            segments = [track_seg] * int_size
+            segments[start_index:end_index] = [thumb_seg] * thumb_len
         else:
             segments = [Segment(blank, Style(bgcolor=back_color))] * max(0, int_size)
         if vertical:
             return Segments(segments, new_lines=True)
-        return Segments((segments + [Segment.line()]) * thickness, new_lines=False)
+        if thickness <= 1:
+            return Segments(segments, new_lines=False)
+        rows: list[Segment] = []
+        for row_idx in range(thickness):
+            rows.extend(segments)
+            if row_idx + 1 < thickness:
+                rows.append(Segment.line())
+        return Segments(rows, new_lines=False)
+
+
+async def scrollbar_mouse_down(self: ScrollBar, event: events.MouseDown) -> None:
+    """Jump thumb center directly to track clicks and enter immediate 1:1 mouse drag."""
+    if event.button == 1 and self.window_size:
+        local_cell = event.y if self.vertical else event.x
+        track_size = self.size.height if self.vertical else self.size.width
+        start_index, thumb_len, scale_per_cell = scrollbar_thumb_metrics(
+            track_size, self.window_virtual_size, self.window_size, self.position
+        )
+        if thumb_len > 0 and not (start_index <= local_cell < start_index + thumb_len):
+            travel = max(0, track_size - thumb_len)
+            desired_start = max(0.0, min(float(travel), (local_cell + 0.5) - thumb_len / 2.0))
+            max_scroll = max(0.0, float(self.window_virtual_size - self.window_size))
+            target = max(0.0, min(max_scroll, desired_start * scale_per_cell))
+            self.pending_grab_position = target  # type: ignore[attr-defined]
+            self.position = target
+            self.post_message(
+                ScrollTo(y=target, animate=False)
+                if self.vertical
+                else ScrollTo(x=target, animate=False)
+            )
+            self.capture_mouse()
+    event.stop()
+
+
+def scrollbar_mouse_capture(self: ScrollBar, event: events.MouseCapture) -> None:
+    """Anchor 1:1 scrollbar drag to either the grabbed thumb offset or the track-jump target."""
+    self.app._realtime_animation_begin()
+    self.styles.pointer = "grabbing"
+    if isinstance(self._parent, Widget):
+        self._parent.release_anchor()
+    self.grabbed = event.mouse_position
+    pending = getattr(self, "pending_grab_position", None)
+    self.grabbed_position = float(pending) if pending is not None else self.position
+    self.pending_grab_position = None  # type: ignore[attr-defined]
+
+
+async def scrollbar_mouse_move(self: ScrollBar, event: events.MouseMove) -> None:
+    """Track mouse drag 1:1 across `(track_size - thumb_len)` without animation lag or drift."""
+    if self.grabbed and self.window_size:
+        track_size = self.size.height if self.vertical else self.size.width
+        _, thumb_len, scale_per_cell = scrollbar_thumb_metrics(
+            track_size, self.window_virtual_size, self.window_size, self.grabbed_position
+        )
+        if thumb_len > 0:
+            max_scroll = max(0.0, float(self.window_virtual_size - self.window_size))
+            delta = (
+                (event.screen_y - self.grabbed.y)
+                if self.vertical
+                else (event.screen_x - self.grabbed.x)
+            )
+            target = max(0.0, min(max_scroll, self.grabbed_position + delta * scale_per_cell))
+            self.post_message(
+                ScrollTo(y=target, animate=False)
+                if self.vertical
+                else ScrollTo(x=target, animate=False)
+            )
+    event.stop()
 
 
 ScrollBar.renderer = ThinScrollBarRender
+ScrollBar._on_mouse_down = scrollbar_mouse_down  # type: ignore[method-assign]
+ScrollBar._on_mouse_capture = scrollbar_mouse_capture  # type: ignore[method-assign]
+ScrollBar._on_mouse_move = scrollbar_mouse_move  # type: ignore[method-assign]
 
 
 def file_stat_signature(path: Path | None) -> tuple[int, int] | None:

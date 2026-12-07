@@ -26,9 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from mcp.server.mcpserver.exceptions import ToolError
-
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import remove_directory_tree, write_private_text
 from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.types import RequiredText
 
@@ -50,6 +48,7 @@ __all__ = [
     "KnowledgeKind",
     "knowledge_template_path",
     "record_knowledge_entry",
+    "remove_knowledge_entry",
     "validate_knowledge_markdown",
     "validate_knowledge_tree",
 ]
@@ -295,6 +294,39 @@ class KnowledgeBase:
             self.on_update()
         return updated_entry
 
+    def remove(
+        self,
+        kind: KnowledgeKind,
+        entry_path: str | Path,
+    ) -> str:
+        """Remove a superseded or merged session knowledge entry and update `index.md` atomically."""
+        validate_kind(kind)
+        kind_dir = self.kind_directory(kind)
+        category, slug, _ = resolve_session_entry_path(kind_dir, entry_path, require_file=False)
+        rel_path = f"{category}/{slug}.md"
+        existing = self.list_session(kind)
+        remaining = [item for item in existing if item.relative_path != rel_path]
+        target_md = kind_dir / category / f"{slug}.md"
+        target_assets = kind_dir / category / slug
+        if len(remaining) == len(existing) and not target_md.exists() and not target_assets.exists():
+            raise ValueError(f"Session {kind} entry {rel_path!r} does not exist.")
+        if target_md.is_symlink() or target_assets.is_symlink():
+            raise ValueError(f"Refusing to remove symlinked path under {kind_dir}.")
+        target_md.unlink(missing_ok=True)
+        if target_assets.is_dir():
+            remove_directory_tree(target_assets)
+        category_dir = kind_dir / category
+        if category_dir.is_dir() and not any(category_dir.iterdir()):
+            category_dir.rmdir()
+        index_path = self.session_index_path(kind)
+        if remaining:
+            write_private_text(index_path, render_index_markdown(kind, remaining))
+        else:
+            index_path.unlink(missing_ok=True)
+        if self.on_update is not None:
+            self.on_update()
+        return rel_path
+
     def list_session(self, kind: KnowledgeKind) -> list[KnowledgeEntry]:
         """Return published session `KnowledgeEntry` items for `kind` in `index.md` order."""
         validate_kind(kind)
@@ -338,6 +370,8 @@ async def record_knowledge_entry(
             category_title=category_title,
         )
     except (OSError, UnicodeError, ValueError) as error:
+        from mcp.server.mcpserver.exceptions import ToolError
+
         raise ToolError(str(error)) from error
     assets = entry.list_asset_files()
     result: dict[str, object] = {
@@ -354,6 +388,27 @@ async def record_knowledge_entry(
             asset.relative_to(assets_root).as_posix() for asset in assets
         ]
     return result
+
+
+async def remove_knowledge_entry(
+    kind: Literal["knowledge", "meta-knowledge"],
+    entry_path: RequiredText,
+    *,
+    knowledge_base: KnowledgeBase,
+) -> dict[str, str]:
+    """Delete a duplicate, superseded, or obsolete entry from `<session>/knowledge_base/<kind>/`.
+
+    Use during knowledge curation after merging overlapping entries into a canonical topic file so
+    `index.md` stays compact and non-redundant. Removes `<category>/<slug>.md`, any companion
+    `<category>/<slug>/` directory, and its `index.md` bullet.
+    """
+    try:
+        removed = knowledge_base.remove(kind, entry_path)
+    except (OSError, UnicodeError, ValueError) as error:
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        raise ToolError(str(error)) from error
+    return {"kind": kind, "removed": removed}
 
 
 def knowledge_template_path(
@@ -421,6 +476,8 @@ def validate_kind(kind: str) -> None:
 def resolve_session_entry_path(
     kind_directory: Path,
     entry_path: str | Path,
+    *,
+    require_file: bool = True,
 ) -> tuple[str, str, Path]:
     """Validate `entry_path` and return `(category, slug, resolved_path)` inside `kind_directory`.
 
@@ -465,6 +522,8 @@ def resolve_session_entry_path(
         )
 
     expected = resolved_kind_dir / category / f"{slug}.md"
+    if not require_file and not expected.exists():
+        return category, slug, expected
     try:
         strict_resolved = expected.resolve(strict=True)
     except FileNotFoundError as error:

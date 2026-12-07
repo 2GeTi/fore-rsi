@@ -2098,7 +2098,9 @@ impl ClientShellState {
                         ) {
                             self.chrome_drag =
                                 Some(ClientChromeDrag::WorkspaceScrollbar { grab_row_offset });
-                        } else {
+                        } else if let Some(thumb) =
+                            crate::ui::scrollbar_thumb(metrics, self.hits.workspace_scrollbar)
+                        {
                             let offset = crate::ui::scrollbar_offset_from_row(
                                 metrics,
                                 self.hits.workspace_scrollbar,
@@ -2109,6 +2111,9 @@ impl ClientShellState {
                                 self.workspace_scroll = next;
                                 outcome.repaint = true;
                             }
+                            self.chrome_drag = Some(ClientChromeDrag::WorkspaceScrollbar {
+                                grab_row_offset: thumb.len / 2,
+                            });
                         }
                     }
                     return;
@@ -2122,7 +2127,9 @@ impl ClientShellState {
                         ) {
                             self.chrome_drag =
                                 Some(ClientChromeDrag::AgentScrollbar { grab_row_offset });
-                        } else {
+                        } else if let Some(thumb) =
+                            crate::ui::scrollbar_thumb(metrics, self.hits.agent_scrollbar)
+                        {
                             let offset = crate::ui::scrollbar_offset_from_row(
                                 metrics,
                                 self.hits.agent_scrollbar,
@@ -2133,6 +2140,9 @@ impl ClientShellState {
                                 self.agent_scroll = next;
                                 outcome.repaint = true;
                             }
+                            self.chrome_drag = Some(ClientChromeDrag::AgentScrollbar {
+                                grab_row_offset: thumb.len / 2,
+                            });
                         }
                     }
                     return;
@@ -2311,9 +2321,17 @@ impl ClientShellState {
                             last_sent_offset: None,
                             last_sent_at: None,
                         });
-                    } else if let Some(offset) = Self::pane_scrollbar_offset(&hit, mouse.row, None)
-                    {
-                        self.push_pane_scroll_offset(hit.pane_id, offset, outcome);
+                    } else if let (Some(thumb), Some(offset)) = (
+                        crate::ui::scrollbar_thumb(metrics, track),
+                        Self::pane_scrollbar_offset(&hit, mouse.row, None),
+                    ) {
+                        self.push_pane_scroll_offset(hit.pane_id.clone(), offset, outcome);
+                        self.chrome_drag = Some(ClientChromeDrag::PaneScrollbar {
+                            hit,
+                            grab_row_offset: thumb.len / 2,
+                            last_sent_offset: Some(offset),
+                            last_sent_at: Some(std::time::Instant::now()),
+                        });
                     }
                     return;
                 }

@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Lightweight read-only task budget and stop-latch readers shared by viewers and launchers."""
+
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from forersi.config import WorkflowConfig
+
+TASK_DIR_NAME = "task"
+TASK_STOP_FILENAME = "stop.json"
+TASK_ELAPSED_FILENAME = "elapsed.json"
+
+__all__ = [
+    "TASK_DIR_NAME",
+    "TASK_ELAPSED_FILENAME",
+    "TASK_STOP_FILENAME",
+    "TaskBudgets",
+    "TaskStop",
+    "parse_task_budgets",
+    "read_task_budgets",
+    "read_task_stop",
+]
+
+
+@dataclass(frozen=True)
+class TaskBudgets:
+    """Declared whole-task time, token, and USD cost caps projected for read-only viewers/reports."""
+
+    time_budget: float | None = None
+    token_budget: int | None = None
+    cost_budget: float | None = None
+
+    @property
+    def has_any(self) -> bool:
+        """Return whether at least one whole-task budget cap is configured."""
+        return (
+            self.time_budget is not None
+            or self.token_budget is not None
+            or self.cost_budget is not None
+        )
+
+
+@dataclass(frozen=True)
+class TaskStop:
+    """Latched task-wide stop decision (`deadline`, `budget`, `condition`, or `operator`) persisted to `stop.json`."""
+
+    cause: Literal["deadline", "budget", "condition", "operator"]
+    reason: str
+    revision_number: int
+    evidence: str | None = None
+
+    @property
+    def is_budget_limit(self) -> bool:
+        """Return whether this stop represents a resumable time, token, or cost budget cap."""
+        return self.cause in ("deadline", "budget")
+
+
+def parse_task_budgets(payload: Mapping[str, object]) -> TaskBudgets:
+    """Extract `TaskBudgets` from a raw `revision_<N>.json` dictionary without full validation."""
+    raw_constraints = payload.get("constraints")
+    constraints = raw_constraints if isinstance(raw_constraints, Mapping) else {}
+    raw_time = constraints.get("time_budget")
+    raw_tokens = constraints.get("token_budget")
+    raw_cost = constraints.get("cost_budget")
+    return TaskBudgets(
+        time_budget=(
+            float(raw_time)
+            if isinstance(raw_time, (int, float))
+            and not isinstance(raw_time, bool)
+            and raw_time > 0
+            else None
+        ),
+        token_budget=(
+            int(raw_tokens)
+            if isinstance(raw_tokens, int) and not isinstance(raw_tokens, bool) and raw_tokens > 0
+            else None
+        ),
+        cost_budget=(
+            float(raw_cost)
+            if isinstance(raw_cost, (int, float))
+            and not isinstance(raw_cost, bool)
+            and raw_cost > 0
+            else None
+        ),
+    )
+
+
+def read_task_budgets(session_directory: Path) -> TaskBudgets:
+    """Read `TaskBudgets` from the latest `<session>/runtime/task/revision_<N>.json`, if present."""
+    task_dir = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
+    revision_number = 1
+    latest: Path | None = None
+    while (candidate := task_dir / f"revision_{revision_number}.json").is_file():
+        latest = candidate
+        revision_number += 1
+    if latest is None:
+        return TaskBudgets()
+    try:
+        payload = json.loads(latest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return TaskBudgets()
+    return parse_task_budgets(payload) if isinstance(payload, Mapping) else TaskBudgets()
+
+
+def read_task_stop(session_directory: Path) -> TaskStop | None:
+    """Load `<session>/runtime/task/stop.json` for read-only viewers (`WorkProgressApp`), or `None` if absent."""
+    stop_file = (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME / TASK_STOP_FILENAME
+    )
+    try:
+        contents = stop_file.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    try:
+        raw = json.loads(contents)
+        if not isinstance(raw, Mapping):
+            raise TypeError("expected a JSON object")
+        return TaskStop(**raw)
+    except (json.JSONDecodeError, TypeError) as error:
+        raise ValueError(f"Invalid task stop record at {stop_file}: {error}") from error

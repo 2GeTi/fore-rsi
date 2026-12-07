@@ -14,7 +14,12 @@ from pathlib import Path
 from forersi.config import user_config_dir, user_state_dir
 from forersi.ui.tui.work_progress.work_progress_runner import ensure_work_progress_pane
 from forersi.ui.tui.work_progress.work_progress_runtime import prepare_progress_runtime
-from forersi.utils.terminal import run_terminal, terminal_command
+from forersi.utils.terminal import (
+    call_terminal_rpc,
+    run_terminal,
+    terminal_command,
+    terminal_socket_path,
+)
 
 OUTER_MULTIPLEXER_ENV_VARS = (
     "HERDR_ENV",
@@ -56,10 +61,19 @@ class TuiRunner:
         """Prepare the progress runtime archive and ensure the session's terminal server is running.
 
         Called by `sessions.host.resume_existing_workflow` (`saved=True` for read-only attach) and
-        `sessions.host.run_new_workflow` (`saved=False`). Passing `FORERSI_SAVED_SESSION`
-        suppresses automatic command replay when opening an archived session only to browse
-        `Work progress`.
+        `sessions.host.run_new_workflow` (`saved=False`). Probes `herdr.sock` directly first so
+        reattaching to an already-running workspace avoids `server start` and `session info`
+        subprocess forks; passing `FORERSI_SAVED_SESSION` on cold server starts suppresses
+        automatic command replay when opening an archived session only to browse `Work progress`.
         """
+        if await call_terminal_rpc(self.session_name, "ping") is not None:
+            self.progress_archive = await prepare_progress_runtime(
+                self.session_name,
+                known_session_dir=terminal_socket_path(self.session_name).parent,
+                server_running=True,
+            )
+            return
+
         progress_archive, _ = await asyncio.gather(
             prepare_progress_runtime(self.session_name),
             run_terminal(

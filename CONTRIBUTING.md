@@ -18,14 +18,14 @@ Edits to Python modules under `src/forersi/` take effect immediately on `forersi
 
 | Path | Responsibility |
 | --- | --- |
-| `src/forersi/__init__.py` | Lazy-loaded public SDK exports (`BaseWorkflow`, `SharedCache`, `BaseAgent`, `DefaultWorkflow`, `InferenceWorkflow`, `KnowledgeBase`, `Workgroup`, `Workgroups`, `AgentScheduler`, `ExpectedToolCalls`, `query_explorations`, `record_knowledge_entry`, `register_agent_tool`, and configuration/state types). |
+| `src/forersi/__init__.py` | Lazy-loaded public SDK exports (`BaseWorkflow`, `SharedCache`, `BaseAgent`, `DefaultWorkflow`, `InferenceWorkflow`, `KnowledgeBase`, `Workgroup`, `Workgroups`, `AgentScheduler`, `ExpectedToolCalls`, `record_knowledge_entry`, `remove_knowledge_entry`, `register_agent_tool`, and configuration/state types). |
 | `src/forersi/cli/`, `main.py` | Command-line option parsing, validation, and top-level command dispatch. |
 | `src/forersi/sessions/` | Detached workflow host startup and resume/standby orchestration (`host.py`), per-session locks, and SQLite-backed session storage bindings (`manager.py`: `list`, `stop`, `delete`). |
-| `src/forersi/workflow_runtimes/` | Workflow-neutral runtime primitives: `BaseWorkflow`, `SharedCache`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`, `Task`, `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`, `MetaWorkflowStore`, and `trajectory_digest`. |
-| `src/forersi/rsi_workflows/` | Workflow resolution (`forersi.workflows` entry points, `<session>/meta_workflow` directories, `<file.py>[:ClassName]`, and `module:ClassName` targets) and built-in `default` (`DefaultWorkflow`), `inference` (`InferenceWorkflow`), and `meta` (`MetaDefaultWorkflow`, `MetaInferenceWorkflow`) workflows. See [docs/workflows.md](docs/workflows.md) for the architecture and extension API. |
+| `src/forersi/workflow_runtimes/` | Workflow-neutral runtime primitives: `BaseWorkflow`, `SharedCache`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`, `Task`, `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`, and `trajectory_digest`. |
+| `src/forersi/rsi_workflows/` | Workflow resolution (`forersi.workflows` entry points, workflow directories containing `workflow.py`, `<file.py>[:ClassName]`, and `module:ClassName` targets) and built-in `default` (`DefaultWorkflow`) and `inference` (`InferenceWorkflow`) workflows. See [docs/workflows.md](docs/workflows.md) for the architecture and extension API. |
 | `src/forersi/agent_runtimes/` | Native agent CLI adapters (`pi`, `codex`, `claude_code`, `antigravity`), installation and authentication checks, cross-harness usage and pricing (`usage.py`, `usage_store.py`, `pricing.py`, and per-adapter `<adapter>/usage.py`), and the loopback MCP tool host ([tool_mcp.py](src/forersi/agent_runtimes/tool_mcp.py), `tool_stdio.py`). |
 | `src/forersi/reporting/` | Live `report.md` and `explorations/frontier_brief.md` generation, baseline comparison tables, and Matplotlib progress charts. |
-| `src/forersi/ui/tui/` | Terminal workspace orchestration and the Textual `Work progress` viewer (lineage, agent team, overview, workflow evolution, cost, message space, and knowledge tabs). |
+| `src/forersi/ui/tui/` | Terminal workspace orchestration and the Textual `Work progress` viewer (exploration graph, agent team, overview, cost, message space, and knowledge tabs). |
 | `terminal/` | Built-in Rust terminal multiplexer and workspace server (`terminal/vendor/` contains vendored upstream crates and patches). |
 | `docs/`, `tasks/` | User and developer guides (`guide`, `cli`, `workflows`, `code-style`, `ci-cd`) and maintained task examples. |
 

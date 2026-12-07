@@ -29,13 +29,14 @@ from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     ExperimentReport,
 )
-from forersi.workflow_runtimes.exploration_pool import query_explorations
 from forersi.workflow_runtimes.knowledge_base import record_knowledge_entry
 from forersi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import (
+    claim_experiment,
     confirm_experiment_cleanup,
     list_experiments,
+    return_queued_experiment,
     set_experiment_capacity,
     set_experiment_resources,
     submit_experiment_report,
@@ -55,7 +56,13 @@ class ExperimenterAgent(BaseAgent):
     """
 
     role_name = "Experimenter"
-    settlement_tool_names = frozenset({track_experiment.__name__, submit_experiment_report.__name__})
+    settlement_tool_names = frozenset(
+        {
+            track_experiment.__name__,
+            submit_experiment_report.__name__,
+            return_queued_experiment.__name__,
+        }
+    )
     dispatch_tools = ExpectedToolCalls(
         step="run_experiment",
         tools=settlement_tool_names,
@@ -63,7 +70,7 @@ class ExperimenterAgent(BaseAgent):
     )
     check_tools = ExpectedToolCalls(
         step="check_experiments",
-        tools=settlement_tool_names,
+        tools=frozenset({track_experiment.__name__, submit_experiment_report.__name__}),
         require_all=False,
     )
     settle_tools = ExpectedToolCalls(
@@ -71,18 +78,26 @@ class ExperimenterAgent(BaseAgent):
         tools=settlement_tool_names,
         require_all=False,
     )
+    cleanup_tools = ExpectedToolCalls(
+        step="confirm_cleanup",
+        tools=frozenset({confirm_experiment_cleanup.__name__}),
+        require_all=False,
+    )
 
     def __init__(
         self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: "DefaultWorkflow",
     ) -> None:
-        """Bind per-experiment lease, tracking, cleanup, query, and report MCP tools to `self`."""
+        """Bind menu-claim, queue-return, lease, tracking, cleanup, query, and report MCP tools to `self`."""
         self.workflow = workflow
         self.turn_settled_ids: set[str] = set()
+        self.turn_claimed_ids: set[str] = set()
         self.current_usage_node_ids: tuple[str, ...] = ()
         tools = [
             *(
                 register_agent_tool(tool, experimenter=self)
                 for tool in (
+                    claim_experiment,
+                    return_queued_experiment,
                     set_experiment_resources,
                     set_experiment_capacity,
                     track_experiment,
@@ -91,7 +106,6 @@ class ExperimenterAgent(BaseAgent):
                     submit_experiment_report,
                 )
             ),
-            register_agent_tool(query_explorations, exploration_pool=workflow.exploration_pool),
             register_agent_tool(record_knowledge_entry, knowledge_base=workflow.knowledge_base),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
@@ -101,12 +115,17 @@ class ExperimenterAgent(BaseAgent):
         ])
 
     # ------------------------------------------------------------------
-    # Seed study, launch, and status-check turns
+    # Seed study, menu selection / launch, and status-check turns
     # ------------------------------------------------------------------
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
-        """Attribute Experimenter turns to the exploration item(s) being dispatched or checked."""
+        """Attribute Experimenter turns to the exploration item(s) being claimed, dispatched, or checked."""
         return self.current_usage_node_ids
+
+    def record_turn_node_id(self, exploration_id: str) -> None:
+        """Append `exploration_id` onto `current_usage_node_ids` when claimed or settled mid-turn."""
+        if exploration_id and exploration_id not in self.current_usage_node_ids:
+            self.current_usage_node_ids = (*self.current_usage_node_ids, exploration_id)
 
     async def study_framework(self, task_file: Path) -> None:
         """Audit the evaluation setup, prepare shared host caches/environments, and write `experiment_runbook.md`.
@@ -129,39 +148,49 @@ class ExperimenterAgent(BaseAgent):
 
     async def run_experiments(
         self,
-        assignments: Sequence[tuple[str, str]],
+        assignments: Sequence[tuple[str, str]] = (),
+        *,
+        menu_item_ids: Sequence[str] = (),
+        wave_index: int = 1,
+        wave_size: int = 1,
+        wave_peers: Sequence[str] = (),
     ) -> str | None:
-        """Start, defer, or complete one or more concurrently assigned exploration items.
+        """Execute mandatory `#0`/resumed assignments or self-select candidates from `menu_item_ids`.
 
-        Called by `ExperimentSubflow.measure_exploration_items` so a small Experimenter team (e.g.,
-        2 Experimenters managing 4+ GPUs) can launch multiple independent runs onto free units in a
-        single turn without serial turn-by-turn blocking.
+        Called by `ExperimentSubflow.measure_exploration_items` (`assignments` non-empty for `#0` or
+        interrupted `resume_pin` runs) and `ExperimentSubflow.select_and_measure_menu` (`assignments`
+        empty and `menu_item_ids` listing the pending candidate menu).
 
         Execution and retry safety flow:
             [attempt 1: `run_experiment.j2`]
-                +-- quick run finished          --> `submit_experiment_report(exploration_id=...)`
-                +-- launched in background      --> `track_experiment(exploration_id=..., state="running", pid=...)`
+                +-- menu selection              --> `claim_experiment(...)` + `track_experiment` / `submit_experiment_report`
+                +-- duplicate / falsified item  --> `return_queued_experiment(exploration_id=..., reason=..., retire=...)`
                 +-- team capacity currently full -> `track_experiment(exploration_id=..., state="waiting_for_capacity", ...)`
-                +-- any item still unsettled    --> retry prompt collects unsettled items ONLY (never reruns!)
+                +-- any claimed item unsettled  --> retry prompt settles claimed items ONLY (never reruns!)
         """
-        if not assignments:
+        if not assignments and not menu_item_ids:
             return None
         from ...subflows.experiment_leases import (
             describe_member_runs,
             describe_member_warm_state,
             describe_peer_runs,
+            describe_warm_units,
             free_units,
             queued_experiment_summaries,
             resource_assignments,
+            unit_warm_level,
         )
 
         team = self.workflow.experiments
         self.turn_settled_ids = set()
+        self.turn_claimed_ids = set()
         # Stage: Wait for any in-flight reactive background-task wakeup on this member before
-        # snapshotting free leases, active runs, and comparison catalog into `run_experiment.j2`.
+        # snapshotting free leases, active runs, pending menu, and comparison catalog.
         await self.agent_runtime.wait_for_operator_turn()
         report_tool = submit_experiment_report.__name__
         track_tool = track_experiment.__name__
+        claim_tool = claim_experiment.__name__
+        return_tool = return_queued_experiment.__name__
         exploration_pool = self.workflow.exploration_pool
         assigned_id_set = {eid for eid, _ in assignments}
 
@@ -202,27 +231,91 @@ class ExperimenterAgent(BaseAgent):
                 ),
             })
 
-        primary = batch_entries[0]
+        now = monotonic()
+        free_now = free_units(team)
+        free_set = set(free_now)
+        menu_entries: list[dict[str, object]] = []
+        for candidate_id in menu_item_ids:
+            if candidate_id in assigned_id_set:
+                continue
+            entry = team.entries.get(candidate_id)
+            if entry is None or not entry.is_team_waiting:
+                continue
+            cand_item = exploration_pool.get(candidate_id)
+            ancestors = sorted(
+                exploration_pool.ancestor_ids(candidate_id),
+                key=lambda key: (0, int(key)) if key.isdecimal() else (1, key),
+            )
+            artifacts_directory = (
+                exploration_pool.item_directory(candidate_id, cand_item.name) / "artifacts"
+            ).resolve()
+            warm_units = sorted(
+                (
+                    -lvl,
+                    unit,
+                    st.last_item_id if (st := team.unit_warm_states.get(unit)) is not None else None,
+                )
+                for unit in free_now
+                if (lvl := unit_warm_level(team, cand_item, unit, free_set, now)) >= 1
+            )
+            menu_entries.append({
+                "exploration_item": cand_item,
+                "ancestor_ids": ancestors,
+                "exploration_record_path": exploration_pool.exploration_record_path(
+                    candidate_id, name=cand_item.name
+                ),
+                "artifacts_directory": artifacts_directory,
+                "report_path": exploration_pool.item_file(
+                    candidate_id, EXPERIMENT_REPORT_FILENAME, name=cand_item.name
+                ),
+                "report_markdown_path": exploration_pool.item_file(
+                    candidate_id, EXPERIMENT_REPORT_MARKDOWN_FILENAME, name=cand_item.name
+                ),
+                "evaluation_mode": entry.hint.evaluation_mode,
+                "requested_direction": entry.hint.priority == "high",
+                "coalescing_capacity": bool(entry.deferred_by),
+                "warm_free_units": [
+                    {"unit": u, "warm_level": -neg_lvl, "last_exploration_id": last_id}
+                    for neg_lvl, u, last_id in warm_units
+                ],
+                "node_spend": self.workflow.node_spend_telemetry(candidate_id),
+            })
+
+        menu_mode = not bool(batch_entries)
+        if menu_mode and (not menu_entries or not team.has_actionable_menu_capacity(self)):
+            return None
+
+        primary = batch_entries[0] if batch_entries else menu_entries[0]
+        menu_id_set = {
+            str(m["exploration_item"].exploration_id)  # type: ignore[attr-defined]
+            for m in menu_entries
+        }
         current_prompt = self.workflow.render_role_prompt("experimenter/run_experiment.j2", {
             "task_file": self.workflow.task.current_revision_file,
             "runbook_path": self.workflow.runbook_path,
             "shared_cache": self.workflow.shared_cache,
+            "menu_mode": menu_mode,
+            "menu_entries": menu_entries,
+            "wave_index": wave_index,
+            "wave_size": wave_size,
+            "wave_peers": list(wave_peers),
             "artifacts_directory": primary["artifacts_directory"],
             "exploration_item": primary["exploration_item"],
             "ancestor_ids": primary["ancestor_ids"],
             "exploration_record_path": primary["exploration_record_path"],
             "report_path": primary["report_path"],
             "report_markdown_path": primary["report_markdown_path"],
-            "resource_grant": primary["resource_grant"],
-            "leased_units": primary["leased_units"],
-            "node_spend": primary["node_spend"],
-            "resumed_interrupted": primary["resumed_interrupted"],
-            "interrupted_note": primary["interrupted_note"],
+            "resource_grant": primary.get("resource_grant", ""),
+            "leased_units": primary.get("leased_units", []),
+            "node_spend": primary.get("node_spend"),
+            "resumed_interrupted": primary.get("resumed_interrupted", False),
+            "interrupted_note": primary.get("interrupted_note"),
             "batch_assignments": batch_entries if len(batch_entries) > 1 else [],
             "inventory": team.resource_units,
-            "free_units": list(free_units(team)),
+            "free_units": list(free_now),
             "allocations": resource_assignments(team),
             "warm_context": describe_member_warm_state(team, self),
+            "warm_resources": describe_warm_units(team),
             "active_experiments": [
                 run
                 for run in describe_member_runs(team, self)
@@ -232,29 +325,48 @@ class ExperimenterAgent(BaseAgent):
             "queued_experiments": [
                 q
                 for q in queued_experiment_summaries(team, self)
-                if str(q["exploration_id"]) not in assigned_id_set
+                if str(q["exploration_id"]) not in (assigned_id_set | menu_id_set)
             ],
             "comparison_catalog": exploration_pool.comparison_catalog(),
             "tool": report_tool,
             "track_tool": track_tool,
+            "claim_tool": claim_tool,
+            "return_tool": return_tool,
         })
 
         def unsettled_ids() -> list[str]:
+            owned_targets = [*dict.fromkeys((*(eid for eid, _ in assignments), *self.turn_claimed_ids))]
             return [
                 eid
-                for eid, _ in assignments
+                for eid in owned_targets
                 if (entry := team.entries.get(eid)) is not None
                 and entry.is_active_assignment
+                and entry.owner is self
                 and eid not in self.turn_settled_ids
             ]
 
+        def is_turn_complete() -> bool:
+            if unsettled_ids():
+                return False
+            if not menu_mode:
+                return True
+            return bool(self.turn_settled_ids) or not team.has_actionable_menu_capacity(self)
+
         def build_settle_prompt(remaining_ids: list[str]) -> str:
+            if not remaining_ids and menu_mode:
+                return (
+                    f"Act on the pending experiment menu now: call `{claim_tool}(exploration_id=..., resource_ids=[...], reason=...)` "
+                    f"on your chosen high-value candidate(s) and settle each claimed item via `{track_tool}` or `{report_tool}`, "
+                    f"return duplicate or already-falsified queued items via `{return_tool}(exploration_id=..., reason=..., retire=...)`, "
+                    f"or defer on occupied/multi-unit capacity via `{track_tool}(exploration_id=..., state='waiting_for_capacity', required_units=..., note=...)`."
+                )
             return (
-                f"Settle remaining assigned item(s) {remaining_ids} without starting duplicate commands: "
+                f"Settle remaining claimed/assigned item(s) {remaining_ids} without starting duplicate commands: "
                 f"for each unsettled item, if its job is running in the background, register it with "
                 f"`{track_tool}(exploration_id=..., state='running', experiment_commands=[...], estimated_seconds=..., note=..., pid=...)`; "
                 f"if not started and active team runs occupy the needed capacity, defer it with "
                 f"`{track_tool}(exploration_id=..., state='waiting_for_capacity', required_units=..., note=...)`; "
+                f"if not started and pre-launch inspection found a duplicate or fixable defect, call `{return_tool}(exploration_id=..., reason=..., retire=...)`; "
                 f"otherwise write its `experiment_report.md` and `experiment_report.json` from existing artifacts only and call "
                 f"`{report_tool}(exploration_id=...)`. Set resources_released only if reuse is confirmed safe."
             )
@@ -265,11 +377,16 @@ class ExperimenterAgent(BaseAgent):
         self.current_usage_node_ids = tuple(dict.fromkeys(eid for eid, _ in assignments))
         try:
             while attempts_used < limit:
-                remaining = unsettled_ids()
-                if not remaining:
+                if is_turn_complete():
                     return None
+                remaining = unsettled_ids()
+                previous_settled = len(self.turn_settled_ids)
                 previous_remaining = len(remaining)
-                expected = self.dispatch_tools if first_turn else self.settle_tools
+                expected = (
+                    self.dispatch_tools
+                    if (first_turn or (menu_mode and not remaining))
+                    else self.settle_tools
+                )
                 first_turn = False
                 settle_prompt = build_settle_prompt(remaining)
                 submitted = await self.request_submission(
@@ -277,12 +394,15 @@ class ExperimenterAgent(BaseAgent):
                     expected,
                     max_attempts=limit - attempts_used,
                     retry_prompt=settle_prompt,
-                    is_step_complete=lambda: not unsettled_ids(),
+                    is_step_complete=is_turn_complete,
                 )
-                remaining = unsettled_ids()
-                if not remaining:
+                if is_turn_complete():
                     return None
-                if len(remaining) < previous_remaining:
+                remaining = unsettled_ids()
+                made_progress = len(self.turn_settled_ids) > previous_settled or (
+                    bool(previous_remaining) and len(remaining) < previous_remaining
+                )
+                if made_progress:
                     attempts_used = 0
                 else:
                     attempts_used += self.step_tool_calls.attempt_number if self.step_tool_calls else 1
@@ -402,6 +522,60 @@ class ExperimenterAgent(BaseAgent):
         finally:
             self.current_usage_node_ids = ()
         return "Experiment status-check attempts exhausted."
+
+    async def reclaim_cleanup_holds(self, cleanup_ids: tuple[str, ...]) -> None:
+        """Verify host resource cleanup and call `confirm_experiment_cleanup` for `cleanup_pending` holds."""
+        team = self.workflow.experiments
+        await self.agent_runtime.wait_for_operator_turn()
+
+        def remaining_holds() -> list[str]:
+            return [
+                item_id
+                for item_id in cleanup_ids
+                if (entry := team.entries.get(item_id)) is not None
+                and entry.mode == "team"
+                and entry.phase == "cleanup_pending"
+            ]
+
+        pending = remaining_holds()
+        if not pending:
+            return
+        cleanup_tool = confirm_experiment_cleanup.__name__
+        lines = [
+            (
+                "Interrupted experiment(s) are holding shared resource leases in `cleanup_pending` state. "
+                "Do NOT touch active peer runs; for each item below, verify its prior processes/services "
+                "are stopped (terminating any stragglers and confirming GPUs/ports are clean), then call "
+                f"`{cleanup_tool}(exploration_id=..., evidence=...)` to release its held units:"
+            ),
+            f"Runbook: `{self.workflow.runbook_path}`",
+        ]
+        for item_id in pending:
+            entry = team.entries[item_id]
+            item = self.workflow.exploration_pool.get(item_id)
+            record_path = self.workflow.exploration_pool.exploration_record_path(
+                item_id, name=item.name
+            )
+            lines.append(
+                f"- Item {item_id} ({item.name}): held_units={list(entry.leased_units)}, "
+                f"commands={list(item.experiment_commands)}, record=`{record_path}`"
+            )
+        prompt = "\n".join(lines)
+        retry_prompt = (
+            f"Call `{cleanup_tool}(exploration_id=..., evidence=...)` for each verified clean item "
+            f"among {pending} after confirming its processes and resources are released."
+        )
+        self.current_usage_node_ids = tuple(dict.fromkeys(pending))
+        try:
+            await self.request_submission(
+                prompt,
+                self.cleanup_tools,
+                max_attempts=max(1, self.workflow_config.max_attempts),
+                retry_prompt=retry_prompt,
+                is_step_complete=lambda: not remaining_holds(),
+            )
+        finally:
+            self.current_usage_node_ids = ()
 
     # ------------------------------------------------------------------
     # Unsettled cleanup fallback

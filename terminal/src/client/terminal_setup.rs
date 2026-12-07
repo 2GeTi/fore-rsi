@@ -48,6 +48,7 @@ pub(super) fn setup_terminal_with_capabilities(
     ratatui::init();
     let mut terminal_guard = TerminalGuard {
         host_escape_disambiguation_active: false,
+        host_kitty_graphics_supported: false,
         host_sgr_pixel_mouse: None,
         buffered_host_input: Vec::new(),
         reset_keyboard_enhancements: false,
@@ -124,6 +125,7 @@ pub(super) fn setup_terminal_with_capabilities(
     execute!(io::stdout(), DisableLineWrap)?;
 
     terminal_guard.host_escape_disambiguation_active = host_probe.escape_disambiguation;
+    terminal_guard.host_kitty_graphics_supported = host_probe.kitty_graphics;
     terminal_guard.host_sgr_pixel_mouse = host_probe.sgr_pixel_mouse;
     terminal_guard.buffered_host_input = buffered_host_input;
     Ok(terminal_guard)
@@ -136,6 +138,7 @@ pub(super) fn should_enable_host_color_scheme_reports(enable_client_protocols: b
 /// Guard that restores the terminal when dropped.
 pub(super) struct TerminalGuard {
     host_escape_disambiguation_active: bool,
+    host_kitty_graphics_supported: bool,
     host_sgr_pixel_mouse: Option<bool>,
     buffered_host_input: Vec<u8>,
     reset_keyboard_enhancements: bool,
@@ -158,6 +161,7 @@ const MAX_BUFFERED_HOST_INPUT: usize = 64 * 1024;
 #[derive(Default)]
 struct HostKeyboardProbeResponses {
     flags: Option<u16>,
+    kitty_graphics: Option<bool>,
     sgr_pixel_mouse_status: Option<u8>,
     primary_device_attributes: bool,
 }
@@ -166,17 +170,45 @@ struct HostKeyboardProbeResponses {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct HostTerminalProbe {
     pub(super) escape_disambiguation: bool,
+    pub(super) kitty_graphics: bool,
     /// None when the host did not answer; exact pixel input stays disabled.
     pub(super) sgr_pixel_mouse: Option<bool>,
 }
 
 #[cfg(not(windows))]
+fn host_may_probe_apc_env(term: Option<&str>, term_program: Option<&str>) -> bool {
+    if term_program.is_some_and(|prog| prog.eq_ignore_ascii_case("apple_terminal")) {
+        return false;
+    }
+    let Some(term) = term.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    let lower = term.to_ascii_lowercase();
+    !matches!(lower.as_str(), "dumb" | "linux" | "cons25" | "ansi")
+        && !lower.starts_with("vt1")
+        && !lower.starts_with("vt2")
+        && !lower.starts_with("nsterm")
+}
+
+#[cfg(not(windows))]
+fn host_may_probe_apc() -> bool {
+    host_may_probe_apc_env(
+        std::env::var("TERM").ok().as_deref(),
+        std::env::var("TERM_PROGRAM").ok().as_deref(),
+    )
+}
+
+#[cfg(not(windows))]
 fn query_host_capabilities(query_keyboard: bool) -> (HostTerminalProbe, Vec<u8>) {
+    const FULL_WITH_KITTY_GRAPHICS_QUERY: &[u8] =
+        b"\x1b[?1016$p\x1b[?u\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
     const FULL_QUERY: &[u8] = b"\x1b[?1016$p\x1b[?u\x1b[c";
     const PIXEL_MOUSE_QUERY: &[u8] = b"\x1b[?1016$p\x1b[c";
 
     let mut buffered_input = Vec::new();
-    let query = if query_keyboard {
+    let query = if query_keyboard && host_may_probe_apc() {
+        FULL_WITH_KITTY_GRAPHICS_QUERY
+    } else if query_keyboard {
         FULL_QUERY
     } else {
         PIXEL_MOUSE_QUERY
@@ -245,6 +277,8 @@ fn host_terminal_probe(responses: &HostKeyboardProbeResponses) -> HostTerminalPr
     };
     HostTerminalProbe {
         escape_disambiguation: host_escape_disambiguation_confirmed(responses),
+        kitty_graphics: responses.primary_device_attributes
+            && responses.kitty_graphics == Some(true),
         sgr_pixel_mouse,
     }
 }
@@ -282,6 +316,14 @@ fn consume_host_keyboard_probe_responses(
             let Some(control_string_end) = control_string_end else {
                 break;
             };
+            let slice = &buffered_input[offset..offset + control_string_end];
+            if slice.starts_with(b"\x1b_Gi=31;") && slice.ends_with(b"\x1b\\") {
+                if !responses.primary_device_attributes {
+                    responses.kitty_graphics = Some(slice == b"\x1b_Gi=31;OK\x1b\\");
+                }
+                buffered_input.drain(offset..offset + control_string_end);
+                continue;
+            }
             offset += control_string_end;
             continue;
         }
@@ -383,8 +425,18 @@ fn host_control_string_end(bytes: &[u8]) -> Option<Option<usize>> {
 }
 
 #[cfg(windows)]
-fn query_host_capabilities(_query_keyboard: bool) -> (HostTerminalProbe, Vec<u8>) {
-    (HostTerminalProbe::default(), Vec::new())
+fn query_host_capabilities(query_keyboard: bool) -> (HostTerminalProbe, Vec<u8>) {
+    let kitty_graphics = query_keyboard
+        && (std::env::var_os("KITTY_WINDOW_ID").is_some()
+            || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+            || std::env::var_os("WEZTERM_EXECUTABLE").is_some());
+    (
+        HostTerminalProbe {
+            kitty_graphics,
+            ..HostTerminalProbe::default()
+        },
+        Vec::new(),
+    )
 }
 
 pub(super) fn write_host_color_scheme_report_mode(
@@ -806,6 +858,10 @@ impl TerminalGuard {
         self.host_escape_disambiguation_active
     }
 
+    pub(super) fn host_kitty_graphics_supported(&self) -> bool {
+        self.host_kitty_graphics_supported
+    }
+
     /// Whether the host answered that it supports SGR pixel mouse reports.
     pub(super) fn host_sgr_pixel_mouse(&self) -> Option<bool> {
         self.host_sgr_pixel_mouse
@@ -972,6 +1028,7 @@ mod tests {
     ) -> TerminalGuard {
         TerminalGuard {
             host_escape_disambiguation_active: kitty_confirmed,
+            host_kitty_graphics_supported: kitty_confirmed,
             host_sgr_pixel_mouse: None,
             buffered_host_input: Vec::new(),
             reset_keyboard_enhancements: client_protocols,
@@ -1224,6 +1281,53 @@ mod tests {
             buffered,
             b"a\x1b[?7;1ub\x1b[?65536uc\x1b[?1016;5$y\x1b[?1006;2$y"
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn host_kitty_graphics_probe_detects_ok_and_skips_non_apc_terminals() {
+        assert!(!host_may_probe_apc_env(
+            Some("xterm-256color"),
+            Some("Apple_Terminal")
+        ));
+        assert!(!host_may_probe_apc_env(Some("nsterm"), None));
+        assert!(!host_may_probe_apc_env(Some("dumb"), None));
+        assert!(!host_may_probe_apc_env(Some("linux"), None));
+        assert!(host_may_probe_apc_env(Some("xterm-kitty"), None));
+        assert!(host_may_probe_apc_env(
+            Some("xterm-256color"),
+            Some("ghostty")
+        ));
+
+        let ok_stream = b"pre\x1b[?1016;0$y\x1b[?7u\x1b_Gi=31;OK\x1b\\\x1b[?62;4cpost";
+        for split in 1..ok_stream.len() {
+            let mut buffered = Vec::new();
+            let mut responses = HostKeyboardProbeResponses::default();
+            buffered.extend_from_slice(&ok_stream[..split]);
+            consume_host_keyboard_probe_responses(&mut buffered, &mut responses);
+            buffered.extend_from_slice(&ok_stream[split..]);
+            consume_host_keyboard_probe_responses(&mut buffered, &mut responses);
+
+            assert!(
+                host_terminal_probe(&responses).kitty_graphics,
+                "split {split}"
+            );
+            assert_eq!(buffered, b"prepost", "split {split}");
+        }
+
+        let unsupported = b"\x1b[?1016;0$y\x1b[?62;4c";
+        let mut buffered = unsupported.to_vec();
+        let mut responses = HostKeyboardProbeResponses::default();
+        consume_host_keyboard_probe_responses(&mut buffered, &mut responses);
+        assert!(!host_terminal_probe(&responses).kitty_graphics);
+        assert!(buffered.is_empty());
+
+        let error_reply = b"\x1b_Gi=31;EINVAL:unsupported\x1b\\\x1b[?62;4c";
+        let mut buffered = error_reply.to_vec();
+        let mut responses = HostKeyboardProbeResponses::default();
+        consume_host_keyboard_probe_responses(&mut buffered, &mut responses);
+        assert!(!host_terminal_probe(&responses).kitty_graphics);
+        assert!(buffered.is_empty());
     }
 
     #[test]

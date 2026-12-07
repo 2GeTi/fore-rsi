@@ -25,8 +25,8 @@ from forersi.workflow_runtimes.experiment_report import (
 
 from ..agents.experimenter import ExperimenterAgent
 from ..checkpoint import (
+    EXPERIMENTERS_WORKGROUP_NAME,
     DefaultWorkflowCheckpoint,
-    ExperimenterGroupCheckpoint,
     ExperimentQueueHint,
     InterruptedRunCheckpoint,
 )
@@ -83,16 +83,16 @@ def restore_from_checkpoint(
     priority_owners = {
         entry.owner for entry in checkpoint.interrupted_runs.values() if entry.owner is not None
     }
-    ordered_groups = sorted(
-        (entry.model_copy(deep=True) for entry in checkpoint.experimenter_groups),
-        key=lambda entry: 0
+    ordered_names = sorted(
+        dict.fromkeys(checkpoint.experimenter_pool_agents),
+        key=lambda name: 0
         if (
-            entry.experimenter_name in priority_owners
-            or f"{entry.workgroup_name}/{entry.experimenter_name}" in priority_owners
+            name in priority_owners
+            or f"{EXPERIMENTERS_WORKGROUP_NAME}/{name}" in priority_owners
         )
         else 1,
     )
-    subflow.saved_experimenter_groups = deque(ordered_groups)
+    subflow.saved_experimenter_names = deque(ordered_names)
 
 
 def requeue_saved_experiment(
@@ -504,13 +504,10 @@ async def recover_transient_experimenter(
         if entry.is_active_assignment and entry.owner is member:
             record_fast_shutdown_interruption(subflow, item_id, fallback_owner=member)
 
-    saved_entry = ExperimenterGroupCheckpoint(
-        workgroup_name=member.workgroup.workgroup_name,
-        experimenter_name=member.agent_name,
-    )
+    saved_name = member.agent_name
     await discard_experimenter_member(subflow, member)
-    if saved_entry not in subflow.saved_experimenter_groups:
-        subflow.saved_experimenter_groups.appendleft(saved_entry)
+    if saved_name not in subflow.saved_experimenter_names:
+        subflow.saved_experimenter_names.appendleft(saved_name)
     if subflow.pending_team_revision is None:
         subflow.pending_team_revision = subflow.workflow.task.current_task
     subflow.workflow.save_checkpoint()

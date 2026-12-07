@@ -38,10 +38,15 @@ from pydantic import (
 from rich.cells import cell_len
 
 from forersi.reporting import (
+    BASELINE_ID,
     ComparisonKey,
+    Observation,
     comparable_groups,
     comparison_baseline,
+    format_improvement_percent,
     group_measurements,
+    improvement_percent,
+    relative_improvement_percent,
 )
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.experiment_report import (
@@ -66,7 +71,6 @@ __all__ = [
     "SessionProgress",
     "format_compact_duration",
     "format_seconds",
-    "query_explorations",
     "read_submission",
 ]
 
@@ -106,9 +110,17 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
         "adopted_conditions",
         "workgroup_name",
         "explorer_name",
+        "explorer_model",
         "checker_name",
+        "checker_model",
         "experimenter_name",
+        "experimenter_model",
     }
+)
+ADDITIVE_MODEL_COLUMNS: tuple[str, ...] = (
+    "explorer_model",
+    "checker_model",
+    "experimenter_model",
 )
 UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     name=:name, description=:description, status=:status,
@@ -128,8 +140,9 @@ UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     experiment_result=:experiment_result, experiment_summary=:experiment_summary,
     measurements=:measurements, analysis_summary=:analysis_summary,
     adopted_conditions=:adopted_conditions,
-    workgroup_name=:workgroup_name, explorer_name=:explorer_name,
-    checker_name=:checker_name, experimenter_name=:experimenter_name
+    workgroup_name=:workgroup_name, explorer_name=:explorer_name, explorer_model=:explorer_model,
+    checker_name=:checker_name, checker_model=:checker_model,
+    experimenter_name=:experimenter_name, experimenter_model=:experimenter_model
     WHERE exploration_id=:exploration_id"""
 
 ExplorationItemStatus = Literal[
@@ -183,11 +196,12 @@ class ExplorationSubmission(BaseModel):
         return value
     description: RequiredText = Field(
         description=(
-            "Human-friendly Markdown summary displayed directly in `Work progress -> Proposal`. "
-            "Write 2-3 short, plain-language bullets or sentences explaining: (1) what concrete "
-            "bottleneck or problem this addresses, (2) what change is made and why it helps in "
-            "intuitive terms, and (3) how it will be verified—keeping low-level file paths, "
-            "symbol names, CLI flags, and tensor shapes in `record.md`."
+            "Concise Markdown executive lead displayed at the top of `Work progress -> Proposal` "
+            "(directly above the full detailed technical logic from `record.md`). Write 2-3 clear "
+            "bullets or short sentences stating: (1) the concrete bottleneck or problem addressed, "
+            "(2) the core mechanism change and intuitive reason it helps, and (3) how it is "
+            "verified, while writing the full quantitative reasoning, architecture/algorithm logic, "
+            "invariants, and stage-by-stage design in `record.md`."
         )
     )
     parent_exploration_ids: list[RequiredText] = Field(
@@ -291,8 +305,11 @@ class ExplorationItem(ExplorationSubmission):
     adopted_conditions: list[SingleLineText] = Field(default_factory=list)
     workgroup_name: SingleLineText | None = None
     explorer_name: SingleLineText | None = None
+    explorer_model: SingleLineText | None = None
     checker_name: SingleLineText | None = None
+    checker_model: SingleLineText | None = None
     experimenter_name: SingleLineText | None = None
+    experimenter_model: SingleLineText | None = None
 
     @property
     def adoptable_conditions(self) -> list[str]:
@@ -510,7 +527,8 @@ class ExplorationPool:
                     experiment_commands, estimated_seconds, prior_stage_durations,
                     experiment_duration_seconds, required_units, target_metrics, experiment_result,
                     experiment_summary, measurements, analysis_summary, adopted_conditions,
-                    workgroup_name, explorer_name, checker_name, experimenter_name)
+                    workgroup_name, explorer_name, explorer_model, checker_name, checker_model,
+                    experimenter_name, experimenter_model)
                    VALUES (:exploration_id, :task_revision_number, :name, :description, :status, :branch_stop_reason,
                            :cleanup_pending, :reused_from, :started_at_seconds, :measured_at_seconds,
                            :completed_at_seconds, :evaluation_step, :prior_stage_evaluations,
@@ -518,7 +536,8 @@ class ExplorationPool:
                            :experiment_commands, :estimated_seconds, :prior_stage_durations,
                            :experiment_duration_seconds, :required_units, :target_metrics, :experiment_result,
                            :experiment_summary, :measurements, :analysis_summary, :adopted_conditions,
-                           :workgroup_name, :explorer_name, :checker_name, :experimenter_name)""",
+                           :workgroup_name, :explorer_name, :explorer_model, :checker_name, :checker_model,
+                           :experimenter_name, :experimenter_model)""",
                 row_values(item),
             )
 
@@ -724,84 +743,6 @@ class ExplorationPool:
                 for item in items
                 if item.task_revision_number == task_revision_number
             ]
-
-    def query_items(
-        self,
-        *,
-        exploration_ids: Sequence[str] | None = None,
-        statuses: Sequence[str] | None = None,
-        parent_id: str | None = None,
-        condition: str | None = None,
-        metric: str | None = None,
-        query: str | None = None,
-        limit: int = 20,
-        offset: int = 0,
-    ) -> tuple[int, builtins.list[ExplorationItem]]:
-        """Filter exploration items from the coherent snapshot cache and return `(total, page)`.
-
-        Supports bounded read-only lineage search across large pools (hundreds to thousands of
-        nodes) without injecting the entire `report.md` history into every role prompt.
-        """
-        with self.cache_lock:
-            try:
-                items = self.refresh_snapshot_cache(require_db=False)
-            except FileNotFoundError:
-                return (0, [])
-            id_set = (
-                {eid.strip().lstrip("#") for eid in exploration_ids if eid.strip()}
-                if exploration_ids
-                else None
-            )
-            status_set = {st.strip() for st in statuses if st.strip()} if statuses else None
-            clean_parent = parent_id.strip().lstrip("#") if parent_id and parent_id.strip() else None
-            cond_needle = condition.strip().lower() if condition and condition.strip() else None
-            metric_needle = metric.strip().lower() if metric and metric.strip() else None
-            text_needle = query.strip().lower() if query and query.strip() else None
-
-            matched: list[ExplorationItem] = []
-            for item in items:
-                if id_set is not None and (item.exploration_id or "") not in id_set:
-                    continue
-                if status_set is not None and item.status not in status_set:
-                    continue
-                if clean_parent is not None and clean_parent not in item.parent_exploration_ids:
-                    continue
-                if cond_needle is not None and not (
-                    any(cond_needle in m.condition.lower() for m in item.measurements)
-                    or any(cond_needle in t.condition.lower() for t in item.target_metrics)
-                ):
-                    continue
-                if metric_needle is not None and not (
-                    any(metric_needle in m.metric.lower() for m in item.measurements)
-                    or any(metric_needle in t.metric.lower() for t in item.target_metrics)
-                ):
-                    continue
-                if text_needle is not None:
-                    haystack = "\n".join(
-                        part
-                        for part in (
-                            item.exploration_id or "",
-                            item.name,
-                            item.description,
-                            item.experiment_summary or "",
-                            item.analysis_summary or "",
-                            item.branch_stop_reason or "",
-                            item.workgroup_name or "",
-                            item.explorer_name or "",
-                            item.checker_name or "",
-                        )
-                        if part
-                    ).lower()
-                    if text_needle not in haystack:
-                        continue
-                matched.append(item)
-
-            start = max(0, int(offset))
-            page_size = max(1, int(limit))
-            return (
-                len(matched),
-                [item.model_copy(deep=True) for item in matched[start : start + page_size]],
-            )
 
     def is_empty(self) -> bool:
         """Return True when no exploration items (including baseline `#0`) have been registered yet."""
@@ -1055,10 +996,11 @@ class ExplorationPool:
         return summary
 
     def comparison_catalog(self) -> builtins.list[dict[str, object]]:
-        """Return canonical comparison keys across declared `target_metrics` and observed measurements.
+        """Return canonical comparison keys with `#0` baseline, strongest node, and expected target.
 
-        Consumed by Explorer and Experimenter prompt templates so parallel branches reuse
-        identical `(condition, metric, unit, direction)` tuples and see resolved `#0` baselines.
+        Consumed by reports and role prompt templates so parallel branches reuse identical
+        `(condition, metric, unit, direction)` tuples and compare progress against `#0`, the
+        strongest valid node so far, and any expected target declared on `#0`.
         """
         with self.cache_lock:
             try:
@@ -1073,18 +1015,33 @@ class ExplorationPool:
             comparable = comparable_groups(items, grouped)
             ordered_keys: list[ComparisonKey] = []
             seen: set[ComparisonKey] = set()
+            expected_by_key: dict[ComparisonKey, float] = {}
             for item in items:
                 if item.status == "rejected":
                     continue
+                is_base = item.exploration_id == BASELINE_ID
                 for target in item.target_metrics:
                     key = target.comparison_key()
                     if key not in seen:
                         seen.add(key)
                         ordered_keys.append(key)
+                    if is_base and target.expected_value is not None:
+                        expected_by_key[key] = target.expected_value
             for key in comparable:
                 if key not in seen:
                     seen.add(key)
                     ordered_keys.append(key)
+
+            settled_non_base_indices = [
+                idx
+                for idx, item in enumerate(items)
+                if item.exploration_id != BASELINE_ID and item.status in ("mature", "retired")
+            ]
+            status_by_id = {
+                item.exploration_id: item.status
+                for item in items
+                if item.exploration_id is not None
+            }
 
             catalog: list[dict[str, object]] = []
             for key in ordered_keys:
@@ -1093,25 +1050,75 @@ class ExplorationPool:
                 resolved = (
                     comparison_baseline(observations, baseline_index) if observations else None
                 )
-                catalog.append(
-                    {
-                        "condition": condition,
-                        "metric": metric,
-                        "unit": unit,
-                        "direction": direction,
-                        "baseline_value": resolved.value if resolved is not None else None,
-                        "baseline_source": (
-                            f"#{resolved.source.exploration_id}"
-                            + (
-                                " (reference)"
-                                if resolved.source.measurement.status == "reference"
-                                else ""
-                            )
-                            if resolved is not None
-                            else None
-                        ),
-                    }
+                best_obs: Observation | None = None
+                best_oriented: float | None = None
+                for obs in observations:
+                    if obs.measurement.status != "valid" or obs.measurement.value is None:
+                        continue
+                    val = obs.measurement.value
+                    oriented = val if direction == "higher" else -val
+                    if best_obs is None or best_oriented is None or oriented > best_oriented:
+                        best_obs = obs
+                        best_oriented = oriented
+                    elif (
+                        oriented == best_oriented
+                        and status_by_id.get(obs.exploration_id) == "mature"
+                        and status_by_id.get(best_obs.exploration_id) != "mature"
+                    ):
+                        best_obs = obs
+
+                best_value = (
+                    best_obs.measurement.value
+                    if best_obs is not None
+                    else None
                 )
+                best_source = f"#{best_obs.exploration_id}" if best_obs is not None else None
+                best_gain = (
+                    improvement_percent(best_obs.measurement, resolved)
+                    if best_obs is not None and best_obs.exploration_id != BASELINE_ID
+                    else None
+                )
+                best_vs_baseline = (
+                    format_improvement_percent(best_gain) if best_gain is not None else None
+                )
+                settled_since_best = (
+                    sum(1 for idx in settled_non_base_indices if idx > best_obs.index)
+                    if best_obs is not None
+                    else 0
+                )
+                expected_value = expected_by_key.get(key)
+                exp_rel = (
+                    relative_improvement_percent(best_obs.measurement, expected_value)
+                    if best_obs is not None and expected_value is not None
+                    else None
+                )
+                best_vs_expected = (
+                    format_improvement_percent(exp_rel) if exp_rel is not None else None
+                )
+                row: dict[str, object] = {
+                    "condition": condition,
+                    "metric": metric,
+                    "unit": unit,
+                    "direction": direction,
+                    "baseline_value": resolved.value if resolved is not None else None,
+                    "baseline_source": (
+                        f"#{resolved.source.exploration_id}"
+                        + (
+                            " (reference)"
+                            if resolved.source.measurement.status == "reference"
+                            else ""
+                        )
+                        if resolved is not None
+                        else None
+                    ),
+                    "best_value": best_value,
+                    "best_source": best_source,
+                    "best_vs_baseline": best_vs_baseline,
+                    "settled_since_best": settled_since_best,
+                    "expected_value": expected_value,
+                    "best_vs_expected": best_vs_expected,
+                }
+                catalog.append(row)
             self.cached_catalog = tuple(catalog)
             return [dict(row) for row in self.cached_catalog]
 
@@ -1393,9 +1400,19 @@ class ExplorationPool:
                 adopted_conditions TEXT NOT NULL DEFAULT '[]',
                 workgroup_name TEXT,
                 explorer_name TEXT,
+                explorer_model TEXT,
                 checker_name TEXT,
-                experimenter_name TEXT
+                checker_model TEXT,
+                experimenter_name TEXT,
+                experimenter_model TEXT
             )""")
+            existing_cols = {
+                row["name"]
+                for row in database.execute("PRAGMA table_info(explorations)").fetchall()
+            }
+            for col_name in ADDITIVE_MODEL_COLUMNS:
+                if col_name not in existing_cols:
+                    database.execute(f"ALTER TABLE explorations ADD COLUMN {col_name} TEXT")
             validate_exploration_schema(database)
             database.execute("""CREATE TABLE IF NOT EXISTS session_progress (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1415,89 +1432,6 @@ class ExplorationPool:
                 text = progress_markdown(item_from_row(row))
                 if not path.exists() or path.read_text(encoding="utf-8") != text:
                     write_private_text(path, text)
-
-
-MAX_QUERY_EXPLORATIONS_LIMIT = 50
-
-
-async def query_explorations(
-    exploration_ids: list[str] | None = None,
-    statuses: list[ExplorationItemStatus] | None = None,
-    parent_id: str | None = None,
-    condition: str | None = None,
-    metric: str | None = None,
-    query: str | None = None,
-    limit: int = 20,
-    offset: int = 0,
-    *,
-    exploration_pool: ExplorationPool,
-) -> dict[str, object]:
-    """Search and paginate exploration lineage nodes without reading the full `report.md` table.
-
-    Filter by `exploration_ids` (e.g. `["0", "12"]`), `statuses` (e.g. `["mature", "retired"]`),
-    direct `parent_id`, measurement `condition` or `metric` substring, or case-insensitive `query`
-    text across names, descriptions, outcomes, conclusions, and workgroups. Returns `total`,
-    `offset`, `limit` (`1..50`), and compact `items` with `record_path` and `progress_path`.
-    """
-    clamped_limit = max(1, min(int(limit), MAX_QUERY_EXPLORATIONS_LIMIT))
-    clamped_offset = max(0, int(offset))
-    total, page = exploration_pool.query_items(
-        exploration_ids=exploration_ids,
-        statuses=statuses,
-        parent_id=parent_id,
-        condition=condition,
-        metric=metric,
-        query=query,
-        limit=clamped_limit,
-        offset=clamped_offset,
-    )
-    items_out: list[dict[str, object]] = []
-    live_elapsed = exploration_pool.sample_elapsed_seconds()
-    for item in page:
-        eid = item.exploration_id or ""
-        item_dir = exploration_pool.item_directory(eid, item.name)
-        entry: dict[str, object] = {
-            "exploration_id": eid,
-            "name": item.name,
-            "status": item.status,
-            "parents": item.parent_exploration_ids,
-            "description": item.description,
-            "record_path": str((item_dir / EXPLORATION_RECORD_FILENAME).resolve()),
-            "progress_path": str((item_dir / PROGRESS_FILENAME).resolve()),
-        }
-        if (node_dur := item.node_duration_seconds(live_elapsed)) is not None and node_dur > 0:
-            entry["duration_seconds"] = node_dur
-        if item.workgroup_name:
-            entry["workgroup"] = item.workgroup_name
-        if item.reused_from:
-            entry["reused_from"] = item.reused_from
-        if item.adopted_conditions:
-            entry["adopted_conditions"] = item.adopted_conditions
-        if item.experiment_summary:
-            entry["experiment_summary"] = item.experiment_summary
-        if item.analysis_summary:
-            entry["analysis_summary"] = item.analysis_summary
-        if item.branch_stop_reason:
-            entry["branch_stop_reason"] = item.branch_stop_reason
-        if item.measurements:
-            entry["measurements"] = [
-                {
-                    "condition": m.condition,
-                    "metric": m.metric,
-                    "value": m.value,
-                    "unit": m.unit,
-                    "direction": m.direction,
-                    "status": m.status,
-                }
-                for m in item.measurements
-            ]
-        items_out.append(entry)
-    return {
-        "total": total,
-        "offset": clamped_offset,
-        "limit": clamped_limit,
-        "items": items_out,
-    }
 
 
 # ------------------------------------------------------------------
@@ -1560,7 +1494,10 @@ def validate_exploration_schema(database: sqlite3.Connection) -> None:
         row["name"]
         for row in database.execute("PRAGMA table_info(explorations)").fetchall()
     }
-    if columns != EXPECTED_EXPLORATION_COLUMNS:
+    if columns not in (
+        EXPECTED_EXPLORATION_COLUMNS,
+        EXPECTED_EXPLORATION_COLUMNS - frozenset(ADDITIVE_MODEL_COLUMNS),
+    ):
         raise ValueError("ExplorationPool 'explorations' table uses an incompatible schema.")
 
 
@@ -1615,10 +1552,23 @@ def progress_markdown(item: ExplorationItem) -> str:
     )
     summary = f"- Experiment: {item.experiment_summary}\n" if item.experiment_summary else ""
     reused = f"- Reused from: `{item.reused_from}`\n" if item.reused_from else ""
+    role_bits: list[str] = []
+    for role_label, agent_name, model_name in (
+        ("Explorer", item.explorer_name, item.explorer_model),
+        ("Checker", item.checker_name, item.checker_model),
+        ("Experimenter", item.experimenter_name, item.experimenter_model),
+    ):
+        if agent_name and model_name:
+            role_bits.append(f"{role_label}: `{agent_name}` (`{model_name}`)")
+        elif agent_name:
+            role_bits.append(f"{role_label}: `{agent_name}`")
+        elif model_name:
+            role_bits.append(f"{role_label}: `{model_name}`")
+    owners_line = f"- Attribution: {', '.join(role_bits)}\n" if role_bits else ""
     status = "blocked" if item.cleanup_pending else item.status
     header = (
         f"# Exploration {item.exploration_id}: {item.name}\n\n{item.description}\n\n"
-        f"- Status: `{status}`\n{reused}"
+        f"- Status: `{status}`\n{reused}{owners_line}"
         f"- Parents: {parents}\n- Recorded checkout: {checkout}\n{node_duration_line}{timing_line}{summary}\n"
         f"[Detailed exploration record]({EXPLORATION_RECORD_FILENAME})\n"
     )
@@ -1699,8 +1649,11 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "adopted_conditions": json.dumps(item.adopted_conditions, ensure_ascii=False),
         "workgroup_name": item.workgroup_name,
         "explorer_name": item.explorer_name,
+        "explorer_model": item.explorer_model,
         "checker_name": item.checker_name,
+        "checker_model": item.checker_model,
         "experimenter_name": item.experimenter_name,
+        "experimenter_model": item.experimenter_model,
     }
 
 

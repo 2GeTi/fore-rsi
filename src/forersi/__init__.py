@@ -26,14 +26,9 @@ if TYPE_CHECKING:
         ReasoningEffort,
         WorkflowConfig,
     )
+    from forersi.rsi_workflows import load_workflow_class_from_directory
     from forersi.rsi_workflows.default.workflow import DefaultWorkflow
     from forersi.rsi_workflows.inference.workflow import InferenceWorkflow
-    from forersi.rsi_workflows.meta.agents import MetaArchitectAgent, MetaCheckerAgent
-    from forersi.rsi_workflows.meta.workflow import (
-        MetaDefaultWorkflow,
-        MetaInferenceWorkflow,
-        build_meta_workflow_class,
-    )
     from forersi.workflow_runtimes.agent_scheduler import (
         AgentAllocation,
         AgentScheduler,
@@ -46,17 +41,16 @@ if TYPE_CHECKING:
         InboxMessage,
     )
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow, SharedCache
-    from forersi.workflow_runtimes.exploration_pool import query_explorations
     from forersi.workflow_runtimes.knowledge_base import (
         KnowledgeBase,
         KnowledgeEntry,
         KnowledgeKind,
         knowledge_template_path,
         record_knowledge_entry,
+        remove_knowledge_entry,
         validate_knowledge_markdown,
         validate_knowledge_tree,
     )
-    from forersi.workflow_runtimes.meta_workflow_store import MetaWorkflowStore
     from forersi.workflow_runtimes.run_state import WorkflowState
     from forersi.workflow_runtimes.trajectory_digest import (
         build_trajectory_digest,
@@ -81,11 +75,6 @@ LAZY_EXPORTS = {
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge_base:KnowledgeEntry",
     "KnowledgeKind": "forersi.workflow_runtimes.knowledge_base:KnowledgeKind",
     "MemberUsage": "forersi.agent_runtimes.usage:MemberUsage",
-    "MetaArchitectAgent": "forersi.rsi_workflows.meta.agents:MetaArchitectAgent",
-    "MetaCheckerAgent": "forersi.rsi_workflows.meta.agents:MetaCheckerAgent",
-    "MetaDefaultWorkflow": "forersi.rsi_workflows.meta.workflow:MetaDefaultWorkflow",
-    "MetaInferenceWorkflow": "forersi.rsi_workflows.meta.workflow:MetaInferenceWorkflow",
-    "MetaWorkflowStore": "forersi.workflow_runtimes.meta_workflow_store:MetaWorkflowStore",
     "ModelPricing": "forersi.agent_runtimes.pricing:ModelPricing",
     "PricingTier": "forersi.agent_runtimes.pricing:PricingTier",
     "Quota": "forersi.workflow_runtimes.agent_scheduler:Quota",
@@ -97,14 +86,14 @@ LAZY_EXPORTS = {
     "Workgroups": "forersi.workflow_runtimes.workgroup:Workgroups",
     "WorkflowConfig": "forersi.config:WorkflowConfig",
     "WorkflowState": "forersi.workflow_runtimes.run_state:WorkflowState",
-    "build_meta_workflow_class": "forersi.rsi_workflows.meta.workflow:build_meta_workflow_class",
     "build_trajectory_digest": "forersi.workflow_runtimes.trajectory_digest:build_trajectory_digest",
     "collect_session_usage": "forersi.agent_runtimes.usage:collect_session_usage",
     "inspect_session_trajectories": "forersi.workflow_runtimes.trajectory_digest:inspect_session_trajectories",
     "knowledge_template_path": "forersi.workflow_runtimes.knowledge_base:knowledge_template_path",
-    "query_explorations": "forersi.workflow_runtimes.exploration_pool:query_explorations",
+    "load_workflow_class_from_directory": "forersi.rsi_workflows:load_workflow_class_from_directory",
     "record_knowledge_entry": "forersi.workflow_runtimes.knowledge_base:record_knowledge_entry",
     "register_agent_tool": "forersi.agent_runtimes.tool_mcp:register_agent_tool",
+    "remove_knowledge_entry": "forersi.workflow_runtimes.knowledge_base:remove_knowledge_entry",
     "validate_knowledge_markdown": "forersi.workflow_runtimes.knowledge_base:validate_knowledge_markdown",
     "validate_knowledge_tree": "forersi.workflow_runtimes.knowledge_base:validate_knowledge_tree",
 }
@@ -126,11 +115,6 @@ __all__ = [
     "KnowledgeEntry",
     "KnowledgeKind",
     "MemberUsage",
-    "MetaArchitectAgent",
-    "MetaCheckerAgent",
-    "MetaDefaultWorkflow",
-    "MetaInferenceWorkflow",
-    "MetaWorkflowStore",
     "ModelPricing",
     "PricingTier",
     "Quota",
@@ -142,14 +126,14 @@ __all__ = [
     "WorkflowState",
     "Workgroup",
     "Workgroups",
-    "build_meta_workflow_class",
     "build_trajectory_digest",
     "collect_session_usage",
     "inspect_session_trajectories",
     "knowledge_template_path",
-    "query_explorations",
+    "load_workflow_class_from_directory",
     "record_knowledge_entry",
     "register_agent_tool",
+    "remove_knowledge_entry",
     "validate_knowledge_markdown",
     "validate_knowledge_tree",
 ]

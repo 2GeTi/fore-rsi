@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""MCP tool handlers exposed to `ExperimenterAgent` for leases, capacity, tracking, cleanup, and reports.
+"""MCP tool handlers exposed to `ExperimenterAgent` for menu claims, leases, tracking, cleanup, and reports.
 
-Docstrings on `set_experiment_resources`, `set_experiment_capacity`, `track_experiment`,
-`list_experiments`, `confirm_experiment_cleanup`, and `submit_experiment_report` are surfaced
-directly to the Experimenter LLM; shared-pool exclusivity, proactive concurrency opt-in,
-anti-starvation coalescing, and PID/timer reminders live in `ExperimentSubflow`.
+Docstrings on `claim_experiment`, `return_queued_experiment`, `set_experiment_resources`,
+`set_experiment_capacity`, `track_experiment`, `list_experiments`, `confirm_experiment_cleanup`,
+and `submit_experiment_report` are surfaced directly to the Experimenter LLM; shared-pool
+exclusivity, atomic claim arbitration, capacity coalescing, and PID/timer reminders live in
+`ExperimentSubflow`.
 """
 
 from typing import TYPE_CHECKING, Literal
@@ -21,6 +22,76 @@ if TYPE_CHECKING:
     from .agent import ExperimenterAgent
 
 
+async def claim_experiment(
+    exploration_id: RequiredText,
+    resource_ids: list[RequiredText],
+    reason: RequiredText,
+    *,
+    experimenter: "ExperimenterAgent",
+) -> dict[str, object]:
+    """Atomically claim a queued candidate from the pending menu and lease `resource_ids` for it.
+
+    Inspect the pending queue menu, metric progress (baseline, strongest node, expected target),
+    warm units, and active peer runs, then claim your chosen candidate(s) onto free units in
+    `free_resources` (or onto your own leased unit when multiplexing), including your intended
+    physical `host=... devices=... port=...` placement in `reason` so peer Experimenters launching
+    concurrently see your physical reservation immediately in `peer_active_runs`. If a peer
+    Experimenter claimed the same item or resource unit moments earlier, this tool returns an error
+    listing the remaining unclaimed queue items and currently free units so you can pick another
+    item immediately in the same turn. Settle every claimed item before ending your turn via
+    `track_experiment`, `submit_experiment_report`, or `return_queued_experiment`.
+    """
+    try:
+        return experimenter.workflow.experiments.claim_member_experiment(
+            experimenter,
+            exploration_id,
+            resource_ids,
+            reason,
+        )
+    except ValueError as error:
+        raise ToolError(str(error)) from error
+
+
+async def return_queued_experiment(
+    exploration_id: RequiredText,
+    reason: RequiredText,
+    retire: bool = True,
+    *,
+    experimenter: "ExperimenterAgent",
+) -> dict[str, object]:
+    """Return or retire an unstarted queued candidate without spending hardware runtime.
+
+    Use `retire=True` (default) when a queued candidate is a duplicate twin of an active or settled
+    run, repeats a mechanism already falsified by recent measurements, or has a pre-run expected
+    ceiling strictly below the current strongest node with no orthogonal synthesis value. Use
+    `retire=False` when a high-value candidate has a fixable pre-launch `experiment_spec` or
+    workspace defect that an Explorer should repair in-node before spending GPU hours. Cannot be
+    used on baseline `#0` or already-running jobs.
+    """
+    in_step = experimenter.active_step_calls is not None
+    if in_step:
+        experimenter.require_tool_submission(
+            return_queued_experiment.__name__, allow_multiple=True
+        )
+    try:
+        result = experimenter.workflow.experiments.return_member_queued_experiment(
+            experimenter,
+            exploration_id,
+            reason,
+            retire=retire,
+        )
+    except ValueError as error:
+        raise ToolError(str(error)) from error
+    if not in_step:
+        logger.info(
+            "{} returned queued experiment {} out of step (retire={})",
+            experimenter.get_full_name(),
+            exploration_id,
+            retire,
+        )
+    return result
+
+
 async def set_experiment_resources(
     resource_ids: list[RequiredText],
     reason: RequiredText,
@@ -28,13 +99,13 @@ async def set_experiment_resources(
     *,
     experimenter: "ExperimenterAgent",
 ) -> dict[str, object]:
-    """Expand, shrink, or swap the resource units leased for an assigned experiment.
+    """Expand, shrink, or swap the resource units leased for a claimed or active experiment.
 
     Units in the shared free pool (`free_resources`) can be claimed directly in a single call
     without messaging teammates; units leased by another Experimenter or awaiting cleanup cannot
     be claimed until released. Pass `exploration_id` explicitly whenever multiple unsettled
-    experiments are assigned to you. `resource_ids` cannot be empty—to defer an unstarted item and
-    return its pre-leased units to the shared pool, call
+    experiments are active on your session. `resource_ids` cannot be empty—to defer an unstarted
+    item and return its leased units to the shared pool, call
     `track_experiment(..., state="waiting_for_capacity")`.
     """
     try:
@@ -54,15 +125,15 @@ async def set_experiment_capacity(
 ) -> dict[str, object]:
     """Control concurrent multiplexing on your already-leased units or pause host-saturated dispatches.
 
-    Dedicated free units in `free_resources` dispatch to idle Experimenters automatically once your
-    foreground turn settles—you do NOT need to call this tool to take queued work onto free pool
-    units, and `accept_additional=False` (with `pause_member=False`) never blocks free-unit dispatch.
-    By default, the scheduler never stuffs extra experiments onto units you have already leased.
-    Call `set_experiment_capacity(accept_additional=True, reason=...)` when an active background run
+    Dedicated free units in `free_resources` wake idle Experimenters automatically once your
+    foreground turn settles—you do NOT need to call this tool to claim queued work onto free pool
+    units, and `accept_additional=False` (with `pause_member=False`) never blocks free-unit waves.
+    By default, the scheduler never wakes you when zero free units exist. Call
+    `set_experiment_capacity(accept_additional=True, reason=...)` when an active background run
     leaves sufficient headroom on your already-leased unit(s) to multiplex 1 concurrent 1-unit item
-    (consumed on the next dispatch). Pass `pause_member=True` (`accept_additional=False`) only when
+    (consumed on the next claim). Pass `pause_member=True` (`accept_additional=False`) only when
     shared host CPU, RAM, or I/O is saturated and no new items (even from `free_resources`) should
-    be dispatched to you until one of your active runs finishes.
+    wake your session until one of your active runs finishes.
     """
     try:
         return experimenter.workflow.experiments.set_member_capacity(
@@ -88,21 +159,25 @@ async def track_experiment(
     *,
     experimenter: "ExperimenterAgent",
 ) -> dict[str, object]:
-    """Register or refresh background execution or capacity deferral for an assigned exploration item.
+    """Register or refresh background execution or capacity deferral for a claimed or queued item.
 
-    Before starting commands, estimate the run's wall-clock duration (`estimated_seconds`). For any
-    non-trivial background run, detach a local wrapper process immediately and call `state="running"`
-    with `experiment_commands`, `estimated_seconds`, and `pid` (the local wrapper PID) so the runtime
-    wakes you automatically within 2 seconds as soon as that PID exits—omit `check_after_seconds`
-    when `pid` is provided so mid-run polling turns never block you from dispatching other free
-    units (set `check_after_seconds` in 5-1800s only when `pid=0` / no local PID applies or when
-    an explicit mid-run check is needed), and optionally pass `resource_ids` to adjust leased units.
+    Claim your chosen menu item via `claim_experiment` first (or pass `resource_ids=[...]` here to
+    claim and track in a single call). Before starting commands, estimate the run's wall-clock
+    duration (`estimated_seconds`). For any non-trivial background run, detach a local wrapper
+    process immediately and call `state="running"` with `experiment_commands`, `estimated_seconds`,
+    and `pid` (the local wrapper PID) so the runtime wakes you automatically within 2 seconds as
+    soon as that PID exits. On long candidate runs, you may set `check_after_seconds` once to
+    inspect initial steady-state metrics/logs early—if the run is clearly hopeless or broken, stop
+    it and submit its diagnostic report immediately; if healthy, call
+    `track_experiment(..., state="running", pid=...)` without `check_after_seconds` so it runs to
+    completion without polling churn (set `check_after_seconds` in 5-1800s as needed when `pid=0`),
+    and optionally pass `resource_ids` to adjust leased units.
 
     Use `state="waiting_for_capacity"` before starting commands when active experiments across the
-    team currently occupy the units or co-located host capacity this item requires; its pre-leased
-    units return to the shared free pool immediately, and passing `required_units` (for example `3`
-    when an experiment needs 3 GPUs simultaneously) lets the scheduler coalesce enough free units
-    without starvation before re-dispatching.
+    team (or external cluster jobs) occupy the units or co-located host capacity an item requires;
+    any pre-leased units return to the shared free pool immediately, and passing `required_units`
+    (for example `3` when an experiment needs 3 GPUs simultaneously) reserves free units to
+    coalesce enough capacity without starvation.
 
     Keep `note` a concise single-line summary of host, `CUDA_VISIBLE_DEVICES`/devices, ports, and
     log identifiers so peer Experimenters see your live physical placement at a glance. May also

@@ -26,10 +26,12 @@ class Workgroup:
         workgroup_name: str,
         *,
         saved_agent_names: Mapping[str, str] | None = None,
+        saved_member_names: Sequence[str] = (),
     ) -> None:
         """Bind `workgroup_name` and optional saved resume member names."""
         self.workgroup_name = workgroup_name
         self.saved_agent_names: dict[str, str] = dict(saved_agent_names or {})
+        self.saved_member_names: list[str] = list(dict.fromkeys(saved_member_names))
         self.agents: dict[str, BaseAgent] = {}
         self.retired_records: dict[str, tuple[Path, ...]] = {}
 
@@ -37,6 +39,22 @@ class Workgroup:
         """Return the active member of `role` in a workgroup with one instance per role."""
         (member,) = (agent for agent in self.agents.values() if isinstance(agent, role))
         return member
+
+    def members_of_role[AgentT: BaseAgent](self, role: type[AgentT]) -> list[AgentT]:
+        """Return active and dormant members of `role` currently registered in this workgroup."""
+        return [agent for agent in self.agents.values() if isinstance(agent, role)]
+
+    def pop_saved_member_name(self, role_prefix: str) -> str | None:
+        """Pop the earliest unused saved member name matching `role_prefix` (`<role>` or `<role>-N`)."""
+        for idx, candidate in enumerate(self.saved_member_names):
+            if candidate in self.agents:
+                continue
+            if candidate == role_prefix or (
+                candidate.startswith(f"{role_prefix}-")
+                and candidate.removeprefix(f"{role_prefix}-").isdecimal()
+            ):
+                return self.saved_member_names.pop(idx)
+        return None
 
     async def start_members(
         self,
@@ -148,6 +166,8 @@ class Workgroup:
         for agent in failed:
             if self.saved_agent_names.get(agent.role_name) == agent.agent_name:
                 self.saved_agent_names.pop(agent.role_name, None)
+            if agent.agent_name in self.saved_member_names:
+                self.saved_member_names.remove(agent.agent_name)
         results = await asyncio.gather(
             *(self.discard_member(agent) for agent in failed),
             return_exceptions=True,
@@ -176,6 +196,31 @@ class Workgroups(Mapping[str, Workgroup]):
 
     def __len__(self) -> int:
         return len(self.workgroups_by_name)
+
+    def ensure(
+        self,
+        workgroup_name: str,
+        *,
+        saved_agent_names: Mapping[str, str] | None = None,
+        saved_member_names: Sequence[str] = (),
+    ) -> Workgroup:
+        """Return existing `workgroup_name` or register a named role pool / workgroup container."""
+        existing = self.workgroups_by_name.get(workgroup_name)
+        if existing is not None:
+            if saved_agent_names:
+                for role_key, name in saved_agent_names.items():
+                    existing.saved_agent_names.setdefault(role_key, name)
+            for member_name in saved_member_names:
+                if member_name not in existing.saved_member_names and member_name not in existing.agents:
+                    existing.saved_member_names.append(member_name)
+            return existing
+        created = Workgroup(
+            workgroup_name,
+            saved_agent_names=saved_agent_names,
+            saved_member_names=saved_member_names,
+        )
+        self.workgroups_by_name[workgroup_name] = created
+        return created
 
     async def create(
         self,
