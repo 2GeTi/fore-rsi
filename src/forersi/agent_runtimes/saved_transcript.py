@@ -218,7 +218,11 @@ def render_saved_member_transcript(
                     if line.strip():
                         candidate_ids.append(line.strip())
             for conversation_id in candidate_ids:
-                if text := format_native_transcript(conversation_id):
+                if text := format_native_transcript(
+                    conversation_id,
+                    agy_dir=id_path.parent,
+                    member_stem=id_path.stem,
+                ):
                     return text
         elif runtime_cls.harness_name == "pi":
             member_dir = runtime_cls.member_file_path(session_directory, workgroup_name, agent_name)

@@ -128,6 +128,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 if runtime.failure is not None or (not runtime.steers and not runtime.queue):
                     runtime.workflow_turn_active = False
                 runtime.changed.notify_all()
+            runtime.sync_owned_conversations()
     except Exception as error:  # noqa: BLE001 -- surface startup/IO errors to `wait_for_settle`.
         async with runtime.changed:
             if not runtime.closed and runtime.failure is None:
@@ -152,6 +153,7 @@ async def stop_agy_headless_turn(runtime: AntigravityAgentRuntime) -> None:
         task.cancel()
         with suppress(asyncio.CancelledError, BaseException):
             await task
+    runtime.sync_owned_conversations()
     async with runtime.changed:
         runtime.headless_in_flight_steps.clear()
         runtime.headless_stop_error = None

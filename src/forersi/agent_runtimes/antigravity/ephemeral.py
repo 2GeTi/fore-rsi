@@ -5,7 +5,6 @@
 
 import json
 import os
-import shutil
 import sqlite3
 import sys
 from collections.abc import Iterable, Mapping, Sequence
@@ -165,15 +164,21 @@ async def run_agy_ephemeral_subagent(
     return parsed
 
 
-def delete_agy_conversations(raw_session_ids: Iterable[str]) -> None:
-    """Delete Antigravity `.db`/`.pb` files, `brain/<uuid>` trees, and SQLite summary rows."""
+def delete_agy_conversations(
+    raw_session_ids: Iterable[str],
+    *,
+    agy_dir: Path | None = None,
+) -> None:
+    """Delete Antigravity `.db`/`.pb` files, `brain/<uuid>` links/trees, and SQLite summary rows."""
+    from .record_file import remove_agy_brain_entry
+
     session_ids: set[str] = set()
     for raw_id in raw_session_ids:
         with suppress(ValueError):
             session_ids.add(str(UUID(str(raw_id).strip())))
     if not session_ids:
         return
-    session_ids.update(discover_agy_descendant_ids(tuple(session_ids)))
+    session_ids.update(discover_agy_descendant_ids(tuple(session_ids), agy_dir=agy_dir))
 
     native_root = Path.home() / ".gemini"
     for store in ("antigravity-cli", "antigravity"):
@@ -182,7 +187,7 @@ def delete_agy_conversations(raw_session_ids: Iterable[str]) -> None:
         for session_id in session_ids:
             for suffix in (".pb", ".db", ".db-wal", ".db-shm"):
                 (conv_root / f"{session_id}{suffix}").unlink(missing_ok=True)
-            shutil.rmtree(store_root / "brain" / session_id, ignore_errors=True)
+            remove_agy_brain_entry(store_root / "brain" / session_id)
         summaries_db = store_root / "conversation_summaries.db"
         if summaries_db.is_file():
             with (
