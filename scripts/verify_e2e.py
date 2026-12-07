@@ -8507,6 +8507,15 @@ async def verify_checker_pool_and_subagents() -> None:
                     duration_seconds=20,
                     measurements=[
                         ExperimentMetricResult(
+                            condition="c1",
+                            metric="tok_s",
+                            unit="tok/s",
+                            direction="higher",
+                            status="reference",
+                            value=None,
+                            evidence="skipped in fast screen",
+                        ),
+                        ExperimentMetricResult(
                             condition="c16",
                             metric="tok_s",
                             unit="tok/s",
@@ -8514,11 +8523,19 @@ async def verify_checker_pool_and_subagents() -> None:
                             status="reference",
                             value=1290.0,
                             evidence="probe.json",
-                        )
+                        ),
                     ],
                 )
             ],
         )
+        lookahead_brief = write_frontier_brief(
+            wf.exploration_pool,
+            "Optimize QKV fused kernel throughput",
+        ).read_text(encoding="utf-8")
+        if "lookahead stage 1: c16/tok_s=1290 tok/s" not in lookahead_brief:
+            raise AssertionError(
+                f"Expected `write_frontier_brief` to skip null stage measurements cleanly:\n{lookahead_brief}"
+            )
         claude_ex.step_tool_calls = StepToolCalls(
             ExpectedToolCalls(step="select_direction", tools=frozenset({"submit_exploration_item"})),
             attempt_number=1,
