@@ -155,6 +155,7 @@ class ExperimentSubflow:
         self.saved_experimenter_names: deque[str] = deque()
 
         self.pending_team_revision: TaskRevision | None = None
+        self.prepared_team_revision: TaskRevision | None = None
         self.starting_groups: set[asyncio.Task[object]] = set()
         self.runbook_study_attempted = False
         self.cleanup_in_progress = False
@@ -171,7 +172,7 @@ class ExperimentSubflow:
 
         Dispatch loop:
             [if lazy resume now has runnable work] --> schedule `pending_team_revision`
-            [if `pending_team_revision` and drained] --> launch `prepare_experiment_team`
+            [if `pending_team_revision` needs online sync/retire] --> launch `prepare_experiment_team`
                 --> [if 100% idle pool] clear stale `deferred_by`
                 --> [if `can_start_measurements` or draining] --> `dispatch_to_idle_experimenters`
                 --> publish waiting-queue blocker to `ExplorationPool` --> await `dispatch_requested`
@@ -192,20 +193,20 @@ class ExperimentSubflow:
                             and self.has_runnable_team_work()
                             and any(
                                 alloc.quota != 0
-                                for alloc in current_task.task_submission.agent_team.roles.get(
-                                    ExperimenterAgent.role_name, ()
-                                )
+                                for alloc in self.workflow.effective_team_roles(
+                                    current_task.task_submission.agent_team.roles
+                                ).get(ExperimenterAgent.role_name, ())
                             )
                         ):
                             self.pending_team_revision = current_task
+                            self.prepared_team_revision = None
 
                         revision = self.pending_team_revision
                         has_active = any(e.is_active_assignment for e in self.entries.values())
                         can_prepare_team = (
                             revision is not None
                             and (preparation is None or preparation.done())
-                            and not has_active
-                            and not self.busy_members
+                            and self.should_run_team_preparation(revision)
                         )
                         if can_prepare_team:
                             assert revision is not None
@@ -268,17 +269,16 @@ class ExperimentSubflow:
                     unit for unit in entry.leased_units if unit in self.resource_units
                 )
 
-        enabled = revision.task_submission.agent_team.roles.get(ExperimenterAgent.role_name)
+        enabled = bool(
+            self.workflow.effective_team_roles(
+                revision.task_submission.agent_team.roles
+            ).get(ExperimenterAgent.role_name)
+        )
         if enabled:
             for entry in self.entries.values():
                 if entry.mode == "external" and entry.phase == "queued":
                     entry.mode = "team"
-        quota = (
-            self.workflow.agent_scheduler.max_concurrent_workgroups((ExperimenterAgent,))
-            if enabled
-            else 0
-        )
-        team_size = len(self.resource_units) if quota == "unlimited" else quota
+        team_size = self.target_team_size_for(revision)
         if team_size > 0 and not self.workflow.initial_reference_resolved.is_set():
             await self.workflow.initial_reference_resolved.wait()
             if self.workflow.task.should_stop or self.pending_team_revision is not revision:
@@ -289,7 +289,7 @@ class ExperimentSubflow:
                 return
             adopt_interrupted_runs(self)
             for member in tuple(self.members):
-                if member.state == AgentState.FAILED:
+                if member.state == AgentState.FAILED and member not in self.busy_members:
                     settle_failed_member_runs(self, member)
             if self.pending_team_revision is revision:
                 has_failed_member = any(
@@ -300,15 +300,17 @@ class ExperimentSubflow:
                     and self.consecutive_team_failures < self.workflow.config.max_attempts
                 ):
                     self.consecutive_team_failures += 1
-                    self.pending_team_revision = self.workflow.task.current_task
+                    self.schedule_team_recovery()
                     self.dispatch_requested.set()
                     return
                 if has_failed_member:
                     raise AgentTransientTurnError("Experimenter startup failed repeatedly.")
                 self.consecutive_team_failures = 0
+                self.prepared_team_revision = revision
                 for entry in self.entries.values():
                     entry.deferred_by.clear()
-                self.pending_team_revision = None
+                if not self.has_pending_retirements(team_size):
+                    self.pending_team_revision = None
                 self.workflow.save_checkpoint()
                 self.dispatch_requested.set()
                 if hasattr(self.workflow, "exploration"):
@@ -316,7 +318,7 @@ class ExperimentSubflow:
         except AgentTransientTurnError:
             if self.consecutive_team_failures < self.workflow.config.max_attempts:
                 self.consecutive_team_failures += 1
-                self.pending_team_revision = self.workflow.task.current_task
+                self.schedule_team_recovery()
                 self.dispatch_requested.set()
                 return
             self.workflow.shutting_down = True
@@ -326,11 +328,68 @@ class ExperimentSubflow:
                 self.workflow.shutting_down = True
             raise
 
+    def target_team_size_for(self, revision: "TaskRevision") -> int:
+        """Return the desired resident Experimenter pool size for `revision`."""
+        effective_roles = self.workflow.effective_team_roles(
+            revision.task_submission.agent_team.roles
+        )
+        if not effective_roles.get(ExperimenterAgent.role_name):
+            return 0
+        quota = self.workflow.agent_scheduler.max_concurrent_workgroups((ExperimenterAgent,))
+        units = derive_resource_units(revision.task_submission)
+        return len(units) if quota == "unlimited" else int(quota)
+
+    def is_member_retirable(self, member: ExperimenterAgent) -> bool:
+        """Return True when `member` is idle (or `FAILED`) and holds no active experiment assignment."""
+        if member in self.busy_members:
+            return False
+        if member.state == AgentState.FAILED:
+            return True
+        return not any(
+            entry.is_active_assignment and entry.owner is member
+            for entry in self.entries.values()
+        )
+
+    def has_pending_retirements(self, team_size: int) -> bool:
+        """Return True when any active member still exceeds `team_size`, failed, or holds an over-quota slot."""
+        if len(self.members) > team_size:
+            return True
+        return (
+            self.workflow.agent_scheduler.select_agent_to_retire(
+                self.members, capacity=team_size
+            )
+            is not None
+        )
+
+    def should_run_team_preparation(self, revision: "TaskRevision") -> bool:
+        """Return True when `revision` needs its initial sync or now has a newly idle surplus member to retire."""
+        if self.prepared_team_revision is not revision:
+            return True
+        team_size = self.target_team_size_for(revision)
+        if len(self.members) < team_size:
+            return True
+        retirable = [m for m in self.members if self.is_member_retirable(m)]
+        idle_capacity = max(0, len(retirable) - max(0, len(self.members) - team_size))
+        return (
+            self.workflow.agent_scheduler.select_agent_to_retire(
+                retirable, capacity=idle_capacity
+            )
+            is not None
+        )
+
+    def schedule_team_recovery(self) -> None:
+        """Schedule an immediate team-pool recovery pass for the current task revision."""
+        if (current := self.workflow.task.current_task) is not None:
+            self.pending_team_revision = current
+            self.prepared_team_revision = None
+
     async def resize_team(self, revision: "TaskRevision", team_size: int) -> None:
-        """Park surplus Experimenters dormant (keeping panes open), discard failed ones, and scale up to `team_size`."""
+        """Park idle surplus Experimenters dormant (keeping panes open), discard failed ones, and scale up to `team_size`."""
         scheduler = self.workflow.agent_scheduler
         while self.pending_team_revision is revision:
-            retiring = scheduler.select_agent_to_retire(self.members, capacity=team_size)
+            retirable = [m for m in self.members if self.is_member_retirable(m)]
+            idle_capacity = max(0, len(retirable) - max(0, len(self.members) - team_size))
+            retiring = scheduler.select_agent_to_retire(retirable, capacity=idle_capacity)
             if retiring is None:
                 break
             cfg = retiring.agent_runtime.agent_config
@@ -741,12 +800,15 @@ class ExperimentSubflow:
         """Schedule team resizing and pool refresh when `submit_task` changes quotas or `experiment_resources`."""
         submission = revision.task_submission
         has_failed = any(member.state == AgentState.FAILED for member in self.members)
+        role = ExperimenterAgent.role_name
+        same_roles = False
         if previous is not None and not has_failed:
             previous_submission = previous.task_submission
-            role = ExperimenterAgent.role_name
             same_roles = (
-                submission.agent_team.roles.get(role)
-                == previous_submission.agent_team.roles.get(role)
+                self.workflow.effective_team_roles(submission.agent_team.roles).get(role)
+                == self.workflow.effective_team_roles(
+                    previous_submission.agent_team.roles
+                ).get(role)
             )
             same_resources = (
                 submission.constraints.resources.experiment_resources
@@ -756,9 +818,11 @@ class ExperimentSubflow:
                 return
         self.consecutive_team_failures = 0
         self.pending_team_revision = revision
-        for launch_task in tuple(self.starting_groups):
-            launch_task.cancel()
-        self.starting_groups.clear()
+        self.prepared_team_revision = None
+        if not same_roles:
+            for launch_task in tuple(self.starting_groups):
+                launch_task.cancel()
+            self.starting_groups.clear()
         self.dispatch_requested.set()
         if hasattr(self.workflow, "exploration"):
             self.workflow.exploration.wake_dispatcher()
@@ -2252,11 +2316,25 @@ class ExperimentSubflow:
     @property
     def can_start_measurements(self) -> bool:
         """Return True when resident Experimenters may start new queued measurements."""
-        return (
-            not self.workflow.task.should_stop
-            and not any(e.mode == "external" for e in self.entries.values())
-            and self.pending_team_revision is None
-        )
+        if self.workflow.task.should_stop or any(
+            e.mode == "external" for e in self.entries.values()
+        ):
+            return False
+        if (revision := self.pending_team_revision) is not None:
+            if (
+                not self.workflow.has_experiment_runbook()
+                and not self.runbook_study_attempted
+            ):
+                return False
+            if self.prepared_team_revision is not revision and any(
+                e.mode == "team" and e.resume_pin is not None
+                for e in self.entries.values()
+            ):
+                return False
+            target_size = self.target_team_size_for(revision)
+            if target_size <= 0 or len(self.members) > target_size:
+                return False
+        return True
 
     @property
     def unassigned_waiting_ids(self) -> tuple[str, ...]:

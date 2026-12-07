@@ -1957,7 +1957,11 @@ async def verify_submit_and_failure_reporting() -> None:
         )
         wf.coordinator = coord_agent
         wf.agent_scheduler.active_agents.update(
-            {coord_agent: "Coordinator", wd_agent: "Watchdog", ex_agent: "Explorer"}
+            {
+                coord_agent: (CoordinatorAgent, ("pi", "gpt-5.4", "high")),
+                wd_agent: (WatchdogAgent, ("pi", "gpt-5.4", "high")),
+                ex_agent: (wf.agent_roles["Explorer"], ("pi", "gpt-5.4", "high")),
+            }
         )
         ex_agent.state = AgentState.RUNNING
         assert wf.task.current_task is not None
@@ -2034,6 +2038,69 @@ async def verify_submit_and_failure_reporting() -> None:
                 f"Watchdog direct steering/rebalancing failed: coord={coord_agent.inbox}, "
                 f"res={wd_res}, dirs={list(wf.exploration.requested_directions)}, ex={ex_agent.inbox}"
             )
+
+        # Verify online `ExperimentSubflow` team resize does not freeze `can_start_measurements`
+        # during scale-up (`2 -> 4`) or partial scale-down (`3 -> 2` while one member runs in background).
+        from forersi.rsi_workflows.default.agents.experimenter.agent import (
+            ExperimenterAgent,
+        )
+        from forersi.rsi_workflows.default.subflows.experiment_tracking import (
+            ExperimentEntry,
+        )
+
+        wf.experiments.runbook_study_attempted = True
+        exp_wg_online = wf.workgroups.ensure("experimenters")
+        online_m1 = ExperimenterAgent(
+            "experimenter-1", exp_wg_online, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf
+        )
+        online_m2 = ExperimenterAgent(
+            "experimenter-2", exp_wg_online, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf
+        )
+        online_m3 = ExperimenterAgent(
+            "experimenter-3", exp_wg_online, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf
+        )
+        for om in (online_m1, online_m2, online_m3):
+            slot_key = ("pi", "gpt-5.4", "high")
+            wf.agent_scheduler.active_agents[om] = (ExperimenterAgent, slot_key)
+
+            async def noop_park(target_agent: ExperimenterAgent = om) -> None:
+                wf.agent_scheduler.active_agents.pop(target_agent, None)
+
+            om.park_in_place = noop_park  # type: ignore[method-assign]
+        wf.experiments.members[:] = [online_m1, online_m2]
+        active_bg_entry = ExperimentEntry(
+            "bg-online", asyncio.get_running_loop().create_future(), mode="team"
+        )
+        active_bg_entry.assign_launch(online_m2, ("slot-1",), 0.0)
+        wf.experiments.entries["bg-online"] = active_bg_entry
+        if not wf.experiments.can_start_measurements:
+            raise AssertionError(
+                "Expected online Experimenter scale-up (`2 -> 4`) with an active background run "
+                "to keep `can_start_measurements == True` instead of freezing new claims."
+            )
+        wf.experiments.members.append(online_m3)
+        await wf.apply_watchdog_rebalance(
+            reviewed_revision=wf.task.current_task,
+            role_quotas={"Experimenter": 2},
+        )
+        assert wf.experiments.pending_team_revision is not None
+        if not wf.experiments.should_run_team_preparation(wf.experiments.pending_team_revision):
+            raise AssertionError("Expected online scale-down (`3 -> 2`) to run without waiting for active runs.")
+        await wf.experiments.prepare_experiment_team(wf.experiments.pending_team_revision)
+        if (
+            len(wf.experiments.members) != 2
+            or online_m2 not in wf.experiments.members
+            or wf.experiments.pending_team_revision is not None
+            or not wf.experiments.can_start_measurements
+        ):
+            raise AssertionError(
+                f"Expected online scale-down (`3 -> 2`) to park only idle surplus while keeping busy `online_m2` "
+                f"and re-enabling claims immediately: members={wf.experiments.members}, "
+                f"pending={wf.experiments.pending_team_revision}"
+            )
+        for om in (online_m1, online_m2, online_m3):
+            wf.agent_scheduler.active_agents.pop(om, None)
+
         from forersi.workflow_runtimes.knowledge_base import (
             record_knowledge_entry,
             remove_knowledge_entry,

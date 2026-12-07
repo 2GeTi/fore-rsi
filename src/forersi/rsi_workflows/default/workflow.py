@@ -1039,7 +1039,11 @@ class DefaultWorkflow(BaseWorkflow):
         if hasattr(self, "experiments"):
             self.experiments.validate_execution_mode(updated_submission)
         effective_roles = self.effective_team_roles(updated_roles)
-        if validate_only or updated_submission == submission:
+        prior_effective_roles = self.effective_team_roles(submission.agent_team.roles)
+        if validate_only or (
+            effective_roles == prior_effective_roles
+            and updated_resources == submission.constraints.resources
+        ):
             return {}
 
         prior_quota_event = self.agent_scheduler.quota_changed
