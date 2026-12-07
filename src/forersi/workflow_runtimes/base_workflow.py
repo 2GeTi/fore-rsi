@@ -551,6 +551,7 @@ class BaseWorkflow(ABC):
             for agent in wg.agents.values():
                 runtime = agent.agent_runtime
                 model, effort = runtime.model_selection()
+                files = runtime.conversation_files()
                 active_nodes = (
                     ()
                     if paused_all
@@ -575,6 +576,7 @@ class BaseWorkflow(ABC):
                         "active_subagents": 0 if paused_all else agent.active_subagent_count(),
                         "max_subagents": agent.effective_max_subagents(),
                         "native_session_id": runtime.native_session_id(),
+                        "transcript_path": str(files[0]) if files else None,
                     }
                 )
         if paused_all and not members:
