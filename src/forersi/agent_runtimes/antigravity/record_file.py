@@ -5,10 +5,10 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
 import os
-from pathlib import Path
 import shutil
+from contextlib import suppress
+from pathlib import Path
 from uuid import UUID
 
 __all__ = [
