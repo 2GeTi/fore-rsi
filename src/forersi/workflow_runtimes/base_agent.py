@@ -439,8 +439,10 @@ class BaseAgent:
                         and calls is not None
                         and calls.outcome is None
                         and calls.expected is expected
-                        and calls.has_expected_tool_calls()
-                        and (is_step_complete is None or is_step_complete())
+                        and (
+                            calls.is_step_complete()
+                            or (is_step_complete is not None and is_step_complete())
+                        )
                     ):
                         calls.outcome = "submitted"
                         self.model_verified = True
@@ -922,7 +924,9 @@ class BaseAgent:
         if calls is None:
             raise RuntimeError("The settled step did not declare its expected tool calls.")
         if calls.outcome is None or calls.outcome == "interrupted":
-            if calls.has_expected_tool_calls():
+            if calls.has_expected_tool_calls() or (
+                calls.completion_check is not None and calls.completion_check()
+            ):
                 calls.outcome = "submitted"
             elif calls.attempt_number >= max_attempts:
                 calls.outcome = "exceed_limit_try"
