@@ -195,16 +195,11 @@ async def initialize_empty_pool(subflow: ExplorationSubflow, slot: ExplorerSlot)
 
 async def activate_initial_slot(subflow: ExplorationSubflow, slot: ExplorerSlot) -> None:
     """Transition `slot` into candidate direction selection or park dormant if quota shrank."""
-    from .exploration_subflow import NewExplorationRound
-
     workflow = subflow.workflow
     if workflow.task.should_stop:
         return
     if subflow.explorer_pool_quota() != 0 and subflow.can_reuse_slot(slot):
-        suggestion = (
-            subflow.requested_directions.popleft() if subflow.requested_directions else None
-        )
-        slot.begin_round(NewExplorationRound(suggested_direction=suggestion))
+        slot.begin_round(subflow.claim_next_round_assignment())
     else:
         await subflow.park_slot_dormant(slot)
     workflow.save_checkpoint()

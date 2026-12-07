@@ -716,6 +716,8 @@ class ExperimentSubflow:
         self.workflow.save_checkpoint()
         self.workflow.request_report_refresh()
         self.dispatch_requested.set()
+        if (exploration := getattr(self.workflow, "exploration", None)) is not None:
+            exploration.wake_dispatcher()
         if hasattr(self.workflow, "exploration"):
             self.workflow.exploration.wake_dispatcher()
         return {
