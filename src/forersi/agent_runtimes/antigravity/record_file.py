@@ -112,16 +112,22 @@ def bind_agy_member_conversations(
             cid in active_set
             and not owned.exists()
             and not any(
-                (native_root / store / "brain" / cid).exists() for store in AGY_BRAIN_STORES
+                (native_root / store / "brain" / cid).exists()
+                or is_link_or_junction(native_root / store / "brain" / cid)
+                for store in AGY_BRAIN_STORES
             )
         ):
             with suppress(OSError):
                 owned.mkdir(mode=0o700, parents=True, exist_ok=True)
-        cli_native = native_root / "antigravity-cli" / "brain" / cid
-        if owned.is_dir() and not cli_native.exists() and not is_link_or_junction(cli_native):
-            with suppress(OSError):
-                cli_native.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                link_directory(cli_native, owned)
+        if owned.is_dir():
+            for store in AGY_BRAIN_STORES:
+                if store != "antigravity-cli" and not (native_root / store).is_dir():
+                    continue
+                store_native = native_root / store / "brain" / cid
+                if not store_native.exists() and not is_link_or_junction(store_native):
+                    with suppress(OSError):
+                        store_native.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        link_directory(store_native, owned)
 
 
 def agy_member_conversations_dir(member_id_file: Path) -> Path:

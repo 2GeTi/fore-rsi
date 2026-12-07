@@ -1173,17 +1173,6 @@ class ExperimentSubflow:
 
             if actionable_by_member and actionable_union:
                 eligible_members = list(actionable_by_member)
-                multiplex_slots = (
-                    sum(
-                        1
-                        for m in eligible_members
-                        if self.member_capacity.get(m) == "multiplex_once"
-                        and bool(reusable_member_units(self, m))
-                    )
-                    if not has_coalescing
-                    else 0
-                )
-                capacity_slots = len(usable_free) + multiplex_slots
                 uncommitted_menu = [
                     m
                     for m in self.active_menu_members
@@ -1191,6 +1180,17 @@ class ExperimentSubflow:
                     and not m.turn_settled_ids
                     and m.state not in (AgentState.RETIRED, AgentState.FAILED)
                 ]
+                multiplex_slots = (
+                    sum(
+                        1
+                        for m in dict.fromkeys((*eligible_members, *uncommitted_menu))
+                        if self.member_capacity.get(m) == "multiplex_once"
+                        and bool(reusable_member_units(self, m))
+                    )
+                    if not has_coalescing
+                    else 0
+                )
+                capacity_slots = len(usable_free) + multiplex_slots
                 needed_slots = max(
                     0,
                     min(len(actionable_union), capacity_slots) - len(uncommitted_menu),
@@ -1345,7 +1345,6 @@ class ExperimentSubflow:
     ) -> None:
         """Wake `member` to self-select, claim, launch, or return items from `menu_item_ids`."""
         failure_reason: str | None = None
-        self.active_menu_members.add(member)
         member.turn_settled_ids.clear()
         member.turn_claimed_ids.clear()
         try:
@@ -1429,7 +1428,6 @@ class ExperimentSubflow:
                 +-- unsettled / error / cancel  --> resumable on fast shutdown, else `cleanup_pending`
         """
         failure_reason: str | None = None
-        self.active_menu_members.add(member)
         member.turn_settled_ids.clear()
         member.turn_claimed_ids.clear()
         try:
@@ -1490,7 +1488,6 @@ class ExperimentSubflow:
                 self.workflow.shutting_down = True
             raise
         finally:
-            self.active_menu_members.discard(member)
             self.busy_members.discard(member)
             for item_id in (*exploration_item_ids, *tuple(member.turn_claimed_ids)):
                 entry = self.entries.get(item_id)
@@ -1514,7 +1511,6 @@ class ExperimentSubflow:
     ) -> None:
         """Run a status-check turn on `member` for due or exited background experiments."""
         failure_reason: str | None = None
-        self.active_menu_members.add(member)
         member.turn_settled_ids.clear()
         member.turn_claimed_ids.clear()
         try:
@@ -1530,7 +1526,6 @@ class ExperimentSubflow:
                 self.workflow.shutting_down = True
             raise
         finally:
-            self.active_menu_members.discard(member)
             self.busy_members.discard(member)
             for item_id in due_ids:
                 entry = self.entries.get(item_id)

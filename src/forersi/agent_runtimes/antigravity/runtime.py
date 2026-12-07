@@ -1612,7 +1612,17 @@ class AntigravityAgentRuntime(AgentRuntime):
             except OSError:
                 st = None
             if st is not None:
-                if (
+                same_migrated_transcript = (
+                    self.subagent_cursor_path is not None
+                    and len(self.subagent_cursor_path.parents) > 2
+                    and len(primary.parents) > 2
+                    and self.subagent_cursor_path.parents[2].name == primary.parents[2].name
+                    and st.st_size >= self.subagent_cursor_offset
+                )
+                if same_migrated_transcript:
+                    self.subagent_cursor_path = primary
+                    self.subagent_cursor_ino = st.st_ino
+                elif (
                     self.subagent_cursor_path != primary
                     or self.subagent_cursor_ino != st.st_ino
                     or st.st_size < self.subagent_cursor_offset
