@@ -151,6 +151,7 @@ class ExperimentSubflow:
         self.members: list[ExperimenterAgent] = []
         self.dormant_members: list[ExperimenterAgent] = []
         self.busy_members: set[ExperimenterAgent] = set()
+        self.active_menu_members: set[ExperimenterAgent] = set()
         self.member_capacity: dict[ExperimenterAgent, MemberCapacityMode] = {}
         self.saved_experimenter_names: deque[str] = deque()
 
@@ -1172,10 +1173,17 @@ class ExperimentSubflow:
 
             if actionable_by_member and actionable_union:
                 eligible_members = list(actionable_by_member)
+                uncommitted_menu = [
+                    m
+                    for m in self.active_menu_members
+                    if not m.turn_claimed_ids
+                    and not m.turn_settled_ids
+                    and m.state not in (AgentState.RETIRED, AgentState.FAILED)
+                ]
                 multiplex_slots = (
                     sum(
                         1
-                        for m in eligible_members
+                        for m in dict.fromkeys((*eligible_members, *uncommitted_menu))
                         if self.member_capacity.get(m) == "multiplex_once"
                         and bool(reusable_member_units(self, m))
                     )
@@ -1183,7 +1191,11 @@ class ExperimentSubflow:
                     else 0
                 )
                 capacity_slots = len(usable_free) + multiplex_slots
-                wave_size = min(len(eligible_members), len(actionable_union), capacity_slots)
+                needed_slots = max(
+                    0,
+                    min(len(actionable_union), capacity_slots) - len(uncommitted_menu),
+                )
+                wave_size = min(len(eligible_members), needed_slots)
                 if wave_size > 0:
                     def member_wave_key(m: ExperimenterAgent) -> tuple[int, int, int, int]:
                         best_warm = max(
@@ -1207,18 +1219,24 @@ class ExperimentSubflow:
                         return (-best_warm, mux_rank, len(self.member_running_ids(m)), member_order[m])
 
                     wave_members = sorted(eligible_members, key=member_wave_key)[:wave_size]
+                    all_wave_members = [*uncommitted_menu, *wave_members]
                     menu_snapshot = tuple(waiting_candidates)
                     for wave_idx, member in enumerate(wave_members):
+                        member.turn_settled_ids.clear()
+                        member.turn_claimed_ids.clear()
                         self.busy_members.add(member)
+                        self.active_menu_members.add(member)
                         peers = tuple(
-                            peer.get_full_name() for peer in wave_members if peer is not member
+                            peer.get_full_name()
+                            for peer in all_wave_members
+                            if peer is not member
                         )
                         tasks.create_task(
                             self.select_and_measure_menu(
                                 member,
                                 menu_snapshot,
-                                wave_index=wave_idx + 1,
-                                wave_size=len(wave_members),
+                                wave_index=len(uncommitted_menu) + wave_idx + 1,
+                                wave_size=len(all_wave_members),
                                 wave_peers=peers,
                             )
                         )
@@ -1367,6 +1385,7 @@ class ExperimentSubflow:
                 self.workflow.shutting_down = True
             raise
         finally:
+            self.active_menu_members.discard(member)
             self.busy_members.discard(member)
             for item_id in tuple(member.turn_claimed_ids):
                 entry = self.entries.get(item_id)

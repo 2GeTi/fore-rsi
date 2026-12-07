@@ -127,6 +127,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.tool_mcp.custom_route("/turn", methods=["POST"])(self.on_turn_event)
         self.server_name = ""
         self.conversation_id: str | None = None
+        self.transcript_published = False
         self.expected_launch_id: str | None = None
         self.member_workspace = self.get_agent_file_path(".workspace")
         self.settings_file = self.get_agent_file_path(".settings.json")
@@ -294,6 +295,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.server_name = self.ensure_mcp_server_name()
         if self.id_file.is_file():
             self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
+        self.transcript_published = False
         self.sync_owned_conversations()
         self.expected_launch_id = self.conversation_id
         self.status_file.unlink(missing_ok=True)
@@ -564,6 +566,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.id_file.unlink(missing_ok=True)
             self.status_file.unlink(missing_ok=True)
             self.conversation_id = None
+            self.transcript_published = False
             self.expected_launch_id = None
             self.reset_subagent_session_watermark()
             if self.workspace_id is not None and (archived or not self.dormant):
@@ -910,9 +913,45 @@ class AntigravityAgentRuntime(AgentRuntime):
         _, active_on_disk, _ = self.inspect_subagent_state(include_child_mtime=False)
         return active_on_disk + self.pending_step_spawns
 
-    def sync_owned_conversations(self, *extra_ids: str | None) -> None:
+    def sync_owned_conversations(
+        self,
+        *extra_ids: str | None,
+        in_flight: bool = False,
+    ) -> None:
         """Bind native `brain/<uuid>` trees into `<session>/runtime/harnesses/agy/conversations/`."""
-        bind_agy_member_conversations(self.id_file, self.conversation_id, *extra_ids)
+        bind_agy_member_conversations(
+            self.id_file,
+            self.conversation_id,
+            *extra_ids,
+            in_flight=in_flight,
+        )
+
+    def bind_conversation_id(self, raw_id: object) -> bool:
+        """Normalize, persist, and immediately link a newly reported `conversation_id` UUID."""
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            return False
+        try:
+            normalized = str(UUID(raw_id.strip()))
+        except ValueError:
+            return False
+        changed = normalized != self.conversation_id
+        if changed:
+            self.conversation_id = normalized
+            self.transcript_published = False
+            write_private_text(self.id_file, normalized + "\n")
+        if changed or not self.transcript_published:
+            self.sync_owned_conversations(
+                in_flight=self.workflow_turn_active or self.active_turn
+            )
+            has_owned_tp = any(
+                tp.is_relative_to(self.workflow_directory)
+                for tp in self.conversation_files()
+            )
+            if has_owned_tp:
+                self.transcript_published = True
+            if (changed or has_owned_tp) and self.on_model_selection_changed is not None:
+                self.on_model_selection_changed()
+        return changed
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return workflow-owned (or first-turn native) `transcript.jsonl` for `conversation_id`."""
@@ -1177,15 +1216,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def apply_status_snapshot(self, snapshot: dict[str, object]) -> None:
         """Reconcile `snapshot` from `native_status.py` into member readiness, turn, and cost state."""
-        reported_id = str(snapshot.get("conversation_id") or "").strip()
-        if reported_id:
-            try:
-                normalized_id = str(UUID(reported_id))
-            except ValueError:
-                normalized_id = ""
-            if normalized_id and normalized_id != self.conversation_id:
-                self.conversation_id = normalized_id
-                write_private_text(self.id_file, normalized_id + "\n")
+        self.bind_conversation_id(snapshot.get("conversation_id"))
 
         new_state = str(snapshot.get("agent_state") or "").strip()
         if not new_state:
@@ -1297,17 +1328,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         if not isinstance(payload, dict):
             return JSONResponse({})
         event_name = str(payload.get("hookEventName") or "")
-        reported_id = str(payload.get("conversationId") or "").strip()
-
         async with self.changed:
-            if reported_id:
-                try:
-                    normalized = str(UUID(reported_id))
-                except ValueError:
-                    normalized = ""
-                if normalized and normalized != self.conversation_id:
-                    self.conversation_id = normalized
-                    write_private_text(self.id_file, normalized + "\n")
+            self.bind_conversation_id(payload.get("conversationId"))
 
             if event_name == "PreInvocation":
                 self.pending_step_spawns = 0
@@ -1590,7 +1612,17 @@ class AntigravityAgentRuntime(AgentRuntime):
             except OSError:
                 st = None
             if st is not None:
-                if (
+                same_migrated_transcript = (
+                    self.subagent_cursor_path is not None
+                    and len(self.subagent_cursor_path.parents) > 2
+                    and len(primary.parents) > 2
+                    and self.subagent_cursor_path.parents[2].name == primary.parents[2].name
+                    and st.st_size >= self.subagent_cursor_offset
+                )
+                if same_migrated_transcript:
+                    self.subagent_cursor_path = primary
+                    self.subagent_cursor_ino = st.st_ino
+                elif (
                     self.subagent_cursor_path != primary
                     or self.subagent_cursor_ino != st.st_ino
                     or st.st_size < self.subagent_cursor_offset

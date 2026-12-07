@@ -5522,12 +5522,60 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
                     f"Expected `bind_agy_member_conversations` to migrate active + history trees and link `brain/<uuid>`: "
                     f"owned1={owned_tp_1.is_file()}, owned2={owned_tp_2.is_file()}, rendered={rendered_ex2!r}"
                 )
+            agy_cid_live = str(uuid4())
+            live_native_brain = Path.home() / ".gemini" / "antigravity-cli" / "brain" / agy_cid_live
+            write_private_text(ex2_id_file, agy_cid_live + "\n")
+            bind_agy_member_conversations(ex2_id_file, agy_cid_live, in_flight=True)
+            live_native_tp = live_native_brain / ".system_generated" / "logs" / "transcript.jsonl"
+            live_owned_tp = (
+                agy_dir
+                / "conversations"
+                / ex2_stem
+                / agy_cid_live
+                / ".system_generated"
+                / "logs"
+                / "transcript.jsonl"
+            )
+            write_private_text(
+                live_native_tp,
+                json.dumps({"type": "USER_INPUT", "step_index": 1, "content": "Live first turn"}) + "\n",
+            )
+            if not is_link_or_junction(live_native_brain) or not live_owned_tp.is_file():
+                raise AssertionError(
+                    "Expected `in_flight=True` binding to pre-link `brain/<uuid>` into workflow-owned conversations."
+                )
+            from forersi.agent_runtimes.tool_mcp import ToolMcpHost
+            from forersi.config import AgentConfig
+
+            agy_rt_probe = AntigravityAgentRuntime(
+                AgentConfig(harness="agy", model="gemini-3.1-pro-high"),
+                sess,
+                workgroup_name="explorers",
+                agent_name="explorer-2",
+                tool_mcp_host=ToolMcpHost(),
+            )
+            agy_rt_probe.conversation_id = agy_cid_live
+            agy_rt_probe.subagent_cursor_path = live_native_tp
+            agy_rt_probe.subagent_cursor_ino = 0
+            agy_rt_probe.subagent_cursor_offset = live_owned_tp.stat().st_size
+            agy_rt_probe.pending_step_spawns = 1
+            agy_rt_probe.inspect_subagent_state()
+            if (
+                agy_rt_probe.subagent_cursor_path != live_owned_tp
+                or agy_rt_probe.pending_step_spawns != 1
+            ):
+                raise AssertionError(
+                    "Expected `inspect_subagent_state` to preserve `subagent_cursor_offset` and "
+                    "`pending_step_spawns` across `brain/<uuid> -> conversations/` path migration."
+                )
             await AntigravityAgentRuntime.remove_workflow_storage(sess)
             if (
                 is_link_or_junction(agy_tp_1.parents[2])
                 or agy_tp_1.parents[2].exists()
                 or is_link_or_junction(agy_tp_2.parents[2])
                 or agy_tp_2.parents[2].exists()
+                or is_link_or_junction(live_native_brain)
+                or live_native_brain.exists()
             ):
                 raise AssertionError("`remove_workflow_storage` left residual `brain/<uuid>` links or directories.")
         finally:
@@ -5541,6 +5589,8 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
 
             remove_agy_brain_entry(agy_tp_1.parents[2])
             remove_agy_brain_entry(agy_tp_2.parents[2])
+            if "live_native_brain" in locals():
+                remove_agy_brain_entry(live_native_brain)
         if (
             pi_single is None
             or pi_single.usage.total_tokens != (2500 + 3700)
@@ -9372,6 +9422,116 @@ async def verify_checker_pool_and_subagents() -> None:
                 "Expected external-cluster contention deferral to schedule `retry_not_before > now` instead of deadlocking."
             )
         sub_wf.experiments.entries[id_fast].retry_not_before = 0.0
+        sub_wf.experiments.entries[id_fast].deferred_by.clear()
+
+        # Verify 2-Experimenter menu coordination across a genuine 2-member `experimenters` pool:
+        # (1) a peer busy in a non-menu turn (`measure_exploration_items` / `check_member_experiments`
+        #     on `gpu0`) does NOT count as `uncommitted_menu` and does NOT starve idle `experimenter-2`
+        #     on free `gpu1`;
+        # (2) an in-flight uncommitted menu Experimenter covers 1 actionable item without waking a
+        #     duplicate second Experimenter, while waking `experimenter-2` as soon as a 2nd item lands
+        #     (including when `experimenter-1` holds `multiplex_once` on `gpu0`); and
+        # (3) `BaseAgent.tool_submission_status` settles as `"submitted"` when `completion_check` clears.
+        from forersi.workflow_runtimes.base_agent import StepToolCalls
+
+        exp_wg = sub_wf.workgroups.ensure("experimenters")
+        exp_member_2 = SlotExperimenter(
+            "experimenter-2",
+            exp_wg,
+            AgentConfig(harness="codex", model="gpt-5.4", effort="high"),
+            workflow=sub_wf,
+        )
+        sub_wf.experiments.members.append(exp_member_2)
+        woken_menu_members: list[str] = []
+        orig_select_menu = sub_wf.experiments.select_and_measure_menu
+
+        async def record_select_menu(
+            member_arg: Any,
+            menu_ids_arg: Any,
+            **menu_kwargs: Any,
+        ) -> None:
+            del menu_ids_arg, menu_kwargs
+            woken_menu_members.append(member_arg.agent_name)
+            sub_wf.experiments.active_menu_members.discard(member_arg)
+            sub_wf.experiments.busy_members.discard(member_arg)
+
+        sub_wf.experiments.select_and_measure_menu = record_select_menu  # type: ignore[method-assign]
+        sub_wf.experiments.busy_members.add(exp_member)
+        exp_member.turn_claimed_ids.clear()
+        exp_member.turn_settled_ids.clear()
+        try:
+            # `exp_member` is busy in a non-menu check/baseline turn (`not in active_menu_members`):
+            # idle `exp_member_2` MUST wake for `id_fast` on free `gpu1`!
+            async with asyncio.TaskGroup() as menu_tg:
+                sub_wf.experiments.dispatch_to_idle_experimenters(menu_tg)
+            if woken_menu_members != ["experimenter-2"]:
+                raise AssertionError(
+                    "Expected non-menu busy `experimenter-1` not to starve idle `experimenter-2` on free `gpu1`, "
+                    f"got woken={woken_menu_members}"
+                )
+            woken_menu_members.clear()
+
+            # Now `exp_member` IS an uncommitted menu selector (`in active_menu_members`) with 1 item:
+            # `exp_member_2` must NOT be duplicate-woken for the same single item!
+            sub_wf.experiments.active_menu_members.add(exp_member)
+            async with asyncio.TaskGroup() as menu_tg:
+                sub_wf.experiments.dispatch_to_idle_experimenters(menu_tg)
+            if woken_menu_members:
+                raise AssertionError(
+                    f"Expected 1 uncommitted menu Experimenter to cover 1 item without duplicate wake, got {woken_menu_members}"
+                )
+
+            # With `exp_member` (`multiplex_once` on `gpu0`) uncommitted in menu + `gpu1` free + 2nd item,
+            # `exp_member_2` MUST wake immediately (`capacity_slots = 1 free + 1 mux = 2`)!
+            id_fast_2 = sub_wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Second Fast Screen",
+                    description="Second 1-GPU candidate",
+                    status="exploring",
+                    parent_exploration_ids=["0"],
+                    code_workspace_path=str(settled_1.code_workspace_path),
+                    experiment_spec="Run 60s 1-GPU screen #2.",
+                    required_units=1,
+                ),
+                task_revision_number=1,
+            )
+            sub_wf.experiments.queue_exploration_item_for_experiment(
+                id_fast_2, evaluation_mode="screen"
+            )
+            saved_multi_deferred = set(sub_wf.experiments.entries[id_multi].deferred_by)
+            sub_wf.experiments.entries[id_multi].deferred_by.clear()
+            sub_wf.experiments.member_capacity[exp_member] = "multiplex_once"
+            try:
+                async with asyncio.TaskGroup() as menu_tg:
+                    sub_wf.experiments.dispatch_to_idle_experimenters(menu_tg)
+            finally:
+                sub_wf.experiments.entries[id_multi].deferred_by.update(saved_multi_deferred)
+            if woken_menu_members != ["experimenter-2"]:
+                raise AssertionError(
+                    "Expected `experimenter-2` to wake on free `gpu1` when 2nd candidate arrives alongside "
+                    f"`multiplex_once` uncommitted `experimenter-1`, got {woken_menu_members}"
+                )
+            sub_wf.experiments.cancel_queued_experiment(id_fast_2, "test cleanup")
+        finally:
+            sub_wf.experiments.select_and_measure_menu = orig_select_menu  # type: ignore[method-assign]
+            sub_wf.experiments.member_capacity.pop(exp_member, None)
+            sub_wf.experiments.active_menu_members.discard(exp_member)
+            sub_wf.experiments.active_menu_members.discard(exp_member_2)
+            sub_wf.experiments.busy_members.discard(exp_member)
+            sub_wf.experiments.busy_members.discard(exp_member_2)
+            if exp_member_2 in sub_wf.experiments.members:
+                sub_wf.experiments.members.remove(exp_member_2)
+
+        exp_member.step_tool_calls = StepToolCalls(
+            exp_member.dispatch_tools,
+            attempt_number=1,
+            completion_check=lambda: True,
+        )
+        if exp_member.tool_submission_status(max_attempts=3) != "submitted":
+            raise AssertionError(
+                "Expected `tool_submission_status` to settle as `'submitted'` when `completion_check()` is satisfied."
+            )
+        exp_member.step_tool_calls = None
 
         # Parallel Watchdog shards: Shard 2 publishes a quota rebalance (`revision_2`), then Shard 1
         # (still bound to `review_revision = sub_rev`) submits `cancel_queued_experiments` + `requested_directions`.

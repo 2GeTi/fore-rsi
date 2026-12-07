@@ -28,29 +28,41 @@ AGY_BRAIN_STORES: tuple[str, ...] = ("antigravity-cli", "antigravity")
 def bind_agy_member_conversations(
     member_id_file: Path,
     *conversation_ids: str | None,
+    in_flight: bool = False,
 ) -> None:
     """Move native `~/.gemini/*/brain/<uuid>` trees into `<session>/runtime/harnesses/agy/conversations/`.
 
-    Called at idle/stopped lifecycle boundaries (`open_conversation`, `prepare_dormant_identity`,
-    `on_turn_event` `Stop`, `on_status_report` `idle`, `run_agy_headless_turn_loop` exit,
-    `reset_conversation`, and `stop_agent_runtime`) so raw `transcript.jsonl` and
-    `transcript_full.jsonl` files reside inside the session directory while native `agy` continues
-    accessing `~/.gemini/antigravity-cli/brain/<uuid>` transparently via a directory symlink (or
-    Windows junction when `SeCreateSymbolicLinkPrivilege` is unavailable).
+    Called both live when a newly minted `conversation_id` is reported (`in_flight=True`, pre-linking
+    the owned directory or performing an atomic same-device POSIX directory rename so open append
+    descriptors keep writing into the moved inode) and at idle/stopped lifecycle boundaries
+    (`open_conversation`, `prepare_dormant_identity`, `on_turn_event` `Stop`, `on_status_report`
+    `idle`, `run_agy_headless_turn_loop` exit, `reset_conversation`, and `stop_agent_runtime`) so raw
+    `transcript.jsonl` and `transcript_full.jsonl` files reside inside the session directory while
+    native `agy` accesses `~/.gemini/antigravity-cli/brain/<uuid>` transparently via a directory
+    symlink (or Windows junction when `SeCreateSymbolicLinkPrivilege` is unavailable).
 
     Binding flow:
         collect root UUIDs (`conversation_ids` + `.id` + `.history-ids`) + descendant subagent UUIDs
-            --> `~/.gemini/<store>/brain/<uuid>` is real dir? move to `<owned>` & link `<native> -> <owned>`
-            --> `<owned>` exists & `~/.gemini/antigravity-cli/brain/<uuid>` absent? link `<native> -> <owned>`
+            --> `~/.gemini/<store>/brain/<uuid>` is real dir?
+                +-- `in_flight=True`  --> atomic same-FS `os.rename` on POSIX & link `<native> -> <owned>`
+                +-- `in_flight=False` --> move/merge to `<owned>` & link `<native> -> <owned>`
+            --> active `<uuid>` not yet created on disk? pre-create `<owned>` & link `<native> -> <owned>`
     """
     from .usage import discover_agy_descendant_ids, read_agy_member_ids
 
     agy_dir = member_id_file.parent
-    seeds: list[str] = [cid for cid in conversation_ids if isinstance(cid, str) and cid.strip()]
+    explicit_raw: list[str] = [
+        cid for cid in conversation_ids if isinstance(cid, str) and cid.strip()
+    ]
     active_id, history_ids = read_agy_member_ids(member_id_file)
-    seeds.extend(history_ids)
     if active_id:
-        seeds.append(active_id)
+        explicit_raw.append(active_id)
+    seeds: list[str] = [*explicit_raw, *history_ids]
+
+    active_set: set[str] = set()
+    for raw in explicit_raw:
+        with suppress(ValueError):
+            active_set.add(str(UUID(raw.strip())))
 
     normalized_roots: list[str] = []
     for raw in seeds:
@@ -79,6 +91,15 @@ def bind_agy_member_conversations(
             if native.is_dir():
                 owned.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 try:
+                    if in_flight:
+                        if (
+                            os.name != "nt"
+                            and not owned.exists()
+                            and native.stat().st_dev == owned.parent.stat().st_dev
+                        ):
+                            os.rename(native, owned)
+                            link_directory(native, owned)
+                        continue
                     if not owned.exists():
                         shutil.move(str(native), str(owned))
                     else:
@@ -87,11 +108,26 @@ def bind_agy_member_conversations(
                     link_directory(native, owned)
                 except OSError:
                     continue
-        cli_native = native_root / "antigravity-cli" / "brain" / cid
-        if owned.is_dir() and not cli_native.exists() and not is_link_or_junction(cli_native):
+        if (
+            cid in active_set
+            and not owned.exists()
+            and not any(
+                (native_root / store / "brain" / cid).exists()
+                or is_link_or_junction(native_root / store / "brain" / cid)
+                for store in AGY_BRAIN_STORES
+            )
+        ):
             with suppress(OSError):
-                cli_native.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                link_directory(cli_native, owned)
+                owned.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if owned.is_dir():
+            for store in AGY_BRAIN_STORES:
+                if store != "antigravity-cli" and not (native_root / store).is_dir():
+                    continue
+                store_native = native_root / store / "brain" / cid
+                if not store_native.exists() and not is_link_or_junction(store_native):
+                    with suppress(OSError):
+                        store_native.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        link_directory(store_native, owned)
 
 
 def agy_member_conversations_dir(member_id_file: Path) -> Path:
