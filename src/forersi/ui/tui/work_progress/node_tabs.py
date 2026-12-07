@@ -626,7 +626,7 @@ def render_collapsible_controls(
 
 
 def localize_workgroup(details: ProgressDetails, workgroup_name: str) -> str:
-    """Localize pool names (`探索池`, `审查池`, `实验池`, `巡检池`, `全局`, `元演化`) in Chinese mode."""
+    """Localize pool names (`探索池`, `审查池`, `实验池`, `巡检池`, `全局`) in Chinese mode."""
     return details.app.team_graph.localize_group_badge(workgroup_name)
 
 

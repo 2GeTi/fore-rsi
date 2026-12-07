@@ -222,13 +222,33 @@ def load_workflow_class_from_file(
     mod_name = f"{pkg_name}.{resolved_file.stem}"
 
     ensure_project_import_paths()
-    pkg_spec = ModuleSpec(pkg_name, None, is_package=True)
-    pkg_spec.submodule_search_locations = [str(package_dir)]
-    pkg_module = types.ModuleType(pkg_name)
-    pkg_module.__path__ = [str(package_dir)]
-    pkg_module.__package__ = pkg_name
-    pkg_module.__spec__ = pkg_spec
-    sys.modules[pkg_name] = pkg_module
+    init_py = package_dir / "__init__.py"
+    if init_py.is_file() and resolved_file != init_py:
+        pkg_spec = importlib.util.spec_from_file_location(
+            pkg_name,
+            init_py,
+            submodule_search_locations=[str(package_dir)],
+        )
+        if pkg_spec is None or pkg_spec.loader is None:
+            raise ValueError(f"Cannot load package __init__.py from {init_py}.")
+        pkg_module = importlib.util.module_from_spec(pkg_spec)
+        pkg_module.__path__ = [str(package_dir)]
+        pkg_module.__package__ = pkg_name
+        sys.modules[pkg_name] = pkg_module
+        try:
+            pkg_spec.loader.exec_module(pkg_module)
+        except Exception as error:
+            for key in [k for k in sys.modules if k == pkg_name or k.startswith(f"{pkg_name}.")]:
+                sys.modules.pop(key, None)
+            raise ValueError(f"Cannot import workflow package {init_py}: {error}") from error
+    else:
+        pkg_spec = ModuleSpec(pkg_name, None, is_package=True)
+        pkg_spec.submodule_search_locations = [str(package_dir)]
+        pkg_module = types.ModuleType(pkg_name)
+        pkg_module.__path__ = [str(package_dir)]
+        pkg_module.__package__ = pkg_name
+        pkg_module.__spec__ = pkg_spec
+        sys.modules[pkg_name] = pkg_module
 
     file_spec = importlib.util.spec_from_file_location(mod_name, resolved_file)
     if file_spec is None or file_spec.loader is None:

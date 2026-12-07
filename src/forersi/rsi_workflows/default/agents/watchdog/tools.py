@@ -62,9 +62,12 @@ async def submit_watchdog_report(
     workflow.request_report_refresh()
     cancelled: list[str] = []
     skipped_cancellations: list[str] = []
+    requirements_unchanged = workflow.same_task_requirements(
+        reviewed_revision, workflow.task.current_task
+    )
     if (
         cancel_queued_experiments
-        and reviewed_revision is workflow.task.current_task
+        and requirements_unchanged
         and not workflow.task.should_stop
         and hasattr(workflow, "experiments")
     ):
@@ -80,7 +83,7 @@ async def submit_watchdog_report(
     queued: list[str] = []
     if (
         requested_directions
-        and reviewed_revision is workflow.task.current_task
+        and requirements_unchanged
         and not workflow.task.should_stop
         and hasattr(workflow, "exploration")
     ):

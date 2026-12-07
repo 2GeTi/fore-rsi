@@ -211,7 +211,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
         async def run_member_audit(
             member: WatchdogAgent,
             shard: str | None,
-            active_revision: int = revision,
+            active_revision: "TaskRevision" = revision,
             reasons: tuple[str, ...] = wake_reasons,
         ) -> bool:
             if not workflow.shutting_down:

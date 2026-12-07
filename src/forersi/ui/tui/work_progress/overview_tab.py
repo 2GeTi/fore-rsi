@@ -447,12 +447,6 @@ def active_prenode_activities(details: ProgressDetails) -> list[tuple[str, str]]
             "check_reference_adoption",
             "select_direction",
             "resume_guidance",
-            "bootstrap_workflow",
-            "evolve_workflow_probe",
-            "evolve_workflow_co_evolve",
-            "check_evolution_bootstrap",
-            "check_evolution_probe",
-            "check_evolution_co_evolve",
         ):
             wg_label = app.team_graph.localize_group_badge(member.workgroup)
             actor = f"{wg_label} ({member.agent})"

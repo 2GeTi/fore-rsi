@@ -200,9 +200,10 @@ class CheckerAgent(BaseAgent):
             self.workflow.target_profile_path, max_chars=4_000
         )
         tool_name = submit_publication_check.__name__
+        pinned_id = batch_ids[0] if len(batch_ids) == 1 else None
         prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/user.j2"),
+                self.workflow.render_role_prompt("common/user.j2", exploration_id=pinned_id),
                 f"Current task: {revision.revision_file_path.resolve()}",
                 self.workflow.render_role_prompt(
                     "checker/check_publication.j2",
@@ -214,6 +215,7 @@ class CheckerAgent(BaseAgent):
                         "stop_conditions": revision.task_submission.constraints.stop_conditions,
                         "tool": tool_name,
                     },
+                    exploration_id=pinned_id,
                 ),
             ]
         )

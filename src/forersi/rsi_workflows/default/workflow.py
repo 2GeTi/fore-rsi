@@ -88,6 +88,20 @@ from .workspaces import reclaim_retired_workspaces
 
 WORKFLOW_SWITCH_REQUEST_NAME = ".workflow-switch"
 ACTIVE_WORKFLOW_STATE_NAME = "active_workflow.json"
+SCHEDULING_TASK_FIELDS: dict[str, Any] = {
+    "agent_team": {
+        "roles",
+        "watchdog_interval_seconds",
+        "context_window_tokens",
+        "auto_compact_percent",
+    },
+    "constraints": {
+        "resources": {"experiment_resources"},
+        "time_budget": True,
+        "token_budget": True,
+        "cost_budget": True,
+    },
+}
 OVERLAY_HOOK_RUNTIME_ERRORS = (
     ArithmeticError,
     AttributeError,
@@ -177,10 +191,13 @@ class DefaultWorkflow(BaseWorkflow):
         self.knowledge_base.on_update = self.request_report_refresh
         self.base_knowledge_roots = tuple(Path(p).resolve() for p in self.knowledge_base_dirs)
         self.explorer_quota_cap: int | None = type(self).explorer_quota_cap
+        self.host_workflow: DefaultWorkflow = self
         self.active_overlay: WorkflowOverlay | None = None
         self.overlay_fallback_stack: list[WorkflowOverlay] = []
         self.rolled_back_overlays: set[type[DefaultWorkflow]] = set()
         self.node_overlays: dict[str, WorkflowOverlay | None] = {}
+        self.syncing_overlay_team = False
+        self.overlay_resync_task: asyncio.Task[None] | None = None
         self.checker_pool: CheckerPool | None = None
         self.exploration: ExplorationSubflow
         self.experiments: ExperimentSubflow
@@ -769,8 +786,12 @@ class DefaultWorkflow(BaseWorkflow):
         save_checkpoint(self.session_directory, self.checkpoint)
 
     async def close_workflow(self) -> None:
-        """Close `Task` submission intake when `BaseWorkflow` initiates shutdown."""
+        """Close `Task` submission intake and drain any background overlay resync on shutdown."""
         self.task.close_submissions()
+        if self.overlay_resync_task is not None and not self.overlay_resync_task.done():
+            self.overlay_resync_task.cancel()
+            await asyncio.gather(self.overlay_resync_task, return_exceptions=True)
+        self.overlay_resync_task = None
 
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
         """Evaluate cumulative `token_budget` and `cost_budget` against live session usage."""
@@ -850,6 +871,21 @@ class DefaultWorkflow(BaseWorkflow):
         if agent.state not in (AgentState.RETIRED, AgentState.FAILED):
             agent.add_to_inbox(message, sender=sender)
 
+    @staticmethod
+    def same_task_requirements(
+        first: TaskRevision | None,
+        second: TaskRevision | None,
+    ) -> bool:
+        """Return True when `first` and `second` share identical non-scheduling task requirements."""
+        if first is None or second is None:
+            return False
+        if first is second:
+            return True
+        return (
+            first.task_submission.model_dump(exclude=SCHEDULING_TASK_FIELDS)
+            == second.task_submission.model_dump(exclude=SCHEDULING_TASK_FIELDS)
+        )
+
     async def deliver_watchdog_nudges(
         self,
         watchdog: WatchdogAgent,
@@ -858,12 +894,14 @@ class DefaultWorkflow(BaseWorkflow):
     ) -> None:
         """Deliver Watchdog review nudges natively to active internal teammates.
 
-        Skips delivery if the reviewed `TaskRevision` was superseded mid-audit or if a target
-        names the user-facing `Coordinator`. `RUNNING` teammates receive an immediate native
-        `steer` (falling back to `inbox` if settled or unreachable), and idle/sleeping
-        teammates receive the notice at their next turn boundary.
+        Skips delivery if task requirements changed mid-audit or if a target names the user-facing
+        `Coordinator`. `RUNNING` teammates receive an immediate native `steer` (falling back to
+        `inbox` if settled or unreachable), and idle/sleeping teammates receive the notice at their
+        next turn boundary.
         """
-        if not nudges or watchdog.review_revision is not self.task.current_task:
+        if not nudges or not self.same_task_requirements(
+            watchdog.review_revision, self.task.current_task
+        ):
             return
         active_by_name = {
             agent.get_full_name(): agent for agent in tuple(self.agent_scheduler.active_agents)
@@ -894,7 +932,7 @@ class DefaultWorkflow(BaseWorkflow):
         current_rev = self.task.current_task
         if (
             current_rev is None
-            or reviewed_revision is not current_rev
+            or not self.same_task_requirements(reviewed_revision, current_rev)
             or self.task.should_stop
             or self.task.submissions_closed
         ):
@@ -1048,13 +1086,25 @@ class DefaultWorkflow(BaseWorkflow):
 
     def overlay_for_node(self, exploration_id: str | None) -> WorkflowOverlay | None:
         """Return the pinned `WorkflowOverlay` for an in-flight node, or `self.active_overlay` for new work."""
+        if self is not self.host_workflow:
+            return None
         if exploration_id and exploration_id in self.node_overlays:
             pinned = self.node_overlays[exploration_id]
             if pinned is None:
                 return None
             if pinned.workflow_cls not in self.rolled_back_overlays:
                 return pinned
-        return self.active_overlay
+        return self.dispatch_overlay(self.active_overlay)
+
+    def dispatch_overlay(self, overlay: WorkflowOverlay | None) -> WorkflowOverlay | None:
+        """Return `overlay` on the root host workflow, or `None` inside `overlay.delegate` `super()` calls."""
+        if (
+            overlay is None
+            or self is not self.host_workflow
+            or overlay.workflow_cls in self.rolled_back_overlays
+        ):
+            return None
+        return overlay
 
     def mount_workflow_overlay(self, candidate_dir: Path) -> WorkflowOverlay:
         """Load `<candidate_dir>/workflow.py` in an isolated namespace and activate it onto `self`."""
@@ -1185,27 +1235,31 @@ class DefaultWorkflow(BaseWorkflow):
     async def sync_live_overlay_team(self) -> None:
         """Apply updated `effective_team_roles` and wake pool schedulers after a live workflow switch."""
         current_rev = self.task.current_task
-        if current_rev is None:
+        if current_rev is None or self.syncing_overlay_team:
             return
-        prior_quota_event = self.agent_scheduler.quota_changed
-        team = current_rev.task_submission.agent_team
-        effective_roles = self.effective_team_roles(team.roles)
-        async with self.agent_scheduler.role_quota_update(
-            effective_roles,
-            context_window_tokens=team.effective_context_window_tokens,
-            auto_compact_percent=team.effective_auto_compact_percent,
-        ):
-            pass
-        if self.agent_scheduler.quota_changed is prior_quota_event:
-            prior_quota_event.set()
-            self.agent_scheduler.quota_changed = asyncio.Event()
-        if hasattr(self, "experiments"):
-            self.experiments.request_team_update(None, current_rev)
-        if self.checker_pool is not None:
-            await self.checker_pool.reconcile_idle_members()
-        if hasattr(self, "exploration"):
-            self.exploration.publish_explorer_slots()
-            self.exploration.wake_dispatcher()
+        self.syncing_overlay_team = True
+        try:
+            prior_quota_event = self.agent_scheduler.quota_changed
+            team = current_rev.task_submission.agent_team
+            effective_roles = self.effective_team_roles(team.roles)
+            async with self.agent_scheduler.role_quota_update(
+                effective_roles,
+                context_window_tokens=team.effective_context_window_tokens,
+                auto_compact_percent=team.effective_auto_compact_percent,
+            ):
+                pass
+            if self.agent_scheduler.quota_changed is prior_quota_event:
+                prior_quota_event.set()
+                self.agent_scheduler.quota_changed = asyncio.Event()
+            if hasattr(self, "experiments"):
+                self.experiments.request_team_update(None, current_rev)
+            if self.checker_pool is not None:
+                await self.checker_pool.reconcile_idle_members()
+            if hasattr(self, "exploration"):
+                self.exploration.publish_explorer_slots()
+                self.exploration.wake_dispatcher()
+        finally:
+            self.syncing_overlay_team = False
 
     def rollback_overlay(self, failed_overlay: WorkflowOverlay, hook_name: str, error: BaseException) -> None:
         """Roll back a faulting `WorkflowOverlay` in `<1ms` to the previous stable version or `#0` root."""
@@ -1220,6 +1274,15 @@ class DefaultWorkflow(BaseWorkflow):
                     break
             self.active_overlay = next_overlay
             self.apply_active_overlay_assets()
+            if (
+                not self.syncing_overlay_team
+                and not self.shutting_down
+                and self.task.current_task is not None
+            ):
+                with suppress(RuntimeError):
+                    loop = asyncio.get_running_loop()
+                    if self.overlay_resync_task is None or self.overlay_resync_task.done():
+                        self.overlay_resync_task = loop.create_task(self.sync_live_overlay_team())
         logger.warning(
             "Evolved workflow hook {} failed ({}); rolled back {} immediately: {}",
             hook_name,
@@ -1267,8 +1330,10 @@ class DefaultWorkflow(BaseWorkflow):
         **kwargs: object,
     ) -> Any:
         """Invoke `hook_name` on `overlay` when overridden, rolling back in `<1ms` on unhandled errors."""
-        target_overlay = self.active_overlay if overlay is None else overlay
-        if target_overlay is None or target_overlay.workflow_cls in self.rolled_back_overlays:
+        target_overlay = self.dispatch_overlay(
+            self.active_overlay if overlay is None else overlay
+        )
+        if target_overlay is None:
             return default_fn(*args, **kwargs)
         candidate_fn = getattr(target_overlay.workflow_cls, hook_name, None)
         root_fn = getattr(type(self), hook_name, None)
@@ -1302,7 +1367,7 @@ class DefaultWorkflow(BaseWorkflow):
     ) -> dict[str, list[AgentAllocation]]:
         """Return non-entry team role allocations derived from `TaskSubmission.agent_team.roles`."""
         base_roles = self.base_effective_team_roles(roles)
-        overlay = self.active_overlay
+        overlay = self.dispatch_overlay(self.active_overlay)
         if overlay is None:
             return base_roles
         raw = self.invoke_overlay_hook(
@@ -1324,7 +1389,7 @@ class DefaultWorkflow(BaseWorkflow):
 
     def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
         """Return workflow-injected extra MCP tools for `agent`, delegating to `active_overlay` when set."""
-        overlay = self.active_overlay
+        overlay = self.dispatch_overlay(self.active_overlay)
         if overlay is None:
             return super().extra_role_tools(agent)
         raw = self.invoke_overlay_hook(
@@ -1350,7 +1415,7 @@ class DefaultWorkflow(BaseWorkflow):
         continuous: bool = False,
     ) -> int | None:
         """Return conversation token rotation threshold for `role_name`."""
-        overlay = self.active_overlay
+        overlay = self.dispatch_overlay(self.active_overlay)
         if overlay is None:
             return super().role_conversation_reset_tokens(role_name, continuous=continuous)
         result = self.invoke_overlay_hook(
@@ -1384,13 +1449,14 @@ class DefaultWorkflow(BaseWorkflow):
         record_markdown: str,
     ) -> None:
         """Validate a candidate direction proposal before SQLite registration."""
-        if self.active_overlay is not None:
+        overlay = self.dispatch_overlay(self.active_overlay)
+        if overlay is not None:
             self.invoke_overlay_hook(
                 "validate_direction_submission",
                 lambda _s, _r: None,
                 submission,
                 record_markdown,
-                overlay=self.active_overlay,
+                overlay=overlay,
             )
 
     def validate_exploration_submission(
@@ -1454,8 +1520,6 @@ class DefaultWorkflow(BaseWorkflow):
                 publish=publish,
                 conclusion_markdown=conclusion_markdown,
             )
-        if action in ("finish", "continue_exploration", "start_new_round") and item.exploration_id:
-            self.node_overlays.pop(item.exploration_id, None)
 
     def base_watchdog_interval_seconds(
         self,
@@ -1476,7 +1540,7 @@ class DefaultWorkflow(BaseWorkflow):
         time_budget: float | None = None,
     ) -> float:
         """Return effective Watchdog audit cadence in seconds (`<= time_budget / 3` when bounded)."""
-        overlay = self.active_overlay
+        overlay = self.dispatch_overlay(self.active_overlay)
         if overlay is None:
             return self.base_watchdog_interval_seconds(interval_seconds, time_budget=time_budget)
         result = self.invoke_overlay_hook(
@@ -1645,23 +1709,11 @@ class DefaultWorkflow(BaseWorkflow):
         # Invariant: Role quotas, Watchdog cadence, experiment units, and time/token/cost budgets
         # are applied by their owning schedulers after in-flight turns drain; steering running
         # agents for scheduling-only edits would interrupt active measurements unnecessarily.
-        scheduling_fields = {
-            "agent_team": {"roles", "watchdog_interval_seconds"},
-            "constraints": {
-                "resources": {"experiment_resources"},
-                "time_budget": True,
-                "token_budget": True,
-                "cost_budget": True,
-            },
-        }
         while (current := await self.task.wait_for_revision(after=previous)) is not None:
             if current.task_submission.goal != previous.task_submission.goal:
                 self.request_report_refresh()
             self.exploration.wake_dispatcher()
-            changed_requirements = (
-                current.task_submission.model_dump(exclude=scheduling_fields)
-                != previous.task_submission.model_dump(exclude=scheduling_fields)
-            )
+            changed_requirements = not self.same_task_requirements(previous, current)
             await self.update_task_to_agents(current, steer=changed_requirements)
             previous = current
 
@@ -1756,7 +1808,12 @@ class DefaultWorkflow(BaseWorkflow):
         )
 
     def request_report_refresh(self) -> None:
-        """Mark `<session>/report.md` dirty and wake the background coalescing publisher."""
+        """Prune settled node workflow pins, mark `<session>/report.md` dirty, and wake report publisher."""
+        if self.node_overlays:
+            for eid in tuple(self.node_overlays):
+                with suppress(FileNotFoundError):
+                    if self.exploration_pool.get(eid).status not in ACTIVE_EXPLORATION_STATUSES:
+                        self.node_overlays.pop(eid, None)
         self.report_dirty_seq += 1
         self.report_requested.set()
 

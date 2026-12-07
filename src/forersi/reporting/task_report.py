@@ -162,6 +162,7 @@ def write_task_report(
         if baseline_index is not None and 0 <= baseline_index < len(items)
         else ""
     )
+    write_frontier_brief(pool, goal, outcome=outcome, items=items, usage=usage)
 
     needs_assets = bool(groups)
     assets_directory = directory / REPORT_ASSETS_DIRECTORY
@@ -236,7 +237,6 @@ def write_task_report(
                 active_files.add(asset.name)
                 asset.replace(assets_directory / asset.name)
         write_private_text(report_path, contents.rstrip() + "\n")
-        write_frontier_brief(pool, goal, outcome=outcome, items=items, usage=usage)
         if assets_directory.is_dir():
             for existing in assets_directory.iterdir():
                 if (

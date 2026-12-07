@@ -10,7 +10,7 @@ directly to the Explorer LLM; candidate workspace claim and reclamation policies
 `rsi_workflows.default.workspaces`.
 """
 
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -20,6 +20,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
 
 from forersi.reporting import BASELINE_ID
+from forersi.reporting.frontier_brief import write_frontier_brief
 from forersi.workflow_runtimes.experiment_report import (
     MetricTarget,
     validate_local_evidence,
@@ -100,7 +101,9 @@ async def submit_exploration_item(
     when a baseline benchmark applies), then pass `name` (<= 14 Chinese or <= 28 English chars),
     `description` (2-3 plain-language bullets), `parent_exploration_ids`, `code_workspace_path`
     (absolute path for `#0`, or `null` to auto-allocate `<session>/workspaces/<id>-<name>`),
-    `required_units`, and `target_metrics`. Returns the registered `exploration_id`,
+    `required_units` (minimum units required by one candidate instance—`1` for single-device
+    deliverables; `Experimenter` dynamically claims extra idle units when parallelizing conditions),
+    and `target_metrics`. Returns the registered `exploration_id`,
     `code_workspace_path`, and `exploration_record_path`.
     """
     explorer.require_tool_submission(submit_exploration_item.__name__)
@@ -250,6 +253,12 @@ async def submit_exploration_item(
         slot.round_started_at = None
     explorer.workflow.pin_node_workflow(exploration_item_id)
     explorer.current_exploration_item_id = exploration_item_id
+    with suppress(OSError, ValueError):
+        write_frontier_brief(
+            exploration_pool,
+            revision.task_submission.goal,
+            usage=explorer.workflow.cached_usage_summary,
+        )
     exploration_record_path = exploration_pool.exploration_record_path(exploration_item_id, name=item.name)
     return {
         "exploration_id": exploration_item_id,
@@ -345,9 +354,7 @@ async def submit_exploration_update(
     elif not checkout.is_dir():
         raise ToolError(f"Prepare the registered workspace directory {checkout} before submitting.")
 
-    # Stage 2: Read `.md` draft files, verify parent note citations, and persist to `ExplorationPool`.
-    # Invariant: `submitted_parent_entries` are stashed on `explorer` and written to parent records only
-    # after Checker approves the implementation in `ExplorationSubflow.implement_and_review_item`.
+    # Stage 2: Read `.md` draft files, run workflow submission checks, and persist to `ExplorationPool`.
     try:
         if exploration_id != exploration_item_id:
             raise ValueError(f"Submission must target active exploration {exploration_item_id!r}, not {exploration_id!r}.")

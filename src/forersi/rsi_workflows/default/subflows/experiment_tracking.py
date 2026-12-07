@@ -340,7 +340,10 @@ class ExperimentEntry:
         note = (
             self.running.note
             if self.running is not None
-            else (self.resume_pin.note if self.resume_pin is not None else "")
+            else (
+                self.launch_note
+                or (self.resume_pin.note if self.resume_pin is not None else "")
+            )
         )
         pin = InterruptedRunCheckpoint(
             owner=owner_name,
@@ -373,7 +376,8 @@ class ExperimentEntry:
             return InterruptedRunCheckpoint(
                 owner=self.owner.get_full_name(),
                 units=list(self.leased_units),
-                note=self.resume_pin.note if self.resume_pin is not None else "",
+                note=self.launch_note
+                or (self.resume_pin.note if self.resume_pin is not None else ""),
             )
         if self.phase == "cleanup_pending" and self.leased_units:
             return InterruptedRunCheckpoint(units=list(self.leased_units))

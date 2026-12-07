@@ -164,10 +164,10 @@ async def stop_workflow(
 
 
 async def request_exploration_direction(direction: RequiredText, *, workflow: "DefaultWorkflow") -> dict[str, str]:
-    """Request an additional independent investigation and explain what the new group should examine.
+    """Request an additional independent investigation and explain what the next Explorer should examine.
 
-    Use this for a concrete line of work, not to change parallelism. The assigned Explorer submits
-    a proposed item, and its Checker reviews the direction before implementation.
+    Use this for a concrete line of work, not to change parallelism. The next available Explorer in
+    the `explorers` pool registers and implements a candidate node along this direction.
     """
     # Guard against pre-startup or stopped-session direction requests before waking `ExplorationSubflow`.
     if (stop_reason := workflow.task.stop_reason) is not None:

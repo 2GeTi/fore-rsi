@@ -42,13 +42,13 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
         acquire `explorer-1` inside shared `explorers` pool
             +-- `pool.is_empty()` & `reference_sessions` --> `initialize_empty_pool`
             |                                                (adopt `#0..#K` & `shared/` docs,
-            |                                                 or `ensure_target_profile` + `#0`)
-            +-- otherwise                                --> `ensure_target_profile` + `#0`
+            |                                                 or fresh `#0`)
+            +-- `pool.is_empty()` (cold start)           --> `initialize_empty_pool` (`prepare_baseline` `#0`)
             --> `#0` registered:
                 +-- `#0.experiment_spec` non-null --> head-queue `#0` (`register_in_flight_experiment`)
-                |                                     & open scout `Explorer`s until `#0` settles to full quota
-                +-- `#0.experiment_spec` null     --> audit `#0` via `CheckerPool.review_publication`
-                                                      --> mark `#0` `mature`, `baseline_settled=True`
+                |                                     immediately so hardware starts `#0` while
+                |                                     `explorer-1` writes `shared/target_profile.md`
+                +-- `#0.experiment_spec` null     --> `ensure_target_profile` --> conclude `#0`
     """
     workflow = subflow.workflow
     await subflow.wait_for_team_quota()
@@ -68,23 +68,15 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
             explorer = slot.explorer
             assert explorer is not None
             pool = workflow.exploration_pool
-            if pool.is_empty() and workflow.reference_sessions:
+            if pool.is_empty():
+                if not workflow.reference_sessions:
+                    workflow.initial_reference_resolved.set()
                 await initialize_empty_pool(subflow, slot)
                 workflow.initial_reference_resolved.set()
                 if workflow.task.should_stop:
                     return
-                await subflow.ensure_target_profile(explorer)
-                if workflow.task.should_stop:
-                    return
             else:
                 workflow.initial_reference_resolved.set()
-                await subflow.ensure_target_profile(explorer)
-                if workflow.task.should_stop:
-                    return
-                if pool.is_empty():
-                    await initialize_empty_pool(subflow, slot)
-                    if workflow.task.should_stop:
-                        return
 
             baseline_item = pool.get(BASELINE_ID)
             if baseline_item.status == "exploring" and baseline_item.experiment_result is None:
@@ -95,14 +87,25 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
                     if completion is None:
                         return
                     subflow.register_in_flight_experiment(BASELINE_ID, completion)
+                    subflow.baseline_initialized = True
+                    workflow.save_checkpoint()
+                    await subflow.ensure_target_profile(explorer)
+                    if workflow.task.should_stop:
+                        return
                     await activate_initial_slot(subflow, slot)
                 else:
+                    await subflow.ensure_target_profile(explorer)
+                    if workflow.task.should_stop:
+                        return
                     slot.enter_conclude(BASELINE_ID)
-                subflow.baseline_initialized = True
+                    subflow.baseline_initialized = True
                 workflow.save_checkpoint()
             else:
                 if baseline_item.status in ("mature", "retired"):
                     subflow.mark_baseline_settled()
+                await subflow.ensure_target_profile(explorer)
+                if workflow.task.should_stop:
+                    return
                 if slot.item_id is None and slot.idle_search_state is None and not slot.dormant:
                     await activate_initial_slot(subflow, slot)
                 subflow.baseline_initialized = True
@@ -177,9 +180,6 @@ async def initialize_empty_pool(subflow: ExplorationSubflow, slot: ExplorerSlot)
             if created_ids:
                 await workflow.ensure_fresh_report()
                 return
-            await subflow.ensure_target_profile(explorer)
-            if workflow.task.should_stop:
-                return
             await explorer.prepare_baseline(allow_reference_adoption=False)
             return
         feedback = reason
@@ -190,9 +190,7 @@ async def initialize_empty_pool(subflow: ExplorationSubflow, slot: ExplorerSlot)
         feedback,
     )
     if not workflow.task.should_stop and pool.is_empty():
-        await subflow.ensure_target_profile(explorer)
-        if not workflow.task.should_stop:
-            await explorer.prepare_baseline(allow_reference_adoption=False, feedback=feedback)
+        await explorer.prepare_baseline(allow_reference_adoption=False, feedback=feedback)
 
 
 async def activate_initial_slot(subflow: ExplorationSubflow, slot: ExplorerSlot) -> None:

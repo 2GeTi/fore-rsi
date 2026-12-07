@@ -4099,6 +4099,7 @@ def verify_builtin_workflows_and_prompts() -> None:
 async def verify_directory_workflow_and_live_switching() -> None:
     """Verify standalone workflow directory loading, per-node pinned hot-switching, <1ms rollback, and forensics."""
     import json
+    from importlib.metadata import entry_points
     from time import perf_counter
 
     import forersi
@@ -4109,18 +4110,43 @@ async def verify_directory_workflow_and_live_switching() -> None:
     )
     from forersi.config import Config
     from forersi.rsi_workflows import (
+        WORKFLOW_ENTRY_POINT_GROUP,
+        available_workflow_names,
         canonicalize_workflow_spec,
         create_workflow_runner,
         load_workflow_class,
     )
+    from forersi.rsi_workflows.default.agents.checker.agent import CheckerAgent
+    from forersi.rsi_workflows.default.agents.explorer.agent import ExplorerAgent
     from forersi.rsi_workflows.default.agents.watchdog.agent import WatchdogAgent
     from forersi.workflow_runtimes import (
+        AgentAllocation,
         ExplorationItem,
         ExplorationSubmission,
         ReferenceSession,
         build_trajectory_digest,
         inspect_session_trajectories,
     )
+    from forersi.workflow_runtimes.task import (
+        AgentTeam,
+        ExperimentResources,
+        Resource,
+        TaskConstraints,
+        TaskSubmission,
+    )
+
+    registered_eps = {ep.name: ep for ep in entry_points(group=WORKFLOW_ENTRY_POINT_GROUP)}
+    if tuple(available_workflow_names()) != ("default", "inference") or set(registered_eps) != {
+        "default",
+        "inference",
+    }:
+        raise AssertionError(
+            f"Expected only unified `default` and `inference` workflows, got names={available_workflow_names()}, eps={sorted(registered_eps)}"
+        )
+    for ep_name, ep in registered_eps.items():
+        loaded_ep = ep.load()
+        if load_workflow_class(ep_name) is not loaded_ep:
+            raise AssertionError(f"Entry point {ep_name!r} failed workflow loading symmetry.")
 
     with tempfile.TemporaryDirectory(prefix="frsi-dir-wf-") as tmp:
         scratch = Path(tmp).resolve()
@@ -4172,7 +4198,13 @@ async def verify_directory_workflow_and_live_switching() -> None:
             "    def extra_prompt_context(self) -> dict[str, object]:\n"
             '        return {**super().extra_prompt_context(), "workflow_tag": WORKFLOW_TAG}\n\n'
             "    def extra_role_tools(self, agent: BaseAgent) -> Sequence[object]:\n"
-            '        return (quick_estimator,) if agent.role_name == "Explorer" else ()\n\n'
+            "        base = tuple(super().extra_role_tools(agent))\n"
+            '        return (*base, quick_estimator) if agent.role_name == "Explorer" else base\n\n'
+            "    def role_conversation_reset_tokens(self, role_name: str, *, continuous: bool = False) -> int | None:\n"
+            "        base = super().role_conversation_reset_tokens(role_name, continuous=continuous)\n"
+            '        return 240_000 if role_name == "Experimenter" else base\n\n'
+            "    def effective_watchdog_interval_seconds(self, interval_seconds: int | None, *, time_budget: float | None = None) -> float:\n"
+            "        return min(900.0, super().effective_watchdog_interval_seconds(interval_seconds, time_budget=time_budget))\n\n"
             "    def effective_team_roles(\n"
             "        self, roles: Mapping[str, Sequence[AgentAllocation]]\n"
             "    ) -> dict[str, list[AgentAllocation]]:\n"
@@ -4183,8 +4215,19 @@ async def verify_directory_workflow_and_live_switching() -> None:
             "    def validate_exploration_submission(\n"
             "        self, item: ExplorationItem, *, record_markdown: str, experiment_spec: str | None, evaluation_mode: str | None\n"
             "    ) -> None:\n"
+            "        super().validate_exploration_submission(\n"
+            "            item, record_markdown=record_markdown, experiment_spec=experiment_spec, evaluation_mode=evaluation_mode\n"
+            "        )\n"
             '        if "FORBIDDEN_V1_TOKEN" in record_markdown:\n'
-            '            raise ValueError("Rejected by candidate v1 policy.")\n',
+            '            raise ValueError("Rejected by candidate v1 policy.")\n\n'
+            "    def validate_conclusion_submission(\n"
+            "        self, item: ExplorationItem, *, action: str, analysis_summary: str, adopted_conditions: Sequence[str], publish: bool, conclusion_markdown: str | None = None\n"
+            "    ) -> None:\n"
+            "        super().validate_conclusion_submission(\n"
+            "            item, action=action, analysis_summary=analysis_summary, adopted_conditions=adopted_conditions, publish=publish, conclusion_markdown=conclusion_markdown\n"
+            "        )\n"
+            '        if publish and "UNVERIFIED_PUBLISH" in analysis_summary:\n'
+            '            raise ValueError("Rejected unverified publish by v1 conclusion policy.")\n',
             encoding="utf-8",
         )
 
@@ -4238,6 +4281,45 @@ async def verify_directory_workflow_and_live_switching() -> None:
             WorkflowConfig(workflow_name="inference"),
             live_sess,
             cache_directory=scratch / "cache",
+        )
+        live_roles = {
+            "Explorer": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=6)],
+            "Checker": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)],
+            "Experimenter": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)],
+        }
+        live_wf.task.publish_task(
+            TaskSubmission(
+                goal="Test live hot-switching with active TaskRevision and super() hooks",
+                constraints=TaskConstraints(
+                    common_constraints={},
+                    resources=Resource(
+                        deployment_resources={},
+                        experiment_resources=ExperimentResources(units={"gpu0": "A100"}),
+                    ),
+                    stop_conditions=[],
+                    time_budget=None,
+                ),
+                agent_team=AgentTeam(
+                    roles=live_roles,
+                    watchdog_interval_seconds=1800,
+                    team_comments=[],
+                ),
+                environment_variables={},
+                task_comments=[],
+            )
+        )
+        async with live_wf.agent_scheduler.role_quota_update(live_roles):
+            pass
+        live_ex_group = live_wf.workgroups.ensure("explorers")
+        live_ex = ExplorerAgent(
+            "explorer-1",
+            live_ex_group,
+            AgentConfig(harness="pi", model="gpt-5.4"),
+            workflow=live_wf,
+        )
+        live_wf.agent_scheduler.dormant_agents[live_ex] = (
+            ExplorerAgent,
+            ("pi", "gpt-5.4", "high"),
         )
         live_wf.exploration_pool.add(
             ExplorationItem(name="Baseline", description="Base", status="mature"),
@@ -4310,8 +4392,31 @@ async def verify_directory_workflow_and_live_switching() -> None:
             )
         except ValueError:
             caught_v1_gate = True
-        if not caught_v1_gate or live_wf.explorer_quota_cap != 4:
-            raise AssertionError("Expected `v1` gate and `explorer_quota_cap=4` on post-switch work.")
+        if (
+            not caught_v1_gate
+            or live_wf.explorer_quota_cap != 4
+            or live_wf.agent_scheduler.max_concurrent_role(CheckerAgent) != "unlimited"
+            or live_wf.role_conversation_reset_tokens("Experimenter") != 240_000
+            or live_wf.effective_watchdog_interval_seconds(1800) != 900.0
+            or "quick_estimator" not in live_ex.extra_tool_names
+        ):
+            raise AssertionError(
+                "Expected `v1` super()-chained hooks (`effective_team_roles`, `extra_role_tools`, `role_conversation_reset_tokens`, `effective_watchdog_interval_seconds`, `explorer_quota_cap=4`) on post-switch session."
+            )
+
+        # `validate_conclusion_submission` must NOT drop `node2`'s pinned overlay before Checker
+        # publication review settles the item to a terminal status (`mature` / `retired`).
+        live_wf.validate_conclusion_submission(
+            live_wf.exploration_pool.get(node2_id),
+            action="start_new_round",
+            analysis_summary="Verified +22% throughput gain.",
+            adopted_conditions=["c16"],
+            publish=True,
+        )
+        if node2_id not in live_wf.node_overlays:
+            raise AssertionError(
+                "Expected `node2` workflow overlay to remain pinned across `validate_conclusion_submission` until `Checker` review settles the node."
+            )
 
         # Faulting `v2` rolls back to `v1` automatically in <1ms with full traceback recorded.
         cand_v2_buggy = scratch / "workspaces" / "2-buggy-workflow"
@@ -4336,16 +4441,36 @@ async def verify_directory_workflow_and_live_switching() -> None:
         )
         elapsed_ms = (perf_counter() - t0) * 1000.0
         switch_state = json.loads(live_wf.active_workflow_state_path().read_text(encoding="utf-8"))
+        if live_wf.overlay_resync_task is not None:
+            await live_wf.overlay_resync_task
         if (
             live_wf.active_overlay is None
             or live_wf.active_overlay.package_dir != cand_v1.resolve()
             or live_wf.explorer_quota_cap != 4
+            or live_wf.agent_scheduler.max_concurrent_role(CheckerAgent) != "unlimited"
             or switch_state.get("status") != "rolled_back"
             or "ZeroDivisionError" not in str(switch_state.get("error"))
             or elapsed_ms > 50.0
         ):
             raise AssertionError(
                 f"Expected immediate rollback from buggy v2 to v1 ({elapsed_ms:.2f}ms): {switch_state}"
+            )
+        # Pinned `node2` keeps `v1` across rework, and releases its pin once settled in `ExplorationPool`.
+        caught_v1_conc = False
+        try:
+            live_wf.validate_conclusion_submission(
+                live_wf.exploration_pool.get(node2_id),
+                action="start_new_round",
+                analysis_summary="UNVERIFIED_PUBLISH",
+                adopted_conditions=["c16"],
+                publish=True,
+            )
+        except ValueError:
+            caught_v1_conc = True
+        live_wf.exploration_pool.update(node2_id, status="mature")
+        if not caught_v1_conc or node2_id in live_wf.node_overlays:
+            raise AssertionError(
+                f"Expected pinned `v1` conclusion gate during rework and automatic pin release on settlement: caught={caught_v1_conc}, pins={live_wf.node_overlays}"
             )
 
         # 3) Watchdog binds `inspect_session_trajectories` and digests live + `--reference` forensics cleanly.
@@ -4362,6 +4487,29 @@ async def verify_directory_workflow_and_live_switching() -> None:
             or len(digest.get("reference_sessions", ())) != 1  # type: ignore[arg-type]
         ):
             raise AssertionError(f"Unexpected trajectory forensics digest: tools={wd_tool_names}, digest={digest}")
+
+        # 4) Full copied built-in `inference/` package directory (`__init__.py` + `{% extends "inference/..." %}`)
+        # loads standalone AND hot-switches live without `ImportError` or self-extends `TemplateError`.
+        import forersi.rsi_workflows.inference as builtin_inference_pkg
+
+        copied_inf_dir = scratch / "copied-pkg" / "inference"
+        shutil.copytree(
+            Path(builtin_inference_pkg.__file__).resolve().parent,
+            copied_inf_dir,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        (copied_inf_dir / "prompts" / "explorer" / "exploration.j2").write_text(
+            '{% extends "inference/explorer/exploration.j2" %}\n'
+            "{% block extra_context_paths %}{{ super() }}COPIED_PKG_OK\n{% endblock %}\n",
+            encoding="utf-8",
+        )
+        copied_cls = load_workflow_class_from_directory(copied_inf_dir)
+        await live_wf.activate_workflow_directory(copied_inf_dir)
+        copied_rendered = live_wf.render_role_prompt("explorer/exploration.j2", prompt_ctx)
+        if copied_cls.__name__ != "InferenceWorkflow" or "COPIED_PKG_OK" not in copied_rendered:
+            raise AssertionError(
+                f"Expected full copied `inference/` package directory to load and render cleanly, got cls={copied_cls}"
+            )
 
 
 async def verify_scalable_pool_usage_and_reporting() -> None:
@@ -8311,6 +8459,10 @@ async def verify_checker_pool_and_subagents() -> None:
 
             async def study_framework(self, task_file: Path) -> None:
                 del task_file
+                if "0" not in self.workflow.exploration.in_flight_experiments:
+                    raise AssertionError(
+                        "Expected cold-start `#0` baseline to be queued onto `ExperimentSubflow` before `study_framework` runs."
+                    )
                 write_private_text(self.workflow.target_profile_path, "# Target Profile\n")
 
             async def prepare_baseline(
@@ -8731,6 +8883,128 @@ async def verify_checker_pool_and_subagents() -> None:
             )
         if sub_wf.watchdog_wake_settled_target is not None:
             raise AssertionError("Expected `watchdog_wake_settled_target` to clear after firing.")
+
+        # Verify:
+        # (a) Multi-unit coalescing hold does NOT freeze free GPUs away from 1-unit candidates,
+        # (b) External shared-cluster contention (`free >= eff_req` while peer runs) schedules a
+        #     60s retry backoff instead of deadlocking at `retry_not_before == 0.0`, and
+        # (c) Parallel Watchdog shards rebalancing quotas do not drop sibling shard interventions.
+        from forersi.rsi_workflows.default.agents.watchdog.agent import WatchdogAgent
+        from forersi.rsi_workflows.default.agents.watchdog.tools import (
+            submit_watchdog_report,
+        )
+        from forersi.rsi_workflows.default.subflows.experiment_tracking import (
+            RunningExperiment,
+        )
+
+        sub_wf.shutting_down = False
+        sub_wf.experiments.resource_units = {"gpu0": "A100", "gpu1": "A100"}
+        exp_member = sub_wf.experiments.members[0]
+        id_active = sub_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Active Peer Run",
+                description="Running on gpu0",
+                status="exploring",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(settled_1.code_workspace_path),
+                experiment_spec="Run peer.",
+                required_units=1,
+            ),
+            task_revision_number=1,
+        )
+        id_multi = sub_wf.exploration_pool.add(
+            ExplorationItem(
+                name="MultiUnit Coalesce",
+                description="Needs 2 GPUs",
+                status="exploring",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(settled_1.code_workspace_path),
+                experiment_spec="Run 2-GPU benchmark.",
+                required_units=2,
+            ),
+            task_revision_number=1,
+        )
+        id_fast = sub_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Fast Single Screen",
+                description="Needs 1 GPU",
+                status="exploring",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(settled_1.code_workspace_path),
+                experiment_spec="Run 60s 1-GPU screen.",
+                required_units=1,
+            ),
+            task_revision_number=1,
+        )
+        assert id_active and id_multi and id_fast
+        sub_wf.experiments.queue_exploration_item_for_experiment(id_active)
+        sub_wf.experiments.queue_exploration_item_for_experiment(id_multi)
+        sub_wf.experiments.queue_exploration_item_for_experiment(id_fast, evaluation_mode="screen")
+        sub_wf.experiments.entries[id_active].start_running(
+            exp_member,
+            ("gpu0",),
+            RunningExperiment(started_at=time.monotonic(), next_check_at=time.monotonic() + 300.0, note="peer"),
+        )
+        # `id_multi` needs 2 units while only `gpu1` is free -> internal coalescing (`retry_not_before == 0.0`),
+        # yet `id_fast` (1 unit) MUST remain actionable on `gpu1`!
+        sub_wf.experiments.defer_member_experiment(
+            exp_member, sub_wf.experiments.entries[id_multi], "Waiting for 2 GPUs", required_units=2
+        )
+        usable_free, has_coal = sub_wf.experiments.usable_menu_free_units()
+        act_ids = sub_wf.experiments.actionable_menu_ids(
+            exp_member, (id_multi, id_fast), usable_free=usable_free, has_coalescing_hold=has_coal
+        )
+        if usable_free != ("gpu1",) or not has_coal or act_ids != (id_fast,):
+            raise AssertionError(
+                f"Expected 1-unit screen #{id_fast} to remain actionable on free `gpu1` during 2-unit coalescing, got free={usable_free}, coal={has_coal}, act={act_ids}"
+            )
+        # Deferring 1-unit `id_fast` while `gpu1` IS internally free (external cluster contention)
+        # must set a positive `retry_not_before` timer even while `id_active` runs on `gpu0`!
+        sub_wf.experiments.defer_member_experiment(
+            exp_member, sub_wf.experiments.entries[id_fast], "External host RAM busy", required_units=1
+        )
+        if sub_wf.experiments.entries[id_fast].retry_not_before <= time.monotonic():
+            raise AssertionError(
+                "Expected external-cluster contention deferral to schedule `retry_not_before > now` instead of deadlocking."
+            )
+        sub_wf.experiments.entries[id_fast].retry_not_before = 0.0
+
+        # Parallel Watchdog shards: Shard 2 publishes a quota rebalance (`revision_2`), then Shard 1
+        # (still bound to `review_revision = sub_rev`) submits `cancel_queued_experiments` + `requested_directions`.
+        wd_wg = sub_wf.workgroups.ensure("watchdogs")
+        wd1 = WatchdogAgent("watchdog-1", wd_wg, AgentConfig(harness="codex", model="gpt-5.4"), workflow=sub_wf)
+        bind_noop_runtime(wd1)
+        wd1.review_number = 1
+        wd1.review_path = wd1.reports.start_review("watchdog-1", 1)
+        wd1.review_revision = sub_rev
+        await sub_wf.apply_watchdog_rebalance(
+            reviewed_revision=sub_rev,
+            role_quotas={"Explorer": 3},
+        )
+        if sub_wf.task.current_task is sub_rev:
+            raise AssertionError("Expected Shard 2 quota rebalance to advance `TaskRevision`.")
+        write_private_text(wd1.review_path, "# Watchdog Shard 1\n")
+        wd1.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="review_workflow", tools=frozenset({"submit_watchdog_report"})),
+            attempt_number=1,
+        )
+        try:
+            wd_res = await submit_watchdog_report(
+                report_path=str(wd1.review_path),
+                cancel_queued_experiments={id_multi: "Superseded 2-GPU run"},
+                requested_directions=["Synthesize #1 + fast screen"],
+                watchdog=wd1,
+            )
+        finally:
+            wd1.step_tool_calls = None
+        if (
+            wd_res.get("cancelled_queued_experiments") != [id_multi]
+            or wd_res.get("queued_directions") != ["Synthesize #1 + fast screen"]
+            or id_multi in sub_wf.experiments.entries
+        ):
+            raise AssertionError(
+                f"Expected parallel Watchdog Shard 1 interventions to survive Shard 2 quota rebalance, got {wd_res}"
+            )
 
 
 async def self_lease_once(pool: object, explorer: object) -> str:

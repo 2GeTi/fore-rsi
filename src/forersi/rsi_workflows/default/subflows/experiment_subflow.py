@@ -785,7 +785,7 @@ class ExperimentSubflow:
     ) -> asyncio.Future[str] | None:
         """Enqueue an approved exploration item for measurement and return its completion `Future`.
 
-        Called by `ExplorationSubflow.implement_and_review_item`.
+        Called by `ExplorationSubflow.implement_item` and baseline measurement setup.
 
         Routing flow:
             `Experimenter` role present --> `ExperimentEntry(mode='team', phase='queued')`
@@ -1030,7 +1030,7 @@ class ExperimentSubflow:
         ]
         woke_menu = False
         if available_members and waiting_candidates and not self.workflow.task.should_stop:
-            usable_free, reserved_free_count = self.usable_menu_free_units()
+            usable_free, has_coalescing = self.usable_menu_free_units()
             actionable_by_member: dict[ExperimenterAgent, tuple[str, ...]] = {}
             actionable_union: set[str] = set()
             for member in available_members:
@@ -1038,7 +1038,7 @@ class ExperimentSubflow:
                     member,
                     waiting_candidates,
                     usable_free=usable_free,
-                    reserved_free_count=reserved_free_count,
+                    has_coalescing_hold=has_coalescing,
                 )
                 if act_ids:
                     actionable_by_member[member] = act_ids
@@ -1053,7 +1053,7 @@ class ExperimentSubflow:
                         if self.member_capacity.get(m) == "multiplex_once"
                         and bool(reusable_member_units(self, m))
                     )
-                    if reserved_free_count == 0
+                    if not has_coalescing
                     else 0
                 )
                 capacity_slots = len(usable_free) + multiplex_slots
@@ -1118,26 +1118,26 @@ class ExperimentSubflow:
         if (pinned_batches or woke_menu) and hasattr(self.workflow, "exploration"):
             self.workflow.exploration.wake_dispatcher()
 
-    def usable_menu_free_units(self) -> tuple[tuple[str, ...], int]:
-        """Return `(usable_free_units, reserved_free_count)` honoring multi-unit coalescing holds."""
+    def usable_menu_free_units(self) -> tuple[tuple[str, ...], bool]:
+        """Return `(free_units, has_coalescing_hold)` without freezing free units away from 1-unit menu items."""
         free = free_units(self)
         if not free:
-            return (), 0
+            return (), False
         total_units = max(1, len(self.resource_units))
         healthy_pool_size = total_units - len(cleanup_blocked_units(self))
         active_non_cleanup = sum(1 for e in self.entries.values() if e.is_active_assignment)
         if active_non_cleanup <= 0:
-            return free, 0
-        reserved = 0
+            return free, False
+        has_coalescing = False
         for item_id, entry in self.entries.items():
             if not entry.is_team_waiting or not entry.deferred_by:
                 continue
             raw_need = max(1, self.exploration_pool.get(item_id).required_units)
             needed = 1 if raw_need > total_units else raw_need
-            if needed > 1 and needed <= healthy_pool_size and len(free) - reserved < needed:
-                reserved = min(len(free), reserved + needed)
-        usable = free[reserved:] if reserved < len(free) else ()
-        return usable, reserved
+            if needed > 1 and needed <= healthy_pool_size and len(free) < needed:
+                has_coalescing = True
+                break
+        return free, has_coalescing
 
     def actionable_menu_ids(
         self,
@@ -1145,7 +1145,7 @@ class ExperimentSubflow:
         candidate_ids: tuple[str, ...] | list[str],
         *,
         usable_free: tuple[str, ...],
-        reserved_free_count: int,
+        has_coalescing_hold: bool,
     ) -> tuple[str, ...]:
         """Return candidate IDs in `candidate_ids` that `member` can currently claim or act upon."""
         cap_mode = self.member_capacity.get(member, "normal")
@@ -1153,7 +1153,7 @@ class ExperimentSubflow:
             return ()
         total_units = max(1, len(self.resource_units))
         can_multiplex = (
-            reserved_free_count == 0
+            not has_coalescing_hold
             and cap_mode == "multiplex_once"
             and bool(reusable_member_units(self, member))
         )
@@ -1180,13 +1180,13 @@ class ExperimentSubflow:
         ]
         if not waiting_candidates:
             return False
-        usable_free, reserved = self.usable_menu_free_units()
+        usable_free, has_coalescing = self.usable_menu_free_units()
         return bool(
             self.actionable_menu_ids(
                 member,
                 waiting_candidates,
                 usable_free=usable_free,
-                reserved_free_count=reserved,
+                has_coalescing_hold=has_coalescing,
             )
         )
 
@@ -1729,8 +1729,10 @@ class ExperimentSubflow:
             )
             for other_id, other in self.entries.items()
         )
+        free_after_release = len(free_units_excluding(self, exploration_id))
+        waiting_on_peer_lease = other_claiming and free_after_release < eff_req
         now = monotonic()
-        backoff_until = 0.0 if other_claiming else now + EXTERNAL_CAPACITY_BACKOFF_SECONDS
+        backoff_until = 0.0 if waiting_on_peer_lease else now + EXTERNAL_CAPACITY_BACKOFF_SECONDS
 
         had_running = entry.running is not None
         had_leased = bool(entry.leased_units)
