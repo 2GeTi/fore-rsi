@@ -9058,8 +9058,9 @@ async def verify_checker_pool_and_subagents() -> None:
         if not digest_progress or digest_progress[0]["best_source"] != "#1":
             raise AssertionError(f"Expected `metric_progress` in trajectory digest, got {digest_progress}")
 
-        # Verify Priority-1 `ready_to_conclude` preempts a held `required_parent_exploration_id`
-        # without losing continuation lineage or prematurely reclaiming a retired parent's checkout.
+        # Verify real `drive_item -> conclude_item` self-retirement (`publish=False`,
+        # `action="continue_exploration"`), Priority-1 `ready_to_conclude` preemption, backpressure
+        # gating, and unprovisioned-child workspace protection preserve continuation checkouts.
         from forersi.rsi_workflows.default.checkpoint import load_checkpoint
 
         cont_parent_ws = sub_wf.workspaces_directory / "retired-cont-parent"
@@ -9068,11 +9069,11 @@ async def verify_checker_pool_and_subagents() -> None:
         cont_parent_id = sub_wf.exploration_pool.add(
             ExplorationItem(
                 name="Retired Continuation Parent",
-                description="Completed analysis before retirement",
-                status="retired",
+                description="Self-retired after isolating partial kernel gain",
+                status="exploring",
                 parent_exploration_ids=["0"],
                 code_workspace_path=str(cont_parent_ws),
-                analysis_summary="Partial kernel gain isolated for direct child continuation.",
+                experiment_result="Measured 950 tok/s.",
             ),
             task_revision_number=1,
         )
@@ -9090,10 +9091,55 @@ async def verify_checker_pool_and_subagents() -> None:
             ),
             task_revision_number=1,
         )
+        saved_settled_total = sub_wf.exploration.settled_candidates_total
+        saved_startup_audit = sub_wf.exploration.startup_audit_requested
         test_slot = sub_wf.exploration.slot("explorer-1")
+        slot_ex = await sub_wf.exploration.ensure_slot_explorer(test_slot)
+        assert slot_ex is not None
         test_slot.dormant = False
         test_slot.idle_search_state = None
-        test_slot.begin_round(NewExplorationRound(required_parent_exploration_id=cont_parent_id))
+        test_slot.enter_conclude(cont_parent_id)
+        orig_conclude_exploration = slot_ex.conclude_exploration
+        orig_reset_conversation = slot_ex.reset_conversation
+
+        async def stub_conclude_continue(item_id_arg: str, feedback_arg: str | None) -> ConclusionDecision:
+            del feedback_arg
+            sub_wf.exploration_pool.update(
+                item_id_arg,
+                analysis_summary="Partial kernel gain isolated for direct child continuation.",
+            )
+            return ConclusionDecision(
+                action="continue_exploration",
+                summary="Partial kernel gain isolated for direct child continuation.",
+                publish=False,
+            )
+
+        async def noop_reset() -> None:
+            return None
+
+        slot_ex.conclude_exploration = stub_conclude_continue  # type: ignore[method-assign]
+        slot_ex.reset_conversation = noop_reset  # type: ignore[method-assign]
+        try:
+            cont_decision = await sub_wf.exploration.drive_item(
+                test_slot, cont_parent_id, reset_on_entry=False
+            )
+        finally:
+            slot_ex.conclude_exploration = orig_conclude_exploration  # type: ignore[method-assign]
+            slot_ex.reset_conversation = orig_reset_conversation  # type: ignore[method-assign]
+            sub_wf.exploration.settled_candidates_total = saved_settled_total
+            sub_wf.exploration.startup_audit_requested = saved_startup_audit
+        if (
+            not isinstance(cont_decision, NewExplorationRound)
+            or cont_decision.required_parent_exploration_id != cont_parent_id
+            or test_slot.required_parent_exploration_id != cont_parent_id
+            or not cont_parent_ws.is_dir()
+        ):
+            raise AssertionError(
+                "Self-retired `continue_exploration` parent lost continuation assignment or had its "
+                f"checkout prematurely deleted inside `drive_item`: decision={cont_decision}, "
+                f"slot_parent={test_slot.required_parent_exploration_id}, exists={cont_parent_ws.is_dir()}"
+            )
+
         await sub_wf.exploration.park_slot_dormant(test_slot)
         if list(sub_wf.exploration.pending_continuation_parents) != [cont_parent_id]:
             raise AssertionError(
@@ -9106,12 +9152,53 @@ async def verify_checker_pool_and_subagents() -> None:
             raise AssertionError(
                 f"Expected `pending_continuation_parents` in checkpoint.json, got {reloaded_ckpt.pending_continuation_parents}"
             )
+
+        # Verify backpressure does not wake idle slots for Priority-2 queues or drop held parents.
+        orig_can_open = sub_wf.exploration.can_start_new_direction
         test_slot.dormant = False
-        test_slot.begin_round(
-            NewExplorationRound(
-                required_parent_exploration_id=sub_wf.exploration.pop_continuation_parent()
+        test_slot.idle_search_state = sub_wf.exploration.current_search_state()
+        sub_wf.exploration.requested_directions.append("investigate warp specialization")
+        sub_wf.exploration.can_start_new_direction = lambda: False  # type: ignore[method-assign]
+        try:
+            if sub_wf.exploration.wake_idle_search_slots() or test_slot.idle_search_state is None:
+                raise AssertionError(
+                    "Expected `wake_idle_search_slots` not to wake idle slots for Priority-2 queues under backpressure!"
+                )
+            test_slot.idle_search_state = None
+            test_slot.begin_round(
+                NewExplorationRound(
+                    required_parent_exploration_id=sub_wf.exploration.pop_continuation_parent()
+                )
             )
-        )
+            bp_decision = await sub_wf.exploration.execute_slot_round(test_slot)
+            if (
+                bp_decision != "task_stopped"
+                or not test_slot.waiting_on_backpressure
+                or list(sub_wf.exploration.pending_continuation_parents) != [cont_parent_id]
+            ):
+                raise AssertionError(
+                    "Expected backpressure park to return held `required_parent_exploration_id` to "
+                    f"`pending_continuation_parents`, got {bp_decision}, {list(sub_wf.exploration.pending_continuation_parents)}"
+                )
+        finally:
+            sub_wf.exploration.can_start_new_direction = orig_can_open  # type: ignore[method-assign]
+        peer_slot = sub_wf.exploration.slot("explorer-2")
+        sub_wf.exploration.clear_idle_search_states()
+        if (
+            test_slot.required_parent_exploration_id != cont_parent_id
+            or test_slot.suggested_direction is not None
+            or peer_slot.suggested_direction != "investigate warp specialization"
+            or peer_slot.required_parent_exploration_id is not None
+        ):
+            raise AssertionError(
+                "Expected `clear_idle_search_states` to distribute `cont_parent_id` to explorer-1 "
+                "and `suggested_direction` to explorer-2 without collision: "
+                f"ex1=({test_slot.required_parent_exploration_id}, {test_slot.suggested_direction}), "
+                f"ex2=({peer_slot.required_parent_exploration_id}, {peer_slot.suggested_direction})"
+            )
+        peer_slot.begin_round(NewExplorationRound())
+        sub_wf.exploration.requested_directions.clear()
+
         sub_wf.exploration.enqueue_ready_conclusion(ready_item_id)
         observed_order: list[str] = []
         orig_drive_item = sub_wf.exploration.drive_item
@@ -9144,7 +9231,33 @@ async def verify_checker_pool_and_subagents() -> None:
         finally:
             sub_wf.exploration.drive_item = orig_drive_item  # type: ignore[method-assign]
             sub_wf.exploration.select_direction = orig_select_direction  # type: ignore[method-assign]
-            await sub_wf.exploration.reclaim_workspaces_if_needed()
+
+        # Verify an unprovisioned active child protects its retired parent checkout until provisioned.
+        child_ws = sub_wf.workspaces_directory / "unprovisioned-cont-child"
+        child_ws.mkdir(parents=True, exist_ok=True)
+        child_id = sub_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Continuation Child",
+                description="Forks retired continuation parent",
+                status="exploring",
+                parent_exploration_ids=[cont_parent_id],
+                code_workspace_path=str(child_ws),
+            ),
+            task_revision_number=1,
+        )
+        test_slot.begin_round(NewExplorationRound())
+        await sub_wf.exploration.reclaim_workspaces_if_needed()
+        if not cont_parent_ws.is_dir():
+            raise AssertionError(
+                "Retired parent checkout was deleted while active child workspace was still unprovisioned!"
+            )
+        await sub_wf.exploration.ensure_candidate_workspace_provisioned(child_id)
+        if not (child_ws / "parent.py").is_file():
+            raise AssertionError("Expected child workspace to inherit `parent.py` from retired parent!")
+        sub_wf.exploration_pool.update(child_id, status="retired")
+        await sub_wf.exploration.reclaim_workspaces_if_needed()
+        if cont_parent_ws.is_dir():
+            raise AssertionError("Expected retired parent checkout to be reclaimed after child settled!")
         if observed_order != [f"conclude:{ready_item_id}", f"propose:{cont_parent_id}"]:
             raise AssertionError(
                 f"Expected Priority-1 conclusion ahead of deferred continuation parent, got {observed_order}"
