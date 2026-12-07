@@ -949,6 +949,10 @@ async def verify_dormant_pane_and_persistent_ipc(
                 os.environ["FORERSI_CLAUDE_EXECUTABLE"] = str(claude_hl_exe)
                 os.environ["PATH"] = f"{headless_bin}{os.pathsep}{prev_path_env}"
 
+                observed_hl_tps: list[Path] = []
+                hl_agy_rt.on_model_selection_changed = lambda: observed_hl_tps.extend(
+                    hl_agy_rt.conversation_files()
+                )
                 await hl_agy_rt.start(workspace_id, initial_state="sleeping", is_entry=False, system_prompt="AgyHL")
                 await hl_agy_rt.send_message("Turn 1 headless Agy", mode="queue")
                 if (
@@ -958,6 +962,17 @@ async def verify_dormant_pane_and_persistent_ipc(
                 ):
                     raise AssertionError("Expected `AntigravityAgentRuntime` background turn to run headlessly without PTY permit.")
                 await hl_agy_rt.wait_for_settle()
+                turn1_files = hl_agy_rt.conversation_files()
+                if (
+                    not turn1_files
+                    or not turn1_files[0].is_relative_to(rt_session_dir.resolve())
+                    or not observed_hl_tps
+                    or observed_hl_tps[-1] != turn1_files[0]
+                ):
+                    raise AssertionError(
+                        f"Expected headless `agy` turn settle to migrate `transcript.jsonl` into `{rt_session_dir}` "
+                        f"before notifying state publishers, got files={turn1_files}, published={observed_hl_tps}"
+                    )
                 await hl_agy_rt.send_message("Turn 2 headless Agy", mode="queue")
                 await hl_agy_rt.wait_for_settle()
                 agy_calls = [

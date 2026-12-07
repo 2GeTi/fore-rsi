@@ -1242,6 +1242,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                     self.workflow_turn_active = False
                     self.completed_step_cancelled = False
                 self.sync_owned_conversations()
+                if self.on_model_selection_changed is not None:
+                    self.on_model_selection_changed()
         elif new_state == "error" and self.workflow_turn_active:
             now = time.monotonic()
             if self.error_since is None:
@@ -1259,6 +1261,9 @@ class AntigravityAgentRuntime(AgentRuntime):
                 self.pre_invocation_seen = False
                 self.error_since = None
                 self.workflow_turn_active = False
+                self.sync_owned_conversations()
+                if self.on_model_selection_changed is not None:
+                    self.on_model_selection_changed()
 
         if self.tool_confirmation_pending and self.workflow_turn_active and not self.is_entry_pane:
             self.failure = (
@@ -1273,6 +1278,9 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.pending_step_spawns = 0
             self.active_turn = False
             self.workflow_turn_active = False
+            self.sync_owned_conversations()
+            if self.on_model_selection_changed is not None:
+                self.on_model_selection_changed()
 
     async def on_turn_event(self, request: Request) -> Response:
         """Process `PreInvocation`, `PreToolUse`, and `Stop` hook payloads (`POST /turn`).
