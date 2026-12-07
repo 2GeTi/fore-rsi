@@ -198,7 +198,7 @@ def find_agy_transcript(
             owned = conv_root / member_stem / conversation_id / rel_log
             if owned.is_file():
                 return owned.resolve()
-        if conv_root.is_dir():
+        elif conv_root.is_dir():
             for match in conv_root.glob(f"*/{conversation_id}/.system_generated/logs/transcript.jsonl"):
                 if match.is_file():
                     return match.resolve()

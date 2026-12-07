@@ -11,11 +11,14 @@ from contextlib import suppress
 from pathlib import Path
 from uuid import UUID
 
+from forersi.utils.paths import remove_directory_tree
+
 __all__ = [
     "AGY_BRAIN_STORES",
     "agy_member_conversations_dir",
     "bind_agy_member_conversations",
     "is_link_or_junction",
+    "link_directory",
     "remove_agy_brain_entry",
 ]
 
@@ -36,7 +39,7 @@ def bind_agy_member_conversations(
     Windows junction when `SeCreateSymbolicLinkPrivilege` is unavailable).
 
     Binding flow:
-        collect root UUIDs (`conversation_ids` or `.id` + `.history-ids`) + descendant subagent UUIDs
+        collect root UUIDs (`conversation_ids` + `.id` + `.history-ids`) + descendant subagent UUIDs
             --> `~/.gemini/<store>/brain/<uuid>` is real dir? move to `<owned>` & link `<native> -> <owned>`
             --> `<owned>` exists & `~/.gemini/antigravity-cli/brain/<uuid>` absent? link `<native> -> <owned>`
     """
@@ -44,11 +47,10 @@ def bind_agy_member_conversations(
 
     agy_dir = member_id_file.parent
     seeds: list[str] = [cid for cid in conversation_ids if isinstance(cid, str) and cid.strip()]
-    if not seeds:
-        active_id, history_ids = read_agy_member_ids(member_id_file)
-        seeds.extend(history_ids)
-        if active_id:
-            seeds.append(active_id)
+    active_id, history_ids = read_agy_member_ids(member_id_file)
+    seeds.extend(history_ids)
+    if active_id:
+        seeds.append(active_id)
 
     normalized_roots: list[str] = []
     for raw in seeds:
@@ -81,7 +83,7 @@ def bind_agy_member_conversations(
                         shutil.move(str(native), str(owned))
                     else:
                         shutil.copytree(native, owned, dirs_exist_ok=True)
-                        shutil.rmtree(native, ignore_errors=True)
+                        remove_directory_tree(native, ignore_errors=True)
                     link_directory(native, owned)
                 except OSError:
                     continue
@@ -108,6 +110,8 @@ def is_link_or_junction(path: Path) -> bool:
 def link_directory(link_path: Path, target_dir: Path) -> None:
     """Create a directory symlink `link_path -> target_dir`, falling back to a Windows junction."""
     resolved_target = target_dir.resolve()
+    if is_link_or_junction(link_path) and link_path.resolve() == resolved_target:
+        return
     try:
         link_path.symlink_to(resolved_target, target_is_directory=True)
     except FileExistsError:
@@ -132,4 +136,4 @@ def remove_agy_brain_entry(brain_entry: Path) -> None:
                 os.rmdir(brain_entry)
         return
     if brain_entry.exists():
-        shutil.rmtree(brain_entry, ignore_errors=True)
+        remove_directory_tree(brain_entry, ignore_errors=True)

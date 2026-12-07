@@ -382,12 +382,15 @@ async def verify_end_to_end(
         )
         if delete_proc.returncode != 0 or session_dir.exists() or session_name in read_session_bindings():
             raise AssertionError(f"`forersi delete` left residual session state: {delete_proc.stderr}")
+        from forersi.agent_runtimes.antigravity.record_file import is_link_or_junction
+
         descendant_sub_id = "00000000-0000-0000-0000-000000000099"
         agy_cleanup_store = Path.home() / ".gemini" / "antigravity-cli"
         if (
             (agy_cleanup_store / "conversations" / f"{descendant_sub_id}.pb").exists()
             or (agy_cleanup_store / "conversations" / f"{descendant_sub_id}.db").exists()
             or (agy_cleanup_store / "brain" / descendant_sub_id).exists()
+            or is_link_or_junction(agy_cleanup_store / "brain" / descendant_sub_id)
         ):
             raise AssertionError("`forersi delete` did not clean up descendant `agy` subagent storage.")
         if not cached_repo.is_dir():
@@ -5362,13 +5365,89 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
                 sess, workgroup="explorers", agent="explorer-3", harness="agy"
             )
             full_usage = collect_session_usage(sess)
+
+            # Verify `bind_agy_member_conversations` moves BOTH `.history-ids` and active `.id`
+            # trees into `<session>/runtime/harnesses/agy/conversations/<member>/<uuid>/`, replaces
+            # `~/.gemini/antigravity-cli/brain/<uuid>` with a directory symlink/junction, renders
+            # saved/retired transcripts, and cleans links cleanly via `remove_workflow_storage`.
+            from forersi.agent_runtimes.antigravity.record_file import (
+                bind_agy_member_conversations,
+                is_link_or_junction,
+                remove_agy_brain_entry,
+            )
+            from forersi.agent_runtimes.antigravity.runtime import (
+                AntigravityAgentRuntime,
+            )
+            from forersi.agent_runtimes.saved_transcript import (
+                render_saved_member_transcript,
+            )
+
+            ex2_stem = encode_member_stem("explorers", "explorer-2")
+            ex2_id_file = agy_dir / f"{ex2_stem}.id"
+            write_private_text(
+                agy_tp_1,
+                agy_tp_1.read_text(encoding="utf-8")
+                + json.dumps(
+                    {
+                        "type": "USER_INPUT",
+                        "step_index": 2,
+                        "created_at": "2026-12-04T00:00:04Z",
+                        "content": "Check trace replay simulator",
+                    }
+                )
+                + "\n",
+            )
+            write_private_text(agy_dir / f"{ex2_stem}.history-ids", agy_cid_2 + "\n")
+            bind_agy_member_conversations(ex2_id_file, agy_cid_1)
+            owned_tp_1 = (
+                agy_dir
+                / "conversations"
+                / ex2_stem
+                / agy_cid_1
+                / ".system_generated"
+                / "logs"
+                / "transcript.jsonl"
+            )
+            owned_tp_2 = (
+                agy_dir
+                / "conversations"
+                / ex2_stem
+                / agy_cid_2
+                / ".system_generated"
+                / "logs"
+                / "transcript.jsonl"
+            )
+            rendered_ex2 = render_saved_member_transcript(sess, "explorers", "explorer-2")
+            if (
+                not owned_tp_1.is_file()
+                or not owned_tp_2.is_file()
+                or not is_link_or_junction(agy_tp_1.parents[2])
+                or not is_link_or_junction(agy_tp_2.parents[2])
+                or "Check trace replay simulator" not in rendered_ex2
+            ):
+                raise AssertionError(
+                    f"Expected `bind_agy_member_conversations` to migrate active + history trees and link `brain/<uuid>`: "
+                    f"owned1={owned_tp_1.is_file()}, owned2={owned_tp_2.is_file()}, rendered={rendered_ex2!r}"
+                )
+            await AntigravityAgentRuntime.remove_workflow_storage(sess)
+            if (
+                is_link_or_junction(agy_tp_1.parents[2])
+                or agy_tp_1.parents[2].exists()
+                or is_link_or_junction(agy_tp_2.parents[2])
+                or agy_tp_2.parents[2].exists()
+            ):
+                raise AssertionError("`remove_workflow_storage` left residual `brain/<uuid>` links or directories.")
         finally:
             with open_thread_index() as index:
                 index.execute("DELETE FROM codex_threads WHERE workflow = ?", (str(sess),))
                 index.execute("DELETE FROM codex_thread_history WHERE workflow = ?", (str(sess),))
                 index.execute("DELETE FROM codex_subagent_threads WHERE workflow = ?", (str(sess),))
-            shutil.rmtree(agy_tp_1.parents[2], ignore_errors=True)
-            shutil.rmtree(agy_tp_2.parents[2], ignore_errors=True)
+            from forersi.agent_runtimes.antigravity.record_file import (
+                remove_agy_brain_entry,
+            )
+
+            remove_agy_brain_entry(agy_tp_1.parents[2])
+            remove_agy_brain_entry(agy_tp_2.parents[2])
         if (
             pi_single is None
             or pi_single.usage.total_tokens != (2500 + 3700)
@@ -6016,13 +6095,18 @@ def build_e2e_workflow_class() -> type:
                 f"{row['workgroup']}/{row['agent']}": (row.get("harness"), row.get("native_session_id"))
                 for row in saved_states
             }
+            state_tps = {
+                f"{row['workgroup']}/{row['agent']}": row.get("transcript_path")
+                for row in saved_states
+            }
             if (
                 state_ids.get("explorers/explorer-1") != ("agy", agy_uuid)
                 or state_ids.get("checkers/checker-1") != ("claude", claude_uuid)
                 or state_ids.get("experimenters/experimenter-1") != ("codex", codex_uuid)
                 or state_ids.get("explorers/explorer-2") != ("pi", "pi-1")
+                or state_tps.get("explorers/explorer-2") != str(pi_session_file)
             ):
-                raise AssertionError(f"Unexpected `agent_states.json` session IDs: {state_ids}")
+                raise AssertionError(f"Unexpected `agent_states.json` session IDs/transcripts: {state_ids} / {state_tps}")
 
             mcp_server = e2e_agent.agent_runtime.tool_mcp
             address_file = self.runtime_directory / "e2e-agent.mcp-url"

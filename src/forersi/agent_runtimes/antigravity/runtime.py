@@ -56,7 +56,7 @@ from .native_status import (
     status_line_environment,
     status_line_settings,
 )
-from .record_file import bind_agy_member_conversations
+from .record_file import agy_member_conversations_dir, bind_agy_member_conversations
 from .usage import (
     AGY_SUBAGENT_CREATED_RE,
     discover_agy_descendant_ids,
@@ -877,12 +877,15 @@ class AntigravityAgentRuntime(AgentRuntime):
     def has_saved_member(
         cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
     ) -> bool:
-        """Return whether this Antigravity member owns a persisted `.id` or `.history-ids` record."""
+        """Return whether this Antigravity member owns a persisted `.id`, `.history-ids`, or `conversations/` tree."""
+        id_path = cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".id")
+        conv_dir = agy_member_conversations_dir(id_path)
         return (
-            cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".id").is_file()
+            id_path.is_file()
             or cls.member_file_path(
                 workflow_directory, workgroup_name, agent_name, ".history-ids"
             ).is_file()
+            or (conv_dir.is_dir() and any(conv_dir.iterdir()))
         )
 
     async def is_healthy(self) -> bool:
@@ -939,6 +942,11 @@ class AntigravityAgentRuntime(AgentRuntime):
                 for raw_line in history_record.read_text(encoding="utf-8").splitlines():
                     with suppress(ValueError):
                         session_ids.add(str(UUID(raw_line.strip())))
+        conv_root = agy_directory / "conversations"
+        if conv_root.is_dir():
+            for owned_entry in conv_root.glob("*/*"):
+                with suppress(ValueError):
+                    session_ids.add(str(UUID(owned_entry.name)))
 
         checkpoint_path = (
             workflow_directory
@@ -963,6 +971,11 @@ class AntigravityAgentRuntime(AgentRuntime):
                                 if idx + 1 < len(parts):
                                     with suppress(ValueError):
                                         session_ids.add(str(UUID(parts[idx + 1])))
+                            if "conversations" in parts:
+                                idx = parts.index("conversations")
+                                if idx + 2 < len(parts):
+                                    with suppress(ValueError):
+                                        session_ids.add(str(UUID(parts[idx + 2])))
 
         delete_agy_conversations(session_ids, agy_dir=agy_directory)
 
@@ -1621,7 +1634,11 @@ class AntigravityAgentRuntime(AgentRuntime):
                 )
             )
             for cid in all_children:
-                if (child_tp := find_agy_transcript(cid, agy_dir=agy_dir)) is not None:
+                if (
+                    child_tp := find_agy_transcript(
+                        cid, agy_dir=agy_dir, member_stem=self.id_file.stem
+                    )
+                ) is not None:
                     try:
                         latest_mtime = max(latest_mtime, child_tp.stat().st_mtime)
                     except OSError:

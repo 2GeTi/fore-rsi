@@ -198,6 +198,9 @@ def render_saved_member_transcript(
     for harness in harnesses:
         runtime_cls = get_agent_runtime_class(harness)
         if runtime_cls.harness_name == "agy":
+            from forersi.agent_runtimes.antigravity.record_file import (
+                agy_member_conversations_dir,
+            )
             from forersi.agent_runtimes.antigravity.runtime import (
                 format_native_transcript,
             )
@@ -215,8 +218,18 @@ def render_saved_member_transcript(
             )
             if history_path.is_file():
                 for line in reversed(history_path.read_text(encoding="utf-8").splitlines()):
-                    if line.strip():
+                    if line.strip() and line.strip() not in candidate_ids:
                         candidate_ids.append(line.strip())
+            conv_dir = agy_member_conversations_dir(id_path)
+            if conv_dir.is_dir():
+                owned_dirs = sorted(
+                    (d for d in conv_dir.iterdir() if d.is_dir()),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                for owned_dir in owned_dirs:
+                    if owned_dir.name not in candidate_ids:
+                        candidate_ids.append(owned_dir.name)
             for conversation_id in candidate_ids:
                 if text := format_native_transcript(
                     conversation_id,
@@ -288,7 +301,30 @@ def render_saved_member_transcript(
             )
             for raw in retired.get(f"{workgroup_name}/{agent_name}", ()):
                 candidate = Path(raw)
-                if candidate.is_file() and (text := format_jsonl_messages(candidate)):
+                if not candidate.is_file():
+                    continue
+                if (
+                    candidate.name == "transcript.jsonl"
+                    and ".system_generated" in candidate.parts
+                ):
+                    from forersi.agent_runtimes.antigravity.runtime import (
+                        format_native_transcript,
+                    )
+
+                    sys_idx = candidate.parts.index(".system_generated")
+                    if sys_idx >= 1:
+                        agy_root = (
+                            session_directory
+                            / WorkflowConfig.RUNTIME_DIR_NAME
+                            / WorkflowConfig.HARNESSES_DIR_NAME
+                            / "agy"
+                        )
+                        if text := format_native_transcript(
+                            candidate.parts[sys_idx - 1],
+                            agy_dir=agy_root if agy_root.is_dir() else None,
+                        ):
+                            return text
+                if text := format_jsonl_messages(candidate):
                     return text
         except (OSError, ValueError):
             pass
