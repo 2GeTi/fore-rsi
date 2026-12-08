@@ -27,8 +27,12 @@ __all__ = [
     "MAX_ARCHIVED_DIFF_BYTES",
     "SKIPPED_ARCHIVE_DIRS",
     "acquire_git_worktree_lock",
+    "apply_archived_workspace_patch",
     "archive_retired_workspace",
+    "can_apply_archived_workspace_patch",
     "clone_git_worktree_with_overlay",
+    "commit_dirty_git_checkout",
+    "extract_archived_patch_diff",
     "frontier_leader_exploration_ids",
     "inside_directory",
     "provision_workspace_checkout",
@@ -644,6 +648,125 @@ def archive_retired_workspace(checkout: Path, patch_file: Path) -> None:
         elif truncated_early:
             combined = combined.rstrip("\n") + truncation_marker
         write_private_text(patch_file, combined, newline="\n")
+
+
+def extract_archived_patch_diff(patch_file: Path) -> str | None:
+    """Extract the untruncated `diff --git ...` body from an archived `workspace.patch` file."""
+    if not patch_file.is_file() or patch_file.is_symlink():
+        return None
+    try:
+        raw = patch_file.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if not raw or "\n# [truncated]" in raw or raw.rstrip().endswith("# [truncated]"):
+        return None
+    if raw.startswith("diff --git "):
+        return raw if raw.endswith("\n") else f"{raw}\n"
+    idx = raw.find("\ndiff --git ")
+    if idx < 0:
+        return None
+    diff_body = raw[idx + 1 :]
+    return diff_body if diff_body.endswith("\n") else f"{diff_body}\n"
+
+
+def can_apply_archived_workspace_patch(base_checkout: Path, patch_file: Path) -> bool:
+    """Return True if `patch_file` applies cleanly (`git apply --check`) onto `base_checkout`."""
+    if not base_checkout.is_dir() or not (base_checkout / ".git").exists():
+        return False
+    diff_body = extract_archived_patch_diff(patch_file)
+    if not diff_body:
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(base_checkout.resolve()), "apply", "--check", "--whitespace=nowarn", "-"],
+            input=diff_body,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def apply_archived_workspace_patch(
+    checkout: Path,
+    patch_file: Path,
+    *,
+    commit_message: str | None = None,
+) -> None:
+    """Apply an archived `workspace.patch` onto `checkout` and optionally commit onto detached HEAD."""
+    diff_body = extract_archived_patch_diff(patch_file)
+    if not diff_body:
+        raise ValueError(f"Archived patch {patch_file} has no untruncated unified diff blocks.")
+    resolved = checkout.resolve()
+    proc = subprocess.run(
+        ["git", "-C", str(resolved), "apply", "--whitespace=nowarn", "-"],
+        input=diff_body,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+        creationflags=BACKGROUND_PROCESS_FLAGS,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise ValueError(f"Failed to reconstruct checkout from {patch_file}: {detail}")
+    if commit_message:
+        commit_dirty_git_checkout(resolved, commit_message)
+
+
+def commit_dirty_git_checkout(checkout: Path, commit_message: str) -> None:
+    """Commit any uncommitted changes on `checkout`'s detached HEAD so a seeded `#0` starts clean."""
+    resolved = checkout.resolve()
+    if not (resolved / ".git").exists():
+        return
+    with suppress(OSError, subprocess.SubprocessError):
+        status = subprocess.run(
+            ["git", "-C", str(resolved), "status", "--porcelain"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+        if not status.stdout.strip():
+            return
+        subprocess.run(
+            ["git", "-C", str(resolved), "add", "-A"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=15,
+            check=True,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=ForeRSI",
+                "-c",
+                "user.email=forersi@local",
+                "-C",
+                str(resolved),
+                "commit",
+                "-q",
+                "--no-gpg-sign",
+                "-m",
+                commit_message,
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=15,
+            check=True,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
 
 
 def read_bounded_markdown(path: Path | None, *, max_chars: int = 8_000) -> str | None:

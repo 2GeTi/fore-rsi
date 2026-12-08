@@ -1025,8 +1025,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                     WorkflowRunner.stop_request_path(self.session_directory), "finish\n"
                 )
             else:
-                from forersi.rsi_workflows import load_workflow_class
                 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+                from forersi.workflow_runtimes.loader import load_workflow_class
 
                 saved_record = WorkflowRunner.read_workflow_session(self.session_directory)
                 wf_spec = str(

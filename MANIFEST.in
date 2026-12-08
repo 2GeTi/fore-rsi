@@ -6,6 +6,7 @@ include scripts/verify_e2e.py
 recursive-include docs *.md
 recursive-include docs/assets *.png
 recursive-include tasks *.md
+recursive-include src/forersi/task_workflows *.md *.j2
 recursive-include src/forersi/rsi_workflows *.md *.j2
 recursive-include src/forersi/reporting/templates *.j2
 recursive-include src/forersi/workflow_runtimes/templates *.md

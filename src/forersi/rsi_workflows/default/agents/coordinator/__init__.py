@@ -1,8 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Coordinator role and its workflow tools."""
+"""Coordinator role agent and MCP tools for `DefaultRsiWorkflow`."""
 
 from .agent import CoordinatorAgent
+from .tools import resume_workflow, steer_supervisor, stop_workflow, submit_task
 
-__all__ = ["CoordinatorAgent"]
+__all__ = [
+    "CoordinatorAgent",
+    "resume_workflow",
+    "steer_supervisor",
+    "stop_workflow",
+    "submit_task",
+]

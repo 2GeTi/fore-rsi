@@ -111,19 +111,19 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### Start a task
 
-Open an interactive terminal in your target project directory and launch a named session with your workflow, backend, model, and Markdown task file. For example, run the [SGLang throughput task](tasks/inference-optimization/sglang-throughput.md) with the built-in `inference` workflow from the ForeRSI root:
+Open an interactive terminal in your target project directory and launch a named session with your workflow, backend, model, and Markdown task file. For example, run the [SGLang throughput task](tasks/task-workflows/inference-optimization/sglang-throughput.md) with the built-in `inference` workflow from the ForeRSI root:
 
 ```bash
 forersi --session sglang-throughput \
   --workflow inference \
   --harness pi \
   --model gpt-5.4 \
-  --task tasks/inference-optimization/sglang-throughput.md
+  --task tasks/task-workflows/inference-optimization/sglang-throughput.md
 ```
 
 Each startup option can be customized or omitted to use its default:
 
-- `--workflow`: Workflow to run (`inference` for inference optimization, `meta-default` for Layer-2 workflow creation, supervision, and evolution, a workflow directory or `.py` file for custom/evolved workflows, or omit for the general-purpose `default` workflow).
+- `--workflow`: Workflow to run (`inference` for inference optimization, `rsi-default` for Layer-2 workflow creation, supervision, and refinement, a workflow directory or `.py` file for custom/refined workflows, or omit for the general-purpose `default` workflow).
 - `--harness`: Native agent CLI backend (`pi` by default, or `codex`, `claude`, or `agy`).
 - `--model` (and optional `--effort`): Entry Coordinator model (such as `gpt-5.4`, `claude-opus-4-6`, or `gemini-4-neon`; defaults to the backend's configured model) and reasoning effort (such as `high`).
 
@@ -195,12 +195,12 @@ In the built-in general workflow, five roles divide the work:
 | Experimenter | Manages test resources, runs evaluations, confirms cleanup, and reports structured measurements |
 | Watchdog | Independently critiques cross-branch regressions, blind spots, and process waste, nudges teammates when needed, and curates the session knowledge base |
 
-### Workflow evolution layer: supervise and evolve workflows
+### RSI workflow layer: supervise and refine workflows
 
-Built on the same runtime stores as Layer-1 task execution, the workflow evolution layer (`--workflow meta-default`) uses a focused 3-role team (`Coordinator`, `Designer`, `Supervisor`) to create an initial workflow from scratch or iteratively improve an existing `#0` workflow directory (`workflow.py`, sibling `.py` modules, `prompts/`, and `knowledge_base/`):
+Built on the same runtime stores as Layer-1 task execution, the RSI workflow layer (`--workflow rsi-default`) uses a focused 3-role team (`Coordinator`, `Designer`, `Supervisor`) to create an initial workflow from scratch or iteratively improve an existing `#0` workflow directory (`workflow.py`, `agents/`, `subflows/`, `prompts/`, and `knowledge_base/`):
 
-1. Separate authoring from live supervision and review: `Designer` writes and refactors candidate workflow directories (`workspaces/<id>-<name>/`), passing `<5s` `preflight_workflow_directory` checks and historical-node replay while archiving every prior revision under `explorations/<id>-<name>/archive/rev-<k>/`; `Supervisor` (preferentially a different model vendor, never editing candidate workflow code directly) monitors raw inner transcripts and code via `inspect_session_trajectories`, operates the inner session (`manage_inner_session`), dispatches asynchronous `DesignOrder`s to `Designer`, and conducts pre-cut-in code review and post-run `mature` acceptance.
-2. Safe switching and reusable workflow directories: Approved candidates deploy onto the inner session via live `hot_switch` (backing up the prior inner workflow under `runtime/workflow_archive/`, keeping active branches on their starting snapshot, and rolling back in `<1ms` on faults), experiment-draining `resume`, or `relaunch_with_reference`, producing standalone `mature` directories runnable directly via `forersi --workflow <dir>`.
+1. Separate authoring from live supervision and review: `Designer` designs the collaboration process and refactors candidate workflow directories (`workspaces/<id>-<name>/`), verifying them with `<5s` `forersi.preflight_workflow_directory` checks and historical-node replay while archiving every prior revision under `explorations/<id>-<name>/archive/rev-<k>/`; `Supervisor` (preferentially a different model vendor, never editing candidate workflow code directly) inspects raw inner transcripts and code directly, operates the inner session natively via Bash (`forersi run --detach`, `runtime/.supervisor-steer`, `runtime/.workflow-switch`, `forersi resume`), dispatches asynchronous `DesignOrder`s to `Designer`, and conducts pre-cut-in review (`review_workflow_candidate`) and post-run `mature` acceptance.
+2. Safe switching and reusable workflow directories: Approved candidates deploy onto the inner session via live hot-switch (`runtime/.workflow-switch`, backing up the prior inner workflow under `runtime/workflow_archive/`, keeping active branches on their starting snapshot, and rolling back in `<1ms` on faults), experiment-draining `resume`, or clean new-session launch seeded directly from the strongest prior `--reference` node, producing standalone `mature` directories runnable directly via `forersi --workflow <dir>`.
 
 ### Infrastructure layer: evolve underlying infrastructure
 
@@ -213,8 +213,8 @@ When workflow evolution surfaces broadly reusable mechanisms or calls for new bu
 
 - `default` (general-purpose workflow): Five-role RSI workflow for software engineering, algorithm design, and open-ended research tasks.
 - `inference` (bespoke inference workflow): Built around the thesis of one model × one chip × one specific cluster workload state, delivering one deeply customized inference codebase. General-purpose serving engines pay recurring runtime dispatch, compatibility-branch, and conservative tiling costs to support hundreds of models, chips, and cluster layouts; `inference` locks onto the exact model dimensions, accelerator microarchitecture and physical interconnect, and live concurrency/traffic regime up front, strips unused generality across fused kernels, CUDA Graphs, KV/recurrent state pools, scheduling, and collectives, and merges proven branches into a single deliverable inference codebase and launch configuration.
-- `meta-default` (general-purpose meta-workflow): Three-role workflow (`Coordinator`, `Designer`, `Supervisor`) for creating new workflows from scratch or supervising and evolving existing task workflows into reusable `mature` workflow directories (extensible into domain-specialized `meta-<domain>` workflows).
-- Custom and evolved workflow directories: Pass any directory containing `workflow.py` (with optional sibling `.py` modules, `prompts/`, and `knowledge_base/`), `<file.py>[:ClassName]`, or `module:ClassName` to `--workflow`—including `mature` workflow directories (`workspaces/<id>-<name>/`) produced by evolving an existing workflow; see [Custom Workflows](docs/workflows.md) for architecture and extension guides.
+- `rsi-default` (default RSI workflow): Three-role workflow (`Coordinator`, `Designer`, `Supervisor`) for creating new task workflows from scratch or supervising and refining existing task workflows into reusable `mature` workflow directories (extensible into domain-specialized `rsi-<domain>` workflows).
+- Custom and refined workflow directories: Pass any directory containing `workflow.py` (with optional `agents/`, `subflows/`, sibling `.py` modules, `prompts/`, and `knowledge_base/`), `<file.py>[:ClassName]`, or `module:ClassName` to `--workflow`—including `mature` workflow directories (`workspaces/<id>-<name>/`) produced by `--workflow rsi-default`; see [Custom Workflows](docs/workflows.md) for architecture and extension guides.
 
 ## Documentation
 

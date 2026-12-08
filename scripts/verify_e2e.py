@@ -146,8 +146,7 @@ async def verify_end_to_end(
         # Verify `--reference` resolves prior session(s) read-only, persists across resume,
         # enters prompts, and selectively adopts mature frontier nodes + knowledge into a new pool.
         from forersi.reporting.task_report import write_task_report
-        from forersi.rsi_workflows import load_workflow_class
-        from forersi.rsi_workflows.default.reference_adoption import (
+        from forersi.task_workflows.default.reference_adoption import (
             ReferenceAdoptionSubmission,
             ReferenceNodeSelection,
             commit_reference_adoption,
@@ -158,6 +157,7 @@ async def verify_end_to_end(
             ExplorationItem,
             ExplorationPool,
         )
+        from forersi.workflow_runtimes.loader import load_workflow_class
         from forersi.workflow_runtimes.task import TaskSubmission
 
         cached_repo = cache_dir.resolve() / "repos" / "demo-engine"
@@ -229,7 +229,16 @@ async def verify_end_to_end(
             (session_dir / "runtime" / "task" / "revision_1.json").read_text(encoding="utf-8")
         )
         ref_wf.task.publish_task(ref_task_sub)
-        for bad_ids in ([leaf_id], ["0", "3"]):
+        unmeasured_retired_id = src_pool.add(
+            ExplorationItem(
+                name="UnmeasuredRetired",
+                description="Retired branch with zero valid measurements",
+                parent_exploration_ids=["0"],
+                status="retired",
+            ),
+            task_revision_number=1,
+        )
+        for bad_ids in (["999"], ["0", unmeasured_retired_id]):
             try:
                 plan_reference_adoption(
                     ReferenceAdoptionSubmission(
@@ -270,7 +279,7 @@ async def verify_end_to_end(
             workflow=ref_wf,
         )
         plan_text = format_adoption_plan_for_review(adoption_plan)
-        if f"#{leaf_id}` -> `#1`" not in plan_text:
+        if f"#{leaf_id}` (`mature`) -> `#1`" not in plan_text:
             raise AssertionError(f"Unexpected adoption review summary:\n{plan_text}")
         committed = commit_reference_adoption(
             adoption_plan,
@@ -320,6 +329,87 @@ async def verify_end_to_end(
             or ref_report_text.count(f"Reused {session_name} #{leaf_id}") != 1
         ):
             raise AssertionError("Adopted frontier node or single reused marker missing from `report.md`.")
+
+        # Verify direct strongest-node `#0` continuation from a `retired` `valid`-measured node whose
+        # live checkout was already reclaimed into `workspace.patch` (zero `#0` re-measurement).
+        from forersi.workflow_runtimes.workspace_provisioning import (
+            archive_retired_workspace,
+        )
+
+        reclaimed_wt = session_dir / "workspaces" / "6-StrongestRetiredPatch"
+        await asyncio.to_thread(
+            subprocess.run,
+            ["git", "-C", str(cached_repo), "worktree", "add", "-q", "--detach", str(reclaimed_wt)],
+            check=True,
+        )
+        write_private_text(reclaimed_wt / "patch_only_opt.py", "PATCH_RECONSTRUCTED = True\n")
+        reclaimed_id = src_pool.add(
+            ExplorationItem(
+                name="StrongestRetiredPatch",
+                description="Strongest valid throughput node reclaimed into workspace.patch",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(reclaimed_wt),
+                status="retired",
+                experiment_result="succeeded",
+                experiment_summary="1420 tok/s (+42%)",
+                measurements=src_pool.get("0").measurements[:1],
+            ),
+            task_revision_number=1,
+        )
+        reclaimed_patch = src_pool.item_file(
+            reclaimed_id, "workspace.patch", name="StrongestRetiredPatch"
+        )
+        archive_retired_workspace(reclaimed_wt, reclaimed_patch)
+        shutil.rmtree(reclaimed_wt)
+        ref_wf.shared_cache.prune_worktrees()
+        if reclaimed_wt.exists() or not reclaimed_patch.is_file():
+            raise AssertionError("Expected reclaimed retired workspace to leave only `workspace.patch`.")
+        direct_runner = WorkflowRunner(
+            inference_cls,
+            WorkflowConfig(workflow_name="inference", references=(session_name,)),
+            f"{session_name}-direct-root",
+            output_dir,
+            cache_dir=cache_dir,
+        )
+        direct_wf = direct_runner.workflow
+        direct_wf.task.publish_task(ref_task_sub)
+        direct_plan = plan_reference_adoption(
+            ReferenceAdoptionSubmission(
+                nodes=[ReferenceNodeSelection(session=session_name, exploration_id=reclaimed_id)],
+                rationale="Start directly from strongest verified prior node without re-running #0.",
+            ),
+            workflow=direct_wf,
+        )
+        direct_committed = commit_reference_adoption(
+            direct_plan,
+            workflow=direct_wf,
+            workgroup_name="explorers",
+            explorer_name="explorer-1",
+            checker_name="checker-1",
+            checker_reason="Verified direct strongest-node #0 reconstruction from workspace.patch.",
+        )
+        direct_root = direct_wf.exploration_pool.get("0")
+        direct_root_ws = Path(direct_root.code_workspace_path or "")
+        git_dirty = await asyncio.to_thread(
+            subprocess.run,
+            ["git", "-C", str(direct_root_ws), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        if (
+            direct_committed != ["0"]
+            or direct_root.status != "mature"
+            or direct_root.reused_from != f"{session_name} #{reclaimed_id}"
+            or not (direct_root_ws / "patch_only_opt.py").is_file()
+            or git_dirty.stdout.strip() != ""
+        ):
+            raise AssertionError(
+                f"Direct strongest-node #0 reconstruction failed: root={direct_root!r}, dirty={git_dirty.stdout!r}"
+            )
+        shutil.rmtree(direct_wf.session_directory, ignore_errors=True)
+        direct_wf.shared_cache.prune_worktrees()
 
         ref_runner.write_session_record(WorkflowState.STOPPED, None)
         ref_record_path = WorkflowRunner.session_record_path(output_dir, ref_session_name)
@@ -1326,7 +1416,6 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     import forersi
     from forersi.agent_runtimes import AGENT_ENTRY_POINTS, get_agent_runtime_class
     from forersi.agent_runtimes.antigravity.runtime import resolve_agy_model_args
-    from forersi.rsi_workflows import load_workflow_class
     from forersi.workflow_runtimes.base_agent import (
         AgentNonRetryableTurnError,
         AgentQuotaExhaustedError,
@@ -1337,6 +1426,7 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         classify_turn_error,
         first_recoverable_fault,
     )
+    from forersi.workflow_runtimes.loader import load_workflow_class
 
     dist_version = distribution("forersi").version
     version_proc = run_cli(["--version"])
@@ -1426,22 +1516,22 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
             f"{parsed_repeat.workflow.references}, {parsed_comma.workflow.references}"
         )
 
-    parsed_detach_run = parse_args(["run", "--detach", "--session", "child-run", "--workflow", "meta-default"])
+    parsed_detach_run = parse_args(["run", "--detach", "--session", "child-run", "--workflow", "rsi-default"])
     parsed_detach_res = parse_args(["resume", "--detach", "--session", "child-run"])
     if (
         not parsed_detach_run.detach
-        or parsed_detach_run.workflow.workflow_name != "meta-default"
+        or parsed_detach_run.workflow.workflow_name != "rsi-default"
         or not parsed_detach_res.detach
         or parsed_detach_res.session_action != "resume"
     ):
-        raise AssertionError(f"Unexpected `--detach` / `meta-default` parse result: {parsed_detach_run}, {parsed_detach_res}")
+        raise AssertionError(f"Unexpected `--detach` / `rsi-default` parse result: {parsed_detach_run}, {parsed_detach_res}")
 
     if load_workflow_class("default") is not forersi.DefaultWorkflow:
         raise AssertionError("Failed to resolve built-in `DefaultWorkflow`.")
     if load_workflow_class("inference") is not forersi.InferenceWorkflow:
         raise AssertionError("Failed to resolve built-in `InferenceWorkflow`.")
-    if load_workflow_class("meta-default") is not forersi.DefaultMetaWorkflow:
-        raise AssertionError("Failed to resolve built-in `DefaultMetaWorkflow`.")
+    if load_workflow_class("rsi-default") is not forersi.DefaultRsiWorkflow:
+        raise AssertionError("Failed to resolve built-in `DefaultRsiWorkflow`.")
     verify_builtin_workflows_and_prompts()
     for harness_name in AGENT_ENTRY_POINTS:
         get_agent_runtime_class(harness_name)
@@ -1791,17 +1881,17 @@ async def verify_submit_and_failure_reporting() -> None:
     import forersi
     from forersi import WorkflowConfig
     from forersi.config import AgentConfig, Config
-    from forersi.rsi_workflows.default.agents.explorer.agent import ExplorerAgent
-    from forersi.rsi_workflows.default.agents.explorer.tools import (
+    from forersi.task_workflows.default.agents.explorer.agent import ExplorerAgent
+    from forersi.task_workflows.default.agents.explorer.tools import (
         submit_exploration_item,
         submit_exploration_update,
         submit_next_action,
     )
-    from forersi.rsi_workflows.default.checkpoint import (
+    from forersi.task_workflows.default.checkpoint import (
         DefaultWorkflowCheckpoint,
         ExplorerSlotCheckpoint,
     )
-    from forersi.rsi_workflows.default.subflows.exploration_subflow import (
+    from forersi.task_workflows.default.subflows.exploration_subflow import (
         ExplorationSubflow,
     )
     from forersi.utils.paths import write_private_text
@@ -2243,14 +2333,14 @@ async def verify_submit_and_failure_reporting() -> None:
 
         # Verify Watchdog report publication + native nudge delivery (Coordinator wakeup, RUNNING steer
         # fallback to inbox when runtime is detached, and clean skip of retired/unknown targets).
-        from forersi.rsi_workflows.default.agents.coordinator.agent import (
+        from forersi.task_workflows.default.agents.coordinator.agent import (
             CoordinatorAgent,
         )
-        from forersi.rsi_workflows.default.agents.watchdog.agent import WatchdogAgent
-        from forersi.rsi_workflows.default.agents.watchdog.tools import (
+        from forersi.task_workflows.default.agents.watchdog.agent import WatchdogAgent
+        from forersi.task_workflows.default.agents.watchdog.tools import (
             submit_watchdog_report,
         )
-        from forersi.rsi_workflows.default.subflows.experiment_subflow import (
+        from forersi.task_workflows.default.subflows.experiment_subflow import (
             ExperimentSubflow,
         )
         from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
@@ -2350,10 +2440,10 @@ async def verify_submit_and_failure_reporting() -> None:
 
         # Verify online `ExperimentSubflow` team resize does not freeze `can_start_measurements`
         # during scale-up (`2 -> 4`) or partial scale-down (`3 -> 2` while one member runs in background).
-        from forersi.rsi_workflows.default.agents.experimenter.agent import (
+        from forersi.task_workflows.default.agents.experimenter.agent import (
             ExperimenterAgent,
         )
-        from forersi.rsi_workflows.default.subflows.experiment_tracking import (
+        from forersi.task_workflows.default.subflows.experiment_tracking import (
             ExperimentEntry,
         )
 
@@ -2478,14 +2568,14 @@ async def verify_submit_and_failure_reporting() -> None:
         from mcp.server.mcpserver.exceptions import ToolError
 
         from forersi.agent_runtimes.pricing import resolve_model_pricing
-        from forersi.rsi_workflows.default.agents.coordinator.tools import (
+        from forersi.task_workflows.default.agents.coordinator.tools import (
             find_unpriced_budget_models,
             submit_task,
         )
-        from forersi.rsi_workflows.default.subflows.experiment_subflow import (
+        from forersi.task_workflows.default.subflows.experiment_subflow import (
             ExperimentSubflow,
         )
-        from forersi.rsi_workflows.default.subflows.exploration_subflow import (
+        from forersi.task_workflows.default.subflows.exploration_subflow import (
             ExplorationSubflow,
             NewExplorationRound,
         )
@@ -2614,7 +2704,7 @@ async def verify_submit_and_failure_reporting() -> None:
 
         from forersi.config import AgentConfig
         from forersi.reporting.task_report import write_task_report
-        from forersi.rsi_workflows.default.agents.experimenter.agent import (
+        from forersi.task_workflows.default.agents.experimenter.agent import (
             ExperimenterAgent,
         )
 
@@ -2845,7 +2935,7 @@ async def verify_submit_and_failure_reporting() -> None:
                 "tool": "submit_publication_check",
             },
         )
-        from forersi.rsi_workflows.default.subflows.experiment_leases import (
+        from forersi.task_workflows.default.subflows.experiment_leases import (
             watchdog_snapshot,
         )
 
@@ -2956,13 +3046,13 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
     import forersi
     from forersi import WorkflowConfig
     from forersi.config import AgentConfig
-    from forersi.rsi_workflows.default.agents.experimenter.agent import (
+    from forersi.task_workflows.default.agents.experimenter.agent import (
         ExperimenterAgent,
     )
-    from forersi.rsi_workflows.default.subflows.experiment_subflow import (
+    from forersi.task_workflows.default.subflows.experiment_subflow import (
         ExperimentSubflow,
     )
-    from forersi.rsi_workflows.default.subflows.exploration_subflow import (
+    from forersi.task_workflows.default.subflows.exploration_subflow import (
         ExplorationSubflow,
     )
     from forersi.utils.paths import write_private_text
@@ -2996,13 +3086,13 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             wave_size: int = 1,
             wave_peers: object = (),
         ) -> str | None:
-            from forersi.rsi_workflows.default.subflows.experiment_leases import (
+            from forersi.task_workflows.default.subflows.experiment_leases import (
                 free_units as pool_free_units,
             )
-            from forersi.rsi_workflows.default.subflows.experiment_leases import (
+            from forersi.task_workflows.default.subflows.experiment_leases import (
                 reusable_member_units as pool_reusable_units,
             )
-            from forersi.rsi_workflows.default.subflows.experiment_leases import (
+            from forersi.task_workflows.default.subflows.experiment_leases import (
                 unit_warm_level as pool_unit_warm_level,
             )
 
@@ -3202,7 +3292,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             )
             team.queue_exploration_item_for_experiment(cid)
 
-        from forersi.rsi_workflows.default.subflows.experiment_leases import (
+        from forersi.task_workflows.default.subflows.experiment_leases import (
             describe_member_runs,
             describe_peer_runs,
             free_units,
@@ -3269,7 +3359,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
 
         # Out-of-band reactive background wakeup (`active_step_calls is None`) must allow both
         # `track_experiment` and `submit_experiment_report`, and skip redundant `check_experiments` polls.
-        from forersi.rsi_workflows.default.agents.experimenter.tools import (
+        from forersi.task_workflows.default.agents.experimenter.tools import (
             confirm_experiment_cleanup,
             submit_experiment_report,
             track_experiment,
@@ -3414,7 +3504,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             critical_synth_id, priority="high", evaluation_mode="full"
         )
 
-        from forersi.rsi_workflows.default.subflows.experiment_tracking import (
+        from forersi.task_workflows.default.subflows.experiment_tracking import (
             ACTIVITY_SAMPLE_INTERVAL_SECONDS,
             MIN_OVERRUN_CHECK_SECONDS,
             PROCESS_TREE_STALL_SECONDS,
@@ -3466,7 +3556,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             )
 
         # Verify atomic `claim_experiment` race protection and `return_queued_experiment` (`retire=True` & `retire=False`).
-        from forersi.rsi_workflows.default.agents.experimenter.tools import (
+        from forersi.task_workflows.default.agents.experimenter.tools import (
             claim_experiment,
             return_queued_experiment,
         )
@@ -3919,7 +4009,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         exp_wg.agents[exp1.agent_name] = exp1
         exp1.add_to_inbox("Watchdog nudge preserved across pause/resume.")
         wf.save_checkpoint()
-        from forersi.rsi_workflows.default.checkpoint import (
+        from forersi.task_workflows.default.checkpoint import (
             load_checkpoint,
             save_checkpoint,
         )
@@ -3985,7 +4075,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         # Verify zero-ceremony pre-measurement fast-bounce (`return_member_queued_experiment(..., retire=False)`)
         # from a `"running"` entry whose preflight wrapper PID already exited, plus deterministic Watchdog
         # metric-collision & split-signal anomaly detection (`detect_measurement_anomalies`).
-        from forersi.rsi_workflows.default.subflows.experiment_leases import (
+        from forersi.task_workflows.default.subflows.experiment_leases import (
             detect_measurement_anomalies,
         )
         from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
@@ -4134,7 +4224,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                 f"anoms={detected_anoms}, snap={snap_wd}"
             )
         from forersi.reporting.frontier_brief import write_frontier_brief
-        from forersi.rsi_workflows.default.workspaces import reclaim_retired_workspaces
+        from forersi.task_workflows.default.workspaces import reclaim_retired_workspaces
 
         leader_ws = wf.workspaces_directory / f"{anom_a}-cliff-a"
         leader_ws.mkdir(parents=True, exist_ok=True)
@@ -4216,7 +4306,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                 f"got reclaimed={reclaimed_after_synth}"
             )
 
-        from forersi.rsi_workflows.default.subflows.exploration_subflow import (
+        from forersi.task_workflows.default.subflows.exploration_subflow import (
             unpromoted_continuation_streak,
         )
 
@@ -4487,18 +4577,18 @@ def verify_builtin_workflows_and_prompts() -> None:
     """Verify packaged `default` and `inference` workflows, knowledge base, and `StrictUndefined` prompts."""
     import forersi
     from forersi import WorkflowConfig
-    from forersi.rsi_workflows import available_workflow_names
     from forersi.workflow_runtimes import ExplorationItem
     from forersi.workflow_runtimes.knowledge_base import (
         knowledge_template_path,
         validate_knowledge_markdown,
         validate_knowledge_tree,
     )
+    from forersi.workflow_runtimes.loader import available_workflow_names
 
     discovered = available_workflow_names()
-    if "default" not in discovered or "inference" not in discovered or "meta-default" not in discovered:
+    if "default" not in discovered or "inference" not in discovered or "rsi-default" not in discovered:
         raise AssertionError(
-            f"Expected built-in `default`, `inference`, and `meta-default` workflows, got: {discovered}"
+            f"Expected built-in `default`, `inference`, and `rsi-default` workflows, got: {discovered}"
         )
     if not issubclass(forersi.InferenceWorkflow, forersi.DefaultWorkflow):
         raise TypeError("`InferenceWorkflow` must subclass `DefaultWorkflow`.")
@@ -4963,26 +5053,26 @@ def verify_builtin_workflows_and_prompts() -> None:
                         f"{wf.workflow_name} `{write_key}` did not instruct agent to call `record_knowledge_entry`."
                     )
 
-        evolve_wf = forersi.DefaultMetaWorkflow(
-            WorkflowConfig(workflow_name="meta-default"),
-            scratch / "evolve-session",
+        rsi_wf = forersi.DefaultRsiWorkflow(
+            WorkflowConfig(workflow_name="rsi-default"),
+            scratch / "rsi-session",
             cache_directory=scratch / "cache",
         )
-        for root in evolve_wf.knowledge_base.builtin_roots:
+        for root in rsi_wf.knowledge_base.builtin_roots:
             validate_knowledge_tree(root, source="builtin")
-        evolve_renders = {
-            "common/system": evolve_wf.render_role_prompt("common/system.j2"),
-            "common/user": evolve_wf.render_role_prompt("common/user.j2"),
-            "coordinator/system": evolve_wf.render_role_prompt(
+        rsi_renders = {
+            "common/system": rsi_wf.render_role_prompt("common/system.j2"),
+            "common/user": rsi_wf.render_role_prompt("common/user.j2"),
+            "coordinator/system": rsi_wf.render_role_prompt(
                 "coordinator/system.j2", {"role_name": "Coordinator"}
             ),
-            "coordinator/parse_task": evolve_wf.render_role_prompt(
-                "coordinator/parse_task.j2", {"startup_task_file": "evolve.md"}
+            "coordinator/parse_task": rsi_wf.render_role_prompt(
+                "coordinator/parse_task.j2", {"startup_task_file": "rsi.md"}
             ),
-            "supervisor/system": evolve_wf.render_role_prompt(
+            "supervisor/system": rsi_wf.render_role_prompt(
                 "supervisor/system.j2", {"role_name": "Supervisor"}
             ),
-            "supervisor/bootstrap": evolve_wf.render_role_prompt(
+            "supervisor/bootstrap": rsi_wf.render_role_prompt(
                 "supervisor/bootstrap.j2",
                 {
                     "revision": 1,
@@ -4992,7 +5082,7 @@ def verify_builtin_workflows_and_prompts() -> None:
                     "tool": "submit_supervision_turn",
                 },
             ),
-            "supervisor/supervise": evolve_wf.render_role_prompt(
+            "supervisor/supervise": rsi_wf.render_role_prompt(
                 "supervisor/supervise.j2",
                 {
                     "revision": 1,
@@ -5015,10 +5105,10 @@ def verify_builtin_workflows_and_prompts() -> None:
                     "tool": "submit_supervision_turn",
                 },
             ),
-            "designer/system": evolve_wf.render_role_prompt(
+            "designer/system": rsi_wf.render_role_prompt(
                 "designer/system.j2", {"role_name": "Designer"}
             ),
-            "designer/design_workflow": evolve_wf.render_role_prompt(
+            "designer/design_workflow": rsi_wf.render_role_prompt(
                 "designer/design_workflow.j2",
                 {
                     "revision": 1,
@@ -5043,14 +5133,14 @@ def verify_builtin_workflows_and_prompts() -> None:
                 },
             ),
         }
-        if any(not txt.strip() for txt in evolve_renders.values()):
-            raise AssertionError("Empty rendered role prompt in `meta-default` workflow.")
+        if any(not txt.strip() for txt in rsi_renders.values()):
+            raise AssertionError("Empty rendered role prompt in `rsi-default` workflow.")
         if (
-            "dispatch_design_order" not in evolve_renders["supervisor/system"]
-            or "review_workflow_candidate" not in evolve_renders["supervisor/system"]
-            or "preflight_workflow_directory" not in evolve_renders["designer/system"]
+            "dispatch_design_order" not in rsi_renders["supervisor/system"]
+            or "review_workflow_candidate" not in rsi_renders["supervisor/system"]
+            or "preflight_workflow_directory" not in rsi_renders["designer/system"]
         ):
-            raise AssertionError("`meta-default` prompts missing core Supervisor/Designer references.")
+            raise AssertionError("`rsi-default` prompts missing core Supervisor/Designer references.")
 
 
 async def verify_directory_workflow_and_live_switching() -> None:
@@ -5066,20 +5156,13 @@ async def verify_directory_workflow_and_live_switching() -> None:
         load_workflow_class_from_directory,
     )
     from forersi.config import Config
-    from forersi.rsi_workflows import (
-        WORKFLOW_ENTRY_POINT_GROUP,
-        available_workflow_names,
-        canonicalize_workflow_spec,
-        create_workflow_runner,
-        load_workflow_class,
-    )
-    from forersi.rsi_workflows.default.agents.checker.agent import CheckerAgent
-    from forersi.rsi_workflows.default.agents.explorer.agent import ExplorerAgent
-    from forersi.rsi_workflows.default.agents.watchdog.agent import WatchdogAgent
-    from forersi.rsi_workflows.meta_default.subflows import (
+    from forersi.rsi_workflows.default.subflows import (
         execute_design_order,
         execute_supervision_decision,
     )
+    from forersi.task_workflows.default.agents.checker.agent import CheckerAgent
+    from forersi.task_workflows.default.agents.explorer.agent import ExplorerAgent
+    from forersi.task_workflows.default.agents.watchdog.agent import WatchdogAgent
     from forersi.workflow_runtimes import (
         AgentAllocation,
         ExplorationItem,
@@ -5087,6 +5170,13 @@ async def verify_directory_workflow_and_live_switching() -> None:
         ReferenceSession,
         build_trajectory_digest,
         inspect_session_trajectories,
+    )
+    from forersi.workflow_runtimes.loader import (
+        WORKFLOW_ENTRY_POINT_GROUP,
+        available_workflow_names,
+        canonicalize_workflow_spec,
+        create_workflow_runner,
+        load_workflow_class,
     )
     from forersi.workflow_runtimes.task import (
         AgentTeam,
@@ -5097,13 +5187,13 @@ async def verify_directory_workflow_and_live_switching() -> None:
     )
 
     registered_eps = {ep.name: ep for ep in entry_points(group=WORKFLOW_ENTRY_POINT_GROUP)}
-    if tuple(available_workflow_names()) != ("default", "inference", "meta-default") or set(registered_eps) != {
+    if tuple(available_workflow_names()) != ("default", "inference", "rsi-default") or set(registered_eps) != {
         "default",
         "inference",
-        "meta-default",
+        "rsi-default",
     }:
         raise AssertionError(
-            f"Expected built-in `default`, `inference`, and `meta-default` workflows, got names={available_workflow_names()}, eps={sorted(registered_eps)}"
+            f"Expected built-in `default`, `inference`, and `rsi-default` workflows, got names={available_workflow_names()}, eps={sorted(registered_eps)}"
         )
     for ep_name, ep in registered_eps.items():
         loaded_ep = ep.load()
@@ -5452,7 +5542,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         # 4) Full copied built-in `inference/` package directory (`__init__.py` + `{% extends "inference/..." %}`)
         # loads standalone AND hot-switches live without `ImportError` or self-extends `TemplateError`.
-        import forersi.rsi_workflows.inference as builtin_inference_pkg
+        import forersi.task_workflows.inference as builtin_inference_pkg
 
         copied_inf_dir = scratch / "copied-pkg" / "inference"
         shutil.copytree(
@@ -5475,25 +5565,26 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         # 5) Verify `<5s` deterministic `preflight_workflow_directory`, headless `--detach` lifecycle
         # (including nested `HERDR_ENV=1` isolation and `resume --detach --workflow <dir>`), and the
-        # full Layer-2 `DefaultMetaWorkflow` (`--workflow meta-default`) loop + `AgentTeamGraph` UI.
+        # full Layer-2 `DefaultRsiWorkflow` (`--workflow rsi-default`) loop + `AgentTeamGraph` UI.
         from forersi.reporting.task_report import write_task_report
-        from forersi.rsi_workflows.meta_default.agents import (
+        from forersi.rsi_workflows.default.agents import (
             DesignerAgent,
             SupervisorAgent,
         )
-        from forersi.rsi_workflows.meta_default.inner_session import InnerSessionMonitor
-        from forersi.rsi_workflows.meta_default.preflight import (
-            preflight_workflow_directory,
-        )
-        from forersi.rsi_workflows.meta_default.tools import (
+        from forersi.rsi_workflows.default.agents.designer import (
             DesignerSubmission,
+            submit_workflow_candidate,
+        )
+        from forersi.rsi_workflows.default.agents.supervisor import (
             dispatch_design_order,
-            manage_inner_session,
-            prepare_workflow_candidate,
             register_baseline_workflow,
             review_workflow_candidate,
             submit_supervision_turn,
-            submit_workflow_candidate,
+        )
+        from forersi.rsi_workflows.default.archival import copy_workflow_tree
+        from forersi.rsi_workflows.default.inner_session import InnerSessionMonitor
+        from forersi.rsi_workflows.default.preflight import (
+            preflight_workflow_directory,
         )
         from forersi.ui.tui.work_progress.agent_team_graph import (
             AgentMemberSnapshot,
@@ -5559,24 +5650,24 @@ async def verify_directory_workflow_and_live_switching() -> None:
         ):
             raise AssertionError(f"Expected preflight to reject dead/unknown child `{{% block %}}`: {pf_unknown_blk}")
 
-        # Verify self-evolution preflight on `meta-default` itself + `ruff` undefined-symbol check &
-        # historical `mature` validation-hook replay!
-        import forersi.rsi_workflows.meta_default as builtin_evolve_pkg
+        # Verify self-refinement preflight on `rsi-default` itself + `ruff` undefined-symbol check &
+        # historical `mature` rejection replay!
+        import forersi.rsi_workflows.default as builtin_rsi_pkg
 
-        pf_evolve_self = await preflight_workflow_directory(
-            str(Path(builtin_evolve_pkg.__file__).resolve().parent)
+        pf_rsi_self = await preflight_workflow_directory(
+            str(Path(builtin_rsi_pkg.__file__).resolve().parent)
         )
         if (
-            not pf_evolve_self["ok"]
-            or pf_evolve_self["roles"] != ["Coordinator", "Designer", "Supervisor"]
-            or pf_evolve_self["step_templates_verified"] != 4
-            or pf_evolve_self["issues"]
+            not pf_rsi_self["ok"]
+            or pf_rsi_self["roles"] != ["Coordinator", "Designer", "Supervisor"]
+            or pf_rsi_self["step_templates_verified"] != 4
+            or pf_rsi_self["issues"]
         ):
             raise AssertionError(
-                f"Expected built-in 3-role `meta-default` package preflight to pass: {pf_evolve_self}"
+                f"Expected built-in 3-role `rsi-default` package preflight to pass: {pf_rsi_self}"
             )
 
-        from forersi.rsi_workflows.meta_default.archival import (
+        from forersi.rsi_workflows.default.archival import (
             materialize_starter_workflow,
         )
 
@@ -5625,12 +5716,12 @@ async def verify_directory_workflow_and_live_switching() -> None:
             or int(rot_replay.get("rejected_mature_count", 0)) < 1
         ):
             raise AssertionError(
-                f"Expected `ruff` undefined-symbol check & historical replay to flag `get_spec_missing_import` and rejected historical mature node: {pf_rot}"
+                f"Expected `ruff` undefined-symbol check & counterfactual replay to flag `get_spec_missing_import` and rejected historical mature node: {pf_rot}"
             )
 
         import ast as std_ast
 
-        from forersi.rsi_workflows.meta_default.preflight import (
+        from forersi.rsi_workflows.default.preflight import (
             find_undefined_symbols_stdlib,
         )
 
@@ -5764,7 +5855,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 ["delete", "--session", detach_sess, "--output-dir", str(detach_out)],
             )
 
-        # Full Layer-2 `DefaultMetaWorkflow` (`--workflow meta-default`) end-to-end orchestration check.
+        # Full Layer-2 `DefaultRsiWorkflow` (`--workflow rsi-default`) end-to-end orchestration check.
         ev_outputs = scratch / "evolve-outputs"
         inner_live_name = "inner-live-sglang"
         inner_live_dir = ev_outputs / inner_live_name
@@ -5835,9 +5926,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
             + "\n",
         )
 
-        outer_wf = forersi.DefaultMetaWorkflow(
-            WorkflowConfig(workflow_name="meta-default"),
-            ev_outputs / "outer-evolve",
+        outer_wf = forersi.DefaultRsiWorkflow(
+            WorkflowConfig(workflow_name="rsi-default"),
+            ev_outputs / "outer-rsi",
             cache_directory=scratch / "cache",
         )
         ev_roles = {
@@ -5886,7 +5977,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
         outer_wf.publish_agent_states()
 
         # Populate realistic inner `ExplorationPool` with `#0` ceiling, `#1` zero-valid crash, and `#2`
-        # retired sub-metric near-winner (`beats_any_mature_frontier=True`) to verify inner trajectory digest!
+        # retired sub-metric near-winner (`beats_any_mature_frontier=True`) to verify 3-gate forensics!
         from forersi.workflow_runtimes.experiment_report import (
             ExperimentMetricResult,
             MetricTarget,
@@ -5989,7 +6080,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             task_revision_number=1,
             record_entry="# Node #2\n",
         )
-        # Verify live in-flight transcript inspection (`offset_chars=0` Turn-1 head + grep) & inner digest!
+        # Verify live in-flight transcript penetration (`offset_chars=0` Turn-1 head + grep) & 3-gate digest!
         inner_digest = await inspect_session_trajectories(
             mode="digest",
             session_path=inner_live_name,
@@ -6023,7 +6114,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             or len(dig_exp.get("workflow_cohorts", ())) != 1  # type: ignore[union-attr]
         ):
             raise AssertionError(
-                f"Expected Layer-2 inner session digest (retired sub-metric win #2, crash count 1, cohorts, head slice): {inner_digest}"
+                f"Expected Layer-2 forensic x-ray (retired sub-metric win #2, crash count 1, cohorts, head slice): {inner_digest}"
             )
 
         # Verify zero-LLM `InnerSessionMonitor` wakes immediately on `early_first_wave_activity`.
@@ -6065,9 +6156,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         # Verify cold-start initial workflow creation (`parent_exploration_ids=[]`) when no
         # starting workflow exists yet: `Supervisor` dispatches `D1` -> `Designer` authors `#0` v1!
-        cold_wf = forersi.DefaultMetaWorkflow(
-            WorkflowConfig(workflow_name="meta-default"),
-            ev_outputs / "cold-start-evolve",
+        cold_wf = forersi.DefaultRsiWorkflow(
+            WorkflowConfig(workflow_name="rsi-default"),
+            ev_outputs / "cold-start-rsi",
             cache_directory=scratch / "cache",
         )
         cold_wf.task.publish_task(ev_rev.task_submission)
@@ -6096,16 +6187,15 @@ async def verify_directory_workflow_and_live_switching() -> None:
         if cold_order_res["order_id"] != "D1" or cold_order_res["parent_exploration_ids"] != []:
             raise AssertionError(f"Expected cold-start `D1` with empty parents: {cold_order_res}")
         cold_des.active_order_id = "D1"
-        cold_prep = await prepare_workflow_candidate(
-            parent_exploration_ids=[],
-            name="ColdStartV1",
-            description="Initial v1 workflow built from scratch by Designer.",
-            record_markdown="# Cold-Start #0\n",
-            designer=cold_des,
-        )
+        cold_staged_dir = cold_wf.workspaces_directory / "staged-v1"
+        materialize_starter_workflow(cold_staged_dir, workflow_slug="cold-start-v1")
         cold_des.step_tool_calls = StepToolCalls(cold_des.design_tools, attempt_number=1)
         cold_sub = await submit_workflow_candidate(
-            candidate_id=str(cold_prep["exploration_id"]),
+            code_workspace_path=str(cold_staged_dir),
+            name="ColdStartV1",
+            description="Initial v1 workflow built from scratch by Designer.",
+            parent_exploration_ids=[],
+            record_markdown="# Cold-Start #0\n",
             summary="Authored initial v1 workflow and profile.",
             forward_deduction="Establishes clean 5-role DefaultWorkflow baseline.",
             recommended_switch_tier="new_session",
@@ -6119,14 +6209,13 @@ async def verify_directory_workflow_and_live_switching() -> None:
             supervisor=cold_sup,
         )
         if (
-            cold_prep["exploration_id"] != "0"
-            or not cold_prep["cold_start_initial_workflow"]
+            cold_sub["candidate_id"] != "0"
             or cold_sub["revision"] != 1
             or cold_rev_res["status"] != "approved"
             or not cold_wf.profile_path.is_file()
         ):
             raise AssertionError(
-                f"Expected cold-start #0 creation, archival, and approval to succeed: {cold_prep}, {cold_sub}, {cold_rev_res}"
+                f"Expected cold-start #0 creation, archival, and approval to succeed: {cold_sub}, {cold_rev_res}"
             )
 
         # Turn 1 (existing workflow evolution): Register `#0` baseline (`inference`) with concise
@@ -6148,7 +6237,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 "# Inference Workflow Profile\n\n"
                 "- Roles: Coordinator, Explorer, Checker, Experimenter, Watchdog.\n"
                 "- Explorer standard: run <30s shape & assert_close probes across C=1 and C=16 before queueing cluster runs.\n"
-                "- Baseline & target: #0 crash rate 60%, target <10%.\n"
+                "- Yardsticks: #0 crash rate 60%, target <10%.\n"
             ),
             target_inner_session=inner_live_name,
             target_metrics=wf_metric_targets,
@@ -6178,23 +6267,26 @@ async def verify_directory_workflow_and_live_switching() -> None:
             json.dumps({"status": "active", "workflow_dir": str(base_ws_path)}, indent=2) + "\n",
         )
 
-        # Verify surgical inner steering (`manage_inner_session(action="steer")` with `nudges` +
+        # Verify surgical inner steering (`runtime/.supervisor-steer` JSON directive with `nudges` +
         # `requested_directions`) consumed by `DefaultWorkflow` and writing `supervisor_steer_receipt.json`!
-        live_steer_target = str(live_wf.session_directory)
         live_ex_group.agents["explorer-1"] = live_ex
-        await manage_inner_session(
-            action="steer",
-            session_name=live_steer_target,
-            nudges={
-                "explorers/explorer-1": "Verify chain width <= 9 fits verify_mask before queueing C=16.",
-                "watchdog": "Audit GPU occupancy across all 4 A100 units immediately.",
-            },
-            requested_directions=["Excavate #2 p95_interactivity sub-winner into clean single-feature branch."],
-            supervisor=supervisor,
+        steer_req_file = live_wf.supervisor_steer_request_path(live_wf.session_directory)
+        write_private_text(
+            steer_req_file,
+            json.dumps(
+                {
+                    "nudges": {
+                        "explorers/explorer-1": "Verify chain width <= 9 fits verify_mask before queueing C=16.",
+                        "watchdog": "Audit GPU occupancy across all 4 A100 units immediately.",
+                    },
+                    "requested_directions": [
+                        "Excavate #2 p95_interactivity sub-winner into clean single-feature branch."
+                    ],
+                }
+            )
+            + "\n",
         )
-        await live_wf.consume_supervisor_steer_requests(
-            live_wf.supervisor_steer_request_path(live_wf.session_directory)
-        )
+        await live_wf.consume_supervisor_steer_requests(steer_req_file)
         steer_receipt_file = live_wf.supervisor_steer_receipt_path(live_wf.session_directory)
         steer_receipt = json.loads(steer_receipt_file.read_text(encoding="utf-8"))
         if (
@@ -6239,33 +6331,28 @@ async def verify_directory_workflow_and_live_switching() -> None:
             des_turn_count += 1
             designer.active_order_id = order.order_id
             designer.active_candidate_id = order.candidate_id
+            designer.step_tool_calls = StepToolCalls(designer.design_tools, attempt_number=1)
             if des_turn_count == 1:
-                cand_res = await prepare_workflow_candidate(
-                    parent_exploration_ids=order.parent_exploration_ids,
-                    name="FastProbeContract",
-                    description="Equip Explorer with concise fast-probe contract before cluster queue.",
-                    record_markdown="# Candidate #1\n\nRefactor `explorer/exploration.j2` cleanly.\n",
-                    designer=designer,
-                )
-                created_cid = str(cand_res["exploration_id"])
-                created_ws = Path(str(cand_res["workspace_path"]))
-                (created_ws / "prompts" / "explorer" / "exploration.j2").write_text(
+                staged_ws = outer_wf.workspaces_directory / "staged-fast-probe"
+                copy_workflow_tree(base_ws_path, staged_ws)
+                (staged_ws / "prompts" / "explorer" / "exploration.j2").write_text(
                     '{% extends "inference/explorer/exploration.j2" %}\n'
                     "{% block extra_context_paths %}{{ super() }}FAST_BOUNDARY_PROBE_V1\n{% endblock %}\n",
                     encoding="utf-8",
                 )
-                blocked_unapproved = False
-                try:
-                    await manage_inner_session(
-                        action="hot_switch",
-                        session_name=inner_live_name,
-                        workflow_spec=str(created_ws),
-                        supervisor=supervisor,
-                    )
-                except ToolError:
-                    blocked_unapproved = True
-                if not blocked_unapproved:
-                    raise AssertionError("Expected `manage_inner_session` to block unapproved candidate cut-in.")
+                sub_res = await submit_workflow_candidate(
+                    code_workspace_path=str(staged_ws),
+                    name="FastProbeContract",
+                    description="Equip Explorer with concise fast-probe contract before cluster queue.",
+                    parent_exploration_ids=order.parent_exploration_ids,
+                    record_markdown="# Candidate #1\n\nRefactor `explorer/exploration.j2` cleanly.\n",
+                    summary="Added concise <30s multi-concurrency boundary probe contract.",
+                    forward_deduction="Filters shape crashes in <30s before Experimenter GPU lease.",
+                    recommended_switch_tier="hot_switch",
+                    designer=designer,
+                )
+                created_cid = str(sub_res["candidate_id"])
+                created_ws = Path(str(sub_res["workspace_path"]))
             else:
                 if not review_feedback or "retry_experiment" not in review_feedback:
                     raise AssertionError(f"Expected Supervisor rework feedback on round 2: {review_feedback}")
@@ -6274,15 +6361,13 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     "{% block extra_context_paths %}{{ super() }}FAST_BOUNDARY_PROBE_ALL_SYMMETRIC_PATHS\n{% endblock %}\n",
                     encoding="utf-8",
                 )
-
-            designer.step_tool_calls = StepToolCalls(designer.design_tools, attempt_number=1)
-            await submit_workflow_candidate(
-                candidate_id=created_cid,
-                summary="Added concise <30s multi-concurrency boundary probe contract across symmetric paths.",
-                forward_deduction="Filters shape crashes in <30s before Experimenter GPU lease without queuing delay.",
-                recommended_switch_tier="hot_switch",
-                designer=designer,
-            )
+                await submit_workflow_candidate(
+                    candidate_id=created_cid,
+                    summary="Added concise <30s multi-concurrency boundary probe contract across symmetric paths.",
+                    forward_deduction="Filters shape crashes in <30s before Experimenter GPU lease without queuing delay.",
+                    recommended_switch_tier="hot_switch",
+                    designer=designer,
+                )
             assert designer.last_submission is not None
             return designer.last_submission
 
@@ -6361,6 +6446,25 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 "Expected automatic archival to preserve prior `rev-1` code intact alongside `rev-2` & incremental patch."
             )
 
+        # Verify `Supervisor` cannot observe/deploy an unapproved (`exploring`) candidate, then
+        # approves `#1` and hot-switches it onto `inner_live_dir` (which automatically archives
+        # the inner session's prior active workflow directory under `runtime/workflow_archive/`)!
+        supervisor.turn_initial_pending_reviews = ()
+        blocked_unapproved_obs = False
+        supervisor.step_tool_calls = StepToolCalls(supervisor.supervise_tools, attempt_number=1)
+        try:
+            await submit_supervision_turn(
+                report_path=str(rev1_path),
+                action="observe",
+                active_inner_session=inner_live_name,
+                observing_candidate_id=cid,
+                supervisor=supervisor,
+            )
+        except ToolError:
+            blocked_unapproved_obs = True
+        if not blocked_unapproved_obs:
+            raise AssertionError("Expected `submit_supervision_turn` to block observing an unapproved candidate.")
+
         approve_res = await review_workflow_candidate(
             candidate_id=cid,
             approved=True,
@@ -6374,32 +6478,38 @@ async def verify_directory_workflow_and_live_switching() -> None:
         ):
             raise AssertionError(f"Expected `Supervisor` approval of `#1`: {approve_res}")
 
-        # `Supervisor` hot-switches `#1` onto `inner_live_name` in the same turn, automatically
-        # archiving the inner session's prior active workflow directory under `runtime/workflow_archive/`!
-        hot_res = await manage_inner_session(
-            action="hot_switch",
-            session_name=inner_live_name,
-            workflow_spec=str(cand_ws),
+        inner_switch_wf = forersi.InferenceWorkflow(
+            WorkflowConfig(workflow_name="inference"),
+            inner_live_dir,
+            cache_directory=scratch / "cache",
+        )
+        await inner_switch_wf.activate_workflow_directory(cand_ws)
+        obs_rev_path = supervisor.reports.start_review("supervisor", 2)
+        supervisor.review_path = obs_rev_path
+        write_private_text(obs_rev_path, "# Supervision Review (Deployed #1)\n")
+        supervisor.step_tool_calls = StepToolCalls(supervisor.supervise_tools, attempt_number=1)
+        await submit_supervision_turn(
+            report_path=str(obs_rev_path),
+            action="observe",
+            active_inner_session=inner_live_name,
+            observing_candidate_id=cid,
             supervisor=supervisor,
         )
-        switch_req_file = inner_live_dir / "runtime" / ".workflow-switch"
-        inner_arch_info = hot_res.get("archived_prior_workflow")
+        archive_hist_file = inner_live_dir / "runtime" / "workflow_archive" / "history.jsonl"
         if (
             outer_wf.exploration_pool.get(cid).status != "experimenting"
             or outer_wf.exploration_pool.get(cid).experimenter_name != "supervisor"
-            or not switch_req_file.is_file()
-            or switch_req_file.read_text(encoding="utf-8").strip() != str(cand_ws.resolve())
-            or not isinstance(inner_arch_info, dict)
-            or not Path(str(inner_arch_info.get("archived_workflow_dir") or "")).is_dir()
-            or not (inner_live_dir / "runtime" / "workflow_archive" / "history.jsonl").is_file()
+            or outer_wf.checkpoint.observing_candidate_id != cid
+            or not archive_hist_file.is_file()
         ):
             raise AssertionError(
-                f"Expected `hot_switch` to archive prior inner workflow, write `.workflow-switch`, and mark `experimenting`: {hot_res}"
+                "Expected `activate_workflow_directory` + `submit_supervision_turn(observing_candidate_id=...)` "
+                "to archive prior inner workflow and mark candidate `experimenting`."
             )
 
         # Settle `#1` as `mature` and confirm declared `stop_conditions`.
         supervisor.turn_initial_pending_reviews = ()
-        rev2_path = supervisor.reports.start_review("supervisor", 2)
+        rev2_path = supervisor.reports.start_review("supervisor", 3)
         supervisor.review_path = rev2_path
         write_private_text(rev2_path, "# Supervision Review 2\n\nZero defect recurrence verified across C=1 and C=16.\n")
         supervisor.step_tool_calls = StepToolCalls(supervisor.supervise_tools, attempt_number=1)
@@ -6444,8 +6554,8 @@ async def verify_directory_workflow_and_live_switching() -> None:
             )
 
         # Verify universal workflow-agnostic `WorkProgressApp` / `AgentTeamGraph`:
-        # 1) 3-role `meta-default` (`Coordinator`, `Supervisor`, `Designer`) + deduplicated node header;
-        # 2) Arbitrary 4-pool custom Meta-Workflow (`Coordinator`, `Diagnoser`, `Synthesizer`, `Benchmarker`)
+        # 1) 3-role `rsi-default` (`Coordinator`, `Supervisor`, `Designer`) + deduplicated node header;
+        # 2) Arbitrary 4-pool custom RSI workflow (`Coordinator`, `Diagnoser`, `Synthesizer`, `Benchmarker`)
         #    laying out 3 horizontal stage columns dynamically left-to-right with zero UI hardcoding!
         outer_wf.checkpoint.supervisor_name = "supervisor"
         outer_wf.checkpoint.designer_name = "designer"
@@ -6455,9 +6565,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
             outer_wf.runtime_directory / "workflow.json",
             json.dumps(
                 {
-                    "session_name": "outer-evolve",
-                    "workflow_name": "meta-default",
-                    "workflow_spec": "meta-default",
+                    "session_name": "outer-rsi",
+                    "workflow_name": "rsi-default",
+                    "workflow_spec": "rsi-default",
                     "state": "running",
                 }
             )
@@ -6474,14 +6584,14 @@ async def verify_directory_workflow_and_live_switching() -> None:
             raw_ev_ckpt,
             items=outer_wf.exploration_pool.list(),
             watchdog_review_count=1,
-            report_names=("supervisor-review-2.md",),
+            report_names=("supervisor-review-3.md",),
         )
         snap_roles = {m.role for m in ev_snap.members}
         if not {"Supervisor", "Designer"} <= snap_roles or (
             snap_roles & {"Explorer", "Experimenter", "Checker"}
         ):
             raise AssertionError(
-                f"Expected dedicated 3-role `meta-default` snapshot (`Supervisor`, `Designer`) without Explorer/Experimenter/Checker: {ev_snap}"
+                f"Expected dedicated 3-role `rsi-default` snapshot (`Supervisor`, `Designer`) without Explorer/Experimenter/Checker: {ev_snap}"
             )
         import io
 
@@ -6562,7 +6672,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 )
 
         # Verify standby role config resolution (`saved_standby_role_configs` + `infer_member_role_name`),
-        # built-in `meta-default` Knowledge Base Digest inclusion in `frontier_brief.md`, `Pause`/`Resume`
+        # built-in `rsi-default` Knowledge Base Digest inclusion in `frontier_brief.md`, `Pause`/`Resume`
         # checkpoint recovery (`designer_conversation_order_id`, non-inflated `rework_rounds` on an
         # interrupted pre-review `in_progress` order, and `active_workflow.json` self-overlay reload),
         # and offline paused termination (`finalize_paused_session_stop`) archiving + reclaiming drafts.
@@ -6579,52 +6689,61 @@ async def verify_directory_workflow_and_live_switching() -> None:
             or infer_member_role_name("synthesizers", "worker-2", {"synthesizer": "Synthesizer"})
             != "Synthesizer"
         ):
-            raise AssertionError(f"Expected standby role resolution for `meta-default` & custom roles: {standby_cfgs}")
+            raise AssertionError(f"Expected standby role resolution for `rsi-default` & custom roles: {standby_cfgs}")
 
         outer_wf.request_report_refresh()
         await outer_wf.ensure_fresh_report()
         evolve_brief_txt = outer_wf.frontier_brief_path.read_text(encoding="utf-8")
         if (
             "sdk: 1" not in evolve_brief_txt
-            or "meta_default/knowledge_base/meta-knowledge/index.md" not in evolve_brief_txt
+            or "rsi_workflows/default/knowledge_base/meta-knowledge/index.md" not in evolve_brief_txt
         ):
             raise AssertionError(
-                f"Expected `DefaultMetaWorkflow.ensure_fresh_report` to include built-in `meta-default` knowledge digest:\n{evolve_brief_txt}"
+                f"Expected `DefaultRsiWorkflow.ensure_fresh_report` to include built-in `rsi-default` knowledge digest:\n{evolve_brief_txt}"
             )
 
         outer_wf.task.clear_stop()
-        designer.active_candidate_id = None
-        cand2_res = await prepare_workflow_candidate(
-            parent_exploration_ids=[cid],
+        draft_item = ExplorationItem(
             name="DraftFollowup",
             description="Unfinished follow-up draft.",
-            record_markdown="# Draft #2\n",
-            designer=designer,
+            parent_exploration_ids=[cid],
+            status="exploring",
+            workgroup_name="designers",
+            explorer_name="designer",
+            explorer_model="gpt-5.4",
+            workflow_source="rsi-default",
         )
-        cid2 = str(cand2_res["exploration_id"])
-        cand2_ws = Path(str(cand2_res["workspace_path"]))
+        cid2 = outer_wf.exploration_pool.add(
+            draft_item,
+            task_revision_number=ev_rev.revision_number,
+            record_entry="# Draft #2\n",
+            workspace_root=outer_wf.workspaces_directory,
+        )
+        assert draft_item.code_workspace_path is not None
+        cand2_ws = Path(draft_item.code_workspace_path)
+        copy_workflow_tree(cand_ws, cand2_ws)
         (cand2_ws / "draft_note.py").write_text(
             '"""Unfinished draft archived on pause-stop."""\n', encoding="utf-8"
         )
 
         # Simulate an interrupted `in_progress` order before `Supervisor` review (`review_summary=None`),
-        # plus an active self-evolution overlay in `runtime/active_workflow.json`, and verify `resume`
+        # plus an active self-refinement overlay in `runtime/active_workflow.json`, and verify `resume`
         # restores both `designer_conversation_order_id` and `"pending"` status (no false rework!).
-        self_overlay_dir = scratch / "self-evolve-overlay"
+        self_overlay_dir = scratch / "self-rsi-overlay"
         self_overlay_dir.mkdir(parents=True, exist_ok=True)
         (self_overlay_dir / "workflow.py").write_text(
             "from pathlib import Path\n"
             "from typing import ClassVar\n"
-            "from forersi import DefaultMetaWorkflow\n\n"
+            "from forersi import DefaultRsiWorkflow\n\n"
             "PACKAGE_DIR = Path(__file__).resolve().parent\n\n"
-            "class SelfOverlayMetaWorkflow(DefaultMetaWorkflow):\n"
-            '    workflow_name = "meta-overlay"\n'
-            '    prompts_dirs: ClassVar[tuple[Path, ...]] = (PACKAGE_DIR / "prompts", *DefaultMetaWorkflow.prompts_dirs)\n',
+            "class SelfOverlayRsiWorkflow(DefaultRsiWorkflow):\n"
+            '    workflow_name = "rsi-overlay"\n'
+            '    prompts_dirs: ClassVar[tuple[Path, ...]] = (PACKAGE_DIR / "prompts", *DefaultRsiWorkflow.prompts_dirs)\n',
             encoding="utf-8",
         )
         (self_overlay_dir / "prompts" / "supervisor").mkdir(parents=True, exist_ok=True)
         (self_overlay_dir / "prompts" / "supervisor" / "system.j2").write_text(
-            '{% extends "meta-default/supervisor/system.j2" %}\n'
+            '{% extends "rsi-default/supervisor/system.j2" %}\n'
             "{% block extra_supervisor_guidance %}SELF_OVERLAY_ACTIVE{% endblock %}\n",
             encoding="utf-8",
         )
@@ -6634,7 +6753,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 {
                     "status": "active",
                     "workflow_dir": str(self_overlay_dir),
-                    "host_workflow_spec": "meta-default",
+                    "host_workflow_spec": "rsi-default",
                 },
                 indent=2,
             )
@@ -6642,7 +6761,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
         )
         interrupted_order_res = await dispatch_design_order(
             title="Interrupted pre-review order",
-            primary_evidence="Paused mid-turn after prepare_workflow_candidate.",
+            primary_evidence="Paused mid-turn while authoring candidate directory.",
             upstream_root_cause="Verify interrupted order recovery on resume.",
             symmetric_paths=["pause alongside resume"],
             acceptance_criteria="Recovers as pending without inflating rework_rounds.",
@@ -6659,8 +6778,8 @@ async def verify_directory_workflow_and_live_switching() -> None:
         outer_wf.checkpoint.designer_conversation_order_id = d2_id
         outer_wf.save_checkpoint()
 
-        resumed_outer = forersi.DefaultMetaWorkflow(
-            WorkflowConfig(workflow_name="meta-default"),
+        resumed_outer = forersi.DefaultRsiWorkflow(
+            WorkflowConfig(workflow_name="rsi-default"),
             outer_wf.session_directory,
             cache_directory=scratch / "cache",
         )
@@ -6683,7 +6802,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 f"designer_conversation_order_id={d2_id}, and self-overlay: {recovered_d2}"
             )
 
-        forersi.DefaultMetaWorkflow.finalize_paused_session_stop(
+        forersi.DefaultRsiWorkflow.finalize_paused_session_stop(
             outer_wf.session_directory, "Stopped from UI"
         )
         cand2_dir = outer_wf.exploration_pool.item_directory(cid2, "DraftFollowup")
@@ -6693,10 +6812,10 @@ async def verify_directory_workflow_and_live_switching() -> None:
             or not (cand2_dir / "archive" / "rev-1" / "draft_note.py").is_file()
             or cand2_ws.exists()
             or "sdk: 1" not in stopped_brief_txt
-            or "meta_default/knowledge_base/meta-knowledge/index.md" not in stopped_brief_txt
+            or "rsi_workflows/default/knowledge_base/meta-knowledge/index.md" not in stopped_brief_txt
         ):
             raise AssertionError(
-                "Expected `finalize_paused_session_stop` to archive, retire, and reclaim unfinished `meta-default` drafts while preserving built-in KB digest."
+                "Expected `finalize_paused_session_stop` to archive, retire, and reclaim unfinished `rsi-default` drafts while preserving built-in KB digest."
             )
 
 
@@ -7755,11 +7874,11 @@ def build_e2e_workflow_class() -> type:
         get_agent_runtime_class,
     )
     from forersi.reporting.task_report import write_task_report
-    from forersi.rsi_workflows.default.agents.coordinator.tools import (
+    from forersi.task_workflows.default.agents.coordinator.tools import (
         resume_workflow,
         stop_workflow,
     )
-    from forersi.rsi_workflows.default.checkpoint import load_checkpoint
+    from forersi.task_workflows.default.checkpoint import load_checkpoint
     from forersi.utils.paths import write_private_text
     from forersi.utils.terminal import terminal_executable
     from forersi.workflow_runtimes import (
@@ -8666,7 +8785,7 @@ def build_e2e_workflow_class() -> type:
                     finally:
                         shutil.rmtree(orphan_assets_dir, ignore_errors=True)
 
-                    from forersi.rsi_workflows.default.reference_adoption import (
+                    from forersi.task_workflows.default.reference_adoption import (
                         import_reference_knowledge,
                     )
 
@@ -9101,7 +9220,7 @@ def build_e2e_workflow_class() -> type:
             }
             if catalog_sources.get("stress-c32") != "#0 (reference)":
                 raise AssertionError(f"Expected `#0 (reference)` fallback in catalog, got: {catalog_sources}")
-            from forersi.rsi_workflows.default.workspaces import (
+            from forersi.task_workflows.default.workspaces import (
                 archive_retired_workspace,
                 reclaim_retired_workspaces,
             )
@@ -9489,13 +9608,13 @@ async def verify_checker_pool_and_subagents() -> None:
 
     from forersi.config import AgentConfig, WorkflowConfig
     from forersi.reporting.frontier_brief import write_frontier_brief
-    from forersi.rsi_workflows.default.agents.checker.agent import CheckerAgent
-    from forersi.rsi_workflows.default.agents.explorer.agent import ExplorerAgent
-    from forersi.rsi_workflows.default.subflows.checker_pool import CheckerPool
-    from forersi.rsi_workflows.default.subflows.exploration_subflow import (
+    from forersi.task_workflows.default.agents.checker.agent import CheckerAgent
+    from forersi.task_workflows.default.agents.explorer.agent import ExplorerAgent
+    from forersi.task_workflows.default.subflows.checker_pool import CheckerPool
+    from forersi.task_workflows.default.subflows.exploration_subflow import (
         ExplorationSubflow,
     )
-    from forersi.rsi_workflows.default.workflow import DefaultWorkflow
+    from forersi.task_workflows.default.workflow import DefaultWorkflow
     from forersi.ui.tui.work_progress.agent_team_graph import (
         AgentTeamGraph,
         build_agent_team_snapshot,
@@ -9919,7 +10038,7 @@ async def verify_checker_pool_and_subagents() -> None:
             #    `exploration_id` in `submit_publication_check` and resolving independent verdicts.
             from mcp.server.mcpserver.exceptions import ToolError
 
-            from forersi.rsi_workflows.default.agents.checker.tools import (
+            from forersi.task_workflows.default.agents.checker.tools import (
                 PublicationCheck,
                 submit_publication_check,
             )
@@ -10475,7 +10594,7 @@ async def verify_checker_pool_and_subagents() -> None:
         # Verify 20-way concurrent locked Git worktree + dirty-overlay provisioning (including
         # intra-repo symlinks), CoW directory cloning, automatic candidate checkout provisioning,
         # and risk-tiered fast-probe gating on the existing `wf` session.
-        from forersi.rsi_workflows.default.subflows.experiment_subflow import (
+        from forersi.task_workflows.default.subflows.experiment_subflow import (
             ExperimentSubflow,
         )
         from forersi.workflow_runtimes.workspace_provisioning import (
@@ -10598,7 +10717,7 @@ async def verify_checker_pool_and_subagents() -> None:
             claude_ex.submitted_evaluation_mode = "screen"
             return True
 
-        from forersi.rsi_workflows.default.subflows.exploration_subflow import (
+        from forersi.task_workflows.default.subflows.exploration_subflow import (
             NewExplorationRound,
         )
         from forersi.workflow_runtimes import ExperimentReport
@@ -10650,7 +10769,7 @@ async def verify_checker_pool_and_subagents() -> None:
         # fails, whereas a Stage-1-evaluated (`prior_stage_evaluations` non-empty) parent is allowed!
         from mcp.server.mcpserver.exceptions import ToolError
 
-        from forersi.rsi_workflows.default.agents.explorer.tools import (
+        from forersi.task_workflows.default.agents.explorer.tools import (
             submit_exploration_item,
         )
         from forersi.workflow_runtimes.base_agent import (
@@ -10859,12 +10978,12 @@ async def verify_checker_pool_and_subagents() -> None:
         # Exercise `ExplorationSubflow.run()` + `ExperimentSubflow.run()` end-to-end across
         # `#0` setup, async decoupled `explorers` + `experimenters` + `checkers` pools,
         # `advance_experiment` in-node stage promotion, batch `review_publications`, and completion.
-        from forersi.rsi_workflows.default.agents.checker.tools import PublicationCheck
-        from forersi.rsi_workflows.default.agents.experimenter import ExperimenterAgent
-        from forersi.rsi_workflows.default.agents.experimenter.tools import (
+        from forersi.task_workflows.default.agents.checker.tools import PublicationCheck
+        from forersi.task_workflows.default.agents.experimenter import ExperimenterAgent
+        from forersi.task_workflows.default.agents.experimenter.tools import (
             submit_experiment_report,
         )
-        from forersi.rsi_workflows.default.agents.explorer.tools import (
+        from forersi.task_workflows.default.agents.explorer.tools import (
             ConclusionDecision,
             report_no_viable_direction,
             submit_exploration_update,
@@ -11177,10 +11296,10 @@ async def verify_checker_pool_and_subagents() -> None:
                 menu_item_ids: Any = (),
                 **kwargs: Any,
             ) -> str | None:
-                from forersi.rsi_workflows.default.agents.experimenter.tools import (
+                from forersi.task_workflows.default.agents.experimenter.tools import (
                     claim_experiment,
                 )
-                from forersi.rsi_workflows.default.subflows.experiment_leases import (
+                from forersi.task_workflows.default.subflows.experiment_leases import (
                     free_units as pool_free_units,
                 )
 
@@ -11211,7 +11330,7 @@ async def verify_checker_pool_and_subagents() -> None:
                     else:
                         status_val = "valid"
                         measured_val = 1300.0
-                        from forersi.rsi_workflows.default.agents.experimenter.tools import (
+                        from forersi.task_workflows.default.agents.experimenter.tools import (
                             track_experiment,
                         )
 
@@ -11311,7 +11430,7 @@ async def verify_checker_pool_and_subagents() -> None:
 
         # Verify async conclusion context (`record_excerpt` + `workspace_diff_excerpt`), author-affinity
         # `pop_ready_conclusion`, trajectory digest `metric_progress`, and Watchdog startup/stagnation wakes.
-        from forersi.rsi_workflows.default.workspaces import (
+        from forersi.task_workflows.default.workspaces import (
             read_bounded_markdown,
             summarize_workspace_diff,
         )
@@ -11352,7 +11471,7 @@ async def verify_checker_pool_and_subagents() -> None:
         # Verify real `drive_item -> conclude_item` self-retirement (`publish=False`,
         # `action="continue_exploration"`), Priority-1 `ready_to_conclude` preemption, backpressure
         # gating, and unprovisioned-child workspace protection preserve continuation checkouts.
-        from forersi.rsi_workflows.default.checkpoint import load_checkpoint
+        from forersi.task_workflows.default.checkpoint import load_checkpoint
 
         cont_parent_ws = sub_wf.workspaces_directory / "retired-cont-parent"
         cont_parent_ws.mkdir(parents=True, exist_ok=True)
@@ -11600,11 +11719,11 @@ async def verify_checker_pool_and_subagents() -> None:
         # (b) External shared-cluster contention (`free >= eff_req` while peer runs) schedules a
         #     60s retry backoff instead of deadlocking at `retry_not_before == 0.0`, and
         # (c) Parallel Watchdog shards rebalancing quotas do not drop sibling shard interventions.
-        from forersi.rsi_workflows.default.agents.watchdog.agent import WatchdogAgent
-        from forersi.rsi_workflows.default.agents.watchdog.tools import (
+        from forersi.task_workflows.default.agents.watchdog.agent import WatchdogAgent
+        from forersi.task_workflows.default.agents.watchdog.tools import (
             submit_watchdog_report,
         )
-        from forersi.rsi_workflows.default.subflows.experiment_tracking import (
+        from forersi.task_workflows.default.subflows.experiment_tracking import (
             RunningExperiment,
         )
 
@@ -11835,7 +11954,7 @@ async def verify_checker_pool_and_subagents() -> None:
         # (e) DAG lineage-based `unpromoted_continuation_streak` (zero cross-branch worker-slot
         #     contamination on `start_new_round`, accurate 3-hop cap across worker slots); and
         # (f) Warm-session `conclude_exploration` context deduplication (`warm_node_session=True`).
-        from forersi.rsi_workflows.default.subflows.experiment_leases import (
+        from forersi.task_workflows.default.subflows.experiment_leases import (
             time_weighted_unit_utilization,
             watchdog_snapshot,
         )

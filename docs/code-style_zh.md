@@ -14,9 +14,9 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 保持目录结构清晰表达职责边界，让维护者无需逐个打开文件即可定位入口与所属模块：
 
 - 包根仅保留顶层入口：在 `src/forersi/` 根下只放置真正的应用入口、进程级配置与延迟导出的公开 SDK（`main.py`、`__main__.py`、`config.py`、`logging.py`、`__init__.py`），不要把具体子系统的实现文件平铺散落在包根。
-- 同领域模块归入子目录：共享同一领域或生命周期的模块统一归拢到职责明确的子包中（如 `cli/`、`sessions/`、`workflow_runtimes/`、`rsi_workflows/`、`agent_runtimes/`、`reporting/`、`ui/tui/`）。
-- 严守层间职责边界：`workflow_runtimes/` 保持与具体业务工作流无关，`agent_runtimes/` 仅做原生 Agent CLI 的薄适配层，`ui/tui/` 视图只读消费会话存储而不修改工作流状态；不要在 `terminal/vendor/` 第三方源码树中写入 ForeRSI 业务逻辑。
-- 单一生命周期负责方：同一把锁、子进程、工作组或磁盘产物的创建、状态发布与清理归属同一负责方；旧路径被替代或失去调用方时，一并删除旧代码、配置字段与辅助函数。
+- 同领域模块归入子目录：共享同一领域或生命周期的模块统一归拢到职责明确的子包中（`cli/`、`sessions/`、`workflow_runtimes/`、`task_workflows/`、`rsi_workflows/`、`agent_runtimes/`、`reporting/`、`ui/tui/`）。第一层任务工作流（`task_workflows/default/`、`task_workflows/inference/`）与第二层 RSI 工作流（`rsi_workflows/default/`）保持平行对称的命名与结构，多角色工作流包内部统一按 `workflow.py`、`agents/<role>/{agent.py,tools.py}`、`subflows/`、`prompts/` 与 `knowledge_base/` 清晰分层，不把角色与工具文件平铺散落在工作流根目录。
+- 严守职责边界与 MCP 工具最简原则：`workflow_runtimes/` 保持与具体业务工作流无关，`agent_runtimes/` 仅做原生 Agent CLI 的薄适配层，`ui/tui/` 视图只读消费会话存储而不修改工作流状态。MCP 工具仅用于必须推进工作流步骤状态、触发跨工作组唤醒或原子写入共享状态库的动作；原生 Agent 已具备完整的 Bash、Python 与文件读写能力，不要把启动子会话、复制编辑目录、写运行时控制文件或跑本地检查封装成多余的 MCP 包装工具。不要在 `terminal/vendor/` 第三方源码树中写入 ForeRSI 业务逻辑。
+- 先做过程设计与跨层统一的结构优雅标准：无论维护 ForeRSI 核心底座、在 `rsi_workflows/` 中设计候选工作流，还是在 `task_workflows/` 中修改目标项目代码，动笔前都先理清端到端的执行过程、状态流转、单一归属方与最小接口。同一把锁、子进程、工作组或磁盘产物的创建、状态发布与清理归属同一负责方；迭代时直接将重叠逻辑收敛重构并删除被替代的旧代码、旧字段与旧规则，绝不靠叠开关、套薄包装或追加提示词补丁凑结果。
 
 ## 核心逻辑前置
 

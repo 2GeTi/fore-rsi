@@ -26,13 +26,12 @@ if TYPE_CHECKING:
         ReasoningEffort,
         WorkflowConfig,
     )
-    from forersi.rsi_workflows import load_workflow_class_from_directory
-    from forersi.rsi_workflows.default.workflow import DefaultWorkflow
-    from forersi.rsi_workflows.inference.workflow import InferenceWorkflow
-    from forersi.rsi_workflows.meta_default.preflight import (
+    from forersi.rsi_workflows.default.preflight import (
         preflight_workflow_directory,
     )
-    from forersi.rsi_workflows.meta_default.workflow import DefaultMetaWorkflow
+    from forersi.rsi_workflows.default.workflow import DefaultRsiWorkflow
+    from forersi.task_workflows.default.workflow import DefaultWorkflow
+    from forersi.task_workflows.inference.workflow import InferenceWorkflow
     from forersi.workflow_runtimes.agent_scheduler import (
         AgentAllocation,
         AgentScheduler,
@@ -55,6 +54,7 @@ if TYPE_CHECKING:
         validate_knowledge_markdown,
         validate_knowledge_tree,
     )
+    from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
     from forersi.workflow_runtimes.run_state import WorkflowState
     from forersi.workflow_runtimes.trajectory_digest import (
         build_trajectory_digest,
@@ -71,11 +71,11 @@ LAZY_EXPORTS = {
     "AgentTool": "forersi.agent_runtimes.tool_mcp:AgentTool",
     "BaseAgent": "forersi.workflow_runtimes.base_agent:BaseAgent",
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
-    "DefaultMetaWorkflow": "forersi.rsi_workflows.meta_default.workflow:DefaultMetaWorkflow",
-    "DefaultWorkflow": "forersi.rsi_workflows.default.workflow:DefaultWorkflow",
+    "DefaultRsiWorkflow": "forersi.rsi_workflows.default.workflow:DefaultRsiWorkflow",
+    "DefaultWorkflow": "forersi.task_workflows.default.workflow:DefaultWorkflow",
     "ExpectedToolCalls": "forersi.workflow_runtimes.base_agent:ExpectedToolCalls",
     "InboxMessage": "forersi.workflow_runtimes.base_agent:InboxMessage",
-    "InferenceWorkflow": "forersi.rsi_workflows.inference.workflow:InferenceWorkflow",
+    "InferenceWorkflow": "forersi.task_workflows.inference.workflow:InferenceWorkflow",
     "KnowledgeBase": "forersi.workflow_runtimes.knowledge_base:KnowledgeBase",
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge_base:KnowledgeEntry",
     "KnowledgeKind": "forersi.workflow_runtimes.knowledge_base:KnowledgeKind",
@@ -95,8 +95,8 @@ LAZY_EXPORTS = {
     "collect_session_usage": "forersi.agent_runtimes.usage:collect_session_usage",
     "inspect_session_trajectories": "forersi.workflow_runtimes.trajectory_digest:inspect_session_trajectories",
     "knowledge_template_path": "forersi.workflow_runtimes.knowledge_base:knowledge_template_path",
-    "load_workflow_class_from_directory": "forersi.rsi_workflows:load_workflow_class_from_directory",
-    "preflight_workflow_directory": "forersi.rsi_workflows.meta_default.preflight:preflight_workflow_directory",
+    "load_workflow_class_from_directory": "forersi.workflow_runtimes.loader:load_workflow_class_from_directory",
+    "preflight_workflow_directory": "forersi.rsi_workflows.default.preflight:preflight_workflow_directory",
     "record_knowledge_entry": "forersi.workflow_runtimes.knowledge_base:record_knowledge_entry",
     "register_agent_tool": "forersi.agent_runtimes.tool_mcp:register_agent_tool",
     "remove_knowledge_entry": "forersi.workflow_runtimes.knowledge_base:remove_knowledge_entry",
@@ -113,7 +113,7 @@ __all__ = [
     "AgentTool",
     "BaseAgent",
     "BaseWorkflow",
-    "DefaultMetaWorkflow",
+    "DefaultRsiWorkflow",
     "DefaultWorkflow",
     "ExpectedToolCalls",
     "InboxMessage",

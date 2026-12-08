@@ -1,0 +1,15 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Review the Explorer's staged `--reference` adoption plan against the active task:
+
+{{ plan_summary }}
+
+Verify both comparability and selection discipline before approving:
+1. Task and measurement parity (when `nodes` is non-empty): compare the current task declaration against the source reference session's task file, `#0` record, and proposed nodes' executed commands/reports. Approve importing measured pool nodes (`mature` or `valid`-verified frontier winners reconstructed from `workspace.patch`) only when the target model/system, fixed precision/quality invariants, deployment hardware ceiling, dataset/workload conditions, and evaluation protocol match so the imported `valid` numbers remain directly comparable in this session's pool. If a fixed constraint or benchmark definition changed such that prior measurements are not comparable, reject (`approved=false`) and instruct the Explorer to establish a fresh `#0` baseline (optionally keeping `knowledge_sessions` only).
+2. Frontier curation: confirm the plan either seeds `#0` directly from the strongest verified node of the reference session (so new explorations start immediately from the strongest foundation rather than re-testing or branching from an older `#0`) or pairs `#0` with a concise, high-value starting frontier of orthogonal unmerged winners without dumping superseded intermediate nodes.
+3. Knowledge applicability (when `knowledge_sessions` is non-empty): confirm the selected reference session's `knowledge_base/` applies to the same domain/stack without contradicting current task constraints.
+
+Submit your decision with `{{ tool }}(approved=..., reason=...)`.

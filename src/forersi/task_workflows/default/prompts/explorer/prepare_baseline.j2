@@ -1,0 +1,20 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+{% if feedback | default(none) %}
+Previous review feedback to address:
+{{ feedback }}
+
+{% endif %}{% if can_adopt_references | default(false) %}
+Attached `--reference` session(s) are available:
+- Option A — Adopt compatible reference nodes (`{{ adoption_tool }}`): when a reference session evaluated the same system, invariants, hardware limit, and benchmark protocol as `{{ task_file }}` (or when importing `knowledge_sessions` with `nodes=[]`), prefer seeding `#0` directly from the strongest `mature` or `valid`-verified node (`nodes=[{"session": "<ref>", "exploration_id": "<strongest_id>"}]`, which reconstructs archived `workspace.patch` checkouts automatically and skips `#0` GPU re-testing so all branches build directly on the strongest foundation), or include `"0"` alongside orthogonal frontier leaders when multiple unmerged branches are needed, via `{{ adoption_tool }}(nodes=[...], knowledge_sessions=[...], rationale=...)`.
+- Option B — Prepare a fresh baseline `#0` (`{{ tool }}`): when constraints, hardware, or evaluation protocols changed or no compatible measured reference node exists, follow the baseline steps below.
+
+{% endif %}Prepare the starting checkout and baseline evaluation specification for `{{ task_file }}` (consulting `{{ target_profile_path }}` when present). Reuse an existing task checkout if it matches the target revision; otherwise clone/fetch once under `{{ shared_cache.repos_dir.resolve() }}/<repo>` and create a detached `git worktree` at `{{ workspaces_directory }}/0-<name>` (or populate directly for non-git sources). Keep `#0` completely unedited and do not run heavy benchmarks yourself—once registered, `#0` queues directly to the `experimenters` pool so hardware starts measuring `#0` immediately in parallel while `{{ target_profile_path }}` is distilled.
+{% block baseline_domain_guidance %}{% endblock %}
+Submit `#0` (no JSON-escaped Markdown):
+1. Write baseline `record` Markdown to `{{ record_draft_path }}` (source origin, revision, key architecture/research notes, baseline settings, and expected artifacts).
+2. If a baseline benchmark applies, write `{{ spec_draft_path }}` (baseline flags, workloads/conditions, quality invariants, and breakdown metrics—no hardcoded device IDs, ports, containers, or guessed durations); otherwise leave it unwritten.
+3. Call `{{ tool }}(name=..., description=..., parent_exploration_ids=[], code_workspace_path=..., required_units=..., target_metrics=...)` (`name` `<= 14` Chinese / `<= 28` English chars; `description` 2–3 plain-language sentences; `target_metrics` listing `{"condition", "metric", "unit", "direction", "expected_value"?: ...}` with optional `expected_value` recording any task-stated or physical/Roofline target ceiling per metric).

@@ -5,22 +5,14 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Meta-Knowledge Index
 
-## Literature, Upstream Code, and Evidence Search
+## Early Primary Inspection and Stop-Loss
 
-- [Search Upstream Code, Issues, and Primary Literature Before Reinventing](research/upstream-code-issue-and-literature-search.md): Inspect local commit history, upstream issues, merged and unmerged PR diffs, and primary research literature before designing complex changes from scratch, reconciling external claims against actual target-version code.
+- [Inspect First-Wave Primary Artifacts Against Ideal Working Standards](supervision/early-primary-inspection-and-ideal-benchmark.md): Anchor workflow supervision on how a top human researcher or engineer works end to end, inspect raw first-wave transcripts and complete source modules before nodes finish, and cut broken inner runs early.
 
-## Bottleneck and Hypothesis Attribution
+## Upstream Workflow Refactoring
 
-- [Attribute Bottlenecks and Estimate Ceilings Before Modifying Systems or Models](attribution/bottleneck-and-ceiling-attribution.md): Decompose end-to-end cost, error, or loss before proposing changes so effort targets dominant factors rather than low-ceiling micro-tweaks.
+- [Refactor Upstream Mechanisms Instead of Stacking Downstream Prompt Prohibitions](architecture/upstream-mechanism-refactoring-over-prompt-walls.md): Trace Layer-1 execution failures to upstream role topology, fast pre-check primitives, and concise first-principles guidance, deleting superseded rules rather than appending ad-hoc prompt bans or rigid scoring formulas.
 
-## Experimental Design and Fidelity
+## Smooth Live Switching and Zero-Recurrence Closure
 
-- [Screen Hypotheses with Fast Slices While Guarding Against Proxy Drift](evaluation/staged-screening-and-proxy-fidelity.md): Test unverified ideas on representative small slices or controlled setups before full evaluations, and verify that proxy gains hold on the true objective.
-
-## Frontier Convergence and Synthesis
-
-- [Advance Leading Frontier Nodes and Synthesize Orthogonal Gains](convergence/frontier-advancement-and-orthogonal-synthesis.md): Build on the strongest compatible mature parent and merge orthogonal improvements promptly so validated gains compound instead of fragmenting across leaves.
-
-## Knowledge Distillation
-
-- [Distill Verified Findings and Falsified Hypotheses into Reusable Knowledge](learning/distilling-verified-mechanisms-and-process-lessons.md): Turn confirmed mechanisms, diagnosed negative results, and recurring team bottlenecks into self-contained entries while keeping raw guesses in item records.
+- [Choose the Right Switch Tier and Verify Zero Recurrence Across Symmetric Paths](lifecycle/three-tier-switching-and-symmetric-zero-recurrence.md): Match candidate changes to live hot-switch, same-session resume reload, or clean new-session cutover, and verify zero defect recurrence across active and sibling paths before promoting a workflow to mature.

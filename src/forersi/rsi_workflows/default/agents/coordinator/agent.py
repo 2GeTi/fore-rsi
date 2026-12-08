@@ -1,12 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""User-facing Coordinator role for the built-in `default` RSI workflow.
+"""Entry `CoordinatorAgent` parsing RSI workflow task declarations and relaying operator steering."""
 
-`CoordinatorAgent` runs as the workflow's entry agent in the global workgroup, translating
-startup `--task` files and interactive user instructions into versioned `TaskSubmission`
-declarations and relaying operator commands or external experiment results.
-"""
+from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
@@ -20,31 +17,28 @@ from forersi.workflow_runtimes.base_agent import (
 )
 from forersi.workflow_runtimes.workgroup import Workgroup
 
-from .tools import (
-    confirm_experiment_cleanup,
-    relay_experiment_result,
-    request_exploration_direction,
-    resume_workflow,
-    stop_workflow,
-    submit_task,
-)
+from .tools import resume_workflow, steer_supervisor, stop_workflow, submit_task
 
 if TYPE_CHECKING:
-    from ...workflow import DefaultWorkflow
+    from ...workflow import DefaultRsiWorkflow
+
+__all__ = ["CoordinatorAgent"]
 
 
 class CoordinatorAgent(BaseAgent):
-    """Primary user-facing agent that publishes task revisions and relays operator actions.
+    """User-facing entry agent publishing Layer-2 RSI task declarations and relaying steering.
 
     Interaction flows:
-        [with `--task FILE`]  --> `receive_task()` prompts `parse_task.j2` --> `submit_task` --> revision 1
-        [interactive session] --> user chats in Coordinator pane          --> `submit_task` --> revision 1..N
-        [user steering]       --> `request_exploration_direction` / `resume_workflow` / `stop_workflow`
-        [external operator]   --> `relay_experiment_result` / `confirm_experiment_cleanup`
+        [with `--task FILE`]  --> `receive_task()` prompts `parse_task.j2` --> `submit_task`
+        [interactive session] --> user chats in Coordinator pane          --> `submit_task`
+        [live steering]       --> `steer_supervisor` / `resume_workflow` / `stop_workflow`
     """
 
     role_name = "Coordinator"
-    parse_task_tools = ExpectedToolCalls(step="parse_task", tools=frozenset({submit_task.__name__}))
+    parse_task_tools = ExpectedToolCalls(
+        step="parse_task",
+        tools=frozenset({submit_task.__name__}),
+    )
 
     def __init__(
         self,
@@ -52,23 +46,17 @@ class CoordinatorAgent(BaseAgent):
         workgroup: Workgroup,
         agent_config: AgentConfig,
         *,
-        workflow: "DefaultWorkflow",
+        workflow: DefaultRsiWorkflow,
     ) -> None:
-        """Bind Coordinator MCP tools to `workflow` and render its system prompt."""
+        """Bind Layer-2 Coordinator MCP tools and render its system prompt."""
         self.workflow = workflow
         self.task = workflow.task
         tools = [
             *(
                 register_agent_tool(tool, workflow=workflow)
-                for tool in (
-                    submit_task,
-                    resume_workflow,
-                    stop_workflow,
-                    request_exploration_direction,
-                    relay_experiment_result,
-                    confirm_experiment_cleanup,
-                )
+                for tool in (submit_task, steer_supervisor, resume_workflow, stop_workflow)
             ),
+            *workflow.extra_role_tools(self),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.system_prompt = merge_prompts(
@@ -82,14 +70,7 @@ class CoordinatorAgent(BaseAgent):
         )
 
     async def receive_task(self) -> None:
-        """Parse `--task` once when configured; subsequent Coordinator turns are strictly user-driven.
-
-        Launched as a background task by `DefaultWorkflow.run_workflow`.
-
-        Startup intake flow:
-            `--task` omitted or revision 1 already accepted --> return immediately
-            `--task` supplied --> [await standby activation] --> `parse_task.j2` --> `submit_task`
-        """
+        """Parse `--task` once when supplied; subsequent Coordinator turns are operator-driven."""
         task_file = self.workflow_config.task
         if task_file is None or self.task.current_task is not None:
             return
@@ -113,7 +94,7 @@ class CoordinatorAgent(BaseAgent):
                 max_attempts=2,
                 retry_prompt=(
                     f"Using the task declaration you already read at `{task_file}`, call "
-                    "`submit_task` now to register the task without repeating prior reads."
+                    "`submit_task` now without re-reading unchanged files."
                 ),
             )
         except BaseException as error:

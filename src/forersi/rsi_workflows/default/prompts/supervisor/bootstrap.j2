@@ -1,0 +1,12 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Bootstrap RSI workflow supervision for task revision {{ revision }} (`{{ task_file }}`).
+
+1. Inspect `{{ task_file }}`, attached `--reference` trajectories (`report.md`, `explorations/`, `watchdog/`, and transcripts), relevant `knowledge_base/` entries, and any active inner session under `{{ output_directory }}` directly via file reads and shell commands.
+2. Choose the matching entry path:
+   - Path A — Existing starting workflow (`'inference'`, `'default'`, `'rsi-default'`, or an existing workflow directory path): call `register_baseline_workflow` to snapshot `#0` (`mature`) under `{{ workspaces_directory }}` and write `{{ profile_path }}` (`profile_markdown`) covering directory/role boundaries, concrete human-expert per-role standards, and metric comparisons against `#0`, the current best result, and expected targets/ceilings. Start or steer the authorized inner session directly in Bash (`forersi run --detach ...` or `runtime/.supervisor-steer`), and if primary evidence already exposes an upstream workflow gap, call `dispatch_design_order(parent_exploration_ids=['0'], ...)` with exact `primary_evidence`, `upstream_root_cause`, non-empty `symmetric_paths`, and `acceptance_criteria` so `Designer` builds `#1` in parallel.
+   - Path B — No initial workflow exists yet (cold start from scratch): do NOT call `register_baseline_workflow` with a dummy directory; instead call `dispatch_design_order(parent_exploration_ids=[], ...)` specifying the target task domain, expected role/mechanism architecture, non-empty `symmetric_paths`, and `acceptance_criteria` so `Designer` authors `#0` (`v1`) + `{{ profile_path }}` first.
+3. Write your concise initial supervision audit to `{{ review_path }}` and call `{{ tool }}(report_path=..., action='observe', active_inner_session=...)`.{% block extra_bootstrap_instructions %}{% endblock %}

@@ -275,8 +275,8 @@ class WorkflowRunner:
     @staticmethod
     def validate_saved_session_directory(session_directory: Path) -> None:
         """Validate `runtime/workflow.json`, harness name, stores, and resumable workflow checkpoint."""
-        from forersi.rsi_workflows import load_workflow_class
         from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+        from forersi.workflow_runtimes.loader import load_workflow_class
 
         record = WorkflowRunner.validate_reference_session_directory(session_directory)
         spec = str(record.get("workflow_spec") or record.get("workflow_name") or "")

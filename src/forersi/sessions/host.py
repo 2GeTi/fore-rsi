@@ -59,7 +59,7 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
         [any startup error] --> stop newly started terminal & unbind storage (rollback_failed_launch)
     """
     from forersi.agent_runtimes import get_agent_runtime_class
-    from forersi.rsi_workflows import (
+    from forersi.workflow_runtimes.loader import (
         validate_workflow_spec,
         workflow_requires_agent_runtime,
     )
@@ -149,7 +149,7 @@ async def resume_existing_workflow(
                                                        --> return True
     """
     from forersi.agent_runtimes import get_agent_runtime_class
-    from forersi.rsi_workflows import (
+    from forersi.workflow_runtimes.loader import (
         validate_saved_workflow_session,
         validate_workflow_spec,
         workflow_requires_agent_runtime,
@@ -446,7 +446,7 @@ async def run_interactive_host(
     arguments: Sequence[str],
 ) -> None:
     """Run or resume the selected workflow inside `workspace_id` from the detached host subprocess."""
-    from forersi.rsi_workflows import create_workflow_runner
+    from forersi.workflow_runtimes.loader import create_workflow_runner
 
     serialized_config = os.environ.pop(HOST_CONFIG_ENV_VAR, None)
     if not serialized_config:

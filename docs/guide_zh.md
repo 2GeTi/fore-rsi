@@ -141,32 +141,32 @@ Coordinator 会将该方向加入待探索队列，交给 `explorers` 探索池�
 forersi --session sglang-round2 \
   --workflow inference \
   --reference sglang-round1 sglang-exp-alt \
-  --task tasks/inference-optimization/sglang-throughput_zh.md
+  --task tasks/task-workflows/inference-optimization/sglang-throughput_zh.md
 ```
 
-ForeRSI 会把每个被引用会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/` 目录以只读方式暴露给新团队，同时完全不改动原会话。开局阶段，`explorers` 池的首名 `Explorer` 与 `checkers` 池的 `Checker` 会核对历史会话与当前任务的约束及评测协议是否一致：若完全兼容，可直接精选其中的 `#0` 基线与核心 `mature` 前沿节点（克隆独立代码工作树、自动映射父节点继承关系、同步复用 `shared/` 下的目标画像与实验手册从而免去冷调研，并按需导入 `knowledge_base/` 条目）迁入新探索池作为起点，免去重跑基线与成熟分支的开销；若约束或评测口径已变，则新建 `#0` 基线，同时保留原会话全部资料供团队只读查阅、移植代码与复用经验。
+ForeRSI 会把每个被引用会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/` 目录以只读方式暴露给新团队，同时完全不改动原会话。开局阶段，`explorers` 池的首名 `Explorer` 与 `checkers` 池的 `Checker` 会核对历史会话与当前任务的约束及评测协议是否一致：若完全兼容，可直接将前序会话中最强的已验证节点立为新会话的已结项 `mature` `#0`（即便原目录已回收也可从归档 `workspace.patch` 自动还原提交，免去重跑基线），并一并迁入互补 `mature` 前沿节点、直接复用 `shared/` 下的目标画像与实验手册及按需导入 `knowledge_base/` 条目；若约束或评测口径已变，则新建 `#0` 基线，同时保留原会话全部资料供团队只读查阅、移植代码与复用经验。
 
-### 演进并直接复用工作流目录
+### 监督、改进并直接复用工作流目录
 
-通过内置的 `--workflow meta-default` 工作流迭代层通用元工作流（采用 `Coordinator`、`Designer`、`Supervisor` 专属三角色体系，不设任务层的 `Explorer`、`Experimenter` 与独立 `Checker` 池），既可以在尚无起始工作流时从零设计首版 `v1` 工作流，也可以伴随在跑或 `--reference` 第一层会话持续演进已有 `#0` 工作流：`Designer` 在隔离候选目录（`workspaces/<id>-<name>/`）中完成构建重构、`<5s` 确定性预检与历史回放，并在每次修改时自动将旧版代码归档至 `explorations/<id>-<name>/archive/rev-<k>/`；`Supervisor` 兼任候选审校（`review_workflow_candidate`）并全权管控内层会话生命周期（`start`、`steer`、`hot_switch`、`resume`、`relaunch_with_reference`、`stop`）：
+通过内置的 `--workflow rsi-default` 第二层 RSI 工作流（采用 `Coordinator`、`Designer`、`Supervisor` 三角色分工，不设任务层的 `Explorer`、`Experimenter` 与独立 `Checker` 池），既可以在尚无起始工作流时从零设计首版 `v1` 工作流，也可以伴随在跑或 `--reference` 第一层会话持续改进已有 `#0` 工作流：`Designer` 先设计角色协作流程与模块边界，在独立候选目录（`workspaces/<id>-<name>/`）中编写重构、执行 `<5s` `forersi.preflight_workflow_directory` 检查与历史节点回放，并在每次提交时自动将旧版代码归档至 `explorations/<id>-<name>/archive/rev-<k>/`；`Supervisor` 负责候选审查（`review_workflow_candidate`），并通过原生 Bash 与运行时控制文件直接管理内层会话：
 
 ```bash
-# 启动第二层工作流监督与迭代会话
-forersi --session evolve-inference \
-  --workflow meta-default \
+# 启动第二层 RSI 工作流监督与改进会话
+forersi --session rsi-inference \
+  --workflow rsi-default \
   --reference sglang-round1 \
-  --task tasks/workflow-evolution/evolve-inference_zh.md
+  --task tasks/rsi-workflows/rsi-inference_zh.md
 
 # 将产出的任意 mature 候选工作流目录直接用于新任务
 forersi --session sglang-next \
-  --workflow outputs/evolve-inference/workspaces/3-streamlined-inference \
+  --workflow outputs/rsi-inference/workspaces/3-streamlined-inference \
   --harness pi \
   --model gpt-5.4 \
-  --task tasks/inference-optimization/sglang-throughput_zh.md
+  --task tasks/task-workflows/inference-optimization/sglang-throughput_zh.md
 ```
 
-- 目录即工作流、开箱即用：任意包含 `workflow.py`（及可选同级 `.py` 模块、`prompts/` 覆盖模板与 `knowledge_base/` 条目）的目录均可通过 `--workflow <dir>` 直接加载，无需额外包装清单，也可直接作为下一轮工作流演进的 `#0` 代码空间。
-- 全生命周期切换与自动归档：通过预检与 `Supervisor` 审校的候选工作流可通过 `hot_switch`（写入 `runtime/.workflow-switch`，自动将旧版内层工作流归档至 `runtime/workflow_archive/`，在途节点绑定启动版本收口，未捕获异常毫秒级自动回退）零中断生效，通过 `resume`（`forersi resume --detach --workflow <dir>`）在保留已有探索谱系与温热缓存的前提下重载完整工作流类，或通过 `relaunch_with_reference`（`forersi run --detach --session <new> --reference <old> --workflow <dir>`）继承历史经验开启干净新会话。
+- 目录即工作流、开箱即用：任意包含 `workflow.py`（及可选 `agents/`、`subflows/`、同级 `.py` 模块、`prompts/` 覆盖模板与 `knowledge_base/` 条目）的目录均可通过 `--workflow <dir>` 直接加载，无需额外包装清单，也可直接作为下一轮 RSI 工作流的 `#0` 代码空间。
+- 全生命周期切换与自动归档：通过预检与 `Supervisor` 审查的候选工作流可写入 `runtime/.workflow-switch` 在线热切换（自动将旧版内层工作流归档至 `runtime/workflow_archive/`，在途节点按启动版本收尾，未捕获异常毫秒级自动回退），通过 `forersi resume --detach --workflow <dir>` 在保留已有探索谱系与热缓存的前提下重载完整工作流类，或通过 `forersi run --detach --session <new> --reference <old> --workflow <dir>` 直接基于前序最强节点重开干净会话。
 
 ### 由外部操作员手动执行实验
 

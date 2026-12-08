@@ -141,32 +141,32 @@ When an earlier session has gone through many iterations and you want a clean ne
 forersi --session sglang-round2 \
   --workflow inference \
   --reference sglang-round1 sglang-exp-alt \
-  --task tasks/inference-optimization/sglang-throughput.md
+  --task tasks/task-workflows/inference-optimization/sglang-throughput.md
 ```
 
-ForeRSI exposes each referenced session's `report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, and `shared/` directories read-only to the new team while keeping the original sessions untouched. During baseline initialization, the lead `Explorer` in `explorers` and a `Checker` from `checkers` evaluate whether a referenced session's `mature` `#0` baseline and frontier branches were measured under task constraints and evaluation protocols compatible with the new run: when compatible, they selectively adopt `#0` plus curated `mature` frontier nodes (cloning independent checkouts, projecting parent links onto selected ancestors, copying reusable `shared/` profile and runbook docs so cold study is skipped, and importing applicable `knowledge_base/` entries) directly into the new pool without re-running baseline benchmarks; when constraints changed, they establish a fresh `#0` baseline while keeping all referenced files readable for cherry-picking code, harnesses, and findings.
+ForeRSI exposes each referenced session's `report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, and `shared/` directories read-only to the new team while keeping the original sessions untouched. During baseline initialization, the lead `Explorer` in `explorers` and a `Checker` from `checkers` evaluate whether a referenced session's nodes were measured under task constraints and evaluation protocols compatible with the new run: when compatible, they can seed `#0` directly from the strongest verified node (automatically reconstructing reclaimed checkouts from `workspace.patch` when needed) and selectively adopt complementary `mature` frontier nodes, reusable `shared/` profile and runbook docs, and applicable `knowledge_base/` entries directly into the new pool without re-running baseline benchmarks; when constraints changed, they establish a fresh `#0` baseline while keeping all referenced files readable for cherry-picking code, harnesses, and findings.
 
-### Evolve and reuse workflow directories
+### Supervise, refine, and reuse workflow directories
 
-Use the built-in `--workflow meta-default` meta-workflow (`Coordinator`, `Designer`, `Supervisor`—replacing Task-Layer `Explorer`, `Experimenter`, and separate `Checker` pools) either to design an initial `v1` workflow from scratch or to supervise and evolve an existing `#0` workflow alongside live or `--reference` Layer-1 sessions. `Designer` authors and preflights candidate directories (`workspaces/<id>-<name>/`, automatically archiving prior revisions under `explorations/<id>-<name>/archive/rev-<k>/`), while `Supervisor` reviews candidates (`review_workflow_candidate`) and operates the inner session across `start`, `steer`, `hot_switch`, `resume`, `relaunch_with_reference`, and `stop`:
+Use the built-in `--workflow rsi-default` RSI workflow (`Coordinator`, `Designer`, `Supervisor`—replacing Task-Layer `Explorer`, `Experimenter`, and separate `Checker` pools) either to design an initial `v1` workflow from scratch or to supervise and refine an existing `#0` workflow alongside live or `--reference` Layer-1 sessions. `Designer` designs the collaboration process and refactors candidate directories (`workspaces/<id>-<name>/`, verifying them via `forersi.preflight_workflow_directory` and automatically archiving prior revisions under `explorations/<id>-<name>/archive/rev-<k>/`), while `Supervisor` reviews candidates (`review_workflow_candidate`) and operates the inner session directly via native Bash commands and runtime control files:
 
 ```bash
-# Run Layer-2 workflow supervision and evolution
-forersi --session evolve-inference \
-  --workflow meta-default \
+# Run Layer-2 RSI workflow supervision and refinement
+forersi --session rsi-inference \
+  --workflow rsi-default \
   --reference sglang-round1 \
-  --task tasks/workflow-evolution/evolve-inference.md
+  --task tasks/rsi-workflows/rsi-inference.md
 
 # Run any resulting mature candidate workflow directory directly on new tasks
 forersi --session sglang-next \
-  --workflow outputs/evolve-inference/workspaces/3-streamlined-inference \
+  --workflow outputs/rsi-inference/workspaces/3-streamlined-inference \
   --harness pi \
   --model gpt-5.4 \
-  --task tasks/inference-optimization/sglang-throughput.md
+  --task tasks/task-workflows/inference-optimization/sglang-throughput.md
 ```
 
-- Directory-first reuse: Any directory containing `workflow.py` (plus optional sibling `.py` modules, `prompts/` template overrides, and `knowledge_base/` entries) loads out of the box via `--workflow <dir>` without wrapper manifests, and can serve as `#0` for subsequent evolution rounds.
-- Smooth inner lifecycle switching and archival: Reviewed candidates can activate on a live inner session via `hot_switch` (`runtime/.workflow-switch`, archiving the prior inner workflow under `runtime/workflow_archive/`, keeping in-flight nodes on their starting snapshot, and rolling back in `<1ms` on faults), reload the full workflow class while preserving lineage via `resume` (`forersi resume --detach --workflow <dir>`), or start a clean detached inner run inheriting history via `relaunch_with_reference` (`forersi run --detach --session <new> --reference <old> --workflow <dir>`).
+- Directory-first reuse: Any directory containing `workflow.py` (plus optional `agents/`, `subflows/`, sibling `.py` modules, `prompts/` template overrides, and `knowledge_base/` entries) loads out of the box via `--workflow <dir>` without wrapper manifests, and can serve as `#0` for subsequent RSI workflow rounds.
+- Smooth inner lifecycle switching and archival: Reviewed candidates can activate on a live inner session via `runtime/.workflow-switch` (archiving the prior inner workflow under `runtime/workflow_archive/`, keeping in-flight nodes on their starting snapshot, and rolling back in `<1ms` on faults), reload the full workflow class while preserving lineage via `forersi resume --detach --workflow <dir>`, or start a clean detached inner run seeded directly from the strongest prior node via `forersi run --detach --session <new> --reference <old> --workflow <dir>`.
 
 ### Run experiments yourself (external operator mode)
 

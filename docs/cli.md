@@ -33,16 +33,16 @@ forersi run --session sglang-throughput \
   --workflow inference \
   --harness pi \
   --model gpt-5.4 \
-  --task tasks/inference-optimization/sglang-throughput.md
+  --task tasks/task-workflows/inference-optimization/sglang-throughput.md
 
 # Start a fresh session with one or more prior sessions visible as read-only references
 forersi --session sglang-round2 \
   --workflow inference \
   --reference sglang-throughput sglang-baseline-exp \
-  --task tasks/inference-optimization/sglang-throughput.md
+  --task tasks/task-workflows/inference-optimization/sglang-throughput.md
 ```
 
-- Requires an interactive terminal (`stdin` and `stdout` connected to a TTY) unless `--detach` is passed. With `--detach`, ForeRSI starts the session's terminal server and workflow host in the background (requiring pre-configured non-interactive backend credentials), prints the started session path to `stdout`, and returns immediately without attaching a foreground UI—also safe to run from automation scripts or an outer `--workflow meta-default` session.
+- Requires an interactive terminal (`stdin` and `stdout` connected to a TTY) unless `--detach` is passed. With `--detach`, ForeRSI starts the session's terminal server and workflow host in the background (requiring pre-configured non-interactive backend credentials), prints the started session path to `stdout`, and returns immediately without attaching a foreground UI—also safe to run from automation scripts or an outer `--workflow rsi-default` session.
 - Omitting the positional command starts a new workflow when the session name (`default` if `--session` is omitted) has no saved `runtime/workflow.json`, or opens the existing session when `runtime/workflow.json` already exists and no conflicting `--workflow`, `--task`, `--harness`, or `--reference` flag was supplied. If the existing session is stopped and backend credentials are available, ForeRSI mounts the Coordinator and saved teammates as zero-PTY dormant panes in standby (activating native CLIs on demand when focused) so you can inspect progress without background CLI overhead and resume execution anytime by clicking `▶ Resume` in the left sidebar or messaging the Coordinator.
 - Passing `run` (or supplying a different `--workflow`, `--task`, `--harness`, or `--reference` when the session already exists) fails with exit code `2` (or `1` if only a terminal snapshot exists) when the session name is already in use.
 - Before creating a new session, ForeRSI installs the selected backend CLI if absent and runs its credential check (`ensure_authenticated`), prompting interactively in the terminal when login or workspace trust is required.
@@ -58,7 +58,7 @@ forersi resume --session sglang-throughput
 
 # Optionally override workflow, entry model/effort, or retry budgets when resuming
 forersi resume --session sglang-throughput --model gpt-5.4 --effort high
-forersi resume --session sglang-throughput --workflow outputs/sglang-throughput/meta_workflow
+forersi resume --session sglang-throughput --workflow outputs/rsi-inference/workspaces/1-streamlined-inference
 ```
 
 - Requires an interactive terminal unless `--detach` is passed, and requires an existing saved session (`default` when `--session` is omitted); exits with code `2` if the session does not exist or if `--task`, `--harness`, or `--reference` is supplied.
@@ -143,9 +143,9 @@ forersi delete --session sglang-throughput
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | Built-in workflow (`default`, `inference`, or `meta-default`), installed `forersi.workflows` plugin, workflow directory containing `workflow.py` (with optional sibling `.py` modules, `prompts/`, and `knowledge_base/`), `<path/to/file.py>[:ClassName]` module, or Python `module:ClassName` target |
+| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | Built-in workflow (`default`, `inference`, or `rsi-default`), installed `forersi.workflows` plugin, workflow directory containing `workflow.py` (with optional `agents/`, `subflows/`, sibling `.py` modules, `prompts/`, and `knowledge_base/`), `<path/to/file.py>[:ClassName]` module, or Python `module:ClassName` target |
 | `--task PATH` | None | Markdown task file resolved relative to the current working directory and sent automatically to the entry agent at startup |
-| `--reference SESSION [SESSION ...]` | None | One or more existing prior session names exposed read-only (`report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, `shared/`) so the new team can selectively adopt compatible `mature` frontier nodes and `knowledge_base/` entries as its starting point or inspect code and findings without mutating earlier sessions. Accepts space-separated names (`--reference s1 s2`) or repeated `--reference` flags |
+| `--reference SESSION [SESSION ...]` | None | One or more existing prior session names exposed read-only (`report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, `shared/`) so the new team can seed `#0` directly from the strongest compatible node (reconstructing reclaimed checkouts from `workspace.patch` when needed without re-running `#0` benchmarks), adopt complementary `mature` frontier nodes and `knowledge_base/` entries, or inspect code and findings without mutating earlier sessions. Accepts space-separated names (`--reference s1 s2`) or repeated `--reference` flags |
 | `--harness {pi,codex,claude,agy}` | `pi` | Default native agent CLI runtime for the entry agent and roles without an explicit `harness` allocation (`antigravity` is also accepted as an alias) |
 | `--model STR` | Backend default | Model identifier passed to the entry agent (such as the Coordinator in `default`) |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | Backend default | Reasoning effort level passed to the entry agent |

@@ -1,0 +1,774 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Selective migration of baseline `#0`, strongest verified frontier nodes, and knowledge from `--reference` sessions.
+
+When a session starts with `--reference <session> [...]` and an empty `ExplorationPool`,
+`ExplorationSubflow` lets `explorers/explorer-1` propose which settled `mature` or `valid`-verified
+frontier nodes (including seeding `#0` directly from the strongest prior node without re-benchmarking
+an older `#0`, and reconstructing reclaimed checkouts from archived `workspace.patch`) should be
+adopted directly into the new pool, verified by `Checker` before any node is committed:
+
+    Explorer calls `submit_reference_adoption(nodes=[...], knowledge_sessions=[...], rationale=...)`
+        --> `plan_reference_adoption()` validates `#0` root, `mature` checkouts, & projected DAG
+        --> Checker inspects compatibility & frontier selection (`submit_reference_check`)
+            +-- approved & non-empty `nodes` --> `commit_reference_adoption()` clones checkouts,
+            |                                    reuses `shared/` study docs (`target_profile.md`,
+            |                                    `experiment_runbook.md`, profiles/benchmarks),
+            |                                    remaps IDs/parents/measurements, & settles `#0`
+            +-- approved & `nodes == []`     --> import any approved `knowledge_sessions` &
+                                                 fall back to fresh `prepare_baseline` (`#0`)
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import sqlite3
+from contextlib import ExitStack, suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from loguru import logger
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from forersi.reporting import BASELINE_ID, compute_ancestors_map
+from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.experiment_report import (
+    EXPERIMENT_REPORT_FILENAME,
+    EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+    ExperimentMetricResult,
+    ExperimentReportSubmission,
+    ParentMetricValue,
+)
+from forersi.workflow_runtimes.exploration_pool import (
+    ExplorationItem,
+    ExplorationPool,
+)
+from forersi.workflow_runtimes.knowledge_base import import_reference_knowledge
+from forersi.workflow_runtimes.shared_docs import (
+    MAX_SHARED_PREVIEW_BYTES,
+    TEXT_EXTENSIONS,
+    SharedDocs,
+)
+from forersi.workflow_runtimes.types import RequiredText, SingleLineText
+from forersi.workflow_runtimes.workspace_provisioning import (
+    apply_archived_workspace_patch,
+    can_apply_archived_workspace_patch,
+    commit_dirty_git_checkout,
+    provision_workspace_checkout,
+    remove_provisioned_workspace,
+)
+
+if TYPE_CHECKING:
+    from forersi.workflow_runtimes.base_workflow import ReferenceSession
+
+    from .workflow import DefaultWorkflow
+
+__all__ = [
+    "PlannedReferenceNode",
+    "ReferenceAdoptionPlan",
+    "ReferenceAdoptionSubmission",
+    "ReferenceNodeSelection",
+    "commit_reference_adoption",
+    "copy_reference_shared_docs",
+    "format_adoption_plan_for_review",
+    "plan_reference_adoption",
+]
+
+MAX_COPIED_ARTIFACT_BYTES = 64 * 1024 * 1024
+
+
+class ReferenceNodeSelection(BaseModel):
+    """Identifier of one `mature` exploration node in an attached `--reference` session."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    session: SingleLineText = Field(
+        description="Name of the attached `--reference` session holding this node."
+    )
+    exploration_id: RequiredText = Field(
+        description="Exploration ID in that reference session (include '0' when adopting nodes)."
+    )
+
+
+class ReferenceAdoptionSubmission(BaseModel):
+    """Structured selection submitted by the seed Explorer via `submit_reference_adoption`."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    nodes: list[ReferenceNodeSelection] = Field(
+        default_factory=list,
+        description=(
+            "Selected `mature` or `valid`-verified frontier nodes from one compatible `--reference` "
+            "session to materialize as starting nodes in this session's pool (pass the strongest "
+            "prior node alone to seed `#0` directly without re-testing old `#0`, or include `'0'` "
+            "alongside orthogonal frontier nodes; use `[]` when evaluation protocols differ)."
+        ),
+    )
+    knowledge_sessions: list[SingleLineText] = Field(
+        default_factory=list,
+        description=(
+            "Attached `--reference` session names whose session `knowledge_base/` entries should "
+            "be imported into this session."
+        ),
+    )
+    rationale: RequiredText = Field(
+        description=(
+            "Concise justification of constraint/evaluation compatibility and why these frontier "
+            "nodes (or `[]`) were selected."
+        )
+    )
+
+
+@dataclass(frozen=True)
+class PlannedReferenceNode:
+    """Validated reference node paired with its assigned new ID, projected parents, and optional patch."""
+
+    reference: ReferenceSession
+    source_id: str
+    new_id: str
+    remapped_parents: list[str]
+    source_item: ExplorationItem
+    source_item_dir: Path
+    source_workspace: Path
+    patch_path: Path | None = None
+
+
+@dataclass(frozen=True)
+class ReferenceAdoptionPlan:
+    """Validated, immutable reference-adoption plan awaiting Checker review and atomic commit."""
+
+    nodes: tuple[PlannedReferenceNode, ...]
+    knowledge_sessions: tuple[ReferenceSession, ...]
+    rationale: str
+
+
+# ------------------------------------------------------------------
+# Primary planning, review formatting, and atomic commit entry points
+# ------------------------------------------------------------------
+
+
+def plan_reference_adoption(
+    submission: ReferenceAdoptionSubmission,
+    *,
+    workflow: DefaultWorkflow,
+) -> ReferenceAdoptionPlan:
+    """Validate `submission` against `workflow.reference_sessions` and build a projected DAG plan.
+
+    Called by `submit_reference_adoption` before waking `CheckerAgent.review_reference_adoption`.
+    Raises `ValueError` with actionable diagnostics when a session name, node status, baseline `#0`
+    inclusion, or source checkout is invalid.
+    """
+    ref_by_name = {ref.name: ref for ref in workflow.reference_sessions}
+    if not ref_by_name:
+        raise ValueError("No `--reference` sessions are attached to this workflow.")
+
+    knowledge_refs: list[ReferenceSession] = []
+    seen_kb: set[str] = set()
+    for session_name in submission.knowledge_sessions:
+        if session_name not in ref_by_name:
+            available = ", ".join(sorted(ref_by_name))
+            raise ValueError(
+                f"Unknown reference session {session_name!r} in knowledge_sessions (available: {available})."
+            )
+        if session_name not in seen_kb:
+            seen_kb.add(session_name)
+            knowledge_refs.append(ref_by_name[session_name])
+
+    if not submission.nodes and not knowledge_refs:
+        raise ValueError(
+            "Provide at least one mature node in `nodes` (or `knowledge_sessions` to import); "
+            "to start from scratch without importing, write a baseline proposal and call "
+            "`submit_exploration_item` instead."
+        )
+
+    if not submission.nodes:
+        return ReferenceAdoptionPlan(
+            nodes=(),
+            knowledge_sessions=tuple(knowledge_refs),
+            rationale=submission.rationale,
+        )
+
+    # Stage 1: Require all adopted pool nodes to come from one reference session with baseline `#0`
+    # so all imported measurements share a single, self-consistent `#0` comparison basis.
+    node_sessions = {entry.session for entry in submission.nodes}
+    for session_name in node_sessions:
+        if session_name not in ref_by_name:
+            available = ", ".join(sorted(ref_by_name))
+            raise ValueError(
+                f"Unknown reference session {session_name!r} in nodes (available: {available})."
+            )
+    if len(node_sessions) > 1:
+        raise ValueError(
+            "All adopted pool nodes must come from a single `--reference` session so baseline #0 "
+            "and candidate measurements share one consistent evaluation basis."
+        )
+
+    ref = ref_by_name[next(iter(node_sessions))]
+    requested_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for entry in submission.nodes:
+        if entry.exploration_id in seen_ids:
+            raise ValueError(
+                f"Duplicate exploration_id {entry.exploration_id!r} in nodes."
+            )
+        seen_ids.add(entry.exploration_id)
+        requested_ids.append(entry.exploration_id)
+
+    # Stage 2: Load the reference pool read-only and verify every selected node is either settled
+    # `mature` or a settled `retired` frontier winner with `valid` measurements, backed by an
+    # intact checkout or a deterministically reconstructable `workspace.patch`.
+    ref_pool = ExplorationPool(ref.directory, read_only=True)
+    try:
+        ref_items = ref_pool.list()
+    except (sqlite3.Error, IndexError, KeyError, TypeError, ValidationError, ValueError, OSError) as error:
+        raise ValueError(
+            f"Reference session {ref.name!r} uses an incompatible or corrupted pool format ({error})."
+        ) from error
+    items_by_id = {
+        item.exploration_id: item
+        for item in ref_items
+        if item.exploration_id is not None
+    }
+    ordered_selected: list[ExplorationItem] = []
+    for old_id in [item.exploration_id for item in ref_items if item.exploration_id in seen_ids]:
+        assert old_id is not None
+        ordered_selected.append(items_by_id[old_id])
+    missing = seen_ids.difference(items_by_id)
+    if missing:
+        raise ValueError(
+            f"Exploration ID(s) not found in reference session {ref.name!r}: {', '.join(sorted(missing))}."
+        )
+
+    ancestors_map = compute_ancestors_map(ref_items)
+    root_old_id = ordered_selected[0].exploration_id
+    assert root_old_id is not None
+    if root_old_id != BASELINE_ID and len(ordered_selected) > 1:
+        unrooted = [
+            it.exploration_id
+            for it in ordered_selected[1:]
+            if it.exploration_id is not None
+            and root_old_id not in ancestors_map.get(it.exploration_id, frozenset())
+        ]
+        if unrooted:
+            raise ValueError(
+                f"When omitting baseline '0' to seed directly from strongest node #{root_old_id}, "
+                f"all additional adopted nodes must descend from #{root_old_id} (unrooted: "
+                f"{', '.join(f'#{u}' for u in unrooted)}); either select #{root_old_id} alone or "
+                "include '0' as the common root."
+            )
+
+    resolved_sources: dict[str, tuple[Path, Path | None]] = {}
+    for item in ordered_selected:
+        assert item.exploration_id is not None
+        old_id = item.exploration_id
+        has_valid_measurements = any(m.status == "valid" for m in item.measurements)
+        is_adoptable = not item.cleanup_pending and (
+            item.status == "mature" or (item.status == "retired" and has_valid_measurements)
+        )
+        if not is_adoptable:
+            raise ValueError(
+                f"Reference node #{old_id} ({item.name!r}) has status={item.status!r}; "
+                "only settled 'mature' nodes or 'retired' nodes with verified 'valid' measurements "
+                "can be adopted into the new pool."
+            )
+        item_dir = ref_pool.item_directory(old_id, item.name)
+        src_ws = Path(item.code_workspace_path).resolve() if item.code_workspace_path else None
+        if src_ws is not None and src_ws.is_dir() and any(p.name != ".git" for p in src_ws.iterdir()):
+            resolved_sources[old_id] = (src_ws, None)
+            continue
+
+        patch_candidate = item_dir / "workspace.patch"
+        anc_ids = ancestors_map.get(old_id, frozenset()) | {BASELINE_ID}
+        candidate_bases = [
+            Path(anc.code_workspace_path).resolve()
+            for anc in reversed(ref_items)
+            if anc.exploration_id in anc_ids
+            and anc.code_workspace_path
+            and Path(anc.code_workspace_path).is_dir()
+        ]
+        reconstruct_base = next(
+            (base for base in candidate_bases if can_apply_archived_workspace_patch(base, patch_candidate)),
+            None,
+        )
+        if reconstruct_base is None:
+            raise ValueError(
+                f"Reference node #{old_id} checkout is missing and cannot be reconstructed cleanly "
+                f"from `{patch_candidate}`."
+            )
+        resolved_sources[old_id] = (reconstruct_base, patch_candidate)
+
+    # Stage 3: Assign sequential IDs (`0`, `1`, ..., `K`) in pool/topological order and project
+    # `parent_exploration_ids` onto the nearest selected ancestors so skipped intermediate nodes
+    # never leave dangling parent links or break multi-parent convergence lineages.
+    new_id_map: dict[str, str] = {}
+    for idx, item in enumerate(ordered_selected):
+        assert item.exploration_id is not None
+        new_id_map[item.exploration_id] = BASELINE_ID if idx == 0 else str(idx)
+
+    ordered_old_ids = [item.exploration_id for item in ordered_selected if item.exploration_id is not None]
+    planned_nodes: list[PlannedReferenceNode] = []
+    for idx, item in enumerate(ordered_selected):
+        old_id = item.exploration_id
+        assert old_id is not None
+        src_ws, patch_path = resolved_sources[old_id]
+        if idx == 0:
+            projected_parents: list[str] = []
+        else:
+            selected_ancs = ancestors_map.get(old_id, frozenset()) & seen_ids
+            prior_ids = ordered_old_ids[:idx]
+            nearest_old = [
+                anc
+                for anc in prior_ids
+                if anc in selected_ancs
+                and not any(
+                    anc in ancestors_map.get(mid, frozenset())
+                    for mid in selected_ancs
+                    if mid != anc
+                )
+            ]
+            if not nearest_old:
+                nearest_old = [ordered_old_ids[0]]
+            projected_parents = [new_id_map[anc] for anc in nearest_old]
+
+        planned_nodes.append(
+            PlannedReferenceNode(
+                reference=ref,
+                source_id=old_id,
+                new_id=new_id_map[old_id],
+                remapped_parents=projected_parents,
+                source_item=item,
+                source_item_dir=ref_pool.item_directory(old_id, item.name),
+                source_workspace=src_ws,
+                patch_path=patch_path,
+            )
+        )
+
+    return ReferenceAdoptionPlan(
+        nodes=tuple(planned_nodes),
+        knowledge_sessions=tuple(knowledge_refs),
+        rationale=submission.rationale,
+    )
+
+
+def format_adoption_plan_for_review(plan: ReferenceAdoptionPlan) -> str:
+    """Render a concise Markdown summary of `plan` for `CheckerAgent.review_reference_adoption`."""
+    kb_names = ", ".join(f"`{ref.name}`" for ref in plan.knowledge_sessions) or "none"
+    lines = [
+        f"- Knowledge base import sessions: {kb_names}",
+        f"- Explorer rationale: {plan.rationale}",
+    ]
+    if not plan.nodes:
+        lines.insert(0, "- Proposed pool nodes to adopt: `[]` (build fresh baseline `#0` from scratch)")
+        return "\n".join(lines)
+
+    ref = plan.nodes[0].reference
+    task_dir = ref.directory / "runtime" / "task"
+    ref_revisions = sorted(task_dir.glob("revision_*.json")) if task_dir.is_dir() else []
+    latest_ref_task = str(ref_revisions[-1]) if ref_revisions else "not found"
+    lines.insert(
+        0,
+        f"- Source reference session: `{ref.name}` (`{ref.directory}`, latest task file: `{latest_ref_task}`)",
+    )
+    lines.append("\nProposed node mapping (`reference #old -> new #id`):")
+    for node in plan.nodes:
+        item = node.source_item
+        parents_str = (
+            ", ".join(f"#{pid}" for pid in node.remapped_parents)
+            if node.remapped_parents
+            else "none (root baseline)"
+        )
+        adopted_str = ", ".join(item.adopted_conditions) if item.adopted_conditions else "none"
+        valid_count = sum(1 for m in item.measurements if m.status == "valid")
+        ref_count = sum(1 for m in item.measurements if m.status == "reference")
+        patch_note = f" + patch `{node.patch_path}`" if node.patch_path is not None else ""
+        lines.append(
+            f"- `{ref.name}` `#{node.source_id}` (`{item.status}`) -> `#{node.new_id}` **{item.name}** "
+            f"(projected parents: {parents_str}; adopted_conditions: [{adopted_str}]; "
+            f"measurements: {valid_count} valid, {ref_count} reference; "
+            f"record: `{node.source_item_dir / 'record.md'}`; checkout: `{node.source_workspace}`{patch_note})"
+        )
+    return "\n".join(lines)
+
+
+def commit_reference_adoption(
+    plan: ReferenceAdoptionPlan,
+    *,
+    workflow: DefaultWorkflow,
+    workgroup_name: str,
+    explorer_name: str,
+    checker_name: str,
+    checker_model: str | None = None,
+    checker_reason: str,
+) -> list[str]:
+    """Materialize approved `plan` checkouts, pool records, artifacts, and knowledge entries.
+
+    Called by `ExplorationSubflow.adopt_reference_frontier` after `CheckerAgent` approves `plan`.
+    Returns the list of newly registered exploration IDs (`['0', '1', ...]` or `[]`).
+
+    Commit & rollback flow:
+        import validated `knowledge_sessions` entries into `<session>/knowledge_base/`
+            --> [if `plan.nodes` empty] return `[]`
+            --> under `ExitStack`:
+                for each `PlannedReferenceNode` in topological order:
+                    --> `clone_reference_workspace()` into `<session>/workspaces/<id>-<name>`
+                    --> remap `measurements` parent IDs & local evidence paths
+                    --> `ExplorationPool.add()` with `status="mature"` & zeroed session compute time
+                    --> copy bounded `artifacts/` & write `experiment_report.json`
+                --> `rollback.pop_all()` on full success (or unwind created workspaces on error)
+    """
+    for ref in plan.knowledge_sessions:
+        import_reference_knowledge(ref.directory, workflow.knowledge_base)
+
+    if not plan.nodes:
+        return []
+
+    revision = workflow.task.current_task
+    assert revision is not None
+    pool = workflow.exploration_pool
+    workspaces_root = workflow.workspaces_directory.resolve()
+    workspaces_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    new_id_map = {node.source_id: node.new_id for node in plan.nodes}
+    created_ids: list[str] = []
+
+    with ExitStack() as rollback:
+        for node in plan.nodes:
+            src_item = node.source_item
+            target_dir = pool.item_directory(node.new_id, src_item.name)
+            dest_ws = reserve_workspace_directory(workspaces_root, target_dir.name)
+            provision_workspace_checkout(
+                node.source_workspace, dest_ws, overwrite_non_empty=True
+            )
+            rollback.callback(remove_provisioned_workspace, dest_ws, node.source_workspace)
+            seed_commit_msg = (
+                f"Seed from {node.reference.name} #{node.source_id}: {src_item.name}"
+                if node.new_id == BASELINE_ID and node.source_id != BASELINE_ID
+                else None
+            )
+            if node.patch_path is not None:
+                apply_archived_workspace_patch(
+                    dest_ws,
+                    node.patch_path,
+                    commit_message=seed_commit_msg,
+                )
+            elif seed_commit_msg is not None:
+                commit_dirty_git_checkout(dest_ws, seed_commit_msg)
+
+            remapped_measurements = remap_measurements(
+                src_item.measurements,
+                new_id_map=new_id_map,
+                source_item_dir=node.source_item_dir,
+                source_workspace=node.source_workspace,
+                dest_item_dir=target_dir,
+                dest_workspace=dest_ws,
+            )
+            source_record_path = node.source_item_dir / "record.md"
+            raw_source_record = (
+                source_record_path.read_text(encoding="utf-8", errors="replace").strip()
+                if source_record_path.is_file()
+                else ""
+            )
+            source_record = strip_adoption_provenance(raw_source_record)
+            provenance = (
+                f"**Adopted from reference session `{node.reference.name}` "
+                f"(exploration `#{node.source_id}` -> `#{node.new_id}`):**\n\n"
+                f"- Explorer rationale: {plan.rationale}\n"
+                f"- Checker review: {checker_reason}\n"
+                f"- Reference record: `{source_record_path}`\n"
+            )
+            combined_record = (
+                f"{source_record}\n\n---\n\n{provenance}" if source_record else provenance
+            )
+            origin_model = resolve_reference_explorer_model(
+                src_item,
+                node.reference.directory,
+                reference_dirs={ref.name: ref.directory for ref in workflow.reference_sessions},
+            )
+
+            # Reset `estimated_seconds`, `prior_stage_durations`, and `experiment_duration_seconds`
+            # so `sum_experiment_compute` attributes 0s of prior-session GPU time to this session.
+            adopted_conds = (
+                list(src_item.adopted_conditions)
+                if src_item.adopted_conditions
+                else list(
+                    dict.fromkeys(m.condition for m in remapped_measurements if m.status == "valid")
+                )
+            )
+            adopted_item = ExplorationItem(
+                exploration_id=node.new_id,
+                name=src_item.name,
+                description=src_item.description,
+                status="mature",
+                reused_from=f"{node.reference.name} #{node.source_id}",
+                parent_exploration_ids=node.remapped_parents,
+                code_workspace_path=str(dest_ws),
+                experiment_spec=src_item.experiment_spec,
+                experiment_commands=src_item.experiment_commands,
+                estimated_seconds=None,
+                prior_stage_durations=[],
+                experiment_duration_seconds=None,
+                required_units=src_item.required_units,
+                target_metrics=src_item.target_metrics,
+                experiment_result=src_item.experiment_result or "succeeded",
+                experiment_summary=src_item.experiment_summary,
+                measurements=remapped_measurements,
+                analysis_summary=src_item.analysis_summary,
+                adopted_conditions=adopted_conds,
+                workgroup_name=workgroup_name,
+                explorer_name=explorer_name,
+                explorer_model=origin_model,
+                checker_name=checker_name,
+                checker_model=checker_model,
+                experimenter_name=None,
+                experimenter_model=src_item.experimenter_model,
+            )
+            assigned_id = pool.add(
+                adopted_item,
+                task_revision_number=revision.revision_number,
+                record_entry=combined_record,
+            )
+            copy_item_artifacts(node.source_item_dir, target_dir)
+            if src_item.experiment_result is not None:
+                write_private_text(
+                    target_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+                    src_item.experiment_result.rstrip() + "\n",
+                )
+                report_payload = ExperimentReportSubmission(
+                    exploration_id=assigned_id,
+                    experiment_commands=src_item.experiment_commands,
+                    estimated_seconds=None,
+                    experiment_summary=src_item.experiment_summary or "Adopted from reference session",
+                    resources_released=True,
+                    measurements=remapped_measurements,
+                )
+                write_private_text(
+                    target_dir / EXPERIMENT_REPORT_FILENAME,
+                    report_payload.model_dump_json(indent=2, exclude_none=True) + "\n",
+                )
+            created_ids.append(assigned_id)
+        rollback.pop_all()
+
+    copy_reference_shared_docs(plan.nodes[0].reference.directory, workflow.shared_directory)
+
+    logger.info(
+        "Adopted {} mature node(s) ({}) from reference session '{}'.",
+        len(created_ids),
+        ", ".join(f"#{cid}" for cid in created_ids),
+        plan.nodes[0].reference.name,
+    )
+    return created_ids
+
+
+# ------------------------------------------------------------------
+# Workspace cloning, evidence remapping, and knowledge import helpers
+# ------------------------------------------------------------------
+
+
+def reserve_workspace_directory(workspaces_root: Path, directory_name: str) -> Path:
+    """Return an unused `<workspaces_root>/<directory_name>[--N]` target path without creating it."""
+    candidate = workspaces_root / directory_name
+    suffix = 2
+    while candidate.exists():
+        candidate = workspaces_root / f"{directory_name}--{suffix}"
+        suffix += 1
+    return candidate
+
+
+def copy_item_artifacts(source_item_dir: Path, dest_item_dir: Path) -> None:
+    """Copy regular files `<= 64 MiB` under `<source_item_dir>/artifacts/` into `<dest_item_dir>/artifacts/`."""
+    src_artifacts = source_item_dir / "artifacts"
+    if not src_artifacts.is_dir() or src_artifacts.is_symlink():
+        return
+    src_root = src_artifacts.resolve()
+    dest_root = (dest_item_dir / "artifacts").resolve()
+    for candidate in src_root.rglob("*"):
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        with suppress(OSError):
+            if candidate.stat().st_size > MAX_COPIED_ARTIFACT_BYTES:
+                continue
+            rel = candidate.resolve().relative_to(src_root)
+            target = dest_root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(candidate, target)
+
+
+def remap_measurements(
+    measurements: list[ExperimentMetricResult],
+    *,
+    new_id_map: dict[str, str],
+    source_item_dir: Path,
+    source_workspace: Path,
+    dest_item_dir: Path,
+    dest_workspace: Path,
+) -> list[ExperimentMetricResult]:
+    """Remap `measurement.parents` IDs to `new_id_map` and rewrite copied local evidence paths."""
+    replacements = (
+        (str(source_item_dir.resolve()), str(dest_item_dir.resolve())),
+        (str(source_workspace.resolve()), str(dest_workspace.resolve())),
+    )
+
+    def rewrite_evidence(raw: str) -> str:
+        updated = raw
+        for old_prefix, new_prefix in replacements:
+            if old_prefix in updated:
+                updated = updated.replace(old_prefix, new_prefix)
+        return updated
+
+    remapped: list[ExperimentMetricResult] = []
+    seen_parent_ids: set[str]
+    for m in measurements:
+        seen_parent_ids = set()
+        new_parents: list[ParentMetricValue] = []
+        for parent in m.parents:
+            mapped_pid = new_id_map.get(parent.exploration_id)
+            if mapped_pid is None or mapped_pid in seen_parent_ids:
+                continue
+            seen_parent_ids.add(mapped_pid)
+            new_parents.append(
+                ParentMetricValue(
+                    exploration_id=mapped_pid,
+                    value=parent.value,
+                    evidence=rewrite_evidence(parent.evidence),
+                )
+            )
+        remapped.append(
+            ExperimentMetricResult(
+                condition=m.condition,
+                metric=m.metric,
+                unit=m.unit,
+                direction=m.direction,
+                status=m.status,
+                value=m.value,
+                evidence=rewrite_evidence(m.evidence),
+                parents=new_parents,
+            )
+        )
+    return remapped
+
+
+def copy_reference_shared_docs(reference_dir: Path, dest_shared_dir: Path) -> int:
+    """Copy reusable `<reference>/shared/` documents into `dest_shared_dir` without overwriting existing files."""
+    src_docs = SharedDocs(reference_dir)
+    dest_root = dest_shared_dir.resolve()
+    copied = 0
+
+    if src_docs.directory.is_dir() and not src_docs.directory.is_symlink():
+        src_root = src_docs.directory.resolve()
+        for candidate in sorted(src_root.rglob("*")):
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            resolved = candidate.resolve()
+            if not resolved.is_relative_to(src_root):
+                continue
+            rel = resolved.relative_to(src_root)
+            if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+                continue
+            if resolved.suffix.lower() not in TEXT_EXTENSIONS:
+                continue
+            target = (dest_root / rel).resolve()
+            if not target.is_relative_to(dest_root) or target.exists():
+                continue
+            with suppress(OSError):
+                size = resolved.stat().st_size
+                if 0 < size <= MAX_SHARED_PREVIEW_BYTES:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(resolved, target)
+                    copied += 1
+    return copied
+
+
+ADOPTION_HEADER_RE = re.compile(
+    r"^\*\*Adopted from reference session `[^`]+`[^\n]*\n(?:.*?\n)?---\s*\n+",
+    flags=re.DOTALL,
+)
+ADOPTION_FOOTER_RE = re.compile(
+    r"\n+---\s*\n+\*\*Adopted from reference session `[^`]+`.*$",
+    flags=re.DOTALL,
+)
+
+
+def strip_adoption_provenance(markdown_text: str) -> str:
+    """Remove stacked `**Adopted from reference session ...**` blocks so the node's own record leads."""
+    cleaned = markdown_text.strip()
+    while ADOPTION_HEADER_RE.match(cleaned):
+        cleaned = ADOPTION_HEADER_RE.sub("", cleaned, count=1).strip()
+    cleaned = ADOPTION_FOOTER_RE.sub("", cleaned).strip()
+    return cleaned
+
+
+def resolve_reference_explorer_model(
+    source_item: ExplorationItem,
+    reference_dir: Path,
+    *,
+    reference_dirs: dict[str, Path],
+) -> str | None:
+    """Resolve the original Explorer model that produced `source_item` in `reference_dir`."""
+    if source_item.explorer_model:
+        return source_item.explorer_model
+    target_dir = reference_dir
+    agent_name = source_item.explorer_name
+    workgroup_name = source_item.workgroup_name
+    if source_item.reused_from:
+        ref_session, _, ref_id = source_item.reused_from.rpartition(" #")
+        upstream_dir = reference_dirs.get(ref_session.strip())
+        if upstream_dir is None:
+            return None
+        with suppress(OSError, ValueError, FileNotFoundError):
+            upstream_item = ExplorationPool(upstream_dir, read_only=True).get(ref_id.strip())
+            if upstream_item.explorer_model:
+                return upstream_item.explorer_model
+            if upstream_item.reused_from:
+                return None
+            target_dir = upstream_dir
+            agent_name = upstream_item.explorer_name
+            workgroup_name = upstream_item.workgroup_name
+    if not agent_name:
+        return None
+    return lookup_saved_member_model(target_dir, workgroup_name, agent_name)
+
+
+def lookup_saved_member_model(
+    session_dir: Path,
+    workgroup_name: str | None,
+    agent_name: str,
+) -> str | None:
+    """Read `(workgroup_name, agent_name)`'s primary model from saved `agent_states.json` or `usage.json`."""
+    states_path = session_dir / "runtime" / "agent_states.json"
+    with suppress(OSError, ValueError):
+        states = json.loads(states_path.read_text(encoding="utf-8"))
+        for entry in states.get("members", ()):
+            if not isinstance(entry, dict):
+                continue
+            if (
+                entry.get("agent") == agent_name
+                and (not workgroup_name or entry.get("workgroup") == workgroup_name)
+                and (model := str(entry.get("model") or "").strip())
+            ):
+                return model
+    usage_path = session_dir / "runtime" / "usage.json"
+    with suppress(OSError, ValueError):
+        usage = json.loads(usage_path.read_text(encoding="utf-8"))
+        for entry in usage.get("members", ()):
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("agent") == agent_name and (
+                not workgroup_name or entry.get("workgroup") == workgroup_name
+            ):
+                by_model = entry.get("by_model")
+                if isinstance(by_model, dict) and by_model:
+                    best = max(
+                        by_model.items(),
+                        key=lambda kv: int(kv[1].get("total_tokens", 0))
+                        if isinstance(kv[1], dict)
+                        else 0,
+                    )[0]
+                    if best:
+                        return str(best)
+                models = entry.get("models")
+                if isinstance(models, list) and models and models[0]:
+                    return str(models[0])
+    return None

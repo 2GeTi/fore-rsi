@@ -96,7 +96,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             raise SystemExit(2)
 
     if "--workflow" in supplied_options:
-        from forersi.rsi_workflows import (
+        from forersi.workflow_runtimes.loader import (
             canonicalize_workflow_spec,
             validate_workflow_spec,
         )
