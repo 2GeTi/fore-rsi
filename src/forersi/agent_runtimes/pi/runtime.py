@@ -31,6 +31,7 @@ from forersi.agent_runtimes.authentication import (
 from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
+    sanitize_conversation_scope,
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
@@ -358,6 +359,49 @@ class PiAgentRuntime(AgentRuntime):
             if self.workspace_id is not None and (archived or not self.dormant):
                 await self.suspend_to_dormant_pane()
             return archived
+
+    async def stash_conversation(self, scope: str) -> bool:
+        """Move `session.jsonl` to `scope-<scope>.jsonl` so usage stays monotonic and resumable."""
+        safe = sanitize_conversation_scope(scope)
+        async with self.lifecycle, self.message_lock:
+            await self.prepare_for_conversation_reset()
+            stashed = False
+            self.session_id = None
+            record = self.session_directory / "session.jsonl"
+            if record.is_file():
+                scope_path = self.session_directory / f"scope-{safe}.jsonl"
+                if scope_path.is_file():
+                    scope_path.replace(self.session_directory / f"archive-{uuid4().hex}.jsonl")
+                record.replace(scope_path)
+                stashed = True
+            if self.workspace_id is not None and (stashed or not self.dormant):
+                await self.suspend_to_dormant_pane()
+            return stashed
+
+    async def activate_conversation(self, scope: str) -> bool:
+        """Swap `scope-<scope>.jsonl` back into `session.jsonl` for seamless in-node continuation."""
+        safe = sanitize_conversation_scope(scope)
+        async with self.lifecycle, self.message_lock:
+            scope_path = self.session_directory / f"scope-{safe}.jsonl"
+            if not scope_path.is_file():
+                return False
+            await self.prepare_for_conversation_reset()
+            self.session_id = None
+            record = self.session_directory / "session.jsonl"
+            if record.is_file():
+                record.replace(self.session_directory / f"archive-{uuid4().hex}.jsonl")
+            scope_path.replace(record)
+            if self.workspace_id is not None:
+                await self.suspend_to_dormant_pane()
+            return True
+
+    def release_stashed_conversation(self, scope: str) -> None:
+        """Archive `scope-<scope>.jsonl` once a node settles permanently."""
+        safe = sanitize_conversation_scope(scope)
+        scope_path = self.session_directory / f"scope-{safe}.jsonl"
+        if scope_path.is_file():
+            with suppress(OSError):
+                scope_path.replace(self.session_directory / f"archive-{uuid4().hex}.jsonl")
 
     def refresh_agent_config(self) -> None:
         """Rewrite `.instructions.md` when `max_subagents` changes on a live/parked Pi member."""

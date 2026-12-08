@@ -703,6 +703,32 @@ async def verify_dormant_pane_and_persistent_ipc(
                 }) + "\n",
                 encoding="utf-8",
             )
+            if not await pi_rt.stash_conversation("node-5"):
+                raise AssertionError("Expected `PiAgentRuntime.stash_conversation` to park `session.jsonl`.")
+            if latest_member_prompt_tokens(rt_session_dir, "explorers", "explorer-8", "pi") != 0:
+                raise AssertionError("Expected active Pi prompt tokens to reset to 0 after stash.")
+            pi_rt.record_file.write_text(
+                json.dumps({"type": "session", "id": "pi-other-node"}) + "\n"
+                + json.dumps({
+                    "id": "e3",
+                    "message": {
+                        "role": "assistant",
+                        "model": "gpt-5.4",
+                        "provider": "openai",
+                        "usage": {"input": 250, "output": 50, "cacheRead": 0, "cacheWrite": 0},
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            if not await pi_rt.activate_conversation("node-5"):
+                raise AssertionError("Expected `PiAgentRuntime.activate_conversation` to restore `node-5`.")
+            if latest_member_prompt_tokens(rt_session_dir, "explorers", "explorer-8", "pi") != 400:
+                raise AssertionError("Expected restored `node-5` Pi prompt tokens (400).")
+            if not await pi_rt.stash_conversation("node-5"):
+                raise AssertionError("Expected second `stash_conversation('node-5')` to succeed.")
+            pi_rt.release_stashed_conversation("node-5")
+            if await pi_rt.activate_conversation("node-5"):
+                raise AssertionError("Expected `activate_conversation` to return False after release.")
 
             await claude_rt.start(workspace_id, initial_state="sleeping", is_entry=False, system_prompt="Checker")
             old_claude_id = claude_rt.native_session_id()
@@ -745,11 +771,23 @@ async def verify_dormant_pane_and_persistent_ipc(
             new_claude_id = claude_rt.native_session_id()
             if not new_claude_id or new_claude_id == old_claude_id:
                 raise AssertionError("Expected fresh Claude UUID after `reset_conversation()`.")
+            if not await claude_rt.stash_conversation("node-5"):
+                raise AssertionError("Expected `ClaudeCodeAgentRuntime.stash_conversation` to succeed.")
+            if not await claude_rt.activate_conversation("node-5"):
+                raise AssertionError("Expected `ClaudeCodeAgentRuntime.activate_conversation` to restore `new_claude_id`.")
+            if claude_rt.conversation_id != new_claude_id:
+                raise AssertionError(
+                    f"Expected restored Claude session {new_claude_id}, got {claude_rt.conversation_id}"
+                )
+            await claude_rt.stash_conversation("node-5")
+            claude_rt.release_stashed_conversation("node-5")
+            if await claude_rt.activate_conversation("node-5"):
+                raise AssertionError("Expected released Claude node scope to no longer activate.")
 
             summary = collect_session_usage(rt_session_dir)
             by_member = {(m.workgroup, m.agent): m.usage.total_tokens for m in summary.members}
-            if by_member.get(("explorers", "explorer-8")) != 1700 or by_member.get(("checkers", "checker-8")) != 950:
-                raise AssertionError(f"Expected monotonic usage across archived conversations, got: {by_member}")
+            if by_member.get(("explorers", "explorer-8")) != 2000 or by_member.get(("checkers", "checker-8")) != 950:
+                raise AssertionError(f"Expected monotonic usage across archived/stashed conversations, got: {by_member}")
             await ClaudeCodeAgentRuntime.remove_workflow_storage(rt_session_dir)
             if os.name != "nt" and ext_link.is_symlink():
                 raise AssertionError("Expected `ClaudeCodeAgentRuntime.remove_workflow_storage` to unlink archived symlink.")
@@ -3216,10 +3254,12 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             returned_fix.get("status") != "returned_to_explorer"
             or critical_synth_id in team.entries
             or wf.exploration_pool.get(critical_synth_id).status != "exploring"
+            or wf.exploration.pop_fast_fix_implementation() is None
         ):
             raise AssertionError(
-                f"Expected `return_queued_experiment(retire=False)` to return item to Explorer: {returned_fix}"
+                f"Expected `return_queued_experiment(retire=False)` to fast-bounce item to Explorer: {returned_fix}"
             )
+        team.restored_hints.pop(critical_synth_id, None)
 
         # Verify unit-scoped warm affinity: unrelated unit `gpu3` scores 0, and overwriting `gpu1`
         # with an unrelated run evicts `#2`'s hot direct-child affinity on `gpu1`.
@@ -3652,7 +3692,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         popped_impl = resumed_wf.exploration.pop_pending_implementation(
             preferred_explorer="explorer-2"
         )
-        if popped_impl != deferred_impl_id or not any(
+        if popped_impl != (deferred_impl_id, None) or not any(
             "Watchdog nudge preserved across pause/resume." in entry["message"]
             for entry in restored_notices
         ):
@@ -3673,6 +3713,159 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
             status="retired",
             branch_stop_reason="Cleaned up after E2E deferral check",
         )
+
+        # Verify zero-ceremony pre-measurement fast-bounce (`return_member_queued_experiment(..., retire=False)`)
+        # from a `"running"` entry whose preflight wrapper PID already exited, plus deterministic Watchdog
+        # metric-collision & split-signal anomaly detection (`detect_measurement_anomalies`).
+        from forersi.rsi_workflows.default.subflows.experiment_leases import (
+            detect_measurement_anomalies,
+        )
+        from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+
+        fast_bounce_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Preflight-Bounce",
+                description="Candidate that hits an ImportError during pre-measurement smoke",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ws),
+                explorer_name="explorer-2",
+                experiment_spec="Run preflight + benchmark",
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        bounce_fut = team.queue_exploration_item_for_experiment(fast_bounce_id)
+        assert bounce_fut is not None
+        wf.exploration.register_in_flight_experiment(fast_bounce_id, bounce_fut)
+        free_for_bounce = list(free_units(team))
+        team.busy_members.add(exp1)
+        try:
+            team.claim_member_experiment(
+                exp1,
+                fast_bounce_id,
+                [free_for_bounce[0]],
+                "preflight smoke",
+            )
+            team.track_member_experiment(
+                exp1,
+                state="running",
+                exploration_id=fast_bounce_id,
+                experiment_commands=["python preflight_smoke.py"],
+                estimated_seconds=120,
+                note="running preflight",
+                pid=999_999_991,
+            )
+            bounce_res = team.return_member_queued_experiment(
+                exp1,
+                fast_bounce_id,
+                "ImportError: missing symbol in candidate preflight before benchmark window",
+                retire=False,
+                resources_released=True,
+            )
+        finally:
+            team.busy_members.discard(exp1)
+        await asyncio.sleep(0)
+        if (
+            bounce_res["status"] != "returned_to_explorer"
+            or free_for_bounce[0] not in free_units(team)
+            or fast_bounce_id in wf.exploration.ready_to_conclude
+            or not wf.exploration.has_fast_fix_implementations()
+        ):
+            raise AssertionError(f"Unexpected pre-measurement fast-bounce state: {bounce_res}")
+        popped_fast = wf.exploration.pop_fast_fix_implementation(preferred_explorer="explorer-2")
+        if popped_fast is None or popped_fast[0] != fast_bounce_id or "ImportError" not in popped_fast[1]:
+            raise AssertionError(f"Expected fast-fix feedback routed to explorer-2, got {popped_fast!r}")
+        wf.exploration_pool.update(
+            fast_bounce_id,
+            status="retired",
+            branch_stop_reason="Cleaned up after fast-bounce check",
+        )
+
+        wf.exploration_pool.update(
+            "0",
+            measurements=[
+                ExperimentMetricResult(
+                    condition="c16",
+                    metric="throughput",
+                    unit="tok/s",
+                    direction="higher",
+                    status="valid",
+                    value=216.4031,
+                    evidence="base.json",
+                ),
+                ExperimentMetricResult(
+                    condition="c16",
+                    metric="p95_interactivity",
+                    unit="tok/s",
+                    direction="higher",
+                    status="valid",
+                    value=106.1924,
+                    evidence="base.json",
+                ),
+            ],
+        )
+        anom_a = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Cliff-A",
+                description="Hits 330s grace cliff",
+                parent_exploration_ids=["0"],
+                status="retired",
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=128.3659,
+                        evidence="a.json",
+                    ),
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="p95_interactivity",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=114.45,
+                        evidence="a.json",
+                    ),
+                ],
+            ),
+            task_revision_number=1,
+        )
+        anom_b = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Cliff-B",
+                description="Also hits 330s grace cliff",
+                parent_exploration_ids=["0"],
+                status="retired",
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=128.3654,
+                        evidence="b.json",
+                    ),
+                ],
+            ),
+            task_revision_number=1,
+        )
+        detected_anoms = dict(detect_measurement_anomalies(wf.exploration_pool))
+        snap_wd = watchdog_snapshot(team)
+        if (
+            not any(k.startswith("collision:c16:throughput:") for k in detected_anoms)
+            or f"split:{anom_a}:c16" not in detected_anoms
+            or "hardware_utilization" not in snap_wd
+            or not snap_wd["measurement_anomalies"]
+        ):
+            raise AssertionError(
+                f"Expected metric collision & split-signal anomalies in Watchdog snapshot: "
+                f"anoms={detected_anoms}, snap={snap_wd}"
+            )
+        _ = anom_b
 
         shared_dir = wf.session_directory / "shared"
         shared_dir.mkdir(parents=True, exist_ok=True)
@@ -5369,8 +5562,10 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             archive_member_thread,
             member_record_files,
             member_subagent_files,
+            member_thread_id,
             open_thread_index,
             register_subagent_thread,
+            restore_member_thread,
         )
 
         hist_tid = "00000000-0000-0000-0000-000000000901"
@@ -5502,6 +5697,22 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             codex_single = collect_single_member_usage(
                 sess, workgroup="explorers", agent="explorer-1", harness="codex"
             )
+            if not restore_member_thread(sess, codex_record, hist_tid) or (
+                member_thread_id(sess, codex_record) != hist_tid
+            ):
+                raise AssertionError("Expected `restore_member_thread` to re-activate stashed Codex thread.")
+            if not restore_member_thread(sess, codex_record, mem_tid) or (
+                member_thread_id(sess, codex_record) != mem_tid
+            ):
+                raise AssertionError("Expected `restore_member_thread` round-trip back to `mem_tid`.")
+            codex_after_restore = collect_single_member_usage(
+                sess, workgroup="explorers", agent="explorer-1", harness="codex"
+            )
+            if codex_after_restore.usage.total_tokens != codex_single.usage.total_tokens:
+                raise AssertionError(
+                    "Expected Codex thread restore to preserve monotonic usage with zero double-count: "
+                    f"before={codex_single.usage.total_tokens}, after={codex_after_restore.usage.total_tokens}"
+                )
             write_private_text(
                 agy_tp_1,
                 json.dumps(
@@ -5668,6 +5879,19 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
                     "Expected `inspect_subagent_state` to preserve `subagent_cursor_offset` and "
                     "`pending_step_spawns` across `brain/<uuid> -> conversations/` path migration."
                 )
+            agy_rt_probe.dormant = True
+            if not await agy_rt_probe.stash_conversation("node-5"):
+                raise AssertionError("Expected `AntigravityAgentRuntime.stash_conversation` to succeed.")
+            if agy_rt_probe.id_file.is_file() or agy_rt_probe.conversation_id is not None:
+                raise AssertionError("Expected active Antigravity `.id` cleared after stash.")
+            if not await agy_rt_probe.activate_conversation("node-5"):
+                raise AssertionError("Expected `AntigravityAgentRuntime.activate_conversation` to restore `agy_cid_live`.")
+            if agy_rt_probe.conversation_id != agy_cid_live:
+                raise AssertionError(f"Expected restored Antigravity UUID {agy_cid_live}, got {agy_rt_probe.conversation_id}")
+            await agy_rt_probe.stash_conversation("node-5")
+            agy_rt_probe.release_stashed_conversation("node-5")
+            if await agy_rt_probe.activate_conversation("node-5"):
+                raise AssertionError("Expected released Antigravity node scope to return False.")
             await AntigravityAgentRuntime.remove_workflow_storage(sess)
             if (
                 is_link_or_junction(agy_tp_1.parents[2])
@@ -9992,10 +10216,27 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             ("Cost $0.69" not in node_header_text and "Cost $0.70" not in node_header_text)
             or "257K tok" not in node_header_text
             or "gpt-5.4" not in node_header_text
-            or "Detailed logic" not in node_header_text
+            or "Design & iteration log" not in node_header_text
+            or app.details.record_expanded
         ):
             raise AssertionError(
-                f"Expected per-node model, cost chip, and inline Detailed logic in Proposal view, got:\n{node_header_text}"
+                f"Expected per-node model, cost chip, and collapsed Design & iteration log in Proposal view, got:\n{node_header_text}"
+            )
+        app.action_toggle_record()
+        if not app.details.record_expanded:
+            raise AssertionError("Expected `action_toggle_record` to expand `Design & iteration log`.")
+        app.action_toggle_record()
+        from forersi.ui.tui.work_progress.node_tabs import format_branch_stop_reason
+
+        dup_stop_item = node_1.model_copy(
+            update={
+                "analysis_summary": "Kernel width overflowed on bs=2.",
+                "branch_stop_reason": "3 consecutive rounds without progress: Kernel width overflowed on bs=2.",
+            }
+        )
+        if format_branch_stop_reason(app.details, dup_stop_item) != "3 consecutive rounds without progress":
+            raise AssertionError(
+                f"Expected deduplicated branch_stop_reason, got {format_branch_stop_reason(app.details, dup_stop_item)!r}"
             )
 
         app.apply_language("zh")

@@ -70,7 +70,7 @@ class ExperimenterAgent(BaseAgent):
     )
     check_tools = ExpectedToolCalls(
         step="check_experiments",
-        tools=frozenset({track_experiment.__name__, submit_experiment_report.__name__}),
+        tools=settlement_tool_names,
         require_all=False,
     )
     settle_tools = ExpectedToolCalls(
@@ -454,6 +454,7 @@ class ExperimenterAgent(BaseAgent):
         ]
         report_tool = submit_experiment_report.__name__
         track_tool = track_experiment.__name__
+        return_tool = return_queued_experiment.__name__
         current_prompt = self.workflow.render_role_prompt("experimenter/check_experiments.j2", {
             "task_file": self.workflow.task.current_revision_file,
             "due_runs": due_runs,
@@ -466,6 +467,7 @@ class ExperimenterAgent(BaseAgent):
             "comparison_catalog": self.workflow.exploration_pool.comparison_catalog(),
             "tool": report_tool,
             "track_tool": track_tool,
+            "return_tool": return_tool,
         })
 
         def unsettled_due_ids() -> list[str]:
@@ -491,7 +493,9 @@ class ExperimenterAgent(BaseAgent):
                 first_turn = False
                 retry_prompt = (
                     f"Account for due experiment(s) {remaining} without starting duplicate jobs: "
-                    f"for each item, either write its `experiment_report.md` and `experiment_report.json` after verifying cleanup and call "
+                    f"for each item, if it crashed during pre-measurement build/import/startup preflight after processes exited cleanly, "
+                    f"fast-bounce it to its Explorer via `{return_tool}(exploration_id=..., reason=..., retire=False, resources_released=True)`; "
+                    f"otherwise either write its `experiment_report.md` and `experiment_report.json` after verifying cleanup and call "
                     f"`{report_tool}(exploration_id=...)`, or refresh its live progress and next reminder with "
                     f"`{track_tool}(exploration_id=..., state='running', note=..., pid=..., check_after_seconds=...)`."
                 )

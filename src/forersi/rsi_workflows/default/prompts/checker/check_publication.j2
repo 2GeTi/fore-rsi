@@ -14,6 +14,10 @@ Session resource telemetry: {{ pace_telemetry | tojson }}
 
 Target profile (`{{ target_profile_path }}`):
 {{ target_profile_excerpt }}
+{% endif %}{% if runbook_excerpt is defined and runbook_excerpt %}
+
+Experiment runbook (`{{ runbook_path }}`):
+{{ runbook_excerpt }}
 {% endif %}{% if frontier_brief_excerpt is defined and frontier_brief_excerpt %}
 
 Frontier brief (`{{ frontier_brief_path }}`):
@@ -25,7 +29,9 @@ Frontier brief (`{{ frontier_brief_path }}`):
 ### Candidate `#{{ entry.exploration_id }}` — {{ entry.name }} (`publish={{ entry.publish | tojson }}`, `finish={{ entry.is_finish | tojson }}`, rounds={{ entry.in_node_rounds }})
 {% if entry.node_spend %}Node usage: {{ entry.node_spend | tojson }}
 {% endif %}Metadata: {{ entry.exploration_item }}
-Explorer conclusion: {{ entry.conclusion }}
+{% if entry.executed_commands is defined and entry.executed_commands %}Executed commands: {{ entry.executed_commands | tojson }}
+{% endif %}{% if entry.artifacts_directory is defined and entry.artifacts_directory %}Artifacts directory: `{{ entry.artifacts_directory }}`
+{% endif %}Explorer conclusion: {{ entry.conclusion }}
 {% if entry.workspace_diff_excerpt %}
 
 Workspace diff (`git status` / `git diff HEAD`):
@@ -43,10 +49,11 @@ Raw experiment report (`experiment_report.md`{% if entry.experiment_report_path 
 {% endif %}
 {% endfor %}
 
-Verification criteria across the batch (treat the diff excerpt above only as a change map—for `mature` promotions, read the full modified/new files in `code_workspace_path`, untouched caller/callee boundaries, `{{ knowledge_base.directory }}/knowledge/index.md`, and raw `experiment_report.json` / `artifacts/` evidence on disk rather than relying on diff hunks alone):
-- Baseline `#0` (`exploration_id == "0"`): approve only when the starting source tree is unedited and `target_metrics` / baseline measurements establish a clean, reproducible evaluation protocol (reject and require `retry_experiment` if `#0` failed over a fixable flag, port, or memory configuration).
+Verification criteria across the batch (never judge by surface passability—open `Executed commands` and any referenced wrapper scripts in `{{ shared_directory }}/` or `artifacts/`, full modified/new files in `code_workspace_path`, untouched caller/callee boundaries, `{{ knowledge_base.directory }}/knowledge/index.md`, and raw per-sample `experiment_report.json` / `artifacts/` evidence on disk):
+- Baseline `#0` (`exploration_id == "0"`): approve only when the starting source tree is unedited AND opening `#0`'s actual executed evaluation script/commands + raw per-sample `artifacts/` confirms a distortion-free ruler—(1) exact task flags/workload active, (2) compilation/JIT/asset warmup isolated outside timed measurement windows, (3) raw per-sample completion times free of timeout/grace-window cliff truncation on heavy tail samples, and (4) zero self-inflicted early-stop gates that discard valid multi-metric runs (reject `#0` with concrete fix instructions if either launch config or the evaluation wrapper/ruler is flawed).
 - `mature` promotion (`publish=true` on `#1..#N`):
-  - Full `valid` promotions & syntheses: verify task constraints, clean modular code structure inside owning modules (rejecting runtime monkey-patch piles, `try/except` error-swallowing shims, unverified `0`-hit fast paths, magic-number capacity regressions, and unpruned dead parent scaffolding), zero data leakage/overfitting, parity on fixed invariants, and genuine net gains evaluated against `#0`, contributing parents, AND the current strongest node per metric in `{{ frontier_brief_path }}` (confirming paired/multi-seed or holdout stability when near evaluation noise, and rejecting blanket multi-condition `adopted_conditions` when a branch suffers a severe regression on another core target condition—require in-node repair or strict condition scoping so flawed leaves do not fragment the `mature` frontier).
+  - Ground-truth command & execution provenance: confirm `Executed commands` and wrapper scripts actually loaded `code_workspace_path`'s modified code/compiled artifacts (not `#0`, installed packages, or a stale warm daemon from another checkout), flags/env vars took effect without timed-window cold-JIT asymmetry, and raw `artifacts/` prove `calls > 0` on modified branches with `0` `try/except`-swallowed precompiles or silent fallbacks.
+  - Full `valid` promotions & syntheses: verify task constraints, clean modular code structure inside owning modules (rejecting runtime monkey-patch piles, buffer/mask width aliasing, magic-number capacity regressions, and unpruned dead parent scaffolding), zero data leakage/overfitting, parity on fixed invariants, and genuine net gains evaluated against `#0`, contributing parents, AND the current strongest node per metric in `{{ frontier_brief_path }}` (confirming paired/multi-seed or holdout stability when near evaluation noise, and rejecting blanket multi-condition `adopted_conditions` when a branch suffers a severe regression on another core target condition—require in-node repair or strict condition scoping so flawed leaves do not fragment the `mature` frontier).
   - Structural foundations & fast-screened bases (`adopted_conditions=[]`): a clean, correctness-verified cross-module architecture scaffold (even at neutral immediate metrics) or decisive `reference` screen winner may publish as `mature` (`adopted_conditions=[]`) so parallel branches can build on its full workspace directory.
 - Branch/task `finish=true`: approve only when whole-task `stop_conditions` are genuinely satisfied or distinct viable directions are exhausted; reject with concrete next steps if unresolved high-leverage bottlenecks or unmerged complementary `mature` leaves remain.
 - Set `made_progress=true` when `approved=true` and the node delivered a verified `mature` checkout, reusable `shared/` estimation/evaluation tooling, or rigorously attributed empirical bounds; set `made_progress=false` otherwise.

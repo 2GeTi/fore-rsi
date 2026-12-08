@@ -29,6 +29,7 @@ from forersi.agent_runtimes.authentication import (
 from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
+    sanitize_conversation_scope,
 )
 from forersi.agent_runtimes.codex.app_server import CodexAppServer, CodexAppServerError
 from forersi.agent_runtimes.codex.threads import (
@@ -38,6 +39,7 @@ from forersi.agent_runtimes.codex.threads import (
     member_thread_id,
     open_thread_index,
     register_subagent_thread,
+    restore_member_thread,
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
@@ -339,6 +341,62 @@ class CodexAgentRuntime(AgentRuntime):
             if self.workspace_id is not None and (archived or not self.dormant):
                 await self.suspend_to_dormant_pane()
             return archived
+
+    async def stash_conversation(self, scope: str) -> bool:
+        """Archive the active Codex thread and record its `thread_id` under `.scope-<scope>.id`."""
+        safe = sanitize_conversation_scope(scope)
+        async with self.lifecycle, self.message_lock:
+            record = self.get_agent_file_path(".id")
+            current_id: str | None = None
+            with suppress(OSError, ValueError):
+                current_id = member_thread_id(self.workflow_directory, record)
+            await self.prepare_for_conversation_reset()
+            archived = archive_member_thread(self.workflow_directory, record)
+            stashed = False
+            if current_id:
+                write_private_text(
+                    self.get_agent_file_path(f".scope-{safe}.id"),
+                    current_id + "\n",
+                )
+                stashed = True
+            self.thread = None
+            self.saved_thread_id = None
+            if self.workspace_id is not None and (archived or stashed or not self.dormant):
+                await self.suspend_to_dormant_pane()
+            return stashed
+
+    async def activate_conversation(self, scope: str) -> bool:
+        """Restore `.scope-<scope>.id` back into `codex_threads` and `.id` for thread resume."""
+        safe = sanitize_conversation_scope(scope)
+        async with self.lifecycle, self.message_lock:
+            scope_file = self.get_agent_file_path(f".scope-{safe}.id")
+            if not scope_file.is_file():
+                return False
+            try:
+                target_id = scope_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                scope_file.unlink(missing_ok=True)
+                return False
+            if not target_id:
+                scope_file.unlink(missing_ok=True)
+                return False
+            await self.prepare_for_conversation_reset()
+            restored = restore_member_thread(
+                self.workflow_directory,
+                self.get_agent_file_path(".id"),
+                target_id,
+            )
+            scope_file.unlink(missing_ok=True)
+            self.thread = None
+            self.saved_thread_id = target_id if restored else None
+            if self.workspace_id is not None and restored:
+                await self.suspend_to_dormant_pane()
+            return restored
+
+    def release_stashed_conversation(self, scope: str) -> None:
+        """Remove `.scope-<scope>.id` while retaining `codex_thread_history` for usage."""
+        safe = sanitize_conversation_scope(scope)
+        self.get_agent_file_path(f".scope-{safe}.id").unlink(missing_ok=True)
 
     async def send_message(
         self,

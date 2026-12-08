@@ -30,6 +30,7 @@ from forersi.agent_runtimes.authentication import (
 from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
+    sanitize_conversation_scope,
 )
 from forersi.agent_runtimes.claude_code.context_window import (
     resolve_claude_launch_context,
@@ -613,6 +614,25 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 self.workflow_turn = None
                 self.changed.notify_all()
 
+    def record_session_history(self, parsed: dict[str, object]) -> None:
+        """Record `parsed` session metadata in `.history-sessions` so usage remains monotonic."""
+        if not parsed.get("id"):
+            return
+        history_file = self.get_agent_file_path(".history-sessions")
+        existing = (
+            [
+                line.strip()
+                for line in history_file.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            if history_file.is_file()
+            else []
+        )
+        encoded = json.dumps(parsed, separators=(",", ":"))
+        if encoded not in existing:
+            existing.append(encoded)
+            write_private_text(history_file, "\n".join(existing) + "\n")
+
     async def reset_conversation(self) -> bool:
         """Archive `.session` while keeping prior `<uuid>.jsonl` transcripts for monotonic usage."""
         async with self.lifecycle, self.message_lock:
@@ -623,26 +643,79 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 with suppress(OSError, ValueError):
                     parsed = json.loads(session_file.read_text(encoding="utf-8"))
                     if isinstance(parsed, dict) and parsed.get("id"):
-                        history_file = self.get_agent_file_path(".history-sessions")
-                        existing = (
-                            [
-                                line.strip()
-                                for line in history_file.read_text(encoding="utf-8").splitlines()
-                                if line.strip()
-                            ]
-                            if history_file.is_file()
-                            else []
-                        )
-                        encoded = json.dumps(parsed, separators=(",", ":"))
-                        if encoded not in existing:
-                            existing.append(encoded)
-                            write_private_text(history_file, "\n".join(existing) + "\n")
+                        self.record_session_history(parsed)
             session_file.unlink(missing_ok=True)
             self.conversation_id = None
             if self.workspace_id is not None and (had_session or not self.dormant):
                 self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
                 await self.suspend_to_dormant_pane()
             return had_session
+
+    async def stash_conversation(self, scope: str) -> bool:
+        """Park `.session` at `.scope-<scope>.session` while recording `.history-sessions`."""
+        safe = sanitize_conversation_scope(scope)
+        async with self.lifecycle, self.message_lock:
+            await self.prepare_for_conversation_reset()
+            session_file = self.get_agent_file_path(".session")
+            scope_file = self.get_agent_file_path(f".scope-{safe}.session")
+            stashed = False
+            if session_file.is_file():
+                with suppress(OSError, ValueError):
+                    raw = session_file.read_text(encoding="utf-8")
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict) and parsed.get("id"):
+                        self.record_session_history(parsed)
+                        write_private_text(scope_file, raw if raw.endswith("\n") else raw + "\n")
+                        stashed = True
+                session_file.unlink(missing_ok=True)
+            self.conversation_id = None
+            if self.workspace_id is not None and (stashed or not self.dormant):
+                self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
+                await self.suspend_to_dormant_pane()
+            return stashed
+
+    async def activate_conversation(self, scope: str) -> bool:
+        """Restore `.scope-<scope>.session` into `.session` so Claude resumes `--resume <uuid>`."""
+        safe = sanitize_conversation_scope(scope)
+        async with self.lifecycle, self.message_lock:
+            scope_file = self.get_agent_file_path(f".scope-{safe}.session")
+            if not scope_file.is_file():
+                return False
+            try:
+                raw = scope_file.read_text(encoding="utf-8")
+                parsed = json.loads(raw)
+            except (OSError, ValueError):
+                scope_file.unlink(missing_ok=True)
+                return False
+            session_uuid = parsed.get("id") if isinstance(parsed, dict) else None
+            if not (isinstance(session_uuid, str) and session_uuid.strip()):
+                scope_file.unlink(missing_ok=True)
+                return False
+            await self.prepare_for_conversation_reset()
+            session_file = self.get_agent_file_path(".session")
+            if session_file.is_file():
+                with suppress(OSError, ValueError):
+                    current = json.loads(session_file.read_text(encoding="utf-8"))
+                    if isinstance(current, dict) and current.get("id"):
+                        self.record_session_history(current)
+            write_private_text(session_file, raw if raw.endswith("\n") else raw + "\n")
+            scope_file.unlink(missing_ok=True)
+            self.conversation_id = session_uuid.strip()
+            if self.workspace_id is not None:
+                self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
+                await self.suspend_to_dormant_pane()
+            return True
+
+    def release_stashed_conversation(self, scope: str) -> None:
+        """Ensure `.scope-<scope>.session` is archived in `.history-sessions` and remove the handle."""
+        safe = sanitize_conversation_scope(scope)
+        scope_file = self.get_agent_file_path(f".scope-{safe}.session")
+        if scope_file.is_file():
+            with suppress(OSError, ValueError):
+                parsed = json.loads(scope_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and parsed.get("id"):
+                    self.record_session_history(parsed)
+                scope_file.unlink(missing_ok=True)
 
     def refresh_agent_config(self) -> None:
         """Rewrite `.instructions.md` and schedule a resume restart if subagent or tool flags changed."""

@@ -86,11 +86,13 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
             label_style="dim",
             value_style=COLOR_GREEN,
         )
-    if item.branch_stop_reason:
+    if item.branch_stop_reason and (
+        cleaned_stop := format_branch_stop_reason(details, item)
+    ):
         append_meta_line(
             callout,
             app.tr("Branch stop reason"),
-            " ".join(item.branch_stop_reason.split()),
+            cleaned_stop,
             label_style=f"bold {COLOR_AMBER}",
             value_style="",
         )
@@ -106,23 +108,15 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
         parts.append(DisclosureBody(MaxWidthBlock(callout, max_width=PROSE_MAX_WIDTH)))
         parts.append(Text(""))
 
-    # Section 2: Concise plain-language executive lead followed inline by detailed logic (`record.md`).
+    # Section 2: Concise plain-language executive lead.
     parts.append(
         MaxWidthBlock(details.cached_markdown(item.description), max_width=PROSE_MAX_WIDTH)
     )
-    if inline_record := extract_inline_record_markdown(details, item):
-        parts.append(Text(""))
-        parts.append(section_heading(app.tr("Detailed logic")))
-        parts.append(
-            MaxWidthBlock(
-                details.cached_markdown(inline_record),
-                max_width=PROSE_MAX_WIDTH,
-                indent="  ",
-            )
-        )
 
-    # Section 3: Collapsible operational disclosures (`Experiment request`, `Commands`).
+    # Section 3: Collapsible disclosures (`Design & iteration log`, `Experiment request`, `Commands`).
     disclosures: list[list[RenderableType]] = []
+    if inline_record := extract_inline_record_markdown(details, item):
+        disclosures.append(render_collapsible_record(details, inline_record))
     if item.experiment_spec:
         disclosures.append(render_collapsible_spec(details, item.experiment_spec))
     if item.experiment_commands:
@@ -532,6 +526,25 @@ def format_reference_comparison_cell(
     return Text.assemble(("0%", "dim"), (f" ({ref_str})", "dim"), no_wrap=True)
 
 
+def render_collapsible_record(details: ProgressDetails, record_md: str) -> list[RenderableType]:
+    """Render a clickable toggle for the node's Markdown design & iteration log (`record.md`)."""
+    header = details.collapsible_header(
+        details.app.tr("Design & iteration log"),
+        expanded=details.record_expanded,
+        action="app.toggle_record",
+    )
+    return (
+        [
+            header,
+            DisclosureBody(
+                MaxWidthBlock(details.cached_markdown(record_md), max_width=PROSE_MAX_WIDTH)
+            ),
+        ]
+        if details.record_expanded
+        else [header]
+    )
+
+
 def render_collapsible_result(details: ProgressDetails, result_md: str) -> list[RenderableType]:
     """Render a clickable toggle for lengthy Markdown `experiment_result` notes."""
     header = details.collapsible_header(
@@ -735,6 +748,33 @@ def format_experiment_timing(details: ProgressDetails, item: ExplorationItem) ->
                 app.tr("prior stages: {count}").format(count=len(item.prior_stage_durations))
             )
     return " · ".join(parts) if parts else None
+
+
+NO_PROGRESS_STREAK_RE = re.compile(
+    r"^(\d+)\s+consecutive rounds without progress(?::\s*(.*))?$",
+    flags=re.IGNORECASE,
+)
+
+
+def format_branch_stop_reason(details: ProgressDetails, item: ExplorationItem) -> str:
+    """Format `item.branch_stop_reason` concisely without repeating `item.analysis_summary`."""
+    raw = " ".join((item.branch_stop_reason or "").split())
+    if not raw:
+        return ""
+    summary = " ".join((item.analysis_summary or "").split())
+    if summary and raw == summary:
+        return ""
+    if match := NO_PROGRESS_STREAK_RE.match(raw):
+        count = int(match.group(1))
+        tail = (match.group(2) or "").strip()
+        prefix = details.app.tr("{count} consecutive rounds without progress").format(count=count)
+        if not tail or (summary and tail == summary):
+            return prefix
+        return f"{prefix}: {tail}"
+    if summary and raw.endswith(summary):
+        trimmed = raw[: -len(summary)].rstrip(" :—–-")
+        return trimmed
+    return raw
 
 
 def append_meta_line(

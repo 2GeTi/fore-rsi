@@ -21,6 +21,7 @@ __all__ = [
     "member_thread_id",
     "open_thread_index",
     "register_subagent_thread",
+    "restore_member_thread",
 ]
 
 EXPECTED_THREAD_COLUMNS = frozenset(
@@ -130,6 +131,55 @@ def archive_member_thread(workflow: Path, record: Path) -> bool:
             (str(workflow), record.name),
         )
     record.unlink(missing_ok=True)
+    return True
+
+
+def restore_member_thread(workflow: Path, record: Path, thread_id: str) -> bool:
+    """Re-activate an archived `thread_id` owned by `(workflow, record.name)` into `codex_threads`."""
+    clean_id = thread_id.strip()
+    if not clean_id:
+        return False
+    with open_thread_index() as index:
+        target = index.execute(
+            "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_thread_history "
+            "WHERE workflow = ? AND member = ? AND thread_id = ?",
+            (str(workflow), record.name, clean_id),
+        ).fetchone()
+        if target is None:
+            current = index.execute(
+                "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
+                "WHERE workflow = ? AND member = ? AND thread_id = ?",
+                (str(workflow), record.name, clean_id),
+            ).fetchone()
+            if current is None:
+                return False
+            write_private_text(record, clean_id + "\n")
+            return True
+        active = index.execute(
+            "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
+            "WHERE workflow = ? AND member = ?",
+            (str(workflow), record.name),
+        ).fetchone()
+        if active is not None:
+            a_id, a_home, a_sqlite, a_log = active
+            index.execute(
+                "INSERT OR IGNORE INTO codex_thread_history "
+                "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (str(workflow), record.name, a_id, a_home, a_sqlite, a_log),
+            )
+            index.execute(
+                "DELETE FROM codex_threads WHERE workflow = ? AND member = ?",
+                (str(workflow), record.name),
+            )
+        t_id, t_home, t_sqlite, t_log = target
+        index.execute(
+            "INSERT INTO codex_threads "
+            "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (str(workflow), record.name, t_id, t_home, t_sqlite, t_log),
+        )
+        write_private_text(record, t_id + "\n")
     return True
 
 
