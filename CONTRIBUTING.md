@@ -73,7 +73,7 @@ Artifacts are written to `dist/`. The platform wheel bundles the compiled `forer
 
 ## Pull Requests
 
-Active development happens on the `develop` branch. Base feature, bugfix, refactor, and documentation pull requests on `develop` unless maintainers ask for a release-branch target.
+Active development happens directly on the `main` branch. Base feature, bugfix, refactor, and documentation pull requests on `main` unless maintainers ask for a release-branch target.
 
 External contributors should open pull requests from a fork. Maintainers with write access may use one short-lived branch in the main repository for each pull request. Do not create additional bridge or refresh branches; delete the head branch when the pull request is merged or closed. Other branches in the main repository are reserved for explicit long-term development efforts that span multiple related pull requests.
 

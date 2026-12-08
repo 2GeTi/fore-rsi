@@ -35,7 +35,7 @@ uv run --no-sync python scripts/verify_e2e.py
 [.github/workflows/ci.yaml](../.github/workflows/ci.yaml) 仅包含一个运行在 `ubuntu-latest` 上的 `verify` 任务，只读权限（`contents: read`）、零外部密钥：
 
 ```text
-pull_request / push (develop, main)
+pull_request / push (main)
   |
   --> pre-commit（YAML/JSON/TOML、actionlint、Python 语法、ruff；涉及 terminal/ 或 docs/assets/ 时含 Linux 与 Windows 目标 rustfmt/clippy）
   --> [仅修改 Markdown 文档或 tasks/*.md 时自动跳过]
@@ -73,9 +73,8 @@ pull_request / push (develop, main)
 
 ## 版本发布流程
 
-1. 在面向 `develop` 的分支中更新 `pyproject.toml` 中的 `version`（及对应的 `uv.lock`），合入 `develop` 后可按需通过 `workflow_dispatch` 触发 `Release` 演练全部 6 个目标产物的构建与净室验证。
-2. 发起并合并从 `develop` 到 `main` 的 Pull Request。
-3. 基于已合入 `main` 的提交打标并推送：
+1. 在面向 `main` 的 Pull Request 中更新 `pyproject.toml` 中的 `version`（及对应的 `uv.lock`），可按需通过 `workflow_dispatch` 触发 `Release` 演练全部 6 个目标产物的构建与净室验证，通过后合入 `main`。
+2. 基于已合入 `main` 的提交打标并推送：
 
 ```bash
 git fetch origin main

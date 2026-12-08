@@ -10321,12 +10321,18 @@ async def verify_checker_pool_and_subagents() -> None:
             raise AssertionError(f"Expected tier-free `explorer_model_yield` in `watchdog_snapshot`, got {wd_snap}")
         del util_before
 
-        # Verify lineage-based continuation streak vs unrelated `start_new_round` probes.
+        # Verify lineage-based continuation streak vs unrelated `start_new_round` probes,
+        # plus `needs_entry_reset` checkpoint persistence across `restore_from_checkpoint`.
         streak_slot_a = sub_wf.exploration.slot("explorer-1")
         streak_slot_b = sub_wf.exploration.slot("explorer-2")
         ex_a = await sub_wf.exploration.ensure_slot_explorer(streak_slot_a)
         ex_b = await sub_wf.exploration.ensure_slot_explorer(streak_slot_b)
         assert ex_a is not None and ex_b is not None
+        streak_slot_a.enter_conclude("1", needs_entry_reset=True)
+        cp_reset = streak_slot_a.to_checkpoint(sub_wf.exploration_pool)
+        if not cp_reset.needs_entry_reset:
+            raise AssertionError("Expected `needs_entry_reset=True` persisted on `ExplorerSlotCheckpoint`.")
+        streak_slot_a.begin_round()
         for idx in range(3):
             p_ws = sub_wf.workspaces_directory / f"indep-probe-{idx}"
             p_ws.mkdir(parents=True, exist_ok=True)

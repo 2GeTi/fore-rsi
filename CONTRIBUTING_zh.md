@@ -73,7 +73,7 @@ uv build
 
 ## 提交 Pull Request
 
-日常开发基于 `develop` 分支推进。除维护者另有说明的发布分支修复外，请将功能、修复、重构与文档类 Pull Request 的目标分支设为 `develop`。
+日常开发直接面向 `main` 分支推进。除维护者另有说明的发布分支修复外，请将功能、修复、重构与文档类 Pull Request 的目标分支设为 `main`。
 
 外部贡献者应从派生仓库（fork）提交 Pull Request。有主仓库写权限的维护者可以为每个 Pull Request 在主仓库创建一个短期分支。不要额外创建用于 CI 中转或刷新检查的分支；Pull Request 合并或关闭后应立即删除源分支。主仓库中的其他分支仅用于承载明确的长期开发任务及其多个关联 Pull Request。
 

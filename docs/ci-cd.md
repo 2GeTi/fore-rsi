@@ -35,7 +35,7 @@ Before importing `forersi`, the script re-executes inside a short-path disposabl
 [.github/workflows/ci.yaml](../.github/workflows/ci.yaml) runs a single `verify` job on `ubuntu-latest` with `permissions: contents: read` and zero external secrets:
 
 ```text
-pull_request / push (develop, main)
+pull_request / push (main)
   |
   --> pre-commit (YAML/JSON/TOML, actionlint, Python syntax, ruff; + Linux & Windows-target rustfmt/clippy when terminal/ or docs/assets/ changes)
   --> [skipped when only Markdown docs or tasks/*.md changed]
@@ -73,9 +73,8 @@ git tag `vX.Y.Z` on `main` (or `workflow_dispatch` dry-run)
 
 ## Releasing a Version
 
-1. Update `version` in `pyproject.toml` (and `uv.lock` if changed) on a branch targeting `develop`, merge to `develop`, and optionally trigger `Release` via `workflow_dispatch` to dry-run all six targets before cutting a tag.
-2. Open and merge a pull request from `develop` into `main`.
-3. Tag the merged `main` commit and push the tag:
+1. Update `version` in `pyproject.toml` (and `uv.lock` if changed) in a pull request targeting `main`, optionally trigger `Release` via `workflow_dispatch` to dry-run all six targets before cutting a tag, and merge to `main`.
+2. Tag the merged `main` commit and push the tag:
 
 ```bash
 git fetch origin main

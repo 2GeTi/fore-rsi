@@ -11,7 +11,7 @@ When developing or modifying ForeRSI itself (its source code, workflows, termina
 [README.md](README.md), and [docs/workflows.md](docs/workflows.md) before planning or editing. When running inside a
 ForeRSI session as a workflow role (`Coordinator`, `Explorer`, `Checker`, `Experimenter`, `Watchdog`, or custom role)
 executing an external task, follow your role prompt and task file directly without reading ForeRSI's own repository
-docs or source code unless the task itself modifies ForeRSI. Active development targets the `develop` branch.
+docs or source code unless the task itself modifies ForeRSI. Active development targets the `main` branch.
 
 ## Core Principles
 
@@ -162,7 +162,7 @@ Trace the complete execution and cleanup path across owning modules before editi
   user session index while sharing reusable assets across sessions under `--cache-dir` (default `./cache/`). Stopped or
   completed sessions can be inspected via `forersi --session <name>` or resumed via `forersi resume --session <name>`;
   pick a fresh session name for isolated test runs and clean up temporary sessions with `forersi delete --session <name>`.
-- Base branches and pull requests on `develop` unless maintainers specify otherwise. External contributors use forks;
+- Base branches and pull requests directly on `main` unless maintainers specify otherwise. External contributors use forks;
   when opening a PR in the main repository with maintainer write access, use one short-lived branch per PR (no bridge
   or refresh branches) and delete the head branch once merged or closed.
 - Keep each PR focused on one responsibility, write Conventional Commit-style English commit messages and PR titles
