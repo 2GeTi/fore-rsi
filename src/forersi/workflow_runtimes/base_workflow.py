@@ -220,6 +220,14 @@ class BaseWorkflow(ABC):
         """Bind read-only prior sessions supplied via `--reference` onto this workflow."""
         self.reference_sessions = tuple(reference_sessions)
 
+    def inspected_session_directories(self) -> tuple[Path, ...]:
+        """Return additional read-only session directories authorized for `inspect_session_trajectories`."""
+        return ()
+
+    def allowed_inspection_roots(self) -> tuple[Path, ...]:
+        """Return parent directories under which sibling/child sessions may be inspected read-only."""
+        return ()
+
     def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
         """Return additional workflow-bound MCP tools registered on `agent` alongside its core tools."""
         _ = agent
@@ -234,6 +242,15 @@ class BaseWorkflow(ABC):
         """Return custom prompt-token rotation threshold for `role_name`, or `None` for runtime defaults."""
         _ = (role_name, continuous)
         return None
+
+    def team_graph_metadata(self) -> dict[str, object]:
+        """Return optional workflow-neutral pool queues and cross-pool links for `AgentTeamGraph`.
+
+        Custom workflows and meta-workflows may return `{"pool_queues": {workgroup: [label, ...]},
+        "active_links": [{"from_workgroup": src, "to_workgroup": dst}, ...]}` so `Work progress`
+        renders arbitrary pool topologies and live collaboration wires without hardcoded role names.
+        """
+        return {}
 
     @classmethod
     def validate_saved_session(cls, session_directory: Path) -> None:
@@ -254,6 +271,38 @@ class BaseWorkflow(ABC):
                 f"and cannot be opened ({error}); delete it with "
                 f"'forersi delete --session {session_directory.name}' or choose a new session name."
             ) from error
+
+    @staticmethod
+    def finalize_paused_session_stop(session_directory: Path, reason: str) -> None:
+        """Finalize an already-paused session offline when the user terminates it from the UI."""
+        from forersi.reporting import BASELINE_ID
+        from forersi.reporting.task_report import write_task_report
+        from forersi.workflow_runtimes.exploration_pool import (
+            ACTIVE_EXPLORATION_STATUSES,
+            ExplorationPool,
+        )
+        from forersi.workflow_runtimes.task import Task
+        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+        task = Task(session_directory)
+        if task.current_task is None:
+            return
+        stop = task.record_operator_stop(reason.strip())
+        pool = ExplorationPool(session_directory)
+        for item in pool.list():
+            if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
+                status = "mature" if item.exploration_id == BASELINE_ID else "retired"
+                pool.update(item.exploration_id, status=status, branch_stop_reason=stop.reason)
+        record_path = (
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        if record_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+                record["state"] = WorkflowState.STOPPED.value
+                record["stop_reason"] = stop.reason
+                write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+        write_task_report(pool, task.current_task.task_submission.goal, outcome=stop.reason)
 
     def collect_usage(
         self,
@@ -599,7 +648,13 @@ class BaseWorkflow(ABC):
                     self.last_published_states_entry = ((st.st_mtime_ns, st.st_size), paused_payload)
             return
 
-        payload = json.dumps({"members": members}, ensure_ascii=False) + "\n"
+        payload_obj: dict[str, object] = {"members": members}
+        if not paused_all:
+            with suppress(Exception):
+                for key, val in self.team_graph_metadata().items():
+                    if key != "members" and val:
+                        payload_obj[key] = val
+        payload = json.dumps(payload_obj, ensure_ascii=False) + "\n"
         try:
             cur_st = states_file.stat()
             cur_sig: tuple[int, int] | None = (cur_st.st_mtime_ns, cur_st.st_size)

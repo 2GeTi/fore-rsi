@@ -69,7 +69,7 @@ class WorkflowConfig:
     STOP_POLL_INTERVAL_SECONDS: ClassVar[float] = 0.1
     STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
 
-    # Built-in workflow (default, inference), workflow directory, .py file, plugin, or module:ClassName target.
+    # Built-in workflow (default, inference, evolve), workflow directory, .py file, plugin, or module:ClassName target.
     workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = "default"
     # Markdown task file to start with. Omit to describe the task in the conversation.
     task: Annotated[Path | None, arg(prefix_name=False, help_behavior_hint="")] = None
@@ -148,6 +148,8 @@ class Config:
     output_dir: Annotated[Path, arg(name="output-dir", prefix_name=False)] = Path("./outputs")
     # Shared reusable cache directory across branches and sessions (repos, builds, environments).
     cache_dir: Annotated[Path, arg(name="cache-dir", prefix_name=False)] = Path("./cache")
+    # Start or resume the session in the background without attaching an interactive terminal client.
+    detach: Annotated[bool, arg(prefix_name=False)] = False
 
     workflow: WorkflowConfig = field(default_factory=WorkflowConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)

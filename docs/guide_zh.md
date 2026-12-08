@@ -148,9 +148,16 @@ ForeRSI 会把每个被引用会话的 `report.md`、`explorations/`、`workspac
 
 ### 演进并直接复用工作流目录
 
-演进工作流直接复用同一套工作流机制，无需单独的元工作流命令开关：在任务中以只读工作流源码目录（例如自定义工作流目录或内置工作流副本）作为基线 `#0`，在隔离的候选目录（`workspaces/<id>-<name>/`）中修改编排代码、提示词与内置资产并完成干跑、单步重演及任务实测；产出的任意 `mature` 工作流目录可直接通过 `--workflow <dir>` 运行新任务：
+通过内置的 `--workflow evolve` 工作流迭代层元工作流（采用 `Coordinator`、`Designer`、`Supervisor` 专属三角色体系，不设任务层的 `Explorer`、`Experimenter` 与独立 `Checker` 池），既可以在尚无起始工作流时从零设计首版 `v1` 工作流，也可以伴随在跑或 `--reference` 第一层会话持续演进已有 `#0` 工作流：`Designer` 在隔离候选目录（`workspaces/<id>-<name>/`）中完成构建重构、`<5s` 确定性预检与历史回放，并在每次修改时自动将旧版代码归档至 `explorations/<id>-<name>/archive/rev-<k>/`；`Supervisor` 兼任候选审校（`review_workflow_candidate`）并全权管控内层会话生命周期（`start`、`steer`、`hot_switch`、`resume`、`relaunch_with_reference`、`stop`）：
 
 ```bash
+# 启动第二层工作流监督与迭代会话
+forersi --session evolve-inference \
+  --workflow evolve \
+  --reference sglang-round1 \
+  --task tasks/workflow-evolution/evolve-inference_zh.md
+
+# 将产出的任意 mature 候选工作流目录直接用于新任务
 forersi --session sglang-next \
   --workflow outputs/evolve-inference/workspaces/3-streamlined-inference \
   --harness pi \
@@ -159,7 +166,7 @@ forersi --session sglang-next \
 ```
 
 - 目录即工作流、开箱即用：任意包含 `workflow.py`（及可选同级 `.py` 模块、`prompts/` 覆盖模板与 `knowledge_base/` 条目）的目录均可通过 `--workflow <dir>` 直接加载，无需额外包装清单，也可直接作为下一轮工作流演进的 `#0` 代码空间。
-- 故障隔离在线热切换：向运行中会话的 `<session>/runtime/.workflow-switch` 写入候选工作流目录路径（或调用 `DefaultWorkflow.activate_workflow_directory`），即可将新开节点、新批次审查与角色池配比平滑切换至新版工作流，同时保持在途节点按启动时版本收口，并在遇到未捕获钩子或模板异常时毫秒级自动回退。
+- 全生命周期切换与自动归档：通过预检与 `Supervisor` 审校的候选工作流可通过 `hot_switch`（写入 `runtime/.workflow-switch`，自动将旧版内层工作流归档至 `runtime/workflow_archive/`，在途节点绑定启动版本收口，未捕获异常毫秒级自动回退）零中断生效，通过 `resume`（`forersi resume --detach --workflow <dir>`）在保留已有探索谱系与温热缓存的前提下重载完整工作流类，或通过 `relaunch_with_reference`（`forersi run --detach --session <new> --reference <old> --workflow <dir>`）继承历史经验开启干净新会话。
 
 ### 由外部操作员手动执行实验
 

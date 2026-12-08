@@ -7,8 +7,8 @@ Reference for `forersi` commands, options, exit codes, and session files. For ta
 ## Synopsis
 
 ```text
-forersi [SESSION_OPTIONS] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
-forersi [SESSION_OPTIONS] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [LOGGING_OPTIONS] resume
+forersi [SESSION_OPTIONS] [--detach] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
+forersi [SESSION_OPTIONS] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [LOGGING_OPTIONS] resume
 forersi [LOGGING_OPTIONS] [--output-dir PATH] list
 forersi [LOGGING_OPTIONS] [--output-dir PATH] stop --session NAME
 forersi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME
@@ -42,7 +42,7 @@ forersi --session sglang-round2 \
   --task tasks/inference-optimization/sglang-throughput.md
 ```
 
-- Requires an interactive terminal (`stdin` and `stdout` connected to a TTY).
+- Requires an interactive terminal (`stdin` and `stdout` connected to a TTY) unless `--detach` is passed. With `--detach`, ForeRSI starts the session's terminal server and workflow host in the background (requiring pre-configured non-interactive backend credentials), prints the started session path to `stdout`, and returns immediately without attaching a foreground UI—also safe to run from automation scripts or an outer `--workflow evolve` session.
 - Omitting the positional command starts a new workflow when the session name (`default` if `--session` is omitted) has no saved `runtime/workflow.json`, or opens the existing session when `runtime/workflow.json` already exists and no conflicting `--workflow`, `--task`, `--harness`, or `--reference` flag was supplied. If the existing session is stopped and backend credentials are available, ForeRSI mounts the Coordinator in standby so you can resume execution anytime by clicking `▶ Resume` in the left sidebar or messaging the Coordinator.
 - Passing `run` (or supplying a different `--workflow`, `--task`, `--harness`, or `--reference` when the session already exists) fails with exit code `2` (or `1` if only a terminal snapshot exists) when the session name is already in use.
 - Before creating a new session, ForeRSI installs the selected backend CLI if absent and runs its credential check (`ensure_authenticated`), prompting interactively in the terminal when login or workspace trust is required.
@@ -61,7 +61,7 @@ forersi resume --session sglang-throughput --model gpt-5.4 --effort high
 forersi resume --session sglang-throughput --workflow outputs/sglang-throughput/meta_workflow
 ```
 
-- Requires an interactive terminal and an existing saved session (`default` when `--session` is omitted); exits with code `2` if the session does not exist or if `--task`, `--harness`, or `--reference` is supplied.
+- Requires an interactive terminal unless `--detach` is passed, and requires an existing saved session (`default` when `--session` is omitted); exits with code `2` if the session does not exist or if `--task`, `--harness`, or `--reference` is supplied.
 - Reattaches directly when the session is already `running`, or verifies backend CLI authentication and resumes execution when `stopped`, `interrupted`, `failed`, or `completed`.
 - Continues in-flight exploration workgroups, candidate checkouts, and queued/interrupted experiments automatically when no task-wide stop was latched (having Experimenters inspect and clean up interrupted test resources on restart), or opens in interactive Coordinator mode when a prior `time_budget`, `token_budget`, `cost_budget`, `stop_conditions`, or user `stop_workflow` (`operator`) latch or `completed` state awaits updated user instructions.
 
@@ -135,6 +135,7 @@ forersi delete --session sglang-throughput
 | `--session STR` | `default` (required for `stop` and `delete`; rejected by `list`) | Session identifier shared by the workflow record and ForeRSI terminal workspace; must be a single directory name |
 | `--output-dir PATH` | `./outputs` | Root directory for per-session deliverables and runtime state (`<output-dir>/<session>/`) and unbound `list` scans. Relative paths resolve from the current Git repository root (or working directory outside Git). Once created, each session name stays bound to its original output directory for the current user |
 | `--cache-dir PATH` | `./cache` | Shared reusable cache root across branches and sessions (`repos/`, `build/`, `envs/`, `workflows/<workflow>/`). Accepted on new runs and `resume`; preserved when deleting a session |
+| `--detach` | `false` | Launch or resume the session's terminal server and workflow host in the background without attaching a foreground TUI (`run`, default new-session launch, and `resume` only; rejected by `list`, `stop`, and `delete`, and requires `forersi resume --detach --session NAME` when targeting an existing session) |
 
 ### Workflow options
 
@@ -142,7 +143,7 @@ forersi delete --session sglang-throughput
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | Built-in workflow (`default` or `inference`), installed `forersi.workflows` plugin, workflow directory containing `workflow.py` (with optional sibling `.py` modules, `prompts/`, and `knowledge_base/`), `<path/to/file.py>[:ClassName]` module, or Python `module:ClassName` target |
+| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | Built-in workflow (`default`, `inference`, or `evolve`), installed `forersi.workflows` plugin, workflow directory containing `workflow.py` (with optional sibling `.py` modules, `prompts/`, and `knowledge_base/`), `<path/to/file.py>[:ClassName]` module, or Python `module:ClassName` target |
 | `--task PATH` | None | Markdown task file resolved relative to the current working directory and sent automatically to the entry agent at startup |
 | `--reference SESSION [SESSION ...]` | None | One or more existing prior session names exposed read-only (`report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, `shared/`) so the new team can selectively adopt compatible `mature` frontier nodes and `knowledge_base/` entries as its starting point or inspect code and findings without mutating earlier sessions. Accepts space-separated names (`--reference s1 s2`) or repeated `--reference` flags |
 | `--harness {pi,codex,claude,agy}` | `pi` | Default native agent CLI runtime for the entry agent and roles without an explicit `harness` allocation (`antigravity` is also accepted as an alias) |

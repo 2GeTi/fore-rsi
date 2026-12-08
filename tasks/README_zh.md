@@ -31,4 +31,4 @@ forersi --session sglang-throughput \
 
 | 任务 | 目标与评测方式 | 团队规模与预算 |
 | --- | --- | --- |
-| [演进 Inference 推理工作流](workflow-evolution/evolve-inference_zh.md) | 以 `src/forersi/rsi_workflows/inference` 副本作为基线 `#0`，结合 `--reference` 一手轨迹穿透归因、前向逻辑推演、`<30s` 确定性加载/钩子预检，以及 `runtime/.workflow-switch` 在线热切换或稀缺内层切片实测，交付可直接通过 `--workflow <dir>` 复用的工作流目录 | 2 Explorer、弹性 Checker 审查池、1 Experimenter、1 Watchdog |
+| [演进 Inference 推理工作流](workflow-evolution/evolve-inference_zh.md) | 使用 `--workflow evolve` 以 `src/forersi/rsi_workflows/inference` 快照作为基线 `#0`（或从零冷启动构建首版），结合实时一手轨迹穿透监督（`inspect_session_trajectories`）、`Designer` 异步重构与历史代码自动归档（`preflight_workflow_directory` + 历史回放）以及 `Supervisor` 独立审校与内层全生命周期切换（`hot_switch`、`resume`、`relaunch_with_reference`），交付可直接通过 `--workflow <dir>` 复用的工作流目录 | 1 Designer（`high`）、1 异构家族 Supervisor（`high`） |

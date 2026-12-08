@@ -89,6 +89,8 @@ from .subflows.watchdog_subflow import run_watchdog_subflow
 from .workspaces import reclaim_retired_workspaces
 
 WORKFLOW_SWITCH_REQUEST_NAME = ".workflow-switch"
+SUPERVISOR_STEER_REQUEST_NAME = ".supervisor-steer"
+SUPERVISOR_STEER_RECEIPT_NAME = "supervisor_steer_receipt.json"
 ACTIVE_WORKFLOW_STATE_NAME = "active_workflow.json"
 SCHEDULING_TASK_FIELDS: dict[str, Any] = {
     "agent_team": {
@@ -733,8 +735,19 @@ class DefaultWorkflow(BaseWorkflow):
                 payload = json.loads(state_file.read_text(encoding="utf-8"))
                 if isinstance(payload, dict) and payload.get("status") == "active":
                     raw_dir = str(payload.get("workflow_dir") or "").strip()
-                    if raw_dir and Path(raw_dir).is_dir():
+                    saved_host = str(payload.get("host_workflow_spec") or "").strip()
+                    cur_host = str(self.config.workflow_name).strip()
+                    if (
+                        raw_dir
+                        and Path(raw_dir).is_dir()
+                        and (not saved_host or saved_host == cur_host)
+                        and Path(raw_dir).resolve()
+                        != (Path(cur_host).resolve() if Path(cur_host).exists() else None)
+                    ):
                         self.mount_workflow_overlay(Path(raw_dir))
+                    elif saved_host and saved_host != cur_host:
+                        state_file.unlink(missing_ok=True)
+        self.restore_pinned_node_overlays()
 
     def build_resume_notice(self, needs_operator_update: bool) -> str:
         """Build a concise inbox summary orienting the resumed Coordinator."""
@@ -1244,9 +1257,51 @@ class DefaultWorkflow(BaseWorkflow):
         """Return `<session>/runtime/.workflow-switch` polled for live workflow directory switches."""
         return WorkflowRunner.runtime_directory(session_directory) / WORKFLOW_SWITCH_REQUEST_NAME
 
+    @staticmethod
+    def supervisor_steer_request_path(session_directory: Path) -> Path:
+        """Return `<session>/runtime/.supervisor-steer` polled for Layer-2 surgical steering."""
+        return WorkflowRunner.runtime_directory(session_directory) / SUPERVISOR_STEER_REQUEST_NAME
+
     def active_workflow_state_path(self) -> Path:
         """Return `<session>/runtime/active_workflow.json` recording active/rolled-back switches."""
         return WorkflowRunner.runtime_directory(self.session_directory) / ACTIVE_WORKFLOW_STATE_NAME
+
+    @staticmethod
+    def supervisor_steer_receipt_path(session_directory: Path) -> Path:
+        """Return `<session>/runtime/supervisor_steer_receipt.json` written after steering requests."""
+        return WorkflowRunner.runtime_directory(session_directory) / SUPERVISOR_STEER_RECEIPT_NAME
+
+    def active_workflow_source(self) -> str:
+        """Return the canonical workflow spec or mounted overlay directory governing new nodes."""
+        overlay = self.dispatch_overlay(self.active_overlay)
+        if overlay is not None:
+            return str(overlay.package_dir)
+        return str(self.config.workflow_name)
+
+    def restore_pinned_node_overlays(self) -> None:
+        """Reconstruct `self.node_overlays` from persisted `ExplorationItem.workflow_source` on resume."""
+        current_source = self.active_workflow_source()
+        root_source = str(self.config.workflow_name)
+        cached_by_dir: dict[Path, WorkflowOverlay] = {}
+        for item in self.exploration_pool.list():
+            eid = item.exploration_id
+            src = item.workflow_source
+            if not eid or eid == BASELINE_ID or item.status not in ACTIVE_EXPLORATION_STATUSES:
+                continue
+            if not src or src == current_source:
+                continue
+            if src == root_source:
+                self.node_overlays[eid] = None
+                continue
+            src_path = Path(src).expanduser()
+            if not src_path.is_dir():
+                continue
+            resolved = src_path.resolve()
+            if resolved not in cached_by_dir:
+                with suppress(Exception):
+                    cached_by_dir[resolved] = self.build_workflow_overlay(resolved)
+            if resolved in cached_by_dir:
+                self.node_overlays[eid] = cached_by_dir[resolved]
 
     def pin_node_workflow(self, exploration_id: str) -> None:
         """Pin the workflow version active when `exploration_id` starts so in-flight rules stay consistent."""
@@ -1275,8 +1330,8 @@ class DefaultWorkflow(BaseWorkflow):
             return None
         return overlay
 
-    def mount_workflow_overlay(self, candidate_dir: Path) -> WorkflowOverlay:
-        """Load `<candidate_dir>/workflow.py` in an isolated namespace and activate it onto `self`."""
+    def build_workflow_overlay(self, candidate_dir: Path) -> WorkflowOverlay:
+        """Load and smoke-render `<candidate_dir>/workflow.py` into a `WorkflowOverlay` without mounting."""
         loaded_cls = load_workflow_class_from_directory(candidate_dir)
         if not issubclass(loaded_cls, DefaultWorkflow):
             raise TypeError(
@@ -1286,7 +1341,9 @@ class DefaultWorkflow(BaseWorkflow):
         delegate.__dict__ = self.__dict__
         resolved_dir = candidate_dir.expanduser().resolve()
         extra_prompts = tuple(Path(p).resolve() for p in getattr(loaded_cls, "prompts_dirs", ()))
-        merged_prompts = tuple(dict.fromkeys((*extra_prompts, *(Path(p).resolve() for p in type(self).prompts_dirs))))
+        merged_prompts = tuple(
+            dict.fromkeys((*extra_prompts, *(Path(p).resolve() for p in type(self).prompts_dirs)))
+        )
         extra_kb = tuple(Path(p).resolve() for p in getattr(loaded_cls, "knowledge_base_dirs", ()))
         merged_kb = tuple(dict.fromkeys((*extra_kb, *self.base_knowledge_roots)))
         overlay = WorkflowOverlay(
@@ -1296,7 +1353,6 @@ class DefaultWorkflow(BaseWorkflow):
             prompts_dirs=merged_prompts,
             knowledge_base_dirs=merged_kb,
         )
-        # Smoke-render core system prompts before switching so broken templates never mount.
         overlay_ctx = dict(self.extra_prompt_context())
         extra_fn = getattr(loaded_cls, "extra_prompt_context", None)
         if callable(extra_fn) and extra_fn is not DefaultWorkflow.extra_prompt_context:
@@ -1318,13 +1374,25 @@ class DefaultWorkflow(BaseWorkflow):
             "watchdog/system.j2",
         ):
             render_prompt_from_dirs(tpl, overlay.prompts_dirs, test_ctx)
+        return overlay
 
+    def mount_workflow_overlay(self, candidate_dir: Path) -> WorkflowOverlay:
+        """Load `<candidate_dir>/workflow.py` in an isolated namespace and activate it onto `self`."""
+        overlay = self.build_workflow_overlay(candidate_dir)
         if self.active_overlay is not None and self.active_overlay.package_dir != overlay.package_dir:
             self.overlay_fallback_stack.append(self.active_overlay)
         self.active_overlay = overlay
         self.apply_active_overlay_assets()
-        self.write_workflow_switch_state("active", workflow_dir=resolved_dir, class_name=loaded_cls.__name__)
-        logger.info("Activated live workflow directory {} ({})", resolved_dir, loaded_cls.__name__)
+        self.write_workflow_switch_state(
+            "active",
+            workflow_dir=overlay.package_dir,
+            class_name=overlay.workflow_cls.__name__,
+        )
+        logger.info(
+            "Activated live workflow directory {} ({})",
+            overlay.package_dir,
+            overlay.workflow_cls.__name__,
+        )
         return overlay
 
     async def activate_workflow_directory(self, candidate_dir: Path) -> WorkflowOverlay:
@@ -1337,9 +1405,12 @@ class DefaultWorkflow(BaseWorkflow):
         return overlay
 
     async def watch_workflow_switches(self) -> None:
-        """Watch `<session>/runtime/.workflow-switch` for live workflow directory switch requests."""
+        """Watch `<session>/runtime/.workflow-switch` and `.supervisor-steer` for Layer-2 controls."""
         request_file = self.workflow_switch_request_path(self.session_directory)
+        steer_file = self.supervisor_steer_request_path(self.session_directory)
         while not self.shutting_down:
+            if steer_file.is_file():
+                await self.consume_supervisor_steer_requests(steer_file)
             if request_file.is_file():
                 raw_target = ""
                 try:
@@ -1360,6 +1431,163 @@ class DefaultWorkflow(BaseWorkflow):
                             error=tb,
                         )
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
+
+    async def consume_supervisor_steer_requests(self, steer_file: Path) -> None:
+        """Execute surgical Layer-2 Supervisor nudges, queue cancellations, direction injections, & rebalances."""
+        try:
+            raw_lines = steer_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return
+        finally:
+            steer_file.unlink(missing_ok=True)
+
+        nudged: list[str] = []
+        cancelled: list[str] = []
+        skipped_cancels: list[str] = []
+        queued_dirs: list[str] = []
+        rebalance_summary: dict[str, object] = {}
+        errors: list[str] = []
+        last_request_id: str | None = None
+
+        for raw_line in raw_lines:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if isinstance(req_id := payload.get("request_id"), str) and req_id:
+                last_request_id = req_id
+
+            target = str(payload.get("target") or "").strip()
+            message = str(payload.get("message") or "").strip()
+            nudges_map: dict[str, str] = {}
+            if target and message:
+                nudges_map[target] = message
+            if isinstance(extra_nudges := payload.get("nudges"), dict):
+                for k, v in extra_nudges.items():
+                    ks, vs = str(k).strip(), str(v).strip()
+                    if ks and vs:
+                        nudges_map[ks] = vs
+
+            for tgt, msg in nudges_map.items():
+                lower_target = tgt.lower()
+                if lower_target in ("watchdog", "watchdogs"):
+                    self.request_watchdog_review(f"Layer-2 Supervisor: {msg}")
+                    nudged.append("watchdog")
+                    continue
+                notice = f"[Layer-2 Supervisor] {msg}"
+                if lower_target == "all_explorers":
+                    ex_group = self.workgroups.workgroups_by_name.get(EXPLORERS_WORKGROUP_NAME)
+                    if ex_group is not None:
+                        for member in ex_group.members_of_role(ExplorerAgent):
+                            await self.deliver_agent_notice(member, notice, steer=True)
+                            nudged.append(member.get_full_name())
+                    continue
+                for group in self.workgroups.values():
+                    for member in group.agents.values():
+                        if isinstance(member, CoordinatorAgent):
+                            continue
+                        if tgt in (member.get_full_name(), member.agent_name):
+                            await self.deliver_agent_notice(member, notice, steer=True)
+                            nudged.append(member.get_full_name())
+
+            if (
+                isinstance(cancels := payload.get("cancel_queued_experiments"), dict)
+                and not self.task.should_stop
+            ):
+                for raw_id, raw_reason in cancels.items():
+                    item_id = str(raw_id).strip()
+                    reason = str(raw_reason).strip()
+                    if not item_id or not reason:
+                        continue
+                    note = f"[Layer-2 Supervisor] {reason}"
+                    if hasattr(self, "experiments"):
+                        ok = self.experiments.cancel_queued_experiment(item_id, note)
+                    else:
+                        try:
+                            queued_item = self.exploration_pool.get(item_id)
+                        except (FileNotFoundError, KeyError):
+                            queued_item = None
+                        ok = bool(
+                            queued_item is not None
+                            and item_id != BASELINE_ID
+                            and queued_item.status == "queued_for_experiment"
+                            and item_id not in self.checkpoint.interrupted_runs
+                        )
+                        if ok:
+                            self.exploration_pool.update(
+                                item_id,
+                                status="retired",
+                                branch_stop_reason=f"Retired from experiment queue by Supervisor: {note}",
+                            )
+                    if ok:
+                        cancelled.append(item_id)
+                    else:
+                        skipped_cancels.append(item_id)
+
+            if (
+                isinstance(directions := payload.get("requested_directions"), list)
+                and not self.task.should_stop
+            ):
+                checkpoint_dirty = False
+                for raw_dir in dict.fromkeys(str(d).strip() for d in directions if str(d).strip()):
+                    if hasattr(self, "exploration"):
+                        self.exploration.request_direction(raw_dir)
+                    else:
+                        self.checkpoint.requested_directions.append(raw_dir)
+                        checkpoint_dirty = True
+                    queued_dirs.append(raw_dir)
+                if checkpoint_dirty:
+                    save_checkpoint(self.session_directory, self.checkpoint)
+
+            raw_quotas = payload.get("role_quotas")
+            raw_allocs = payload.get("role_allocations")
+            raw_units = payload.get("experiment_resource_units")
+            if (
+                isinstance(raw_quotas, dict)
+                or isinstance(raw_allocs, dict)
+                or isinstance(raw_units, dict)
+            ) and not self.task.should_stop:
+                try:
+                    parsed_allocs: dict[str, list[AgentAllocation]] | None = None
+                    if isinstance(raw_allocs, dict):
+                        parsed_allocs = {
+                            str(role): [
+                                AgentAllocation.model_validate(entry)
+                                for entry in entries
+                                if isinstance(entry, dict)
+                            ]
+                            for role, entries in raw_allocs.items()
+                            if isinstance(entries, list)
+                        }
+                    reb = await self.apply_watchdog_rebalance(
+                        reviewed_revision=self.task.current_task,
+                        role_quotas=raw_quotas if isinstance(raw_quotas, dict) else None,
+                        role_allocations=parsed_allocs,
+                        experiment_resource_units=raw_units if isinstance(raw_units, dict) else None,
+                    )
+                    rebalance_summary.update(reb)
+                except (ValueError, TypeError) as error:
+                    errors.append(str(error))
+
+        receipt = {
+            "request_id": last_request_id,
+            "nudged": nudged,
+            "cancelled_queued_experiments": cancelled,
+            "skipped_queued_cancellations": skipped_cancels,
+            "queued_directions": queued_dirs,
+            **rebalance_summary,
+            "errors": errors,
+        }
+        with suppress(OSError):
+            write_private_text(
+                self.supervisor_steer_receipt_path(self.session_directory),
+                json.dumps(receipt, ensure_ascii=False, indent=2) + "\n",
+            )
 
     def apply_active_overlay_assets(self) -> None:
         """Synchronize `knowledge_base.builtin_roots`, `explorer_quota_cap`, tools, and idle prompts."""
@@ -1483,6 +1711,7 @@ class DefaultWorkflow(BaseWorkflow):
             "status": status,
             "workflow_dir": str(workflow_dir),
             "class_name": class_name,
+            "host_workflow_spec": str(self.config.workflow_name),
             "fallback_dir": str(fallback_dir) if fallback_dir is not None else None,
             "error": error,
         }

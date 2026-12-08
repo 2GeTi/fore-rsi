@@ -148,9 +148,16 @@ ForeRSI exposes each referenced session's `report.md`, `explorations/`, `workspa
 
 ### Evolve and reuse workflow directories
 
-Evolving a workflow uses the exact same workflow mechanism rather than a separate meta-workflow flag: point a session's task at a read-only workflow source directory (such as a copy of `src/forersi/rsi_workflows/inference` or a custom workflow folder) as baseline `#0`, evaluate candidate workflow directories (`workspaces/<id>-<name>/`) across static dry-runs, step replays, and task sessions, and run any resulting `mature` workflow directory directly on new tasks:
+Use the built-in `--workflow evolve` meta-workflow (`Coordinator`, `Designer`, `Supervisor`—replacing Task-Layer `Explorer`, `Experimenter`, and separate `Checker` pools) either to design an initial `v1` workflow from scratch or to supervise and evolve an existing `#0` workflow alongside live or `--reference` Layer-1 sessions. `Designer` authors and preflights candidate directories (`workspaces/<id>-<name>/`, automatically archiving prior revisions under `explorations/<id>-<name>/archive/rev-<k>/`), while `Supervisor` reviews candidates (`review_workflow_candidate`) and operates the inner session across `start`, `steer`, `hot_switch`, `resume`, `relaunch_with_reference`, and `stop`:
 
 ```bash
+# Run Layer-2 workflow supervision and evolution
+forersi --session evolve-inference \
+  --workflow evolve \
+  --reference sglang-round1 \
+  --task tasks/workflow-evolution/evolve-inference.md
+
+# Run any resulting mature candidate workflow directory directly on new tasks
 forersi --session sglang-next \
   --workflow outputs/evolve-inference/workspaces/3-streamlined-inference \
   --harness pi \
@@ -159,7 +166,7 @@ forersi --session sglang-next \
 ```
 
 - Directory-first reuse: Any directory containing `workflow.py` (plus optional sibling `.py` modules, `prompts/` template overrides, and `knowledge_base/` entries) loads out of the box via `--workflow <dir>` without wrapper manifests, and can serve as `#0` for subsequent evolution rounds.
-- Fault-isolated live switching: Writing a validated candidate directory path to `<session>/runtime/.workflow-switch` (or calling `DefaultWorkflow.activate_workflow_directory`) switches new nodes, reviews, and pool quotas onto the candidate workflow while keeping in-flight nodes on their starting snapshot and rolling back automatically in under a millisecond if a hook or template raises an unhandled error.
+- Smooth inner lifecycle switching and archival: Reviewed candidates can activate on a live inner session via `hot_switch` (`runtime/.workflow-switch`, archiving the prior inner workflow under `runtime/workflow_archive/`, keeping in-flight nodes on their starting snapshot, and rolling back in `<1ms` on faults), reload the full workflow class while preserving lineage via `resume` (`forersi resume --detach --workflow <dir>`), or start a clean detached inner run inheriting history via `relaunch_with_reference` (`forersi run --detach --session <new> --reference <old> --workflow <dir>`).
 
 ### Run experiments yourself (external operator mode)
 

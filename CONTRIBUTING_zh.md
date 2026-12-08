@@ -18,11 +18,11 @@ uv tool install --python 3.13 -e .
 
 | 路径 | 职责说明 |
 | --- | --- |
-| `src/forersi/__init__.py` | 按需延迟加载的公开 SDK 导出符号（`BaseWorkflow`、`SharedCache`、`BaseAgent`、`DefaultWorkflow`、`InferenceWorkflow`、`KnowledgeBase`、`Workgroup`、`Workgroups`、`AgentScheduler`、`ExpectedToolCalls`、`record_knowledge_entry`、`remove_knowledge_entry`、`register_agent_tool` 及配置与状态类型）。 |
+| `src/forersi/__init__.py` | 按需延迟加载的公开 SDK 导出符号（`BaseWorkflow`、`SharedCache`、`BaseAgent`、`DefaultWorkflow`、`InferenceWorkflow`、`WorkflowEvolutionWorkflow`、`preflight_workflow_directory`、`KnowledgeBase`、`Workgroup`、`Workgroups`、`AgentScheduler`、`ExpectedToolCalls`、`record_knowledge_entry`、`remove_knowledge_entry`、`register_agent_tool` 及配置与状态类型）。 |
 | `src/forersi/cli/`、`main.py` | 命令行参数解析、组合校验与顶层命令分发。 |
 | `src/forersi/sessions/` | 独立工作流宿主进程启动与待命/恢复编排（`host.py`）、会话文件锁，以及基于 SQLite 的会话存储绑定管理（`manager.py`：`list`、`stop`、`delete`）。 |
 | `src/forersi/workflow_runtimes/` | 与具体工作流无关的运行时底座：`BaseWorkflow`、`SharedCache`、`WorkflowRunner`、`BaseAgent`、`Workgroups`、`AgentScheduler`、`Task`、`ExplorationPool`、`ExperimentReport`、`WatchdogReports`、`KnowledgeBase` 与 `trajectory_digest`。 |
-| `src/forersi/rsi_workflows/` | 工作流发现与加载（支持 `forersi.workflows` 插件入口点、含 `workflow.py` 的工作流目录、`<file.py>[:ClassName]` 与 `module:ClassName` 路径）以及内置 `default`（`DefaultWorkflow`）与 `inference`（`InferenceWorkflow`）工作流。架构与扩展接口详见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
+| `src/forersi/rsi_workflows/` | 工作流发现与加载（支持 `forersi.workflows` 插件入口点、含 `workflow.py` 的工作流目录、`<file.py>[:ClassName]` 与 `module:ClassName` 路径）以及内置 `default`（`DefaultWorkflow`）、`inference`（`InferenceWorkflow`）与 `evolve`（`WorkflowEvolutionWorkflow`）工作流。架构与扩展接口详见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
 | `src/forersi/agent_runtimes/` | 原生 Agent CLI 适配层（`pi`、`codex`、`claude_code`、`antigravity`）、安装与登录凭据检查、跨后端用量统计与模型定价（`usage.py`、`usage_store.py`、`pricing.py` 及各适配器下的 `<adapter>/usage.py`），以及本地回环 MCP 工具宿主（[tool_mcp.py](src/forersi/agent_runtimes/tool_mcp.py)、`tool_stdio.py`）。 |
 | `src/forersi/reporting/` | 实时 `report.md` 与 `explorations/frontier_brief.md` 渲染、基线对比汇总表与 Matplotlib 趋势图生成。 |
 | `src/forersi/ui/tui/` | 终端工作区编排以及基于 Textual 的 `Work progress` 进展界面（探索图、团队视图、概览、成本、消息空间与知识库标签页）。 |

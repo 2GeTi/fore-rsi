@@ -546,6 +546,7 @@ def agent_sort_key(agent_name: str) -> tuple[int, str, int]:
     """Order `explorer` before `checker` within a workgroup and sort numbered suffixes numerically."""
     role_rank = {
         "coordinator": 0,
+        "supervisor": 1,
         "watchdog": 1,
         "explorer": 2,
         "checker": 3,
@@ -558,8 +559,10 @@ def agent_sort_key(agent_name: str) -> tuple[int, str, int]:
 
 
 def format_jsonl_messages(path: Path) -> str:
-    """Extract readable user and assistant turns from a Pi, Claude Code, or Codex `.jsonl` file."""
+    """Extract readable user prompts, assistant turns, reasoning hints, and tool calls from JSONL."""
     chunks: list[str] = []
+    codex_event_fallback: list[str] = []
+    has_codex_response_items = False
     try:
         with path.open(encoding="utf-8", errors="replace") as handle:
             for raw in handle:
@@ -572,10 +575,62 @@ def format_jsonl_messages(path: Path) -> str:
                     continue
                 if not isinstance(entry, dict):
                     continue
+                rec_type = entry.get("type")
+                payload = entry.get("payload")
+                if rec_type == "response_item" and isinstance(payload, dict):
+                    ptype = payload.get("type")
+                    if ptype == "message":
+                        role = payload.get("role")
+                        text = extract_content_text(payload.get("content"))
+                        if not text:
+                            continue
+                        if role == "user":
+                            has_codex_response_items = True
+                            chunks.append(
+                                "\n".join(f"\x1b[1;36m> {ln}\x1b[0m" for ln in text.splitlines())
+                            )
+                        elif role in ("assistant", "agent"):
+                            has_codex_response_items = True
+                            chunks.append(text)
+                    elif ptype in ("function_call", "custom_tool_call") and isinstance(
+                        tname := payload.get("name"), str
+                    ):
+                        has_codex_response_items = True
+                        raw_args = payload.get("arguments") or payload.get("input")
+                        parsed_args: object = raw_args
+                        if isinstance(raw_args, str) and raw_args.lstrip().startswith("{"):
+                            try:
+                                parsed_args = json.loads(raw_args)
+                            except ValueError:
+                                parsed_args = None
+                        hint = format_tool_input_hint(parsed_args)
+                        chunks.append(f"  \x1b[32m• {tname}\x1b[0m{hint}")
+                    elif ptype == "reasoning":
+                        summary_txt = extract_content_text(payload.get("summary"))
+                        if summary_txt:
+                            lines = [ln.strip() for ln in summary_txt.splitlines() if ln.strip()]
+                            if lines:
+                                has_codex_response_items = True
+                                chunks.append(f"  \x1b[2;3m· {lines[-1][:120]}\x1b[0m")
+                    continue
+                if rec_type == "event_msg" and isinstance(payload, dict):
+                    ev_type = payload.get("type")
+                    ev_msg = payload.get("message")
+                    if isinstance(ev_msg, str) and ev_msg.strip():
+                        if ev_type == "user_message":
+                            codex_event_fallback.append(
+                                "\n".join(
+                                    f"\x1b[1;36m> {ln}\x1b[0m" for ln in ev_msg.strip().splitlines()
+                                )
+                            )
+                        elif ev_type == "agent_message":
+                            codex_event_fallback.append(ev_msg.strip())
+                    continue
+
                 msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
                 role = msg.get("role") or entry.get("type")
-                content = msg.get("content")
-                text = extract_content_text(content)
+                raw_content = msg.get("content") if msg.get("content") is not None else msg.get("text")
+                text = extract_content_text(raw_content)
                 if not text:
                     continue
                 if role == "user":
@@ -585,7 +640,18 @@ def format_jsonl_messages(path: Path) -> str:
                     chunks.append(text)
     except OSError:
         return ""
+    if not has_codex_response_items and codex_event_fallback:
+        chunks.extend(codex_event_fallback)
     return "\n\n".join(chunks)
+
+
+def format_tool_input_hint(raw_in: object) -> str:
+    """Format a compact one-field argument preview for a tool call block."""
+    if isinstance(raw_in, dict):
+        for key in ("file_path", "path", "command", "pattern", "description", "session_name"):
+            if isinstance(val := raw_in.get(key), str) and val.strip():
+                return f" \x1b[2m{val.strip()[:72]}\x1b[0m"
+    return ""
 
 
 def extract_content_text(content: object) -> str:
@@ -607,12 +673,7 @@ def extract_content_text(content: object) -> str:
                     tool_name := item.get("name"), str
                 ):
                     raw_in = item.get("input") or item.get("arguments")
-                    hint = ""
-                    if isinstance(raw_in, dict):
-                        for key in ("file_path", "path", "command", "pattern", "description"):
-                            if isinstance(val := raw_in.get(key), str) and val.strip():
-                                hint = f" \x1b[2m{val.strip()[:72]}\x1b[0m"
-                                break
+                    hint = format_tool_input_hint(raw_in)
                     parts.append(f"  \x1b[32m• {tool_name}\x1b[0m{hint}")
                 else:
                     text = item.get("text")

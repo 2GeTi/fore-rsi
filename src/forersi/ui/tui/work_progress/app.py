@@ -240,6 +240,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.task_budgets = TaskBudgets()
         self.task_goal_sig: tuple[Path, int, int] | None = None
         self.task_stop: TaskStop | None = None
+        self.workflow_name: str = ""
         self.workflow_state: WorkflowState | None = None
         self.stop_reason: str | None = None
         self.standby_live = False
@@ -403,6 +404,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             shared_entries,
             team_snapshot,
         ) = await asyncio.to_thread(self.poll_disk_snapshot)
+        workflow_name = (
+            str(workflow.get("workflow_name") or "") if workflow is not None else ""
+        )
         state = (
             None
             if workflow is None
@@ -421,6 +425,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             task_goal,
             task_budgets,
             task_stop,
+            workflow_name,
             state,
             standby_live,
             stop_reason,
@@ -437,6 +442,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             self.task_goal,
             self.task_budgets,
             self.task_stop,
+            self.workflow_name,
             self.workflow_state,
             self.standby_live,
             self.stop_reason,
@@ -454,6 +460,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 self.task_goal,
                 self.task_budgets,
                 self.task_stop,
+                self.workflow_name,
                 self.workflow_state,
                 self.standby_live,
                 self.stop_reason,
@@ -468,6 +475,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 task_goal,
                 task_budgets,
                 task_stop,
+                workflow_name,
                 state,
                 standby_live,
                 stop_reason,
@@ -545,7 +553,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         knowledge_entries = self.knowledge_base.list_session(KNOWLEDGE_KIND)
         meta_knowledge_entries = self.knowledge_base.list_session(META_KNOWLEDGE_KIND)
         shared_entries = self.shared_docs.list_entries()
-        team_snapshot = self.read_team_snapshot(len(paths))
+        team_snapshot = self.read_team_snapshot(paths)
 
         raw_state = None if workflow is None else str(workflow.get("state", WorkflowState.UNKNOWN))
         state_changed = raw_state != (
@@ -573,10 +581,11 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             team_snapshot,
         )
 
-    def read_team_snapshot(self, watchdog_count: int) -> AgentTeamSnapshot:
+    def read_team_snapshot(self, report_paths: list[Path]) -> AgentTeamSnapshot:
         """Read `runtime/agent_states.json` + `checkpoint.json` + pool into `AgentTeamSnapshot`."""
         states_sig = file_stat_signature(self.agent_states_path)
         ckpt_sig = file_stat_signature(self.checkpoint_path)
+        report_names = tuple(p.name for p in report_paths)
         items_sig = tuple(
             (
                 it.exploration_id,
@@ -592,7 +601,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             for it in self.items
         )
         slots_sig = self.session_progress.explorer_slots
-        combined_sig = (states_sig, ckpt_sig, watchdog_count, items_sig, slots_sig)
+        combined_sig = (states_sig, ckpt_sig, report_names, items_sig, slots_sig)
         if combined_sig == self.team_state_sig:
             return self.team_snapshot
         raw_states = None
@@ -613,7 +622,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             raw_ckpt,
             items=self.items,
             explorer_slots=slots_sig,
-            watchdog_review_count=watchdog_count,
+            watchdog_review_count=len(report_paths),
+            report_names=report_names,
         )
 
     def read_task_metadata(self) -> tuple[str, TaskBudgets]:
@@ -696,6 +706,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             )
         else:
             self.graph.show_items(self.items, selection, hidden, self.report_paths)
+        self.sync_tab_labels()
         self.sync_upper_graph_visibility(has_graph_nodes=has_graph_nodes, has_team_nodes=has_team_nodes)
         self.details.sync_tabs_for_selection(node_clicked=node_clicked)
         self.apply_split()
@@ -1014,10 +1025,21 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                     WorkflowRunner.stop_request_path(self.session_directory), "finish\n"
                 )
             else:
-                from forersi.rsi_workflows.default.workflow import DefaultWorkflow
+                from forersi.rsi_workflows import load_workflow_class
+                from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
+                saved_record = WorkflowRunner.read_workflow_session(self.session_directory)
+                wf_spec = str(
+                    (saved_record or {}).get("workflow_spec")
+                    or (saved_record or {}).get("workflow_name")
+                    or "default"
+                )
+                try:
+                    wf_cls: type[BaseWorkflow] = load_workflow_class(wf_spec)
+                except Exception:  # noqa: BLE001
+                    wf_cls = BaseWorkflow
                 await asyncio.to_thread(
-                    DefaultWorkflow.finalize_paused_session_stop,
+                    wf_cls.finalize_paused_session_stop,
                     self.session_directory,
                     "Stopped from UI",
                 )
@@ -1180,11 +1202,15 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             tooltip_lines.append(role_parts)
         badge_widget.tooltip = Text("\n".join(tooltip_lines))
 
+    def status_phase_label(self, status: DisplayStatus) -> str:
+        """Return localized phase badge text uniformly across task workflows and meta-workflows."""
+        return self.tr(STATUS_STYLES[status][0])
+
     def status_filters(self) -> Text:
         """Build inline clickable status-filter badges (`● Exploring  ○ Retired`) for `#masthead`."""
         badges = Text(no_wrap=True)
         present = {self.display_status(item) for item in self.items}
-        for status, (label, color) in STATUS_STYLES.items():
+        for status, (_, color) in STATUS_STYLES.items():
             if status not in present:
                 continue
             if badges:
@@ -1192,7 +1218,10 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             hidden = status == self.hidden_status
             click = {"@click": f"app.filter('{status}')"}
             badges.append("○" if hidden else "●", Style(color=color, meta=click))
-            badges.append(" " + self.tr(label), Style(dim=hidden, strike=hidden, meta=click))
+            badges.append(
+                " " + self.status_phase_label(status),
+                Style(dim=hidden, strike=hidden, meta=click),
+            )
         return badges
 
     def display_status(self, item: ExplorationItem) -> DisplayStatus:
@@ -1217,7 +1246,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self, status: DisplayStatus, item: ExplorationItem | None = None,
     ) -> str:
         """Label the saved phase and qualify it when an item or session is inactive."""
-        phase = self.tr(STATUS_STYLES[status][0])
+        phase = self.status_phase_label(status)
         if lifecycle := self.inactive_exploration_label(status, item):
             return self.tr("{phase} ({state})").format(phase=phase, state=lifecycle)
         return phase
@@ -1301,9 +1330,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         else:
             self.graph.focus()
 
-    def apply_language(self, language: UiLanguage) -> None:
-        """Update all static headings and tab titles to `language`."""
-        self.language = language
+    def sync_tab_labels(self) -> None:
+        """Synchronize tab labels for `self.language`."""
         for tab_id, label in (
             ("exploration-graph-tab", "Exploration graph"),
             ("team-graph-tab", "Agent team"),
@@ -1316,6 +1344,11 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             ("watchdog-tab", "Watchdog report"),
         ):
             self.query_one(f"#{tab_id}", Tab).label = self.tr(label)
+
+    def apply_language(self, language: UiLanguage) -> None:
+        """Update all static headings and tab titles to `language`."""
+        self.language = language
+        self.sync_tab_labels()
         self.redraw()
 
     def empty_message(self) -> str:

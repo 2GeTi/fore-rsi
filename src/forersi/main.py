@@ -22,11 +22,12 @@ async def main(args: Sequence[str] | None = None) -> None:
     Execution flow:
         parse_args --> session_action == "list"             --> print session inventory --> END
                    +-> session_action in ("stop", "delete") --> lock session --> stop/delete --> END
-                   +-> interactive session route            --> require TTY
+                   +-> session route (`--detach` skips TTY & nested-pane checks)
                            +-- session_action == "resume"   --> resume_existing_workflow(standby=False)
                            +-- saved workflow record exists --> resume_existing_workflow(standby=True)
                            +-- new session name             --> run_new_workflow (detached host)
-                       --> attach terminal client
+                       +-- config.detach                    --> print session directory --> END
+                       +-> attach terminal client
                            +-- user detaches (Ctrl+B, q)    --> leave host running --> END
                            +-- user interrupts (Ctrl+C)     --> stop_session --> END
     """
@@ -64,19 +65,25 @@ async def main(args: Sequence[str] | None = None) -> None:
     from forersi.ui.tui.tui_runner import TuiRunner, nested_forersi_blocked
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
-    # Route 2: starting, resuming, or viewing a session requires an interactive TTY.
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        usage_error("Starting or opening a ForeRSI session requires an interactive terminal.")
-    if nested_forersi_blocked():
-        raise SystemExit("forersi: Nested ForeRSI sessions are disabled by default.")
+    # Route 2: foreground sessions require an interactive TTY; `--detach` runs headlessly.
+    if not config.detach:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            usage_error("Starting or opening a ForeRSI session requires an interactive terminal.")
+        if nested_forersi_blocked():
+            raise SystemExit("forersi: Nested ForeRSI sessions are disabled by default.")
 
     config.session = name
     config.output_dir = resolve_session_storage(name, config.output_dir)
     record = WorkflowRunner.session_record_path(config.output_dir, name)
     saved = record.is_file()
-    if saved and config.session_action == "run":
+    if saved and (config.session_action == "run" or (config.detach and config.session_action is None)):
+        resume_hint = (
+            f"forersi resume --detach --session {name}"
+            if config.detach
+            else f"forersi resume --session {name}"
+        )
         usage_error(
-            f"Session {name!r} already exists; use 'forersi resume --session {name}' "
+            f"Session {name!r} already exists; use '{resume_hint}' "
             "or choose a new session name."
         )
     if saved and config.session_action is None:
@@ -121,6 +128,12 @@ async def main(args: Sequence[str] | None = None) -> None:
             raise SystemExit(f"forersi: {error}") from None
         live = True
         focus_progress = False
+
+    if config.detach:
+        session_dir = WorkflowRunner.session_directory(config.output_dir, name)
+        verb = "Resumed" if config.session_action == "resume" else "Started"
+        print(f"{verb} detached session {name!r} ({session_dir}).")
+        return
 
     # Attach the foreground client; `terminal.run` returns True when exited via Ctrl+C.
     if await terminal.run(progress=focus_progress, live=live):

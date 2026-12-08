@@ -81,7 +81,8 @@ class TuiRunner:
                 self.session_name,
                 # A detached Windows server can inherit pipe handles; startup only needs its exit code.
                 env=sanitized_terminal_env(
-                    extra={"FORERSI_SAVED_SESSION": self.session_name} if saved else None
+                    extra={"FORERSI_SAVED_SESSION": self.session_name} if saved else None,
+                    strip_forersi_pane=True,
                 ),
             ),
         )
@@ -165,15 +166,22 @@ def nested_forersi_blocked() -> bool:
     return True
 
 
-def sanitized_terminal_env(*, extra: Mapping[str, str] | None = None) -> dict[str, str] | None:
-    """Strip outer standalone `herdr` and host-agent markers while preserving `SSH_AUTH_SOCK` and ForeRSI state.
+def sanitized_terminal_env(
+    *,
+    extra: Mapping[str, str] | None = None,
+    strip_forersi_pane: bool = False,
+) -> dict[str, str] | None:
+    """Strip outer `herdr` and host-agent markers while preserving `SSH_AUTH_SOCK` and ForeRSI state.
 
     Called by `TuiRunner.start_server`, `TuiRunner.run`, and `sessions.host.start_interactive_host`
-    so launching `forersi` from an outer `herdr` terminal or Antigravity shell neither triggers
-    false nested-session errors nor leaks outer session IDs or `TERM=dumb` into child panes.
+    so launching `forersi` from an outer `herdr` terminal, Antigravity shell, or `--detach` child
+    session neither triggers false nested-session errors nor leaks outer session/pane IDs or
+    `TERM=dumb` into child panes.
     """
     inside = inside_forersi_pane()
-    strip_outer_herdr = not inside and any(key in os.environ for key in OUTER_MULTIPLEXER_ENV_VARS)
+    strip_outer_herdr = (strip_forersi_pane or not inside) and any(
+        key in os.environ for key in OUTER_MULTIPLEXER_ENV_VARS
+    )
     strip_outer_agent = any(key.startswith(OUTER_AGENT_HOST_ENV_PREFIX) for key in os.environ)
     dumb_term = os.environ.get("TERM") in (None, "", "dumb")
     if not strip_outer_herdr and not strip_outer_agent and not dumb_term and not extra:
@@ -181,7 +189,7 @@ def sanitized_terminal_env(*, extra: Mapping[str, str] | None = None) -> dict[st
     env = {
         key: value
         for key, value in os.environ.items()
-        if (inside or key not in OUTER_MULTIPLEXER_ENV_VARS)
+        if ((inside and not strip_forersi_pane) or key not in OUTER_MULTIPLEXER_ENV_VARS)
         and not key.startswith(OUTER_AGENT_HOST_ENV_PREFIX)
     }
     if dumb_term:

@@ -43,6 +43,7 @@ from .i18n import (
     COLOR_SKY,
     STATUS_STYLES,
     compact_metric_unit,
+    resolve_node_agent_role,
     resolve_node_role_model,
 )
 
@@ -202,6 +203,7 @@ def render_node_header_block(
     explorer_model = resolve_node_role_model(app, item, "explorer")
     checker_model = resolve_node_role_model(app, item, "checker")
     experimenter_model = resolve_node_role_model(app, item, "experimenter")
+    seen_participants: set[tuple[str, str]] = set()
     if item.reused_from:
         reused_text = app.tr("Reused {source}").format(source=item.reused_from)
         if explorer_model:
@@ -209,19 +211,36 @@ def render_node_header_block(
         subtitle_parts.append(reused_text)
     else:
         if item.explorer_name or explorer_model:
-            subtitle_parts.append(
-                format_role_owner(app.tr("Explorer"), item.explorer_name, explorer_model)
+            owner_role = resolve_node_agent_role(
+                app, item.explorer_name, item.workgroup_name, "Explorer"
             )
+            subtitle_parts.append(
+                format_role_owner(app.tr(owner_role), item.explorer_name, explorer_model)
+            )
+            if item.explorer_name:
+                seen_participants.add((item.explorer_name, owner_role))
         elif item.workgroup_name:
-            subtitle_parts.append(f"{app.tr('Team')} {localize_workgroup(details, item.workgroup_name)}")
-        if item.checker_name or checker_model:
             subtitle_parts.append(
-                format_role_owner(app.tr("Checker"), item.checker_name, checker_model)
+                f"{app.tr('Team')} {localize_workgroup(details, item.workgroup_name)}"
             )
+        if item.checker_name or checker_model:
+            reviewer_role = resolve_node_agent_role(app, item.checker_name, None, "Checker")
+            key = (item.checker_name or "", reviewer_role)
+            if not item.checker_name or key not in seen_participants:
+                subtitle_parts.append(
+                    format_role_owner(app.tr(reviewer_role), item.checker_name, checker_model)
+                )
+                if item.checker_name:
+                    seen_participants.add(key)
     if item.experimenter_name or experimenter_model:
-        subtitle_parts.append(
-            format_role_owner(app.tr("Experimenter"), item.experimenter_name, experimenter_model)
-        )
+        eval_role = resolve_node_agent_role(app, item.experimenter_name, None, "Experimenter")
+        key = (item.experimenter_name or "", eval_role)
+        if not item.experimenter_name or key not in seen_participants:
+            subtitle_parts.append(
+                format_role_owner(app.tr(eval_role), item.experimenter_name, experimenter_model)
+            )
+            if item.experimenter_name:
+                seen_participants.add(key)
     if item.parent_exploration_ids:
         parent_ids = " ".join("#" + parent_id for parent_id in item.parent_exploration_ids)
         subtitle_parts.append(f"{app.tr('Parents')} {parent_ids}")

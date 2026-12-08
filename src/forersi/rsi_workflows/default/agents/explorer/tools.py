@@ -238,6 +238,7 @@ async def submit_exploration_item(
                 "workgroup_name": explorer.workgroup.workgroup_name,
                 "explorer_name": explorer.agent_name,
                 "explorer_model": explorer.agent_runtime.agent_config.model,
+                "workflow_source": explorer.workflow.active_workflow_source(),
                 "started_at_seconds": round(round_started_at, 3)
                 if round_started_at is not None
                 else None,

@@ -51,8 +51,11 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         options_list = ", ".join(sorted(new_only_options))
         print(f"forersi: resume does not accept {options_list}.", file=sys.stderr)
         raise SystemExit(2)
-    if config.session_action not in (None, "run", "resume") and run_options:
-        options_list = ", ".join(sorted(run_options))
+    if config.session_action not in (None, "run", "resume") and (
+        run_options or "--detach" in supplied_options
+    ):
+        rejected = sorted(run_options | ({"--detach"} & supplied_options))
+        options_list = ", ".join(rejected)
         print(f"forersi: {config.session_action} does not accept {options_list}.", file=sys.stderr)
         raise SystemExit(2)
 

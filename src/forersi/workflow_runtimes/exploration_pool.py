@@ -115,12 +115,14 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
         "checker_model",
         "experimenter_name",
         "experimenter_model",
+        "workflow_source",
     }
 )
 ADDITIVE_MODEL_COLUMNS: tuple[str, ...] = (
     "explorer_model",
     "checker_model",
     "experimenter_model",
+    "workflow_source",
 )
 UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     name=:name, description=:description, status=:status,
@@ -142,7 +144,8 @@ UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     adopted_conditions=:adopted_conditions,
     workgroup_name=:workgroup_name, explorer_name=:explorer_name, explorer_model=:explorer_model,
     checker_name=:checker_name, checker_model=:checker_model,
-    experimenter_name=:experimenter_name, experimenter_model=:experimenter_model
+    experimenter_name=:experimenter_name, experimenter_model=:experimenter_model,
+    workflow_source=:workflow_source
     WHERE exploration_id=:exploration_id"""
 
 ExplorationItemStatus = Literal[
@@ -310,6 +313,7 @@ class ExplorationItem(ExplorationSubmission):
     checker_model: SingleLineText | None = None
     experimenter_name: SingleLineText | None = None
     experimenter_model: SingleLineText | None = None
+    workflow_source: SingleLineText | None = None
 
     @property
     def adoptable_conditions(self) -> list[str]:
@@ -528,7 +532,7 @@ class ExplorationPool:
                     experiment_duration_seconds, required_units, target_metrics, experiment_result,
                     experiment_summary, measurements, analysis_summary, adopted_conditions,
                     workgroup_name, explorer_name, explorer_model, checker_name, checker_model,
-                    experimenter_name, experimenter_model)
+                    experimenter_name, experimenter_model, workflow_source)
                    VALUES (:exploration_id, :task_revision_number, :name, :description, :status, :branch_stop_reason,
                            :cleanup_pending, :reused_from, :started_at_seconds, :measured_at_seconds,
                            :completed_at_seconds, :evaluation_step, :prior_stage_evaluations,
@@ -537,7 +541,7 @@ class ExplorationPool:
                            :experiment_duration_seconds, :required_units, :target_metrics, :experiment_result,
                            :experiment_summary, :measurements, :analysis_summary, :adopted_conditions,
                            :workgroup_name, :explorer_name, :explorer_model, :checker_name, :checker_model,
-                           :experimenter_name, :experimenter_model)""",
+                           :experimenter_name, :experimenter_model, :workflow_source)""",
                 row_values(item),
             )
 
@@ -1462,7 +1466,8 @@ class ExplorationPool:
                 checker_name TEXT,
                 checker_model TEXT,
                 experimenter_name TEXT,
-                experimenter_model TEXT
+                experimenter_model TEXT,
+                workflow_source TEXT
             )""")
             existing_cols = {
                 row["name"]
@@ -1552,10 +1557,8 @@ def validate_exploration_schema(database: sqlite3.Connection) -> None:
         row["name"]
         for row in database.execute("PRAGMA table_info(explorations)").fetchall()
     }
-    if columns not in (
-        EXPECTED_EXPLORATION_COLUMNS,
-        EXPECTED_EXPLORATION_COLUMNS - frozenset(ADDITIVE_MODEL_COLUMNS),
-    ):
+    required_columns = EXPECTED_EXPLORATION_COLUMNS - frozenset(ADDITIVE_MODEL_COLUMNS)
+    if not required_columns.issubset(columns) or not columns.issubset(EXPECTED_EXPLORATION_COLUMNS):
         raise ValueError("ExplorationPool 'explorations' table uses an incompatible schema.")
 
 
@@ -1610,6 +1613,7 @@ def progress_markdown(item: ExplorationItem) -> str:
     )
     summary = f"- Experiment: {item.experiment_summary}\n" if item.experiment_summary else ""
     reused = f"- Reused from: `{item.reused_from}`\n" if item.reused_from else ""
+    wf_line = f"- Workflow: `{item.workflow_source}`\n" if item.workflow_source else ""
     role_bits: list[str] = []
     for role_label, agent_name, model_name in (
         ("Explorer", item.explorer_name, item.explorer_model),
@@ -1626,7 +1630,7 @@ def progress_markdown(item: ExplorationItem) -> str:
     status = "blocked" if item.cleanup_pending else item.status
     header = (
         f"# Exploration {item.exploration_id}: {item.name}\n\n{item.description}\n\n"
-        f"- Status: `{status}`\n{reused}{owners_line}"
+        f"- Status: `{status}`\n{reused}{wf_line}{owners_line}"
         f"- Parents: {parents}\n- Recorded checkout: {checkout}\n{node_duration_line}{timing_line}{summary}\n"
         f"[Detailed exploration record]({EXPLORATION_RECORD_FILENAME})\n"
     )
@@ -1712,6 +1716,7 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "checker_model": item.checker_model,
         "experimenter_name": item.experimenter_name,
         "experimenter_model": item.experimenter_model,
+        "workflow_source": item.workflow_source,
     }
 
 

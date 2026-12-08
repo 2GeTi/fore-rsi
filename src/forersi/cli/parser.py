@@ -86,6 +86,10 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
             continue
         option, has_eq, inline_value = token.partition("=")
         normalized = option.replace("_", "-")
+        if normalized == "--detach" and not has_eq:
+            config.detach = True
+            idx += 1
+            continue
         if normalized not in ("--session", "--output-dir", "--cache-dir"):
             return None
         if has_eq:

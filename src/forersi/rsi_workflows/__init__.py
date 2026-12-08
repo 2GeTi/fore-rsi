@@ -39,10 +39,12 @@ SLUG_CLEAN_RE = re.compile(r"[^A-Za-z0-9_]+")
 BUILTIN_WORKFLOWS = {
     "default": "forersi.rsi_workflows.default.workflow:DefaultWorkflow",
     "inference": "forersi.rsi_workflows.inference.workflow:InferenceWorkflow",
+    "evolve": "forersi.rsi_workflows.evolve.workflow:WorkflowEvolutionWorkflow",
 }
 BUILTIN_STANDBY_SUPPORT = {
     "default": True,
     "inference": True,
+    "evolve": True,
 }
 
 
@@ -121,6 +123,14 @@ def workflow_supports_standby(workflow_spec: str) -> bool:
     if spec in BUILTIN_STANDBY_SUPPORT:
         return BUILTIN_STANDBY_SUPPORT[spec]
     return load_workflow_class(spec).supports_standby
+
+
+def workflow_requires_agent_runtime(workflow_spec: str) -> bool:
+    """Return True when `workflow_spec` registers at least one native CLI agent role."""
+    spec = canonicalize_workflow_spec(workflow_spec)
+    if spec in BUILTIN_WORKFLOWS:
+        return True
+    return bool(load_workflow_class(spec).agent_roles)
 
 
 def validate_saved_workflow_session(workflow_spec: str, session_directory: Path) -> None:

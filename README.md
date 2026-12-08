@@ -123,7 +123,7 @@ forersi --session sglang-throughput \
 
 Each startup option can be customized or omitted to use its default:
 
-- `--workflow`: Workflow to run (`inference` for inference optimization, a workflow directory or `.py` file for custom/evolved workflows, or omit for the general-purpose `default` workflow).
+- `--workflow`: Workflow to run (`inference` for inference optimization, `evolve` for Layer-2 workflow supervision and evolution, a workflow directory or `.py` file for custom/evolved workflows, or omit for the general-purpose `default` workflow).
 - `--harness`: Native agent CLI backend (`pi` by default, or `codex`, `claude`, or `agy`).
 - `--model` (and optional `--effort`): Entry Coordinator model (such as `gpt-5.4`, `claude-opus-4-6`, or `gemini-4-neon`; defaults to the backend's configured model) and reasoning effort (such as `high`).
 
@@ -195,12 +195,12 @@ In the built-in general workflow, five roles divide the work:
 | Experimenter | Manages test resources, runs evaluations, confirms cleanup, and reports structured measurements |
 | Watchdog | Independently critiques cross-branch regressions, blind spots, and process waste, nudges teammates when needed, and curates the session knowledge base |
 
-### Workflow layer: evolve workflows
+### Workflow evolution layer: supervise and evolve workflows
 
-Workflow evolution uses the exact same workflow mechanism rather than a separate meta-engine: a workflow-evolving run simply treats a read-only target workflow directory (`workflow.py`, role/subflow modules, `prompts/`, and `knowledge_base/`) as baseline `#0` and explores candidate workflow directories (`workspaces/<id>-<name>/`) across branches:
+Built on the exact same runtime stores as Layer-1 task execution, the workflow evolution layer (`--workflow evolve`) runs a focused 3-role flagship meta-workflow team (`Coordinator`, `Designer`, `Supervisor`) without Task-Layer `Explorer`, `Experimenter`, or separate `Checker` roles—handling both cold-start workflow creation when no initial workflow exists and iterative evolution from an existing `#0` workflow directory (`workflow.py`, sibling `.py` modules, `prompts/`, and `knowledge_base/`):
 
-1. Attribute process bottlenecks and screen before heavy runs: Using structured trajectory forensics (`inspect_session_trajectories` across token/compute occupancy, screening ratios, review rejections, and tool friction) together with fast deterministic dry-runs and targeted step replays, the team separates true workflow bottlenecks from single-branch trial luck before launching full task sessions.
-2. Reusable workflow directories and fault-isolated live switching: Every `mature` candidate directory has the exact same layout as a built-in workflow—runnable directly via `forersi --workflow <dir>`, usable as `#0` for subsequent evolution rounds, and hot-switchable onto a live task session (keeping in-flight branches on their starting snapshot and rolling back automatically on unhandled errors).
+1. Concurrent supervision, review, and workflow authoring: `Designer` exclusively authors initial `v1` (`#0`) or refactored candidate workflow directories (`workspaces/<id>-<name>/`), sweeps caller/consumer impact surfaces and symmetric paths, passes `<5s` `preflight_workflow_directory` checks and historical replay, and automatically archives prior code revisions (`explorations/<id>-<name>/archive/rev-<k>/` and `workspace.patch`) whenever workflow code is modified; `Supervisor` (preferentially a distinct model family, never directly editing candidate workflow code) inspects live Wave-1 transcripts and modules via `inspect_session_trajectories`, operates the full inner-session runtime (`manage_inner_session`: `start`, `steer`, `hot_switch`, `resume`, `relaunch_with_reference`, `stop`), dispatches non-blocking `DesignOrder`s to `Designer`, and serves as the independent reviewer (`review_workflow_candidate` and post-run `mature` settlement).
+2. Full inner lifecycle switching, prior-code archival, and reusable workflow directories: Approved candidates activate via zero-downtime `hot_switch` (archiving the inner session's previous workflow directory under `runtime/workflow_archive/`, keeping in-flight branches on their starting snapshot, and rolling back in `<1ms` on faults), experiment-draining `resume` (`forersi resume --detach --workflow <dir>`), or clean `relaunch_with_reference` (`--detach --reference`), and promote to `mature` only after closing defects across primary and symmetric paths—ready to run standalone via `forersi --workflow <dir>`.
 
 ### Infrastructure layer: evolve underlying infrastructure
 
@@ -213,6 +213,7 @@ When workflow evolution surfaces broadly reusable mechanisms or calls for new bu
 
 - `default` (general-purpose workflow): Five-role RSI workflow for software engineering, algorithm design, and open-ended research tasks.
 - `inference` (bespoke inference workflow): Built around the thesis of one model × one chip × one specific cluster workload state, delivering one deeply customized inference codebase. General-purpose serving engines pay recurring runtime dispatch, compatibility-branch, and conservative tiling costs to support hundreds of models, chips, and cluster layouts; `inference` locks onto the exact model dimensions, accelerator microarchitecture and physical interconnect, and live concurrency/traffic regime up front, strips unused generality across fused kernels, CUDA Graphs, KV/recurrent state pools, scheduling, and collectives, and merges proven branches into a single deliverable inference codebase and launch configuration.
+- `evolve` (workflow evolution meta-workflow): Dedicated 3-role flagship meta-workflow (`Coordinator`, `Designer`, `Supervisor`, replacing Task-Layer `Explorer`, `Experimenter`, and separate `Checker` pools) for designing initial `v1` workflows or evolving existing `#0` workflows, supervising and operating live Layer-1 sessions (`start`, `steer`, `hot_switch`, `resume`, `relaunch_with_reference`, `stop`), running `<5s` deterministic preflights and counterfactual replays, archiving modified workflow revisions automatically, and delivering verified `mature` workflow directories.
 - Custom and evolved workflow directories: Pass any directory containing `workflow.py` (with optional sibling `.py` modules, `prompts/`, and `knowledge_base/`), `<file.py>[:ClassName]`, or `module:ClassName` to `--workflow`—including `mature` workflow directories (`workspaces/<id>-<name>/`) produced by evolving an existing workflow; see [Custom Workflows](docs/workflows.md) for architecture and extension guides.
 
 ## Documentation

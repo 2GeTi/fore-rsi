@@ -10,15 +10,18 @@ saved member transcript inventories into a compact JSON-serializable summary. Ag
 saved member or ephemeral subagent transcript without loading multi-megabyte JSONL logs.
 """
 
+import json
 import os
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from forersi.agent_runtimes.saved_transcript import (
     discover_saved_members,
+    format_jsonl_messages,
     render_saved_member_transcript,
     workgroup_order,
 )
@@ -28,6 +31,13 @@ from forersi.agent_runtimes.usage import (
     read_saved_session_usage,
 )
 from forersi.config import WorkflowConfig
+from forersi.reporting import (
+    BASELINE_ID,
+    comparison_baseline,
+    format_improvement_percent,
+    group_measurements,
+    improvement_percent,
+)
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -79,21 +89,26 @@ async def inspect_session_trajectories(
     workgroup: str | None = None,
     agent: str | None = None,
     tail_chars: int = 12_000,
+    offset_chars: int | None = None,
     grep: str | None = None,
     *,
     caller: "BaseAgent",
 ) -> dict[str, object]:
     """Inspect structured trajectory forensics (`digest`) or a saved member transcript (`transcript`).
 
-    Use `mode="digest"` first to review session usage, compute occupancy, Checker rejections,
-    tool-validation errors, and available `saved_transcripts`; then call `mode="transcript"` with
-    `workgroup` and `agent` (or `workgroup="ephemeral"` and filename `agent`) to zoom into turns.
+    Use `mode="digest"` first to review three-yardstick progress, unexcavated near-winners,
+    ruler/protocol forensics, workflow cohorts, compute utilization, tool errors, and available
+    `saved_transcripts`; then call `mode="transcript"` with `workgroup` and `agent` (or
+    `workgroup="ephemeral"` and filename `agent`), passing `offset_chars=0` to inspect Turn-1
+    framing/research from the start or omitting `offset_chars` to read the latest `tail_chars`.
     """
     workflow = caller.base_workflow
     target_dir = resolve_allowed_session_directory(
         session_path,
         current_session=workflow.session_directory,
         reference_sessions=workflow.reference_sessions,
+        authorized_sessions=workflow.inspected_session_directories(),
+        allowed_roots=workflow.allowed_inspection_roots(),
     )
     if mode == "digest":
         refs = workflow.reference_sessions if target_dir == workflow.session_directory.resolve() else ()
@@ -108,6 +123,7 @@ async def inspect_session_trajectories(
         raise ToolError("`mode='transcript'` requires both `workgroup` and `agent`.")
 
     bounded_chars = max(1_000, min(tail_chars, 40_000))
+    bounded_offset = max(0, int(offset_chars)) if offset_chars is not None else None
     raw_text = read_target_transcript(target_dir, workgroup.strip(), agent.strip())
     if not raw_text:
         return {
@@ -116,14 +132,19 @@ async def inspect_session_trajectories(
             "found": False,
             "transcript": "",
         }
-    filtered, total_chars, truncated = filter_transcript_text(
-        raw_text, grep=grep, tail_chars=bounded_chars
+    filtered, total_chars, truncated, next_offset = filter_transcript_text(
+        raw_text,
+        grep=grep,
+        max_chars=bounded_chars,
+        offset_chars=bounded_offset,
     )
     return {
         "session": str(target_dir),
         "member": f"{workgroup.strip()}/{agent.strip()}",
         "found": True,
         "total_chars": total_chars,
+        "offset_chars": bounded_offset,
+        "next_offset_chars": next_offset,
         "truncated": truncated,
         "grep": grep,
         "transcript": filtered,
@@ -154,27 +175,30 @@ def build_trajectory_digest(
         if active_secs >= 1.0
         else None
     )
-    unit_count = 1
+    budget_status: dict[str, object] | None = None
+    configured_units = 0
     if (resolved_dir / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME).is_dir():
-        task_store = Task(resolved_dir, auto_start_clock=False)
-        if task_store.current_task is not None:
-            units = (
-                task_store.current_task.task_submission.constraints.resources.experiment_resources.units
+        saved_task = Task(resolved_dir, auto_start_clock=False)
+        budget_status = saved_task.budget_status()
+        if (cur_rev := saved_task.current_task) is not None:
+            configured_units = len(
+                cur_rev.task_submission.constraints.resources.experiment_resources.units
             )
-            if units:
-                unit_count = max(1, len(units))
     unit_utilization = (
-        round(min(1.0, usage.experiment_unit_seconds / (active_secs * unit_count)), 3)
-        if active_secs >= 1.0
-        else None
+        round(
+            min(1.0, usage.experiment_unit_seconds / (active_secs * configured_units)),
+            3,
+        )
+        if active_secs >= 1.0 and configured_units >= 1
+        else occupancy
     )
     usage_block: dict[str, object] = {
         "active_seconds": round(active_secs, 1) if active_secs > 0 else 0.0,
         "experiment_seconds": usage.experiment_seconds,
         "experiment_unit_seconds": usage.experiment_unit_seconds,
-        "configured_resource_units": unit_count,
+        "configured_resource_units": configured_units,
         "compute_occupancy_ratio": occupancy,
-        "unit_utilization_ratio": unit_utilization,
+        "time_weighted_unit_utilization": unit_utilization,
         "total_turns": usage.total.turns,
         "total_tokens": usage.total.total_tokens,
         "cost_usd": round(usage.total.cost_usd, 4),
@@ -208,21 +232,21 @@ def build_trajectory_digest(
         ],
     }
 
-    budget_status: dict[str, object] | None = None
-    if (resolved_dir / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME).is_dir():
-        budget_status = Task(resolved_dir, auto_start_clock=False).budget_status()
-
+    session_state, live_agents = summarize_live_runtime_state(resolved_dir)
     digest: dict[str, object] = {
         "session_directory": str(resolved_dir),
+        "session_state": session_state,
+        "live_agents": live_agents,
         "usage": usage_block,
         "budget_status": budget_status,
         "explorations": summarize_explorations(
             items,
             session_directory=resolved_dir,
             by_node=usage.by_node,
+            active_seconds=active_secs,
         ),
         "tool_and_turn_friction": summarize_log_friction(WorkflowRunner.host_log_path(resolved_dir)),
-        "artifacts_and_transcripts": summarize_artifacts(resolved_dir),
+        "artifacts_and_transcripts": summarize_artifacts(resolved_dir, live_agents=live_agents),
     }
     if reference_sessions:
         digest["reference_sessions"] = [
@@ -236,20 +260,125 @@ def resolve_allowed_session_directory(
     *,
     current_session: Path,
     reference_sessions: Sequence["ReferenceSession"],
+    authorized_sessions: Sequence[Path] = (),
+    allowed_roots: Sequence[Path] = (),
 ) -> Path:
-    """Resolve `session_path` while restricting access to `current_session` and `reference_sessions`."""
+    """Resolve `session_path` within `current_session`, `--reference`, or workflow-authorized roots."""
     current = current_session.resolve()
     if session_path is None or not session_path.strip():
         return current
-    candidate = Path(session_path).expanduser().resolve()
-    allowed = {current, *(ref.directory.resolve() for ref in reference_sessions)}
-    if candidate not in allowed:
-        from mcp.server.mcpserver.exceptions import ToolError
+    raw = session_path.strip()
+    allowed = {
+        current,
+        *(ref.directory.resolve() for ref in reference_sessions),
+        *(p.expanduser().resolve() for p in authorized_sessions),
+    }
+    roots = tuple(r.expanduser().resolve() for r in allowed_roots)
 
-        raise ToolError(
-            f"Session path {session_path!r} is outside the current session and attached `--reference` sessions."
-        )
-    return candidate
+    raw_path = Path(raw).expanduser()
+    if not raw_path.is_absolute() and len(raw_path.parts) == 1:
+        for ref in reference_sessions:
+            if ref.name == raw:
+                return ref.directory.resolve()
+        for root in roots:
+            by_name = (root / raw).resolve()
+            if is_session_directory(by_name):
+                return by_name
+
+    candidate = raw_path.resolve()
+    if candidate in allowed:
+        return candidate
+    if any(candidate.is_relative_to(root) and candidate != root for root in roots) and is_session_directory(candidate):
+        return candidate
+
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    raise ToolError(
+        f"Session path {session_path!r} is outside the current session and authorized inspection targets."
+    )
+
+
+def is_session_directory(directory: Path) -> bool:
+    """Return `True` when `directory` holds ForeRSI session runtime or exploration records."""
+    if not directory.is_dir():
+        return False
+    runtime_dir = directory / WorkflowConfig.RUNTIME_DIR_NAME
+    return (
+        (runtime_dir / WorkflowConfig.SESSION_RECORD_NAME).is_file()
+        or (directory / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+        or runtime_dir.is_dir()
+    )
+
+
+def summarize_live_runtime_state(
+    session_directory: Path,
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Read live workflow status, active overlay status, and in-flight member states."""
+    runtime_dir = WorkflowRunner.runtime_directory(session_directory)
+    session_info: dict[str, object] = {}
+    record: dict[str, object] | None = None
+    try:
+        record = WorkflowRunner.read_workflow_session(session_directory)
+    except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        raw_rec_file = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
+        if raw_rec_file.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                parsed_raw = json.loads(raw_rec_file.read_text(encoding="utf-8"))
+                if isinstance(parsed_raw, dict):
+                    record = parsed_raw
+    if record is not None:
+        session_info["state"] = record.get("state")
+        session_info["workflow_name"] = record.get("workflow_name")
+        session_info["workflow_spec"] = record.get("workflow_spec")
+        if record.get("stop_reason"):
+            session_info["stop_reason"] = record.get("stop_reason")
+    active_wf_file = runtime_dir / "active_workflow.json"
+    if active_wf_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed_wf = json.loads(active_wf_file.read_text(encoding="utf-8"))
+            if isinstance(parsed_wf, dict):
+                session_info["active_workflow"] = parsed_wf
+
+    ckpt_file = runtime_dir / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME / "checkpoint.json"
+    if ckpt_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            raw_ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
+            if isinstance(raw_ckpt, dict):
+                if isinstance(slots := raw_ckpt.get("explorer_pool_slots"), list) and slots:
+                    session_info["explorer_slots"] = slots
+                if isinstance(leases := raw_ckpt.get("interrupted_runs"), dict) and leases:
+                    session_info["active_experiment_leases"] = leases
+                if isinstance(dirs := raw_ckpt.get("requested_directions"), list) and dirs:
+                    session_info["queued_directions"] = len(dirs)
+
+    live_agents: list[dict[str, object]] = []
+    states_file = runtime_dir / "agent_states.json"
+    if states_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            payload = json.loads(states_file.read_text(encoding="utf-8"))
+            members = payload.get("members") if isinstance(payload, dict) else None
+            if isinstance(members, list):
+                for row in members:
+                    if not isinstance(row, dict):
+                        continue
+                    wg = str(row.get("workgroup") or "").strip()
+                    ag = str(row.get("agent") or "").strip()
+                    if not wg or not ag:
+                        continue
+                    live_agents.append(
+                        {
+                            "member": f"{wg}/{ag}",
+                            "role": row.get("role"),
+                            "state": row.get("state"),
+                            "step": row.get("step"),
+                            "item_ids": row.get("item_ids") or [],
+                            "model": row.get("model"),
+                            "effort": row.get("effort"),
+                            "active_subagents": row.get("active_subagents", 0),
+                            "transcript_path": row.get("transcript_path"),
+                        }
+                    )
+    return session_info, live_agents
 
 
 def read_existing_explorations(session_directory: Path) -> list[ExplorationItem]:
@@ -265,8 +394,9 @@ def summarize_explorations(
     *,
     session_directory: Path | None = None,
     by_node: Mapping[str, TokenUsage] | None = None,
+    active_seconds: float | None = None,
 ) -> dict[str, object]:
-    """Distill status counts, per-node cost/retry forensics, rejections, failures, and mature leaves."""
+    """Distill 3-yardstick progress, near-winners, ruler forensics, cohorts, and active/retired items."""
     counts = Counter(item.status for item in items)
     multi_stage_count = sum(1 for item in items if item.prior_stage_durations)
     pool_dir = (session_directory / EXPLORATIONS_DIR_NAME) if session_directory is not None else None
@@ -293,6 +423,8 @@ def summarize_explorations(
             "stages_completed": len(item.prior_stage_durations),
             "failed_attempts": attempts_by_id.get(eid, 0),
         }
+        if item.workflow_source:
+            fields["workflow_source"] = item.workflow_source
         if usage_item is not None and (usage_item.turns > 0 or usage_item.cost_usd > 0):
             fields["turns"] = usage_item.turns
             fields["cost_usd"] = round(usage_item.cost_usd, 4)
@@ -307,23 +439,40 @@ def summarize_explorations(
         for item in items
         if item.status == "rejected"
     ][-8:]
-    active = [
-        {
-            "id": item.exploration_id,
+
+    active: list[dict[str, object]] = []
+    for item in items:
+        if item.status not in ACTIVE_EXPLORATION_STATUSES:
+            continue
+        eid = item.exploration_id or ""
+        elapsed_node = item.node_duration_seconds(active_seconds)
+        member = (
+            f"{item.workgroup_name}/{item.explorer_name}"
+            if item.workgroup_name and item.explorer_name
+            else item.explorer_name
+        )
+        entry: dict[str, object] = {
+            "id": eid,
             "parents": list(item.parent_exploration_ids),
             "name": item.name,
             "status": item.status,
+            "code_workspace_path": item.code_workspace_path,
+            "explorer_member": member,
+            "explorer_model": item.explorer_model,
+            "elapsed_seconds": elapsed_node,
             **node_telemetry_fields(item),
         }
-        for item in items
-        if item.status in ACTIVE_EXPLORATION_STATUSES
-    ]
+        if item.experiment_spec:
+            entry["experiment_spec_preview"] = truncate_line(item.experiment_spec, limit=180)
+        active.append(entry)
+
     retired_or_failed = [
         {
             "id": item.exploration_id,
             "name": item.name,
             "status": item.status,
             "cleanup_pending": item.cleanup_pending,
+            "code_workspace_path": item.code_workspace_path,
             "duration_seconds": item.node_duration_seconds() or item.total_experiment_seconds(),
             "experiment_seconds": item.total_experiment_seconds(),
             **node_telemetry_fields(item),
@@ -338,6 +487,7 @@ def summarize_explorations(
             "id": item.exploration_id,
             "parents": list(item.parent_exploration_ids),
             "name": item.name,
+            "code_workspace_path": item.code_workspace_path,
             "adopted_conditions": list(item.adopted_conditions),
             **node_telemetry_fields(item),
             "conclusion": truncate_line(item.analysis_summary or item.experiment_summary or ""),
@@ -350,11 +500,12 @@ def summarize_explorations(
             item
             for item in items
             if item.exploration_id is not None
+            and item.exploration_id != BASELINE_ID
             and (
-                attempts_by_id.get(item.exploration_id, 0) >= 2
+                attempts_by_id.get(item.exploration_id, 0) > 0
                 or (
                     (u := node_usage.get(item.exploration_id)) is not None
-                    and (u.turns >= 40 or u.cost_usd >= 2.0)
+                    and (u.turns > 0 or u.cost_usd > 0)
                 )
             )
         ),
@@ -370,6 +521,7 @@ def summarize_explorations(
             "id": item.exploration_id,
             "name": item.name,
             "status": item.status,
+            "elapsed_seconds": item.node_duration_seconds(active_seconds),
             "experiment_seconds": item.total_experiment_seconds(),
             **node_telemetry_fields(item),
         }
@@ -387,6 +539,14 @@ def summarize_explorations(
         leader_ids=leader_ids,
         by_node=node_usage,
     )
+    near_winners = find_retired_submetric_wins(items)
+    ruler_forensics = summarize_ruler_and_protocol(items)
+    cohorts = summarize_workflow_cohorts(
+        items,
+        node_usage=node_usage,
+        metric_progress=metric_progress,
+    )
+
     return {
         "total_items": len(items),
         "status_counts": dict(counts),
@@ -394,6 +554,9 @@ def summarize_explorations(
         "total_failed_attempts": sum(attempts_by_id.values()),
         "metric_progress": metric_progress,
         "explorer_model_yield": model_yield,
+        "retired_submetric_wins": near_winners,
+        "ruler_and_protocol_forensics": ruler_forensics,
+        "workflow_cohorts": cohorts,
         "active_items": active,
         "high_cost_or_retry_items": high_cost_or_retry,
         "recent_rejected_directions": rejected,
@@ -440,6 +603,203 @@ def summarize_explorer_model_yield(
         if (usage_item := node_usage.get(eid)) is not None and usage_item.cost_usd > 0:
             bucket["cost_usd"] = round(float(bucket["cost_usd"]) + usage_item.cost_usd, 4)  # type: ignore[arg-type]
     return buckets
+
+
+def find_retired_submetric_wins(items: Sequence[ExplorationItem]) -> list[dict[str, object]]:
+    """Identify `retired` nodes whose `valid` or `reference` sub-metrics strictly outperform `#0`."""
+    if not items:
+        return []
+    baseline_index, grouped = group_measurements(items)
+    status_by_id = {
+        it.exploration_id: it.status for it in items if it.exploration_id is not None
+    }
+    mature_best_oriented: dict[tuple[str, str, str, str], float] = {}
+    resolved_by_key = {}
+    for key, observations in grouped.items():
+        resolved = comparison_baseline(observations, baseline_index)
+        if resolved is not None:
+            resolved_by_key[key] = resolved
+        direction = key[3]
+        for obs in observations:
+            if (
+                status_by_id.get(obs.exploration_id) == "mature"
+                and obs.measurement.status == "valid"
+                and obs.measurement.value is not None
+            ):
+                oriented = (
+                    obs.measurement.value
+                    if direction == "higher"
+                    else -obs.measurement.value
+                )
+                prev = mature_best_oriented.get(key)
+                if prev is None or oriented > prev:
+                    mature_best_oriented[key] = oriented
+
+    excavation_candidates: list[dict[str, object]] = []
+    for item in items:
+        if item.status != "retired" or not item.exploration_id or item.exploration_id == BASELINE_ID:
+            continue
+        all_rows = list(item.measurements)
+        for prior_stage in item.prior_stage_evaluations:
+            all_rows.extend(prior_stage.measurements)
+        seen_metric_keys: set[tuple[str, str]] = set()
+        winning_metrics: list[dict[str, object]] = []
+        for meas in reversed(all_rows):
+            if meas.status not in ("valid", "reference") or meas.value is None:
+                continue
+            dedup_key = (meas.condition, meas.metric)
+            if dedup_key in seen_metric_keys:
+                continue
+            seen_metric_keys.add(dedup_key)
+            key = (meas.condition, meas.metric, meas.unit, meas.direction)
+            resolved = resolved_by_key.get(key)
+            gain_pct = improvement_percent(meas, resolved) if resolved is not None else None
+            if gain_pct is None or gain_pct <= 0.0:
+                continue
+            oriented = meas.value if meas.direction == "higher" else -meas.value
+            mature_best = mature_best_oriented.get(key)
+            beats_mature = meas.status == "valid" and (mature_best is None or oriented > mature_best)
+            winning_metrics.append(
+                {
+                    "condition": meas.condition,
+                    "metric": meas.metric,
+                    "value": meas.value,
+                    "unit": meas.unit,
+                    "status": meas.status,
+                    "vs_baseline": format_improvement_percent(gain_pct),
+                    "beats_mature_frontier": beats_mature,
+                }
+            )
+        if winning_metrics:
+            excavation_candidates.append(
+                {
+                    "id": item.exploration_id,
+                    "name": item.name,
+                    "parents": list(item.parent_exploration_ids),
+                    "code_workspace_path": item.code_workspace_path,
+                    "beats_any_mature_frontier": any(
+                        bool(m["beats_mature_frontier"]) for m in winning_metrics
+                    ),
+                    "winning_metrics": winning_metrics,
+                    "retired_reason": truncate_line(
+                        item.analysis_summary or item.branch_stop_reason or item.experiment_summary or ""
+                    ),
+                }
+            )
+    excavation_candidates.sort(
+        key=lambda row: (
+            bool(row["beats_any_mature_frontier"]),
+            len(row["winning_metrics"]),  # type: ignore[arg-type]
+        ),
+        reverse=True,
+    )
+    return excavation_candidates[:8]
+
+
+def summarize_ruler_and_protocol(items: Sequence[ExplorationItem]) -> dict[str, object]:
+    """Audit `#0` ruler provenance, zero-valid crash rates, and partial-condition early-stop dropoffs."""
+    baseline = next((it for it in items if it.exploration_id == BASELINE_ID), None)
+    base_conditions = (
+        sorted({m.condition for m in baseline.measurements if m.status == "valid"})
+        if baseline is not None
+        else []
+    )
+    base_set = set(base_conditions)
+    settled_candidates = [
+        it
+        for it in items
+        if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
+    ]
+    zero_valid_ids: list[str] = []
+    partial_dropoff_ids: list[str] = []
+    reference_only_ids: list[str] = []
+    missing_cmd_ids: list[str] = []
+    for item in settled_candidates:
+        eid = item.exploration_id or ""
+        valid_conds = {m.condition for m in item.measurements if m.status == "valid"}
+        ref_conds = {m.condition for m in item.measurements if m.status == "reference"}
+        if not valid_conds:
+            zero_valid_ids.append(eid)
+            if ref_conds:
+                reference_only_ids.append(eid)
+        elif base_set and valid_conds < base_set:
+            partial_dropoff_ids.append(eid)
+        if item.measurements and not item.experiment_commands and not item.reused_from:
+            missing_cmd_ids.append(eid)
+    total_settled = len(settled_candidates)
+    return {
+        "baseline_valid_conditions": base_conditions,
+        "baseline_commands": list(baseline.experiment_commands[:4]) if baseline is not None else [],
+        "settled_candidates": total_settled,
+        "zero_valid_crash_count": len(zero_valid_ids),
+        "zero_valid_crash_rate": (
+            round(len(zero_valid_ids) / total_settled, 3) if total_settled > 0 else 0.0
+        ),
+        "zero_valid_node_ids": zero_valid_ids[-12:],
+        "reference_only_dropoff_node_ids": reference_only_ids[-12:],
+        "partial_condition_dropoff_node_ids": partial_dropoff_ids[-12:],
+        "missing_command_provenance_node_ids": missing_cmd_ids[-12:],
+    }
+
+
+def summarize_workflow_cohorts(
+    items: Sequence[ExplorationItem],
+    *,
+    node_usage: Mapping[str, TokenUsage],
+    metric_progress: Sequence[Mapping[str, object]],
+) -> list[dict[str, object]]:
+    """Group non-baseline nodes by `workflow_source` for before-vs-after workflow attribution."""
+    best_holders = Counter(
+        str(row.get("best_source") or "").lstrip("#")
+        for row in metric_progress
+        if row.get("best_source")
+    )
+    grouped_items: dict[str, list[ExplorationItem]] = {}
+    for item in items:
+        if item.exploration_id == BASELINE_ID or item.status == "rejected":
+            continue
+        source = item.workflow_source or "<session-root>"
+        grouped_items.setdefault(source, []).append(item)
+
+    cohorts: list[dict[str, object]] = []
+    for source, members in grouped_items.items():
+        settled = [it for it in members if it.status in ("mature", "retired")]
+        mature_cnt = sum(1 for it in settled if it.status == "mature")
+        zero_valid = sum(
+            1
+            for it in settled
+            if not any(m.status == "valid" for m in it.measurements)
+        )
+        settled_turns = [
+            node_usage[it.exploration_id].turns
+            for it in settled
+            if it.exploration_id and it.exploration_id in node_usage
+        ]
+        settled_costs = [
+            node_usage[it.exploration_id].cost_usd
+            for it in settled
+            if it.exploration_id and it.exploration_id in node_usage
+        ]
+        wins = sum(best_holders.get(it.exploration_id or "", 0) for it in members)
+        cohorts.append(
+            {
+                "workflow_source": source,
+                "total_nodes": len(members),
+                "active_nodes": sum(1 for it in members if it.status in ACTIVE_EXPLORATION_STATUSES),
+                "settled_nodes": len(settled),
+                "mature_nodes": mature_cnt,
+                "zero_valid_nodes": zero_valid,
+                "crash_rate": round(zero_valid / len(settled), 3) if settled else 0.0,
+                "avg_turns_per_settled": (
+                    round(sum(settled_turns) / len(settled_turns), 1) if settled_turns else None
+                ),
+                "avg_cost_usd_per_settled": (
+                    round(sum(settled_costs) / len(settled_costs), 4) if settled_costs else None
+                ),
+                "best_metric_wins_count": wins,
+            }
+        )
+    return cohorts
 
 
 def summarize_log_friction(log_path: Path) -> dict[str, object]:
@@ -513,7 +873,11 @@ def summarize_log_friction(log_path: Path) -> dict[str, object]:
     }
 
 
-def summarize_artifacts(session_directory: Path) -> dict[str, object]:
+def summarize_artifacts(
+    session_directory: Path,
+    *,
+    live_agents: Sequence[Mapping[str, object]] = (),
+) -> dict[str, object]:
     """List shared docs, published Watchdog reports, session knowledge entries, and saved transcripts."""
     shared_dir = session_directory / "shared"
     shared_docs = (
@@ -528,8 +892,21 @@ def summarize_artifacts(session_directory: Path) -> dict[str, object]:
         for kind in KNOWLEDGE_KINDS
         for entry in kb.list_session(kind)
     ]
+    discovered = set(discover_saved_members(session_directory))
+    for entry in live_agents:
+        tpath = entry.get("transcript_path")
+        member_id = entry.get("member")
+        if (
+            isinstance(tpath, str)
+            and tpath
+            and isinstance(member_id, str)
+            and "/" in member_id
+            and Path(tpath).is_file()
+        ):
+            wg, ag = member_id.split("/", 1)
+            discovered.add((wg, ag))
     saved_members = sorted(
-        discover_saved_members(session_directory),
+        discovered,
         key=lambda pair: (int(workgroup_order(pair[0])), pair[0], pair[1]),
     )
     ephemeral_dir = WorkflowRunner.runtime_directory(session_directory) / "ephemeral_subagents"
@@ -580,6 +957,7 @@ def summarize_reference_session(name: str, directory: Path) -> dict[str, object]
             items,
             session_directory=resolved,
             by_node=usage.by_node,
+            active_seconds=active_secs,
         ),
         "tool_and_turn_friction": summarize_log_friction(WorkflowRunner.host_log_path(resolved)),
         "shared_docs": shared_docs,
@@ -599,18 +977,60 @@ def read_target_transcript(session_directory: Path, workgroup: str, agent: str) 
         if candidate.parent != ephemeral_dir or not candidate.is_file():
             return ""
         return candidate.read_text(encoding="utf-8", errors="replace").strip()
+    live_rendered = read_live_member_transcript(session_directory, workgroup, agent)
+    if live_rendered:
+        return live_rendered
     rendered = render_saved_member_transcript(session_directory, workgroup, agent)
     return ANSI_ESCAPE_RE.sub("", rendered).strip()
+
+
+def read_live_member_transcript(session_directory: Path, workgroup: str, agent: str) -> str:
+    """Format an in-flight member's active `transcript_path` from `runtime/agent_states.json`."""
+    states_file = WorkflowRunner.runtime_directory(session_directory) / "agent_states.json"
+    if not states_file.is_file():
+        return ""
+    target_member = f"{workgroup}/{agent}"
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        payload = json.loads(states_file.read_text(encoding="utf-8"))
+        rows = payload.get("members") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            return ""
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if f"{row.get('workgroup')}/{row.get('agent')}" != target_member:
+                continue
+            raw_path = row.get("transcript_path")
+            if not isinstance(raw_path, str) or not raw_path:
+                continue
+            path = Path(raw_path)
+            if not path.is_file():
+                continue
+            if path.name == "transcript.jsonl" and ".system_generated" in path.parts:
+                from forersi.agent_runtimes.antigravity.runtime import (
+                    format_native_transcript,
+                )
+
+                sys_idx = path.parts.index(".system_generated")
+                if sys_idx >= 1:
+                    agy_root = WorkflowRunner.harnesses_directory(session_directory) / "agy"
+                    rendered = format_native_transcript(
+                        path.parts[sys_idx - 1],
+                        agy_dir=agy_root if agy_root.is_dir() else None,
+                    )
+                    return ANSI_ESCAPE_RE.sub("", rendered).strip()
+            return ANSI_ESCAPE_RE.sub("", format_jsonl_messages(path)).strip()
+    return ""
 
 
 def filter_transcript_text(
     text: str,
     *,
     grep: str | None,
-    tail_chars: int,
-) -> tuple[str, int, bool]:
-    """Apply optional `grep` context filtering and tail-slice `text` to `tail_chars`."""
-    total_chars = len(text)
+    max_chars: int,
+    offset_chars: int | None = None,
+) -> tuple[str, int, bool, int | None]:
+    """Apply optional `grep` context filtering and head/offset or tail-slice `text` to `max_chars`."""
     selected = text
     if grep and grep.strip():
         needle = grep.strip()
@@ -624,9 +1044,15 @@ def filter_transcript_text(
             if pattern.search(line):
                 matched_indices.update(range(max(0, idx - 2), min(len(lines), idx + 3)))
         selected = "\n".join(lines[idx] for idx in sorted(matched_indices))
-    if len(selected) <= tail_chars:
-        return selected, total_chars, False
-    return selected[-tail_chars:], total_chars, True
+    total_chars = len(selected)
+    if offset_chars is not None:
+        start = min(max(0, offset_chars), total_chars)
+        end = min(total_chars, start + max_chars)
+        next_offset = end if end < total_chars else None
+        return selected[start:end], total_chars, (start > 0 or end < total_chars), next_offset
+    if total_chars <= max_chars:
+        return selected, total_chars, False, None
+    return selected[-max_chars:], total_chars, True, None
 
 
 def truncate_line(text: str, *, limit: int = 200) -> str:

@@ -10,12 +10,12 @@ Standalone outer-loop evolution from saved Layer-1 reference trajectories (`--re
 
 ```bash
 forersi --session evolve-inference \
-  --workflow default \
+  --workflow evolve \
   --reference sglang-round1 \
   --task tasks/workflow-evolution/evolve-inference.md
 ```
 
-Dual-layer co-evolution alongside an active Layer-1 session (`outputs/<inner-session>/`): pass `--reference <inner-session>` (or inspect `outputs/<inner-session>/` read-only) and hot-switch verified `mature` candidate workflow directories onto the live inner session by writing the candidate directory path to `outputs/<inner-session>/runtime/.workflow-switch`.
+Dual-layer co-evolution alongside an active Layer-1 session (`outputs/<inner-session>/`): tell the Coordinator (or specify in this task file) the inner session name so `Supervisor` attaches via `manage_inner_session`, inspects first-wave live transcripts via `inspect_session_trajectories`, applies immediate runtime modifications or reminders (`steer`) when needed, dispatches systemic upstream `DesignOrder`s asynchronously to `Designer` (with automatic archival of modified workflow revisions under `explorations/<id>-<name>/archive/`), reviews candidates via `review_workflow_candidate`, and deploys approved workflow directories onto the inner session across `hot_switch`, `resume`, or `relaunch_with_reference`.
 
 ## Task requirements
 
@@ -32,7 +32,7 @@ Dual-layer co-evolution alongside an active Layer-1 session (`outputs/<inner-ses
 
 ## Agent team
 
-2 Explorers, elastic Checker pool (`quota = "unlimited"`), 1 Experimenter, and 1 Watchdog auditing every 30 minutes.
+1 Designer (`effort = "high"`, flagship reasoning model) and 1 Supervisor (`effort = "high"`, distinct flagship model family when available, owning inner-session lifecycle and independent pre-cut-in & settlement review), with reactive inner-session wakeup ceiling `watchdog_interval_seconds = 300`.
 
 ## Multi-tier validation protocol
 

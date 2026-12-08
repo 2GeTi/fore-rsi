@@ -59,7 +59,10 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
         [any startup error] --> stop newly started terminal & unbind storage (rollback_failed_launch)
     """
     from forersi.agent_runtimes import get_agent_runtime_class
-    from forersi.rsi_workflows import validate_workflow_spec
+    from forersi.rsi_workflows import (
+        validate_workflow_spec,
+        workflow_requires_agent_runtime,
+    )
 
     name = cast(str, config.session)
     with ExitStack() as startup:
@@ -75,10 +78,11 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
         WorkflowRunner.resolve_reference_sessions(config.workflow.references, config.output_dir)
         snapshot = await ensure_unused_terminal_session(name)
 
-        # Stage 2: verify CLI installation, then overlap non-interactive auth probing with server boot.
+        # Stage 2: verify CLI installation when the workflow declares agent roles.
         setup_logging(replace(config.logging, file=None))
+        needs_runtime = workflow_requires_agent_runtime(config.workflow.workflow_name)
         runtime_class = get_agent_runtime_class(config.workflow.harness_or_default)
-        executable = await runtime_class.ensure_installed()
+        executable = await runtime_class.ensure_installed() if needs_runtime else Path()
         if (task := config.workflow.task) is not None:
             config.workflow.task = task.resolve()
 
@@ -86,14 +90,22 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
         started = False
         bound = False
         try:
-            ready, _ = await asyncio.gather(
-                runtime_class.can_open_standby(model=config.workflow.entry_model),
-                start_terminal_server_shielded(terminal),
-            )
-            if not ready:
-                await runtime_class.ensure_authenticated(
-                    executable, model=config.workflow.entry_model
+            if needs_runtime:
+                ready, _ = await asyncio.gather(
+                    runtime_class.can_open_standby(model=config.workflow.entry_model),
+                    start_terminal_server_shielded(terminal),
                 )
+                if not ready:
+                    if config.detach:
+                        raise RuntimeError(
+                            f"Detached startup requires pre-authenticated {runtime_class.harness_name!r} "
+                            "credentials; sign in interactively first."
+                        )
+                    await runtime_class.ensure_authenticated(
+                        executable, model=config.workflow.entry_model
+                    )
+            else:
+                await start_terminal_server_shielded(terminal)
             bound = bind_session_storage(name, config.output_dir)
             workspace_id = await terminal.prepare()
             await start_interactive_host(config, record, workspace_id, arguments, mode="run")
@@ -140,6 +152,7 @@ async def resume_existing_workflow(
     from forersi.rsi_workflows import (
         validate_saved_workflow_session,
         validate_workflow_spec,
+        workflow_requires_agent_runtime,
         workflow_supports_standby,
     )
 
@@ -225,10 +238,11 @@ async def resume_existing_workflow(
             from forersi.agent_runtimes import canonical_harness_name
             from forersi.workflow_runtimes.task import Task
 
+            needs_runtime = workflow_requires_agent_runtime(workflow_spec)
             default_harness = canonical_harness_name(merged_workflow.harness_or_default)
             first_model = merged_workflow.entry_model if default_harness == "pi" else None
-            targets: list[tuple[str, str | None]] = [(default_harness, first_model)]
-            if (saved_revision := Task(session_dir, auto_start_clock=False).current_task) is not None:
+            targets: list[tuple[str, str | None]] = [(default_harness, first_model)] if needs_runtime else []
+            if needs_runtime and (saved_revision := Task(session_dir, auto_start_clock=False).current_task) is not None:
                 for role_name, allocations in saved_revision.task_submission.agent_team.roles.items():
                     if role_name == "Coordinator":
                         continue
@@ -268,6 +282,11 @@ async def resume_existing_workflow(
                 )
             for (target_runtime, executable, target_model), ok in zip(resolved_targets, auth_ok):
                 if not ok:
+                    if config.detach:
+                        raise RuntimeError(
+                            f"Detached resume requires pre-authenticated {target_runtime.harness_name!r} "
+                            "credentials; sign in interactively first."
+                        )
                     await target_runtime.ensure_authenticated(executable, model=target_model)
             env_changed = dict(os.environ) != env_before
 
@@ -338,7 +357,10 @@ async def start_interactive_host(
     log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     from forersi.ui.tui.tui_runner import sanitized_terminal_env
 
-    host_env = sanitized_terminal_env(extra={HOST_CONFIG_ENV_VAR: serialize_host_config(config)})
+    host_env = sanitized_terminal_env(
+        extra={HOST_CONFIG_ENV_VAR: serialize_host_config(config)},
+        strip_forersi_pane=True,
+    )
     with log_path.open("ab") as diagnostics:
         host = subprocess.Popen(  # noqa: ASYNC220
             [sys.executable, "-P", "-m", __name__, mode, workspace_id, *arguments],
@@ -383,7 +405,11 @@ async def start_interactive_host(
                 return False
         else:
             return False
-        return mode == "standby" or data.get("state") == WorkflowState.RUNNING.value
+        return mode == "standby" or data.get("state") in (
+            WorkflowState.RUNNING.value,
+            WorkflowState.COMPLETED.value,
+            WorkflowState.STOPPED.value,
+        )
 
     async def wait_for_record() -> None:
         poll_interval = 0.015
@@ -542,6 +568,7 @@ def deserialize_host_config(payload: str) -> Config:
         session=raw.get("session"),
         output_dir=Path(raw["output_dir"]),
         cache_dir=Path(raw["cache_dir"]),
+        detach=bool(raw.get("detach", False)),
         workflow=WorkflowConfig(
             workflow_name=wf["workflow_name"],
             task=Path(wf["task"]) if wf.get("task") is not None else None,

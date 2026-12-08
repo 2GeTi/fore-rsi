@@ -10,12 +10,12 @@
 
 ```bash
 forersi --session evolve-inference \
-  --workflow default \
+  --workflow evolve \
   --reference sglang-round1 \
   --task tasks/workflow-evolution/evolve-inference_zh.md
 ```
 
-双层伴随演进（外层伴随正在运行的第一层会话 `outputs/<inner-session>/` 边跑边改）：传入 `--reference <inner-session>`（或只读查阅 `outputs/<inner-session>/` 一手轨迹），将通过预检的候选工作流目录绝对路径写入 `outputs/<inner-session>/runtime/.workflow-switch` 完成在线无损热切换，留足观察窗口按行为改观与净推进效率双重因果定效。
+双层伴随演进（外层伴随正在运行的第一层会话 `outputs/<inner-session>/` 边跑边改）：在任务或对话中告知内层会话名，由 `Supervisor` 通过 `manage_inner_session` 绑定、通过 `inspect_session_trajectories` 穿透查阅首波实时对话轨迹、按需在线修改配额或投递提醒（`steer`），将系统性机制问题异步派单给 `Designer` 构建重构（每次修改自动归档历史代码至 `explorations/<id>-<name>/archive/`），再由 `Supervisor` 完成 `review_workflow_candidate` 独立审校并按 `hot_switch`、`resume` 或 `relaunch_with_reference` 部署切入内层会话。
 
 ## 任务要求
 
@@ -32,7 +32,7 @@ forersi --session evolve-inference \
 
 ## Agent 团队
 
-2 个 Explorer、共享弹性 Checker 审查池（`quota = "unlimited"`）、1 个 Experimenter，以及 1 个每 30 分钟巡检一次的 Watchdog。
+1 个高推理强度旗舰模型 `Designer`（`effort = "high"`）与 1 个异构家族优先的旗舰模型 `Supervisor`（`effort = "high"`，统一执掌内层生命周期管控及切入前与结算独立审校），内层事件响应轮询上限 `watchdog_interval_seconds = 300`。
 
 ## 分层验证协议
 

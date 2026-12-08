@@ -7,8 +7,8 @@
 ## 语法概览
 
 ```text
-forersi [SESSION_OPTIONS] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
-forersi [SESSION_OPTIONS] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [LOGGING_OPTIONS] resume
+forersi [SESSION_OPTIONS] [--detach] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
+forersi [SESSION_OPTIONS] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [LOGGING_OPTIONS] resume
 forersi [LOGGING_OPTIONS] [--output-dir PATH] list
 forersi [LOGGING_OPTIONS] [--output-dir PATH] stop --session NAME
 forersi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME
@@ -42,7 +42,7 @@ forersi --session sglang-round2 \
   --task tasks/inference-optimization/sglang-throughput_zh.md
 ```
 
-- 要求在交互式终端中运行（`stdin` 与 `stdout` 均连接到 TTY）。
+- 默认要求在交互式终端中运行（`stdin` 与 `stdout` 均连接到 TTY）；传入 `--detach` 时会在后台无头启动终端服务与工作流宿主（要求后端非交互式凭据已就绪），向 `stdout` 打印启动确认信息后立即返回，适合自动化脚本或外层 `--workflow evolve` 元工作流直接托管内层任务会话。
 - 省略位置子命令时：若目标会话（省略 `--session` 时为 `default`）尚无 `runtime/workflow.json` 记录，则创建并启动新工作流；若已有 `runtime/workflow.json` 且未传入与原会话冲突的 `--workflow`、`--task`、`--harness` 或 `--reference`，则直接打开该会话。对于已停止的会话，在后端凭据就绪时会同步挂载待命的 Coordinator，可在浏览进展时随时点击左侧栏底部的 `▶ 恢复运行` 或向 Coordinator 发消息触发全面恢复运行。
 - 显式传入 `run`（或对已有会话传入不同的 `--workflow`、`--task`、`--harness`、`--reference`）在同名会话已存在工作流记录时会以退出码 `2` 报错退出（若仅存在同名终端快照则以退出码 `1` 退出）。
 - 启动新会话前，若所选后端 CLI 尚未安装，ForeRSI 会自动安装并执行凭据检查（`ensure_authenticated`），按需在当前终端引导完成原生登录或工作区信任确认。
@@ -61,7 +61,7 @@ forersi resume --session sglang-throughput --model gpt-5.4 --effort high
 forersi resume --session sglang-throughput --workflow outputs/sglang-throughput/meta_workflow
 ```
 
-- 要求在交互式终端中执行且目标会话已存在（省略 `--session` 时为 `default`）；会话不存在或传入 `--task`、`--harness`、`--reference` 时以退出码 `2` 退出。
+- 默认要求在交互式终端中执行（传入 `--detach` 时支持无头后台恢复）且目标会话已存在（省略 `--session` 时为 `default`）；会话不存在或传入 `--task`、`--harness`、`--reference` 时以退出码 `2` 退出。
 - 若会话已在 `running` 状态则直接重连；若处于 `stopped`、`interrupted`、`failed` 或 `completed` 状态，则先校验后端 CLI 登录凭据再恢复运行。
 - 未触发全任务停止锁时会自动续跑在途探索工作组、候选代码目录及排队/中断的实验（重启后由 Experimenter 自检并清理上次中断残留的测试进程）；若上次因 `time_budget`、`token_budget`、`cost_budget` 达到上限、满足 `stop_conditions`、用户通过 `stop_workflow` 结束任务（`operator`）或已 `completed` 结束，则进入 Coordinator 交互态等待用户补充指令后继续执行。
 
@@ -135,6 +135,7 @@ forersi delete --session sglang-throughput
 | `--session STR` | `default`（`stop` 与 `delete` 必填，`list` 禁用） | 工作流与 ForeRSI 终端工作区共用的会话名称，必须为单层目录名 |
 | `--output-dir PATH` | `./outputs` | 单次会话产物与运行时状态的根目录（`<output-dir>/<session>/`）以及 `list` 扫描未绑定记录的目录。相对路径优先以当前 Git 仓库根目录为基准（非 Git 目录以当前工作目录为基准）。会话一旦创建，当前用户下该名称会持久绑定首次确定的产物目录 |
 | `--cache-dir PATH` | `./cache` | 跨分支、跨会话共享的可复用缓存根目录（`repos/`、`build/`、`envs/`、`workflows/<workflow>/`）。支持在新建会话与 `resume` 时传入；删除单个会话时予以保留 |
+| `--detach` | `false` | 在后台启动或恢复会话的终端服务与工作流宿主而不挂载前台终端界面（仅适用于新建会话、`run` 与 `resume`；与 `list`、`stop`、`delete` 同传时报错退出，对已有会话无头恢复须显式执行 `forersi resume --detach --session NAME`） |
 
 ### 工作流选项
 
@@ -142,7 +143,7 @@ forersi delete --session sglang-throughput
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | 内置工作流名称（`default` 或 `inference`）、通过 `forersi.workflows` entry point 安装的插件名、包含 `workflow.py`（及可选同级 `.py` 模块、`prompts/`、`knowledge_base/`）的工作流目录、`<path/to/file.py>[:ClassName]` 文件路径，或 Python `module:ClassName` 类路径 |
+| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | 内置工作流名称（`default`、`inference` 或 `evolve`）、通过 `forersi.workflows` entry point 安装的插件名、包含 `workflow.py`（及可选同级 `.py` 模块、`prompts/`、`knowledge_base/`）的工作流目录、`<path/to/file.py>[:ClassName]` 文件路径，或 Python `module:ClassName` 类路径 |
 | `--task PATH` | 无 | 按当前工作目录解析的 Markdown 任务文件路径，启动后自动交由入口 Agent 读取并启动团队 |
 | `--reference SESSION [SESSION ...]` | 无 | 指定一个或多个已有历史会话名，以只读方式暴露其 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/` 目录，让新团队按任务兼容性自主迁入已验证的 `#0` 基线、`mature` 前沿节点与 `knowledge_base/` 条目作为起点，或只读查阅代码与评测方案，不修改原会话。支持空格分隔多个名称（`--reference s1 s2`）或重复传参 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 入口 Agent 及未单独指定 `harness` 的角色默认使用的原生 CLI 后端（兼容 `antigravity` 别名） |

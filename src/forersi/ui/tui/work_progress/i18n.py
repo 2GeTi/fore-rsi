@@ -9,6 +9,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal
 
+from forersi.agent_runtimes.usage_store import infer_role_name
 from forersi.config import UiLanguage
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
@@ -148,26 +149,65 @@ def resolve_node_role_model(
 
     team_snapshot = getattr(app, "team_snapshot", None)
     if team_snapshot is not None:
+        fallback_model = ""
         for member in team_snapshot.members:
-            if (
-                member.agent == agent_name
-                and (not expected_wg or member.workgroup == expected_wg)
-                and member.model
-            ):
-                return clean_model_label(member.model)
+            if member.agent == agent_name and member.model:
+                if not expected_wg or member.workgroup == expected_wg:
+                    return clean_model_label(member.model)
+                if not fallback_model:
+                    fallback_model = clean_model_label(member.model)
+        if fallback_model:
+            return fallback_model
 
     usage_summary = getattr(app, "usage_summary", None)
     if usage_summary is not None:
+        fallback_usage_model = ""
         for member in usage_summary.members:
-            if member.agent == agent_name and (
-                not expected_wg or member.workgroup == expected_wg
-            ):
-                if member.by_model:
-                    best = max(member.by_model.items(), key=lambda kv: kv[1].total_tokens)[0]
-                    return clean_model_label(best)
-                if member.models:
-                    return clean_model_label(member.models[0])
+            if member.agent != agent_name:
+                continue
+            candidate_model = ""
+            if member.by_model:
+                best = max(member.by_model.items(), key=lambda kv: kv[1].total_tokens)[0]
+                candidate_model = clean_model_label(best)
+            elif member.models:
+                candidate_model = clean_model_label(member.models[0])
+            if not candidate_model:
+                continue
+            if not expected_wg or member.workgroup == expected_wg:
+                return candidate_model
+            if not fallback_usage_model:
+                fallback_usage_model = candidate_model
+        if fallback_usage_model:
+            return fallback_usage_model
     return ""
+
+
+def resolve_node_agent_role(
+    app: Any,
+    agent_name: str | None,
+    workgroup_name: str | None,
+    fallback_role: str,
+) -> str:
+    """Resolve `agent_name`'s declared role dynamically across any built-in or custom workflow."""
+    if not agent_name:
+        return fallback_role
+    team_snapshot = getattr(app, "team_snapshot", None)
+    if team_snapshot is not None:
+        fallback_match = ""
+        for member in team_snapshot.members:
+            if member.agent == agent_name and member.role:
+                if not workgroup_name or member.workgroup == workgroup_name:
+                    return member.role
+                if not fallback_match:
+                    fallback_match = member.role
+        if fallback_match:
+            return fallback_match
+    usage_summary = getattr(app, "usage_summary", None)
+    if usage_summary is not None:
+        for member in usage_summary.members:
+            if member.agent == agent_name and member.role:
+                return member.role
+    return infer_role_name(agent_name, {}) or fallback_role
 
 
 def resolve_cached_reference_model(app: Any, reused_from: str) -> str:
@@ -346,10 +386,13 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Adopted conditions": "采纳工况",
     "Exploration graph": "探索图",
     "Agent team": "Agent 团队",
+    "Control": "全局统筹",
     "Control & oversight": "全局与巡检",
+    "Oversight pool": "巡检池",
     "Review pool": "审查池",
     "Experiment pool": "实验池",
     "Exploration pool": "探索池",
+    "Workflow roles": "工作流角色",
     "To conclude": "待结项",
     "Pending explorers (×{count})": "待启动探索者（×{count}）",
     "Starts once baseline #0 is registered": "基线 #0 登记通过后启动",
@@ -371,6 +414,10 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Auditing {item} publication…": "终审 {item} 发布…",
     "Auditing publication batch…": "批量终审候选发布…",
     "Cross-branch review…": "跨分支巡检与总结…",
+    "Supervising {item}…": "实时监督与审校 {item}…",
+    "Supervising inner run…": "实时穿透监督内层运行…",
+    "Designing {item}…": "设计与重构 {item}…",
+    "Designing workflow…": "设计与重构工作流…",
     "Running…": "运行中…",
     "sub {active}/{limit}": "子代理 {active}/{limit}",
     "sub {active}": "子代理 {active}",
@@ -384,6 +431,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "{count} reviews": "已发 {count} 份报告",
     "Team": "负责组",
     "Explorer": "探索",
+    "Supervisor": "监督",
+    "Designer": "设计",
     "Checker": "审查",
     "Experimenter": "实验",
     "Design & iteration log": "方案与推进记录",
