@@ -18,8 +18,10 @@ from forersi.workflow_runtimes.experiment_report import (
     ExperimentMetricResult,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+from forersi.workflow_runtimes.trajectory_digest import summarize_explorer_model_yield
 
 from ..agents.experimenter import ExperimenterAgent
+from ..workspaces import frontier_leader_exploration_ids
 from .experiment_tracking import UnitWarmState
 
 if TYPE_CHECKING:
@@ -554,11 +556,20 @@ def queued_experiment_summaries(
     now = monotonic()
     free_set = set(free_units(subflow))
     ordered = ordered_waiting_ids(subflow, now=now)
+    items_by_id: dict[str, ExplorationItem] = {}
+    leader_ids: set[str] = set()
+    if ordered:
+        items_by_id = {
+            it.exploration_id: it
+            for it in subflow.exploration_pool.list()
+            if it.exploration_id is not None
+        }
+        leader_ids = frontier_leader_exploration_ids(subflow.exploration_pool)
     for item_id in ordered:
         if item_id == exclude_id:
             continue
         entry = subflow.entries[item_id]
-        item = subflow.exploration_pool.get(item_id)
+        item = items_by_id.get(item_id) or subflow.exploration_pool.get(item_id)
         warm_matches = [
             {
                 "unit": unit,
@@ -583,6 +594,16 @@ def queued_experiment_summaries(
                 subflow.exploration_pool.exploration_record_path(item_id, name=item.name)
             ),
         }
+        retired_ancestors = sorted(
+            anc_id
+            for anc_id in subflow.exploration_pool.ancestor_ids(item_id)
+            if anc_id != BASELINE_ID
+            and anc_id not in leader_ids
+            and (anc := items_by_id.get(anc_id)) is not None
+            and anc.status in ("retired", "rejected")
+        )
+        if retired_ancestors:
+            row["retired_ancestors"] = retired_ancestors
         if item.prior_stage_durations:
             row["prior_stage_durations"] = list(item.prior_stage_durations)
         if item.target_metrics:
@@ -654,11 +675,18 @@ def watchdog_snapshot(subflow: ExperimentSubflow) -> dict[str, object]:
         else None
     )
     anomalies = [msg for _, msg in detect_measurement_anomalies(subflow.exploration_pool)]
+    cached_usage = getattr(subflow.workflow, "cached_usage_summary", None)
+    model_yield = summarize_explorer_model_yield(
+        items,
+        leader_ids=frontier_leader_exploration_ids(subflow.exploration_pool),
+        by_node=cached_usage.by_node if cached_usage is not None else None,
+    )
     return {
         "free_resources": list(free_units(subflow)),
         "active_leases": resource_assignments(subflow),
         "running_experiments": running,
         "queued_experiments": queued_experiment_summaries(subflow),
+        "explorer_model_yield": model_yield,
         "hardware_utilization": {
             "total_units": total_units,
             "active_leased_units": sum(len(units) for units in resource_assignments(subflow).values()),

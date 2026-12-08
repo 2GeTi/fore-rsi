@@ -10,6 +10,7 @@ directly to the Explorer LLM; candidate workspace claim and reclamation policies
 `rsi_workflows.default.workspaces`.
 """
 
+from collections.abc import Mapping
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -68,6 +69,7 @@ class ConclusionDecision:
     action: NextAction
     summary: str
     publish: bool
+    fast_follow_up_directions: tuple[str, ...] = ()
 
 
 class ParentNote(BaseModel):
@@ -165,36 +167,27 @@ async def submit_exploration_item(
         if not item.parent_exploration_ids:
             raise ToolError("Choose at least one parent for the proposed direction, such as the baseline.")
         existing_items = exploration_pool.list()
-        items_by_id = {existing_item.exploration_id: existing_item for existing_item in existing_items}
+        items_by_id = {
+            existing_item.exploration_id: existing_item
+            for existing_item in existing_items
+            if existing_item.exploration_id is not None
+        }
         leader_ids = frontier_leader_exploration_ids(exploration_pool)
         settled_trunk_ids = {
             eid
             for eid, existing_item in items_by_id.items()
-            if eid is not None
-            and (
-                eid == BASELINE_ID
-                or existing_item.status == "mature"
-                or (existing_item.status == "retired" and eid in leader_ids)
-            )
+            if eid == BASELINE_ID
+            or existing_item.status == "mature"
+            or (existing_item.status == "retired" and eid in leader_ids)
         }
         for parent_id in item.parent_exploration_ids:
             parent = items_by_id.get(parent_id)
             if parent is None:
                 raise ToolError(f"Parent {parent_id!r} is not in this exploration pool.")
             # Parallel branches may fork from `#0`, `mature` nodes, preserved metric-leading
-            # (`best_source`) nodes, or 1-hop Stage-1-verified in-flight lookahead nodes.
-            if parent_id in settled_trunk_ids:
-                continue
-            if (
-                parent.status in ACTIVE_EXPLORATION_STATUSES
-                and parent.prior_stage_evaluations
-                and parent.code_workspace_path
-                and any(
-                    m.value is not None
-                    for m in parent.prior_stage_evaluations[-1].measurements
-                )
-                and bool(parent.parent_exploration_ids)
-                and all(gp_id in settled_trunk_ids for gp_id in parent.parent_exploration_ids)
+            # (`best_source`) nodes, or multi-layer screen-verified in-flight lookahead subtrees.
+            if parent_id in settled_trunk_ids or is_screen_verified_lookahead(
+                parent_id, items_by_id, settled_trunk_ids
             ):
                 continue
             # Allow continuations to build on a retired parent that completed analysis or experiments.
@@ -207,9 +200,10 @@ async def submit_exploration_item(
             if parent_id == required_parent_id:
                 raise ToolError(f"Continuation parent {parent_id!r} must be mature or a completed retired item.")
             raise ToolError(
-                f"Parent {parent_id!r} is not mature, a current metric-leading node, or a 1-hop "
-                "Stage-1-measured in-flight lookahead node rooted on `#0`/`mature`. "
-                "Wait for multi-hop in-flight chains to settle or fork directly from a mature/metric-leading node."
+                f"Parent {parent_id!r} is not mature, a current metric-leading node, or a "
+                "screen-verified in-flight lookahead branch rooted on `#0`/`mature`/metric-leading "
+                "ancestors. Run at least one fast screening stage on an in-flight parent before "
+                "opening deeper child layers from it."
             )
         if checkout is not None:
             check_workspace_claim(
@@ -277,6 +271,7 @@ async def submit_exploration_item(
             exploration_pool,
             revision.task_submission.goal,
             usage=explorer.workflow.cached_usage_summary,
+            knowledge_base=explorer.workflow.knowledge_base,
         )
     exploration_record_path = exploration_pool.exploration_record_path(exploration_item_id, name=item.name)
     return {
@@ -473,6 +468,7 @@ async def submit_next_action(
     analysis_summary: RequiredText,
     adopted_conditions: list[SingleLineText],
     publish: bool,
+    fast_follow_up_directions: list[RequiredText] | None = None,
     *,
     explorer: "ExplorerAgent",
 ) -> dict[str, str]:
@@ -482,7 +478,8 @@ async def submit_next_action(
     assigned `conclusion` `.md` file before calling this tool; pass a 1-2 sentence plain-language
     `analysis_summary`, `adopted_conditions` (`valid`-measured conditions only, or `[]`),
     `publish` (`true` to promote a verified checkout or structural foundation to `mature` via batch
-    Checker review, `false` to self-retire), and `action`.
+    Checker review, `false` to self-retire), `action`, and optional `fast_follow_up_directions`
+    (bounded parameter/ablation/refinement variants atop a settled architecture for `fast` Explorers).
     """
     explorer.require_tool_submission(submit_next_action.__name__)
     item_id = explorer.current_exploration_item_id
@@ -498,7 +495,18 @@ async def submit_next_action(
         conclusion_record = read_markdown_draft(
             explorer.record_draft_path, required=False, label="conclusion record"
         )
+        fast_follow_ups = tuple(
+            dict.fromkeys(
+                entry.strip()
+                for entry in (fast_follow_up_directions or ())
+                if entry.strip()
+            )
+        )
         if action in ("retry_experiment", "advance_experiment"):
+            if fast_follow_ups:
+                raise ValueError(
+                    f"Do not pass fast_follow_up_directions while requesting {action!r}; queue follow-up variants when finalizing the node."
+                )
             if item_id == BASELINE_ID and action == "advance_experiment":
                 raise ValueError(
                     "Baseline item '0' cannot use 'advance_experiment'; use 'retry_experiment' to revise "
@@ -556,13 +564,54 @@ async def submit_next_action(
         action=action,
         summary=analysis_summary,
         publish=publish,
+        fast_follow_up_directions=fast_follow_ups,
     )
     return {"action": action}
 
 
 # ------------------------------------------------------------------
-# Markdown draft and resource-unit validation helpers
+# Lookahead lineage, Markdown draft, and resource-unit validation helpers
 # ------------------------------------------------------------------
+
+
+def is_screen_verified_lookahead(
+    item_id: str,
+    items_by_id: Mapping[str, ExplorationItem],
+    settled_trunk_ids: frozenset[str] | set[str],
+    *,
+    visiting: frozenset[str] = frozenset(),
+) -> bool:
+    """Return True when `item_id` is an active screen-measured branch rooted on `settled_trunk_ids`."""
+    if item_id in settled_trunk_ids:
+        return True
+    if item_id in visiting:
+        return False
+    candidate = items_by_id.get(item_id)
+    if (
+        candidate is None
+        or candidate.status not in ACTIVE_EXPLORATION_STATUSES
+        or not candidate.code_workspace_path
+        or not Path(candidate.code_workspace_path).is_dir()
+        or not candidate.prior_stage_evaluations
+        or not candidate.parent_exploration_ids
+    ):
+        return False
+    latest_stage = candidate.prior_stage_evaluations[-1]
+    if not any(
+        m.status != "failed" and m.value is not None
+        for m in latest_stage.measurements
+    ):
+        return False
+    next_visiting = visiting | {item_id}
+    return all(
+        is_screen_verified_lookahead(
+            parent_id,
+            items_by_id,
+            settled_trunk_ids,
+            visiting=next_visiting,
+        )
+        for parent_id in candidate.parent_exploration_ids
+    )
 
 
 def read_markdown_draft(path: Path | None, *, required: bool, label: str) -> str | None:

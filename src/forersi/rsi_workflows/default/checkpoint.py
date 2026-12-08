@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from forersi.agent_runtimes.usage_store import decode_member_entry
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.agent_scheduler import ModelTier
 from forersi.workflow_runtimes.watchdog_reports import WATCHDOG_DIR_NAME
 
 __all__ = [
@@ -75,11 +76,13 @@ class ExplorerSlotCheckpoint(BaseModel):
     item_id: str | None = None
     completed_stages: int | None = None
     suggested_direction: str | None = None
+    suggested_direction_tier: ModelTier | None = None
     required_parent_exploration_id: str | None = None
     direction_feedback: str | None = None
     continuation_conclusion: str | None = None
     continuation_publish: bool = False
     continuation_is_finish: bool = False
+    continuation_fast_follow_ups: list[str] = Field(default_factory=list)
 
 
 class InterruptedRunCheckpoint(BaseModel):
@@ -126,6 +129,7 @@ class DefaultWorkflowCheckpoint(BaseModel):
     pending_implementation_feedback: dict[str, str] = Field(default_factory=dict)
     pending_continuation_parents: list[str] = Field(default_factory=list)
     requested_directions: list[str] = Field(default_factory=list)
+    requested_fast_directions: list[str] = Field(default_factory=list)
     experiment_queue_hints: dict[str, ExperimentQueueHint] = Field(default_factory=dict)
     interrupted_runs: dict[str, InterruptedRunCheckpoint] = Field(default_factory=dict)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)

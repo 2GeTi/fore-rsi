@@ -25,6 +25,11 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     format_seconds,
 )
+from forersi.workflow_runtimes.knowledge_base import (
+    KNOWLEDGE_KIND,
+    META_KNOWLEDGE_KIND,
+    KnowledgeBase,
+)
 from forersi.workflow_runtimes.task import read_task_budgets
 
 from . import (
@@ -45,6 +50,7 @@ __all__ = ["FRONTIER_BRIEF_FILENAME", "write_frontier_brief"]
 FRONTIER_BRIEF_FILENAME = "frontier_brief.md"
 MAX_FRONTIER_ACTIVE_ITEMS = 32
 MAX_FRONTIER_RECENT_SETTLED = 12
+MAX_FRONTIER_KNOWLEDGE_ENTRIES = 16
 
 
 @dataclass(frozen=True)
@@ -72,6 +78,7 @@ def write_frontier_brief(
     outcome: str | None = None,
     items: Sequence[ExplorationItem] | None = None,
     usage: SessionUsageSummary | None = None,
+    knowledge_base: KnowledgeBase | None = None,
 ) -> Path:
     """Write a compact `<session>/explorations/frontier_brief.md` index without Matplotlib.
 
@@ -413,6 +420,15 @@ def write_frontier_brief(
     )
     if synthesis_lines:
         lines.extend(synthesis_lines)
+
+    resolved_kb = knowledge_base if knowledge_base is not None else KnowledgeBase(directory)
+    kb_lines = render_knowledge_digest_lines(
+        resolved_kb,
+        session_directory=directory,
+        is_zh=is_zh,
+    )
+    if kb_lines:
+        lines.extend(kb_lines)
 
     write_private_text(brief_path, "\n".join(lines).rstrip() + "\n")
     return brief_path
@@ -910,6 +926,72 @@ def render_synthesis_reference_lines(
             )
             out.append(
                 f"  - `#{eid}` ({parents}, `{item.status}`) — {compact_report_cell(note, max_chars=140)}"
+            )
+    out.append("")
+    return out
+
+
+def render_knowledge_digest_lines(
+    knowledge_base: KnowledgeBase,
+    *,
+    session_directory: Path,
+    is_zh: bool,
+) -> list[str]:
+    """Render an always-visible digest of session and built-in `knowledge_base/` entries."""
+    session_domain = knowledge_base.list_session(KNOWLEDGE_KIND)
+    session_meta = knowledge_base.list_session(META_KNOWLEDGE_KIND)
+    builtin_domain = knowledge_base.list_builtin(KNOWLEDGE_KIND)
+    builtin_meta = knowledge_base.list_builtin(META_KNOWLEDGE_KIND)
+    if not (session_domain or session_meta or builtin_domain or builtin_meta):
+        return []
+
+    out: list[str] = [
+        "## 知识库摘要索引" if is_zh else "## Knowledge Base Digest",
+        "",
+    ]
+    for kind, entries, tag_en, tag_zh in (
+        (KNOWLEDGE_KIND, session_domain, "knowledge", "领域知识"),
+        (META_KNOWLEDGE_KIND, session_meta, "meta-knowledge", "团队元经验"),
+    ):
+        if not entries:
+            continue
+        shown = entries[-MAX_FRONTIER_KNOWLEDGE_ENTRIES:]
+        tag = tag_zh if is_zh else tag_en
+        for entry in shown:
+            rel_entry = (
+                entry.path.relative_to(session_directory).as_posix()
+                if entry.path.is_relative_to(session_directory)
+                else str(entry.path)
+            )
+            out.append(
+                f"- [{tag}] `{rel_entry}` — {entry.title}: "
+                f"{compact_report_cell(entry.summary, max_chars=140)}"
+            )
+        if len(entries) > len(shown):
+            omitted = len(entries) - len(shown)
+            idx_rel = knowledge_base.session_index_path(kind).relative_to(session_directory).as_posix()
+            out.append(
+                f"- （其余 {omitted} 条已折叠，详见 `{idx_rel}`）"
+                if is_zh
+                else f"- ({omitted} earlier entries omitted; see `{idx_rel}`)"
+            )
+
+    for kind, entries, label_en, label_zh in (
+        (KNOWLEDGE_KIND, builtin_domain, "built-in knowledge", "工作流内置知识"),
+        (META_KNOWLEDGE_KIND, builtin_meta, "built-in meta-knowledge", "工作流内置元经验"),
+    ):
+        if not entries:
+            continue
+        cat_counts = Counter(entry.category for entry in entries)
+        cat_summary = ", ".join(f"{cat}: {cnt}" for cat, cnt in sorted(cat_counts.items()))
+        idx_paths = ", ".join(f"`{p}`" for p in knowledge_base.active_builtin_index_paths(kind))
+        if is_zh:
+            out.append(
+                f"- [{label_zh}] 共 {len(entries)} 条（{cat_summary}）— 索引：{idx_paths}"
+            )
+        else:
+            out.append(
+                f"- [{label_en}] {len(entries)} entries ({cat_summary}) — index: {idx_paths}"
             )
     out.append("")
     return out

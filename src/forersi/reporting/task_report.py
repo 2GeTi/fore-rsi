@@ -82,6 +82,7 @@ def write_task_report(
     *,
     outcome: str | None = None,
     usage: SessionUsageSummary | None = None,
+    knowledge_base: KnowledgeBase | None = None,
 ) -> Path:
     """Render `report.md` and PNG progress charts from one `pool` and usage snapshot.
 
@@ -162,7 +163,15 @@ def write_task_report(
         if baseline_index is not None and 0 <= baseline_index < len(items)
         else ""
     )
-    write_frontier_brief(pool, goal, outcome=outcome, items=items, usage=usage)
+    resolved_kb = knowledge_base if knowledge_base is not None else KnowledgeBase(directory)
+    write_frontier_brief(
+        pool,
+        goal,
+        outcome=outcome,
+        items=items,
+        usage=usage,
+        knowledge_base=resolved_kb,
+    )
 
     needs_assets = bool(groups)
     assets_directory = directory / REPORT_ASSETS_DIRECTORY
@@ -198,12 +207,11 @@ def write_task_report(
             explorations=explorations,
             budgets=read_task_budgets(directory),
         )
-        knowledge_base = KnowledgeBase(directory)
         knowledge_entries = format_knowledge_report_entries(
-            directory, knowledge_base.list_session(KNOWLEDGE_KIND)
+            directory, resolved_kb.list_session(KNOWLEDGE_KIND)
         )
         meta_knowledge_entries = format_knowledge_report_entries(
-            directory, knowledge_base.list_session(META_KNOWLEDGE_KIND)
+            directory, resolved_kb.list_session(META_KNOWLEDGE_KIND)
         )
         watchdog_paths = WatchdogReports(directory).list()
         latest_watchdog = (

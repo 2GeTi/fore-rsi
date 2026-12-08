@@ -19,6 +19,7 @@ from forersi.agent_runtimes.pricing import (
 )
 from forersi.agent_runtimes.usage import SessionUsageSummary
 from forersi.config import user_pricing_path
+from forersi.workflow_runtimes.agent_scheduler import ModelTier
 from forersi.workflow_runtimes.task import TaskSubmission
 from forersi.workflow_runtimes.types import RequiredText
 
@@ -163,11 +164,17 @@ async def stop_workflow(
     return {"stopping": True, "mode": mode, "reason": reason}
 
 
-async def request_exploration_direction(direction: RequiredText, *, workflow: "DefaultWorkflow") -> dict[str, str]:
+async def request_exploration_direction(
+    direction: RequiredText,
+    tier: ModelTier | None = None,
+    *,
+    workflow: "DefaultWorkflow",
+) -> dict[str, str]:
     """Request an additional independent investigation and explain what the next Explorer should examine.
 
-    Use this for a concrete line of work, not to change parallelism. The next available Explorer in
-    the `explorers` pool registers and implements a candidate node along this direction.
+    Use this for a concrete line of work, not to change parallelism. Pass optional `tier="fast"`
+    when queuing a well-scoped refinement variant atop an existing `mature` architecture for
+    `fast` Explorer slots, or omit/`"strong"` for open-ended architectural or synthesis directions.
     """
     # Guard against pre-startup or stopped-session direction requests before waking `ExplorationSubflow`.
     if (stop_reason := workflow.task.stop_reason) is not None:
@@ -175,8 +182,11 @@ async def request_exploration_direction(direction: RequiredText, *, workflow: "D
     if workflow.task.current_task is None or workflow.task.submissions_closed:
         raise ToolError("Submit a task to an active workflow before requesting another direction.")
     await workflow.activate_from_coordinator()
-    workflow.exploration.request_direction(direction)
-    return {"requested_direction": direction}
+    resolved_tier = workflow.exploration.request_direction(direction, tier=tier)
+    out: dict[str, str] = {"requested_direction": direction}
+    if resolved_tier is not None:
+        out["tier"] = resolved_tier
+    return out
 
 
 async def relay_experiment_result(exploration_id: RequiredText, *, workflow: "DefaultWorkflow") -> dict[str, str]:

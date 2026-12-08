@@ -74,6 +74,7 @@ class ExplorerAgent(BaseAgent):
         self.submitted_evaluation_mode: EvaluationMode | None = None
         self.next_action: ConclusionDecision | None = None
         self.staged_reference_adoption: ReferenceAdoptionPlan | None = None
+        self.warm_node_session = False
         tools: list[AgentTool] = [
             submit_exploration_item,
             report_no_viable_direction,
@@ -198,6 +199,15 @@ class ExplorerAgent(BaseAgent):
             lane_total = max(len(slot_names), quota if isinstance(quota, int) else 0)
             if lane_total > 1 and self.agent_name in slot_names:
                 explorer_lane = f"{slot_names.index(self.agent_name) + 1}/{lane_total}"
+        explorer_tier = self.workflow.agent_scheduler.agent_tier(self)
+        has_strong_peers = self.workflow.agent_scheduler.role_has_active_tier(
+            ExplorerAgent, "strong"
+        )
+        slot = (
+            self.workflow.exploration.slot_for_explorer(self)
+            if hasattr(self.workflow, "exploration")
+            else None
+        )
         if await self.request_step(
             "select_direction",
             submit_exploration_item,
@@ -207,6 +217,11 @@ class ExplorerAgent(BaseAgent):
             feedback=feedback,
             explorer_name=self.agent_name,
             explorer_lane=explorer_lane,
+            explorer_tier=explorer_tier,
+            has_strong_peers=has_strong_peers,
+            suggested_direction_tier=(
+                slot.suggested_direction_tier if slot is not None else None
+            ),
             selecting_peers=selecting_peers,
             active_items=self.workflow.exploration_pool.active_items_summary(),
         ):
@@ -303,9 +318,13 @@ class ExplorerAgent(BaseAgent):
             prior_retries = exploration_pool.archived_attempt_count(
                 exploration_item_id, name=exploration_item.name
             )
+            include_prior_context = (
+                step == "conclude_exploration"
+                and not (self.warm_node_session and not context.get("feedback"))
+            )
             record_excerpt = (
                 read_bounded_markdown(record_path, max_chars=6_000)
-                if step == "conclude_exploration"
+                if include_prior_context
                 else None
             )
             workspace_diff_excerpt = (
@@ -314,7 +333,7 @@ class ExplorerAgent(BaseAgent):
                     exploration_item.code_workspace_path,
                     max_chars=4_000,
                 )
-                if step == "conclude_exploration" and exploration_item_id != "0"
+                if include_prior_context and exploration_item_id != "0"
                 else None
             )
             experiment_report_excerpt = (
@@ -325,6 +344,7 @@ class ExplorerAgent(BaseAgent):
             context.update(
                 exploration_item=exploration_item,
                 exploration_record_path=record_path,
+                warm_node_session=self.warm_node_session if step == "conclude_exploration" else False,
                 record_excerpt=record_excerpt,
                 workspace_diff_excerpt=workspace_diff_excerpt,
                 experiment_report_excerpt=experiment_report_excerpt,

@@ -18,8 +18,10 @@ async def submit_watchdog_report(
     report_path: RequiredText,
     nudges: dict[str, str] | None = None,
     requested_directions: list[RequiredText] | None = None,
+    fast_directions: list[RequiredText] | None = None,
     cancel_queued_experiments: dict[str, str] | None = None,
     role_quotas: dict[str, int | Literal["unlimited"]] | None = None,
+    explorer_model_quotas: dict[str, int | Literal["unlimited"]] | None = None,
     experiment_resource_units: dict[str, str] | None = None,
     next_review_after_seconds: int | None = None,
     wake_after_settled_nodes: int | None = None,
@@ -31,14 +33,17 @@ async def submit_watchdog_report(
     Write the review at the path assigned to this audit before calling the tool. Pass optional
     `nudges` mapping active internal `"workgroup/member"` names (such as
     `"experimenters/experimenter-1"` or `"explorers/explorer-2"`) to concise, evidence-backed
-    course corrections, optional `requested_directions` to queue concrete overlooked directions or
-    multi-parent syntheses directly onto `ExplorationSubflow`, optional `cancel_queued_experiments`
-    (`{"<exploration_id>": "<reason>"}`) to retire duplicate or already-falsified unstarted
-    `queued_for_experiment` items, optional `role_quotas` (`{"Experimenter": 7, "Explorer": 6}`) to
-    resize active team role quotas live, optional `experiment_resource_units`
-    (`{"slot-1": "...", ...}`) to align logical measurement units with verified physical capacity,
-    and optional `next_review_after_seconds` (`>= 60`) / `wake_after_settled_nodes` (`>= 1`) to set
-    your own next audit timer and settled-node wakeup condition matched to the live task pace.
+    course corrections, optional `requested_directions` to queue high-ceiling architectural or
+    multi-parent synthesis directions for `strong` Explorers, optional `fast_directions` to queue
+    well-scoped refinement variants atop a `mature` architecture for `fast` Explorers, optional
+    `cancel_queued_experiments` (`{"<exploration_id>": "<reason>"}`) to retire duplicate or
+    already-falsified unstarted `queued_for_experiment` items, optional `role_quotas`
+    (`{"Experimenter": 7, "Explorer": 6}`) or `explorer_model_quotas` (`{"fast": 0}` or
+    `{"<model_name>": 0}` to zero out unproductive `fast` Explorer allocations while keeping
+    `strong` Explorers active), optional `experiment_resource_units` (`{"slot-1": "...", ...}`)
+    to align logical measurement units with verified physical capacity, and optional
+    `next_review_after_seconds` (`>= 60`) / `wake_after_settled_nodes` (`>= 1`) to set your own
+    next audit timer and settled-node wakeup condition matched to the live task pace.
     """
     watchdog.require_tool_submission(submit_watchdog_report.__name__)
     workflow = watchdog.workflow
@@ -52,6 +57,7 @@ async def submit_watchdog_report(
         await workflow.apply_watchdog_rebalance(
             reviewed_revision=reviewed_revision,
             role_quotas=role_quotas,
+            explorer_model_quotas=explorer_model_quotas,
             experiment_resource_units=experiment_resource_units,
             validate_only=True,
         )
@@ -81,20 +87,30 @@ async def submit_watchdog_report(
             else:
                 skipped_cancellations.append(item_id)
     queued: list[str] = []
+    queued_fast: list[str] = []
     if (
-        requested_directions
+        (requested_directions or fast_directions)
         and requirements_unchanged
         and not workflow.task.should_stop
         and hasattr(workflow, "exploration")
     ):
-        for raw_direction in dict.fromkeys(d.strip() for d in requested_directions if d.strip()):
-            workflow.exploration.request_direction(raw_direction)
-            queued.append(raw_direction)
+        for raw_direction in dict.fromkeys(
+            d.strip() for d in (requested_directions or ()) if d.strip()
+        ):
+            resolved_tier = workflow.exploration.request_direction(raw_direction)
+            if resolved_tier == "fast":
+                queued_fast.append(raw_direction)
+            else:
+                queued.append(raw_direction)
+        for raw_fast in dict.fromkeys(d.strip() for d in (fast_directions or ()) if d.strip()):
+            workflow.exploration.request_direction(raw_fast, tier="fast")
+            queued_fast.append(raw_fast)
     await workflow.deliver_watchdog_nudges(watchdog, path, nudges)
     try:
         rebalance_result = await workflow.apply_watchdog_rebalance(
             reviewed_revision=reviewed_revision,
             role_quotas=role_quotas,
+            explorer_model_quotas=explorer_model_quotas,
             experiment_resource_units=experiment_resource_units,
         )
     except ValueError as error:
@@ -110,6 +126,8 @@ async def submit_watchdog_report(
         result["skipped_queued_cancellations"] = skipped_cancellations
     if queued:
         result["queued_directions"] = queued
+    if queued_fast:
+        result["queued_fast_directions"] = queued_fast
     result.update(rebalance_result)
     result.update(schedule_result)
     return result

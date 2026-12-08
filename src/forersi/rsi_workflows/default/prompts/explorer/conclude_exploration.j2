@@ -4,7 +4,9 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
 Conclude item {{ exploration_item.exploration_id }}, **{{ exploration_item.name }}**, against `{{ task_file }}` while leaving `{{ exploration_item.code_workspace_path }}` unchanged.
-{% if record_excerpt is defined and record_excerpt %}
+{% if warm_node_session | default(false) and not record_excerpt %}
+Resumed your warm coding session for this node (`{{ exploration_record_path }}`, workspace `{{ exploration_item.code_workspace_path }}`); prior proposal notes and workspace diffs already in context are omitted to save tokens.
+{% endif %}{% if record_excerpt is defined and record_excerpt %}
 Node proposal, quantitative expectations, & stage notes (`{{ exploration_record_path }}`):
 {{ record_excerpt }}
 {% endif %}{% if workspace_diff_excerpt is defined and workspace_diff_excerpt %}
@@ -46,4 +48,4 @@ Metric progress (`#0` baseline, strongest node, expected target): {{ comparison_
 {% endif %}
 Submit in two steps (no JSON-escaped Markdown):
 1. Write concise quantitative diagnostics (`<= ~300 words`: measured deltas vs prior estimates, mechanism efficacy, concrete failure boundaries, and bottleneck shifts) to `{{ record_draft_path }}`—distilling full-eval-confirmed causal mechanisms, failure boundaries, or predictor calibrations into `knowledge_base` via `record_knowledge_entry` (`{{ knowledge_base.template_path("knowledge") }}` or `{{ knowledge_base.template_path("knowledge", language="zh") }}`) while leaving ordinary failed-attempt logs in `record.md`.
-2. Call `{{ tool }}` with `exploration_id={{ exploration_item.exploration_id | tojson }}`, `analysis_summary` (1–2 plain-language sentences stating outcome, delta/milestone, and next step), `adopted_conditions`, `publish`, and `action` ({% if exploration_item.experiment_result %}`"retry_experiment"`, {% endif %}{% if exploration_item.exploration_id != "0" %}`"advance_experiment"`, {% endif %}`"continue_exploration"`, `"start_new_round"`, or `"finish"`).
+2. Call `{{ tool }}` with `exploration_id={{ exploration_item.exploration_id | tojson }}`, `analysis_summary` (1–2 plain-language sentences stating outcome, delta/milestone, and next step), `adopted_conditions`, `publish`, `action` ({% if exploration_item.experiment_result %}`"retry_experiment"`, {% endif %}{% if exploration_item.exploration_id != "0" %}`"advance_experiment"`, {% endif %}`"continue_exploration"`, `"start_new_round"`, or `"finish"`), and optional `fast_follow_up_directions` (bounded parameter, operating-point, or ablation variants atop this settled architecture for `fast` Explorers).

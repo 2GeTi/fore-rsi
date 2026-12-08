@@ -9092,8 +9092,126 @@ async def verify_checker_pool_and_subagents() -> None:
             code_workspace_path=None,
             explorer=claude_ex,
         )
-        if wf.exploration_pool.get(lookahead_sub["exploration_id"]).parent_exploration_ids != [id1]:
+        id2_look = lookahead_sub["exploration_id"]
+        if wf.exploration_pool.get(id2_look).parent_exploration_ids != [id1]:
             raise AssertionError("Expected Stage-1-screened in-flight parent to pass lookahead check.")
+
+        # Multi-layer lookahead deepening: unscreened 2nd-layer child is rejected until `id2_look`
+        # passes a fast screen, then 2nd-layer deepening succeeds and blocks if ancestor `id1` retires.
+        claude_ex.current_exploration_item_id = None
+        claude_ex.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="select_direction", tools=frozenset({"submit_exploration_item"})),
+            attempt_number=1,
+        )
+        try:
+            await submit_exploration_item(
+                name="Unscreened Layer2",
+                description="Must reject unscreened 2nd-layer lookahead parent",
+                parent_exploration_ids=[id2_look],
+                code_workspace_path=None,
+                explorer=claude_ex,
+            )
+        except ToolError:
+            pass
+        else:
+            raise AssertionError("Expected unscreened 2nd-layer lookahead parent to be rejected.")
+
+        ws_l2 = Path(wf.exploration_pool.get(id2_look).code_workspace_path or (wf.workspaces_directory / "look2"))
+        ws_l2.mkdir(parents=True, exist_ok=True)
+        write_private_text(ws_l2 / "layer2.py", "x = 2\n")
+        wf.exploration_pool.update(
+            id2_look,
+            code_workspace_path=str(ws_l2),
+            prior_stage_durations=[15],
+            prior_stage_evaluations=[
+                StageEvaluationRecord(
+                    stage=1,
+                    duration_seconds=15,
+                    measurements=[
+                        ExperimentMetricResult(
+                            condition="c16",
+                            metric="tok_s",
+                            unit="tok/s",
+                            direction="higher",
+                            status="reference",
+                            value=1380.0,
+                            evidence="probe2.json",
+                        )
+                    ],
+                )
+            ],
+        )
+        claude_ex.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="select_direction", tools=frozenset({"submit_exploration_item"})),
+            attempt_number=1,
+        )
+        lookahead_l2 = await submit_exploration_item(
+            name="Lookahead Layer2",
+            description="2nd-layer deepening down screen-verified subtree",
+            parent_exploration_ids=[id2_look],
+            code_workspace_path=None,
+            explorer=claude_ex,
+        )
+        if wf.exploration_pool.get(lookahead_l2["exploration_id"]).parent_exploration_ids != [id2_look]:
+            raise AssertionError("Expected 2nd-layer screen-verified lookahead branch to be accepted.")
+
+        wf.exploration_pool.update(id1, status="retired")
+        claude_ex.current_exploration_item_id = None
+        claude_ex.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="select_direction", tools=frozenset({"submit_exploration_item"})),
+            attempt_number=1,
+        )
+        try:
+            await submit_exploration_item(
+                name="Broken Ancestor Layer3",
+                description="Must reject lookahead child whose upstream ancestor retired non-leader",
+                parent_exploration_ids=[id2_look],
+                code_workspace_path=None,
+                explorer=claude_ex,
+            )
+        except ToolError:
+            pass
+        else:
+            raise AssertionError("Expected lookahead subtree with retired non-leader ancestor to be rejected.")
+        wf.exploration_pool.update(id1, status="exploring")
+
+        kb_entry_file = wf.knowledge_base.kind_directory("knowledge") / "kernels" / "tile-bounds.md"
+        write_private_text(
+            kb_entry_file,
+            (
+                "# Tile Bounds\n\n"
+                "Fused QKV kernels with 128-row tiles spill shared memory above 96 KB on SM80, "
+                "halving CTA occupancy and regressing C=16 throughput; capping tiles at 64 rows "
+                "restores 2-CTA residency as verified on #1.\n\n"
+                "## Motivation\n\n"
+                "Naive fused QKV tile sweeps often pick 128x128 blocks to maximize register reuse, "
+                "ignoring per-SM shared-memory allocation granularity on A100 (164 KB total). Once "
+                "double-buffered stages exceed 82 KB per CTA, SM occupancy drops from 2 CTAs to 1 CTA "
+                "and HBM latency can no longer be hidden under medium batch concurrency.\n\n"
+                "## Principles and Analysis\n\n"
+                "Two 64-row CTAs consume 64 KB SMEM each (128 KB total <= 164 KB).\n\n"
+                "## Method\n\n"
+                "Cap `BLOCK_M <= 64` when double-buffering `FP16` QKV tiles on SM80.\n\n"
+                "## Results and Boundaries\n\n"
+                "Delivers +29% C=16 throughput on #1; revisit on SM90 (228 KB SMEM).\n\n"
+                "## References\n\n"
+                "Exploration #1 (`artifacts/probe.json`).\n"
+            ),
+        )
+        wf.knowledge_base.record(
+            "knowledge",
+            "kernels/tile-bounds.md",
+            "Tile=128 saturates 96 KB SMEM; keep tile<=64 for 2-CTA occupancy.",
+        )
+        kb_brief_text = write_frontier_brief(
+            wf.exploration_pool,
+            "Optimize QKV fused kernel throughput",
+            knowledge_base=wf.knowledge_base,
+        ).read_text(encoding="utf-8")
+        if "## Knowledge Base Digest" not in kb_brief_text or "kernels/tile-bounds.md" not in kb_brief_text:
+            raise AssertionError(
+                f"Expected `write_frontier_brief` to render `Knowledge Base Digest`:\n{kb_brief_text}"
+            )
 
         # Exercise `ExplorationSubflow.run()` + `ExperimentSubflow.run()` end-to-end across
         # `#0` setup, async decoupled `explorers` + `experimenters` + `checkers` pools,
@@ -10064,6 +10182,231 @@ async def verify_checker_pool_and_subagents() -> None:
         ):
             raise AssertionError(
                 f"Expected parallel Watchdog Shard 1 interventions to survive Shard 2 quota rebalance, got {wd_res}"
+            )
+        sub_wf.exploration.requested_directions.clear()
+
+        # Verify:
+        # (d) `strong` vs `fast` model-tier inference, tiered direction routing (`fast_directions`),
+        #     and `Watchdog` `explorer_model_quotas` zeroing an unproductive `fast` allocation;
+        # (e) DAG lineage-based `unpromoted_continuation_streak` (zero cross-branch worker-slot
+        #     contamination on `start_new_round`, accurate 3-hop cap across worker slots); and
+        # (f) Warm-session `conclude_exploration` context deduplication (`warm_node_session=True`).
+        from forersi.rsi_workflows.default.subflows.experiment_leases import (
+            watchdog_snapshot,
+        )
+        from forersi.workflow_runtimes.agent_scheduler import infer_model_tier
+
+        if (
+            infer_model_tier("codex", "gpt-5.4", "high") != "strong"
+            or infer_model_tier("codex", "gpt-5.4-mini", "medium") != "fast"
+            or infer_model_tier("claude", "claude-haiku-4-5", None) != "fast"
+        ):
+            raise AssertionError("Model tier inference mismatch for strong vs fast models.")
+
+        mixed_roles = {
+            "Explorer": [
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=2),
+                AgentAllocation(harness="codex", model="gpt-5.4-mini", effort="medium", quota=2),
+            ],
+            "Checker": [
+                AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1)
+            ],
+            "Experimenter": [
+                AgentAllocation(harness="codex", model="gpt-5.4-mini", effort="medium", quota=1)
+            ],
+        }
+        assert sub_wf.task.current_task is not None
+        mixed_sub = sub_wf.task.current_task.task_submission.model_copy(
+            update={
+                "agent_team": sub_wf.task.current_task.task_submission.agent_team.model_copy(
+                    update={"roles": mixed_roles}
+                )
+            }
+        )
+        async with sub_wf.agent_scheduler.role_quota_update(
+            sub_wf.effective_team_roles(mixed_roles)
+        ):
+            mixed_rev = sub_wf.task.publish_task(mixed_sub)
+
+        sub_wf.exploration.ready_to_conclude.clear()
+        sub_wf.exploration.pending_implementation_items.clear()
+        sub_wf.exploration.pending_continuation_parents.clear()
+        orig_can_start = sub_wf.exploration.can_start_new_direction
+        sub_wf.exploration.can_start_new_direction = lambda: True  # type: ignore[method-assign]
+        try:
+            sub_wf.exploration.request_direction("Sweep tile=64 vs 128 on #1", tier="fast")
+            sub_wf.exploration.request_direction("Redesign persistent warp-specialized kernel", tier="strong")
+            fast_claim = sub_wf.exploration.claim_next_round_assignment(slot_tier="fast")
+            if (
+                fast_claim.suggested_direction != "Sweep tile=64 vs 128 on #1"
+                or fast_claim.suggested_direction_tier != "fast"
+                or list(sub_wf.exploration.requested_directions)
+                != ["Redesign persistent warp-specialized kernel"]
+            ):
+                raise AssertionError(f"Expected `fast` tier to claim only fast direction, got {fast_claim}")
+            strong_claim = sub_wf.exploration.claim_next_round_assignment(slot_tier="strong")
+            if (
+                strong_claim.suggested_direction != "Redesign persistent warp-specialized kernel"
+                or strong_claim.suggested_direction_tier != "strong"
+            ):
+                raise AssertionError(f"Expected `strong` tier to claim architectural direction, got {strong_claim}")
+
+            # Queue another fast direction, then zero out `"fast"` Explorer quota via Watchdog and
+            # confirm `"strong"` Explorers automatically inherit orphaned `fast_directions`.
+            wd1.review_number = 2
+            wd1.review_path = wd1.reports.start_review("watchdog-1", 2)
+            wd1.review_revision = mixed_rev
+            write_private_text(wd1.review_path, "# Watchdog Rebalance Fast Tier\n")
+            wd1.step_tool_calls = StepToolCalls(
+                ExpectedToolCalls(step="review_workflow", tools=frozenset({"submit_watchdog_report"})),
+                attempt_number=1,
+            )
+            try:
+                wd_tier_res = await submit_watchdog_report(
+                    report_path=str(wd1.review_path),
+                    fast_directions=["Ablate sink=64 on #1"],
+                    explorer_model_quotas={"fast": 0, "strong": 3},
+                    watchdog=wd1,
+                )
+            finally:
+                wd1.step_tool_calls = None
+            if (
+                wd_tier_res.get("applied_explorer_model_quotas") != {"fast": 0, "strong": 3}
+                or sub_wf.agent_scheduler.role_has_active_tier(ExplorerAgent, "fast")
+                or not sub_wf.agent_scheduler.role_has_active_tier(ExplorerAgent, "strong")
+            ):
+                raise AssertionError(f"Expected Watchdog to zero `fast` Explorer tier, got {wd_tier_res}")
+            inherited_claim = sub_wf.exploration.claim_next_round_assignment(slot_tier="strong")
+            if inherited_claim.suggested_direction != "Ablate sink=64 on #1":
+                raise AssertionError(
+                    f"Expected `strong` Explorer to inherit `fast_directions` once `fast` tier=0, got {inherited_claim}"
+                )
+        finally:
+            sub_wf.exploration.can_start_new_direction = orig_can_start  # type: ignore[method-assign]
+
+        wd_snap = watchdog_snapshot(sub_wf.experiments)
+        if "explorer_model_yield" not in wd_snap:
+            raise AssertionError("Expected `explorer_model_yield` in `watchdog_snapshot`.")
+
+        # Verify lineage-based continuation streak vs unrelated `start_new_round` probes.
+        streak_slot_a = sub_wf.exploration.slot("explorer-1")
+        streak_slot_b = sub_wf.exploration.slot("explorer-2")
+        ex_a = await sub_wf.exploration.ensure_slot_explorer(streak_slot_a)
+        ex_b = await sub_wf.exploration.ensure_slot_explorer(streak_slot_b)
+        assert ex_a is not None and ex_b is not None
+        for idx in range(3):
+            p_ws = sub_wf.workspaces_directory / f"indep-probe-{idx}"
+            p_ws.mkdir(parents=True, exist_ok=True)
+            write_private_text(p_ws / "probe.py", f"P = {idx}\n")
+            pid = sub_wf.exploration_pool.add(
+                ExplorationItem(
+                    name=f"Indep Probe {idx}",
+                    description="Independent #0 probe",
+                    status="exploring",
+                    parent_exploration_ids=["0"],
+                    code_workspace_path=str(p_ws),
+                    explorer_model="gpt-5.4-mini",
+                ),
+                task_revision_number=1,
+            )
+            orig_ce = ex_a.conclude_exploration
+
+            async def stub_indep(eid_arg: str, fb_arg: str | None) -> ConclusionDecision:
+                del eid_arg, fb_arg
+                return ConclusionDecision(
+                    action="start_new_round",
+                    summary="Independent probe retired cleanly.",
+                    publish=False,
+                )
+
+            ex_a.conclude_exploration = stub_indep  # type: ignore[method-assign]
+            try:
+                await sub_wf.exploration.conclude_item(streak_slot_a, pid)
+            finally:
+                ex_a.conclude_exploration = orig_ce  # type: ignore[method-assign]
+            if sub_wf.exploration_pool.get(pid).branch_stop_reason is not None:
+                raise AssertionError(
+                    "Voluntary `start_new_round` probes from `#0` must never stamp a false `branch_stop_reason`."
+                )
+
+        chain_parent = "0"
+        chain_ids: list[str] = []
+        for hop, (hop_slot, hop_ex) in enumerate(
+            ((streak_slot_a, ex_a), (streak_slot_b, ex_b), (streak_slot_a, ex_a)),
+            start=1,
+        ):
+            c_ws = sub_wf.workspaces_directory / f"chain-hop-{hop}"
+            c_ws.mkdir(parents=True, exist_ok=True)
+            write_private_text(c_ws / "chain.py", f"HOP = {hop}\n")
+            cid = sub_wf.exploration_pool.add(
+                ExplorationItem(
+                    name=f"Chain Hop {hop}",
+                    description=f"Continuation hop {hop}",
+                    status="exploring",
+                    parent_exploration_ids=[chain_parent],
+                    code_workspace_path=str(c_ws),
+                ),
+                task_revision_number=1,
+            )
+            chain_ids.append(cid)
+            orig_ce = hop_ex.conclude_exploration
+
+            async def stub_chain(eid_arg: str, fb_arg: str | None) -> ConclusionDecision:
+                del eid_arg, fb_arg
+                return ConclusionDecision(
+                    action="continue_exploration",
+                    summary="Unpromoted continuation hop.",
+                    publish=False,
+                )
+
+            hop_ex.conclude_exploration = stub_chain  # type: ignore[method-assign]
+            try:
+                hop_out = await sub_wf.exploration.conclude_item(hop_slot, cid)
+            finally:
+                hop_ex.conclude_exploration = orig_ce  # type: ignore[method-assign]
+            chain_parent = cid
+            if hop < 3 and sub_wf.exploration_pool.get(cid).branch_stop_reason is not None:
+                raise AssertionError(f"Unexpected early continuation cap at hop {hop}.")
+            if hop == 3:
+                stop_txt = sub_wf.exploration_pool.get(cid).branch_stop_reason or ""
+                if (
+                    "3 consecutive continuation rounds without progress" not in stop_txt
+                    or not isinstance(hop_out, NewExplorationRound)
+                    or hop_out.required_parent_exploration_id is not None
+                ):
+                    raise AssertionError(
+                        f"Expected 3rd unpromoted continuation hop across worker slots to cap continuation, got stop={stop_txt!r}, out={hop_out}"
+                    )
+
+        # Warm conclusion deduplication: `warm_node_session=True` with `feedback=None` omits prior
+        # `record_excerpt` and `workspace_diff_excerpt`, whereas `warm_node_session=False` includes them.
+        captured_prompts: list[str] = []
+        orig_req_sub = ex_a.request_submission
+
+        async def capture_prompt_only(
+            prompt_arg: str, *extra_args: object, **extra_kwargs: object
+        ) -> bool:
+            del extra_args, extra_kwargs
+            captured_prompts.append(prompt_arg)
+            return True
+
+        ex_a.request_submission = capture_prompt_only  # type: ignore[method-assign]
+        try:
+            ex_a.warm_node_session = True
+            await ExplorerAgent.conclude_exploration(ex_a, "1", None)
+            ex_a.warm_node_session = False
+            await ExplorerAgent.conclude_exploration(ex_a, "1", None)
+        finally:
+            ex_a.warm_node_session = False
+            ex_a.request_submission = orig_req_sub  # type: ignore[method-assign]
+        if (
+            len(captured_prompts) != 2
+            or "Resumed your warm coding session for this node" not in captured_prompts[0]
+            or "Two-stage fused kernel." in captured_prompts[0]
+            or "Two-stage fused kernel." not in captured_prompts[1]
+        ):
+            raise AssertionError(
+                "Expected warm `conclude_exploration` turn to omit redundant `record_excerpt` while cold fallback inlines it."
             )
 
 

@@ -28,6 +28,7 @@ from forersi.agent_runtimes.usage import (
     read_saved_session_usage,
 )
 from forersi.config import WorkflowConfig
+from forersi.workflow_runtimes.agent_scheduler import infer_model_tier
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
 __all__ = [
     "build_trajectory_digest",
     "inspect_session_trajectories",
+    "summarize_explorer_model_yield",
     "summarize_log_friction",
 ]
 
@@ -374,18 +376,72 @@ def summarize_explorations(
         }
         for item in ranked_sinks
     ]
+    leader_ids = {
+        norm
+        for row in metric_progress
+        if isinstance(row.get("best_source"), str)
+        and (norm := str(row["best_source"]).strip().lstrip("#"))
+        and norm != "0"
+    }
+    model_yield = summarize_explorer_model_yield(
+        items,
+        leader_ids=leader_ids,
+        by_node=node_usage,
+    )
     return {
         "total_items": len(items),
         "status_counts": dict(counts),
         "multi_stage_screened_items": multi_stage_count,
         "total_failed_attempts": sum(attempts_by_id.values()),
         "metric_progress": metric_progress,
+        "explorer_model_yield": model_yield,
         "active_items": active,
         "high_cost_or_retry_items": high_cost_or_retry,
         "recent_rejected_directions": rejected,
         "recent_retired_or_failed_items": retired_or_failed,
         "mature_items": mature,
     }
+
+
+def summarize_explorer_model_yield(
+    items: Sequence[ExplorationItem],
+    *,
+    leader_ids: set[str] | frozenset[str] = frozenset(),
+    by_node: Mapping[str, TokenUsage] | None = None,
+) -> dict[str, dict[str, object]]:
+    """Summarize non-baseline exploration outcomes and cost per `explorer_model`."""
+    node_usage = by_node or {}
+    buckets: dict[str, dict[str, object]] = {}
+    for item in items:
+        eid = item.exploration_id
+        if not eid or eid == "0":
+            continue
+        model_key = item.explorer_model or "default"
+        bucket = buckets.get(model_key)
+        if bucket is None:
+            bucket = {
+                "tier": infer_model_tier(None, item.explorer_model),
+                "settled": 0,
+                "mature": 0,
+                "metric_leaders": 0,
+                "retired": 0,
+                "active": 0,
+                "cost_usd": 0.0,
+            }
+            buckets[model_key] = bucket
+        if item.status == "mature":
+            bucket["settled"] = int(bucket["settled"]) + 1  # type: ignore[call-overload]
+            bucket["mature"] = int(bucket["mature"]) + 1  # type: ignore[call-overload]
+        elif item.status == "retired":
+            bucket["settled"] = int(bucket["settled"]) + 1  # type: ignore[call-overload]
+            bucket["retired"] = int(bucket["retired"]) + 1  # type: ignore[call-overload]
+        elif item.status in ACTIVE_EXPLORATION_STATUSES:
+            bucket["active"] = int(bucket["active"]) + 1  # type: ignore[call-overload]
+        if eid in leader_ids:
+            bucket["metric_leaders"] = int(bucket["metric_leaders"]) + 1  # type: ignore[call-overload]
+        if (usage_item := node_usage.get(eid)) is not None and usage_item.cost_usd > 0:
+            bucket["cost_usd"] = round(float(bucket["cost_usd"]) + usage_item.cost_usd, 4)  # type: ignore[arg-type]
+    return buckets
 
 
 def summarize_log_friction(log_path: Path) -> dict[str, object]:

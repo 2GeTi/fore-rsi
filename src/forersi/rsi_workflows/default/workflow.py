@@ -39,7 +39,7 @@ from forersi.rsi_workflows import load_workflow_class_from_directory
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
 from forersi.utils.terminal import run_terminal
-from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_tier
 from forersi.workflow_runtimes.base_agent import (
     TURN_RUNTIME_EXCEPTIONS,
     AgentState,
@@ -612,6 +612,8 @@ class DefaultWorkflow(BaseWorkflow):
                 "pending_implementation_items": [],
                 "pending_implementation_feedback": {},
                 "pending_continuation_parents": [],
+                "requested_directions": [],
+                "requested_fast_directions": [],
                 "experiment_queue_hints": {},
                 "interrupted_runs": {},
                 "pending_agent_inboxes": {},
@@ -852,6 +854,7 @@ class DefaultWorkflow(BaseWorkflow):
             pending_implementation_feedback=self.exploration.snapshot_pending_implementation_feedback(),
             pending_continuation_parents=list(self.exploration.pending_continuation_parents),
             requested_directions=list(self.exploration.requested_directions),
+            requested_fast_directions=list(self.exploration.requested_fast_directions),
             experiment_queue_hints=self.experiments.snapshot_queue_hints(),
             interrupted_runs=self.experiments.snapshot_interrupted_runs(),
             pending_agent_inboxes=pending_inboxes,
@@ -1030,11 +1033,16 @@ class DefaultWorkflow(BaseWorkflow):
         *,
         reviewed_revision: TaskRevision | None,
         role_quotas: Mapping[str, int | Literal["unlimited"]] | None = None,
+        explorer_model_quotas: Mapping[str, int | Literal["unlimited"]] | None = None,
         experiment_resource_units: Mapping[str, str] | None = None,
         validate_only: bool = False,
     ) -> dict[str, object]:
-        """Validate or commit live Watchdog role-quota and `experiment_resources.units` adjustments."""
-        if not role_quotas and experiment_resource_units is None:
+        """Validate or commit live Watchdog role/model quota and `experiment_resources.units` adjustments."""
+        if (
+            not role_quotas
+            and not explorer_model_quotas
+            and experiment_resource_units is None
+        ):
             return {}
         current_rev = self.task.current_task
         if (
@@ -1048,6 +1056,7 @@ class DefaultWorkflow(BaseWorkflow):
         submission = current_rev.task_submission
         updated_roles = {r: list(allocs) for r, allocs in submission.agent_team.roles.items()}
         applied_quotas: dict[str, int | str] = {}
+        applied_explorer_models: dict[str, int | str] = {}
         required_role_names = {r.role_name for r in self.exploration_roles}
 
         for raw_role, target_quota in (role_quotas or {}).items():
@@ -1083,38 +1092,81 @@ class DefaultWorkflow(BaseWorkflow):
                 raise ValueError(
                     f"Role {role_name!r} is omitted from agent_team.roles (external/disabled mode) and cannot be enabled without operator authorization."
                 )
-            elif target_quota == "unlimited":
-                updated_roles[role_name] = [
-                    existing_allocs[0].model_copy(update={"quota": "unlimited"}),
-                    *existing_allocs[1:],
-                ]
-            elif len(existing_allocs) == 1:
-                updated_roles[role_name] = [
-                    existing_allocs[0].model_copy(update={"quota": target_quota})
-                ]
-            else:
-                weights = [
-                    1 if alloc.quota == "unlimited" else max(0, int(alloc.quota))
-                    for alloc in existing_allocs
-                ]
-                total_w = sum(weights)
-                if total_w <= 0:
-                    weights = [1] * len(existing_allocs)
-                    total_w = len(existing_allocs)
-                exact = [target_quota * w / total_w for w in weights]
-                floors = [int(val) for val in exact]
-                remainder = target_quota - sum(floors)
-                order = sorted(
-                    range(len(existing_allocs)),
-                    key=lambda idx: (-(exact[idx] - floors[idx]), idx),
-                )
-                for idx in order[:remainder]:
-                    floors[idx] += 1
-                updated_roles[role_name] = [
-                    alloc.model_copy(update={"quota": floors[idx]})
-                    for idx, alloc in enumerate(existing_allocs)
-                ]
+            updated_roles[role_name] = scale_allocation_quotas(existing_allocs, target_quota)
             applied_quotas[role_name] = target_quota
+
+        if explorer_model_quotas:
+            explorer_allocs = list(updated_roles.get(ExplorerAgent.role_name, []))
+            if not explorer_allocs:
+                raise ValueError("Explorer role has no configured allocations to rebalance.")
+            default_harness = self.config.harness_or_default
+            for raw_selector, target_quota in explorer_model_quotas.items():
+                selector = raw_selector.strip()
+                if not selector:
+                    raise ValueError(
+                        "explorer_model_quotas keys must be non-empty tier ('strong'/'fast') or model selectors."
+                    )
+                if target_quota != "unlimited" and (
+                    isinstance(target_quota, bool)
+                    or not isinstance(target_quota, int)
+                    or target_quota < 0
+                ):
+                    raise ValueError(
+                        f"Explorer model quota for {selector!r} must be a non-negative integer or 'unlimited', got {target_quota!r}."
+                    )
+                sel_lower = selector.casefold()
+                if sel_lower in ("strong", "fast"):
+                    matched = [
+                        idx
+                        for idx, alloc in enumerate(explorer_allocs)
+                        if infer_model_tier(
+                            alloc.harness or default_harness,
+                            alloc.model,
+                            alloc.effort,
+                            alloc.tier,
+                        )
+                        == sel_lower
+                    ]
+                else:
+                    matched = [
+                        idx
+                        for idx, alloc in enumerate(explorer_allocs)
+                        if (alloc.model or "").casefold() == sel_lower
+                    ]
+                    if not matched:
+                        matched = [
+                            idx
+                            for idx, alloc in enumerate(explorer_allocs)
+                            if sel_lower
+                            in f"{alloc.harness or default_harness}:{alloc.model or 'default'}".casefold()
+                        ]
+                if not matched:
+                    available = [
+                        (
+                            f"{alloc.harness or default_harness}:{alloc.model or 'default'} "
+                            f"({infer_model_tier(alloc.harness or default_harness, alloc.model, alloc.effort, alloc.tier)})"
+                        )
+                        for alloc in explorer_allocs
+                    ]
+                    raise ValueError(
+                        f"explorer_model_quotas selector {selector!r} matched no Explorer allocation "
+                        f"(available: {', '.join(available)})."
+                    )
+                scaled_subset = scale_allocation_quotas(
+                    [explorer_allocs[idx] for idx in matched], target_quota
+                )
+                for idx, new_alloc in zip(matched, scaled_subset, strict=True):
+                    explorer_allocs[idx] = new_alloc
+                applied_explorer_models[selector] = target_quota
+
+            if not any(
+                alloc.quota == "unlimited" or int(alloc.quota) > 0
+                for alloc in explorer_allocs
+            ):
+                raise ValueError(
+                    "Explorer total quota across all model allocations must remain at least 1 while the session is active."
+                )
+            updated_roles[ExplorerAgent.role_name] = explorer_allocs
 
         updated_resources = submission.constraints.resources
         applied_units: list[str] | None = None
@@ -1173,6 +1225,8 @@ class DefaultWorkflow(BaseWorkflow):
         out: dict[str, object] = {"rebalanced_task_revision": new_revision.revision_number}
         if applied_quotas:
             out["applied_role_quotas"] = applied_quotas
+        if applied_explorer_models:
+            out["applied_explorer_model_quotas"] = applied_explorer_models
         if applied_units is not None:
             out["applied_experiment_resource_units"] = applied_units
         return out
@@ -1986,6 +2040,7 @@ class DefaultWorkflow(BaseWorkflow):
                 revision.task_submission.goal,
                 outcome=outcome,
                 usage=usage,
+                knowledge_base=self.knowledge_base,
             )
             return usage
 
@@ -2069,3 +2124,40 @@ def normalize_team_role_allocations(
                 f"effective_team_roles must retain nonzero quota for {req_role.role_name!r}."
             )
     return normalized
+
+
+def scale_allocation_quotas(
+    allocs: Sequence[AgentAllocation],
+    target_quota: int | Literal["unlimited"],
+) -> list[AgentAllocation]:
+    """Distribute `target_quota` proportionally across `allocs`, preserving integer sums."""
+    if not allocs:
+        return []
+    if target_quota == "unlimited":
+        return [
+            allocs[0].model_copy(update={"quota": "unlimited"}),
+            *allocs[1:],
+        ]
+    if len(allocs) == 1:
+        return [allocs[0].model_copy(update={"quota": target_quota})]
+    weights = [
+        1 if alloc.quota == "unlimited" else max(0, int(alloc.quota))
+        for alloc in allocs
+    ]
+    total_w = sum(weights)
+    if total_w <= 0:
+        weights = [1] * len(allocs)
+        total_w = len(allocs)
+    exact = [target_quota * w / total_w for w in weights]
+    floors = [int(val) for val in exact]
+    remainder = target_quota - sum(floors)
+    order = sorted(
+        range(len(allocs)),
+        key=lambda idx: (-(exact[idx] - floors[idx]), idx),
+    )
+    for idx in order[:remainder]:
+        floors[idx] += 1
+    return [
+        alloc.model_copy(update={"quota": floors[idx]})
+        for idx, alloc in enumerate(allocs)
+    ]
