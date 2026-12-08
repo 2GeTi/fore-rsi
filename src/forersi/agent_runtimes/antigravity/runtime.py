@@ -944,16 +944,23 @@ class AntigravityAgentRuntime(AgentRuntime):
     def has_saved_member(
         cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
     ) -> bool:
-        """Return whether this Antigravity member owns a persisted `.id`, `.history-ids`, or `conversations/` tree."""
+        """Return whether this Antigravity member owns an active, stashed, or historical conversation."""
         id_path = cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".id")
         conv_dir = agy_member_conversations_dir(id_path)
+        base = id_path.with_suffix("")
+        parent = base.parent
         return (
             id_path.is_file()
             or cls.member_file_path(
                 workflow_directory, workgroup_name, agent_name, ".history-ids"
             ).is_file()
             or (conv_dir.is_dir() and any(conv_dir.iterdir()))
+            or (parent.is_dir() and any(parent.glob(f"{base.name}.scope-*.id")))
         )
+
+    def has_saved_conversation(self) -> bool:
+        """Return whether this Antigravity member currently has an active `.id` to `--resume`."""
+        return self.id_file.is_file() or self.conversation_id is not None
 
     async def is_healthy(self) -> bool:
         """Return whether the native `agy` terminal pane, headless runner, or dormant state is healthy."""

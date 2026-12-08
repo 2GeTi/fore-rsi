@@ -626,7 +626,7 @@ class AgentRuntime(ABC):
     def has_saved_member(
         cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
     ) -> bool:
-        """Return whether `cls` already owns a persisted conversation for `(workgroup_name, agent_name)`."""
+        """Return whether `cls` owns any active, stashed, or archived conversation for `(workgroup_name, agent_name)`."""
         return False
 
     @classmethod
@@ -652,7 +652,7 @@ class AgentRuntime(ABC):
         return latest
 
     def has_saved_conversation(self) -> bool:
-        """Return whether this `(workgroup_name, agent_name)` already owns a persisted conversation."""
+        """Return whether this member currently has an active persisted conversation to resume in place."""
         return self.has_saved_member(self.workflow_directory, self.workgroup_name, self.agent_name)
 
     async def is_healthy(self) -> bool:

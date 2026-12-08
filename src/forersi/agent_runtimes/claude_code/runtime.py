@@ -59,6 +59,7 @@ from forersi.agent_runtimes.tool_mcp import (
     AgentTool,
     ToolMcpHost,
 )
+from forersi.agent_runtimes.usage_store import decode_member_entry, encode_member_stem
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import stage_runtime_asset, write_private_text
 
@@ -615,8 +616,14 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 self.changed.notify_all()
 
     def record_session_history(self, parsed: dict[str, object]) -> None:
-        """Record `parsed` session metadata in `.history-sessions` so usage remains monotonic."""
-        if not parsed.get("id"):
+        """Record materialized `parsed` session metadata in `.history-sessions` so usage stays monotonic."""
+        session_id = parsed.get("id")
+        if not (isinstance(session_id, str) and session_id.strip()):
+            return
+        owned_jsonl = (
+            session_directory(self.get_agent_file_path("")) / f"{session_id.strip()}.jsonl"
+        )
+        if "transcript_link" not in parsed and not owned_jsonl.is_file():
             return
         history_file = self.get_agent_file_path(".history-sessions")
         existing = (
@@ -884,8 +891,16 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     def has_saved_member(
         cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
     ) -> bool:
-        """Return whether this Claude member already owns a `.session` binding file."""
-        return cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".session").is_file()
+        """Return whether this Claude member owns an active, stashed, or historical session binding."""
+        base = cls.member_file_path(workflow_directory, workgroup_name, agent_name)
+        if base.with_suffix(".session").is_file() or base.with_suffix(".history-sessions").is_file():
+            return True
+        parent = base.parent
+        return parent.is_dir() and any(parent.glob(f"{base.name}.scope-*.session"))
+
+    def has_saved_conversation(self) -> bool:
+        """Return whether this Claude member currently has a materialized `<uuid>.jsonl` to `--resume`."""
+        return bool(self.conversation_files())
 
     async def is_healthy(self) -> bool:
         """Return whether the pane or headless channel is live and no CLI flag restart is pending."""
@@ -936,10 +951,16 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         claude_directory = cls.harness_dir(workflow_directory)
         records_and_bindings: list[tuple[Path, dict[str, object]]] = []
         for record in claude_directory.glob("member-*.session"):
+            parsed_member = decode_member_entry(record.name)
+            anchor = (
+                claude_directory / f"{encode_member_stem(parsed_member[0], parsed_member[1])}.session"
+                if parsed_member is not None
+                else record
+            )
             with suppress(OSError, ValueError):
                 parsed = json.loads(record.read_bytes())
                 if isinstance(parsed, dict) and "id" in parsed:
-                    records_and_bindings.append((record, parsed))
+                    records_and_bindings.append((anchor, parsed))
         for history_record in claude_directory.glob("member-*.history-sessions"):
             anchor = history_record.with_suffix(".session")
             with suppress(OSError):

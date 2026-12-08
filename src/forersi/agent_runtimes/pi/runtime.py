@@ -536,9 +536,24 @@ class PiAgentRuntime(AgentRuntime):
     def has_saved_member(
         cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
     ) -> bool:
-        """Return whether this Pi member already materialized `session.jsonl`."""
+        """Return whether this Pi member owns an active, stashed, or archived `.jsonl` conversation."""
         directory = cls.member_file_path(workflow_directory, workgroup_name, agent_name)
-        return (directory / "session.jsonl").is_file()
+        if not directory.is_dir():
+            return False
+        return any(
+            entry.is_file()
+            and entry.suffix == ".jsonl"
+            and (
+                entry.name == "session.jsonl"
+                or entry.name.startswith("scope-")
+                or entry.name.startswith("archive-")
+            )
+            for entry in directory.iterdir()
+        )
+
+    def has_saved_conversation(self) -> bool:
+        """Return whether this Pi member currently has an active `session.jsonl` to resume in place."""
+        return self.record_file.is_file()
 
     async def on_model_event(self, request: Request) -> Response:
         """Accept a model selection from this member's Pi extension over its private endpoint."""

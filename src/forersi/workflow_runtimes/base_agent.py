@@ -221,6 +221,7 @@ class BaseAgent:
     TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
     MAX_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 45.0
     DEFAULT_CONVERSATION_RESET_TOKENS: ClassVar[int] = 90_000
+    CONTINUOUS_CONVERSATION_RESET_TOKENS: ClassVar[int] = 180_000
 
     def __init__(
         self,
@@ -823,7 +824,10 @@ class BaseAgent:
         activated = await self.agent_runtime.activate_conversation(scope)
         if not activated:
             return False
-        if await self.reset_conversation_if_bloated():
+        if await self.reset_conversation_if_bloated(
+            max_prompt_tokens=self.CONTINUOUS_CONVERSATION_RESET_TOKENS,
+            continuous=True,
+        ):
             return False
         self.base_workflow.publish_agent_states()
         return True
