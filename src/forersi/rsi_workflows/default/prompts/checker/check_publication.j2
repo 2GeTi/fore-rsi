@@ -34,8 +34,8 @@ Frontier brief (`{{ frontier_brief_path }}`):
 {% endif %}Explorer conclusion: {{ entry.conclusion }}
 {% if entry.workspace_diff_excerpt %}
 
-Workspace diff (`git status` / `git diff HEAD`):
-```diff
+Workspace change manifest (read complete modified/new modules & untouched callers/callees directly):
+```text
 {{ entry.workspace_diff_excerpt }}
 ```
 {% endif %}{% if entry.record_excerpt %}

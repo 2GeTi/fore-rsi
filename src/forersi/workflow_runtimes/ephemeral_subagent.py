@@ -53,12 +53,13 @@ async def delegate_subagent(
     """Run an isolated one-shot ephemeral subagent on `agy`, `codex`, `claude`, or `pi`.
 
     Prefer your own CLI's built-in subagent tool when it already supports the target backend,
-    model, and effort. Default to lightweight `fast` models (and lower `effort`) for log triage,
-    broad codebase or literature searches, and mechanical checks, reserving `strong` models for
-    deep architectural or mathematical derivation. Use `delegate_subagent` when a subtask needs
-    another CLI backend, when your CLI has no native subagent tool (such as `pi`), or when
-    targeting an exact `model` and `effort`. Counts toward `max_subagents`, kills hung runs after
-    `timeout_seconds`, and attributes token/cost usage.
+    model, and effort. Match `model` and `effort` to subtask complexity—using lighter, lower-cost
+    models (and lower `effort`) for log triage, broad codebase or literature searches, and
+    mechanical checks while selecting deeper reasoning models for independent architectural or
+    mathematical derivation. Use `delegate_subagent` when a subtask needs another CLI backend, when
+    your CLI has no native subagent tool (such as `pi`), or when targeting an exact `model` and
+    `effort`. Counts toward `max_subagents`, kills hung runs after `timeout_seconds`, and
+    attributes token/cost usage.
     """
     from mcp.server.mcpserver.exceptions import ToolError
 

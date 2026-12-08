@@ -69,7 +69,6 @@ class ConclusionDecision:
     action: NextAction
     summary: str
     publish: bool
-    fast_follow_up_directions: tuple[str, ...] = ()
 
 
 class ParentNote(BaseModel):
@@ -468,7 +467,6 @@ async def submit_next_action(
     analysis_summary: RequiredText,
     adopted_conditions: list[SingleLineText],
     publish: bool,
-    fast_follow_up_directions: list[RequiredText] | None = None,
     *,
     explorer: "ExplorerAgent",
 ) -> dict[str, str]:
@@ -478,8 +476,7 @@ async def submit_next_action(
     assigned `conclusion` `.md` file before calling this tool; pass a 1-2 sentence plain-language
     `analysis_summary`, `adopted_conditions` (`valid`-measured conditions only, or `[]`),
     `publish` (`true` to promote a verified checkout or structural foundation to `mature` via batch
-    Checker review, `false` to self-retire), `action`, and optional `fast_follow_up_directions`
-    (bounded parameter/ablation/refinement variants atop a settled architecture for `fast` Explorers).
+    Checker review, `false` to self-retire), and `action`.
     """
     explorer.require_tool_submission(submit_next_action.__name__)
     item_id = explorer.current_exploration_item_id
@@ -495,18 +492,7 @@ async def submit_next_action(
         conclusion_record = read_markdown_draft(
             explorer.record_draft_path, required=False, label="conclusion record"
         )
-        fast_follow_ups = tuple(
-            dict.fromkeys(
-                entry.strip()
-                for entry in (fast_follow_up_directions or ())
-                if entry.strip()
-            )
-        )
         if action in ("retry_experiment", "advance_experiment"):
-            if fast_follow_ups:
-                raise ValueError(
-                    f"Do not pass fast_follow_up_directions while requesting {action!r}; queue follow-up variants when finalizing the node."
-                )
             if item_id == BASELINE_ID and action == "advance_experiment":
                 raise ValueError(
                     "Baseline item '0' cannot use 'advance_experiment'; use 'retry_experiment' to revise "
@@ -564,7 +550,6 @@ async def submit_next_action(
         action=action,
         summary=analysis_summary,
         publish=publish,
-        fast_follow_up_directions=fast_follow_ups,
     )
     return {"action": action}
 

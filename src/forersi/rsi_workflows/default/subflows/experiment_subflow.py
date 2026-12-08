@@ -75,6 +75,7 @@ from .experiment_leases import (
     resolve_queue_blocker,
     resource_assignments,
     reusable_member_units,
+    time_weighted_unit_utilization,
     unblock_satisfied_deferrals,
     validate_lease_units,
 )
@@ -2115,12 +2116,8 @@ class ExperimentSubflow:
                 and elapsed >= 600.0
                 and now_mono - self.last_low_utilization_alert_at >= 900.0
             ):
-                unit_secs = sum(
-                    it.total_experiment_seconds() * max(1, it.required_units)
-                    for it in self.exploration_pool.list()
-                )
-                ratio = unit_secs / (elapsed * total_units)
-                if ratio < 0.40:
+                _, _, ratio = time_weighted_unit_utilization(self, now=now_mono)
+                if ratio is not None and ratio < 0.40:
                     self.last_low_utilization_alert_at = now_mono
                     self.workflow.request_watchdog_review(
                         f"Time-weighted multi-unit utilization is {ratio:.0%} across {total_units} "

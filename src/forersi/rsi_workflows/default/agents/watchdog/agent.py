@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.utils.prompt_renderer import merge_prompts
-from forersi.workflow_runtimes.agent_scheduler import infer_model_tier
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.knowledge_base import (
     record_knowledge_entry,
@@ -87,7 +86,10 @@ class WatchdogAgent(BaseAgent):
         default_harness = self.workflow.config.harness_or_default
         role_quotas_snapshot: dict[str, int | str] = {}
         role_allocations_snapshot: dict[str, list[dict[str, object]]] = {}
-        for role_name, allocs in revision.task_submission.agent_team.roles.items():
+        effective_roles = self.workflow.effective_team_roles(
+            revision.task_submission.agent_team.roles
+        )
+        for role_name, allocs in effective_roles.items():
             if any(alloc.quota == "unlimited" for alloc in allocs):
                 role_quotas_snapshot[role_name] = "unlimited"
             else:
@@ -97,13 +99,8 @@ class WatchdogAgent(BaseAgent):
                     "harness": alloc.harness or default_harness,
                     "model": alloc.model or "default",
                     "effort": alloc.effort,
-                    "tier": infer_model_tier(
-                        alloc.harness or default_harness,
-                        alloc.model,
-                        alloc.effort,
-                        alloc.tier,
-                    ),
                     "quota": alloc.quota,
+                    "max_subagents": alloc.max_subagents,
                 }
                 for alloc in allocs
             ]

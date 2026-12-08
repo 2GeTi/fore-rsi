@@ -178,8 +178,10 @@ class ExperimenterAgent(BaseAgent):
             free_units,
             queued_experiment_summaries,
             resource_assignments,
+            retired_non_leader_ancestors,
             unit_warm_level,
         )
+        from ...workspaces import frontier_leader_exploration_ids
 
         team = self.workflow.experiments
         self.turn_settled_ids = set()
@@ -234,6 +236,18 @@ class ExperimenterAgent(BaseAgent):
         now = monotonic()
         free_now = free_units(team)
         free_set = set(free_now)
+        all_items_by_id = (
+            {
+                it.exploration_id: it
+                for it in exploration_pool.list()
+                if it.exploration_id is not None
+            }
+            if menu_item_ids
+            else {}
+        )
+        leader_ids = (
+            frontier_leader_exploration_ids(exploration_pool) if menu_item_ids else set()
+        )
         menu_entries: list[dict[str, object]] = []
         for candidate_id in menu_item_ids:
             if candidate_id in assigned_id_set:
@@ -241,10 +255,16 @@ class ExperimenterAgent(BaseAgent):
             entry = team.entries.get(candidate_id)
             if entry is None or not entry.is_team_waiting:
                 continue
-            cand_item = exploration_pool.get(candidate_id)
+            cand_item = all_items_by_id.get(candidate_id) or exploration_pool.get(candidate_id)
             ancestors = sorted(
                 exploration_pool.ancestor_ids(candidate_id),
                 key=lambda key: (0, int(key)) if key.isdecimal() else (1, key),
+            )
+            retired_ancs = retired_non_leader_ancestors(
+                exploration_pool,
+                candidate_id,
+                items_by_id=all_items_by_id,
+                leader_ids=leader_ids,
             )
             artifacts_directory = (
                 exploration_pool.item_directory(candidate_id, cand_item.name) / "artifacts"
@@ -261,6 +281,7 @@ class ExperimenterAgent(BaseAgent):
             menu_entries.append({
                 "exploration_item": cand_item,
                 "ancestor_ids": ancestors,
+                "retired_ancestors": retired_ancs,
                 "exploration_record_path": exploration_pool.exploration_record_path(
                     candidate_id, name=cand_item.name
                 ),

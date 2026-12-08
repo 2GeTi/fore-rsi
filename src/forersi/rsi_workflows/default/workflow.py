@@ -25,13 +25,14 @@ from typing import Any, ClassVar, Literal
 from jinja2 import TemplateError
 from loguru import logger
 
+from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.tool_mcp import AgentTool
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     format_token_count,
     format_usd,
 )
-from forersi.config import AgentConfig, WorkflowConfig
+from forersi.config import AgentConfig, WorkflowConfig, user_pricing_path
 from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
 from forersi.reporting.task_report import write_task_report
@@ -39,7 +40,7 @@ from forersi.rsi_workflows import load_workflow_class_from_directory
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
 from forersi.utils.terminal import run_terminal
-from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_tier
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import (
     TURN_RUNTIME_EXCEPTIONS,
     AgentState,
@@ -439,18 +440,17 @@ class DefaultWorkflow(BaseWorkflow):
             return configs
         saved_team = existing_revision.task_submission.agent_team
         for role_name, allocations in self.effective_team_roles(saved_team.roles).items():
-            for allocation in allocations:
-                if allocation.quota == 0:
-                    continue
-                configs[role_name] = AgentConfig(
-                    harness=allocation.harness or default_harness,
-                    model=allocation.model,
-                    effort=allocation.effort,
-                    max_subagents=allocation.max_subagents,
-                    context_window_tokens=saved_team.effective_context_window_tokens,
-                    auto_compact_percent=saved_team.effective_auto_compact_percent,
-                )
-                break
+            if not allocations:
+                continue
+            chosen = next((a for a in allocations if a.quota != 0), allocations[0])
+            configs[role_name] = AgentConfig(
+                harness=chosen.harness or default_harness,
+                model=chosen.model,
+                effort=chosen.effort,
+                max_subagents=chosen.max_subagents,
+                context_window_tokens=saved_team.effective_context_window_tokens,
+                auto_compact_percent=saved_team.effective_auto_compact_percent,
+            )
         return configs
 
     async def release_standby_viewer_runtimes(self, *, preserve_panes: bool) -> None:
@@ -613,7 +613,6 @@ class DefaultWorkflow(BaseWorkflow):
                 "pending_implementation_feedback": {},
                 "pending_continuation_parents": [],
                 "requested_directions": [],
-                "requested_fast_directions": [],
                 "experiment_queue_hints": {},
                 "interrupted_runs": {},
                 "pending_agent_inboxes": {},
@@ -854,7 +853,6 @@ class DefaultWorkflow(BaseWorkflow):
             pending_implementation_feedback=self.exploration.snapshot_pending_implementation_feedback(),
             pending_continuation_parents=list(self.exploration.pending_continuation_parents),
             requested_directions=list(self.exploration.requested_directions),
-            requested_fast_directions=list(self.exploration.requested_fast_directions),
             experiment_queue_hints=self.experiments.snapshot_queue_hints(),
             interrupted_runs=self.experiments.snapshot_interrupted_runs(),
             pending_agent_inboxes=pending_inboxes,
@@ -1033,14 +1031,14 @@ class DefaultWorkflow(BaseWorkflow):
         *,
         reviewed_revision: TaskRevision | None,
         role_quotas: Mapping[str, int | Literal["unlimited"]] | None = None,
-        explorer_model_quotas: Mapping[str, int | Literal["unlimited"]] | None = None,
+        role_allocations: Mapping[str, Sequence[AgentAllocation]] | None = None,
         experiment_resource_units: Mapping[str, str] | None = None,
         validate_only: bool = False,
     ) -> dict[str, object]:
-        """Validate or commit live Watchdog role/model quota and `experiment_resources.units` adjustments."""
+        """Validate or commit live Watchdog role/model allocation and `experiment_resources.units` adjustments."""
         if (
             not role_quotas
-            and not explorer_model_quotas
+            and not role_allocations
             and experiment_resource_units is None
         ):
             return {}
@@ -1056,8 +1054,47 @@ class DefaultWorkflow(BaseWorkflow):
         submission = current_rev.task_submission
         updated_roles = {r: list(allocs) for r, allocs in submission.agent_team.roles.items()}
         applied_quotas: dict[str, int | str] = {}
-        applied_explorer_models: dict[str, int | str] = {}
+        applied_allocations: dict[str, list[dict[str, object]]] = {}
         required_role_names = {r.role_name for r in self.exploration_roles}
+        valid_rebalance_roles = sorted(
+            k
+            for k in self.agent_scheduler.role_classes
+            if k not in (CoordinatorAgent.role_name, WatchdogAgent.role_name)
+        )
+        normalized_quota_roles = {r.strip() for r in (role_quotas or {})}
+
+        for raw_role, alloc_seq in (role_allocations or {}).items():
+            role_name = raw_role.strip()
+            if role_name in (CoordinatorAgent.role_name, WatchdogAgent.role_name):
+                raise ValueError(
+                    "Watchdog may rebalance Explorer, Checker, or Experimenter allocations, not Coordinator or Watchdog."
+                )
+            if role_name not in self.agent_scheduler.role_classes:
+                raise ValueError(
+                    f"Unknown rebalance role {role_name!r} (valid: {', '.join(valid_rebalance_roles)})."
+                )
+            if role_name in normalized_quota_roles:
+                raise ValueError(
+                    f"Specify {role_name!r} in either role_allocations or role_quotas, not both."
+                )
+            resolved_allocs = list(alloc_seq)
+            has_nonzero = any(
+                a.quota == "unlimited" or int(a.quota) > 0 for a in resolved_allocs
+            )
+            existing_allocs = updated_roles.get(role_name, [])
+            if not existing_allocs and has_nonzero:
+                raise ValueError(
+                    f"Role {role_name!r} is omitted from agent_team.roles (external/disabled mode) and cannot be enabled without operator authorization."
+                )
+            if role_name in required_role_names and not has_nonzero:
+                raise ValueError(
+                    f"{role_name} total quota across all model allocations must remain at least 1 while the session is active."
+                )
+            if existing_allocs or resolved_allocs:
+                updated_roles[role_name] = resolved_allocs
+            applied_allocations[role_name] = [
+                a.model_dump(mode="json", exclude_none=True) for a in resolved_allocs
+            ]
 
         for raw_role, target_quota in (role_quotas or {}).items():
             role_name = raw_role.strip()
@@ -1066,14 +1103,9 @@ class DefaultWorkflow(BaseWorkflow):
                     "Watchdog may rebalance Explorer, Checker, or Experimenter quotas, not Coordinator or Watchdog."
                 )
             if role_name not in self.agent_scheduler.role_classes:
-                valid = ", ".join(
-                    sorted(
-                        k
-                        for k in self.agent_scheduler.role_classes
-                        if k not in (CoordinatorAgent.role_name, WatchdogAgent.role_name)
-                    )
+                raise ValueError(
+                    f"Unknown rebalance role {role_name!r} (valid: {', '.join(valid_rebalance_roles)})."
                 )
-                raise ValueError(f"Unknown rebalance role {role_name!r} (valid: {valid}).")
             if target_quota != "unlimited" and (
                 isinstance(target_quota, bool)
                 or not isinstance(target_quota, int)
@@ -1094,79 +1126,6 @@ class DefaultWorkflow(BaseWorkflow):
                 )
             updated_roles[role_name] = scale_allocation_quotas(existing_allocs, target_quota)
             applied_quotas[role_name] = target_quota
-
-        if explorer_model_quotas:
-            explorer_allocs = list(updated_roles.get(ExplorerAgent.role_name, []))
-            if not explorer_allocs:
-                raise ValueError("Explorer role has no configured allocations to rebalance.")
-            default_harness = self.config.harness_or_default
-            for raw_selector, target_quota in explorer_model_quotas.items():
-                selector = raw_selector.strip()
-                if not selector:
-                    raise ValueError(
-                        "explorer_model_quotas keys must be non-empty tier ('strong'/'fast') or model selectors."
-                    )
-                if target_quota != "unlimited" and (
-                    isinstance(target_quota, bool)
-                    or not isinstance(target_quota, int)
-                    or target_quota < 0
-                ):
-                    raise ValueError(
-                        f"Explorer model quota for {selector!r} must be a non-negative integer or 'unlimited', got {target_quota!r}."
-                    )
-                sel_lower = selector.casefold()
-                if sel_lower in ("strong", "fast"):
-                    matched = [
-                        idx
-                        for idx, alloc in enumerate(explorer_allocs)
-                        if infer_model_tier(
-                            alloc.harness or default_harness,
-                            alloc.model,
-                            alloc.effort,
-                            alloc.tier,
-                        )
-                        == sel_lower
-                    ]
-                else:
-                    matched = [
-                        idx
-                        for idx, alloc in enumerate(explorer_allocs)
-                        if (alloc.model or "").casefold() == sel_lower
-                    ]
-                    if not matched:
-                        matched = [
-                            idx
-                            for idx, alloc in enumerate(explorer_allocs)
-                            if sel_lower
-                            in f"{alloc.harness or default_harness}:{alloc.model or 'default'}".casefold()
-                        ]
-                if not matched:
-                    available = [
-                        (
-                            f"{alloc.harness or default_harness}:{alloc.model or 'default'} "
-                            f"({infer_model_tier(alloc.harness or default_harness, alloc.model, alloc.effort, alloc.tier)})"
-                        )
-                        for alloc in explorer_allocs
-                    ]
-                    raise ValueError(
-                        f"explorer_model_quotas selector {selector!r} matched no Explorer allocation "
-                        f"(available: {', '.join(available)})."
-                    )
-                scaled_subset = scale_allocation_quotas(
-                    [explorer_allocs[idx] for idx in matched], target_quota
-                )
-                for idx, new_alloc in zip(matched, scaled_subset, strict=True):
-                    explorer_allocs[idx] = new_alloc
-                applied_explorer_models[selector] = target_quota
-
-            if not any(
-                alloc.quota == "unlimited" or int(alloc.quota) > 0
-                for alloc in explorer_allocs
-            ):
-                raise ValueError(
-                    "Explorer total quota across all model allocations must remain at least 1 while the session is active."
-                )
-            updated_roles[ExplorerAgent.role_name] = explorer_allocs
 
         updated_resources = submission.constraints.resources
         applied_units: list[str] | None = None
@@ -1199,6 +1158,51 @@ class DefaultWorkflow(BaseWorkflow):
             self.experiments.validate_execution_mode(updated_submission)
         effective_roles = self.effective_team_roles(updated_roles)
         prior_effective_roles = self.effective_team_roles(submission.agent_team.roles)
+
+        default_harness = canonical_harness_name(self.default_agent_config.harness)
+        prior_targets = {
+            (
+                canonical_harness_name(a.harness) if a.harness is not None else default_harness,
+                a.model,
+            )
+            for r_name, allocs in prior_effective_roles.items()
+            if r_name != CoordinatorAgent.role_name
+            for a in allocs
+        }
+        added_roles: dict[str, list[AgentAllocation]] = {}
+        for r_name, allocs in effective_roles.items():
+            if r_name == CoordinatorAgent.role_name or not any(a.quota != 0 for a in allocs):
+                continue
+            novel = [
+                a
+                for a in allocs
+                if (
+                    canonical_harness_name(a.harness) if a.harness is not None else default_harness,
+                    a.model,
+                )
+                not in prior_targets
+            ]
+            if novel:
+                added_roles[r_name] = novel
+        if added_roles:
+            from .agents.coordinator.tools import (
+                check_team_backends_ready,
+                find_unpriced_budget_models,
+            )
+
+            if updated_submission.constraints.cost_budget is not None and (
+                unpriced := find_unpriced_budget_models(
+                    self, added_roles, self.collect_usage()
+                )
+            ):
+                models_text = ", ".join(repr(name) for name in unpriced)
+                raise ValueError(
+                    "constraints.cost_budget requires USD pricing for every active model, "
+                    f"but no rate was found for {models_text} (configure {user_pricing_path()})."
+                )
+            if problem := await check_team_backends_ready(self, added_roles):
+                raise ValueError(problem)
+
         if validate_only or (
             effective_roles == prior_effective_roles
             and updated_resources == submission.constraints.resources
@@ -1225,8 +1229,8 @@ class DefaultWorkflow(BaseWorkflow):
         out: dict[str, object] = {"rebalanced_task_revision": new_revision.revision_number}
         if applied_quotas:
             out["applied_role_quotas"] = applied_quotas
-        if applied_explorer_models:
-            out["applied_explorer_model_quotas"] = applied_explorer_models
+        if applied_allocations:
+            out["applied_role_allocations"] = applied_allocations
         if applied_units is not None:
             out["applied_experiment_resource_units"] = applied_units
         return out

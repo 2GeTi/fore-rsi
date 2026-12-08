@@ -28,7 +28,6 @@ from forersi.agent_runtimes.usage import (
     read_saved_session_usage,
 )
 from forersi.config import WorkflowConfig
-from forersi.workflow_runtimes.agent_scheduler import infer_model_tier
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -420,7 +419,6 @@ def summarize_explorer_model_yield(
         bucket = buckets.get(model_key)
         if bucket is None:
             bucket = {
-                "tier": infer_model_tier(None, item.explorer_model),
                 "settled": 0,
                 "mature": 0,
                 "metric_leaders": 0,

@@ -112,7 +112,9 @@ def requeue_saved_experiment(
     if not subflow.resource_units:
         subflow.resource_units = derive_resource_units(revision.task_submission)
     team_measures = bool(
-        revision.task_submission.agent_team.roles.get(ExperimenterAgent.role_name)
+        subflow.workflow.effective_team_roles(
+            revision.task_submission.agent_team.roles
+        ).get(ExperimenterAgent.role_name)
     )
     completion: asyncio.Future[str] = asyncio.get_running_loop().create_future()
     saved_pin = subflow.restored_pins.pop(exploration_item_id, None)

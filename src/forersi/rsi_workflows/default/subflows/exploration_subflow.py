@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 from loguru import logger
 
 from forersi.reporting import BASELINE_ID
-from forersi.workflow_runtimes.agent_scheduler import ModelTier, Quota
+from forersi.workflow_runtimes.agent_scheduler import Quota
 from forersi.workflow_runtimes.base_agent import (
     AgentQuotaExhaustedError,
     AgentState,
@@ -74,7 +74,6 @@ class NewExplorationRound:
     """Assignment parameters for an Explorer slot beginning direction selection on a new node."""
 
     suggested_direction: str | None = None
-    suggested_direction_tier: ModelTier | None = None
     required_parent_exploration_id: str | None = None
     initial_feedback: str | None = None
 
@@ -125,13 +124,11 @@ class ExplorerSlot:
     stage: ExplorerSlotStage = "select_direction"
     item_id: str | None = None
     suggested_direction: str | None = None
-    suggested_direction_tier: ModelTier | None = None
     required_parent_exploration_id: str | None = None
     direction_feedback: str | None = None
     continuation_conclusion: str | None = None
     continuation_publish: bool = False
     continuation_is_finish: bool = False
-    continuation_fast_follow_ups: tuple[str, ...] = ()
 
     dormant: bool = False
     idle_search_state: SearchState | None = None
@@ -154,7 +151,6 @@ class ExplorerSlot:
         """Return the active direction-selection parameters held by this slot."""
         return NewExplorationRound(
             suggested_direction=self.suggested_direction,
-            suggested_direction_tier=self.suggested_direction_tier,
             required_parent_exploration_id=self.required_parent_exploration_id,
             initial_feedback=self.direction_feedback,
         )
@@ -165,13 +161,11 @@ class ExplorerSlot:
         self.stage = "select_direction"
         self.item_id = None
         self.suggested_direction = resolved.suggested_direction
-        self.suggested_direction_tier = resolved.suggested_direction_tier
         self.required_parent_exploration_id = resolved.required_parent_exploration_id
         self.direction_feedback = resolved.initial_feedback
         self.continuation_conclusion = None
         self.continuation_publish = False
         self.continuation_is_finish = False
-        self.continuation_fast_follow_ups = ()
         self.fresh_node_session = False
         self.needs_entry_reset = False
 
@@ -188,7 +182,6 @@ class ExplorerSlot:
         self.continuation_conclusion = None
         self.continuation_publish = False
         self.continuation_is_finish = False
-        self.continuation_fast_follow_ups = ()
         self.needs_entry_reset = False
 
     def enter_conclude(self, item_id: str) -> None:
@@ -198,7 +191,6 @@ class ExplorerSlot:
         self.continuation_conclusion = None
         self.continuation_publish = False
         self.continuation_is_finish = False
-        self.continuation_fast_follow_ups = ()
         self.needs_entry_reset = False
 
     def enter_publication_review(
@@ -209,7 +201,6 @@ class ExplorerSlot:
         conclusion: str,
         publish: bool,
         is_finish: bool,
-        fast_follow_ups: tuple[str, ...] = (),
     ) -> None:
         """Record a pending `CheckerPool.review_publication` request for resumability."""
         self.stage = "review_publication"
@@ -218,7 +209,6 @@ class ExplorerSlot:
         self.continuation_conclusion = conclusion
         self.continuation_publish = publish
         self.continuation_is_finish = is_finish
-        self.continuation_fast_follow_ups = fast_follow_ups
 
     def reset_round_counters(self) -> None:
         """Clear per-node review, abort, and stall-streak counters when a branch finishes."""
@@ -237,13 +227,11 @@ class ExplorerSlot:
         self.stage = cp.stage
         self.item_id = cp.item_id
         self.suggested_direction = cp.suggested_direction
-        self.suggested_direction_tier = cp.suggested_direction_tier
         self.required_parent_exploration_id = cp.required_parent_exploration_id
         self.direction_feedback = cp.direction_feedback
         self.continuation_conclusion = cp.continuation_conclusion
         self.continuation_publish = cp.continuation_publish
         self.continuation_is_finish = cp.continuation_is_finish
-        self.continuation_fast_follow_ups = tuple(cp.continuation_fast_follow_ups)
         self.finish_review_attempts = cp.finish_review_attempts
         self.rounds_without_progress = cp.rounds_without_progress
 
@@ -263,13 +251,11 @@ class ExplorerSlot:
             item_id=self.item_id,
             completed_stages=completed_stages,
             suggested_direction=self.suggested_direction,
-            suggested_direction_tier=self.suggested_direction_tier,
             required_parent_exploration_id=self.required_parent_exploration_id,
             direction_feedback=self.direction_feedback,
             continuation_conclusion=self.continuation_conclusion,
             continuation_publish=self.continuation_publish,
             continuation_is_finish=self.continuation_is_finish,
-            continuation_fast_follow_ups=list(self.continuation_fast_follow_ups),
         )
 
 
@@ -309,7 +295,6 @@ class ExplorationSubflow:
         self.pending_implementation_feedback: dict[str, str] = {}
         self.pending_continuation_parents: deque[str] = deque()
         self.requested_directions: deque[str] = deque()
-        self.requested_fast_directions: deque[str] = deque()
         self.state_changed = asyncio.Event()
 
         self.baseline_initialized = False
@@ -382,7 +367,7 @@ class ExplorationSubflow:
                         and not self.ready_to_conclude
                         and not self.has_pending_implementations()
                         and not self.has_continuation_parents()
-                        and not self.has_any_requested_directions()
+                        and not self.requested_directions
                         and quota != 0
                     ):
                         break
@@ -688,29 +673,9 @@ class ExplorationSubflow:
                 return candidate_id
         return None
 
-    def effective_slot_tier(self, slot: ExplorerSlot) -> ModelTier | None:
-        """Return `'strong'` or `'fast'` for `slot.explorer` when bound, else `None`."""
-        if slot.explorer is None:
-            return None
-        return self.workflow.agent_scheduler.agent_tier(slot.explorer)
-
-    def has_any_requested_directions(self) -> bool:
-        """Return True when either general/`strong` or `fast` direction queues hold work."""
-        return bool(self.requested_directions or self.requested_fast_directions)
-
-    def has_claimable_round_assignment(self, slot_tier: ModelTier | None = None) -> bool:
-        """Return True when `slot_tier` can claim a queued continuation parent or requested direction."""
-        scheduler = self.workflow.agent_scheduler
-        has_strong = scheduler.role_has_active_tier(ExplorerAgent, "strong")
-        has_fast = scheduler.role_has_active_tier(ExplorerAgent, "fast")
-        can_take_general = slot_tier != "fast" or not has_strong
-        can_take_fast = slot_tier == "fast" or slot_tier is None or not has_fast
-        if can_take_fast and self.requested_fast_directions:
-            return True
-        return bool(
-            can_take_general
-            and (self.has_continuation_parents() or bool(self.requested_directions))
-        )
+    def has_claimable_round_assignment(self) -> bool:
+        """Return True when a queued continuation parent or requested direction awaits claiming."""
+        return self.has_continuation_parents() or bool(self.requested_directions)
 
     def stash_round_assignment(self, slot: ExplorerSlot) -> None:
         """Return any unstarted continuation parent or requested direction held by `slot` to pool queues."""
@@ -720,58 +685,28 @@ class ExplorationSubflow:
             self.stash_continuation_parent(parent_id)
         if slot.suggested_direction:
             direction = slot.suggested_direction
-            tier = slot.suggested_direction_tier
             slot.suggested_direction = None
-            slot.suggested_direction_tier = None
-            target_queue = (
-                self.requested_fast_directions if tier == "fast" else self.requested_directions
-            )
-            if direction in target_queue:
-                target_queue.remove(direction)
-            target_queue.appendleft(direction)
+            if direction in self.requested_directions:
+                self.requested_directions.remove(direction)
+            self.requested_directions.appendleft(direction)
 
     def claim_next_round_assignment(
         self,
         *,
         ignore_pending_implementations: bool = False,
-        slot_tier: ModelTier | None = None,
     ) -> NewExplorationRound:
-        """Claim the next tier-matched Priority-2 assignment when no conclusions or backpressure block."""
+        """Claim the next Priority-2 assignment when no conclusions or backpressure block."""
         if any(self.can_conclude_item(cid) for cid in self.ready_to_conclude):
             return NewExplorationRound()
         if not self.can_start_new_direction():
             return NewExplorationRound()
         if not ignore_pending_implementations and self.has_pending_implementations():
             return NewExplorationRound()
-        scheduler = self.workflow.agent_scheduler
-        has_strong = scheduler.role_has_active_tier(ExplorerAgent, "strong")
-        has_fast = scheduler.role_has_active_tier(ExplorerAgent, "fast")
-        if slot_tier == "fast":
-            if self.requested_fast_directions:
-                return NewExplorationRound(
-                    suggested_direction=self.requested_fast_directions.popleft(),
-                    suggested_direction_tier="fast",
-                )
-            if not has_strong:
-                if (parent_id := self.pop_continuation_parent()) is not None:
-                    return NewExplorationRound(required_parent_exploration_id=parent_id)
-                if self.requested_directions:
-                    return NewExplorationRound(
-                        suggested_direction=self.requested_directions.popleft(),
-                        suggested_direction_tier="strong",
-                    )
-            return NewExplorationRound()
         if (parent_id := self.pop_continuation_parent()) is not None:
             return NewExplorationRound(required_parent_exploration_id=parent_id)
         if self.requested_directions:
             return NewExplorationRound(
                 suggested_direction=self.requested_directions.popleft(),
-                suggested_direction_tier="strong",
-            )
-        if not has_fast and self.requested_fast_directions:
-            return NewExplorationRound(
-                suggested_direction=self.requested_fast_directions.popleft(),
-                suggested_direction_tier="fast",
             )
         return NewExplorationRound()
 
@@ -829,7 +764,6 @@ class ExplorationSubflow:
                         self.wake_dispatcher()
                     case NoViableDirectionFound(search_state=search_state):
                         slot.reset_round_counters()
-                        slot_tier = self.effective_slot_tier(slot)
                         has_conclusions = any(
                             self.can_conclude_item(cid) for cid in self.ready_to_conclude
                         )
@@ -838,12 +772,10 @@ class ExplorationSubflow:
                             can_open
                             and (
                                 self.has_pending_implementations()
-                                or self.has_claimable_round_assignment(slot_tier)
+                                or self.has_claimable_round_assignment()
                             )
                         ):
-                            slot.begin_round(
-                                self.claim_next_round_assignment(slot_tier=slot_tier)
-                            )
+                            slot.begin_round(self.claim_next_round_assignment())
                             self.workflow.save_checkpoint()
                         elif can_open and search_state != self.current_search_state():
                             slot.begin_round(NewExplorationRound())
@@ -940,16 +872,13 @@ class ExplorationSubflow:
                     and slot.required_parent_exploration_id is None
                     and slot.suggested_direction is None
                 ):
-                    claimed = self.claim_next_round_assignment(
-                        slot_tier=self.effective_slot_tier(slot)
-                    )
+                    claimed = self.claim_next_round_assignment()
                     if (
                         claimed.required_parent_exploration_id is not None
                         or claimed.suggested_direction is not None
                     ):
                         slot.required_parent_exploration_id = claimed.required_parent_exploration_id
                         slot.suggested_direction = claimed.suggested_direction
-                        slot.suggested_direction_tier = claimed.suggested_direction_tier
                         self.workflow.save_checkpoint()
                 if slot.direction_feedback is None and not slot.fresh_node_session:
                     with suppress(OSError, RuntimeError):
@@ -974,7 +903,6 @@ class ExplorationSubflow:
                 seeded_high = bool(slot.suggested_direction)
                 slot.required_parent_exploration_id = None
                 slot.suggested_direction = None
-                slot.suggested_direction_tier = None
                 self.enqueue_pending_implementation(selected, high_priority=seeded_high)
                 slot.enter_conclude(ready_id)
                 slot.fresh_node_session = False
@@ -1218,7 +1146,7 @@ class ExplorationSubflow:
         # clear slot ownership, and detach from GPU queue immediately.
         with suppress(OSError, RuntimeError):
             await explorer.stash_conversation(f"node-{exploration_item_id}")
-        next_round = self.next_unconstrained_round(slot_tier=self.effective_slot_tier(slot))
+        next_round = self.next_unconstrained_round()
         slot.begin_round(next_round)
         slot.fresh_node_session = True
         slot.consecutive_aborted_rounds = 0
@@ -1251,7 +1179,6 @@ class ExplorationSubflow:
                 publish=True if is_baseline else slot.continuation_publish,
                 is_finish=slot.continuation_is_finish,
                 next_round=next_round,
-                fast_follow_ups=slot.continuation_fast_follow_ups,
             )
             if not (isinstance(outcome, tuple) and outcome[0] == "rejected"):
                 slot.finish_review_attempts = 0
@@ -1330,12 +1257,8 @@ class ExplorationSubflow:
                 self.release_node_conversations(exploration_item_id)
                 slot.consecutive_aborted_rounds = 0
                 slot.rounds_without_progress = 0 if stop_reason else streak
-                for follow_up in decision.fast_follow_up_directions:
-                    self.request_direction(follow_up, tier="fast")
                 resolved_next = (
-                    self.claim_next_round_assignment(
-                        slot_tier=self.effective_slot_tier(slot)
-                    )
+                    self.claim_next_round_assignment()
                     if (stop_reason or next_round.required_parent_exploration_id is None)
                     else next_round
                 )
@@ -1351,7 +1274,6 @@ class ExplorationSubflow:
                 publish=publish,
                 is_finish=(action == "finish"),
                 next_round=next_round,
-                fast_follow_ups=decision.fast_follow_up_directions,
             )
             if isinstance(outcome, tuple) and outcome[0] == "rejected":
                 slot.finish_review_attempts += 1
@@ -1378,7 +1300,6 @@ class ExplorationSubflow:
         publish: bool,
         is_finish: bool,
         next_round: NewExplorationRound,
-        fast_follow_ups: tuple[str, ...] = (),
     ) -> RoundDecision | tuple[Literal["rejected"], str]:
         """Batch-audit `publish=True` or `action='finish'` via `CheckerPool.review_publication`."""
         is_baseline = exploration_item_id == BASELINE_ID
@@ -1392,7 +1313,6 @@ class ExplorationSubflow:
             conclusion=conclusion,
             publish=publish,
             is_finish=is_finish,
-            fast_follow_ups=fast_follow_ups,
         )
         self.workflow.save_checkpoint()
         assert self.workflow.checker_pool is not None
@@ -1452,9 +1372,6 @@ class ExplorationSubflow:
             self.record_settlement_telemetry()
             if publish and not stopped_by_checker and not self.workflow.task.should_stop:
                 broadcast_mature_node_notice(self, exploration_item_id, exclude_explorer=explorer)
-            if not stopped_by_checker and not self.workflow.task.should_stop:
-                for follow_up in fast_follow_ups:
-                    self.request_direction(follow_up, tier="fast")
         self.release_node_conversations(exploration_item_id)
 
         slot.consecutive_aborted_rounds = 0
@@ -1467,9 +1384,7 @@ class ExplorationSubflow:
             self.workflow.save_checkpoint()
             return NoViableDirectionFound(self.current_search_state())
         resolved_next = (
-            self.claim_next_round_assignment(
-                slot_tier=self.effective_slot_tier(slot)
-            )
+            self.claim_next_round_assignment()
             if (is_baseline or stop_reason or next_round.required_parent_exploration_id is None)
             else next_round
         )
@@ -1682,7 +1597,7 @@ class ExplorationSubflow:
                 and (
                     has_pending_implementations
                     or has_pending_continuations
-                    or self.has_any_requested_directions()
+                    or bool(self.requested_directions)
                     or not self.has_idle_search_slots()
                 )
             )
@@ -1696,7 +1611,6 @@ class ExplorationSubflow:
             len(self.pending_implementation_items)
             + len(self.pending_continuation_parents)
             + len(self.requested_directions)
-            + len(self.requested_fast_directions)
             if can_open
             else fast_fix_count
         )
@@ -1738,7 +1652,7 @@ class ExplorationSubflow:
                 not has_conclusions
                 and not self.has_pending_implementations()
                 and not self.has_continuation_parents()
-                and not self.has_any_requested_directions()
+                and not self.requested_directions
                 and self.has_idle_search_slots()
             ):
                 break
@@ -1746,14 +1660,7 @@ class ExplorationSubflow:
                 slot = dormant_candidates.pop(0)
                 slot.dormant = False
             else:
-                prefer_fast = (
-                    bool(self.requested_fast_directions)
-                    and not self.requested_directions
-                    and not self.has_continuation_parents()
-                )
-                slot = await self.allocate_new_slot(
-                    preferred_tier="fast" if prefer_fast else "strong"
-                )
+                slot = await self.allocate_new_slot()
                 if slot is None:
                     break
             if not can_open:
@@ -1771,7 +1678,6 @@ class ExplorationSubflow:
             else:
                 assignment = self.claim_next_round_assignment(
                     ignore_pending_implementations=True,
-                    slot_tier=self.effective_slot_tier(slot),
                 )
             slot.begin_round(assignment)
             slot.driver_task = tasks.create_task(self.run_slot(slot))
@@ -1795,16 +1701,12 @@ class ExplorationSubflow:
         ordered = sorted(self.slots.values(), key=lambda s: explorer_sort_key(s.explorer_name))
         if ordered:
             slot = ordered[0]
-            if await self.ensure_slot_explorer(slot, preferred_tier="strong") is None:
+            if await self.ensure_slot_explorer(slot) is None:
                 return None
             return slot
-        return await self.allocate_new_slot(preferred_tier="strong")
+        return await self.allocate_new_slot()
 
-    async def allocate_new_slot(
-        self,
-        *,
-        preferred_tier: ModelTier | None = None,
-    ) -> ExplorerSlot | None:
+    async def allocate_new_slot(self) -> ExplorerSlot | None:
         """Spawn a new `ExplorerAgent` inside `explorers` and bind its `ExplorerSlot`."""
         if self.workflow.task.should_stop:
             return None
@@ -1815,19 +1717,13 @@ class ExplorationSubflow:
             workflow=self.workflow,
             workspace_id=self.workspace_id,
             is_entry_agent=False,
-            preferred_tier=preferred_tier,
         )
         slot = self.slot(explorer.agent_name)
         slot.explorer = explorer
         self.workflow.save_checkpoint()
         return slot
 
-    async def ensure_slot_explorer(
-        self,
-        slot: ExplorerSlot,
-        *,
-        preferred_tier: ModelTier | None = None,
-    ) -> ExplorerAgent | None:
+    async def ensure_slot_explorer(self, slot: ExplorerSlot) -> ExplorerAgent | None:
         """Reactivate or spawn `slot.explorer_name` inside `explorers`."""
         if self.workflow.task.should_stop:
             return None
@@ -1849,7 +1745,6 @@ class ExplorationSubflow:
                     await self.ensure_target_profile(existing)
                 return existing
 
-        resolved_tier = preferred_tier or slot.suggested_direction_tier or "strong"
         spawned = await self.workflow.agent_scheduler.create_agent(
             agent_class=ExplorerAgent,
             workgroup=group,
@@ -1857,7 +1752,6 @@ class ExplorationSubflow:
             workspace_id=self.workspace_id,
             is_entry_agent=False,
             saved_agent_name=slot.explorer_name,
-            preferred_tier=resolved_tier,
         )
         slot.explorer = spawned
         slot.explorer_name = spawned.agent_name
@@ -2037,30 +1931,15 @@ class ExplorationSubflow:
         self.state_changed.set()
         self.state_changed = asyncio.Event()
 
-    def request_direction(
-        self,
-        direction: str,
-        *,
-        tier: ModelTier | None = None,
-    ) -> ModelTier | None:
-        """Enqueue a user-, Explorer-, or Watchdog-requested direction (tiered when specified)."""
+    def request_direction(self, direction: str) -> None:
+        """Enqueue a user- or Watchdog-requested exploration direction."""
         cleaned = direction.strip()
-        resolved_tier = tier
-        lowered = cleaned.casefold()
-        if lowered.startswith("[fast]"):
-            cleaned = cleaned[6:].strip() or cleaned
-            resolved_tier = resolved_tier or "fast"
-        elif lowered.startswith("[strong]"):
-            cleaned = cleaned[8:].strip() or cleaned
-            resolved_tier = resolved_tier or "strong"
-        if resolved_tier == "fast":
-            self.requested_fast_directions.append(cleaned)
-        else:
-            self.requested_directions.append(cleaned)
+        if not cleaned:
+            return
+        self.requested_directions.append(cleaned)
         self.wake_idle_search_slots()
         self.workflow.save_checkpoint()
         self.wake_dispatcher()
-        return resolved_tier
 
     def unclaimed_ready_conclusions(self, conclude_ready_count: int) -> int:
         """Return ready conclusions exceeding free non-parked slots poised at `select_direction`."""
@@ -2105,7 +1984,6 @@ class ExplorationSubflow:
         )
 
         for slot in ordered_slots:
-            slot_tier = self.effective_slot_tier(slot)
             can_wake_for_conclude = has_conclusions if can_open else unclaimed_conclusions > 0
             can_wake_for_fast_fix = has_fast_fixes and (can_open or unclaimed_implementations > 0)
             if slot.waiting_on_backpressure and (
@@ -2128,7 +2006,6 @@ class ExplorationSubflow:
                     slot.begin_round(
                         self.claim_next_round_assignment(
                             ignore_pending_implementations=True,
-                            slot_tier=slot_tier,
                         )
                     )
                 woke_any = True
@@ -2140,7 +2017,7 @@ class ExplorationSubflow:
                     can_open
                     and (
                         self.has_pending_implementations()
-                        or self.has_claimable_round_assignment(slot_tier)
+                        or self.has_claimable_round_assignment()
                         or slot.idle_search_state != current
                     )
                 )
@@ -2162,7 +2039,6 @@ class ExplorationSubflow:
                     slot.begin_round(
                         self.claim_next_round_assignment(
                             ignore_pending_implementations=True,
-                            slot_tier=slot_tier,
                         )
                     )
                 woke_any = True
@@ -2186,7 +2062,6 @@ class ExplorationSubflow:
                     slot.begin_round(
                         self.claim_next_round_assignment(
                             ignore_pending_implementations=True,
-                            slot_tier=self.effective_slot_tier(slot),
                         )
                     )
                 woke = True
@@ -2237,7 +2112,6 @@ class ExplorationSubflow:
             dict.fromkeys(checkpoint.pending_continuation_parents)
         )
         self.requested_directions = deque(checkpoint.requested_directions)
-        self.requested_fast_directions = deque(checkpoint.requested_fast_directions)
         self.baseline_settled = checkpoint.baseline_settled
         self.baseline_attempts = checkpoint.baseline_attempts
         self.ready_to_conclude = deque(dict.fromkeys(checkpoint.pending_conclusion_items))
@@ -2354,16 +2228,10 @@ class ExplorationSubflow:
                     self.stash_continuation_parent(free_cp.required_parent_exploration_id)
                     free_cp.required_parent_exploration_id = None
                 if free_cp.suggested_direction:
-                    target_queue = (
-                        self.requested_fast_directions
-                        if free_cp.suggested_direction_tier == "fast"
-                        else self.requested_directions
-                    )
-                    if free_cp.suggested_direction in target_queue:
-                        target_queue.remove(free_cp.suggested_direction)
-                    target_queue.appendleft(free_cp.suggested_direction)
+                    if free_cp.suggested_direction in self.requested_directions:
+                        self.requested_directions.remove(free_cp.suggested_direction)
+                    self.requested_directions.appendleft(free_cp.suggested_direction)
                     free_cp.suggested_direction = None
-                    free_cp.suggested_direction_tier = None
                 free_cp.stage = "implement"
                 free_cp.item_id = item_id
                 claimed_items.add(item_id)
@@ -2404,7 +2272,7 @@ class ExplorationSubflow:
                 and not self.ready_to_conclude
                 and not self.pending_implementation_items
                 and not self.pending_continuation_parents
-                and not self.has_any_requested_directions()
+                and not self.requested_directions
             ):
                 slot.idle_search_state = search_state_now
             self.slots[cp.explorer_name] = slot
@@ -2458,7 +2326,6 @@ class ExplorationSubflow:
         self.pending_implementation_feedback.clear()
         self.pending_continuation_parents.clear()
         self.requested_directions.clear()
-        self.requested_fast_directions.clear()
 
     # ------------------------------------------------------------------
     # Slot queries, workspace cleanup, and target-profile bootstrap
@@ -2495,7 +2362,7 @@ class ExplorationSubflow:
             or self.ready_to_conclude
             or self.has_pending_implementations()
             or self.has_continuation_parents()
-            or self.has_any_requested_directions()
+            or self.requested_directions
         ):
             return True
         return any(
@@ -2506,13 +2373,9 @@ class ExplorationSubflow:
             for slot in self.slots.values()
         )
 
-    def next_unconstrained_round(
-        self,
-        *,
-        slot_tier: ModelTier | None = None,
-    ) -> NewExplorationRound:
-        """Build a fresh frontier round using tier-matched Priority-2 queue ordering when open."""
-        return self.claim_next_round_assignment(slot_tier=slot_tier)
+    def next_unconstrained_round(self) -> NewExplorationRound:
+        """Build a fresh frontier round using Priority-2 queue ordering when open."""
+        return self.claim_next_round_assignment()
 
     def round_after_aborted_item(self, slot: ExplorerSlot) -> RoundDecision:
         """Continue onto a fresh frontier round after an isolated node abort, parking repeated loops."""
@@ -2526,7 +2389,7 @@ class ExplorationSubflow:
                 limit,
             )
             return NoViableDirectionFound(self.current_search_state())
-        return self.next_unconstrained_round(slot_tier=self.effective_slot_tier(slot))
+        return self.next_unconstrained_round()
 
     def current_search_state(self) -> SearchState:
         """Return `(task_revision_number, settled_items)` visible to unconstrained direction search."""

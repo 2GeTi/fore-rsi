@@ -11,6 +11,7 @@ file tools, writes Markdown notes to `.md` draft files, and submits typed metada
 """
 
 import asyncio
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -199,15 +200,6 @@ class ExplorerAgent(BaseAgent):
             lane_total = max(len(slot_names), quota if isinstance(quota, int) else 0)
             if lane_total > 1 and self.agent_name in slot_names:
                 explorer_lane = f"{slot_names.index(self.agent_name) + 1}/{lane_total}"
-        explorer_tier = self.workflow.agent_scheduler.agent_tier(self)
-        has_strong_peers = self.workflow.agent_scheduler.role_has_active_tier(
-            ExplorerAgent, "strong"
-        )
-        slot = (
-            self.workflow.exploration.slot_for_explorer(self)
-            if hasattr(self.workflow, "exploration")
-            else None
-        )
         if await self.request_step(
             "select_direction",
             submit_exploration_item,
@@ -217,11 +209,6 @@ class ExplorerAgent(BaseAgent):
             feedback=feedback,
             explorer_name=self.agent_name,
             explorer_lane=explorer_lane,
-            explorer_tier=explorer_tier,
-            has_strong_peers=has_strong_peers,
-            suggested_direction_tier=(
-                slot.suggested_direction_tier if slot is not None else None
-            ),
             selecting_peers=selecting_peers,
             active_items=self.workflow.exploration_pool.active_items_summary(),
         ):
@@ -327,10 +314,17 @@ class ExplorerAgent(BaseAgent):
                 if include_prior_context
                 else None
             )
+            primary_parent_ws: str | None = None
+            if include_prior_context and exploration_item.parent_exploration_ids:
+                with suppress(FileNotFoundError):
+                    primary_parent_ws = exploration_pool.get(
+                        exploration_item.parent_exploration_ids[0]
+                    ).code_workspace_path
             workspace_diff_excerpt = (
                 await asyncio.to_thread(
                     summarize_workspace_diff,
                     exploration_item.code_workspace_path,
+                    parent_checkout_path=primary_parent_ws,
                     max_chars=4_000,
                 )
                 if include_prior_context and exploration_item_id != "0"

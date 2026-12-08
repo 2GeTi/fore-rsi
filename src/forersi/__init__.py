@@ -32,9 +32,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.agent_scheduler import (
         AgentAllocation,
         AgentScheduler,
-        ModelTier,
         Quota,
-        infer_model_tier,
     )
     from forersi.workflow_runtimes.base_agent import (
         AgentState,
@@ -78,7 +76,6 @@ LAZY_EXPORTS = {
     "KnowledgeKind": "forersi.workflow_runtimes.knowledge_base:KnowledgeKind",
     "MemberUsage": "forersi.agent_runtimes.usage:MemberUsage",
     "ModelPricing": "forersi.agent_runtimes.pricing:ModelPricing",
-    "ModelTier": "forersi.workflow_runtimes.agent_scheduler:ModelTier",
     "PricingTier": "forersi.agent_runtimes.pricing:PricingTier",
     "Quota": "forersi.workflow_runtimes.agent_scheduler:Quota",
     "ReasoningEffort": "forersi.config:ReasoningEffort",
@@ -91,7 +88,6 @@ LAZY_EXPORTS = {
     "WorkflowState": "forersi.workflow_runtimes.run_state:WorkflowState",
     "build_trajectory_digest": "forersi.workflow_runtimes.trajectory_digest:build_trajectory_digest",
     "collect_session_usage": "forersi.agent_runtimes.usage:collect_session_usage",
-    "infer_model_tier": "forersi.workflow_runtimes.agent_scheduler:infer_model_tier",
     "inspect_session_trajectories": "forersi.workflow_runtimes.trajectory_digest:inspect_session_trajectories",
     "knowledge_template_path": "forersi.workflow_runtimes.knowledge_base:knowledge_template_path",
     "load_workflow_class_from_directory": "forersi.rsi_workflows:load_workflow_class_from_directory",
@@ -120,7 +116,6 @@ __all__ = [
     "KnowledgeKind",
     "MemberUsage",
     "ModelPricing",
-    "ModelTier",
     "PricingTier",
     "Quota",
     "ReasoningEffort",
@@ -133,7 +128,6 @@ __all__ = [
     "Workgroups",
     "build_trajectory_digest",
     "collect_session_usage",
-    "infer_model_tier",
     "inspect_session_trajectories",
     "knowledge_template_path",
     "load_workflow_class_from_directory",

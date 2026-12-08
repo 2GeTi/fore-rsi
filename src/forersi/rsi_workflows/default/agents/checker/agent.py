@@ -10,6 +10,7 @@ project context within a single review batch and reset conversations cleanly aft
 
 import asyncio
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -159,10 +160,17 @@ class CheckerAgent(BaseAgent):
             record_path = exploration_pool.exploration_record_path(item_id, name=item.name)
             report_path = item_dir / EXPERIMENT_REPORT_FILENAME
             report_md_path = item_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME
+            primary_parent_ws: str | None = None
+            if item.parent_exploration_ids:
+                with suppress(FileNotFoundError):
+                    primary_parent_ws = exploration_pool.get(
+                        item.parent_exploration_ids[0]
+                    ).code_workspace_path
             diff_excerpt = (
                 await asyncio.to_thread(
                     summarize_workspace_diff,
                     item.code_workspace_path,
+                    parent_checkout_path=primary_parent_ws,
                     max_chars=per_item_char_budget,
                 )
                 if item_id != "0"

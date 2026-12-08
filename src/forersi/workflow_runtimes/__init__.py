@@ -18,9 +18,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.agent_scheduler import (
         AgentAllocation,
         AgentScheduler,
-        ModelTier,
         Quota,
-        infer_model_tier,
     )
     from forersi.workflow_runtimes.base_agent import (
         AgentState,
@@ -103,7 +101,6 @@ LAZY_EXPORTS = {
     "MemberUsage": "forersi.agent_runtimes.usage:MemberUsage",
     "MetricTarget": "forersi.workflow_runtimes.experiment_report:MetricTarget",
     "ModelPricing": "forersi.agent_runtimes.usage:ModelPricing",
-    "ModelTier": "forersi.workflow_runtimes.agent_scheduler:ModelTier",
     "PricingTier": "forersi.agent_runtimes.usage:PricingTier",
     "Quota": "forersi.workflow_runtimes.agent_scheduler:Quota",
     "ReferenceSession": "forersi.workflow_runtimes.base_workflow:ReferenceSession",
@@ -126,7 +123,6 @@ LAZY_EXPORTS = {
     "build_trajectory_digest": "forersi.workflow_runtimes.trajectory_digest:build_trajectory_digest",
     "collect_session_usage": "forersi.agent_runtimes.usage:collect_session_usage",
     "delegate_subagent": "forersi.workflow_runtimes.ephemeral_subagent:delegate_subagent",
-    "infer_model_tier": "forersi.workflow_runtimes.agent_scheduler:infer_model_tier",
     "inspect_session_trajectories": "forersi.workflow_runtimes.trajectory_digest:inspect_session_trajectories",
     "knowledge_template_path": "forersi.workflow_runtimes.knowledge_base:knowledge_template_path",
     "provision_workspace_checkout": "forersi.workflow_runtimes.workspace_provisioning:provision_workspace_checkout",
@@ -160,7 +156,6 @@ __all__ = [
     "MemberUsage",
     "MetricTarget",
     "ModelPricing",
-    "ModelTier",
     "PricingTier",
     "Quota",
     "ReferenceSession",
@@ -182,7 +177,6 @@ __all__ = [
     "build_trajectory_digest",
     "collect_session_usage",
     "delegate_subagent",
-    "infer_model_tier",
     "inspect_session_trajectories",
     "knowledge_template_path",
     "provision_workspace_checkout",

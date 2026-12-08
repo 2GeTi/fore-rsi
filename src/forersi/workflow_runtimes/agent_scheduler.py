@@ -30,13 +30,12 @@ if TYPE_CHECKING:
 
 
 type Quota = int | Literal["unlimited"]
-type ModelTier = Literal["strong", "fast"]
 type ModelSettings = tuple[CanonicalHarness, str | None, ReasoningEffort | None]
 type Slot = tuple[type[BaseAgent], ModelSettings]
 
 
 class AgentAllocation(BaseModel):
-    """Declared backend harness, model, reasoning effort, tier, and concurrency quota for one role."""
+    """Declared backend harness, model, reasoning effort, subagent cap, and concurrency quota for one role."""
 
     harness: AgentHarness | None = Field(
         default=None,
@@ -49,14 +48,6 @@ class AgentAllocation(BaseModel):
     model: RequiredText
     effort: ReasoningEffort
     quota: NonNegativeInt | Literal["unlimited"]
-    tier: ModelTier | None = Field(
-        default=None,
-        description=(
-            "Optional model tier ('strong' for flagship architecture, review, and synthesis work, "
-            "or 'fast' for responsive low-cost experiment execution and scoped refinement sweeps). "
-            "Inferred automatically from model and effort when omitted or null."
-        ),
-    )
     max_subagents: NonNegativeInt | None = Field(
         default=None,
         description=(
@@ -68,13 +59,12 @@ class AgentAllocation(BaseModel):
 
 @dataclass(eq=False)
 class AgentCreationRequest:
-    """Pending request to launch an agent of `role`, optionally pinned or affine to saved harnesses/tiers."""
+    """Pending request to launch an agent of `role`, optionally pinned or affine to saved harnesses."""
 
     role: type[BaseAgent]
     settings: ModelSettings | None
     preferred_harnesses: tuple[CanonicalHarness, ...] = ()
     preferred_exclude_family: str | None = None
-    preferred_tier: ModelTier | None = None
 
 
 class AgentScheduler:
@@ -105,7 +95,6 @@ class AgentScheduler:
         self.quotas: dict[type[BaseAgent], dict[ModelSettings, Quota]] = {
             role: {(self.default_harness, None, None): 1} for role in self.role_classes.values()
         }
-        self.slot_tiers: dict[Slot, ModelTier] = {}
         self.subagent_limits: dict[Slot, int | None] = {}
         self.context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS
         self.auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT
@@ -130,7 +119,6 @@ class AgentScheduler:
         initial_state: AgentState | None = None,
         saved_agent_name: str | None = None,
         preferred_exclude_family: str | None = None,
-        preferred_tier: ModelTier | None = None,
     ) -> AgentT:
         """Reserve an eligible role slot, construct the agent, and start its native runtime.
 
@@ -172,7 +160,6 @@ class AgentScheduler:
             requested_settings,
             preferred_harnesses=preferred_harnesses,
             preferred_exclude_family=preferred_exclude_family,
-            preferred_tier=preferred_tier,
         )
 
         # Stage 1: wait for an available quota slot and reserve it atomically under the condition lock.
@@ -400,15 +387,11 @@ class AgentScheduler:
                 )
 
         updated: dict[type[BaseAgent], dict[ModelSettings, Quota]] = {}
-        updated_tiers: dict[Slot, ModelTier] = {}
         updated_subagents: dict[Slot, int | None] = {}
         refreshed_models: set[tuple[CanonicalHarness, str | None]] = set()
         for name, role in self.role_classes.items():
             if name not in role_allocations and role in self.entry_roles:
                 updated[role] = dict(self.quotas[role])
-                for slot_key, tier_val in self.slot_tiers.items():
-                    if slot_key[0] is role:
-                        updated_tiers[slot_key] = tier_val
                 for slot_key, sub_cap in self.subagent_limits.items():
                     if slot_key[0] is role:
                         updated_subagents[slot_key] = sub_cap
@@ -427,18 +410,6 @@ class AgentScheduler:
                     merged_role[key] = "unlimited"
                 else:
                     merged_role[key] = prior + allocation.quota
-                resolved_tier = infer_model_tier(
-                    norm_harness,
-                    allocation.model,
-                    allocation.effort,
-                    allocation.tier,
-                )
-                existing_tier = updated_tiers.get((role, key))
-                updated_tiers[role, key] = (
-                    "strong"
-                    if "strong" in (existing_tier, resolved_tier)
-                    else resolved_tier
-                )
                 if allocation.max_subagents is not None:
                     existing_cap = updated_subagents.get((role, key))
                     updated_subagents[role, key] = (
@@ -452,8 +423,6 @@ class AgentScheduler:
             yield
             prior_exhausted = set(self.exhausted_models)
             self.exhausted_models -= refreshed_models
-            tiers_changed = self.slot_tiers != updated_tiers
-            self.slot_tiers = updated_tiers
             subagents_changed = self.subagent_limits != updated_subagents
             self.subagent_limits = updated_subagents
             next_window = (
@@ -492,7 +461,6 @@ class AgentScheduler:
             if (
                 self.quotas != updated
                 or self.exhausted_models != prior_exhausted
-                or tiers_changed
                 or subagents_changed
                 or context_changed
             ):
@@ -534,29 +502,9 @@ class AgentScheduler:
                     continue
                 for settings, limit in list(role_quotas.items()):
                     if (settings[0], settings[1]) == exhausted_pair and limit != 0:
-                        exhausted_tier = self.slot_tier(role, settings)
                         fallback = next(
-                            (
-                                cand
-                                for cand in healthy_settings
-                                if self.slot_tier(role, cand) == exhausted_tier
-                                and role_quotas[cand] != 0
-                            ),
-                            next(
-                                (
-                                    cand
-                                    for cand in healthy_settings
-                                    if self.slot_tier(role, cand) == exhausted_tier
-                                ),
-                                next(
-                                    (
-                                        cand
-                                        for cand in healthy_settings
-                                        if role_quotas[cand] != 0
-                                    ),
-                                    healthy_settings[0],
-                                ),
-                            ),
+                            (cand for cand in healthy_settings if role_quotas[cand] != 0),
+                            healthy_settings[0],
                         )
                         role_quotas[settings] = 0
                         prior = role_quotas[fallback]
@@ -584,29 +532,6 @@ class AgentScheduler:
     # ------------------------------------------------------------------
     # Capacity planning and idle workgroup retirement selection
     # ------------------------------------------------------------------
-
-    def slot_tier(self, role: type[BaseAgent], settings: ModelSettings) -> ModelTier:
-        """Return the configured or inferred `ModelTier` (`'strong'` or `'fast'`) for `(role, settings)`."""
-        return self.slot_tiers.get((role, settings)) or infer_model_tier(
-            settings[0], settings[1], settings[2]
-        )
-
-    def agent_tier(self, agent: BaseAgent) -> ModelTier:
-        """Return the `ModelTier` (`'strong'` or `'fast'`) bound to `agent`'s slot or config."""
-        slot = self.active_agents.get(agent) or self.dormant_agents.get(agent)
-        if slot is not None:
-            return self.slot_tier(slot[0], slot[1])
-        cfg = agent.agent_runtime.agent_config
-        return infer_model_tier(canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
-
-    def role_has_active_tier(self, role: type[BaseAgent], tier: ModelTier) -> bool:
-        """Return whether `role` has any non-exhausted model allocation with nonzero quota in `tier`."""
-        return any(
-            (settings[0], settings[1]) not in self.exhausted_models
-            and (limit == "unlimited" or limit > 0)
-            and self.slot_tier(role, settings) == tier
-            for settings, limit in self.quotas.get(role, {}).items()
-        )
 
     def has_healthy_role_quota(self, role: type[BaseAgent]) -> bool:
         """Return whether `role` has at least one non-exhausted model slot with nonzero quota."""
@@ -733,7 +658,7 @@ class AgentScheduler:
             role_quotas = self.quotas.get(request.role, {})
             pref_rank = {h: idx for idx, h in enumerate(request.preferred_harnesses)}
             best_settings: ModelSettings | None = None
-            best_key: tuple[int, int, int, float, int, int] | None = None
+            best_key: tuple[int, int, float, int, int] | None = None
             for slot_idx, (settings, limit) in enumerate(role_quotas.items()):
                 if (settings[0], settings[1]) in self.exhausted_models:
                     continue
@@ -743,12 +668,6 @@ class AgentScheduler:
                 if limit != "unlimited" and cur >= limit:
                     continue
                 harness_penalty = pref_rank.get(settings[0], len(pref_rank) + 1)
-                tier_penalty = (
-                    1
-                    if request.preferred_tier is not None
-                    and self.slot_tier(request.role, settings) != request.preferred_tier
-                    else 0
-                )
                 family_penalty = (
                     1
                     if request.preferred_exclude_family is not None
@@ -759,7 +678,6 @@ class AgentScheduler:
                 occ_ratio = float(cur) if limit == "unlimited" else (cur / max(1, int(limit)))
                 candidate_key = (
                     harness_penalty,
-                    tier_penalty,
                     family_penalty,
                     occ_ratio,
                     cur,
@@ -800,36 +718,3 @@ def infer_model_family(harness: str, model: str | None) -> str:
         "claude": "anthropic",
         "antigravity": "google",
     }.get(norm, norm or "unknown")
-
-
-FAST_MODEL_MARKERS: tuple[str, ...] = (
-    "mini",
-    "flash",
-    "haiku",
-    "nano",
-    "instant",
-    "small",
-    "lite",
-    "-8b",
-    "-7b",
-)
-
-
-def infer_model_tier(
-    harness: str,
-    model: str | None,
-    effort: ReasoningEffort | None = None,
-    explicit_tier: ModelTier | None = None,
-) -> ModelTier:
-    """Classify `(harness, model, effort)` as `'strong'` or `'fast'`, honoring `explicit_tier`."""
-    del harness
-    if explicit_tier in ("strong", "fast"):
-        return explicit_tier
-    slug = (model or "").strip().lower()
-    if "/" in slug:
-        slug = slug.rpartition("/")[2]
-    if slug and any(marker in slug for marker in FAST_MODEL_MARKERS):
-        return "fast"
-    if not slug and effort == "low":
-        return "fast"
-    return "strong"

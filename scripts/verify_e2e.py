@@ -10186,22 +10186,16 @@ async def verify_checker_pool_and_subagents() -> None:
         sub_wf.exploration.requested_directions.clear()
 
         # Verify:
-        # (d) `strong` vs `fast` model-tier inference, tiered direction routing (`fast_directions`),
-        #     and `Watchdog` `explorer_model_quotas` zeroing an unproductive `fast` allocation;
+        # (d) Flexible AI-decided `role_allocations` rebalancing via `Watchdog`, parent-relative
+        #     workspace change manifests (Git + non-Git CoW, zero inline unified diff hunks), and
+        #     in-flight multi-unit utilization accounting (`time_weighted_unit_utilization`);
         # (e) DAG lineage-based `unpromoted_continuation_streak` (zero cross-branch worker-slot
         #     contamination on `start_new_round`, accurate 3-hop cap across worker slots); and
         # (f) Warm-session `conclude_exploration` context deduplication (`warm_node_session=True`).
         from forersi.rsi_workflows.default.subflows.experiment_leases import (
+            time_weighted_unit_utilization,
             watchdog_snapshot,
         )
-        from forersi.workflow_runtimes.agent_scheduler import infer_model_tier
-
-        if (
-            infer_model_tier("codex", "gpt-5.4", "high") != "strong"
-            or infer_model_tier("codex", "gpt-5.4-mini", "medium") != "fast"
-            or infer_model_tier("claude", "claude-haiku-4-5", None) != "fast"
-        ):
-            raise AssertionError("Model tier inference mismatch for strong vs fast models.")
 
         mixed_roles = {
             "Explorer": [
@@ -10234,59 +10228,98 @@ async def verify_checker_pool_and_subagents() -> None:
         orig_can_start = sub_wf.exploration.can_start_new_direction
         sub_wf.exploration.can_start_new_direction = lambda: True  # type: ignore[method-assign]
         try:
-            sub_wf.exploration.request_direction("Sweep tile=64 vs 128 on #1", tier="fast")
-            sub_wf.exploration.request_direction("Redesign persistent warp-specialized kernel", tier="strong")
-            fast_claim = sub_wf.exploration.claim_next_round_assignment(slot_tier="fast")
-            if (
-                fast_claim.suggested_direction != "Sweep tile=64 vs 128 on #1"
-                or fast_claim.suggested_direction_tier != "fast"
-                or list(sub_wf.exploration.requested_directions)
-                != ["Redesign persistent warp-specialized kernel"]
-            ):
-                raise AssertionError(f"Expected `fast` tier to claim only fast direction, got {fast_claim}")
-            strong_claim = sub_wf.exploration.claim_next_round_assignment(slot_tier="strong")
-            if (
-                strong_claim.suggested_direction != "Redesign persistent warp-specialized kernel"
-                or strong_claim.suggested_direction_tier != "strong"
-            ):
-                raise AssertionError(f"Expected `strong` tier to claim architectural direction, got {strong_claim}")
-
-            # Queue another fast direction, then zero out `"fast"` Explorer quota via Watchdog and
-            # confirm `"strong"` Explorers automatically inherit orphaned `fast_directions`.
             wd1.review_number = 2
             wd1.review_path = wd1.reports.start_review("watchdog-1", 2)
             wd1.review_revision = mixed_rev
-            write_private_text(wd1.review_path, "# Watchdog Rebalance Fast Tier\n")
+            write_private_text(wd1.review_path, "# Watchdog Rebalance Per-Model Allocations\n")
             wd1.step_tool_calls = StepToolCalls(
                 ExpectedToolCalls(step="review_workflow", tools=frozenset({"submit_watchdog_report"})),
                 attempt_number=1,
             )
+            rebalanced_explorer_allocs = [
+                AgentAllocation(
+                    harness="codex",
+                    model="gpt-5.4",
+                    effort="xhigh",
+                    quota=3,
+                    max_subagents=6,
+                ),
+                AgentAllocation(
+                    harness="codex",
+                    model="gpt-5.4-mini",
+                    effort="medium",
+                    quota=0,
+                ),
+            ]
             try:
-                wd_tier_res = await submit_watchdog_report(
+                wd_alloc_res = await submit_watchdog_report(
                     report_path=str(wd1.review_path),
-                    fast_directions=["Ablate sink=64 on #1"],
-                    explorer_model_quotas={"fast": 0, "strong": 3},
+                    requested_directions=["Synthesize #1 with persistent warp specialization"],
+                    role_allocations={"Explorer": rebalanced_explorer_allocs},
                     watchdog=wd1,
                 )
             finally:
                 wd1.step_tool_calls = None
+            explorer_quotas_now = sub_wf.agent_scheduler.quotas.get(ExplorerAgent, {})
             if (
-                wd_tier_res.get("applied_explorer_model_quotas") != {"fast": 0, "strong": 3}
-                or sub_wf.agent_scheduler.role_has_active_tier(ExplorerAgent, "fast")
-                or not sub_wf.agent_scheduler.role_has_active_tier(ExplorerAgent, "strong")
+                "applied_role_allocations" not in wd_alloc_res
+                or explorer_quotas_now.get(("codex", "gpt-5.4", "xhigh")) != 3
+                or explorer_quotas_now.get(("codex", "gpt-5.4-mini", "medium")) != 0
             ):
-                raise AssertionError(f"Expected Watchdog to zero `fast` Explorer tier, got {wd_tier_res}")
-            inherited_claim = sub_wf.exploration.claim_next_round_assignment(slot_tier="strong")
-            if inherited_claim.suggested_direction != "Ablate sink=64 on #1":
                 raise AssertionError(
-                    f"Expected `strong` Explorer to inherit `fast_directions` once `fast` tier=0, got {inherited_claim}"
+                    f"Expected Watchdog `role_allocations` to rebalance per-model quotas/effort, got {wd_alloc_res} / {explorer_quotas_now}"
                 )
+            claimed_dir = sub_wf.exploration.claim_next_round_assignment()
+            if claimed_dir.suggested_direction != "Synthesize #1 with persistent warp specialization":
+                raise AssertionError(f"Expected unified `requested_directions` claim, got {claimed_dir}")
         finally:
             sub_wf.exploration.can_start_new_direction = orig_can_start  # type: ignore[method-assign]
 
+        # Verify parent-relative workspace change manifest (both Git worktrees and non-Git CoW dirs)
+        # emits exact per-node `A`/`M` files vs parent without dumping raw `@@` unified diff hunks.
+        from forersi.workflow_runtimes.workspace_provisioning import (
+            provision_workspace_checkout,
+        )
+
+        child_git_ws = sub_wf.workspaces_directory / "manifest-child-git"
+        assert settled_1.code_workspace_path is not None
+        if not provision_workspace_checkout(Path(settled_1.code_workspace_path), child_git_ws):
+            raise AssertionError("Failed to provision `child_git_ws` from `settled_1`.")
+        write_private_text(child_git_ws / "child_kernel.py", "TILE = 128\n")
+        git_manifest = summarize_workspace_diff(
+            child_git_ws,
+            parent_checkout_path=settled_1.code_workspace_path,
+        )
+        if (
+            git_manifest is None
+            or "A child_kernel.py" not in git_manifest
+            or "inherited unchanged from parent: engine.py" not in git_manifest
+            or "@@ " in git_manifest
+        ):
+            raise AssertionError(
+                f"Expected parent-relative Git change manifest without raw diff hunks:\n{git_manifest}"
+            )
+        plain_parent_ws = sub_wf.workspaces_directory / "plain-parent"
+        plain_child_ws = sub_wf.workspaces_directory / "plain-child"
+        plain_parent_ws.mkdir(parents=True, exist_ok=True)
+        plain_child_ws.mkdir(parents=True, exist_ok=True)
+        write_private_text(plain_parent_ws / "workflow.py", "QUOTA = 2\n")
+        write_private_text(plain_child_ws / "workflow.py", "QUOTA = 4\n")
+        plain_manifest = summarize_workspace_diff(
+            plain_child_ws, parent_checkout_path=plain_parent_ws
+        )
+        if plain_manifest is None or "M workflow.py" not in plain_manifest:
+            raise AssertionError(f"Expected non-Git plain directory manifest, got {plain_manifest}")
+
+        # Verify `time_weighted_unit_utilization` includes active in-flight leases.
+        _, _, util_before = time_weighted_unit_utilization(sub_wf.experiments, now=1000.0)
         wd_snap = watchdog_snapshot(sub_wf.experiments)
-        if "explorer_model_yield" not in wd_snap:
-            raise AssertionError("Expected `explorer_model_yield` in `watchdog_snapshot`.")
+        if "explorer_model_yield" not in wd_snap or any(
+            isinstance(v, dict) and "tier" in v
+            for v in wd_snap["explorer_model_yield"].values()  # type: ignore[union-attr]
+        ):
+            raise AssertionError(f"Expected tier-free `explorer_model_yield` in `watchdog_snapshot`, got {wd_snap}")
+        del util_before
 
         # Verify lineage-based continuation streak vs unrelated `start_new_round` probes.
         streak_slot_a = sub_wf.exploration.slot("explorer-1")

@@ -47,7 +47,9 @@ __all__ = [
     "record_unit_warm_state",
     "resolve_queue_blocker",
     "resource_assignments",
+    "retired_non_leader_ancestors",
     "reusable_member_units",
+    "time_weighted_unit_utilization",
     "unblock_satisfied_deferrals",
     "unit_warm_level",
     "validate_lease_units",
@@ -594,13 +596,11 @@ def queued_experiment_summaries(
                 subflow.exploration_pool.exploration_record_path(item_id, name=item.name)
             ),
         }
-        retired_ancestors = sorted(
-            anc_id
-            for anc_id in subflow.exploration_pool.ancestor_ids(item_id)
-            if anc_id != BASELINE_ID
-            and anc_id not in leader_ids
-            and (anc := items_by_id.get(anc_id)) is not None
-            and anc.status in ("retired", "rejected")
+        retired_ancestors = retired_non_leader_ancestors(
+            subflow.exploration_pool,
+            item_id,
+            items_by_id=items_by_id,
+            leader_ids=leader_ids,
         )
         if retired_ancestors:
             row["retired_ancestors"] = retired_ancestors
@@ -628,15 +628,64 @@ def queued_experiment_summaries(
     return entries
 
 
+def retired_non_leader_ancestors(
+    pool: ExplorationPool,
+    item_id: str,
+    *,
+    items_by_id: dict[str, ExplorationItem],
+    leader_ids: set[str],
+) -> list[str]:
+    """Return sorted `retired`/`rejected` ancestor IDs of `item_id` excluding `#0` and metric leaders."""
+    return sorted(
+        anc_id
+        for anc_id in pool.ancestor_ids(item_id)
+        if anc_id != BASELINE_ID
+        and anc_id not in leader_ids
+        and (anc := items_by_id.get(anc_id)) is not None
+        and anc.status in ("retired", "rejected")
+    )
+
+
+def time_weighted_unit_utilization(
+    subflow: ExperimentSubflow,
+    *,
+    items: Sequence[ExplorationItem] | None = None,
+    now: float | None = None,
+) -> tuple[int, int, float | None]:
+    """Compute `(settled_unit_seconds, total_unit_seconds_with_in_flight, utilization_ratio)`.
+
+    Counts both completed `total_experiment_seconds * required_units` and elapsed unit-seconds on
+    currently `running` or `cleanup_pending` leases so long multi-GPU runs never look idle while
+    still in flight.
+    """
+    resolved_now = monotonic() if now is None else now
+    in_flight_unit_seconds = 0.0
+    for entry in subflow.entries.values():
+        if entry.started_at is not None and entry.phase in ("running", "cleanup_pending"):
+            held = len(entry.claimed_units(subflow.resource_units))
+            in_flight_unit_seconds += max(0.0, resolved_now - entry.started_at) * max(1, held)
+    resolved_items = items if items is not None else subflow.exploration_pool.list()
+    settled_unit_seconds = sum(
+        it.total_experiment_seconds() * max(1, it.required_units)
+        for it in resolved_items
+        if it.total_experiment_seconds() > 0
+    )
+    total_unit_seconds = settled_unit_seconds + round(in_flight_unit_seconds)
+    total_units = max(1, len(subflow.resource_units))
+    elapsed = max(0.0, subflow.workflow.task.elapsed_seconds)
+    ratio = (
+        min(1.0, total_unit_seconds / (elapsed * total_units))
+        if elapsed >= 60.0
+        else None
+    )
+    return settled_unit_seconds, total_unit_seconds, ratio
+
+
 def watchdog_snapshot(subflow: ExperimentSubflow) -> dict[str, object]:
     """Return running-experiment durations, leases, multi-unit utilization, and ruler anomalies."""
     now = monotonic()
     running = []
-    in_flight_unit_seconds = 0.0
     for item_id, entry in subflow.entries.items():
-        if entry.started_at is not None and entry.phase in ("running", "cleanup_pending"):
-            held = len(entry.claimed_units(subflow.resource_units))
-            in_flight_unit_seconds += max(0.0, now - entry.started_at) * max(1, held)
         if entry.phase != "running" or entry.running is None or entry.owner is None:
             continue
         run = entry.running
@@ -655,25 +704,21 @@ def watchdog_snapshot(subflow: ExperimentSubflow) -> dict[str, object]:
     items = subflow.exploration_pool.list()
     total_units = max(1, len(subflow.resource_units))
     elapsed = max(0.0, subflow.workflow.task.elapsed_seconds)
-    settled_unit_seconds = 0
     exp_durations: list[int] = []
     explore_durations: list[int] = []
     for item in items:
         exp_secs = item.total_experiment_seconds()
         if exp_secs > 0:
-            settled_unit_seconds += exp_secs * max(1, item.required_units)
             exp_durations.append(exp_secs)
         if item.exploration_id != BASELINE_ID and item.status in ("mature", "retired"):
             node_secs = item.node_duration_seconds(elapsed if elapsed > 0 else None)
             if node_secs is not None and node_secs > exp_secs:
                 explore_durations.append(node_secs - exp_secs)
 
-    total_unit_seconds = settled_unit_seconds + round(in_flight_unit_seconds)
-    unit_utilization = (
-        round(min(1.0, total_unit_seconds / (elapsed * total_units)), 3)
-        if elapsed >= 60.0
-        else None
+    _, total_unit_seconds, raw_ratio = time_weighted_unit_utilization(
+        subflow, items=items, now=now
     )
+    unit_utilization = round(raw_ratio, 3) if raw_ratio is not None else None
     anomalies = [msg for _, msg in detect_measurement_anomalies(subflow.exploration_pool)]
     cached_usage = getattr(subflow.workflow, "cached_usage_summary", None)
     model_yield = summarize_explorer_model_yield(
