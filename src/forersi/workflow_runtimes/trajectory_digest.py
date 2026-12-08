@@ -153,11 +153,27 @@ def build_trajectory_digest(
         if active_secs >= 1.0
         else None
     )
+    unit_count = 1
+    if (resolved_dir / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME).is_dir():
+        task_store = Task(resolved_dir, auto_start_clock=False)
+        if task_store.current_task is not None:
+            units = (
+                task_store.current_task.task_submission.constraints.resources.experiment_resources.units
+            )
+            if units:
+                unit_count = max(1, len(units))
+    unit_utilization = (
+        round(min(1.0, usage.experiment_unit_seconds / (active_secs * unit_count)), 3)
+        if active_secs >= 1.0
+        else None
+    )
     usage_block: dict[str, object] = {
         "active_seconds": round(active_secs, 1) if active_secs > 0 else 0.0,
         "experiment_seconds": usage.experiment_seconds,
         "experiment_unit_seconds": usage.experiment_unit_seconds,
+        "configured_resource_units": unit_count,
         "compute_occupancy_ratio": occupancy,
+        "unit_utilization_ratio": unit_utilization,
         "total_turns": usage.total.turns,
         "total_tokens": usage.total.total_tokens,
         "cost_usd": round(usage.total.cost_usd, 4),

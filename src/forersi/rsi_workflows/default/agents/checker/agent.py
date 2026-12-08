@@ -181,6 +181,8 @@ class CheckerAgent(BaseAgent):
                     ),
                     "exploration_record_path": record_path,
                     "experiment_report_path": report_path if report_path.is_file() else None,
+                    "artifacts_directory": (item_dir / "artifacts").resolve(),
+                    "executed_commands": list(item.experiment_commands),
                     "record_excerpt": read_bounded_markdown(
                         record_path, max_chars=per_item_char_budget
                     ),
@@ -199,6 +201,9 @@ class CheckerAgent(BaseAgent):
         target_profile_excerpt = read_bounded_markdown(
             self.workflow.target_profile_path, max_chars=4_000
         )
+        runbook_excerpt = read_bounded_markdown(
+            self.workflow.runbook_path, max_chars=4_000
+        )
         tool_name = submit_publication_check.__name__
         pinned_id = batch_ids[0] if len(batch_ids) == 1 else None
         prompt = merge_prompts(
@@ -212,6 +217,8 @@ class CheckerAgent(BaseAgent):
                         "batch_item_ids": list(batch_ids),
                         "frontier_brief_excerpt": frontier_brief_excerpt,
                         "target_profile_excerpt": target_profile_excerpt,
+                        "runbook_path": self.workflow.runbook_path,
+                        "runbook_excerpt": runbook_excerpt,
                         "stop_conditions": revision.task_submission.constraints.stop_conditions,
                         "tool": tool_name,
                     },

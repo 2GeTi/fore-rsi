@@ -10,13 +10,14 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from forersi.reporting import BASELINE_ID
+from forersi.reporting import BASELINE_ID, comparison_key, relative_improvement_percent
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+    ExperimentMetricResult,
 )
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 
 from ..agents.experimenter import ExperimenterAgent
 from .experiment_tracking import UnitWarmState
@@ -33,6 +34,7 @@ __all__ = [
     "describe_peer_runs",
     "describe_warm_units",
     "detach_member_warm_ownership",
+    "detect_measurement_anomalies",
     "free_units",
     "free_units_excluding",
     "interrupted_item_units",
@@ -606,10 +608,14 @@ def queued_experiment_summaries(
 
 
 def watchdog_snapshot(subflow: ExperimentSubflow) -> dict[str, object]:
-    """Return read-only running-experiment durations, resource leases, and queue depth for Watchdog audits."""
+    """Return running-experiment durations, leases, multi-unit utilization, and ruler anomalies."""
     now = monotonic()
     running = []
+    in_flight_unit_seconds = 0.0
     for item_id, entry in subflow.entries.items():
+        if entry.started_at is not None and entry.phase in ("running", "cleanup_pending"):
+            held = len(entry.claimed_units(subflow.resource_units))
+            in_flight_unit_seconds += max(0.0, now - entry.started_at) * max(1, held)
         if entry.phase != "running" or entry.running is None or entry.owner is None:
             continue
         run = entry.running
@@ -624,9 +630,147 @@ def watchdog_snapshot(subflow: ExperimentSubflow) -> dict[str, object]:
             "wake_reason": run.wake_reason,
             "note": run.note,
         })
+
+    items = subflow.exploration_pool.list()
+    total_units = max(1, len(subflow.resource_units))
+    elapsed = max(0.0, subflow.workflow.task.elapsed_seconds)
+    settled_unit_seconds = 0
+    exp_durations: list[int] = []
+    explore_durations: list[int] = []
+    for item in items:
+        exp_secs = item.total_experiment_seconds()
+        if exp_secs > 0:
+            settled_unit_seconds += exp_secs * max(1, item.required_units)
+            exp_durations.append(exp_secs)
+        if item.exploration_id != BASELINE_ID and item.status in ("mature", "retired"):
+            node_secs = item.node_duration_seconds(elapsed if elapsed > 0 else None)
+            if node_secs is not None and node_secs > exp_secs:
+                explore_durations.append(node_secs - exp_secs)
+
+    total_unit_seconds = settled_unit_seconds + round(in_flight_unit_seconds)
+    unit_utilization = (
+        round(min(1.0, total_unit_seconds / (elapsed * total_units)), 3)
+        if elapsed >= 60.0
+        else None
+    )
+    anomalies = [msg for _, msg in detect_measurement_anomalies(subflow.exploration_pool)]
     return {
         "free_resources": list(free_units(subflow)),
         "active_leases": resource_assignments(subflow),
         "running_experiments": running,
         "queued_experiments": queued_experiment_summaries(subflow),
+        "hardware_utilization": {
+            "total_units": total_units,
+            "active_leased_units": sum(len(units) for units in resource_assignments(subflow).values()),
+            "unit_seconds_total": total_unit_seconds,
+            "time_weighted_unit_utilization": unit_utilization,
+            "avg_experiment_seconds": (
+                round(sum(exp_durations) / len(exp_durations)) if exp_durations else None
+            ),
+            "avg_explore_seconds": (
+                round(sum(explore_durations) / len(explore_durations))
+                if explore_durations
+                else None
+            ),
+        },
+        "measurement_anomalies": anomalies,
     }
+
+
+def detect_measurement_anomalies(pool: ExplorationPool) -> list[tuple[str, str]]:
+    """Detect deterministic ruler cliffs, metric collisions, split signals, and multi-round churn."""
+    items = pool.list()
+    baseline = next((it for it in items if it.exploration_id == BASELINE_ID), None)
+    base_metrics: dict[tuple[str, str, str, str], ExperimentMetricResult] = {}
+    if baseline is not None:
+        for row in baseline.measurements:
+            if row.status in ("valid", "reference") and row.value is not None:
+                base_metrics[comparison_key(row)] = row
+
+    anomalies: list[tuple[str, str]] = []
+    by_metric: dict[tuple[str, str, str, str], list[tuple[str, float, float | None]]] = {}
+
+    for item in items:
+        cid = item.exploration_id
+        if cid is None or cid == BASELINE_ID:
+            continue
+        by_cond_gains: dict[str, tuple[list[str], list[str]]] = {}
+        for row in item.measurements:
+            if row.status not in ("valid", "reference") or row.value is None:
+                continue
+            key = comparison_key(row)
+            base_row = base_metrics.get(key)
+            gain = (
+                relative_improvement_percent(row, base_row.value)
+                if (base_row is not None and base_row.value is not None)
+                else None
+            )
+            by_metric.setdefault(key, []).append((cid, float(row.value), gain))
+            if gain is not None:
+                improved, regressed = by_cond_gains.setdefault(row.condition, ([], []))
+                if gain >= 3.0:
+                    improved.append(f"{row.metric} ({gain:+.1f}%)")
+                elif gain <= -15.0:
+                    regressed.append(f"{row.metric} ({gain:+.1f}%)")
+
+        for condition, (improved, regressed) in by_cond_gains.items():
+            if improved and regressed:
+                anom_key = f"split:{cid}:{condition}"
+                anom_msg = (
+                    f"Split-signal divergence on #{cid} ({condition}): improved "
+                    f"{', '.join(improved[:2])} vs #0 while {', '.join(regressed[:2])} "
+                    "dropped sharply; inspect raw per-sample artifacts for evaluation-window "
+                    "truncation/early-stop cliffs or peel off the winning sub-mechanism in-node."
+                )
+                anomalies.append((anom_key, anom_msg))
+
+        prior_retries = pool.archived_attempt_count(cid, name=item.name)
+        rounds = len(item.prior_stage_durations) + prior_retries
+        if rounds >= 3 and item.status != "mature":
+            has_valid = any(m.status == "valid" for m in item.measurements)
+            if not has_valid:
+                anom_key = f"churn:{cid}:{rounds}"
+                anom_msg = (
+                    f"Multi-round churn on #{cid} ({item.name}, {rounds} stages/retries with "
+                    "zero valid benchmark completion); audit whether multiple coupled "
+                    "subsystems or missing <60s real-asset stress checks are blocking progress."
+                )
+                anomalies.append((anom_key, anom_msg))
+
+    for key, observations in by_metric.items():
+        if len(observations) < 2:
+            continue
+        condition, metric, unit, _ = key
+        regressed_obs = [
+            (cid, val, gain)
+            for cid, val, gain in observations
+            if gain is not None
+            and gain <= -5.0
+            and abs(val) not in (0.0, 1.0, 100.0)
+        ]
+        if len(regressed_obs) < 2:
+            continue
+        regressed_obs.sort(key=lambda t: t[1])
+        cluster: list[tuple[str, float, float]] = [regressed_obs[0]]  # type: ignore[list-item]
+        for cid, val, gain in regressed_obs[1:]:
+            anchor_val = cluster[0][1]
+            denom = max(abs(anchor_val), abs(val), 1e-9)
+            if abs(val - anchor_val) / denom <= 0.0005:
+                cluster.append((cid, val, float(gain)))  # type: ignore[arg-type]
+            else:
+                if len(cluster) >= 2:
+                    break
+                cluster = [(cid, val, float(gain))]  # type: ignore[list-item]
+        if len(cluster) >= 2:
+            cids = [c[0] for c in cluster]
+            rep_val, rep_gain = cluster[0][1], cluster[0][2]
+            anom_key = f"collision:{condition}:{metric}:{round(rep_val, 3)}:{','.join(sorted(cids))}"
+            anom_msg = (
+                f"Suspicious cross-node metric collision on {condition} · {metric}: distinct "
+                f"nodes {', '.join('#' + c for c in cids)} landed on nearly identical regressed "
+                f"value ~{rep_val:.6g} {unit} ({rep_gain:+.1f}% vs #0); audit evaluation "
+                "wrapper scripts and raw per-sample artifacts for timeout/grace-cliff "
+                "truncation or cold-JIT contamination."
+            )
+            anomalies.append((anom_key, anom_msg))
+    return anomalies

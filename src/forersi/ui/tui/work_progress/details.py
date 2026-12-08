@@ -77,6 +77,7 @@ class ProgressDetails(Vertical):
         self.node_tab = "proposal-tab"
         self.pinned_session_tab = True
         self.goal_expanded = False
+        self.record_expanded = False
         self.spec_expanded = False
         self.commands_expanded = False
         self.controls_expanded = False
@@ -117,6 +118,7 @@ class ProgressDetails(Vertical):
 
     def reset_node_state(self) -> None:
         """Collapse node-scoped disclosures and clear file errors when switching graph nodes."""
+        self.record_expanded = False
         self.spec_expanded = False
         self.commands_expanded = False
         self.controls_expanded = False
@@ -378,6 +380,7 @@ class ProgressDetails(Vertical):
             self.app.usage_summary.by_node.get(item.exploration_id)
             if item.exploration_id is not None
             else None,
+            self.record_expanded,
             self.spec_expanded,
             self.commands_expanded,
             record_cached[:2] if record_cached else None,

@@ -802,6 +802,11 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         """Handle mouse click or arrow-key selection emitted by `ExplorationGraph`."""
         await self.select_node(event.item)
 
+    def action_toggle_record(self) -> None:
+        """Expand or collapse the node's design & iteration log (`record.md`) inside `Proposal`."""
+        self.details.record_expanded = not self.details.record_expanded
+        self.details.show_selection()
+
     def action_toggle_spec(self) -> None:
         """Expand or collapse the experiment-request section inside `ProgressDetails`."""
         self.details.spec_expanded = not self.details.spec_expanded
