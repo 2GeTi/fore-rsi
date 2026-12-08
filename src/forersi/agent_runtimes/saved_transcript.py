@@ -21,7 +21,13 @@ from forersi.agent_runtimes import (
     find_saved_member_harnesses,
     get_agent_runtime_class,
 )
-from forersi.agent_runtimes.usage_store import decode_member_entry, workgroup_rank
+from forersi.agent_runtimes.usage_store import (
+    AGENT_NUMBER_SUFFIX_RE,
+    BUILTIN_ROLE_NAMES,
+    decode_member_entry,
+    infer_role_name,
+    workgroup_rank,
+)
 from forersi.config import (
     AgentConfig,
     WorkflowConfig,
@@ -41,6 +47,7 @@ if TYPE_CHECKING:
 __all__ = [
     "discover_saved_members",
     "format_dormant_member_transcript",
+    "infer_member_role_name",
     "mount_saved_member_panes",
     "mount_standby_member_runtimes",
     "preview_pane_key",
@@ -138,12 +145,13 @@ async def mount_standby_member_runtimes(
         key=lambda pair: (int(workgroup_order(pair[0])), pair[0], agent_sort_key(pair[1])),
     )
     configs_by_role = dict(role_configs) if role_configs else {}
+    role_lookup = {name.lower(): name for name in configs_by_role}
     resolved_specs: list[tuple[str, str, AgentConfig]] = []
     unique_probes: dict[tuple[str, str | None], bool] = {}
     for wg, ag in ordered:
         saved_harnesses = find_saved_member_harnesses(session_directory, wg, ag)
         harness = saved_harnesses[0] if saved_harnesses else default_harness
-        role_key = infer_member_role_name(wg, ag)
+        role_key = infer_member_role_name(wg, ag, role_lookup)
         role_cfg = configs_by_role.get(role_key)
         if role_cfg is not None and role_cfg.harness == harness:
             cfg = AgentConfig(
@@ -231,25 +239,21 @@ async def mount_standby_member_runtimes(
     return [rt for rt in mounted if rt is not None]
 
 
-def infer_member_role_name(workgroup_name: str, agent_name: str) -> str:
-    """Map `(workgroup_name, agent_name)` to its canonical `DefaultWorkflow` role name."""
-    prefix = agent_name.split("-", 1)[0].lower()
-    by_prefix = {
-        "coordinator": "Coordinator",
-        "watchdog": "Watchdog",
-        "explorer": "Explorer",
-        "checker": "Checker",
-        "experimenter": "Experimenter",
-    }
-    if prefix in by_prefix:
-        return by_prefix[prefix]
-    by_group = {
-        "watchdogs": "Watchdog",
-        "explorers": "Explorer",
-        "checkers": "Checker",
-        "experimenters": "Experimenter",
-    }
-    return by_group.get(workgroup_name, "")
+def infer_member_role_name(
+    workgroup_name: str,
+    agent_name: str,
+    role_lookup: Mapping[str, str] | None = None,
+) -> str:
+    """Map `(workgroup_name, agent_name)` to its canonical workflow role name."""
+    extra = role_lookup or {}
+    known = {**BUILTIN_ROLE_NAMES, **{k.lower(): v for k, v in extra.items()}}
+    stem = AGENT_NUMBER_SUFFIX_RE.sub("", agent_name.strip()).lower()
+    if stem in known:
+        return known[stem]
+    group_stem = "coordinator" if workgroup_name == "global" else workgroup_name.rstrip("s").lower()
+    if group_stem in known:
+        return known[group_stem]
+    return infer_role_name(agent_name, extra)
 
 
 PREVIEW_TERMINAL_IDS: dict[str, dict[str, str]] = {}
@@ -548,6 +552,7 @@ def agent_sort_key(agent_name: str) -> tuple[int, str, int]:
         "coordinator": 0,
         "supervisor": 1,
         "watchdog": 1,
+        "designer": 2,
         "explorer": 2,
         "checker": 3,
         "experimenter": 4,

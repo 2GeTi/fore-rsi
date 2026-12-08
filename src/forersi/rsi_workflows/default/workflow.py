@@ -32,7 +32,7 @@ from forersi.agent_runtimes.usage import (
     format_token_count,
     format_usd,
 )
-from forersi.config import AgentConfig, WorkflowConfig, user_pricing_path
+from forersi.config import WorkflowConfig, user_pricing_path
 from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
 from forersi.reporting.task_report import write_task_report
@@ -203,7 +203,6 @@ class DefaultWorkflow(BaseWorkflow):
         self.syncing_overlay_team = False
         self.overlay_resync_task: asyncio.Task[None] | None = None
         self.checker_pool: CheckerPool | None = None
-        self.standby_viewer_runtimes: list[ object ] = []
         self.exploration: ExplorationSubflow
         self.experiments: ExperimentSubflow
 
@@ -434,44 +433,6 @@ class DefaultWorkflow(BaseWorkflow):
                 paused.add((EXPLORERS_WORKGROUP_NAME, slot.explorer_name))
         return paused
 
-    def saved_standby_role_configs(self) -> dict[str, AgentConfig]:
-        """Resolve one default `AgentConfig` per team role from the saved `TaskRevision` for standby viewing."""
-        configs: dict[str, AgentConfig] = {}
-        default_harness = self.config.harness_or_default
-        if (existing_revision := self.task.current_task) is None:
-            return configs
-        saved_team = existing_revision.task_submission.agent_team
-        for role_name, allocations in self.effective_team_roles(saved_team.roles).items():
-            if not allocations:
-                continue
-            chosen = next((a for a in allocations if a.quota != 0), allocations[0])
-            configs[role_name] = AgentConfig(
-                harness=chosen.harness or default_harness,
-                model=chosen.model,
-                effort=chosen.effort,
-                max_subagents=chosen.max_subagents,
-                context_window_tokens=saved_team.effective_context_window_tokens,
-                auto_compact_percent=saved_team.effective_auto_compact_percent,
-            )
-        return configs
-
-    async def release_standby_viewer_runtimes(self, *, preserve_panes: bool) -> None:
-        """Close standby viewer runtimes, preserving dormant panes in place when resuming live work."""
-        if not self.standby_viewer_runtimes:
-            return
-        runtimes = list(self.standby_viewer_runtimes)
-        self.standby_viewer_runtimes.clear()
-        if preserve_panes:
-            await asyncio.gather(
-                *(rt.handoff_to_dormant() for rt in runtimes),  # type: ignore[attr-defined]
-                return_exceptions=True,
-            )
-        else:
-            await asyncio.gather(
-                *(rt.close(fast=True) for rt in runtimes),  # type: ignore[attr-defined]
-                return_exceptions=True,
-            )
-
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
         """Bind read-only `--reference` sessions and gate Experimenter seed study until adoption resolves."""
         super().bind_reference_sessions(reference_sessions)
@@ -579,8 +540,8 @@ class DefaultWorkflow(BaseWorkflow):
                 return
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
 
-    @staticmethod
-    def finalize_paused_session_stop(session_directory: Path, reason: str) -> None:
+    @classmethod
+    def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
         """Finalize an already-paused session offline when the user clicks `Terminate` (`finish`)."""
         task = Task(session_directory)
         if task.current_task is None:
@@ -632,10 +593,15 @@ class DefaultWorkflow(BaseWorkflow):
                 write_private_text(record_path, json.dumps(record, indent=2) + "\n")
             except (OSError, UnicodeError, json.JSONDecodeError):
                 pass
+        reclaim_retired_workspaces(
+            pool,
+            (session_directory / cls.WORKSPACES_DIR_NAME).resolve(),
+        )
         write_task_report(
             pool,
             task.current_task.task_submission.goal,
             outcome=stop.reason,
+            knowledge_base=KnowledgeBase(session_directory, builtin_roots=cls.knowledge_base_dirs),
         )
 
     async def watch_resume_requests(self) -> None:

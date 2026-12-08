@@ -215,6 +215,7 @@ class BaseWorkflow(ABC):
         self.pending_usage_handle: asyncio.TimerHandle | None = None
         self.last_usage_written_at: float = 0.0
         self.last_published_states_entry: tuple[tuple[int, int] | None, str] | None = None
+        self.standby_viewer_runtimes: list[object] = []
 
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
         """Bind read-only prior sessions supplied via `--reference` onto this workflow."""
@@ -272,8 +273,50 @@ class BaseWorkflow(ABC):
                 f"'forersi delete --session {session_directory.name}' or choose a new session name."
             ) from error
 
-    @staticmethod
-    def finalize_paused_session_stop(session_directory: Path, reason: str) -> None:
+    def saved_standby_role_configs(self) -> dict[str, AgentConfig]:
+        """Resolve one default `AgentConfig` per team role from the saved `TaskRevision` for standby viewing."""
+        configs: dict[str, AgentConfig] = {}
+        task_store = getattr(self, "task", None)
+        existing_revision = getattr(task_store, "current_task", None) if task_store is not None else None
+        if existing_revision is None:
+            return configs
+        default_harness = self.config.harness_or_default
+        saved_team = existing_revision.task_submission.agent_team
+        eff_fn = getattr(self, "effective_team_roles", None)
+        role_map = eff_fn(saved_team.roles) if callable(eff_fn) else saved_team.roles
+        for role_name, allocations in role_map.items():
+            if not allocations:
+                continue
+            chosen = next((a for a in allocations if a.quota != 0), allocations[0])
+            configs[role_name] = AgentConfig(
+                harness=chosen.harness or default_harness,
+                model=chosen.model,
+                effort=chosen.effort,
+                max_subagents=chosen.max_subagents,
+                context_window_tokens=saved_team.effective_context_window_tokens,
+                auto_compact_percent=saved_team.effective_auto_compact_percent,
+            )
+        return configs
+
+    async def release_standby_viewer_runtimes(self, *, preserve_panes: bool) -> None:
+        """Close standby viewer runtimes, preserving dormant panes in place when resuming live work."""
+        if not self.standby_viewer_runtimes:
+            return
+        runtimes = list(self.standby_viewer_runtimes)
+        self.standby_viewer_runtimes.clear()
+        if preserve_panes:
+            await asyncio.gather(
+                *(rt.handoff_to_dormant() for rt in runtimes),  # type: ignore[attr-defined]
+                return_exceptions=True,
+            )
+        else:
+            await asyncio.gather(
+                *(rt.close(fast=True) for rt in runtimes),  # type: ignore[attr-defined]
+                return_exceptions=True,
+            )
+
+    @classmethod
+    def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
         """Finalize an already-paused session offline when the user terminates it from the UI."""
         from forersi.reporting import BASELINE_ID
         from forersi.reporting.task_report import write_task_report
@@ -281,6 +324,7 @@ class BaseWorkflow(ABC):
             ACTIVE_EXPLORATION_STATUSES,
             ExplorationPool,
         )
+        from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
         from forersi.workflow_runtimes.task import Task
         from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -302,7 +346,13 @@ class BaseWorkflow(ABC):
                 record["state"] = WorkflowState.STOPPED.value
                 record["stop_reason"] = stop.reason
                 write_private_text(record_path, json.dumps(record, indent=2) + "\n")
-        write_task_report(pool, task.current_task.task_submission.goal, outcome=stop.reason)
+        builtin_roots = tuple(getattr(cls, "knowledge_base_dirs", ()))
+        write_task_report(
+            pool,
+            task.current_task.task_submission.goal,
+            outcome=stop.reason,
+            knowledge_base=KnowledgeBase(session_directory, builtin_roots=builtin_roots),
+        )
 
     def collect_usage(
         self,
@@ -760,6 +810,7 @@ class BaseWorkflow(ABC):
         finally:
             self.shutting_down = True
             self.flush_pending_usage()
+            await self.release_standby_viewer_runtimes(preserve_panes=False)
             final_paused = failed or outcome == WorkflowState.STOPPED or bool(self.stop_reason)
             if final_paused:
                 self.publish_agent_states(paused_all=True)

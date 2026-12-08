@@ -342,13 +342,12 @@ def check_python_tree_with_ruff(target_path: Path) -> tuple[int, list[str]]:
         except SyntaxError as error:
             issues.append(f"{rel}:{error.lineno} [E999]: {error.msg}")
             continue
-        for missing_name in find_undefined_symbols_stdlib(source, rel, tree):
-            issues.append(f"{rel}:1 [F821]: Undefined name `{missing_name}`")
+        issues.extend(find_undefined_symbols_stdlib(source, rel, tree))
     return len(py_files), issues
 
 
 def find_undefined_symbols_stdlib(source: str, filename: str, tree: ast.Module) -> list[str]:
-    """Detect undefined module/global references via CPython `symtable` when `ruff` is absent."""
+    """Detect `[F821]` undefined names and `[F822]` undefined `__all__` exports via CPython `symtable`."""
     has_star_import = any(
         isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
         for node in ast.walk(tree)
@@ -404,7 +403,35 @@ def find_undefined_symbols_stdlib(source: str, filename: str, tree: ast.Module) 
             collect_refs(child)
 
     collect_refs(top)
-    return sorted(missing)
+
+    diagnostics: list[str] = []
+    if missing:
+        line_by_name: dict[str, int] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in missing:
+                prev = line_by_name.get(node.id)
+                if prev is None or node.lineno < prev:
+                    line_by_name[node.id] = node.lineno
+        for missing_name in sorted(missing, key=lambda n: (line_by_name.get(n, 1), n)):
+            lineno = line_by_name.get(missing_name, 1)
+            diagnostics.append(f"{filename}:{lineno} [F821]: Undefined name `{missing_name}`")
+
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "__all__" for t in stmt.targets)
+            and isinstance(stmt.value, (ast.List, ast.Tuple))
+        ):
+            for elt in stmt.value.elts:
+                if (
+                    isinstance(elt, ast.Constant)
+                    and isinstance(elt.value, str)
+                    and elt.value not in defined_globals
+                ):
+                    diagnostics.append(
+                        f"{filename}:{elt.lineno} [F822]: Undefined name `{elt.value}` in `__all__`"
+                    )
+    return diagnostics
 
 
 def verify_agent_role_contracts(

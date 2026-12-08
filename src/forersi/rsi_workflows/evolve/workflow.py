@@ -141,6 +141,7 @@ class EvolutionCheckpoint(BaseModel):
     coordinator_name: str | None = None
     supervisor_name: str | None = None
     designer_name: str | None = None
+    designer_conversation_order_id: str | None = None
     supervisor_review_number: int = 0
     order_sequence: int = 0
     design_orders: list[DesignOrder] = Field(default_factory=list)
@@ -251,6 +252,7 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
         self.checkpoint = EvolutionCheckpoint()
         self.coordinator: CoordinatorAgent | None = None
         self.active_event = asyncio.Event()
+        self.was_activated = False
         self.stop_requested = asyncio.Event()
         self.operator_interrupt = asyncio.Event()
         self.designer_wake = asyncio.Event()
@@ -280,8 +282,8 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
                 f"'forersi delete --session {session_directory.name}' or choose a new session name."
             ) from error
 
-    @staticmethod
-    def finalize_paused_session_stop(session_directory: Path, reason: str) -> None:
+    @classmethod
+    def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
         """Finalize an already-paused `evolve` session offline when terminated from the UI."""
         task = Task(session_directory)
         if task.current_task is None:
@@ -330,12 +332,17 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
             ckpt.model_copy(
                 update={
                     "observing_candidate_id": None,
+                    "designer_conversation_order_id": None,
                     "design_orders": cancelled_orders,
                     "pending_feedback": None,
                     "pending_wake_reasons": [],
                     "pending_agent_inboxes": {},
                 }
             ),
+        )
+        reclaim_retired_workspaces(
+            pool,
+            (session_directory / cls.WORKSPACES_DIR_NAME).resolve(),
         )
         record_path = (
             WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
@@ -346,7 +353,12 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
                 record["state"] = WorkflowState.STOPPED.value
                 record["stop_reason"] = stop.reason
                 write_private_text(record_path, json.dumps(record, indent=2) + "\n")
-        write_task_report(pool, task.current_task.task_submission.goal, outcome=stop.reason)
+        write_task_report(
+            pool,
+            task.current_task.task_submission.goal,
+            outcome=stop.reason,
+            knowledge_base=KnowledgeBase(session_directory, builtin_roots=cls.knowledge_base_dirs),
+        )
 
     def allowed_inspection_roots(self) -> tuple[Path, ...]:
         """Authorize read-only trajectory inspection across sibling and attached output roots."""
@@ -385,7 +397,11 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
         roles: Mapping[str, list[AgentAllocation]],
     ) -> dict[str, list[AgentAllocation]]:
         """Normalize meta-role allocations so both `Designer` and `Supervisor` have active quota."""
-        normalized = {name: list(allocs) for name, allocs in roles.items()}
+        normalized = {
+            name: list(allocs)
+            for name, allocs in roles.items()
+            if name != CoordinatorAgent.role_name
+        }
         sup_allocs = [
             item for item in normalized.get(SupervisorAgent.role_name, ()) if item.quota != 0
         ]
@@ -561,6 +577,7 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
                             revision.task_submission.goal,
                             outcome=outcome_text,
                             usage=usage,
+                            knowledge_base=self.knowledge_base,
                         )
 
     async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
@@ -580,22 +597,26 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
         self.can_clear_task_stop = bool(self.resume or self.standby)
 
         if self.standby:
-            from forersi.agent_runtimes.saved_transcript import mount_saved_member_panes
+            from forersi.agent_runtimes.saved_transcript import (
+                mount_standby_member_runtimes,
+            )
 
             expected_coord = (
                 self.checkpoint.coordinator_name or CoordinatorAgent.role_name.lower()
             )
-            coordinator, _ = await asyncio.gather(
+            coordinator, standby_runtimes = await asyncio.gather(
                 self.start_entry_agent(
                     CoordinatorAgent,
                     workspace_id,
                     focus_pane=False,
                     initial_state=AgentState.PAUSED,
                 ),
-                mount_saved_member_panes(
-                    self.session_directory.name,
+                mount_standby_member_runtimes(
                     self.session_directory,
                     workspace_id,
+                    tool_mcp_host=self.tool_mcp_host,
+                    default_harness=self.config.harness_or_default,
+                    role_configs=self.saved_standby_role_configs(),
                     paused_members=self.paused_checkpoint_members(),
                     skip_members=(
                         (self.workgroups.global_workgroup.workgroup_name, expected_coord),
@@ -603,6 +624,7 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
                 ),
             )
             self.coordinator = coordinator
+            self.standby_viewer_runtimes = list(standby_runtimes)
         else:
             self.coordinator = await self.start_entry_agent(
                 CoordinatorAgent,
@@ -616,8 +638,10 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
         if not self.standby and not needs_operator_update:
             if self.task.current_task is not None:
                 await self.apply_saved_task_quotas(self.task.current_task)
+                self.was_activated = True
                 self.active_event.set()
             elif self.config.task is not None:
+                self.was_activated = True
                 self.active_event.set()
 
         self.subflow_tasks.create_task(self.watch_stop_requests())
@@ -631,14 +655,19 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
 
         await self.wait_until_active()
         if self.shutting_down or self.stop_requested.is_set():
+            if not self.was_activated and self.prior_state is not None:
+                return self.prior_state  # type: ignore[return-value]
             return WorkflowState.STOPPED
 
         revision = self.task.current_task
         if revision is None:
             revision = await self.task.wait_for_revision()
         if revision is None or self.shutting_down or self.stop_requested.is_set():
+            if not self.was_activated and self.prior_state is not None:
+                return self.prior_state  # type: ignore[return-value]
             return WorkflowState.STOPPED
 
+        self.was_activated = True
         self.can_clear_task_stop = False
         self.task.start_clock()
         if any(
@@ -929,8 +958,14 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
                 order = self.checkpoint.design_orders[order_idx]
                 was_rework = order.status == "rework_requested"
                 if designer.conversation_order_id != order.order_id:
-                    await designer.reset_conversation()
+                    if (
+                        designer.conversation_order_id is not None
+                        or designer.agent_runtime.has_saved_conversation()
+                    ):
+                        await designer.reset_conversation()
                     designer.conversation_order_id = order.order_id
+                    self.checkpoint.designer_conversation_order_id = order.order_id
+                    self.save_checkpoint()
                 await self.execute_design_order(
                     revision,
                     order,
@@ -1097,6 +1132,11 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
             preferred_exclude_family=supervisor_family,
         )
         self.checkpoint.designer_name = designer.agent_name
+        if (
+            designer.conversation_order_id is None
+            and self.checkpoint.designer_conversation_order_id is not None
+        ):
+            designer.conversation_order_id = self.checkpoint.designer_conversation_order_id
         return designer
 
     async def failover_exhausted_agent(
@@ -1134,6 +1174,10 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
 
     async def activate_from_coordinator(self) -> None:
         """Transition out of `standby` (when needed) and wake `wait_until_active`."""
+        await self.release_standby_viewer_runtimes(preserve_panes=True)
+        self.operator_pause_reason = None
+        self.stop_reason = None
+        self.can_clear_task_stop = False
         if self.standby:
             self.standby = False
             self.resume = True
@@ -1143,7 +1187,9 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
                 await self.coordinator.set_state(AgentState.READY)
         if self.task.current_task is not None:
             await self.apply_saved_task_quotas(self.task.current_task)
+        self.was_activated = True
         self.active_event.set()
+        self.save_checkpoint()
 
     async def apply_saved_task_quotas(self, revision: TaskRevision) -> None:
         """Restore `AgentScheduler` role quotas from `revision` on resume or standby activation."""
@@ -1482,6 +1528,7 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
                 revision.task_submission.goal,
                 outcome=self.report_outcome,
                 usage=usage,
+                knowledge_base=self.knowledge_base,
             )
             self.report_flushed_seq = target_seq
 
@@ -1530,7 +1577,7 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
                 order.model_copy(
                     update={
                         "status": "rework_requested"
-                        if (order.candidate_id or order.review_summary)
+                        if bool(order.review_summary)
                         else "pending"
                     }
                 )
@@ -1540,6 +1587,19 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
             for order in loaded.design_orders
         ]
         self.checkpoint = loaded.model_copy(update={"design_orders": recovered_orders})
+        active_wf_file = WorkflowRunner.runtime_directory(self.session_directory) / "active_workflow.json"
+        if active_wf_file.is_file():
+            with suppress(Exception):
+                saved_wf = json.loads(active_wf_file.read_text(encoding="utf-8"))
+                host_spec = saved_wf.get("host_workflow_spec")
+                if (
+                    isinstance(saved_wf, dict)
+                    and saved_wf.get("status") == "active"
+                    and (host_spec is None or host_spec == str(self.config.workflow_name))
+                ):
+                    raw_dir = saved_wf.get("workflow_dir")
+                    if isinstance(raw_dir, str) and Path(raw_dir).is_dir():
+                        self.activate_workflow_directory(Path(raw_dir))
         self.agent_scheduler.agent_name_counters.update(self.checkpoint.agent_name_counters)
         if self.checkpoint.coordinator_name:
             self.workgroups.global_workgroup.saved_agent_names[CoordinatorAgent.role_name] = (

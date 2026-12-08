@@ -5425,6 +5425,22 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 f"Expected `ruff` undefined-symbol check & counterfactual replay to flag `get_spec_missing_import` and rejected historical mature node: {pf_rot}"
             )
 
+        import ast as std_ast
+
+        from forersi.rsi_workflows.evolve.preflight import find_undefined_symbols_stdlib
+
+        rot_src = (
+            '__all__ = ["latent_crash_branch", "NonexistentExport"]\n'
+            + (rot_dir / "helper_rot.py").read_text(encoding="utf-8")
+        )
+        stdlib_diags = find_undefined_symbols_stdlib(
+            rot_src, "helper_rot.py", std_ast.parse(rot_src, filename="helper_rot.py")
+        )
+        if not any("helper_rot.py:4 [F821]" in d for d in stdlib_diags) or not any(
+            "helper_rot.py:1 [F822]" in d and "NonexistentExport" in d for d in stdlib_diags
+        ):
+            raise AssertionError(f"Expected stdlib symtable F821/F822 line diagnostics: {stdlib_diags}")
+
         # Headless `--detach` run + `resume --detach --workflow <dir>` with outer `HERDR_ENV=1`.
         detach_wf_v1 = scratch / "detach-wf-v1"
         detach_wf_v2 = scratch / "detach-wf-v2"
@@ -6338,8 +6354,37 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     f"EN:\n{en_team_text}\nZH:\n{zh_team_text}\nPROP:\n{prop_text}\nCUSTOM:\n{custom_meta_text}"
                 )
 
-        # Verify offline paused termination (`WorkflowEvolutionWorkflow.finalize_paused_session_stop`)
-        # archives unfinished candidate code before retiring.
+        # Verify standby role config resolution (`saved_standby_role_configs` + `infer_member_role_name`),
+        # built-in `evolve` Knowledge Base Digest inclusion in `frontier_brief.md`, `Pause`/`Resume`
+        # checkpoint recovery (`designer_conversation_order_id`, non-inflated `rework_rounds` on an
+        # interrupted pre-review `in_progress` order, and `active_workflow.json` self-overlay reload),
+        # and offline paused termination (`finalize_paused_session_stop`) archiving + reclaiming drafts.
+        from forersi.agent_runtimes.saved_transcript import infer_member_role_name
+
+        standby_cfgs = outer_wf.saved_standby_role_configs()
+        if (
+            standby_cfgs.get("Supervisor") is None
+            or standby_cfgs["Supervisor"].model != "claude-opus-4-6"
+            or standby_cfgs.get("Designer") is None
+            or standby_cfgs["Designer"].model != "gpt-5.4"
+            or infer_member_role_name("supervisors", "supervisor") != "Supervisor"
+            or infer_member_role_name("designers", "designer-1") != "Designer"
+            or infer_member_role_name("synthesizers", "worker-2", {"synthesizer": "Synthesizer"})
+            != "Synthesizer"
+        ):
+            raise AssertionError(f"Expected standby role resolution for `evolve` & custom roles: {standby_cfgs}")
+
+        outer_wf.request_report_refresh()
+        await outer_wf.ensure_fresh_report()
+        evolve_brief_txt = outer_wf.frontier_brief_path.read_text(encoding="utf-8")
+        if (
+            "sdk: 1" not in evolve_brief_txt
+            or "evolve/knowledge_base/meta-knowledge/index.md" not in evolve_brief_txt
+        ):
+            raise AssertionError(
+                f"Expected `WorkflowEvolutionWorkflow.ensure_fresh_report` to include built-in `evolve` knowledge digest:\n{evolve_brief_txt}"
+            )
+
         outer_wf.task.clear_stop()
         designer.active_candidate_id = None
         cand2_res = await prepare_workflow_candidate(
@@ -6350,19 +6395,101 @@ async def verify_directory_workflow_and_live_switching() -> None:
             designer=designer,
         )
         cid2 = str(cand2_res["exploration_id"])
-        (Path(str(cand2_res["workspace_path"])) / "draft_note.py").write_text(
+        cand2_ws = Path(str(cand2_res["workspace_path"]))
+        (cand2_ws / "draft_note.py").write_text(
             '"""Unfinished draft archived on pause-stop."""\n', encoding="utf-8"
         )
+
+        # Simulate an interrupted `in_progress` order before `Supervisor` review (`review_summary=None`),
+        # plus an active self-evolution overlay in `runtime/active_workflow.json`, and verify `resume`
+        # restores both `designer_conversation_order_id` and `"pending"` status (no false rework!).
+        self_overlay_dir = scratch / "self-evolve-overlay"
+        self_overlay_dir.mkdir(parents=True, exist_ok=True)
+        (self_overlay_dir / "workflow.py").write_text(
+            "from pathlib import Path\n"
+            "from typing import ClassVar\n"
+            "from forersi import WorkflowEvolutionWorkflow\n\n"
+            "PACKAGE_DIR = Path(__file__).resolve().parent\n\n"
+            "class SelfOverlayEvolveWorkflow(WorkflowEvolutionWorkflow):\n"
+            '    workflow_name = "evolve-overlay"\n'
+            '    prompts_dirs: ClassVar[tuple[Path, ...]] = (PACKAGE_DIR / "prompts", *WorkflowEvolutionWorkflow.prompts_dirs)\n',
+            encoding="utf-8",
+        )
+        (self_overlay_dir / "prompts" / "supervisor").mkdir(parents=True, exist_ok=True)
+        (self_overlay_dir / "prompts" / "supervisor" / "system.j2").write_text(
+            '{% extends "evolve/supervisor/system.j2" %}\n'
+            "{% block extra_supervisor_guidance %}SELF_OVERLAY_ACTIVE{% endblock %}\n",
+            encoding="utf-8",
+        )
+        write_private_text(
+            outer_wf.runtime_directory / "active_workflow.json",
+            json.dumps(
+                {
+                    "status": "active",
+                    "workflow_dir": str(self_overlay_dir),
+                    "host_workflow_spec": "evolve",
+                },
+                indent=2,
+            )
+            + "\n",
+        )
+        interrupted_order_res = await dispatch_design_order(
+            title="Interrupted pre-review order",
+            primary_evidence="Paused mid-turn after prepare_workflow_candidate.",
+            upstream_root_cause="Verify interrupted order recovery on resume.",
+            symmetric_paths=["pause alongside resume"],
+            acceptance_criteria="Recovers as pending without inflating rework_rounds.",
+            parent_exploration_ids=[cid],
+            supervisor=supervisor,
+        )
+        d2_id = str(interrupted_order_res["order_id"])
+        outer_wf.update_design_order(
+            d2_id,
+            status="in_progress",
+            assigned_designer="designer",
+            candidate_id=cid2,
+        )
+        outer_wf.checkpoint.designer_conversation_order_id = d2_id
+        outer_wf.save_checkpoint()
+
+        resumed_outer = forersi.WorkflowEvolutionWorkflow(
+            WorkflowConfig(workflow_name="evolve"),
+            outer_wf.session_directory,
+            cache_directory=scratch / "cache",
+        )
+        resumed_outer.restore_saved_checkpoint()
+        recovered_d2 = next(
+            o for o in resumed_outer.checkpoint.design_orders if o.order_id == d2_id
+        )
+        rendered_sup_overlay = resumed_outer.render_role_prompt(
+            "supervisor/system.j2", {"role_name": "Supervisor"}
+        )
+        if (
+            recovered_d2.status != "pending"
+            or recovered_d2.candidate_id != cid2
+            or resumed_outer.checkpoint.designer_conversation_order_id != d2_id
+            or resumed_outer.active_overlay_dir != self_overlay_dir.resolve()
+            or "SELF_OVERLAY_ACTIVE" not in rendered_sup_overlay
+        ):
+            raise AssertionError(
+                f"Expected resume checkpoint recovery to preserve pending status, candidate #{cid2}, "
+                f"designer_conversation_order_id={d2_id}, and self-overlay: {recovered_d2}"
+            )
+
         forersi.WorkflowEvolutionWorkflow.finalize_paused_session_stop(
             outer_wf.session_directory, "Stopped from UI"
         )
         cand2_dir = outer_wf.exploration_pool.item_directory(cid2, "DraftFollowup")
+        stopped_brief_txt = outer_wf.frontier_brief_path.read_text(encoding="utf-8")
         if (
             outer_wf.exploration_pool.get(cid2).status != "retired"
             or not (cand2_dir / "archive" / "rev-1" / "draft_note.py").is_file()
+            or cand2_ws.exists()
+            or "sdk: 1" not in stopped_brief_txt
+            or "evolve/knowledge_base/meta-knowledge/index.md" not in stopped_brief_txt
         ):
             raise AssertionError(
-                "Expected `finalize_paused_session_stop` to archive and retire unfinished `evolve` drafts."
+                "Expected `finalize_paused_session_stop` to archive, retire, and reclaim unfinished `evolve` drafts while preserving built-in KB digest."
             )
 
 
