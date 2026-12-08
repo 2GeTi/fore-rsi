@@ -85,8 +85,8 @@ Trace the complete execution and cleanup path across owning modules before editi
   workflow-specific prompts or role policies here.
 - `src/forersi/rsi_workflows/`: Workflow discovery (`forersi.workflows` entry points, workflow directories containing
   `workflow.py`, `<file.py>[:ClassName]`, and `module:ClassName` targets) and built-in workflows (`DefaultWorkflow` in
-  `rsi_workflows/default/`, `InferenceWorkflow` in `rsi_workflows/inference/`, and `WorkflowEvolutionWorkflow` in
-  `rsi_workflows/evolve/`).
+  `rsi_workflows/default/`, `InferenceWorkflow` in `rsi_workflows/inference/`, and `DefaultMetaWorkflow` in
+  `rsi_workflows/meta_default/`).
 - `src/forersi/agent_runtimes/`: Thin adapters over native agent CLIs (`pi`, `codex`, `claude_code`, `antigravity`),
   authentication and installation checks, cross-harness token usage and model pricing (`usage.py`, `usage_store.py`,
   `pricing.py`, and per-adapter `<adapter>/usage.py`), and the loopback MCP tool host (`tool_mcp.py`, `tool_stdio.py`).

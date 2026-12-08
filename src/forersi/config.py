@@ -69,7 +69,7 @@ class WorkflowConfig:
     STOP_POLL_INTERVAL_SECONDS: ClassVar[float] = 0.1
     STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
 
-    # Built-in workflow (default, inference, evolve), workflow directory, .py file, plugin, or module:ClassName target.
+    # Built-in workflow (default, inference, meta-default), workflow directory, .py file, plugin, or module:ClassName target.
     workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = "default"
     # Markdown task file to start with. Omit to describe the task in the conversation.
     task: Annotated[Path | None, arg(prefix_name=False, help_behavior_hint="")] = None

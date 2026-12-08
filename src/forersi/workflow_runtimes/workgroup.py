@@ -10,12 +10,29 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING
 
+from pydantic import BaseModel, ConfigDict
+
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent, InboxMessage
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+
+__all__ = [
+    "InboxNoticeCheckpoint",
+    "Workgroup",
+    "Workgroups",
+]
+
+
+class InboxNoticeCheckpoint(BaseModel):
+    """Unread workflow, Watchdog, or Supervisor notice persisted for an agent's next turn on resume."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sender: str = "workflow"
+    message: str
 
 
 class Workgroup:
@@ -308,3 +325,50 @@ class Workgroups(Mapping[str, Workgroup]):
                     del self.workgroups_by_name[workgroup_name]
                 raise
         return workgroup
+
+    def snapshot_pending_inboxes(self) -> dict[str, list[InboxNoticeCheckpoint]]:
+        """Snapshot unread notices across saved workgroup buffers and live agents for checkpointing."""
+        snapshots: dict[str, list[InboxNoticeCheckpoint]] = {}
+        for group in self.values():
+            for agent_name, saved_entries in group.saved_inboxes.items():
+                items = [
+                    InboxNoticeCheckpoint(sender=str(e["sender"]), message=str(e["message"]))
+                    for e in saved_entries
+                    if e.get("message")
+                ]
+                if items:
+                    snapshots[f"{group.workgroup_name}/{agent_name}"] = items
+            for agent_name, agent in group.agents.items():
+                if not agent.inbox:
+                    continue
+                items = [
+                    InboxNoticeCheckpoint(sender=str(e["sender"]), message=str(e["message"]))
+                    for e in agent.inbox
+                    if e.get("message")
+                ]
+                if items:
+                    key = f"{group.workgroup_name}/{agent_name}"
+                    snapshots.setdefault(key, []).extend(items)
+        return snapshots
+
+    def restore_pending_inboxes(
+        self,
+        pending_inboxes: Mapping[str, Sequence[InboxNoticeCheckpoint]],
+    ) -> None:
+        """Restore checkpointed unread agent notices into their owning `Workgroup.saved_inboxes`."""
+        for full_name, notices in pending_inboxes.items():
+            group_name, sep, member_name = full_name.partition("/")
+            if not sep or not group_name or not member_name or not notices:
+                continue
+            group = self.ensure(group_name)
+            group.stash_saved_inbox(
+                member_name,
+                [{"sender": notice.sender, "message": notice.message} for notice in notices],
+            )
+
+    def clear_pending_inboxes(self) -> None:
+        """Clear saved and live unread agent inbox buffers when a workflow concludes."""
+        for group in self.values():
+            group.saved_inboxes.clear()
+            for agent in group.agents.values():
+                agent.inbox.clear()

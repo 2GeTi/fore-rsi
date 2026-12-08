@@ -148,12 +148,12 @@ ForeRSI exposes each referenced session's `report.md`, `explorations/`, `workspa
 
 ### Evolve and reuse workflow directories
 
-Use the built-in `--workflow evolve` meta-workflow (`Coordinator`, `Designer`, `Supervisor`—replacing Task-Layer `Explorer`, `Experimenter`, and separate `Checker` pools) either to design an initial `v1` workflow from scratch or to supervise and evolve an existing `#0` workflow alongside live or `--reference` Layer-1 sessions. `Designer` authors and preflights candidate directories (`workspaces/<id>-<name>/`, automatically archiving prior revisions under `explorations/<id>-<name>/archive/rev-<k>/`), while `Supervisor` reviews candidates (`review_workflow_candidate`) and operates the inner session across `start`, `steer`, `hot_switch`, `resume`, `relaunch_with_reference`, and `stop`:
+Use the built-in `--workflow meta-default` meta-workflow (`Coordinator`, `Designer`, `Supervisor`—replacing Task-Layer `Explorer`, `Experimenter`, and separate `Checker` pools) either to design an initial `v1` workflow from scratch or to supervise and evolve an existing `#0` workflow alongside live or `--reference` Layer-1 sessions. `Designer` authors and preflights candidate directories (`workspaces/<id>-<name>/`, automatically archiving prior revisions under `explorations/<id>-<name>/archive/rev-<k>/`), while `Supervisor` reviews candidates (`review_workflow_candidate`) and operates the inner session across `start`, `steer`, `hot_switch`, `resume`, `relaunch_with_reference`, and `stop`:
 
 ```bash
 # Run Layer-2 workflow supervision and evolution
 forersi --session evolve-inference \
-  --workflow evolve \
+  --workflow meta-default \
   --reference sglang-round1 \
   --task tasks/workflow-evolution/evolve-inference.md
 

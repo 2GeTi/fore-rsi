@@ -12,14 +12,22 @@ budget cap, or Checker-confirmed stop condition via `wait_for_stop()`.
 
 import asyncio
 import json
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from subprocess import CalledProcessError
 from time import monotonic
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt
 
+from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
+from forersi.agent_runtimes.pricing import (
+    pricing_slug_candidates,
+    resolve_model_pricing,
+)
 from forersi.agent_runtimes.usage import (
+    SessionUsageSummary,
     format_token_count,
     format_usd,
     read_saved_session_usage,
@@ -39,6 +47,9 @@ from forersi.workflow_runtimes.task_state import (
 )
 from forersi.workflow_runtimes.types import RequiredText
 
+if TYPE_CHECKING:
+    from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+
 DEFAULT_WATCHDOG_INTERVAL_SECONDS = 3600
 
 __all__ = [
@@ -55,6 +66,8 @@ __all__ = [
     "TaskRevision",
     "TaskStop",
     "TaskSubmission",
+    "check_team_backends_ready",
+    "find_unpriced_budget_models",
     "format_usd_bound",
     "parse_task_budgets",
     "read_task_budgets",
@@ -555,3 +568,80 @@ def format_usd_bound(amount: float) -> str:
         if rounded >= amount:
             return f"{rounded:.{decimals}f}"
     return f"{amount:.6g}"
+
+
+async def check_team_backends_ready(
+    workflow: "BaseWorkflow",
+    roles: Mapping[str, Sequence[AgentAllocation]] | None = None,
+) -> str | None:
+    """Install any missing team CLIs and verify non-interactive credentials, returning a blocker or `None`."""
+    if roles is None:
+        task_store = getattr(workflow, "task", None)
+        revision = task_store.current_task if isinstance(task_store, Task) else None
+        if revision is None:
+            return None
+        raw_roles = revision.task_submission.agent_team.roles
+        effective_fn = getattr(workflow, "effective_team_roles", None)
+        roles = effective_fn(raw_roles) if callable(effective_fn) else raw_roles
+    default_harness = canonical_harness_name(workflow.default_agent_config.harness)
+    distinct_targets = list(
+        dict.fromkeys(
+            (
+                canonical_harness_name(allocation.harness)
+                if allocation.harness is not None
+                else default_harness,
+                allocation.model,
+            )
+            for role_name, allocations in roles.items()
+            if role_name != "Coordinator" and any(item.quota != 0 for item in allocations)
+            for allocation in allocations
+        )
+    )
+    installed_harnesses: set[str] = set()
+    for target_harness, model in distinct_targets:
+        runtime_class = get_agent_runtime_class(target_harness)
+        if target_harness not in installed_harnesses:
+            try:
+                await runtime_class.ensure_installed()
+            except (OSError, CalledProcessError, RuntimeError) as error:
+                return f"could not install or locate {target_harness!r} CLI: {error}"
+            installed_harnesses.add(target_harness)
+        if not await runtime_class.can_open_standby(model=model):
+            return (
+                f"{target_harness!r} credentials (or workspace trust) are missing for model {model!r}. "
+                f"Authenticate {target_harness!r} in a shell or select an authenticated backend/model."
+            )
+    return None
+
+
+def find_unpriced_budget_models(
+    workflow: "BaseWorkflow",
+    roles: Mapping[str, Sequence[AgentAllocation]],
+    usage_summary: SessionUsageSummary,
+) -> tuple[str, ...]:
+    """Return distinct active or standby-fallback models lacking USD pricing rules for `cost_budget`."""
+    priced_slugs = {
+        slug
+        for model_name, usage in usage_summary.by_model.items()
+        if usage.unpriced_tokens == 0 and usage.has_cost
+        for slug in pricing_slug_candidates(model_name)
+    }
+    unpriced: list[str] = list(usage_summary.unpriced_models)
+    seen_slugs = {slug for name in unpriced for slug in pricing_slug_candidates(name)}
+    candidates: list[str] = []
+    if workflow.config.entry_model:
+        candidates.append(workflow.config.entry_model)
+    for role_name, allocations in roles.items():
+        if role_name != "Coordinator" and any(item.quota != 0 for item in allocations):
+            for allocation in allocations:
+                candidates.append(allocation.model)
+    for model_name in candidates:
+        slugs = pricing_slug_candidates(model_name)
+        if (
+            model_name not in unpriced
+            and not (slugs and any(slug in priced_slugs or slug in seen_slugs for slug in slugs))
+            and resolve_model_pricing(model_name) is None
+        ):
+            unpriced.append(model_name)
+            seen_slugs.update(slugs)
+    return tuple(unpriced)

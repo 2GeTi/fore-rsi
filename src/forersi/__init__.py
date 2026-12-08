@@ -28,9 +28,11 @@ if TYPE_CHECKING:
     )
     from forersi.rsi_workflows import load_workflow_class_from_directory
     from forersi.rsi_workflows.default.workflow import DefaultWorkflow
-    from forersi.rsi_workflows.evolve.preflight import preflight_workflow_directory
-    from forersi.rsi_workflows.evolve.workflow import WorkflowEvolutionWorkflow
     from forersi.rsi_workflows.inference.workflow import InferenceWorkflow
+    from forersi.rsi_workflows.meta_default.preflight import (
+        preflight_workflow_directory,
+    )
+    from forersi.rsi_workflows.meta_default.workflow import DefaultMetaWorkflow
     from forersi.workflow_runtimes.agent_scheduler import (
         AgentAllocation,
         AgentScheduler,
@@ -69,6 +71,7 @@ LAZY_EXPORTS = {
     "AgentTool": "forersi.agent_runtimes.tool_mcp:AgentTool",
     "BaseAgent": "forersi.workflow_runtimes.base_agent:BaseAgent",
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
+    "DefaultMetaWorkflow": "forersi.rsi_workflows.meta_default.workflow:DefaultMetaWorkflow",
     "DefaultWorkflow": "forersi.rsi_workflows.default.workflow:DefaultWorkflow",
     "ExpectedToolCalls": "forersi.workflow_runtimes.base_agent:ExpectedToolCalls",
     "InboxMessage": "forersi.workflow_runtimes.base_agent:InboxMessage",
@@ -87,14 +90,13 @@ LAZY_EXPORTS = {
     "Workgroup": "forersi.workflow_runtimes.workgroup:Workgroup",
     "Workgroups": "forersi.workflow_runtimes.workgroup:Workgroups",
     "WorkflowConfig": "forersi.config:WorkflowConfig",
-    "WorkflowEvolutionWorkflow": "forersi.rsi_workflows.evolve.workflow:WorkflowEvolutionWorkflow",
     "WorkflowState": "forersi.workflow_runtimes.run_state:WorkflowState",
     "build_trajectory_digest": "forersi.workflow_runtimes.trajectory_digest:build_trajectory_digest",
     "collect_session_usage": "forersi.agent_runtimes.usage:collect_session_usage",
     "inspect_session_trajectories": "forersi.workflow_runtimes.trajectory_digest:inspect_session_trajectories",
     "knowledge_template_path": "forersi.workflow_runtimes.knowledge_base:knowledge_template_path",
     "load_workflow_class_from_directory": "forersi.rsi_workflows:load_workflow_class_from_directory",
-    "preflight_workflow_directory": "forersi.rsi_workflows.evolve.preflight:preflight_workflow_directory",
+    "preflight_workflow_directory": "forersi.rsi_workflows.meta_default.preflight:preflight_workflow_directory",
     "record_knowledge_entry": "forersi.workflow_runtimes.knowledge_base:record_knowledge_entry",
     "register_agent_tool": "forersi.agent_runtimes.tool_mcp:register_agent_tool",
     "remove_knowledge_entry": "forersi.workflow_runtimes.knowledge_base:remove_knowledge_entry",
@@ -111,6 +113,7 @@ __all__ = [
     "AgentTool",
     "BaseAgent",
     "BaseWorkflow",
+    "DefaultMetaWorkflow",
     "DefaultWorkflow",
     "ExpectedToolCalls",
     "InboxMessage",
@@ -127,7 +130,6 @@ __all__ = [
     "SharedCache",
     "TokenUsage",
     "WorkflowConfig",
-    "WorkflowEvolutionWorkflow",
     "WorkflowState",
     "Workgroup",
     "Workgroups",

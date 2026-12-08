@@ -58,7 +58,7 @@ frsi = "forersi.__main__:cli"
 [project.entry-points."forersi.workflows"]
 default = "forersi.rsi_workflows.default.workflow:DefaultWorkflow"
 inference = "forersi.rsi_workflows.inference.workflow:InferenceWorkflow"
-evolve = "forersi.rsi_workflows.evolve.workflow:WorkflowEvolutionWorkflow"
+meta-default = "forersi.rsi_workflows.meta_default.workflow:DefaultMetaWorkflow"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

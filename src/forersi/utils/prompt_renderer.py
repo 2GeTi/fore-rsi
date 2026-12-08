@@ -49,10 +49,13 @@ def render_prompt_from_dirs(
         if path.parent.name
     }
     builtin_workflows_root = Path(__file__).resolve().parents[1] / "rsi_workflows"
-    for builtin_name in ("default", "inference", "evolve"):
-        builtin_prompts = builtin_workflows_root / builtin_name / "prompts"
-        if builtin_prompts.is_dir():
-            prefixed[builtin_name] = FileSystemLoader(builtin_prompts)
+    if builtin_workflows_root.is_dir():
+        for pkg_dir in sorted(builtin_workflows_root.iterdir()):
+            builtin_prompts = pkg_dir / "prompts"
+            if pkg_dir.is_dir() and builtin_prompts.is_dir():
+                loader = FileSystemLoader(builtin_prompts)
+                prefixed[pkg_dir.name] = loader
+                prefixed[pkg_dir.name.replace("_", "-")] = loader
     environment = Environment(
         loader=ChoiceLoader([FileSystemLoader(paths), PrefixLoader(prefixed)]),
         undefined=StrictUndefined,

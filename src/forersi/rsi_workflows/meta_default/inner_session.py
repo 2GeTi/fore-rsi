@@ -38,7 +38,6 @@ from typing import Literal
 
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.rsi_workflows.default.reference_adoption import import_reference_knowledge
 from forersi.ui.tui.tui_runner import sanitized_terminal_env
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import (
@@ -46,7 +45,10 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
 )
-from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+from forersi.workflow_runtimes.knowledge_base import (
+    KnowledgeBase,
+    import_reference_knowledge,
+)
 from forersi.workflow_runtimes.task import TASK_DIR_NAME, Task
 from forersi.workflow_runtimes.trajectory_digest import (
     find_retired_submetric_wins,

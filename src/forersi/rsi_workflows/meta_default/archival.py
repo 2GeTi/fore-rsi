@@ -21,6 +21,7 @@ import shutil
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -28,14 +29,18 @@ from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 __all__ = [
     "MAX_WORKFLOW_PATCH_BYTES",
     "SKIPPED_WORKFLOW_COPY_NAMES",
+    "StarterWorkflowKind",
     "archive_prior_inner_workflow",
     "archive_workflow_revision",
     "collect_workflow_files",
     "compute_workflow_directory_diff",
     "copy_workflow_tree",
     "materialize_starter_workflow",
+    "sanitize_archive_slug",
     "workflow_trees_equal",
 ]
+
+type StarterWorkflowKind = Literal["default_subclass", "custom_base"]
 
 MAX_WORKFLOW_PATCH_BYTES = 512 * 1024
 SKIPPED_WORKFLOW_COPY_NAMES: frozenset[str] = frozenset(
@@ -318,8 +323,19 @@ def copy_workflow_tree(source_dir: Path, destination_dir: Path) -> None:
             shutil.copy2(entry, target)
 
 
-def materialize_starter_workflow(destination_dir: Path, *, workflow_slug: str) -> None:
-    """Write a minimal preflight-ready `DefaultWorkflow` subclass starter into `destination_dir`."""
+def materialize_starter_workflow(
+    destination_dir: Path,
+    *,
+    workflow_slug: str,
+    starter_kind: StarterWorkflowKind = "default_subclass",
+) -> None:
+    """Write a minimal preflight-ready starter workflow directory into `destination_dir`.
+
+    - `starter_kind="default_subclass"` (default): incremental `DefaultWorkflow` subclass reusing
+      the asynchronous `Explorer`/`Experimenter`/`Checker`/`Watchdog` pool scheduler.
+    - `starter_kind="custom_base"`: clean `BaseWorkflow` + `BaseAgent` starter for non-pool
+      collaboration topologies (such as self-play arenas or adversarial co-evolution).
+    """
     destination_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     (destination_dir / "__init__.py").write_text(
         "# SPDX-License-Identifier: Apache-2.0\n"
@@ -327,28 +343,99 @@ def materialize_starter_workflow(destination_dir: Path, *, workflow_slug: str) -
         '"""Evolved custom workflow package."""\n',
         encoding="utf-8",
     )
-    (destination_dir / "workflow.py").write_text(
-        "# SPDX-License-Identifier: Apache-2.0\n"
-        "# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project\n\n"
-        '"""Custom workflow authored and evolved by ForeRSI Layer 2."""\n\n'
-        "from pathlib import Path\n"
-        "from typing import ClassVar\n\n"
-        "from forersi import DefaultWorkflow\n\n"
-        "PACKAGE_DIR = Path(__file__).resolve().parent\n"
-        'PROMPTS_DIR = (PACKAGE_DIR / "prompts").resolve()\n'
-        'KNOWLEDGE_BASE_DIR = (PACKAGE_DIR / "knowledge_base").resolve()\n\n\n'
-        "class EvolvedWorkflow(DefaultWorkflow):\n"
-        '    """Domain-specialized workflow directory evolved by ForeRSI Layer 2."""\n\n'
-        f'    workflow_name = "{workflow_slug}"\n'
-        "    prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, *DefaultWorkflow.prompts_dirs)\n"
-        "    knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (\n"
-        "        KNOWLEDGE_BASE_DIR,\n"
-        "        *DefaultWorkflow.knowledge_base_dirs,\n"
-        "    )\n",
-        encoding="utf-8",
-    )
     for rel_dir in ("prompts", "knowledge_base/knowledge", "knowledge_base/meta-knowledge"):
         (destination_dir / rel_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    if starter_kind == "custom_base":
+        (destination_dir / "workflow.py").write_text(
+            "# SPDX-License-Identifier: Apache-2.0\n"
+            "# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project\n\n"
+            '"""Custom BaseWorkflow topology authored and evolved by ForeRSI Layer 2."""\n\n'
+            "from collections.abc import Mapping\n"
+            "from pathlib import Path\n"
+            "from typing import Any, ClassVar\n\n"
+            "from forersi import AgentConfig, BaseAgent, BaseWorkflow, Workgroup, WorkflowState\n"
+            "from forersi.utils.prompt_renderer import render_prompt_from_dirs\n\n"
+            "PACKAGE_DIR = Path(__file__).resolve().parent\n"
+            'PROMPTS_DIR = (PACKAGE_DIR / "prompts").resolve()\n'
+            'KNOWLEDGE_BASE_DIR = (PACKAGE_DIR / "knowledge_base").resolve()\n\n\n'
+            "class CoordinatorAgent(BaseAgent):\n"
+            '    """Entry Coordinator role for a custom BaseWorkflow topology."""\n\n'
+            '    role_name = "Coordinator"\n\n'
+            "    def __init__(\n"
+            "        self,\n"
+            "        agent_name: str,\n"
+            "        workgroup: Workgroup,\n"
+            "        agent_config: AgentConfig,\n"
+            "        *,\n"
+            '        workflow: "CustomWorkflow",\n'
+            "    ) -> None:\n"
+            '        """Bind resident Coordinator prompt before launching the native pane."""\n'
+            "        super().__init__(agent_name, workgroup, agent_config, workflow=workflow)\n"
+            "        self.workflow = workflow\n"
+            "        self.system_prompt = workflow.render_role_prompt(\n"
+            '            "coordinator/system.j2",\n'
+            '            {"role_name": self.role_name},\n'
+            "        )\n\n\n"
+            "class CustomWorkflow(BaseWorkflow):\n"
+            '    """Custom multi-agent workflow topology built directly on BaseWorkflow."""\n\n'
+            f'    workflow_name = "{workflow_slug}"\n'
+            "    prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)\n"
+            "    knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)\n"
+            "    agent_roles: ClassVar[dict[str, type[BaseAgent]]] = {\n"
+            "        CoordinatorAgent.role_name: CoordinatorAgent,\n"
+            "    }\n\n"
+            "    def render_role_prompt(\n"
+            "        self,\n"
+            "        template_name: str,\n"
+            "        context: Mapping[str, Any] | None = None,\n"
+            "    ) -> str:\n"
+            '        """Render a role template from `prompts_dirs` with session context."""\n'
+            "        merged: dict[str, Any] = {\n"
+            '            "session_directory": self.session_directory,\n'
+            '            "shared_cache": self.shared_cache,\n'
+            "        }\n"
+            "        if context:\n"
+            "            merged.update(context)\n"
+            "        return render_prompt_from_dirs(template_name, self.prompts_dirs, merged)\n\n"
+            "    async def run_workflow(self, workspace_id: str) -> WorkflowState | None:\n"
+            '        """Start the entry Coordinator and drive custom workflow subflows."""\n'
+            "        await self.start_entry_agent(CoordinatorAgent, workspace_id)\n"
+            "        return WorkflowState.STOPPED\n",
+            encoding="utf-8",
+        )
+        coord_prompt_dir = destination_dir / "prompts" / "coordinator"
+        coord_prompt_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (coord_prompt_dir / "system.j2").write_text(
+            "{#\n"
+            "SPDX-License-Identifier: Apache-2.0\n"
+            "SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project\n"
+            "#}\n\n"
+            "You are the {{ role_name }} coordinating this custom ForeRSI workflow in `{{ session_directory }}`.\n",
+            encoding="utf-8",
+        )
+    else:
+        (destination_dir / "workflow.py").write_text(
+            "# SPDX-License-Identifier: Apache-2.0\n"
+            "# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project\n\n"
+            '"""Custom workflow authored and evolved by ForeRSI Layer 2."""\n\n'
+            "from pathlib import Path\n"
+            "from typing import ClassVar\n\n"
+            "from forersi import DefaultWorkflow\n\n"
+            "PACKAGE_DIR = Path(__file__).resolve().parent\n"
+            'PROMPTS_DIR = (PACKAGE_DIR / "prompts").resolve()\n'
+            'KNOWLEDGE_BASE_DIR = (PACKAGE_DIR / "knowledge_base").resolve()\n\n\n'
+            "class EvolvedWorkflow(DefaultWorkflow):\n"
+            '    """Domain-specialized workflow directory evolved by ForeRSI Layer 2."""\n\n'
+            f'    workflow_name = "{workflow_slug}"\n'
+            "    prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, *DefaultWorkflow.prompts_dirs)\n"
+            "    knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (\n"
+            "        KNOWLEDGE_BASE_DIR,\n"
+            "        *DefaultWorkflow.knowledge_base_dirs,\n"
+            "    )\n",
+            encoding="utf-8",
+        )
+
     for kind, title in (
         ("knowledge", "Knowledge Index"),
         ("meta-knowledge", "Meta-Knowledge Index"),

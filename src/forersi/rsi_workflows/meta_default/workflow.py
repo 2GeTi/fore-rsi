@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in Layer-2 `evolve` meta-workflow supervising Layer-1 sessions and evolving workflows.
+"""Built-in Layer-2 `meta-default` meta-workflow for creating, supervising, and evolving workflows.
 
-`WorkflowEvolutionWorkflow` (`--workflow evolve`) runs on the shared Layer-3 runtime (`BaseWorkflow`,
+`DefaultMetaWorkflow` (`--workflow meta-default`) runs on the shared Layer-3 runtime (`BaseWorkflow`,
 `Task`, `ExplorationPool`, `WatchdogReports`, `KnowledgeBase`, `SharedDocs`) with a dedicated 3-role
 meta-workflow team (`Coordinator`, `Designer`, `Supervisor`)—eliminating Task-Layer `Explorer`,
 `Experimenter`, and separate `Checker` roles:
@@ -23,13 +23,12 @@ from __future__ import annotations
 import asyncio
 import json
 import traceback
-from collections.abc import Mapping
+from collections.abc import Coroutine, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 from loguru import logger
-from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.usage import (
@@ -42,11 +41,6 @@ from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
 from forersi.reporting.task_report import write_task_report
 from forersi.rsi_workflows import load_workflow_class_from_directory
-from forersi.rsi_workflows.default.agents.coordinator.tools import (
-    check_team_backends_ready,
-)
-from forersi.rsi_workflows.default.checkpoint import InboxNoticeCheckpoint
-from forersi.rsi_workflows.default.workspaces import reclaim_retired_workspaces
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
 from forersi.utils.terminal import run_terminal
@@ -70,122 +64,47 @@ from forersi.workflow_runtimes.exploration_pool import (
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocs
-from forersi.workflow_runtimes.task import Task, TaskRevision
+from forersi.workflow_runtimes.task import Task, TaskRevision, check_team_backends_ready
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.workspace_provisioning import reclaim_retired_workspaces
 
 from . import KNOWLEDGE_BASE_DIR, PROMPTS_DIR
 from .agents import CoordinatorAgent, DesignerAgent, SupervisorAgent
 from .archival import archive_workflow_revision
-from .inner_session import InnerSessionMonitor, resolve_inner_session_target
-from .tools import (
+from .checkpoint import (
+    CHECKPOINT_FILENAME,
+    DESIGNERS_WORKGROUP_NAME,
+    SUPERVISORS_WORKGROUP_NAME,
+    WORKFLOW_PROFILE_FILENAME,
+    DesignOrder,
+    DesignOrderStatus,
+    EvolutionCheckpoint,
     EvolutionSwitchMode,
-    SupervisionTurnDecision,
-    archive_candidate_snapshot,
+    evolution_checkpoint_path,
+    load_evolution_checkpoint,
+    save_evolution_checkpoint,
 )
+from .inner_session import InnerSessionMonitor, resolve_inner_session_target
+from .subflows import run_designer_subflow, run_supervision_subflow
+from .tools import archive_candidate_snapshot
 
 __all__ = [
     "CHECKPOINT_FILENAME",
     "DESIGNERS_WORKGROUP_NAME",
     "SUPERVISORS_WORKGROUP_NAME",
     "WORKFLOW_PROFILE_FILENAME",
+    "DefaultMetaWorkflow",
     "DesignOrder",
     "DesignOrderStatus",
     "EvolutionCheckpoint",
-    "WorkflowEvolutionWorkflow",
+    "EvolutionSwitchMode",
+    "evolution_checkpoint_path",
     "load_evolution_checkpoint",
     "save_evolution_checkpoint",
 ]
 
-SUPERVISORS_WORKGROUP_NAME = "supervisors"
-DESIGNERS_WORKGROUP_NAME = "designers"
-WORKFLOW_PROFILE_FILENAME = "workflow_profile.md"
-CHECKPOINT_FILENAME = "checkpoint.json"
 
-type DesignOrderStatus = Literal[
-    "pending",
-    "in_progress",
-    "awaiting_review",
-    "rework_requested",
-    "approved",
-    "cancelled",
-]
-
-
-class DesignOrder(BaseModel):
-    """Structured workflow design or refinement order dispatched by `Supervisor` to `Designer`."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    order_id: str
-    title: str
-    parent_exploration_ids: list[str] = Field(default_factory=list)
-    primary_evidence: str
-    upstream_root_cause: str
-    symmetric_paths: list[str] = Field(default_factory=list)
-    acceptance_criteria: str
-    recommended_switch_tier: EvolutionSwitchMode = "hot_switch"
-    status: DesignOrderStatus = "pending"
-    assigned_designer: str | None = None
-    candidate_id: str | None = None
-    rework_rounds: int = 0
-    designer_summary: str | None = None
-    review_summary: str | None = None
-
-
-class EvolutionCheckpoint(BaseModel):
-    """Durable runtime checkpoint persisted at `<session>/runtime/workflow/checkpoint.json`."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    agent_name_counters: dict[str, int] = Field(default_factory=dict)
-    coordinator_name: str | None = None
-    supervisor_name: str | None = None
-    designer_name: str | None = None
-    designer_conversation_order_id: str | None = None
-    supervisor_review_number: int = 0
-    order_sequence: int = 0
-    design_orders: list[DesignOrder] = Field(default_factory=list)
-    active_inner_session: str | None = None
-    managed_inner_sessions: list[str] = Field(default_factory=list)
-    observing_candidate_id: str | None = None
-    next_check_after_seconds: int = 300
-    wake_after_inner_events: int = 1
-    pending_feedback: str | None = None
-    pending_wake_reasons: list[str] = Field(default_factory=list)
-    pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
-    retired_records: dict[str, list[str]] = Field(default_factory=dict)
-
-
-def evolution_checkpoint_path(session_directory: Path) -> Path:
-    """Return `<session>/runtime/workflow/checkpoint.json`."""
-    return (
-        session_directory.resolve()
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / CHECKPOINT_FILENAME
-    )
-
-
-def load_evolution_checkpoint(session_directory: Path) -> EvolutionCheckpoint:
-    """Read `EvolutionCheckpoint` from disk, returning an empty checkpoint if absent."""
-    path = evolution_checkpoint_path(session_directory)
-    if not path.is_file():
-        return EvolutionCheckpoint()
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    return EvolutionCheckpoint.model_validate(raw)
-
-
-def save_evolution_checkpoint(session_directory: Path, checkpoint: EvolutionCheckpoint) -> None:
-    """Atomically write `EvolutionCheckpoint` to `<session>/runtime/workflow/checkpoint.json`."""
-    path = evolution_checkpoint_path(session_directory)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_private_text(
-        path,
-        json.dumps(checkpoint.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
-    )
-
-
-class WorkflowEvolutionWorkflow(BaseWorkflow):
+class DefaultMetaWorkflow(BaseWorkflow):
     """Orchestrate concurrent Layer-1 supervision/review (`Supervisor`) and workflow authoring (`Designer`).
 
     End-to-end concurrent 3-role meta-workflow flow:
@@ -211,7 +130,7 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
                   --> `submit_workflow_candidate` (archives `archive/rev-<k>/` + `workspace.patch`)
     """
 
-    workflow_name = "evolve"
+    workflow_name = "meta-default"
     supports_standby = True
     WORKSPACES_DIR_NAME: ClassVar[str] = "workspaces"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
@@ -284,7 +203,7 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
 
     @classmethod
     def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
-        """Finalize an already-paused `evolve` session offline when terminated from the UI."""
+        """Finalize an already-paused `meta-default` session offline when terminated from the UI."""
         task = Task(session_directory)
         if task.current_task is None:
             return
@@ -415,7 +334,7 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
         return normalized
 
     def extra_prompt_context(self) -> dict[str, Any]:
-        """Return extra template variables exposed to every rendered `evolve` prompt."""
+        """Return extra template variables exposed to every rendered `meta-default` prompt."""
         return {"profile_path": self.profile_path}
 
     def team_graph_metadata(self) -> dict[str, object]:
@@ -679,8 +598,8 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
         self.save_checkpoint()
         self.request_report_refresh()
 
-        sup_task = asyncio.create_task(self.run_supervision_loop(workspace_id))
-        des_task = asyncio.create_task(self.run_designer_loop(workspace_id))
+        sup_task = asyncio.create_task(run_supervision_subflow(self, workspace_id))
+        des_task = asyncio.create_task(run_designer_subflow(self, workspace_id))
         stop_task = asyncio.create_task(self.wait_for_terminal_stop())
         done, pending = await asyncio.wait(
             {sup_task, des_task, stop_task},
@@ -708,7 +627,7 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
             return WorkflowState.STOPPED
 
         self.retire_active_candidates("Workflow evolution session concluded.")
-        self.clear_pending_inboxes()
+        self.workgroups.clear_pending_inboxes()
         self.save_checkpoint()
         return None
 
@@ -729,322 +648,6 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
                 cost_usd=summary.total.cost_usd,
             )
 
-    # ------------------------------------------------------------------
-    # Subflow A: Continuous Supervision, Inner Runtime Control, & Review (`Supervisor`)
-    # ------------------------------------------------------------------
-
-    async def run_supervision_loop(self, workspace_id: str) -> None:
-        """Drive reactive `Supervisor` turns, candidate reviews, settlements, & inner monitoring."""
-        wake_reasons: tuple[str, ...] = (
-            ("session_resumed",) if self.resume else ("initial_bootstrap",)
-        )
-        while not self.shutting_down and not self.task.should_stop:
-            revision = self.task.current_task
-            if revision is None:
-                break
-
-            supervisor = await self.ensure_supervisor_member(workspace_id)
-            inner_snapshot = self.inner_monitor.snapshot(self.checkpoint.active_inner_session)
-            queued_reasons = tuple(self.checkpoint.pending_wake_reasons)
-            if queued_reasons:
-                wake_reasons = tuple(dict.fromkeys((*wake_reasons, *queued_reasons)))
-                self.checkpoint.pending_wake_reasons.clear()
-            feedback = self.checkpoint.pending_feedback
-            self.checkpoint.pending_feedback = None
-            self.operator_interrupt.clear()
-
-            try:
-                decision = await supervisor.run_supervision_turn(
-                    revision,
-                    wake_reasons=wake_reasons,
-                    inner_snapshot=inner_snapshot,
-                    feedback=feedback,
-                )
-                self.checkpoint.supervisor_review_number = supervisor.review_number
-                self.checkpoint.next_check_after_seconds = decision.next_check_after_seconds
-                self.checkpoint.wake_after_inner_events = decision.wake_after_inner_events
-                if decision.active_inner_session:
-                    self.bind_active_inner_session(decision.active_inner_session)
-                self.save_checkpoint()
-                self.request_report_refresh()
-
-                latest_rev = self.task.current_task or revision
-                finished, immediate_reasons = await self.execute_supervision_decision(
-                    latest_rev,
-                    decision,
-                    supervisor=supervisor,
-                )
-            except AgentQuotaExhaustedError as quota_error:
-                self.checkpoint.pending_feedback = feedback
-                if await self.failover_exhausted_agent(
-                    quota_error, required_roles=(SupervisorAgent,)
-                ):
-                    wake_reasons = ("quota_failover_retry",)
-                    continue
-                self.stop_reason = str(quota_error)
-                self.operator_pause_reason = self.stop_reason
-                self.report_outcome = self.stop_reason
-                self.save_checkpoint()
-                return
-
-            self.save_checkpoint()
-            self.request_report_refresh()
-            if finished or self.shutting_down or self.task.should_stop:
-                return
-            if immediate_reasons:
-                wake_reasons = immediate_reasons
-                continue
-            if (
-                self.operator_interrupt.is_set()
-                or self.checkpoint.pending_wake_reasons
-                or self.has_pending_candidate_reviews()
-            ):
-                wake_reasons = tuple(self.checkpoint.pending_wake_reasons) or (
-                    "designer_candidate_awaiting_review",
-                )
-                self.checkpoint.pending_wake_reasons.clear()
-                continue
-
-            post_snap = self.inner_monitor.snapshot(self.checkpoint.active_inner_session)
-            inner_running = post_snap is not None and post_snap.state == "running"
-            if not inner_running and self.has_active_design_orders():
-                # Zero idle token spend while `Designer` authors `#0` v1 or refactors offline.
-                await self.wait_for_supervisor_interrupt()
-                wake_reasons = tuple(self.checkpoint.pending_wake_reasons) or (
-                    "designer_order_event",
-                )
-                self.checkpoint.pending_wake_reasons.clear()
-                continue
-
-            team_interval = latest_rev.task_submission.agent_team.watchdog_interval_seconds
-            timeout_s = float(decision.next_check_after_seconds)
-            if team_interval is not None:
-                timeout_s = min(timeout_s, float(team_interval))
-            _, next_reasons = await self.inner_monitor.wait_for_wakeup(
-                self.checkpoint.active_inner_session,
-                extra_session_refs=tuple(self.checkpoint.managed_inner_sessions),
-                timeout_seconds=timeout_s,
-                wake_after_events=decision.wake_after_inner_events,
-                interrupt_event=self.operator_interrupt,
-            )
-            extra = tuple(self.checkpoint.pending_wake_reasons)
-            self.checkpoint.pending_wake_reasons.clear()
-            wake_reasons = tuple(dict.fromkeys((*extra, *next_reasons))) or (
-                "scheduled_check_window",
-            )
-
-    async def execute_supervision_decision(
-        self,
-        revision: TaskRevision,
-        decision: SupervisionTurnDecision,
-        *,
-        supervisor: SupervisorAgent | None = None,
-    ) -> tuple[bool, tuple[str, ...]]:
-        """Execute `Supervisor` settlements (`mature` / `retired`) and `finish_evolution`."""
-        if decision.action == "observe":
-            return False, ()
-
-        sup_name = supervisor.agent_name if supervisor is not None else "supervisor"
-        sup_model = (
-            supervisor.agent_runtime.agent_config.model if supervisor is not None else None
-        )
-
-        if decision.action == "settle_candidate":
-            assert decision.candidate_id is not None
-            candidate = self.exploration_pool.get(decision.candidate_id)
-            archive_candidate_snapshot(
-                self,
-                candidate,
-                reason=f"settled_{decision.settlement or 'final'}",
-            )
-            settled_measurements = (
-                list(decision.measurements)
-                if decision.measurements
-                else list(candidate.measurements)
-            )
-            if decision.settlement == "retired":
-                self.exploration_pool.update(
-                    decision.candidate_id,
-                    status="retired",
-                    checker_name=sup_name,
-                    checker_model=sup_model,
-                    experiment_result="failed",
-                    experiment_summary=decision.experiment_summary
-                    or "Retired workflow candidate.",
-                    analysis_summary=decision.analysis_summary,
-                    measurements=settled_measurements,
-                    record_entry=f"\n## Retired by Supervisor\n\n{decision.analysis_summary}\n",
-                )
-                for idx, order in enumerate(self.checkpoint.design_orders):
-                    if order.candidate_id == decision.candidate_id and order.status not in (
-                        "approved",
-                        "cancelled",
-                    ):
-                        self.checkpoint.design_orders[idx] = order.model_copy(
-                            update={"status": "cancelled"}
-                        )
-                if self.checkpoint.observing_candidate_id == decision.candidate_id:
-                    self.checkpoint.observing_candidate_id = None
-                reclaim_retired_workspaces(
-                    self.exploration_pool,
-                    self.workspaces_directory,
-                    shared_cache=self.shared_cache,
-                )
-                return False, ()
-
-            adopted = list(
-                dict.fromkeys(m.condition for m in settled_measurements if m.status == "valid")
-            )
-            self.exploration_pool.update(
-                decision.candidate_id,
-                status="mature",
-                experimenter_name=candidate.experimenter_name or sup_name,
-                experimenter_model=candidate.experimenter_model or sup_model,
-                checker_name=sup_name,
-                checker_model=sup_model,
-                experiment_result="succeeded",
-                experiment_summary=(
-                    decision.experiment_summary
-                    or "Empirically verified mature workflow directory."
-                ),
-                analysis_summary=decision.analysis_summary,
-                measurements=settled_measurements,
-                adopted_conditions=adopted,
-                record_entry=(
-                    f"\n## Supervisor Empirical Settlement (MATURE)\n\n"
-                    f"{decision.analysis_summary}\n"
-                ),
-            )
-            if self.checkpoint.observing_candidate_id == decision.candidate_id:
-                self.checkpoint.observing_candidate_id = None
-            if decision.confirmed_stop_condition:
-                self.task.confirm_stop_condition(
-                    revision,
-                    decision.confirmed_stop_condition,
-                    decision.analysis_summary or "Stop condition empirically satisfied.",
-                )
-                return True, ()
-            return False, ()
-
-        # `decision.action == "finish_evolution"`
-        if decision.confirmed_stop_condition:
-            self.task.confirm_stop_condition(
-                revision,
-                decision.confirmed_stop_condition,
-                "Workflow evolution stop condition verified by Supervisor.",
-            )
-        return True, ()
-
-    # ------------------------------------------------------------------
-    # Subflow B: Asynchronous Workflow Design & Rework (`Designer`)
-    # ------------------------------------------------------------------
-
-    async def run_designer_loop(self, workspace_id: str) -> None:
-        """Process queued and rework `DesignOrder`s on `Designer` concurrently with `Supervisor`."""
-        while not self.shutting_down and not self.task.should_stop:
-            order_idx = self.next_actionable_design_order_index()
-            if order_idx is None:
-                self.designer_wake.clear()
-                if self.next_actionable_design_order_index() is not None:
-                    continue
-                await self.wait_for_designer_wake()
-                continue
-
-            revision = self.task.current_task
-            if revision is None:
-                break
-
-            try:
-                designer = await self.ensure_designer_member(workspace_id)
-                order = self.checkpoint.design_orders[order_idx]
-                was_rework = order.status == "rework_requested"
-                if designer.conversation_order_id != order.order_id:
-                    if (
-                        designer.conversation_order_id is not None
-                        or designer.agent_runtime.has_saved_conversation()
-                    ):
-                        await designer.reset_conversation()
-                    designer.conversation_order_id = order.order_id
-                    self.checkpoint.designer_conversation_order_id = order.order_id
-                    self.save_checkpoint()
-                await self.execute_design_order(
-                    revision,
-                    order,
-                    designer=designer,
-                    was_rework=was_rework,
-                )
-            except AgentQuotaExhaustedError as quota_error:
-                if await self.failover_exhausted_agent(
-                    quota_error, required_roles=(DesignerAgent,)
-                ):
-                    continue
-                self.stop_reason = str(quota_error)
-                self.operator_pause_reason = self.stop_reason
-                self.report_outcome = self.stop_reason
-                self.save_checkpoint()
-                self.notify_operator_interrupt()
-                return
-
-    def next_actionable_design_order_index(self) -> int | None:
-        """Prioritize `rework_requested` (preserving `Designer`'s warm context) before new `pending` orders."""
-        for idx, item in enumerate(self.checkpoint.design_orders):
-            if item.status == "rework_requested":
-                return idx
-        for idx, item in enumerate(self.checkpoint.design_orders):
-            if item.status == "pending":
-                return idx
-        return None
-
-    async def execute_design_order(
-        self,
-        revision: TaskRevision,
-        order: DesignOrder,
-        *,
-        designer: DesignerAgent,
-        was_rework: bool,
-    ) -> DesignOrder:
-        """Run one `Designer` turn (initial design or `Supervisor`-requested rework) and wake `Supervisor`."""
-        feedback = order.review_summary if was_rework else None
-        current = self.update_design_order(
-            order.order_id,
-            status="in_progress",
-            assigned_designer=designer.agent_name,
-        )
-        try:
-            latest_rev = self.task.current_task or revision
-            submission = await designer.run_design_turn(
-                latest_rev,
-                order=current,
-                review_feedback=feedback,
-            )
-            candidate = self.exploration_pool.get(submission.candidate_id)
-            rev_num = submission.archive.get("revision", 1)
-            current = self.update_design_order(
-                current.order_id,
-                status="awaiting_review",
-                candidate_id=submission.candidate_id,
-                recommended_switch_tier=submission.recommended_switch_tier,
-                rework_rounds=current.rework_rounds + (1 if was_rework else 0),
-                designer_summary=submission.summary,
-            )
-            self.notify_supervisor_from_designer(
-                reason="designer_candidate_submitted",
-                notice=(
-                    f"Designer submitted candidate #{submission.candidate_id} "
-                    f"(`{candidate.name}`, rev-{rev_num}, recommended_switch_tier="
-                    f"`{submission.recommended_switch_tier}`) for order {current.order_id} "
-                    f"({current.title}). Review `{submission.archive.get('workspace_patch')}` and "
-                    f"full modified modules, then call `review_workflow_candidate`."
-                ),
-            )
-            return current
-        finally:
-            designer.active_order_id = None
-            designer.active_candidate_id = None
-            self.publish_agent_states()
-            self.save_checkpoint()
-            self.request_report_refresh()
-
     def update_design_order(self, order_id: str, **updates: Any) -> DesignOrder:
         """Apply field `updates` to `order_id` in `checkpoint.design_orders` and persist."""
         for idx, item in enumerate(self.checkpoint.design_orders):
@@ -1057,7 +660,7 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
         raise KeyError(f"Unknown DesignOrder {order_id!r}")
 
     def notify_designer_wake(self) -> None:
-        """Wake `run_designer_loop` immediately when a `DesignOrder` is queued or sent for rework."""
+        """Wake `run_designer_subflow` immediately when a `DesignOrder` is queued or sent for rework."""
         self.designer_wake.set()
 
     def notify_supervisor_from_designer(self, *, reason: str, notice: str) -> None:
@@ -1207,58 +810,47 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
         """Block until `active_event` or `stop_requested` fires."""
         if self.active_event.is_set() or self.stop_requested.is_set():
             return
-        active_wait = asyncio.create_task(self.active_event.wait())
-        stop_wait = asyncio.create_task(self.stop_requested.wait())
-        try:
-            await asyncio.wait(
-                (active_wait, stop_wait),
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-        finally:
-            for item in (active_wait, stop_wait):
-                if not item.done():
-                    item.cancel()
-            await asyncio.gather(active_wait, stop_wait, return_exceptions=True)
+        await self.wait_for_first_signal(
+            self.active_event.wait(),
+            self.stop_requested.wait(),
+        )
 
     async def wait_for_supervisor_interrupt(self) -> None:
         """Wait at zero LLM cost until `operator_interrupt` or `stop_requested` fires."""
         if self.operator_interrupt.is_set() or self.stop_requested.is_set():
             return
-        intr_wait = asyncio.create_task(self.operator_interrupt.wait())
-        stop_wait = asyncio.create_task(self.stop_requested.wait())
-        _, pending = await asyncio.wait(
-            {intr_wait, stop_wait},
-            return_when=asyncio.FIRST_COMPLETED,
+        await self.wait_for_first_signal(
+            self.operator_interrupt.wait(),
+            self.stop_requested.wait(),
         )
-        for item in pending:
-            item.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
 
     async def wait_for_designer_wake(self) -> None:
         """Wait at zero LLM cost until `designer_wake` or `stop_requested` fires."""
         if self.designer_wake.is_set() or self.stop_requested.is_set():
             return
-        des_wait = asyncio.create_task(self.designer_wake.wait())
-        stop_wait = asyncio.create_task(self.stop_requested.wait())
-        _, pending = await asyncio.wait(
-            {des_wait, stop_wait},
-            return_when=asyncio.FIRST_COMPLETED,
+        await self.wait_for_first_signal(
+            self.designer_wake.wait(),
+            self.stop_requested.wait(),
         )
-        for item in pending:
-            item.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
 
     async def wait_for_terminal_stop(self) -> None:
         """Block until either `Task.wait_for_stop()` latches or an operator stop is requested."""
-        task_stop = asyncio.create_task(self.task.wait_for_stop())
-        op_stop = asyncio.create_task(self.stop_requested.wait())
-        _, pending = await asyncio.wait(
-            {task_stop, op_stop},
-            return_when=asyncio.FIRST_COMPLETED,
+        await self.wait_for_first_signal(
+            self.task.wait_for_stop(),
+            self.stop_requested.wait(),
         )
-        for item in pending:
-            item.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+
+    @staticmethod
+    async def wait_for_first_signal(*signals: Coroutine[Any, Any, object]) -> None:
+        """Wait for the first coroutine in `signals` to finish and cancel/drain all siblings."""
+        waiters = tuple(asyncio.create_task(sig) for sig in signals)
+        try:
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in waiters:
+                if not waiter.done():
+                    waiter.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
 
     def notify_operator_interrupt(self) -> None:
         """Wake `Supervisor` immediately after operator steering or task revision updates."""
@@ -1355,11 +947,11 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
 
     def activate_workflow_directory(self, candidate_dir: Path) -> None:
-        """Mount a compatible `WorkflowEvolutionWorkflow` prompt/KB overlay directory live."""
+        """Mount a compatible `DefaultMetaWorkflow` prompt/KB overlay directory live."""
         loaded_cls = load_workflow_class_from_directory(candidate_dir)
-        if not issubclass(loaded_cls, WorkflowEvolutionWorkflow):
+        if not issubclass(loaded_cls, DefaultMetaWorkflow):
             raise TypeError(
-                f"Candidate {candidate_dir} ({loaded_cls.__name__}) must subclass WorkflowEvolutionWorkflow."
+                f"Candidate {candidate_dir} ({loaded_cls.__name__}) must subclass DefaultMetaWorkflow."
             )
         extra_prompts = tuple(Path(p).resolve() for p in getattr(loaded_cls, "prompts_dirs", ()))
         merged_prompts = tuple(
@@ -1441,7 +1033,7 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
                         and self.prior_state != WorkflowState.COMPLETED
                     )
                     if can_auto_run:
-                        problem = await check_team_backends_ready(self)  # type: ignore[arg-type]
+                        problem = await check_team_backends_ready(self)
                         if problem is None:
                             await self.activate_from_coordinator()
                             return
@@ -1629,19 +1221,7 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
                 else self.workgroups.ensure(wg_name)
             )
             group.retired_records[member_name] = tuple(Path(p) for p in paths)
-        for member_key, notices in self.checkpoint.pending_agent_inboxes.items():
-            wg_name, sep, agent_name = member_key.partition("/")
-            if not sep or not wg_name or not agent_name or not notices:
-                continue
-            group = (
-                self.workgroups.global_workgroup
-                if wg_name == self.config.GLOBAL_WORKGROUP_NAME
-                else self.workgroups.ensure(wg_name)
-            )
-            group.stash_saved_inbox(
-                agent_name,
-                [{"sender": entry.sender, "message": entry.message} for entry in notices],
-            )
+        self.workgroups.restore_pending_inboxes(self.checkpoint.pending_agent_inboxes)
 
     def save_checkpoint(self) -> None:
         """Persist `EvolutionCheckpoint` and active task runtime to disk."""
@@ -1658,42 +1238,14 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
                     retired_records[name] = list(
                         dict.fromkeys((*prev, *(str(p) for p in paths)))
                     )
-        inboxes: dict[str, list[InboxNoticeCheckpoint]] = {}
-        for group in self.workgroups.values():
-            for agent_name, entries in group.saved_inboxes.items():
-                items = [
-                    InboxNoticeCheckpoint(sender=str(e["sender"]), message=str(e["message"]))
-                    for e in entries
-                    if e.get("message")
-                ]
-                if items:
-                    inboxes[f"{group.workgroup_name}/{agent_name}"] = items
-            for agent_name, agent in group.agents.items():
-                if not agent.inbox:
-                    continue
-                items = [
-                    InboxNoticeCheckpoint(sender=str(e["sender"]), message=str(e["message"]))
-                    for e in agent.inbox
-                    if e.get("message")
-                ]
-                if items:
-                    inboxes.setdefault(f"{group.workgroup_name}/{agent_name}", []).extend(items)
-
         self.checkpoint = self.checkpoint.model_copy(
             update={
                 "agent_name_counters": dict(self.agent_scheduler.agent_name_counters),
                 "coordinator_name": self.workgroups.global_workgroup.saved_agent_names.get(
                     CoordinatorAgent.role_name, self.checkpoint.coordinator_name
                 ),
-                "pending_agent_inboxes": inboxes,
+                "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
                 "retired_records": retired_records,
             }
         )
         save_evolution_checkpoint(self.session_directory, self.checkpoint)
-
-    def clear_pending_inboxes(self) -> None:
-        """Clear unread saved and live inbox notices when the session finishes completely."""
-        for group in self.workgroups.values():
-            group.saved_inboxes.clear()
-            for agent in group.agents.values():
-                agent.inbox.clear()

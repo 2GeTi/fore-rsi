@@ -10,7 +10,7 @@ external LLM APIs or imposing heuristic scoring/prohibition formulas:
 2. Verifies isolated synthetic-package import, `BaseWorkflow` / `DefaultWorkflow` role SDK
    contracts, and `knowledge_base/` schema (`validate_knowledge_tree`);
 3. Compiles and smoke-renders all resident and step `.j2` templates under `StrictUndefined`
-   (`DefaultWorkflow` 24 system + step variants, `WorkflowEvolutionWorkflow`, and custom workflows);
+   (`DefaultWorkflow` 24 system + step variants, `DefaultMetaWorkflow`, and custom workflows);
 4. Exercises scheduling/validation hooks and live `WorkflowOverlay` mounting;
 5. Reports objective per-role prompt character/token sizes and deltas against `#0`, plus optional
    historical session counterfactual replay (`replay_session_path`) showing how candidate quotas
@@ -705,10 +705,13 @@ def build_jinja_environment(search_dirs: Sequence[Path]) -> Environment:
     paths = [Path(d).resolve() for d in search_dirs if Path(d).is_dir()]
     prefixed = {p.parent.name: FileSystemLoader(p) for p in paths if p.parent.name}
     builtin_root = Path(__file__).resolve().parents[1]
-    for builtin_name in ("default", "inference", "evolve"):
-        bp = builtin_root / builtin_name / "prompts"
-        if bp.is_dir():
-            prefixed[builtin_name] = FileSystemLoader(bp)
+    if builtin_root.is_dir():
+        for pkg_dir in sorted(builtin_root.iterdir()):
+            bp = pkg_dir / "prompts"
+            if pkg_dir.is_dir() and bp.is_dir():
+                loader = FileSystemLoader(bp)
+                prefixed[pkg_dir.name] = loader
+                prefixed[pkg_dir.name.replace("_", "-")] = loader
     return Environment(
         loader=ChoiceLoader([FileSystemLoader(paths), PrefixLoader(prefixed)]),
         undefined=StrictUndefined,

@@ -275,25 +275,11 @@ class WorkflowRunner:
     @staticmethod
     def validate_saved_session_directory(session_directory: Path) -> None:
         """Validate `runtime/workflow.json`, harness name, stores, and resumable workflow checkpoint."""
+        from forersi.rsi_workflows import load_workflow_class
         from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
         record = WorkflowRunner.validate_reference_session_directory(session_directory)
         spec = str(record.get("workflow_spec") or record.get("workflow_name") or "")
-        if spec in ("default", "inference"):
-            from forersi.rsi_workflows.default.checkpoint import load_checkpoint
-
-            try:
-                load_checkpoint(session_directory)
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                raise ValueError(
-                    f"Session {session_directory.name!r} uses an incompatible or corrupted saved format "
-                    f"and cannot be opened ({error}); delete it with "
-                    f"'forersi delete --session {session_directory.name}' or choose a new session name."
-                ) from error
-            return
-
-        from forersi.rsi_workflows import load_workflow_class
-
         try:
             workflow_cls = load_workflow_class(spec) if spec else BaseWorkflow
         except (ImportError, AttributeError, ValueError):

@@ -148,12 +148,12 @@ ForeRSI 会把每个被引用会话的 `report.md`、`explorations/`、`workspac
 
 ### 演进并直接复用工作流目录
 
-通过内置的 `--workflow evolve` 工作流迭代层元工作流（采用 `Coordinator`、`Designer`、`Supervisor` 专属三角色体系，不设任务层的 `Explorer`、`Experimenter` 与独立 `Checker` 池），既可以在尚无起始工作流时从零设计首版 `v1` 工作流，也可以伴随在跑或 `--reference` 第一层会话持续演进已有 `#0` 工作流：`Designer` 在隔离候选目录（`workspaces/<id>-<name>/`）中完成构建重构、`<5s` 确定性预检与历史回放，并在每次修改时自动将旧版代码归档至 `explorations/<id>-<name>/archive/rev-<k>/`；`Supervisor` 兼任候选审校（`review_workflow_candidate`）并全权管控内层会话生命周期（`start`、`steer`、`hot_switch`、`resume`、`relaunch_with_reference`、`stop`）：
+通过内置的 `--workflow meta-default` 工作流迭代层通用元工作流（采用 `Coordinator`、`Designer`、`Supervisor` 专属三角色体系，不设任务层的 `Explorer`、`Experimenter` 与独立 `Checker` 池），既可以在尚无起始工作流时从零设计首版 `v1` 工作流，也可以伴随在跑或 `--reference` 第一层会话持续演进已有 `#0` 工作流：`Designer` 在隔离候选目录（`workspaces/<id>-<name>/`）中完成构建重构、`<5s` 确定性预检与历史回放，并在每次修改时自动将旧版代码归档至 `explorations/<id>-<name>/archive/rev-<k>/`；`Supervisor` 兼任候选审校（`review_workflow_candidate`）并全权管控内层会话生命周期（`start`、`steer`、`hot_switch`、`resume`、`relaunch_with_reference`、`stop`）：
 
 ```bash
 # 启动第二层工作流监督与迭代会话
 forersi --session evolve-inference \
-  --workflow evolve \
+  --workflow meta-default \
   --reference sglang-round1 \
   --task tasks/workflow-evolution/evolve-inference_zh.md
 

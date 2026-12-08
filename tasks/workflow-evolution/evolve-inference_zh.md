@@ -10,7 +10,7 @@
 
 ```bash
 forersi --session evolve-inference \
-  --workflow evolve \
+  --workflow meta-default \
   --reference sglang-round1 \
   --task tasks/workflow-evolution/evolve-inference_zh.md
 ```

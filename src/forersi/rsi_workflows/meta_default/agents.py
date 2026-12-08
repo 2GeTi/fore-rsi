@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Role agents (`Coordinator`, `Designer`, `Supervisor`) for the Layer-2 `evolve` meta-workflow.
+"""Role agents (`Coordinator`, `Designer`, `Supervisor`) for the Layer-2 `meta-default` meta-workflow.
 
 Layer 2 uses a focused 3-role team without Task-Layer `Explorer`, `Experimenter`, or separate
 `Checker` roles:
@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING
 
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
-from forersi.rsi_workflows.default.workspaces import read_bounded_markdown
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import (
     BaseAgent,
@@ -42,6 +41,7 @@ from forersi.workflow_runtimes.trajectory_digest import (
 )
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflow_runtimes.workspace_provisioning import read_bounded_markdown
 
 from .inner_session import InnerSessionSnapshot, resolve_inner_session_target
 from .preflight import preflight_workflow_directory
@@ -63,7 +63,8 @@ from .tools import (
 )
 
 if TYPE_CHECKING:
-    from .workflow import DesignOrder, WorkflowEvolutionWorkflow
+    from .checkpoint import DesignOrder
+    from .workflow import DefaultMetaWorkflow
 
 __all__ = [
     "CoordinatorAgent",
@@ -94,7 +95,7 @@ class CoordinatorAgent(BaseAgent):
         workgroup: Workgroup,
         agent_config: AgentConfig,
         *,
-        workflow: WorkflowEvolutionWorkflow,
+        workflow: DefaultMetaWorkflow,
     ) -> None:
         """Bind Layer-2 Coordinator MCP tools and render its system prompt."""
         self.workflow = workflow
@@ -182,7 +183,7 @@ class SupervisorAgent(BaseAgent):
         workgroup: Workgroup,
         agent_config: AgentConfig,
         *,
-        workflow: WorkflowEvolutionWorkflow,
+        workflow: DefaultMetaWorkflow,
     ) -> None:
         """Bind inner-session lifecycle, pre-cut-in review, order-dispatch, and settlement MCP tools."""
         self.workflow = workflow
@@ -358,7 +359,7 @@ class DesignerAgent(BaseAgent):
         workgroup: Workgroup,
         agent_config: AgentConfig,
         *,
-        workflow: WorkflowEvolutionWorkflow,
+        workflow: DefaultMetaWorkflow,
     ) -> None:
         """Bind candidate preparation, preflight/replay, trajectory forensics, and KB tools."""
         self.workflow = workflow

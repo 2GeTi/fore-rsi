@@ -60,13 +60,19 @@ from forersi.workflow_runtimes.exploration_pool import (
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocs
-from forersi.workflow_runtimes.task import Task, TaskRevision, TaskStop
+from forersi.workflow_runtimes.task import (
+    Task,
+    TaskRevision,
+    TaskStop,
+    check_team_backends_ready,
+    find_unpriced_budget_models,
+)
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.workspace_provisioning import reclaim_retired_workspaces
 
 from . import KNOWLEDGE_BASE_DIR, PROMPTS_DIR
 from .agents.checker import CheckerAgent
 from .agents.coordinator import CoordinatorAgent
-from .agents.coordinator.tools import check_team_backends_ready
 from .agents.experimenter import ExperimenterAgent
 from .agents.explorer import ExplorerAgent
 from .agents.explorer.tools import NextAction
@@ -78,7 +84,6 @@ from .checkpoint import (
     WATCHDOGS_WORKGROUP_NAME,
     DefaultWorkflowCheckpoint,
     EvaluationMode,
-    InboxNoticeCheckpoint,
     load_checkpoint,
     save_checkpoint,
 )
@@ -86,7 +91,6 @@ from .subflows.checker_pool import CheckerPool
 from .subflows.experiment_subflow import ExperimentSubflow
 from .subflows.exploration_subflow import ExplorationSubflow
 from .subflows.watchdog_subflow import run_watchdog_subflow
-from .workspaces import reclaim_retired_workspaces
 
 WORKFLOW_SWITCH_REQUEST_NAME = ".workflow-switch"
 SUPERVISOR_STEER_REQUEST_NAME = ".supervisor-steer"
@@ -705,19 +709,7 @@ class DefaultWorkflow(BaseWorkflow):
             self.workgroups.global_workgroup.retired_records[member_name] = tuple(
                 Path(path) for path in paths
             )
-        for member_key, notices in self.checkpoint.pending_agent_inboxes.items():
-            workgroup_name, sep, agent_name = member_key.partition("/")
-            if not sep or not workgroup_name or not agent_name or not notices:
-                continue
-            group = (
-                self.workgroups.global_workgroup
-                if workgroup_name == self.config.GLOBAL_WORKGROUP_NAME
-                else self.workgroups.ensure(workgroup_name)
-            )
-            group.stash_saved_inbox(
-                agent_name,
-                [{"sender": entry.sender, "message": entry.message} for entry in notices],
-            )
+        self.workgroups.restore_pending_inboxes(self.checkpoint.pending_agent_inboxes)
         state_file = self.active_workflow_state_path()
         if state_file.is_file():
             with suppress(OSError, ValueError, TypeError, json.JSONDecodeError):
@@ -819,7 +811,7 @@ class DefaultWorkflow(BaseWorkflow):
                         dict.fromkeys((*existing_paths, *(str(path) for path in paths)))
                     )
 
-        pending_inboxes = self.snapshot_pending_agent_inboxes()
+        pending_inboxes = self.workgroups.snapshot_pending_inboxes()
         if not self.subflows_restored:
             self.checkpoint = self.checkpoint.model_copy(
                 update={
@@ -861,38 +853,6 @@ class DefaultWorkflow(BaseWorkflow):
             retired_records=retired_records,
         )
         save_checkpoint(self.session_directory, self.checkpoint)
-
-    def snapshot_pending_agent_inboxes(self) -> dict[str, list[InboxNoticeCheckpoint]]:
-        """Snapshot unread workflow/Watchdog notices across saved workgroup buffers and live agents."""
-        snapshots: dict[str, list[InboxNoticeCheckpoint]] = {}
-        for group in self.workgroups.values():
-            for agent_name, saved_entries in group.saved_inboxes.items():
-                items = [
-                    InboxNoticeCheckpoint(sender=str(e["sender"]), message=str(e["message"]))
-                    for e in saved_entries
-                    if e.get("message")
-                ]
-                if items:
-                    snapshots[f"{group.workgroup_name}/{agent_name}"] = items
-            for agent_name, agent in group.agents.items():
-                if not agent.inbox:
-                    continue
-                items = [
-                    InboxNoticeCheckpoint(sender=str(e["sender"]), message=str(e["message"]))
-                    for e in agent.inbox
-                    if e.get("message")
-                ]
-                if items:
-                    key = f"{group.workgroup_name}/{agent_name}"
-                    snapshots.setdefault(key, []).extend(items)
-        return snapshots
-
-    def clear_pending_agent_inboxes(self) -> None:
-        """Clear saved and live unread agent inbox buffers when the workflow finalizes completely."""
-        for group in self.workgroups.values():
-            group.saved_inboxes.clear()
-            for agent in group.agents.values():
-                agent.inbox.clear()
 
     async def close_workflow(self) -> None:
         """Close `Task` submission intake and drain any background overlay resync on shutdown."""
@@ -1187,11 +1147,6 @@ class DefaultWorkflow(BaseWorkflow):
             if novel:
                 added_roles[r_name] = novel
         if added_roles:
-            from .agents.coordinator.tools import (
-                check_team_backends_ready,
-                find_unpriced_budget_models,
-            )
-
             if updated_submission.constraints.cost_budget is not None and (
                 unpriced := find_unpriced_budget_models(
                     self, added_roles, self.collect_usage()
@@ -2144,7 +2099,7 @@ class DefaultWorkflow(BaseWorkflow):
             return
         if completed:
             self.exploration.clear_group_states()
-            self.clear_pending_agent_inboxes()
+            self.workgroups.clear_pending_inboxes()
             self.experiments.entries.clear()
             self.experiments.restored_pins.clear()
             self.experiments.restored_hints.clear()
@@ -2185,7 +2140,7 @@ class DefaultWorkflow(BaseWorkflow):
                     item.exploration_id, status=status, branch_stop_reason=reason,
                 )
         self.exploration.clear_group_states()
-        self.clear_pending_agent_inboxes()
+        self.workgroups.clear_pending_inboxes()
         reclaim_retired_workspaces(
             self.exploration_pool,
             self.workspaces_directory,

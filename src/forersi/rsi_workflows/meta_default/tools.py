@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""MCP tool handlers for the Layer-2 `evolve` meta-workflow (`Coordinator`, `Designer`, `Supervisor`).
+"""MCP tool handlers for the Layer-2 `meta-default` meta-workflow (`Coordinator`, `Designer`, `Supervisor`).
 
 Layer 2 uses a dedicated 3-role meta-workflow system without Task-Layer `Explorer` or
 `Experimenter` roles:
@@ -16,6 +16,7 @@ Layer 2 uses a dedicated 3-role meta-workflow system without Task-Layer `Explore
   without ever directly editing candidate workflow code.
 """
 
+import inspect
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,10 +27,7 @@ from pydantic import ValidationError
 
 from forersi.config import user_pricing_path
 from forersi.reporting import BASELINE_ID
-from forersi.rsi_workflows.default.agents.coordinator.tools import (
-    check_team_backends_ready,
-    find_unpriced_budget_models,
-)
+from forersi.rsi_workflows import BUILTIN_WORKFLOWS, load_workflow_class
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.experiment_report import (
     ExperimentMetricResult,
@@ -39,14 +37,24 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationSubmission,
 )
-from forersi.workflow_runtimes.task import TaskSubmission
+from forersi.workflow_runtimes.task import (
+    TaskSubmission,
+    check_team_backends_ready,
+    find_unpriced_budget_models,
+)
 from forersi.workflow_runtimes.types import RequiredText
 
 from .archival import (
+    StarterWorkflowKind,
     archive_workflow_revision,
     copy_workflow_tree,
     materialize_starter_workflow,
     sanitize_archive_slug,
+)
+from .checkpoint import (
+    DESIGNERS_WORKGROUP_NAME,
+    DesignOrder,
+    EvolutionSwitchMode,
 )
 from .inner_session import (
     DEFAULT_DRAIN_TIMEOUT_SECONDS,
@@ -58,7 +66,7 @@ from .preflight import preflight_workflow_directory
 
 if TYPE_CHECKING:
     from .agents import DesignerAgent, SupervisorAgent
-    from .workflow import WorkflowEvolutionWorkflow
+    from .workflow import DefaultMetaWorkflow
 
 __all__ = [
     "CandidateSettlement",
@@ -81,7 +89,6 @@ __all__ = [
     "submit_workflow_candidate",
 ]
 
-type EvolutionSwitchMode = Literal["hot_switch", "resume_reload", "new_session", "offline_only"]
 type SupervisionAction = Literal[
     "observe",
     "settle_candidate",
@@ -127,7 +134,7 @@ class DesignerSubmission:
 async def submit_task(
     task_submission: TaskSubmission,
     *,
-    workflow: "WorkflowEvolutionWorkflow",
+    workflow: "DefaultMetaWorkflow",
 ) -> dict[str, int]:
     """Convert the user's workflow-evolution requirements into a structured meta-task declaration.
 
@@ -150,7 +157,7 @@ async def submit_task(
             available = ", ".join(sorted(workflow.agent_scheduler.role_classes))
             raise ToolError(
                 f"Task declaration was not accepted: Unknown agent role {role_name!r}. "
-                f"Available meta-workflow roles in `evolve`: {available} "
+                f"Available meta-workflow roles in `meta-default`: {available} "
                 "(do not allocate Task-Layer `Explorer`, `Experimenter`, or `Checker` roles; "
                 "`Designer` authors workflow directories and `Supervisor` owns inner lifecycle & review)."
             )
@@ -179,7 +186,7 @@ async def submit_task(
         cost_usd=usage_summary.total.cost_usd,
     )
     if task_submission.constraints.cost_budget is not None and (
-        unpriced := find_unpriced_budget_models(workflow, effective_roles, usage_summary)  # type: ignore[arg-type]
+        unpriced := find_unpriced_budget_models(workflow, effective_roles, usage_summary)
     ):
         models_text = ", ".join(repr(name) for name in unpriced)
         raise ToolError(
@@ -188,7 +195,7 @@ async def submit_task(
             f"per-1M-token USD rates in {user_pricing_path()} or use constraints.token_budget instead."
         )
 
-    if problem := await check_team_backends_ready(workflow, effective_roles):  # type: ignore[arg-type]
+    if problem := await check_team_backends_ready(workflow, effective_roles):
         raise ToolError(f"Task declaration was not accepted: {problem}")
 
     try:
@@ -214,7 +221,7 @@ async def submit_task(
 async def steer_supervisor(
     note: RequiredText,
     *,
-    workflow: "WorkflowEvolutionWorkflow",
+    workflow: "DefaultMetaWorkflow",
 ) -> dict[str, str]:
     """Deliver an immediate operator steering instruction or inner-session focus update to Supervisor.
 
@@ -230,14 +237,14 @@ async def steer_supervisor(
     return {"steered": note}
 
 
-async def resume_workflow(*, workflow: "WorkflowEvolutionWorkflow") -> dict[str, object]:
+async def resume_workflow(*, workflow: "DefaultMetaWorkflow") -> dict[str, object]:
     """Resume execution of a paused, stopped, or standby workflow-evolution session."""
     revision = workflow.task.current_task
     if revision is None:
         raise ToolError("No accepted task exists yet; call submit_task to start evolution.")
     if workflow.task.submissions_closed:
         raise ToolError("This workflow is shutting down and cannot be resumed.")
-    if problem := await check_team_backends_ready(workflow):  # type: ignore[arg-type]
+    if problem := await check_team_backends_ready(workflow):
         raise ToolError(f"Cannot resume workflow: {problem}")
     recorded_stop = workflow.task.recorded_stop
     if recorded_stop is not None:
@@ -258,7 +265,7 @@ async def stop_workflow(
     reason: RequiredText,
     finish_task: bool = False,
     *,
-    workflow: "WorkflowEvolutionWorkflow",
+    workflow: "DefaultMetaWorkflow",
 ) -> dict[str, object]:
     """Pause (`finish_task=False`) or conclude (`finish_task=True`) the workflow-evolution session."""
     if workflow.shutting_down:
@@ -286,7 +293,7 @@ async def register_baseline_workflow(
     """Snapshot an existing starting workflow as `#0` (`mature`), archive `rev-1`, and write `shared/workflow_profile.md`.
 
     Use this tool when an initial workflow already exists (`workflow_dir` as an existing directory
-    path, `'inference'`, `'default'`, or `'evolve'`). When NO initial workflow exists yet (cold
+    path, `'inference'`, `'default'`, or `'meta-default'`). When NO initial workflow exists yet (cold
     start from scratch), skip `register_baseline_workflow` and instead call
     `dispatch_design_order(parent_exploration_ids=[], ...)` so `Designer` authors `#0` (`v1`) directly.
     Keep `name <= 28` display cells.
@@ -318,12 +325,11 @@ async def register_baseline_workflow(
             "When no starting workflow exists (`cold_start`), do not register a dummy `#0`; call "
             "`dispatch_design_order(parent_exploration_ids=[], ...)` so `Designer` designs `#0` (`v1`)."
         )
-    builtin_root = Path(__file__).resolve().parents[1]
     source_dir: Path | None = None
     if source_spec == "default" and not Path(source_spec).exists():
         source_dir = None
-    elif source_spec in ("inference", "evolve") and not Path(source_spec).exists():
-        source_dir = (builtin_root / source_spec).resolve()
+    elif source_spec in BUILTIN_WORKFLOWS and not Path(source_spec).exists():
+        source_dir = Path(inspect.getfile(load_workflow_class(source_spec))).resolve().parent
     else:
         candidate_src = Path(source_spec).expanduser()
         if not candidate_src.is_absolute():
@@ -334,7 +340,7 @@ async def register_baseline_workflow(
         if not candidate_src.is_dir():
             raise ToolError(
                 f"Baseline workflow directory does not exist: {candidate_src} "
-                "(pass an existing directory path, 'inference', 'default', or 'evolve', or use "
+                "(pass an existing directory path, 'inference', 'default', or 'meta-default', or use "
                 "`dispatch_design_order(parent_exploration_ids=[], ...)` for cold-start creation)."
             )
         source_dir = candidate_src
@@ -428,8 +434,6 @@ async def dispatch_design_order(
        offsets, or source files) so `Designer` builds `#1..#N` asynchronously while `Supervisor`
        continues live inner monitoring uninterrupted.
     """
-    from .workflow import DesignOrder
-
     workflow = supervisor.workflow
     clean_symmetric = [s.strip() for s in (symmetric_paths or ()) if s.strip()]
     if not clean_symmetric:
@@ -539,8 +543,6 @@ async def review_workflow_candidate(
       actionable rework instructions (`status='rework_requested'`), while `archive/rev-<k>/`
       preserves the prior code revision intact.
     """
-    from .workflow import DesignOrder
-
     workflow = supervisor.workflow
     clean_cid = candidate_id.strip()
     item = require_candidate_item(workflow, clean_cid)
@@ -818,8 +820,6 @@ async def submit_supervision_turn(
     - `'finish_evolution'`: conclude the evolution session once at least one `Designer`-authored or
       refined workflow directory has been empirically verified as `'mature'`.
     """
-    from .workflow import DESIGNERS_WORKGROUP_NAME
-
     supervisor.require_tool_submission(submit_supervision_turn.__name__)
     workflow = supervisor.workflow
     if workflow.exploration_pool.is_empty() and not workflow.has_active_design_orders():
@@ -973,6 +973,7 @@ async def prepare_workflow_candidate(
     description: RequiredText,
     record_markdown: RequiredText,
     workflow_slug: str | None = None,
+    starter_kind: StarterWorkflowKind = "default_subclass",
     target_metrics: list[MetricTarget] | None = None,
     *,
     designer: "DesignerAgent",
@@ -981,8 +982,9 @@ async def prepare_workflow_candidate(
 
     Supports two modes:
     1. Cold-start `v1` (`parent_exploration_ids=[]` when `ExplorationPool` is empty): allocates `#0`
-       (`workspaces/0-<name>/`) seeded with a clean `DefaultWorkflow` subclass starter so `Designer`
-       builds the initial runnable workflow from scratch.
+       (`workspaces/0-<name>/`) seeded with either `starter_kind='default_subclass'` (incremental
+       `DefaultWorkflow` pool customization) or `starter_kind='custom_base'` (clean `BaseWorkflow` +
+       `BaseAgent` topology for non-pool patterns such as self-play or adversarial co-evolution).
     2. Iterative refinement (`parent_exploration_ids=['0', ...]`): copies the primary parent
        (`parent_exploration_ids[0]`) cleanly into `workspaces/<id>-<name>/` without ever mutating
        `#0` or prior `mature` snapshots. Keep `name <= 28` display cells.
@@ -1059,7 +1061,11 @@ async def prepare_workflow_candidate(
         copy_workflow_tree(Path(primary_parent.code_workspace_path).resolve(), candidate_dir)
     else:
         slug = sanitize_archive_slug(workflow_slug or name)
-        materialize_starter_workflow(candidate_dir, workflow_slug=slug)
+        materialize_starter_workflow(
+            candidate_dir,
+            workflow_slug=slug,
+            starter_kind=starter_kind,
+        )
 
     record_path = (
         workflow.exploration_pool.item_directory(cid, item.name) / item.exploration_record_path
@@ -1189,7 +1195,7 @@ async def submit_workflow_candidate(
 
 
 def find_pool_item(
-    workflow: "WorkflowEvolutionWorkflow",
+    workflow: "DefaultMetaWorkflow",
     candidate_id: str,
 ) -> ExplorationItem | None:
     """Return `candidate_id` from `ExplorationPool`, or `None` when absent."""
@@ -1200,7 +1206,7 @@ def find_pool_item(
 
 
 def require_candidate_item(
-    workflow: "WorkflowEvolutionWorkflow",
+    workflow: "DefaultMetaWorkflow",
     candidate_id: str,
 ) -> ExplorationItem:
     """Fetch `candidate_id` from `ExplorationPool` or raise an actionable `ToolError`."""
@@ -1211,7 +1217,7 @@ def require_candidate_item(
 
 
 def resolve_parent_workspace_path(
-    workflow: "WorkflowEvolutionWorkflow",
+    workflow: "DefaultMetaWorkflow",
     item: ExplorationItem,
 ) -> Path | None:
     """Resolve `item`'s primary parent workflow directory on disk (or `#0` / `None` for cold-start `#0`)."""
@@ -1240,7 +1246,7 @@ def resolve_parent_workspace_path(
 
 
 def archive_candidate_snapshot(
-    workflow: "WorkflowEvolutionWorkflow",
+    workflow: "DefaultMetaWorkflow",
     item: ExplorationItem,
     *,
     reason: str,
@@ -1262,7 +1268,7 @@ def archive_candidate_snapshot(
 
 
 def enforce_approved_candidate_gate(
-    workflow: "WorkflowEvolutionWorkflow",
+    workflow: "DefaultMetaWorkflow",
     workflow_spec: str,
 ) -> ExplorationItem | None:
     """Block `manage_inner_session` from deploying unapproved `<session>/workspaces/<id>` candidates."""

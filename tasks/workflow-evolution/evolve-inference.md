@@ -10,7 +10,7 @@ Standalone outer-loop evolution from saved Layer-1 reference trajectories (`--re
 
 ```bash
 forersi --session evolve-inference \
-  --workflow evolve \
+  --workflow meta-default \
   --reference sglang-round1 \
   --task tasks/workflow-evolution/evolve-inference.md
 ```

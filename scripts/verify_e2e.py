@@ -1408,22 +1408,22 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
             f"{parsed_repeat.workflow.references}, {parsed_comma.workflow.references}"
         )
 
-    parsed_detach_run = parse_args(["run", "--detach", "--session", "child-run", "--workflow", "evolve"])
+    parsed_detach_run = parse_args(["run", "--detach", "--session", "child-run", "--workflow", "meta-default"])
     parsed_detach_res = parse_args(["resume", "--detach", "--session", "child-run"])
     if (
         not parsed_detach_run.detach
-        or parsed_detach_run.workflow.workflow_name != "evolve"
+        or parsed_detach_run.workflow.workflow_name != "meta-default"
         or not parsed_detach_res.detach
         or parsed_detach_res.session_action != "resume"
     ):
-        raise AssertionError(f"Unexpected `--detach` / `evolve` parse result: {parsed_detach_run}, {parsed_detach_res}")
+        raise AssertionError(f"Unexpected `--detach` / `meta-default` parse result: {parsed_detach_run}, {parsed_detach_res}")
 
     if load_workflow_class("default") is not forersi.DefaultWorkflow:
         raise AssertionError("Failed to resolve built-in `DefaultWorkflow`.")
     if load_workflow_class("inference") is not forersi.InferenceWorkflow:
         raise AssertionError("Failed to resolve built-in `InferenceWorkflow`.")
-    if load_workflow_class("evolve") is not forersi.WorkflowEvolutionWorkflow:
-        raise AssertionError("Failed to resolve built-in `WorkflowEvolutionWorkflow`.")
+    if load_workflow_class("meta-default") is not forersi.DefaultMetaWorkflow:
+        raise AssertionError("Failed to resolve built-in `DefaultMetaWorkflow`.")
     verify_builtin_workflows_and_prompts()
     for harness_name in AGENT_ENTRY_POINTS:
         get_agent_runtime_class(harness_name)
@@ -4478,9 +4478,9 @@ def verify_builtin_workflows_and_prompts() -> None:
     )
 
     discovered = available_workflow_names()
-    if "default" not in discovered or "inference" not in discovered or "evolve" not in discovered:
+    if "default" not in discovered or "inference" not in discovered or "meta-default" not in discovered:
         raise AssertionError(
-            f"Expected built-in `default`, `inference`, and `evolve` workflows, got: {discovered}"
+            f"Expected built-in `default`, `inference`, and `meta-default` workflows, got: {discovered}"
         )
     if not issubclass(forersi.InferenceWorkflow, forersi.DefaultWorkflow):
         raise TypeError("`InferenceWorkflow` must subclass `DefaultWorkflow`.")
@@ -4945,8 +4945,8 @@ def verify_builtin_workflows_and_prompts() -> None:
                         f"{wf.workflow_name} `{write_key}` did not instruct agent to call `record_knowledge_entry`."
                     )
 
-        evolve_wf = forersi.WorkflowEvolutionWorkflow(
-            WorkflowConfig(workflow_name="evolve"),
+        evolve_wf = forersi.DefaultMetaWorkflow(
+            WorkflowConfig(workflow_name="meta-default"),
             scratch / "evolve-session",
             cache_directory=scratch / "cache",
         )
@@ -5026,13 +5026,13 @@ def verify_builtin_workflows_and_prompts() -> None:
             ),
         }
         if any(not txt.strip() for txt in evolve_renders.values()):
-            raise AssertionError("Empty rendered role prompt in `evolve` workflow.")
+            raise AssertionError("Empty rendered role prompt in `meta-default` workflow.")
         if (
             "dispatch_design_order" not in evolve_renders["supervisor/system"]
             or "review_workflow_candidate" not in evolve_renders["supervisor/system"]
             or "preflight_workflow_directory" not in evolve_renders["designer/system"]
         ):
-            raise AssertionError("`evolve` prompts missing core Supervisor/Designer references.")
+            raise AssertionError("`meta-default` prompts missing core Supervisor/Designer references.")
 
 
 async def verify_directory_workflow_and_live_switching() -> None:
@@ -5058,6 +5058,10 @@ async def verify_directory_workflow_and_live_switching() -> None:
     from forersi.rsi_workflows.default.agents.checker.agent import CheckerAgent
     from forersi.rsi_workflows.default.agents.explorer.agent import ExplorerAgent
     from forersi.rsi_workflows.default.agents.watchdog.agent import WatchdogAgent
+    from forersi.rsi_workflows.meta_default.subflows import (
+        execute_design_order,
+        execute_supervision_decision,
+    )
     from forersi.workflow_runtimes import (
         AgentAllocation,
         ExplorationItem,
@@ -5075,13 +5079,13 @@ async def verify_directory_workflow_and_live_switching() -> None:
     )
 
     registered_eps = {ep.name: ep for ep in entry_points(group=WORKFLOW_ENTRY_POINT_GROUP)}
-    if tuple(available_workflow_names()) != ("default", "evolve", "inference") or set(registered_eps) != {
+    if tuple(available_workflow_names()) != ("default", "inference", "meta-default") or set(registered_eps) != {
         "default",
-        "evolve",
         "inference",
+        "meta-default",
     }:
         raise AssertionError(
-            f"Expected built-in `default`, `evolve`, and `inference` workflows, got names={available_workflow_names()}, eps={sorted(registered_eps)}"
+            f"Expected built-in `default`, `inference`, and `meta-default` workflows, got names={available_workflow_names()}, eps={sorted(registered_eps)}"
         )
     for ep_name, ep in registered_eps.items():
         loaded_ep = ep.load()
@@ -5453,15 +5457,17 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         # 5) Verify `<5s` deterministic `preflight_workflow_directory`, headless `--detach` lifecycle
         # (including nested `HERDR_ENV=1` isolation and `resume --detach --workflow <dir>`), and the
-        # full Layer-2 `WorkflowEvolutionWorkflow` (`--workflow evolve`) loop + `AgentTeamGraph` UI.
+        # full Layer-2 `DefaultMetaWorkflow` (`--workflow meta-default`) loop + `AgentTeamGraph` UI.
         from forersi.reporting.task_report import write_task_report
-        from forersi.rsi_workflows.evolve.agents import (
+        from forersi.rsi_workflows.meta_default.agents import (
             DesignerAgent,
             SupervisorAgent,
         )
-        from forersi.rsi_workflows.evolve.inner_session import InnerSessionMonitor
-        from forersi.rsi_workflows.evolve.preflight import preflight_workflow_directory
-        from forersi.rsi_workflows.evolve.tools import (
+        from forersi.rsi_workflows.meta_default.inner_session import InnerSessionMonitor
+        from forersi.rsi_workflows.meta_default.preflight import (
+            preflight_workflow_directory,
+        )
+        from forersi.rsi_workflows.meta_default.tools import (
             DesignerSubmission,
             dispatch_design_order,
             manage_inner_session,
@@ -5535,9 +5541,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
         ):
             raise AssertionError(f"Expected preflight to reject dead/unknown child `{{% block %}}`: {pf_unknown_blk}")
 
-        # Verify self-evolution preflight on `evolve` itself + `ruff` undefined-symbol check &
+        # Verify self-evolution preflight on `meta-default` itself + `ruff` undefined-symbol check &
         # counterfactual historical `mature` rejection replay!
-        import forersi.rsi_workflows.evolve as builtin_evolve_pkg
+        import forersi.rsi_workflows.meta_default as builtin_evolve_pkg
 
         pf_evolve_self = await preflight_workflow_directory(
             str(Path(builtin_evolve_pkg.__file__).resolve().parent)
@@ -5549,7 +5555,29 @@ async def verify_directory_workflow_and_live_switching() -> None:
             or pf_evolve_self["issues"]
         ):
             raise AssertionError(
-                f"Expected built-in 3-role `evolve` package preflight to pass: {pf_evolve_self}"
+                f"Expected built-in 3-role `meta-default` package preflight to pass: {pf_evolve_self}"
+            )
+
+        from forersi.rsi_workflows.meta_default.archival import (
+            materialize_starter_workflow,
+        )
+
+        custom_base_dir = scratch / "custom-base-starter-wf"
+        materialize_starter_workflow(
+            custom_base_dir,
+            workflow_slug="self-play-arena",
+            starter_kind="custom_base",
+        )
+        pf_custom_base = await preflight_workflow_directory(str(custom_base_dir))
+        if (
+            not pf_custom_base["ok"]
+            or pf_custom_base["is_default_subclass"]
+            or pf_custom_base["roles"] != ["Coordinator"]
+            or pf_custom_base["compatible_switch_tiers"] != ["resume_reload", "new_session"]
+            or pf_custom_base["issues"]
+        ):
+            raise AssertionError(
+                f"Expected `starter_kind='custom_base'` starter to pass preflight cleanly: {pf_custom_base}"
             )
 
         rot_dir = scratch / "rot-anti-pattern-wf"
@@ -5584,7 +5612,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         import ast as std_ast
 
-        from forersi.rsi_workflows.evolve.preflight import find_undefined_symbols_stdlib
+        from forersi.rsi_workflows.meta_default.preflight import (
+            find_undefined_symbols_stdlib,
+        )
 
         rot_src = (
             '__all__ = ["latent_crash_branch", "NonexistentExport"]\n'
@@ -5716,7 +5746,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 ["delete", "--session", detach_sess, "--output-dir", str(detach_out)],
             )
 
-        # Full Layer-2 `WorkflowEvolutionWorkflow` (`--workflow evolve`) end-to-end orchestration check.
+        # Full Layer-2 `DefaultMetaWorkflow` (`--workflow meta-default`) end-to-end orchestration check.
         ev_outputs = scratch / "evolve-outputs"
         inner_live_name = "inner-live-sglang"
         inner_live_dir = ev_outputs / inner_live_name
@@ -5787,8 +5817,8 @@ async def verify_directory_workflow_and_live_switching() -> None:
             + "\n",
         )
 
-        outer_wf = forersi.WorkflowEvolutionWorkflow(
-            WorkflowConfig(workflow_name="evolve"),
+        outer_wf = forersi.DefaultMetaWorkflow(
+            WorkflowConfig(workflow_name="meta-default"),
             ev_outputs / "outer-evolve",
             cache_directory=scratch / "cache",
         )
@@ -6017,8 +6047,8 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         # Verify cold-start initial workflow creation (`parent_exploration_ids=[]`) when no
         # starting workflow exists yet: `Supervisor` dispatches `D1` -> `Designer` authors `#0` v1!
-        cold_wf = forersi.WorkflowEvolutionWorkflow(
-            WorkflowConfig(workflow_name="evolve"),
+        cold_wf = forersi.DefaultMetaWorkflow(
+            WorkflowConfig(workflow_name="meta-default"),
             ev_outputs / "cold-start-evolve",
             cache_directory=scratch / "cache",
         )
@@ -6239,7 +6269,8 @@ async def verify_directory_workflow_and_live_switching() -> None:
             return designer.last_submission
 
         designer.run_design_turn = fake_designer_turn  # type: ignore[method-assign]
-        round1_order = await outer_wf.execute_design_order(
+        round1_order = await execute_design_order(
+            outer_wf,
             ev_rev,
             outer_wf.checkpoint.design_orders[0],
             designer=designer,
@@ -6284,7 +6315,8 @@ async def verify_directory_workflow_and_live_switching() -> None:
         if rework_res["order_status"] != "rework_requested" or not outer_wf.designer_wake.is_set():
             raise AssertionError(f"Expected `review_workflow_candidate(approved=False)` to queue rework: {rework_res}")
 
-        round2_order = await outer_wf.execute_design_order(
+        round2_order = await execute_design_order(
+            outer_wf,
             ev_rev,
             outer_wf.checkpoint.design_orders[0],
             designer=designer,
@@ -6375,8 +6407,8 @@ async def verify_directory_workflow_and_live_switching() -> None:
             supervisor=supervisor,
         )
         assert supervisor.last_decision is not None
-        done_settle, _ = await outer_wf.execute_supervision_decision(
-            ev_rev, supervisor.last_decision, supervisor=supervisor
+        done_settle, _ = await execute_supervision_decision(
+            outer_wf, ev_rev, supervisor.last_decision, supervisor=supervisor
         )
         if (
             not done_settle
@@ -6394,7 +6426,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             )
 
         # Verify universal workflow-agnostic `WorkProgressApp` / `AgentTeamGraph`:
-        # 1) 3-role `evolve` (`Coordinator`, `Supervisor`, `Designer`) + deduplicated node header;
+        # 1) 3-role `meta-default` (`Coordinator`, `Supervisor`, `Designer`) + deduplicated node header;
         # 2) Arbitrary 4-pool custom Meta-Workflow (`Coordinator`, `Diagnoser`, `Synthesizer`, `Benchmarker`)
         #    laying out 3 horizontal stage columns dynamically left-to-right with zero UI hardcoding!
         outer_wf.checkpoint.supervisor_name = "supervisor"
@@ -6406,8 +6438,8 @@ async def verify_directory_workflow_and_live_switching() -> None:
             json.dumps(
                 {
                     "session_name": "outer-evolve",
-                    "workflow_name": "evolve",
-                    "workflow_spec": "evolve",
+                    "workflow_name": "meta-default",
+                    "workflow_spec": "meta-default",
                     "state": "running",
                 }
             )
@@ -6431,7 +6463,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             snap_roles & {"Explorer", "Experimenter", "Checker"}
         ):
             raise AssertionError(
-                f"Expected dedicated 3-role `evolve` snapshot (`Supervisor`, `Designer`) without Explorer/Experimenter/Checker: {ev_snap}"
+                f"Expected dedicated 3-role `meta-default` snapshot (`Supervisor`, `Designer`) without Explorer/Experimenter/Checker: {ev_snap}"
             )
         import io
 
@@ -6512,7 +6544,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 )
 
         # Verify standby role config resolution (`saved_standby_role_configs` + `infer_member_role_name`),
-        # built-in `evolve` Knowledge Base Digest inclusion in `frontier_brief.md`, `Pause`/`Resume`
+        # built-in `meta-default` Knowledge Base Digest inclusion in `frontier_brief.md`, `Pause`/`Resume`
         # checkpoint recovery (`designer_conversation_order_id`, non-inflated `rework_rounds` on an
         # interrupted pre-review `in_progress` order, and `active_workflow.json` self-overlay reload),
         # and offline paused termination (`finalize_paused_session_stop`) archiving + reclaiming drafts.
@@ -6529,17 +6561,17 @@ async def verify_directory_workflow_and_live_switching() -> None:
             or infer_member_role_name("synthesizers", "worker-2", {"synthesizer": "Synthesizer"})
             != "Synthesizer"
         ):
-            raise AssertionError(f"Expected standby role resolution for `evolve` & custom roles: {standby_cfgs}")
+            raise AssertionError(f"Expected standby role resolution for `meta-default` & custom roles: {standby_cfgs}")
 
         outer_wf.request_report_refresh()
         await outer_wf.ensure_fresh_report()
         evolve_brief_txt = outer_wf.frontier_brief_path.read_text(encoding="utf-8")
         if (
             "sdk: 1" not in evolve_brief_txt
-            or "evolve/knowledge_base/meta-knowledge/index.md" not in evolve_brief_txt
+            or "meta_default/knowledge_base/meta-knowledge/index.md" not in evolve_brief_txt
         ):
             raise AssertionError(
-                f"Expected `WorkflowEvolutionWorkflow.ensure_fresh_report` to include built-in `evolve` knowledge digest:\n{evolve_brief_txt}"
+                f"Expected `DefaultMetaWorkflow.ensure_fresh_report` to include built-in `meta-default` knowledge digest:\n{evolve_brief_txt}"
             )
 
         outer_wf.task.clear_stop()
@@ -6565,16 +6597,16 @@ async def verify_directory_workflow_and_live_switching() -> None:
         (self_overlay_dir / "workflow.py").write_text(
             "from pathlib import Path\n"
             "from typing import ClassVar\n"
-            "from forersi import WorkflowEvolutionWorkflow\n\n"
+            "from forersi import DefaultMetaWorkflow\n\n"
             "PACKAGE_DIR = Path(__file__).resolve().parent\n\n"
-            "class SelfOverlayEvolveWorkflow(WorkflowEvolutionWorkflow):\n"
-            '    workflow_name = "evolve-overlay"\n'
-            '    prompts_dirs: ClassVar[tuple[Path, ...]] = (PACKAGE_DIR / "prompts", *WorkflowEvolutionWorkflow.prompts_dirs)\n',
+            "class SelfOverlayMetaWorkflow(DefaultMetaWorkflow):\n"
+            '    workflow_name = "meta-overlay"\n'
+            '    prompts_dirs: ClassVar[tuple[Path, ...]] = (PACKAGE_DIR / "prompts", *DefaultMetaWorkflow.prompts_dirs)\n',
             encoding="utf-8",
         )
         (self_overlay_dir / "prompts" / "supervisor").mkdir(parents=True, exist_ok=True)
         (self_overlay_dir / "prompts" / "supervisor" / "system.j2").write_text(
-            '{% extends "evolve/supervisor/system.j2" %}\n'
+            '{% extends "meta-default/supervisor/system.j2" %}\n'
             "{% block extra_supervisor_guidance %}SELF_OVERLAY_ACTIVE{% endblock %}\n",
             encoding="utf-8",
         )
@@ -6584,7 +6616,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 {
                     "status": "active",
                     "workflow_dir": str(self_overlay_dir),
-                    "host_workflow_spec": "evolve",
+                    "host_workflow_spec": "meta-default",
                 },
                 indent=2,
             )
@@ -6609,8 +6641,8 @@ async def verify_directory_workflow_and_live_switching() -> None:
         outer_wf.checkpoint.designer_conversation_order_id = d2_id
         outer_wf.save_checkpoint()
 
-        resumed_outer = forersi.WorkflowEvolutionWorkflow(
-            WorkflowConfig(workflow_name="evolve"),
+        resumed_outer = forersi.DefaultMetaWorkflow(
+            WorkflowConfig(workflow_name="meta-default"),
             outer_wf.session_directory,
             cache_directory=scratch / "cache",
         )
@@ -6633,7 +6665,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 f"designer_conversation_order_id={d2_id}, and self-overlay: {recovered_d2}"
             )
 
-        forersi.WorkflowEvolutionWorkflow.finalize_paused_session_stop(
+        forersi.DefaultMetaWorkflow.finalize_paused_session_stop(
             outer_wf.session_directory, "Stopped from UI"
         )
         cand2_dir = outer_wf.exploration_pool.item_directory(cid2, "DraftFollowup")
@@ -6643,10 +6675,10 @@ async def verify_directory_workflow_and_live_switching() -> None:
             or not (cand2_dir / "archive" / "rev-1" / "draft_note.py").is_file()
             or cand2_ws.exists()
             or "sdk: 1" not in stopped_brief_txt
-            or "evolve/knowledge_base/meta-knowledge/index.md" not in stopped_brief_txt
+            or "meta_default/knowledge_base/meta-knowledge/index.md" not in stopped_brief_txt
         ):
             raise AssertionError(
-                "Expected `finalize_paused_session_stop` to archive, retire, and reclaim unfinished `evolve` drafts while preserving built-in KB digest."
+                "Expected `finalize_paused_session_stop` to archive, retire, and reclaim unfinished `meta-default` drafts while preserving built-in KB digest."
             )
 
 

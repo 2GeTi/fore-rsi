@@ -16,6 +16,7 @@ from forersi.agent_runtimes.usage_store import decode_member_entry
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.watchdog_reports import WATCHDOG_DIR_NAME
+from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
 
 __all__ = [
     "CHECKERS_WORKGROUP_NAME",
@@ -98,15 +99,6 @@ class InterruptedRunCheckpoint(BaseModel):
     pid: int | None = None
     pid_created_at: float | None = None
     note: str = ""
-
-
-class InboxNoticeCheckpoint(BaseModel):
-    """Unread workflow or Watchdog notice persisted for an agent's next turn on resume."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    sender: str = "workflow"
-    message: str
 
 
 class DefaultWorkflowCheckpoint(BaseModel):

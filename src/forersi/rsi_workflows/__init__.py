@@ -39,12 +39,12 @@ SLUG_CLEAN_RE = re.compile(r"[^A-Za-z0-9_]+")
 BUILTIN_WORKFLOWS = {
     "default": "forersi.rsi_workflows.default.workflow:DefaultWorkflow",
     "inference": "forersi.rsi_workflows.inference.workflow:InferenceWorkflow",
-    "evolve": "forersi.rsi_workflows.evolve.workflow:WorkflowEvolutionWorkflow",
+    "meta-default": "forersi.rsi_workflows.meta_default.workflow:DefaultMetaWorkflow",
 }
 BUILTIN_STANDBY_SUPPORT = {
     "default": True,
     "inference": True,
-    "evolve": True,
+    "meta-default": True,
 }
 
 

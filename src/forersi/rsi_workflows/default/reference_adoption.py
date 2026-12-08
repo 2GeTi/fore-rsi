@@ -34,7 +34,7 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.reporting import BASELINE_ID, compute_ancestors_map
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
@@ -46,10 +46,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
 )
-from forersi.workflow_runtimes.knowledge_base import (
-    KNOWLEDGE_KINDS,
-    KnowledgeBase,
-)
+from forersi.workflow_runtimes.knowledge_base import import_reference_knowledge
 from forersi.workflow_runtimes.shared_docs import (
     MAX_SHARED_PREVIEW_BYTES,
     TEXT_EXTENSIONS,
@@ -587,47 +584,6 @@ def remap_measurements(
             )
         )
     return remapped
-
-
-def import_reference_knowledge(reference_dir: Path, dest_kb: KnowledgeBase) -> int:
-    """Copy and index validated session `knowledge_base/` entries and companion `<slug>/` assets."""
-    src_kb = KnowledgeBase(reference_dir)
-    imported = 0
-    for kind in KNOWLEDGE_KINDS:
-        existing_paths = {entry.relative_path for entry in dest_kb.list_session(kind)}
-        for entry in src_kb.list_session(kind):
-            if entry.relative_path in existing_paths or not entry.path.is_file():
-                continue
-            target_path = dest_kb.kind_directory(kind) / entry.relative_path
-            target_assets_dir = target_path.with_suffix("")
-            if target_path.exists() or target_assets_dir.exists():
-                continue
-            try:
-                content = entry.path.read_text(encoding="utf-8")
-                write_private_text(target_path, content)
-                src_assets = entry.list_asset_files()
-                if src_assets:
-                    src_assets_root = entry.assets_directory.resolve()
-                    dest_assets_root = target_assets_dir.resolve()
-                    for src_asset in src_assets:
-                        rel_asset = src_asset.relative_to(src_assets_root)
-                        dest_asset = (dest_assets_root / rel_asset).resolve()
-                        if not dest_asset.is_relative_to(dest_assets_root):
-                            continue
-                        dest_asset.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                        shutil.copy2(src_asset, dest_asset)
-                dest_kb.record(kind, entry.relative_path, entry.summary)
-                imported += 1
-            except (OSError, ValueError) as error:
-                target_path.unlink(missing_ok=True)
-                remove_directory_tree(target_assets_dir, ignore_errors=True)
-                logger.warning(
-                    "Skipped importing reference {} entry '{}': {}",
-                    kind,
-                    entry.relative_path,
-                    error,
-                )
-    return imported
 
 
 def copy_reference_shared_docs(reference_dir: Path, dest_shared_dir: Path) -> int:

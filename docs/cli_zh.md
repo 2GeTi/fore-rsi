@@ -42,7 +42,7 @@ forersi --session sglang-round2 \
   --task tasks/inference-optimization/sglang-throughput_zh.md
 ```
 
-- 默认要求在交互式终端中运行（`stdin` 与 `stdout` 均连接到 TTY）；传入 `--detach` 时会在后台无头启动终端服务与工作流宿主（要求后端非交互式凭据已就绪），向 `stdout` 打印启动确认信息后立即返回，适合自动化脚本或外层 `--workflow evolve` 元工作流直接托管内层任务会话。
+- 默认要求在交互式终端中运行（`stdin` 与 `stdout` 均连接到 TTY）；传入 `--detach` 时会在后台无头启动终端服务与工作流宿主（要求后端非交互式凭据已就绪），向 `stdout` 打印启动确认信息后立即返回，适合自动化脚本或外层 `--workflow meta-default` 元工作流直接托管内层任务会话。
 - 省略位置子命令时：若目标会话（省略 `--session` 时为 `default`）尚无 `runtime/workflow.json` 记录，则创建并启动新工作流；若已有 `runtime/workflow.json` 且未传入与原会话冲突的 `--workflow`、`--task`、`--harness` 或 `--reference`，则直接打开该会话。对于已停止的会话，在后端凭据就绪时会以零子进程休眠窗格挂载待命的 Coordinator 与历史成员（选中窗格时按需唤醒原生 CLI），既不产生后台 CLI 常驻开销，又可在浏览进展时随时点击左侧栏底部的 `▶ 恢复运行` 或向 Coordinator 发消息触发全面恢复运行。
 - 显式传入 `run`（或对已有会话传入不同的 `--workflow`、`--task`、`--harness`、`--reference`）在同名会话已存在工作流记录时会以退出码 `2` 报错退出（若仅存在同名终端快照则以退出码 `1` 退出）。
 - 启动新会话前，若所选后端 CLI 尚未安装，ForeRSI 会自动安装并执行凭据检查（`ensure_authenticated`），按需在当前终端引导完成原生登录或工作区信任确认。
@@ -143,7 +143,7 @@ forersi delete --session sglang-throughput
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | 内置工作流名称（`default`、`inference` 或 `evolve`）、通过 `forersi.workflows` entry point 安装的插件名、包含 `workflow.py`（及可选同级 `.py` 模块、`prompts/`、`knowledge_base/`）的工作流目录、`<path/to/file.py>[:ClassName]` 文件路径，或 Python `module:ClassName` 类路径 |
+| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | 内置工作流名称（`default`、`inference` 或 `meta-default`）、通过 `forersi.workflows` entry point 安装的插件名、包含 `workflow.py`（及可选同级 `.py` 模块、`prompts/`、`knowledge_base/`）的工作流目录、`<path/to/file.py>[:ClassName]` 文件路径，或 Python `module:ClassName` 类路径 |
 | `--task PATH` | 无 | 按当前工作目录解析的 Markdown 任务文件路径，启动后自动交由入口 Agent 读取并启动团队 |
 | `--reference SESSION [SESSION ...]` | 无 | 指定一个或多个已有历史会话名，以只读方式暴露其 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/` 目录，让新团队按任务兼容性自主迁入已验证的 `#0` 基线、`mature` 前沿节点与 `knowledge_base/` 条目作为起点，或只读查阅代码与评测方案，不修改原会话。支持空格分隔多个名称（`--reference s1 s2`）或重复传参 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 入口 Agent 及未单独指定 `harness` 的角色默认使用的原生 CLI 后端（兼容 `antigravity` 别名） |

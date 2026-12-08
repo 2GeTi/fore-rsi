@@ -7,19 +7,16 @@ Each function's docstring is served directly to the Coordinator LLM over MCP; in
 scheduling, transaction, and ordering invariants are documented in inline `#` comments.
 """
 
-from subprocess import CalledProcessError
 from typing import TYPE_CHECKING
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
-from forersi.agent_runtimes.pricing import (
-    pricing_slug_candidates,
-    resolve_model_pricing,
-)
-from forersi.agent_runtimes.usage import SessionUsageSummary
 from forersi.config import user_pricing_path
-from forersi.workflow_runtimes.task import TaskSubmission
+from forersi.workflow_runtimes.task import (
+    TaskSubmission,
+    check_team_backends_ready,
+    find_unpriced_budget_models,
+)
 from forersi.workflow_runtimes.types import RequiredText
 
 from ..watchdog.agent import WatchdogAgent
@@ -216,82 +213,3 @@ async def confirm_experiment_cleanup(
     except ValueError as error:
         raise ToolError(str(error)) from error
     return {"exploration_id": exploration_id}
-
-
-# ------------------------------------------------------------------
-# Backend readiness and model-pricing validation helpers
-# ------------------------------------------------------------------
-
-
-async def check_team_backends_ready(
-    workflow: "DefaultWorkflow",
-    roles: dict[str, list] | None = None,
-) -> str | None:
-    """Install any missing team CLIs and verify non-interactive credentials, returning a blocker or `None`."""
-    if roles is None:
-        revision = workflow.task.current_task
-        if revision is None:
-            return None
-        roles = workflow.effective_team_roles(revision.task_submission.agent_team.roles)
-    default_harness = canonical_harness_name(workflow.default_agent_config.harness)
-    distinct_targets = list(
-        dict.fromkeys(
-            (
-                canonical_harness_name(allocation.harness)
-                if allocation.harness is not None
-                else default_harness,
-                allocation.model,
-            )
-            for role_name, allocations in roles.items()
-            if role_name != "Coordinator" and any(item.quota != 0 for item in allocations)
-            for allocation in allocations
-        )
-    )
-    installed_harnesses: set[str] = set()
-    for target_harness, model in distinct_targets:
-        runtime_class = get_agent_runtime_class(target_harness)
-        if target_harness not in installed_harnesses:
-            try:
-                await runtime_class.ensure_installed()
-            except (OSError, CalledProcessError, RuntimeError) as error:
-                return f"could not install or locate {target_harness!r} CLI: {error}"
-            installed_harnesses.add(target_harness)
-        if not await runtime_class.can_open_standby(model=model):
-            return (
-                f"{target_harness!r} credentials (or workspace trust) are missing for model {model!r}. "
-                f"Authenticate {target_harness!r} in a shell or select an authenticated backend/model."
-            )
-    return None
-
-
-def find_unpriced_budget_models(
-    workflow: "DefaultWorkflow",
-    roles: dict[str, list],
-    usage_summary: SessionUsageSummary,
-) -> tuple[str, ...]:
-    """Return distinct active or standby-fallback models lacking USD pricing rules for `cost_budget`."""
-    priced_slugs = {
-        slug
-        for model_name, usage in usage_summary.by_model.items()
-        if usage.unpriced_tokens == 0 and usage.has_cost
-        for slug in pricing_slug_candidates(model_name)
-    }
-    unpriced: list[str] = list(usage_summary.unpriced_models)
-    seen_slugs = {slug for name in unpriced for slug in pricing_slug_candidates(name)}
-    candidates: list[str] = []
-    if workflow.config.entry_model:
-        candidates.append(workflow.config.entry_model)
-    for role_name, allocations in roles.items():
-        if role_name != "Coordinator" and any(item.quota != 0 for item in allocations):
-            for allocation in allocations:
-                candidates.append(allocation.model)
-    for model_name in candidates:
-        slugs = pricing_slug_candidates(model_name)
-        if (
-            model_name not in unpriced
-            and not (slugs and any(slug in priced_slugs or slug in seen_slugs for slug in slugs))
-            and resolve_model_pricing(model_name) is None
-        ):
-            unpriced.append(model_name)
-            seen_slugs.update(slugs)
-    return tuple(unpriced)

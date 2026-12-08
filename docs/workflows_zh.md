@@ -2,7 +2,7 @@
 
 [English](workflows.md) | 简体中文
 
-ForeRSI 将团队编排逻辑与底层原生 Agent CLI、会话存储解耦。工作流负责定义团队角色、工作组协作关系、推进各阶段的 MCP 工具以及结束条件。你可以直接使用内置的 `default`、`inference` 或 `evolve` 工作流，通过 `--workflow <dir>` 直接加载任意自定义或演进产出的工作流目录，或使用 `forersi` 公开 SDK 用 Python 编写新工作流。
+ForeRSI 将团队编排逻辑与底层原生 Agent CLI、会话存储解耦。工作流负责定义团队角色、工作组协作关系、推进各阶段的 MCP 工具以及结束条件。你可以直接使用内置的 `default`、`inference` 或 `meta-default` 工作流，通过 `--workflow <dir>` 直接加载任意自定义或演进产出的工作流目录，或使用 `forersi` 公开 SDK 用 Python 编写新工作流。
 
 日常任务编写与会话操作请参见[用户指南](guide_zh.md)，命令行参数与会话管理子命令请参见 [CLI 参考](cli_zh.md)。
 
@@ -97,14 +97,14 @@ forersi --session sglang-throughput \
 - 内置推理知识库（`forersi/rsi_workflows/inference/knowledge_base/`）：`InferenceWorkflow` 在 `KnowledgeBase` 中将涵盖 18 个技术门类的推理 `knowledge/`（注意力与循环状态、MoE 执行、投机解码、量化、多模态生成、多模型与 LoRA、算子设计与融合、编译与图运行时、并行与集合通信、异构硬件、引擎调度、KV 缓存、路由与准入、分离式推理、弹性扩缩容与放置、模型加载与存储、宿主机流式输出、测量剖析与仿真）以及推理专用 `meta-knowledge/`（三维协同定制、跨层架构所有权、推理生态与剖析器检索地图、稳态归因/热服务复用/防作弊规范）叠加在 `default/knowledge_base/` 之上，支持成员按需通过 `index.md` 检索并在运行期通过 `record_knowledge_entry` 持续向 `<session>/knowledge_base/` 沉淀新发现。
 - 热态快速评测与防作弊核验：`Experimenter` 在 `<cache-dir>/workflows/inference/`（或远端 GPU 宿主机共享目录）持久化复用 `HF_HOME`、`TRITON_CACHE_DIR`、`TORCHINDUCTOR_CACHE_DIR` 与 `FLASHINFER_WORKSPACE_BASE`，对算子与数值改动先用 5–20 秒单卡独立脚本验证加速比与精度一致性（记为 `status: "reference"`）再拉起完整模型服务，跨并发等级复用同一热服务并通过 `/flush_cache` 重置缓存，严格核对零错误请求、输出 Token 长度一致性与任务精度，并持续将正交 `mature` 分支合并收敛为一套统一的定制化推理代码库。
 
-## 内置 `evolve` 工作流（工作流迭代层）与目录加载
+## 内置 `meta-default` 工作流（工作流迭代层）与目录加载
 
-`WorkflowEvolutionWorkflow`（`workflow_name = "evolve"`，通过 `--workflow evolve` 启动）在同一套 `BaseWorkflow`、`ExplorationPool`、`WatchdogReports`、`SharedDocs` 与 `KnowledgeBase` 运行时底座上实现了 ForeRSI 第二层（工作流迭代层）元工作流。不同于第一层依靠 `Explorer`、`Experimenter` 与独立 `Checker` 池做业务探索，`evolve` 采用专属的高推理强度三角色元工作流体系（`Coordinator`、`Designer`、`Supervisor`），将单张订单干净会话的工作流构建重构（`Designer`）与不间断的实时穿透监督、内层全生命周期管控及独立审校（`Supervisor`）解耦并行：
+`DefaultMetaWorkflow`（`workflow_name = "meta-default"`，通过 `--workflow meta-default` 启动，亦可按领域继承扩展为 `meta-<domain>` 专用元工作流）在同一套 `BaseWorkflow`、`ExplorationPool`、`WatchdogReports`、`SharedDocs` 与 `KnowledgeBase` 运行时底座上实现了 ForeRSI 第二层（工作流迭代层）通用元工作流。不同于第一层依靠 `Explorer`、`Experimenter` 与独立 `Checker` 池做业务探索，`meta-default` 采用专属的高推理强度三角色元工作流体系（`Coordinator`、`Designer`、`Supervisor`），将单张订单干净会话的工作流构建重构（`Designer`）与不间断的实时穿透监督、内层全生命周期管控及独立审校（`Supervisor`）解耦并行：
 
 ```bash
 # 监督在跑或新建的第一层任务会话并持续演进 inference 工作流
 forersi --session evolve-inference \
-  --workflow evolve \
+  --workflow meta-default \
   --reference sglang-round1 \
   --task tasks/workflow-evolution/evolve-inference_zh.md
 
@@ -116,7 +116,7 @@ forersi --session sglang-next \
   --task tasks/inference-optimization/sglang-throughput_zh.md
 ```
 
-- 从零冷启动与已有工作流监督、内层全生命周期管控与异步派单（`Supervisor`、`InnerSessionMonitor`、`inspect_session_trajectories`、`manage_inner_session` 与 `dispatch_design_order`）：首轮启动时，若起始工作流已存在（`'inference'`、`'default'`、`'evolve'` 或现有目录路径），`Supervisor` 通过 `register_baseline_workflow` 将其快照登记为基线 `#0` 并在 `shared/workflow_profile.md` 写入精炼的高层架构索引（模块与角色职责边界、各角色的理想人类专家工作标准以及 `#0` / 最强节点 / 预期上限三重标尺）；若尚无起始工作流（冷启动），`Supervisor` 直接向 `Designer` 派发初始设计单 `D1`（`parent_exploration_ids=[]`），由 `Designer` 从零构建首版 `v1`（`#0`）与 `shared/workflow_profile.md` 并先行开展短窗内层试跑建立基线。轮次间隔内，`InnerSessionMonitor` 在本地零模型开销监听受管内层会话目录，一旦出现 `#0` 结算、首波实时对话轨迹、节点结算、内层巡检发布、热切换回退、内层退出或 `Designer` 提交新候选即刻唤醒 `Supervisor`，使实时盯守永不被 `Designer` 的工作流编码轮次阻塞；`inspect_session_trajectories` 直接暴露无硬编码阈值的三重标尺进展、分模型产出率（`explorer_model_yield`）、退役分支中的子指标局部优胜（`retired_submetric_wins`）、标尺与崩溃率取证（`ruler_and_protocol_forensics`）、按工作流版本分组的前后队列归因（`workflow_cohorts`）、高消耗或多次重试节点（`high_cost_or_retry_items`）、多设备时间加权利用率（`time_weighted_unit_utilization`）以及支持从首轮起点（`offset_chars=0`）或末尾（`tail_chars`）切片读取的实时/归档对话轨迹，配合 `manage_inner_session` 由 `Supervisor` 统一执掌内层工作流全套动作（`status`、无头 `start`、`steer` 在线修改配额/资源/排队项与投递提醒、`hot_switch`、普通续跑或排空在途实验重载 `resume`、带历史引用继承重开 `relaunch_with_reference` 以及 `stop`）。
+- 从零冷启动与已有工作流监督、内层全生命周期管控与异步派单（`Supervisor`、`InnerSessionMonitor`、`inspect_session_trajectories`、`manage_inner_session` 与 `dispatch_design_order`）：首轮启动时，若起始工作流已存在（`'inference'`、`'default'`、`'meta-default'` 或现有目录路径），`Supervisor` 通过 `register_baseline_workflow` 将其快照登记为基线 `#0` 并在 `shared/workflow_profile.md` 写入精炼的高层架构索引（模块与角色职责边界、各角色的理想人类专家工作标准以及 `#0` / 最强节点 / 预期上限三重标尺）；若尚无起始工作流（冷启动），`Supervisor` 直接向 `Designer` 派发初始设计单 `D1`（`parent_exploration_ids=[]`），由 `Designer` 从零构建首版 `v1`（`#0`）与 `shared/workflow_profile.md` 并先行开展短窗内层试跑建立基线。轮次间隔内，`InnerSessionMonitor` 在本地零模型开销监听受管内层会话目录，一旦出现 `#0` 结算、首波实时对话轨迹、节点结算、内层巡检发布、热切换回退、内层退出或 `Designer` 提交新候选即刻唤醒 `Supervisor`，使实时盯守永不被 `Designer` 的工作流编码轮次阻塞；`inspect_session_trajectories` 直接暴露无硬编码阈值的三重标尺进展、分模型产出率（`explorer_model_yield`）、退役分支中的子指标局部优胜（`retired_submetric_wins`）、标尺与崩溃率取证（`ruler_and_protocol_forensics`）、按工作流版本分组的前后队列归因（`workflow_cohorts`）、高消耗或多次重试节点（`high_cost_or_retry_items`）、多设备时间加权利用率（`time_weighted_unit_utilization`）以及支持从首轮起点（`offset_chars=0`）或末尾（`tail_chars`）切片读取的实时/归档对话轨迹，配合 `manage_inner_session` 由 `Supervisor` 统一执掌内层工作流全套动作（`status`、无头 `start`、`steer` 在线修改配额/资源/排队项与投递提醒、`hot_switch`、普通续跑或排空在途实验重载 `resume`、带历史引用继承重开 `relaunch_with_reference` 以及 `stop`）。
 - 按单工作流构建重构、修改自动归档、`<5s` 确定性预检、历史反事实回放与 `Supervisor` 独立审校（`Designer`、`archive_workflow_revision`、`preflight_workflow_directory` 与 `review_workflow_candidate`）：`Designer` 为每张 `DesignOrder`（`D1..Dn`）开启专属干净对话（在 `Supervisor` 切入前审校打回重修时保留温热上下文直接闭环），核阅一手内层产物，排查上下游调用影响面与全量对称路径，在隔离候选目录（`workspaces/<id>-<name>/`）中完成构建或上游机制重构。每次提交或退役均自动执行 `archive_workflow_revision`，将完整历史工作流代码归档至 `explorations/<id>-<name>/archive/rev-<k>/`，并同步生成相对父工作流（`workspace.patch`、`rev-<k>.patch`）及上一修订版（`rev-<k>.from-rev-<k-1>.patch`）的统一补丁。`preflight_workflow_directory` 在零 LLM 调用下复用 `ruff`（`E9,F821,F822,F823` 及 `ast.parse` 兜底）拦截未定义符号与语法错误，完成 `knowledge_base/` 校验、Jinja2 `{% extends %}` 子块合法性检查与 `StrictUndefined` 全常驻/步骤模板渲染、相对 `#0` 的分角色提示词客观字数对比（`per_role_prompt_deltas`）、`WorkflowOverlay` 热挂载冒烟，以及基于真实历史会话节点的反事实回放（`replay_session_path`，客观输出 `team_and_resource_replay` 与 `validation_hook_replay`）。异构家族优先且不直接改写候选代码的 `Supervisor` 一方面通过 `review_workflow_candidate` 执行切入前审校（打回时由同一 `Designer` 对话就地重修，通过时可在同轮立即调用 `manage_inner_session` 切入部署），另一方面在实跑后依据 `workflow_cohorts` 表现、对称路径零复发与全工况不回退证据完成 `mature` 结算（`submit_supervision_turn(action='settle_candidate')`）。
 - 内层切换历史工作流归档与目录开箱复用（`control_inner_session`、`archive_prior_inner_workflow`、`load_workflow_class_from_directory` 与 `DefaultWorkflow.activate_workflow_directory`）：每当 `Supervisor` 将内层会话切换或重载至新版工作流目录前，`archive_prior_inner_workflow` 都会先把内层原先激活的本地工作流目录自动归档至 `<inner>/runtime/workflow_archive/<seq>-<slug>/`（记录 `history.jsonl`），随后按改动深度执行 `hot_switch`（写入 `runtime/.workflow-switch` 在线挂载 `WorkflowOverlay`，为每个节点持久化标记 `ExplorationItem.workflow_source`，跨 `run` 与 `resume` 保持在途节点绑定快照收口，异常毫秒级回退）、`resume`（默认等待在途实验租约安全排空后执行 `forersi stop` 与 `forersi resume --detach --workflow <dir>`，完整保留谱系与温热缓存重载工作流类）或 `relaunch_with_reference`（自动停止旧内层会话防硬件冲突，挂载 `--reference`、继承提纯后的 `shared/` 与 `knowledge_base/` 资产，并支持通过 `seed_from_exploration_id` 直接以历史最强节点作为新会话起点）。任意 `mature` 候选目录均可通过 `forersi --workflow <dir>` 直接独立运行。
 
