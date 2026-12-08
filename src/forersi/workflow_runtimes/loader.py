@@ -15,17 +15,22 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import itertools
+import json
+import os
 import re
+import shutil
 import sys
 import types
+from contextlib import suppress
+from datetime import UTC, datetime
 from importlib.machinery import ModuleSpec
 from importlib.metadata import entry_points
 from pathlib import Path
 from pkgutil import resolve_name
 from typing import TYPE_CHECKING
 
-from forersi.config import Config
-from forersi.utils.paths import resolve_project_path
+from forersi.config import Config, WorkflowConfig
+from forersi.utils.paths import resolve_project_path, write_private_text
 from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
 
 if TYPE_CHECKING:
@@ -46,6 +51,20 @@ BUILTIN_STANDBY_SUPPORT = {
     "inference": True,
     "rsi-default": True,
 }
+SKIPPED_WORKFLOW_COPY_NAMES: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".DS_Store",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".venv",
+        "venv",
+        "build",
+        "dist",
+    }
+)
 
 
 def create_workflow_runner(
@@ -372,3 +391,189 @@ def ensure_project_import_paths() -> None:
     for raw_path in (str(Path.cwd()), str(resolve_project_path(Path(".")))):
         if raw_path not in sys.path:
             sys.path.insert(0, raw_path)
+
+
+def archive_prior_session_workflow(
+    session_dir: Path,
+    next_workflow_spec: str | Path,
+    *,
+    action: str,
+) -> dict[str, object] | None:
+    """Archive `session_dir`'s previously active local workflow directory before switching or reloading.
+
+    Inspects `<session>/runtime/active_workflow.json` and `<session>/runtime/workflow.json` to
+    locate the previously active workflow spec. When that spec differs from `next_workflow_spec`,
+    snapshots any local workflow directory under `<session>/runtime/workflow_archive/<seq>-<slug>/`
+    and appends provenance to `<session>/runtime/workflow_archive/history.jsonl`.
+    """
+    if not session_dir.is_dir():
+        return None
+    prev_spec = detect_active_session_workflow_spec(session_dir)
+    if not prev_spec:
+        return None
+
+    next_spec_str = str(next_workflow_spec).strip()
+    if not next_spec_str:
+        return None
+    prev_dir = resolve_local_workflow_directory(prev_spec, base_dir=session_dir)
+    next_dir = resolve_local_workflow_directory(next_workflow_spec, base_dir=session_dir)
+    if prev_dir is not None and next_dir is not None and prev_dir == next_dir:
+        return None
+    if prev_dir is None and next_dir is None and prev_spec == next_spec_str:
+        return None
+
+    runtime_dir = session_dir / WorkflowConfig.RUNTIME_DIR_NAME
+    archive_root = runtime_dir / "workflow_archive"
+    archive_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    history_path = archive_root / "history.jsonl"
+
+    existing_archives = sorted(
+        entry for entry in archive_root.iterdir() if entry.is_dir() and not entry.is_symlink()
+    )
+    seq = len(existing_archives) + 1
+    archived_dir_str: str | None = None
+    if prev_dir is not None:
+        if existing_archives and workflow_trees_equal(existing_archives[-1], prev_dir):
+            archived_dir_str = str(existing_archives[-1])
+        else:
+            slug = sanitize_archive_slug(prev_dir.name)
+            dest_dir = archive_root / f"{seq:03d}-{slug}"
+            copy_workflow_tree(prev_dir, dest_dir)
+            archived_dir_str = str(dest_dir)
+
+    entry: dict[str, object] = {
+        "sequence": seq,
+        "timestamp_utc": datetime.now(UTC).isoformat(),
+        "action": action,
+        "previous_workflow_spec": prev_spec,
+        "archived_workflow_dir": archived_dir_str,
+        "next_workflow_dir": str(next_dir) if next_dir is not None else next_spec_str,
+    }
+    line = json.dumps(entry, ensure_ascii=False)
+    prior = history_path.read_text(encoding="utf-8") if history_path.is_file() else ""
+    merged = f"{prior.rstrip()}\n{line}\n" if prior.strip() else f"{line}\n"
+    write_private_text(history_path, merged, newline="\n")
+    return entry
+
+
+def detect_active_session_workflow_spec(session_dir: Path) -> str | None:
+    """Return the currently active overlay directory or workflow spec recorded in `session_dir`."""
+    runtime_dir = session_dir / WorkflowConfig.RUNTIME_DIR_NAME
+    active_file = runtime_dir / "active_workflow.json"
+    if active_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed = json.loads(active_file.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict) and parsed.get("status") == "active":
+                wf_dir = parsed.get("workflow_dir")
+                if isinstance(wf_dir, str) and wf_dir.strip():
+                    return wf_dir.strip()
+    record_file = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
+    if record_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed = json.loads(record_file.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                for key in ("workflow_spec", "workflow_name"):
+                    val = parsed.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+    return None
+
+
+def resolve_local_workflow_directory(
+    spec: str | Path,
+    *,
+    base_dir: Path | None = None,
+) -> Path | None:
+    """Resolve `spec` (`<dir>`, `<dir>/workflow.py`, or `<dir>/workflow.py:Class`) to `<dir>` when local."""
+    if isinstance(spec, Path):
+        expanded = spec.expanduser()
+        if expanded.is_dir():
+            return expanded.resolve()
+        if expanded.is_file() and expanded.name == "workflow.py":
+            return expanded.resolve().parent
+        return None
+    cleaned = spec.strip()
+    if not cleaned or cleaned in BUILTIN_WORKFLOWS:
+        return None
+    module_or_path, sep, class_name = cleaned.rpartition(":")
+    has_class_suffix = bool(
+        sep
+        and "/" not in class_name
+        and "\\" not in class_name
+        and not (len(module_or_path) == 1 and module_or_path.isalpha())
+    )
+    raw_path = module_or_path if has_class_suffix else cleaned
+    candidate = Path(raw_path).expanduser()
+    if not candidate.is_absolute() and base_dir is not None and (base_dir / candidate).exists():
+        candidate = base_dir / candidate
+    if candidate.is_dir() and (candidate / "workflow.py").is_file():
+        return candidate.resolve()
+    if candidate.is_file() and candidate.name == "workflow.py":
+        return candidate.resolve().parent
+    return None
+
+
+def workflow_trees_equal(left_dir: Path, right_dir: Path) -> bool:
+    """Return `True` when `left_dir` and `right_dir` contain identical non-skipped workflow files."""
+    if not left_dir.is_dir() or not right_dir.is_dir():
+        return False
+    return collect_workflow_files(left_dir) == collect_workflow_files(right_dir)
+
+
+def collect_workflow_files(root_dir: Path) -> dict[str, bytes]:
+    """Read all regular non-skipped workflow files under `root_dir` keyed by relative POSIX path."""
+    resolved_root = root_dir.resolve()
+    collected: dict[str, bytes] = {}
+    if not resolved_root.is_dir():
+        return collected
+    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+        current = Path(dirpath)
+        dirnames[:] = sorted(
+            name
+            for name in dirnames
+            if name not in SKIPPED_WORKFLOW_COPY_NAMES
+            and not name.endswith((".pyc", ".pyo"))
+            and not (current / name).is_symlink()
+        )
+        for filename in sorted(filenames):
+            if filename in SKIPPED_WORKFLOW_COPY_NAMES or filename.endswith((".pyc", ".pyo")):
+                continue
+            candidate = current / filename
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            rel_posix = candidate.relative_to(resolved_root).as_posix()
+            with suppress(OSError):
+                collected[rel_posix] = candidate.read_bytes()
+    return collected
+
+
+def copy_workflow_tree(source_dir: Path, destination_dir: Path) -> None:
+    """Copy a clean workflow directory tree into `destination_dir`, skipping caches and VCS metadata."""
+    destination_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for entry in sorted(source_dir.iterdir()):
+        if entry.name in SKIPPED_WORKFLOW_COPY_NAMES or entry.name.endswith((".pyc", ".pyo")):
+            continue
+        if entry.is_symlink():
+            continue
+        target = destination_dir / entry.name
+        if entry.is_dir():
+            shutil.copytree(
+                entry,
+                target,
+                symlinks=False,
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns(
+                    *SKIPPED_WORKFLOW_COPY_NAMES,
+                    "*.pyc",
+                    "*.pyo",
+                ),
+            )
+        elif entry.is_file():
+            shutil.copy2(entry, target)
+
+
+def sanitize_archive_slug(raw_name: str) -> str:
+    """Convert `raw_name` into a compact filesystem-safe archive directory slug."""
+    chars = [ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in raw_name.strip()]
+    collapsed = "".join(chars).strip("-")
+    return collapsed[:40] or "workflow"

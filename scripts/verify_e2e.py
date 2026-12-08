@@ -5716,7 +5716,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             or int(rot_replay.get("rejected_mature_count", 0)) < 1
         ):
             raise AssertionError(
-                f"Expected `ruff` undefined-symbol check & counterfactual replay to flag `get_spec_missing_import` and rejected historical mature node: {pf_rot}"
+                f"Expected `ruff` undefined-symbol check & historical-node validation replay to flag `get_spec_missing_import` and rejected historical mature node: {pf_rot}"
             )
 
         import ast as std_ast
@@ -5849,6 +5849,18 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 await asyncio.sleep(0.1)
             if marker_file.read_text(encoding="utf-8").strip() != "V2_RESUME_RELOAD":
                 raise AssertionError("`forersi resume --detach --workflow <v2>` did not reload workflow.")
+            reload_hist = detach_out / detach_sess / "runtime" / "workflow_archive" / "history.jsonl"
+            if not reload_hist.is_file():
+                raise AssertionError("Expected `forersi resume --detach --workflow <v2>` to archive `v1`.")
+            reload_entry = json.loads(reload_hist.read_text(encoding="utf-8").splitlines()[0])
+            if (
+                reload_entry.get("action") != "resume_reload"
+                or not reload_entry.get("archived_workflow_dir")
+                or not (Path(str(reload_entry["archived_workflow_dir"])) / "workflow.py").is_file()
+            ):
+                raise AssertionError(
+                    f"Expected `resume_reload` to snapshot prior local workflow directory `v1`: {reload_entry}"
+                )
         finally:
             await asyncio.to_thread(
                 run_cli,
@@ -5977,7 +5989,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
         outer_wf.publish_agent_states()
 
         # Populate realistic inner `ExplorationPool` with `#0` ceiling, `#1` zero-valid crash, and `#2`
-        # retired sub-metric near-winner (`beats_any_mature_frontier=True`) to verify 3-gate forensics!
+        # retired sub-metric near-winner (`beats_any_mature_frontier=True`) to verify progress and crash diagnostics!
         from forersi.workflow_runtimes.experiment_report import (
             ExperimentMetricResult,
             MetricTarget,
@@ -6080,7 +6092,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             task_revision_number=1,
             record_entry="# Node #2\n",
         )
-        # Verify live in-flight transcript penetration (`offset_chars=0` Turn-1 head + grep) & 3-gate digest!
+        # Verify live in-flight transcript head/grep inspection (`offset_chars=0` Turn-1 head + grep) & trajectory digest!
         inner_digest = await inspect_session_trajectories(
             mode="digest",
             session_path=inner_live_name,
@@ -6114,7 +6126,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             or len(dig_exp.get("workflow_cohorts", ())) != 1  # type: ignore[union-attr]
         ):
             raise AssertionError(
-                f"Expected Layer-2 forensic x-ray (retired sub-metric win #2, crash count 1, cohorts, head slice): {inner_digest}"
+                f"Expected Layer-2 trajectory digest (retired sub-metric win #2, crash count 1, cohorts, head slice): {inner_digest}"
             )
 
         # Verify zero-LLM `InnerSessionMonitor` wakes immediately on `early_first_wave_activity`.
@@ -6237,7 +6249,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 "# Inference Workflow Profile\n\n"
                 "- Roles: Coordinator, Explorer, Checker, Experimenter, Watchdog.\n"
                 "- Explorer standard: run <30s shape & assert_close probes across C=1 and C=16 before queueing cluster runs.\n"
-                "- Yardsticks: #0 crash rate 60%, target <10%.\n"
+                "- Baseline vs target: #0 crash rate 60%, target <10%.\n"
             ),
             target_inner_session=inner_live_name,
             target_metrics=wf_metric_targets,

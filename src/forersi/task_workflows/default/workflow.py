@@ -57,7 +57,10 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_seconds,
 )
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
-from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
+from forersi.workflow_runtimes.loader import (
+    archive_prior_session_workflow,
+    load_workflow_class_from_directory,
+)
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocs
 from forersi.workflow_runtimes.task import (
@@ -1322,7 +1325,10 @@ class DefaultWorkflow(BaseWorkflow):
 
     def mount_workflow_overlay(self, candidate_dir: Path) -> WorkflowOverlay:
         """Load `<candidate_dir>/workflow.py` in an isolated namespace and activate it onto `self`."""
-        overlay = self.build_workflow_overlay(candidate_dir)
+        return self.commit_workflow_overlay(self.build_workflow_overlay(candidate_dir))
+
+    def commit_workflow_overlay(self, overlay: WorkflowOverlay) -> WorkflowOverlay:
+        """Activate an already-validated `WorkflowOverlay` onto `self` and persist switch state."""
         if self.active_overlay is not None and self.active_overlay.package_dir != overlay.package_dir:
             self.overlay_fallback_stack.append(self.active_overlay)
         self.active_overlay = overlay
@@ -1341,18 +1347,17 @@ class DefaultWorkflow(BaseWorkflow):
 
     async def activate_workflow_directory(self, candidate_dir: Path) -> WorkflowOverlay:
         """Hot-switch this live session to `candidate_dir` while keeping in-flight nodes on their start version."""
-        from forersi.rsi_workflows.default.archival import archive_prior_inner_workflow
-
+        overlay = self.build_workflow_overlay(candidate_dir)
         with suppress(OSError):
-            archive_prior_inner_workflow(
+            archive_prior_session_workflow(
                 self.session_directory,
-                candidate_dir.expanduser().resolve(),
+                overlay.package_dir,
                 action="hot_switch",
             )
         for item in self.exploration_pool.list():
             if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
                 self.pin_node_workflow(item.exploration_id)
-        overlay = self.mount_workflow_overlay(candidate_dir)
+        self.commit_workflow_overlay(overlay)
         await self.sync_live_overlay_team()
         return overlay
 

@@ -29,6 +29,10 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.workflow_runtimes.base_workflow import ReferenceSession
+from forersi.workflow_runtimes.loader import (
+    archive_prior_session_workflow,
+    canonicalize_workflow_spec,
+)
 from forersi.workflow_runtimes.run_state import WorkflowState
 
 if TYPE_CHECKING:
@@ -104,6 +108,17 @@ class WorkflowRunner:
                 raise ValueError(f"Session {self.session_name!r} has no known execution state.")
             self.prior_state = observed
             saved_reason = record.get("stop_reason")
+            saved_spec = str(record.get("workflow_spec") or record.get("workflow_name") or "").strip()
+            if not standby and saved_spec:
+                with suppress(OSError, ValueError):
+                    if canonicalize_workflow_spec(self.workflow_spec) != canonicalize_workflow_spec(
+                        saved_spec
+                    ):
+                        archive_prior_session_workflow(
+                            self.session_dir,
+                            self.workflow_spec,
+                            action="resume_reload",
+                        )
 
         self.workflow = workflow_class(
             workflow_config,

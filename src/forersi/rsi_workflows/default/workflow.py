@@ -60,7 +60,10 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
 )
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
-from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
+from forersi.workflow_runtimes.loader import (
+    archive_prior_session_workflow,
+    load_workflow_class_from_directory,
+)
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocs
 from forersi.workflow_runtimes.task import Task, TaskRevision, check_team_backends_ready
@@ -978,7 +981,14 @@ class DefaultRsiWorkflow(BaseWorkflow):
                 },
             )
         extra_kb = tuple(Path(p).resolve() for p in getattr(loaded_cls, "knowledge_base_dirs", ()))
-        self.active_overlay_dir = candidate_dir.resolve()
+        resolved_candidate = candidate_dir.resolve()
+        with suppress(OSError):
+            archive_prior_session_workflow(
+                self.session_directory,
+                resolved_candidate,
+                action="hot_switch",
+            )
+        self.active_overlay_dir = resolved_candidate
         self.active_prompts_dirs = merged_prompts
         self.knowledge_base.builtin_roots = tuple(
             dict.fromkeys((*extra_kb, *(Path(p).resolve() for p in type(self).knowledge_base_dirs)))
