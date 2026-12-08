@@ -15,7 +15,7 @@
         ├── index.md
         └── <category>/<slug>.md
 
-Keeping session and built-in trees isomorphic lets agents share verified domain findings and
+Keeping session and built-in trees in the same layout lets agents share verified domain findings and
 Watchdog-distilled process lessons across parallel branches within a run while allowing humans
 or outer-loop RSI workflows to promote high-value entries directly into built-in baselines.
 """

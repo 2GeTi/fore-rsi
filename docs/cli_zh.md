@@ -232,7 +232,7 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话复用缓存（`--c
 | `shared/` | 跨工作组共享消息空间，沉淀可复用的 `target_profile.md`、`experiment_runbook.md`、稳态剖析 `profiles/` 及共享微基准脚本 `benchmarks/` |
 | `workspaces/<id>-<name>/` | `default` 工作流中与探索节点编号一一对应的候选代码目录与 Git worktree |
 | `watchdog/` | `published.json` 报告顺序索引及历次 Watchdog 巡查生成的 `<watchdog>-review-<n>.md` 报告文件 |
-| `knowledge_base/` | 会话内提炼沉淀的 `knowledge/`（已实证的领域机理与证伪结论）与 `meta-knowledge/`（Watchdog 及团队提炼的研究与协作元知识），与工作流内置基线保持同构的五段式 Markdown 结构 |
+| `knowledge_base/` | 会话内提炼沉淀的 `knowledge/`（已实证的领域机理与证伪结论）与 `meta-knowledge/`（Watchdog 及团队提炼的研究与协作元知识），采用与工作流内置知识库一致的五段式 Markdown 结构 |
 | `runtime/workflow.json` | 会话名称、工作流标识、所选后端、绑定的 `cache_dir`、记录状态，以及宿主进程的 PID 与创建时间戳 |
 | `runtime/workflow.log` | 后台工作流宿主进程的默认 Python 诊断日志文件 |
 | `runtime/usage.json` | 去重后的模型 Token 用量、按成员/角色/模型拆分的估算美元成本（含原生子代理与 `delegate_subagent` 调用）、活跃运行时长与实验算力汇总 |

@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Penetrate First-Wave Primary Artifacts Against Ideal Working Standards
+# Inspect First-Wave Primary Artifacts Against Ideal Working Standards
 
 Effective Layer-2 workflow supervision begins before the first inner exploration node settles. By establishing an explicit benchmark of how an expert human researcher or engineer executes each role and reading first-wave raw transcripts, complete modules, and live resource states early, a Supervisor prevents hours of wasted inner compute and guards against false satisfaction.
 
@@ -15,13 +15,13 @@ Inner Layer-1 runs across systems optimization, scientific modeling, and competi
 
 Before reading a single inner report, define the expected working standard for every role in the target domain: what primary evidence an expert `Explorer` inspects first, how fast local verification loops are constructed before touching full clusters, how `Experimenter` self-selects high-expected-value candidates from the pending menu and reuses warm environments, and how `Watchdog` diagnoses live telemetry rather than summarizing paperwork.
 
-Measure inner trajectories simultaneously against three yardsticks: the `#0` baseline, the strongest node achieved per condition, and the theoretical or domain ceiling (such as hardware Roofline bounds, analytical error floors, or pre-run quantitative expectations). Any gap between actual inner agent behavior and the ideal human workflow—or any repeated failure to approach realistic ceilings—signals an upstream workflow defect even when surface error counts look low.
+Measure inner trajectories simultaneously against the `#0` baseline, the strongest node achieved per condition, and the theoretical or domain ceiling (such as hardware Roofline bounds, analytical error floors, or pre-run quantitative expectations). Any gap between actual inner agent behavior and the ideal human workflow—or any repeated failure to approach realistic ceilings—signals an upstream workflow defect even when surface error counts look low.
 
 ## Practice
 
-1. Record concise module/role responsibilities, explicit per-role ideal human-expert behaviors, and the three quantitative yardsticks inside `shared/workflow_profile.md` on turn 1, updating that profile only when structural boundaries change.
+1. Record concise module/role responsibilities, explicit per-role ideal human-expert behaviors, and `#0` baseline, current best, and target ceiling references inside `shared/workflow_profile.md` on turn 1, updating that profile only when structural boundaries change.
 2. Wake on `early_first_wave_activity` as soon as inner agents begin writing live transcripts or workspace edits. Use `inspect_session_trajectories` (`offset_chars=0` for Turn-1 framing alongside `tail_chars`) and direct file reads to audit complete modified and caller files rather than three-line diff hunks or summaries.
-3. Verify physical hardware, declared `experiment_resources.units`, and active leases align `1:1`, audit `retired_submetric_wins` so proven sub-mechanisms inside retired branches are excavated cleanly, and check counterfactual queue choices so high-ceiling candidates are not starved behind low-value retries.
+3. Verify physical hardware, declared `experiment_resources.units`, and active leases align `1:1`, audit `retired_submetric_wins` so proven sub-mechanisms inside retired branches are excavated cleanly, and check queue selection choices so high-ceiling candidates are not starved behind low-value retries.
 4. When an inner session exhibits poisoned queue items, runaway retries, or quota mismatches, intervene surgically via `manage_inner_session(action='steer', ...)` before deciding whether a full session stop or cutover is warranted.
 
 ## Boundaries and Exceptions

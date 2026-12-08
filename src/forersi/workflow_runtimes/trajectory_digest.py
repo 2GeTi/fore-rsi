@@ -96,7 +96,7 @@ async def inspect_session_trajectories(
 ) -> dict[str, object]:
     """Inspect structured trajectory forensics (`digest`) or a saved member transcript (`transcript`).
 
-    Use `mode="digest"` first to review three-yardstick progress, unexcavated near-winners,
+    Use `mode="digest"` first to review metric progress (`#0`, current best, targets), unexcavated near-winners,
     ruler/protocol forensics, workflow cohorts, compute utilization, tool errors, and available
     `saved_transcripts`; then call `mode="transcript"` with `workgroup` and `agent` (or
     `workgroup="ephemeral"` and filename `agent`), passing `offset_chars=0` to inspect Turn-1
@@ -396,7 +396,7 @@ def summarize_explorations(
     by_node: Mapping[str, TokenUsage] | None = None,
     active_seconds: float | None = None,
 ) -> dict[str, object]:
-    """Distill 3-yardstick progress, near-winners, ruler forensics, cohorts, and active/retired items."""
+    """Distill metric progress (`#0`, current best, targets), near-winners, ruler checks, cohorts, and active/retired items."""
     counts = Counter(item.status for item in items)
     multi_stage_count = sum(1 for item in items if item.prior_stage_durations)
     pool_dir = (session_directory / EXPLORATIONS_DIR_NAME) if session_directory is not None else None

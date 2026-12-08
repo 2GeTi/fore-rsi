@@ -162,7 +162,7 @@ class SupervisorAgent(BaseAgent):
 
     Supervision turn flow:
         allocate `<session>/watchdog/<agent>-review-<N>.md`
-            --> inject compact live inner 3-yardstick, retired-win, ruler, & cohort digest
+            --> inject compact live inner metric-progress, retired-win, ruler, & cohort digest
             --> render `supervisor/bootstrap.j2` (turn 1) or `supervisor/supervise.j2`
             --> review any `pending_confirmation` candidates (`review_workflow_candidate`)
             --> operate inner workflow lifecycle (`manage_inner_session`: `start` / `steer` /
@@ -465,7 +465,7 @@ def build_compact_inner_forensics(
     default_output_dir: Path,
     session_ref: str | None,
 ) -> dict[str, object] | None:
-    """Extract objective 3-yardstick, retired-win, ruler, cohort, & live-agent forensics."""
+    """Extract objective metric-progress, retired-win, ruler, cohort, & live-agent digest."""
     if not session_ref or not session_ref.strip():
         return None
     with suppress(Exception):

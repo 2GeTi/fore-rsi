@@ -8,9 +8,9 @@ Execute workflow design order `{{ order.order_id }}` (`{{ order.title }}`) for t
 - Order specification: `{{ order | tojson }}`
 - Mode: `{{ "cold-start initial workflow v1 (#0)" if is_cold_start_order else "upstream workflow refinement" }}`
 - `#0` baseline workflow directory: `{{ baseline_path or "none yet (you are authoring #0 v1)" }}`
-- Active inner session (for primary forensics & counterfactual replay): `{{ active_inner_session or "none" }}`
+- Active inner session (for raw artifact inspection & historical replay): `{{ active_inner_session or "none" }}`
 {% if existing_candidate %}- Bound candidate workflow `#{{ existing_candidate.exploration_id }}` (`{{ existing_candidate.name }}`): edit in place at `{{ existing_candidate.code_workspace_path }}` (prior code revisions preserved under `{{ existing_archive_dir }}`)
-{% endif %}{% if inner_digest %}- Inner forensic x-ray: `{{ inner_digest | tojson }}`
+{% endif %}{% if inner_digest %}- Inner session digest: `{{ inner_digest | tojson }}`
 {% endif %}{% if review_feedback %}
 Immediate `Supervisor` pre-cut-in review feedback to resolve in place:
 {{ review_feedback }}

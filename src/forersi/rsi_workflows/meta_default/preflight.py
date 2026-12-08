@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Deterministic zero-LLM preflight and historical session counterfactual replay for workflows.
+"""Deterministic zero-LLM preflight and historical session validation replay for workflows.
 
 `preflight_workflow_directory` verifies candidate workflow directories in `<3s` without invoking
 external LLM APIs or imposing heuristic scoring/prohibition formulas:
@@ -13,7 +13,7 @@ external LLM APIs or imposing heuristic scoring/prohibition formulas:
    (`DefaultWorkflow` 24 system + step variants, `DefaultMetaWorkflow`, and custom workflows);
 4. Exercises scheduling/validation hooks and live `WorkflowOverlay` mounting;
 5. Reports objective per-role prompt character/token sizes and deltas against `#0`, plus optional
-   historical session counterfactual replay (`replay_session_path`) showing how candidate quotas
+   historical session validation replay (`replay_session_path`) showing how candidate quotas
    and `validate_*` hooks behave on real saved session nodes.
 """
 

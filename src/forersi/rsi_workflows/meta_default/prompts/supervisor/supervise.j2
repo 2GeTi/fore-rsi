@@ -9,7 +9,7 @@ Run clinical supervision, candidate review, & inner lifecycle turn for task revi
 - Candidate under live observation: `{{ ("#" ~ observing_candidate_id) if observing_candidate_id else "none" }}`
 {% if stop_conditions %}- Declared whole-task `stop_conditions`: `{{ stop_conditions | list | tojson }}`
 {% endif %}{% if inner_snapshot %}- Inner session snapshot: `{{ inner_snapshot | tojson }}`
-{% endif %}{% if inner_digest %}- Inner forensic x-ray (3-yardstick progress, retired sub-metric wins, ruler/crash audit, workflow cohorts, high-cost items, live agents): `{{ inner_digest | tojson }}`
+{% endif %}{% if inner_digest %}- Inner session digest (progress vs `#0` / current best / targets, partial wins in retired branches, command/crash checks, workflow cohorts, high-cost items, live agents): `{{ inner_digest | tojson }}`
 {% endif %}{% if design_orders %}- `Designer` orders (`D1..Dn`): `{{ design_orders | tojson }}`
 {% endif %}{% if approved_candidates %}- Approved candidates ready for `manage_inner_session` (`start` / `hot_switch` / `resume` / `relaunch_with_reference`) or offline `settle_candidate`: {% for it in approved_candidates %}`#{{ it.exploration_id }}` (`{{ it.name }}`, dir=`{{ it.code_workspace_path }}`){% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}{% if budget_status %}- Outer session budget telemetry: `{{ budget_status | tojson }}`

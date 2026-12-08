@@ -242,7 +242,7 @@ class ReviewWorkflow(BaseWorkflow):
 - 按 `BaseWorkflow` 提供的目录属性分层存放产物、内部断点与跨会话缓存（子类构造函数签名为 `__init__(self, config: WorkflowConfig, session_directory: Path, *, cache_directory: Path | None = None)`）：面向用户的报告与交付物写在 `self.session_directory`（`<output-dir>/<session>/`），工作流私有断点与临时提交草稿写在 `self.workflow_runtime_directory`（`<session>/runtime/workflow/`），跨会话复用的代码仓库、编译缓存、环境或工作流专用缓存放在 `self.shared_cache`（`repos_dir`、`build_dir`、`envs_dir` 及 `workflow_dir(self.workflow_name)`）。执行 `forersi delete --session <name>` 时仅删除 `self.session_directory`，保留 `self.shared_cache`。
 - 在运行中随时调用 `self.collect_usage()` 查询去重后的实时 Token 用量与美元成本，或调用 `self.flush_usage()` 落盘 `<session>/runtime/usage.json`（`WorkflowRunner` 在会话退出时也会自动落盘），便于自定义工作流设置成本预算或围绕效果、效率与成本横向评估不同工作流方案。
 - 使用 `await self.start_entry_agent(AuthorAgent, workspace_id)` 启动面向用户的主入口 Agent，自动应用 CLI 传入的 `--model` 与 `--effort` 并将焦点切至该窗格。
-- 使用 `await self.workgroups.create(workspace_id=workspace_id, agents=(ReviewerAgent,))` 创建其他工作组并启动成员，将跨工作组共享信息沉淀到 `self.session_directory` 或 `self.shared_cache` 下的文件中，使异构模型后端与轮转重置后的零上下文对话都能按需读取共享状态，而无需跨工作组复制庞大的聊天记录。
+- 使用 `await self.workgroups.create(workspace_id=workspace_id, agents=(ReviewerAgent,))` 创建其他工作组并启动成员，将跨工作组共享信息沉淀到 `self.session_directory` 或 `self.shared_cache` 下的文件中，使不同模型后端与轮转重置后的新对话都能按需读取共享状态，而无需跨工作组复制庞大的聊天记录。
 - `run_workflow` 正常完成时返回 `None`（记为 `WorkflowState.COMPLETED`），因停止条件或达到尝试上限提前终止时返回 `WorkflowState.STOPPED`。`BaseWorkflow.run` 会在退出时自动等待 `self.subflow_tasks` 中的后台协程结束并关闭全部工作组。
 
 ## 运行与打包自定义工作流

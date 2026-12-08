@@ -26,7 +26,7 @@ Match `manage_inner_session` deployment actions to the structural depth of the w
 
 ## Boundaries and Exceptions
 
-When evolving a workflow purely from attached `--reference` postmortems or cold-start authoring without authorized live cluster execution, approve the candidate via `review_workflow_candidate` paired with thorough `preflight_workflow_directory` verification and trace-driven counterfactual walkthroughs, clearly documenting in `record.md` which behaviors were verified deterministically offline versus live before settling.
+When evolving a workflow purely from attached `--reference` postmortems or cold-start authoring without authorized live cluster execution, approve the candidate via `review_workflow_candidate` paired with thorough `preflight_workflow_directory` verification and trace-driven forward walkthroughs, clearly documenting in `record.md` which behaviors were verified deterministically offline versus live before settling.
 
 ## Examples and References
 

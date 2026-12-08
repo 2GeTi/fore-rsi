@@ -415,7 +415,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Auditing publication batch…": "批量终审候选发布…",
     "Cross-branch review…": "跨分支巡检与总结…",
     "Supervising {item}…": "实时监督与审校 {item}…",
-    "Supervising inner run…": "实时穿透监督内层运行…",
+    "Supervising inner run…": "实时监督内层运行…",
     "Designing {item}…": "设计与重构 {item}…",
     "Designing workflow…": "设计与重构工作流…",
     "Running…": "运行中…",

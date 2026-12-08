@@ -116,7 +116,7 @@ class DefaultMetaWorkflow(BaseWorkflow):
             |       - no initial workflow (cold start): `dispatch_design_order(parent_exploration_ids=[])`
             |         so `Designer` builds `#0` (`v1`) first
             |     reactive loop (never blocked by `Designer` coding turns):
-            |       - penetrate Wave-1 transcripts, complete modules/callers, & hardware telemetry
+            |       - inspect first-wave transcripts, complete modules/callers, & hardware telemetry
             |       - pre-cut-in review (`review_workflow_candidate`: approve or request rework) <--+
             |       - operate inner workflow (`manage_inner_session`: `start`, `steer` [modify +    |
             |         remind], `hot_switch`, `resume`, `relaunch_with_reference`, `stop`)           |

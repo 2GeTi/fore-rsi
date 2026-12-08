@@ -5560,7 +5560,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             raise AssertionError(f"Expected preflight to reject dead/unknown child `{{% block %}}`: {pf_unknown_blk}")
 
         # Verify self-evolution preflight on `meta-default` itself + `ruff` undefined-symbol check &
-        # counterfactual historical `mature` rejection replay!
+        # historical `mature` validation-hook replay!
         import forersi.rsi_workflows.meta_default as builtin_evolve_pkg
 
         pf_evolve_self = await preflight_workflow_directory(
@@ -5625,7 +5625,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             or int(rot_replay.get("rejected_mature_count", 0)) < 1
         ):
             raise AssertionError(
-                f"Expected `ruff` undefined-symbol check & counterfactual replay to flag `get_spec_missing_import` and rejected historical mature node: {pf_rot}"
+                f"Expected `ruff` undefined-symbol check & historical replay to flag `get_spec_missing_import` and rejected historical mature node: {pf_rot}"
             )
 
         import ast as std_ast
@@ -5886,7 +5886,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
         outer_wf.publish_agent_states()
 
         # Populate realistic inner `ExplorationPool` with `#0` ceiling, `#1` zero-valid crash, and `#2`
-        # retired sub-metric near-winner (`beats_any_mature_frontier=True`) to verify 3-gate forensics!
+        # retired sub-metric near-winner (`beats_any_mature_frontier=True`) to verify inner trajectory digest!
         from forersi.workflow_runtimes.experiment_report import (
             ExperimentMetricResult,
             MetricTarget,
@@ -5989,7 +5989,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             task_revision_number=1,
             record_entry="# Node #2\n",
         )
-        # Verify live in-flight transcript penetration (`offset_chars=0` Turn-1 head + grep) & 3-gate digest!
+        # Verify live in-flight transcript inspection (`offset_chars=0` Turn-1 head + grep) & inner digest!
         inner_digest = await inspect_session_trajectories(
             mode="digest",
             session_path=inner_live_name,
@@ -6023,7 +6023,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             or len(dig_exp.get("workflow_cohorts", ())) != 1  # type: ignore[union-attr]
         ):
             raise AssertionError(
-                f"Expected Layer-2 forensic x-ray (retired sub-metric win #2, crash count 1, cohorts, head slice): {inner_digest}"
+                f"Expected Layer-2 inner session digest (retired sub-metric win #2, crash count 1, cohorts, head slice): {inner_digest}"
             )
 
         # Verify zero-LLM `InnerSessionMonitor` wakes immediately on `early_first_wave_activity`.
@@ -6148,7 +6148,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 "# Inference Workflow Profile\n\n"
                 "- Roles: Coordinator, Explorer, Checker, Experimenter, Watchdog.\n"
                 "- Explorer standard: run <30s shape & assert_close probes across C=1 and C=16 before queueing cluster runs.\n"
-                "- Yardsticks: #0 crash rate 60%, target <10%.\n"
+                "- Baseline & target: #0 crash rate 60%, target <10%.\n"
             ),
             target_inner_session=inner_live_name,
             target_metrics=wf_metric_targets,

@@ -534,7 +534,7 @@ async def review_workflow_candidate(
 
     Inspect the candidate's unified diff (`explorations/<id>-<name>/workspace.patch` and
     `archive/rev-<k>*.patch`), complete modified files, untouched upstream callers and downstream
-    consumers, symmetric paths, resident prompt deltas, and counterfactual historical replay before
+    consumers, symmetric paths, resident prompt deltas, and historical-node validation replay before
     deciding:
     - `approved=True`: marks `#ID` `'approved'` so `Supervisor` can immediately deploy it via
       `manage_inner_session` (`start`, `hot_switch`, `resume`, or `relaunch_with_reference`) in the
@@ -1096,7 +1096,7 @@ async def submit_workflow_candidate(
     """Preflight, archive (`archive/rev-<k>/` + `workspace.patch`), and submit `candidate_id` to `Supervisor`.
 
     Runs `<5s` `preflight_workflow_directory` (`ruff`, `.j2` block validation, `StrictUndefined`
-    rendering, `WorkflowOverlay` smoke, and counterfactual historical replay), snapshots the full
+    rendering, `WorkflowOverlay` smoke, and historical-node validation replay), snapshots the full
     submitted revision under `explorations/<id>-<name>/archive/rev-<k>/` (preserving prior `rev-1..k-1`
     code across every rework or modification), writes exact unified diffs, and wakes `Supervisor`
     for pre-cut-in review. When creating cold-start `#0` (`shared/workflow_profile.md` does not yet
