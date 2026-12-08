@@ -1400,6 +1400,13 @@ class ProgressDivider(Static):
             self.refresh()
             event.stop()
 
+    def on_mouse_release(self, _event: events.MouseRelease) -> None:
+        """Clear drag styling cleanly if mouse capture is released externally."""
+        if self.dragging:
+            self.dragging = False
+            self.remove_class("-dragging")
+            self.refresh()
+
 
 def scrollbar_thumb_metrics(
     track_size: int,

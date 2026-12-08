@@ -332,6 +332,36 @@ impl App {
             .state
             .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
             .and_then(|runtime| runtime.scroll_metrics())
+            .or_else(|| {
+                let terminal_id = self
+                    .state
+                    .workspaces
+                    .get(ws_idx)
+                    .and_then(|ws| ws.pane_state(pane_id))
+                    .map(|p| &p.attached_terminal_id)?;
+                let terminal = self
+                    .state
+                    .terminals
+                    .get(terminal_id)
+                    .filter(|t| t.dormant && t.restore_error.is_none())?;
+                let raw = terminal.dormant_text.as_deref()?;
+                let inner_rect = self
+                    .state
+                    .view
+                    .pane_infos
+                    .iter()
+                    .find(|info| info.id == pane_id)
+                    .map(|info| info.inner_rect)
+                    .filter(|rect| rect.width > 0 && rect.height > 0)
+                    .unwrap_or_else(|| ratatui::layout::Rect::new(0, 0, 80, 24));
+                let (_, _, metrics) = crate::ui::dormant_pane_layout_and_metrics(
+                    raw,
+                    inner_rect,
+                    false,
+                    terminal.dormant_scroll_offset,
+                );
+                Some(metrics)
+            })
             .map(|metrics| crate::api::schema::PaneScrollInfo {
                 offset_from_bottom: metrics.offset_from_bottom as u64,
                 max_offset_from_bottom: metrics.max_offset_from_bottom as u64,
