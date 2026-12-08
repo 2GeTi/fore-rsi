@@ -31,6 +31,7 @@ from forersi.agent_runtimes.authentication import (
 from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
+    sanitize_conversation_scope,
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
@@ -359,6 +360,49 @@ class PiAgentRuntime(AgentRuntime):
                 await self.suspend_to_dormant_pane()
             return archived
 
+    async def stash_conversation(self, scope: str) -> bool:
+        """Move `session.jsonl` to `scope-<scope>.jsonl` so usage stays monotonic and resumable."""
+        safe = sanitize_conversation_scope(scope)
+        async with self.lifecycle, self.message_lock:
+            await self.prepare_for_conversation_reset()
+            stashed = False
+            self.session_id = None
+            record = self.session_directory / "session.jsonl"
+            if record.is_file():
+                scope_path = self.session_directory / f"scope-{safe}.jsonl"
+                if scope_path.is_file():
+                    scope_path.replace(self.session_directory / f"archive-{uuid4().hex}.jsonl")
+                record.replace(scope_path)
+                stashed = True
+            if self.workspace_id is not None and (stashed or not self.dormant):
+                await self.suspend_to_dormant_pane()
+            return stashed
+
+    async def activate_conversation(self, scope: str) -> bool:
+        """Swap `scope-<scope>.jsonl` back into `session.jsonl` for seamless in-node continuation."""
+        safe = sanitize_conversation_scope(scope)
+        async with self.lifecycle, self.message_lock:
+            scope_path = self.session_directory / f"scope-{safe}.jsonl"
+            if not scope_path.is_file():
+                return False
+            await self.prepare_for_conversation_reset()
+            self.session_id = None
+            record = self.session_directory / "session.jsonl"
+            if record.is_file():
+                record.replace(self.session_directory / f"archive-{uuid4().hex}.jsonl")
+            scope_path.replace(record)
+            if self.workspace_id is not None:
+                await self.suspend_to_dormant_pane()
+            return True
+
+    def release_stashed_conversation(self, scope: str) -> None:
+        """Archive `scope-<scope>.jsonl` once a node settles permanently."""
+        safe = sanitize_conversation_scope(scope)
+        scope_path = self.session_directory / f"scope-{safe}.jsonl"
+        if scope_path.is_file():
+            with suppress(OSError):
+                scope_path.replace(self.session_directory / f"archive-{uuid4().hex}.jsonl")
+
     def refresh_agent_config(self) -> None:
         """Rewrite `.instructions.md` when `max_subagents` changes on a live/parked Pi member."""
         instructions = self.get_agent_file_path(".instructions.md")
@@ -492,9 +536,24 @@ class PiAgentRuntime(AgentRuntime):
     def has_saved_member(
         cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
     ) -> bool:
-        """Return whether this Pi member already materialized `session.jsonl`."""
+        """Return whether this Pi member owns an active, stashed, or archived `.jsonl` conversation."""
         directory = cls.member_file_path(workflow_directory, workgroup_name, agent_name)
-        return (directory / "session.jsonl").is_file()
+        if not directory.is_dir():
+            return False
+        return any(
+            entry.is_file()
+            and entry.suffix == ".jsonl"
+            and (
+                entry.name == "session.jsonl"
+                or entry.name.startswith("scope-")
+                or entry.name.startswith("archive-")
+            )
+            for entry in directory.iterdir()
+        )
+
+    def has_saved_conversation(self) -> bool:
+        """Return whether this Pi member currently has an active `session.jsonl` to resume in place."""
+        return self.record_file.is_file()
 
     async def on_model_event(self, request: Request) -> Response:
         """Accept a model selection from this member's Pi extension over its private endpoint."""

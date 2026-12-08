@@ -38,7 +38,18 @@ error-swallowing shims),
 measure net progress simultaneously against the `#0` baseline, the strongest node per metric, and
 expected ceilings/targets (hardware/theoretical Roofline, industry-standard benchmark expectations, and per-candidate
 pre-run quantitative expectations, never sugarcoating `1%–4%` plateaus or large gaps below expected ceilings with
-baseline/weaker-parent deltas)—and audit counterfactual experiment selection opportunity cost live. Keep code boundaries deterministic and leave research/selection judgment to models: let
+baseline/weaker-parent deltas)—and audit counterfactual experiment selection opportunity cost live. Enforce three
+mandatory first-author live supervision gates before re-arming any background event watcher on a running session (never
+treating exit-0 passability or prose summaries as ground truth): (1) Hour-1 Ruler & Command Provenance Audit—open `#0`'s
+and early candidates' actual executed `experiment_commands`, wrapper scripts, and raw per-sample `artifacts/` to verify
+candidate checkouts actually loaded, compilation/JIT ran outside timed windows, per-sample completion times sit clear of
+timeout/grace truncation cliffs, and zero destructive self-inflicted early-stop gates exist; (2) Mid-Flight Full-File,
+Caller, & Transcript Audit—read complete modified modules, untouched upstream/downstream callers, and live native CLI
+transcripts (not waiting for settled reports) to catch multi-subsystem mega-diff bundling, dummy-only preflight gaps, or
+`0%`-hit paths early; and (3) Time-Weighted Multi-Unit Utilization & Near-Winner Excavation Audit—check
+`experiment_unit_seconds / (elapsed_seconds * total_units)` alongside sub-regime/sub-metric wins so idle units run
+parallel condition/ablation waves and proven sub-mechanisms are peeled off or excavated in place rather than lost inside
+retired compound branches or unverified mega-merges. Keep code boundaries deterministic and leave research/selection judgment to models: let
 `Experimenter`s self-select from the full pending queue ("选单制", claiming high-value/warm-compatible runs or returning
 duplicate/falsified items) instead of shoving pre-sorted items onto them via static Python dispatch formulas or
 obsolete-branch anti-starvation; avoid rushing `Explorer` research/direction turns into shallow tweaks; give `Watchdog`

@@ -123,6 +123,7 @@ class DefaultWorkflowCheckpoint(BaseModel):
     explorer_pool_slots: list[ExplorerSlotCheckpoint] = Field(default_factory=list)
     pending_conclusion_items: list[str] = Field(default_factory=list)
     pending_implementation_items: list[str] = Field(default_factory=list)
+    pending_implementation_feedback: dict[str, str] = Field(default_factory=dict)
     pending_continuation_parents: list[str] = Field(default_factory=list)
     requested_directions: list[str] = Field(default_factory=list)
     experiment_queue_hints: dict[str, ExperimentQueueHint] = Field(default_factory=dict)

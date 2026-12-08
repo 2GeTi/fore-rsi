@@ -56,17 +56,20 @@ async def return_queued_experiment(
     exploration_id: RequiredText,
     reason: RequiredText,
     retire: bool = True,
+    resources_released: bool = True,
     *,
     experimenter: "ExperimenterAgent",
 ) -> dict[str, object]:
-    """Return or retire an unstarted queued candidate without spending hardware runtime.
+    """Return or retire a candidate before valid benchmark measurement completes.
 
-    Use `retire=True` (default) when a queued candidate is a duplicate twin of an active or settled
-    run, repeats a mechanism already falsified by recent measurements, or has a pre-run expected
-    ceiling strictly below the current strongest node with no orthogonal synthesis value. Use
-    `retire=False` when a high-value candidate has a fixable pre-launch `experiment_spec` or
-    workspace defect that an Explorer should repair in-node before spending GPU hours. Cannot be
-    used on baseline `#0` or already-running jobs.
+    Use `retire=True` (default) when an unstarted queued candidate is a duplicate twin of an active
+    or settled run, repeats a mechanism already falsified by recent measurements, or has a pre-run
+    expected ceiling strictly below the current strongest node with no orthogonal synthesis value.
+    Use `retire=False` to fast-bounce a candidate straight back to its author Explorer's warm
+    coding conversation (skipping full report/conclusion ceremony and zeroing progress-streak
+    penalties) whenever pre-launch inspection OR a pre-measurement build/import/startup smoke fails
+    before producing benchmark metrics (`resources_released=True` required once processes/locks are
+    stopped). Cannot be used on baseline `#0`.
     """
     in_step = experimenter.active_step_calls is not None
     if in_step:
@@ -79,6 +82,7 @@ async def return_queued_experiment(
             exploration_id,
             reason,
             retire=retire,
+            resources_released=resources_released,
         )
     except ValueError as error:
         raise ToolError(str(error)) from error

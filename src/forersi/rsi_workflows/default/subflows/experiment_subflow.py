@@ -63,6 +63,7 @@ from .experiment_leases import (
     describe_peer_runs,
     describe_warm_units,
     detach_member_warm_ownership,
+    detect_measurement_anomalies,
     free_units,
     free_units_excluding,
     interrupted_item_units,
@@ -164,6 +165,9 @@ class ExperimentSubflow:
         self.last_cleanup_attempt_at = 0.0
         self.consecutive_team_failures = 0
         self.consecutive_experiment_failures = 0
+        self.consecutive_fast_bounces = 0
+        self.reported_anomaly_keys: set[str] = set()
+        self.last_low_utilization_alert_at = 0.0
         self.dispatch_requested = asyncio.Event()
         self.tracking_changed = asyncio.Event()
 
@@ -632,8 +636,9 @@ class ExperimentSubflow:
         reason: str,
         *,
         retire: bool = True,
+        resources_released: bool = True,
     ) -> dict[str, object]:
-        """Return or retire an unstarted queued/claimed candidate without spending GPU runtime."""
+        """Return or retire a queued, claimed, or pre-measurement crashed candidate cleanly."""
         from ..workspaces import reclaim_retired_workspaces
 
         if (stop_reason := self.workflow.task.stop_reason) is not None:
@@ -654,28 +659,53 @@ class ExperimentSubflow:
             raise ValueError(
                 f"Item #{clean_id} is an interrupted run holding a resume pin; inspect and settle it directly."
             )
-        if entry.phase == "running":
-            raise ValueError(
-                f"Item #{clean_id} already has a tracked running job; stop it and call submit_experiment_report instead."
-            )
         if entry.phase == "cleanup_pending":
             raise ValueError(
                 f"Item #{clean_id} is awaiting cleanup confirmation; call confirm_experiment_cleanup instead."
             )
-        if entry.phase == "launching" and entry.owner is not member:
+        if entry.phase in ("launching", "running") and entry.owner is not member:
             holder = entry.owner.get_full_name() if entry.owner is not None else "another Experimenter"
-            raise ValueError(f"Item #{clean_id} is currently claimed by {holder}.")
+            raise ValueError(f"Item #{clean_id} is currently owned by {holder}.")
+        if entry.phase == "running":
+            if retire:
+                raise ValueError(
+                    f"Item #{clean_id} already started a process; use retire=False to fast-bounce a pre-measurement "
+                    "crash back to its Explorer, or call submit_experiment_report to settle measured findings."
+                )
+            if not resources_released:
+                raise ValueError(
+                    f"Stop processes and release locks for item #{clean_id} before fast-bouncing with resources_released=True."
+                )
+            if (
+                entry.running is not None
+                and entry.running.pid is not None
+                and is_tracked_pid_running(entry.running.pid, entry.running.pid_created_at)
+            ):
+                raise ValueError(
+                    f"Background process {entry.running.pid} for item #{clean_id} is still alive; "
+                    "terminate it and verify resources are clean before fast-bouncing."
+                )
 
         self.exploration_pool.get(clean_id)
         had_leased = bool(entry.leased_units)
+        was_running = entry.running is not None
+        held_units = entry.claimed_units(self.resource_units)
         self.entries.pop(clean_id, None)
+        if was_running:
+            self.tracking_changed.set()
+            for unit in held_units:
+                self.unit_warm_states.pop(unit, None)
+        mode = self.member_capacity.get(member)
+        if mode == "paused" or (mode == "multiplex_once" and not self.member_running_ids(member)):
+            self.member_capacity.pop(member, None)
         member.turn_claimed_ids.discard(clean_id)
         member.turn_settled_ids.add(clean_id)
         member.record_turn_node_id(clean_id)
         actor = member.get_full_name()
+        exploration = getattr(self.workflow, "exploration", None)
 
+        entry.completion.cancel()
         if retire:
-            entry.completion.cancel()
             stop_note = f"Retired from experiment queue by {actor}: {clean_reason}"
             self.exploration_pool.update(
                 clean_id,
@@ -685,7 +715,8 @@ class ExperimentSubflow:
                 branch_stop_reason=stop_note,
                 record_entry=f"\n**Retired from experiment queue ({actor}):** {clean_reason}\n",
             )
-            exploration = getattr(self.workflow, "exploration", None)
+            if exploration is not None:
+                exploration.release_node_conversations(clean_id)
             protected = (
                 exploration.active_continuation_parent_ids()
                 if exploration is not None
@@ -698,29 +729,36 @@ class ExperimentSubflow:
                 shared_cache=self.workflow.shared_cache,
             )
         else:
+            self.consecutive_fast_bounces += 1
+            bounce_feedback = (
+                f"Pre-measurement fast-bounce from {actor} (repair directly in-node and verify via "
+                f"shared/local preflight before re-submitting):\n\n{clean_reason}"
+            )
             self.exploration_pool.update(
                 clean_id,
                 status="exploring",
                 cleanup_pending=False,
-                experiment_result=(
-                    f"Returned unmeasured before hardware launch by {actor}:\n\n{clean_reason}"
-                ),
-                experiment_summary=f"Returned before launch: {clean_reason}"[:240],
+                experiment_result=None,
+                experiment_summary=f"Fast-bounced pre-measurement: {clean_reason}"[:240],
                 measurements=[],
-                record_entry=f"\n**Returned to Explorer before launch ({actor}):** {clean_reason}\n",
+                record_entry=f"\n**Returned to Explorer pre-measurement ({actor}):** {clean_reason}\n",
             )
-            if not entry.completion.done():
-                entry.completion.set_result(clean_id)
+            if exploration is not None:
+                exploration.enqueue_fast_fix_implementation(clean_id, feedback=bounce_feedback)
+            if self.consecutive_fast_bounces >= 2 and self.consecutive_fast_bounces % 2 == 0:
+                self.workflow.request_watchdog_review(
+                    f"{self.consecutive_fast_bounces} consecutive candidates fast-bounced before valid "
+                    "measurement; audit whether Explorers and shared/ preflight scripts are missing "
+                    "symbol, compilation, or command/startup verification."
+                )
 
         if had_leased:
             unblock_satisfied_deferrals(self, released_owner=member, exclude_item_id=clean_id)
         self.workflow.save_checkpoint()
         self.workflow.request_report_refresh()
         self.dispatch_requested.set()
-        if (exploration := getattr(self.workflow, "exploration", None)) is not None:
+        if exploration is not None:
             exploration.wake_dispatcher()
-        if hasattr(self.workflow, "exploration"):
-            self.workflow.exploration.wake_dispatcher()
         return {
             "exploration_id": clean_id,
             "status": "retired" if retire else "returned_to_explorer",
@@ -2039,22 +2077,56 @@ class ExperimentSubflow:
         )
         if any(m.status != "failed" for m in report.measurements):
             self.consecutive_experiment_failures = 0
-        elif report.measurements and report.resources_released:
+            self.consecutive_fast_bounces = 0
+        elif report.resources_released:
             self.consecutive_experiment_failures += 1
             node_failures = self.exploration_pool.archived_attempt_count(exploration_item_id) + 1
-            if (
+            fast_crash = measured_seconds is not None and measured_seconds < 120
+            if fast_crash and self.consecutive_experiment_failures >= 2:
+                self.workflow.request_watchdog_review(
+                    f"{self.consecutive_experiment_failures} consecutive experiments failed rapidly "
+                    f"(latest #{exploration_item_id} in {measured_seconds}s with zero valid metrics); "
+                    "audit command/path provenance, shared preflight checks, and fast-bounce usage."
+                )
+            elif (
                 self.consecutive_experiment_failures >= 3
                 and self.consecutive_experiment_failures % 3 == 0
             ):
                 self.workflow.request_watchdog_review(
-                    f"{self.consecutive_experiment_failures} consecutive experiments recorded only "
-                    "failed measurements; audit shared environment, harness, or preflight gaps."
+                    f"{self.consecutive_experiment_failures} consecutive experiments recorded no valid "
+                    "measurements; audit shared environment, command provenance, or preflight gaps."
                 )
             elif node_failures >= 3 and node_failures % 3 == 0:
                 self.workflow.request_watchdog_review(
                     f"Item #{exploration_item_id} failed {node_failures} in-node experiment "
                     "attempts; audit whether repeated preflight or harness bugs are burning compute."
                 )
+
+        if cleanup_evidence is None and exploration_item_id != BASELINE_ID:
+            for anom_key, anom_msg in detect_measurement_anomalies(self.exploration_pool):
+                if anom_key not in self.reported_anomaly_keys:
+                    self.reported_anomaly_keys.add(anom_key)
+                    self.workflow.request_watchdog_review(anom_msg)
+            total_units = len(self.resource_units)
+            elapsed = self.workflow.task.elapsed_seconds
+            now_mono = monotonic()
+            if (
+                total_units >= 2
+                and elapsed >= 600.0
+                and now_mono - self.last_low_utilization_alert_at >= 900.0
+            ):
+                unit_secs = sum(
+                    it.total_experiment_seconds() * max(1, it.required_units)
+                    for it in self.exploration_pool.list()
+                )
+                ratio = unit_secs / (elapsed * total_units)
+                if ratio < 0.40:
+                    self.last_low_utilization_alert_at = now_mono
+                    self.workflow.request_watchdog_review(
+                        f"Time-weighted multi-unit utilization is {ratio:.0%} across {total_units} "
+                        "resource units; audit Experimenter/Explorer flow balance, warm preflight, "
+                        "and idle-unit parallel condition/ablation waves."
+                    )
 
         if not report.resources_released:
             if entry.mode == "team":
@@ -2211,6 +2283,8 @@ class ExperimentSubflow:
                     ),
                     branch_stop_reason=reason,
                 )
+                if (exploration := getattr(self.workflow, "exploration", None)) is not None:
+                    exploration.release_node_conversations(item_id)
             else:
                 self.exploration_pool.update(item_id, branch_stop_reason=reason)
 
@@ -2247,6 +2321,8 @@ class ExperimentSubflow:
             record_entry=f"\n**Retired from experiment queue (Watchdog):** {clean_reason}\n",
         )
         exploration = getattr(self.workflow, "exploration", None)
+        if exploration is not None:
+            exploration.release_node_conversations(clean_id)
         protected = (
             exploration.active_continuation_parent_ids()
             if exploration is not None

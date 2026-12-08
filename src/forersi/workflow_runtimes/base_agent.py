@@ -221,6 +221,7 @@ class BaseAgent:
     TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
     MAX_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 45.0
     DEFAULT_CONVERSATION_RESET_TOKENS: ClassVar[int] = 90_000
+    CONTINUOUS_CONVERSATION_RESET_TOKENS: ClassVar[int] = 180_000
 
     def __init__(
         self,
@@ -797,6 +798,44 @@ class BaseAgent:
         if reset:
             self.base_workflow.publish_agent_states()
         return reset
+
+    async def stash_conversation(self, scope: str) -> bool:
+        """Park this member's active native conversation under `scope` for later in-node resume."""
+        self.pending_tool_refresh = False
+        if (
+            self.state in (AgentState.RETIRED, AgentState.FAILED)
+            or self.agent_runtime.is_entry_pane
+            or self.agent_runtime.closed
+        ):
+            return False
+        stashed = await self.agent_runtime.stash_conversation(scope)
+        if stashed:
+            self.base_workflow.publish_agent_states()
+        return stashed
+
+    async def activate_conversation(self, scope: str) -> bool:
+        """Restore a stashed native conversation for `scope`, rotating cleanly if bloated."""
+        if (
+            self.state in (AgentState.RETIRED, AgentState.FAILED)
+            or self.agent_runtime.is_entry_pane
+            or self.agent_runtime.closed
+        ):
+            return False
+        activated = await self.agent_runtime.activate_conversation(scope)
+        if not activated:
+            return False
+        if await self.reset_conversation_if_bloated(
+            max_prompt_tokens=self.CONTINUOUS_CONVERSATION_RESET_TOKENS,
+            continuous=True,
+        ):
+            return False
+        self.base_workflow.publish_agent_states()
+        return True
+
+    def release_stashed_conversation(self, scope: str) -> None:
+        """Release any stashed handle for `scope` while retaining historical transcripts."""
+        if not self.agent_runtime.closed:
+            self.agent_runtime.release_stashed_conversation(scope)
 
     async def reset_conversation_if_bloated(
         self,

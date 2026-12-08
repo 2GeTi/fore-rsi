@@ -31,6 +31,7 @@ from forersi.agent_runtimes.authentication import (
 from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
+    sanitize_conversation_scope,
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
@@ -542,6 +543,21 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Stop any active headless `agy` turn runner before attaching an interactive TUI pane."""
         await stop_agy_headless_turn(self)
 
+    def record_history_id(self, conversation_id: str) -> None:
+        """Append `conversation_id` into `.history-ids` once so usage stays monotonic."""
+        history_file = self.get_agent_file_path(".history-ids")
+        existing_lines: list[str] = []
+        if history_file.is_file():
+            with suppress(OSError):
+                existing_lines = [
+                    line.strip()
+                    for line in history_file.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+        if conversation_id not in existing_lines:
+            existing_lines.append(conversation_id)
+            write_private_text(history_file, "\n".join(existing_lines) + "\n")
+
     async def reset_conversation(self) -> bool:
         """Archive the active `.id` into `.history-ids` so the next turn opens a clean session."""
         async with self.lifecycle, self.message_lock:
@@ -550,18 +566,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.sync_owned_conversations(current_id)
             archived = False
             if current_id is not None:
-                history_file = self.get_agent_file_path(".history-ids")
-                existing_lines: list[str] = []
-                if history_file.is_file():
-                    with suppress(OSError):
-                        existing_lines = [
-                            line.strip()
-                            for line in history_file.read_text(encoding="utf-8").splitlines()
-                            if line.strip()
-                        ]
-                if current_id not in existing_lines:
-                    existing_lines.append(current_id)
-                    write_private_text(history_file, "\n".join(existing_lines) + "\n")
+                self.record_history_id(current_id)
                 archived = True
             self.id_file.unlink(missing_ok=True)
             self.status_file.unlink(missing_ok=True)
@@ -572,6 +577,65 @@ class AntigravityAgentRuntime(AgentRuntime):
             if self.workspace_id is not None and (archived or not self.dormant):
                 await self.suspend_to_dormant_pane()
             return archived
+
+    async def stash_conversation(self, scope: str) -> bool:
+        """Park the active `agy` UUID at `.scope-<scope>.id` while keeping `.history-ids` updated."""
+        safe = sanitize_conversation_scope(scope)
+        async with self.lifecycle, self.message_lock:
+            current_id = self.native_session_id()
+            await self.prepare_for_conversation_reset()
+            self.sync_owned_conversations(current_id)
+            stashed = False
+            if current_id is not None:
+                self.record_history_id(current_id)
+                write_private_text(
+                    self.get_agent_file_path(f".scope-{safe}.id"),
+                    current_id + "\n",
+                )
+                stashed = True
+            self.id_file.unlink(missing_ok=True)
+            self.status_file.unlink(missing_ok=True)
+            self.conversation_id = None
+            self.transcript_published = False
+            self.expected_launch_id = None
+            self.reset_subagent_session_watermark()
+            if self.workspace_id is not None and (stashed or not self.dormant):
+                await self.suspend_to_dormant_pane()
+            return stashed
+
+    async def activate_conversation(self, scope: str) -> bool:
+        """Restore `.scope-<scope>.id` into `.id` so `agy` resumes `--resume <uuid>`."""
+        safe = sanitize_conversation_scope(scope)
+        async with self.lifecycle, self.message_lock:
+            scope_file = self.get_agent_file_path(f".scope-{safe}.id")
+            if not scope_file.is_file():
+                return False
+            try:
+                restored_id = str(UUID(scope_file.read_text(encoding="utf-8").strip()))
+            except (OSError, ValueError):
+                scope_file.unlink(missing_ok=True)
+                return False
+            current_id = self.native_session_id()
+            await self.prepare_for_conversation_reset()
+            self.sync_owned_conversations(current_id)
+            if current_id is not None:
+                self.record_history_id(current_id)
+            self.record_history_id(restored_id)
+            write_private_text(self.id_file, restored_id + "\n")
+            scope_file.unlink(missing_ok=True)
+            self.status_file.unlink(missing_ok=True)
+            self.conversation_id = restored_id
+            self.transcript_published = False
+            self.expected_launch_id = None
+            self.reset_subagent_session_watermark()
+            if self.workspace_id is not None:
+                await self.suspend_to_dormant_pane()
+            return True
+
+    def release_stashed_conversation(self, scope: str) -> None:
+        """Remove `.scope-<scope>.id` while preserving `.history-ids` and transcript mirrors."""
+        safe = sanitize_conversation_scope(scope)
+        self.get_agent_file_path(f".scope-{safe}.id").unlink(missing_ok=True)
 
     async def wait_for_operator_turn(self) -> None:
         """Wait for any running manual operator turn to settle before arming workflow step tools."""
@@ -880,16 +944,23 @@ class AntigravityAgentRuntime(AgentRuntime):
     def has_saved_member(
         cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
     ) -> bool:
-        """Return whether this Antigravity member owns a persisted `.id`, `.history-ids`, or `conversations/` tree."""
+        """Return whether this Antigravity member owns an active, stashed, or historical conversation."""
         id_path = cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".id")
         conv_dir = agy_member_conversations_dir(id_path)
+        base = id_path.with_suffix("")
+        parent = base.parent
         return (
             id_path.is_file()
             or cls.member_file_path(
                 workflow_directory, workgroup_name, agent_name, ".history-ids"
             ).is_file()
             or (conv_dir.is_dir() and any(conv_dir.iterdir()))
+            or (parent.is_dir() and any(parent.glob(f"{base.name}.scope-*.id")))
         )
+
+    def has_saved_conversation(self) -> bool:
+        """Return whether this Antigravity member currently has an active `.id` to `--resume`."""
+        return self.id_file.is_file() or self.conversation_id is not None
 
     async def is_healthy(self) -> bool:
         """Return whether the native `agy` terminal pane, headless runner, or dormant state is healthy."""

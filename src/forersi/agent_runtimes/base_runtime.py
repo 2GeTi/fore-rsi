@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import re
 import subprocess
 import sys
 import time
@@ -45,6 +46,7 @@ __all__ = [
     "AGENT_STATE_METADATA_KEY",
     "AgentRuntime",
     "MessageDeliveryMode",
+    "sanitize_conversation_scope",
 ]
 
 
@@ -439,6 +441,20 @@ class AgentRuntime(ABC):
         """Archive the active native conversation so the next turn starts from clean zero context."""
         return False
 
+    async def stash_conversation(self, scope: str) -> bool:
+        """Archive and bind the active native conversation under `scope` for later in-node resume."""
+        sanitize_conversation_scope(scope)
+        return await self.reset_conversation()
+
+    async def activate_conversation(self, scope: str) -> bool:
+        """Restore a conversation previously stashed under `scope`, returning True when resumed."""
+        sanitize_conversation_scope(scope)
+        return False
+
+    def release_stashed_conversation(self, scope: str) -> None:
+        """Release any stashed handle for `scope` while keeping historical transcripts for usage."""
+        sanitize_conversation_scope(scope)
+
     async def wait_for_operator_turn(self) -> None:
         """Wait for any human-submitted turn to settle before arming the next workflow step.
 
@@ -610,7 +626,7 @@ class AgentRuntime(ABC):
     def has_saved_member(
         cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
     ) -> bool:
-        """Return whether `cls` already owns a persisted conversation for `(workgroup_name, agent_name)`."""
+        """Return whether `cls` owns any active, stashed, or archived conversation for `(workgroup_name, agent_name)`."""
         return False
 
     @classmethod
@@ -636,7 +652,7 @@ class AgentRuntime(ABC):
         return latest
 
     def has_saved_conversation(self) -> bool:
-        """Return whether this `(workgroup_name, agent_name)` already owns a persisted conversation."""
+        """Return whether this member currently has an active persisted conversation to resume in place."""
         return self.has_saved_member(self.workflow_directory, self.workgroup_name, self.agent_name)
 
     async def is_healthy(self) -> bool:
@@ -1227,6 +1243,14 @@ class AgentRuntime(ABC):
         raise NotImplementedError(
             f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."
         )
+
+
+def sanitize_conversation_scope(scope: str) -> str:
+    """Validate and normalize a node/task conversation stash key into a safe filename token."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", scope.strip()).strip("._-")
+    if not cleaned:
+        raise ValueError(f"Conversation stash scope must contain alphanumeric characters: {scope!r}")
+    return cleaned
 
 
 def tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> bool:
