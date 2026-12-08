@@ -904,7 +904,7 @@ class ExplorationSubflow:
                 self.workflow.save_checkpoint()
                 self.wake_dispatcher()
                 return await self.drive_item(slot, ready_id, reset_on_entry=True)
-            if not self.can_start_new_direction():
+            if not self.can_start_new_direction(already_selected=True):
                 if slot.explorer is not None:
                     with suppress(OSError, RuntimeError):
                         await slot.explorer.stash_conversation(f"node-{selected}")
@@ -1454,21 +1454,37 @@ class ExplorationSubflow:
     # `explorers` pool sizing, backpressure, concurrency gates, and recovery
     # ------------------------------------------------------------------
 
-    def can_start_new_direction(self) -> bool:
+    def can_start_new_direction(self, *, already_selected: bool = False) -> bool:
         """Apply async queue backpressure once one full next wave is pre-staged or endgame drains."""
         exp_subflow = getattr(self.workflow, "experiments", None)
         if exp_subflow is None:
             return True
         waiting = len(exp_subflow.unassigned_waiting_ids)
         remaining = self.workflow.task.remaining_time_seconds
-        if (
-            remaining is not None
-            and (waiting > 0 or bool(exp_subflow.entries))
-            and exp_subflow.estimated_new_run_completion_seconds() >= remaining * 0.85
-        ):
-            # When active + queued hardware work already fills >= 85% of the remaining time budget,
-            # avoid spending tokens opening new branches that cannot drain before deadline.
-            return False
+        if remaining is not None:
+            if (
+                (waiting > 0 or bool(exp_subflow.entries))
+                and exp_subflow.estimated_new_run_completion_seconds() >= remaining * 0.85
+            ):
+                # When active + queued hardware work already fills >= 85% of the remaining time budget,
+                # avoid spending tokens opening new branches that cannot drain before deadline.
+                return False
+            if not already_selected and not self.has_pending_implementations():
+                est_branch = exp_subflow.estimated_new_branch_valid_seconds()
+                if est_branch is not None and est_branch >= remaining * 0.9:
+                    has_live_execution = (
+                        bool(exp_subflow.entries)
+                        or bool(self.ready_to_conclude)
+                        or any(
+                            not s.dormant
+                            and s.idle_search_state is None
+                            and not s.waiting_on_backpressure
+                            and s.item_id is not None
+                            for s in self.slots.values()
+                        )
+                    )
+                    if has_live_execution:
+                        return False
         if waiting == 0:
             return True
         quota = self.explorer_pool_quota()

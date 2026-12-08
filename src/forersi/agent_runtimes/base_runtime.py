@@ -622,6 +622,22 @@ class AgentRuntime(ABC):
             self.closed = True
             await self.release_runtime(fast=fast)
 
+    async def handoff_to_dormant(self) -> None:
+        """Close a standby viewer runtime while keeping its sidebar pane dormant for resumed adoption."""
+        async with self.lifecycle, self.message_lock:
+            self.closed = True
+            manager = get_pane_activation_manager(self.terminal_session_name)
+            manager.unregister(self)
+            try:
+                await self.remove_failed_pane()
+                if not self.dormant and self.workspace_id is not None:
+                    await self.suspend_to_dormant_pane()
+                    manager.unregister(self)
+                elif not self.dormant:
+                    await self.stop_agent_runtime(fast=True)
+            finally:
+                await self.tool_mcp_host.unpublish(self.tool_mcp)
+
     @classmethod
     def has_saved_member(
         cls, workflow_directory: Path, workgroup_name: str, agent_name: str,

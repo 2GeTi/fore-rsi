@@ -371,31 +371,63 @@ pub(super) fn render_pane_surface(
                         } else {
                             (0, 0)
                         };
-                        let content_revision = runtime.map_or(0, |runtime| {
-                            let after = runtime.content_seq();
-                            if content_revisions_before
-                                .get(&pane.id)
-                                .is_some_and(|&(_, before)| before == after)
-                                && after.is_multiple_of(2)
-                            {
-                                after
-                            } else {
-                                after | 1
-                            }
-                        });
+                        let dormant_terminal = if runtime.is_none() {
+                            app.state
+                                .workspaces
+                                .get(workspace_index)
+                                .and_then(|ws| ws.tabs.get(target.tab_index))
+                                .and_then(|tab| tab.terminal_id(pane.id))
+                                .and_then(|id| app.state.terminals.get(id))
+                                .filter(|t| t.restore_error.is_none() && t.dormant_text.is_some())
+                        } else {
+                            None
+                        };
+                        let content_revision = runtime.map_or_else(
+                            || {
+                                dormant_terminal
+                                    .map_or(0, |terminal| terminal.revision.saturating_mul(2))
+                            },
+                            |runtime| {
+                                let after = runtime.content_seq();
+                                if content_revisions_before
+                                    .get(&pane.id)
+                                    .is_some_and(|&(_, before)| before == after)
+                                    && after.is_multiple_of(2)
+                                {
+                                    after
+                                } else {
+                                    after | 1
+                                }
+                            },
+                        );
+                        let scroll_metrics = runtime
+                            .and_then(|runtime| runtime.scroll_metrics())
+                            .or_else(|| {
+                                dormant_terminal.and_then(|terminal| {
+                                    let raw = terminal.dormant_text.as_deref()?;
+                                    let (_, _, metrics) =
+                                        crate::ui::dormant_pane_layout_and_metrics(
+                                            raw,
+                                            pane.inner_rect,
+                                            false,
+                                            terminal.dormant_scroll_offset,
+                                        );
+                                    Some(metrics)
+                                })
+                            });
                         protocol::PaneSurfacePane {
                             pane_id,
                             content_revision,
                             rect: pane.rect.into(),
                             inner_rect: pane.inner_rect.into(),
                             scrollbar_rect: pane.scrollbar_rect.map(Into::into),
-                            scroll: runtime.and_then(|runtime| runtime.scroll_metrics()).map(
-                                |metrics| protocol::PaneSurfaceScrollMetrics {
+                            scroll: scroll_metrics.map(|metrics| {
+                                protocol::PaneSurfaceScrollMetrics {
                                     offset_from_bottom: metrics.offset_from_bottom as u64,
                                     max_offset_from_bottom: metrics.max_offset_from_bottom as u64,
                                     viewport_rows: metrics.viewport_rows as u64,
-                                },
-                            ),
+                                }
+                            }),
                             focused: pane.is_focused,
                             mouse_reporting,
                             sgr_pixel_mouse,

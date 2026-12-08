@@ -75,8 +75,36 @@ uv build
 
 日常开发基于 `develop` 分支推进。除维护者另有说明的发布分支修复外，请将功能、修复、重构与文档类 Pull Request 的目标分支设为 `develop`。
 
-- 每个 Pull Request 聚焦单一职责。若改动涉及公开 SDK 接口、CLI 参数、会话存储结构或角色生命周期边界，请先提交 Issue 与维护者讨论方案。
-- Pull Request 标题使用简短英文，以 `[Feature]`、`[Bugfix]`、`[Refactor]` 或 `[Docs]` 等分类前缀开头；Git 提交信息使用英文撰写。
-- 在描述中清晰说明问题背景、改动后的行为以及实际运行的验证命令。
+外部贡献者应从派生仓库（fork）提交 Pull Request。有主仓库写权限的维护者可以为每个 Pull Request 在主仓库创建一个短期分支。不要额外创建用于 CI 中转或刷新检查的分支；Pull Request 合并或关闭后应立即删除源分支。主仓库中的其他分支仅用于承载明确的长期开发任务及其多个关联 Pull Request。
 
-提交至 ForeRSI 的贡献遵循 [Apache License 2.0](LICENSE) 许可证发布。
+使用 [PR 模板](.github/PULL_REQUEST_TEMPLATE_zh.md)（或[英文模板](.github/PULL_REQUEST_TEMPLATE.md)），保留 `TLDR`、`目的`（`Purpose`）和 `验证`（`Validation`），并删除不适用的章节。每个 Pull Request 聚焦单一职责，将改动动机与具体实现概要分开书写。若改动涉及公开 SDK 接口、CLI 参数、会话存储结构、角色生命周期边界或常驻 CI 任务，请先创建 Issue 或标题为 `[Proposal] RFC: <简短标题>` 的设计提案与维护者对齐方向。
+
+面向用户的行为、命令、配置或状态输出发生变化时，应同步更新相关的中英文文档与示例。Pull Request 尚未准备好接受完整评审前，请保持草稿（Draft）状态。
+
+提交者对所提交的全部代码负责（包括 AI 辅助生成的改动）。请逐行核查修改内容、确认来源与许可证合规，并在验证章节中仅记录实际执行过的命令、环境与结果，不复制冗长的原始执行日志。切勿提交密钥、模型凭据、私有服务器地址、个人绝对路径或本地运行产物。
+
+## 分支与提交信息
+
+分支名称应简短说明目的，例如：
+
+```text
+feat/standby-native-cli-wakeups
+fix/scheduler-inbox-failover
+docs/contributing-guide
+refactor/workflow-tool-bindings
+```
+
+Pull Request 标题与 Git 提交信息统一使用英文并遵循 Conventional Commits 规范：
+
+```text
+feat(default-workflow): preserve metric-leading frontier checkouts
+fix(terminal): enable scrollback and scrollbar drag on dormant panes
+refactor(tui): align horizontal scrollbar hit boxes in Work progress
+docs: add pull request templates and contributor guidelines
+```
+
+常用前缀包括 `feat`、`fix`、`docs`、`refactor`、`perf`、`ci` 和 `chore`。提交信息应准确描述实际变化，避免使用 `update` 或 `fix issues` 等笼统表述。
+
+## 许可证
+
+提交至 ForeRSI 的贡献将按照仓库的 [Apache License 2.0](LICENSE) 许可证发布。请确保你有权提交所包含的全部代码、文档与测试材料。

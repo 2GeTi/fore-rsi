@@ -31,7 +31,7 @@ from forersi.agent_runtimes.usage import (
     format_token_count,
     format_usd,
 )
-from forersi.config import WorkflowConfig
+from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
 from forersi.reporting.task_report import write_task_report
@@ -200,6 +200,7 @@ class DefaultWorkflow(BaseWorkflow):
         self.syncing_overlay_team = False
         self.overlay_resync_task: asyncio.Task[None] | None = None
         self.checker_pool: CheckerPool | None = None
+        self.standby_viewer_runtimes: list[ object ] = []
         self.exploration: ExplorationSubflow
         self.experiments: ExperimentSubflow
 
@@ -274,26 +275,29 @@ class DefaultWorkflow(BaseWorkflow):
         # Stage 1: Launch the user-facing Coordinator (paused in standby so Work progress keeps focus).
         if self.standby:
             from forersi.agent_runtimes.saved_transcript import (
-                mount_saved_member_panes,
+                mount_standby_member_runtimes,
             )
 
             expected_coord = self.checkpoint.coordinator_name or CoordinatorAgent.role_name.lower()
-            coordinator, _ = await asyncio.gather(
+            coordinator, standby_runtimes = await asyncio.gather(
                 self.start_entry_agent(
                     CoordinatorAgent,
                     workspace_id,
                     focus_pane=False,
                     initial_state=AgentState.PAUSED,
                 ),
-                mount_saved_member_panes(
-                    self.session_directory.name,
+                mount_standby_member_runtimes(
                     self.session_directory,
                     workspace_id,
+                    tool_mcp_host=self.tool_mcp_host,
+                    default_harness=self.config.harness_or_default,
+                    role_configs=self.saved_standby_role_configs(),
                     paused_members=self.paused_checkpoint_members(),
                     skip_members=((self.workgroups.global_workgroup.workgroup_name, expected_coord),),
                 ),
             )
             self.coordinator = coordinator
+            self.standby_viewer_runtimes = list(standby_runtimes)
         else:
             coordinator = await self.start_entry_agent(
                 CoordinatorAgent,
@@ -395,6 +399,7 @@ class DefaultWorkflow(BaseWorkflow):
                         )
             if self.was_activated or paused_by_fault:
                 self.finalize_progress(completed=completed, task_stop=task_stop)
+            await self.release_standby_viewer_runtimes(preserve_panes=False)
             if self.stop_requested.is_set():
                 # Give `ToolMcpHost` time to flush the `stop_workflow` HTTP reply to the Coordinator CLI.
                 await asyncio.sleep(0.25)
@@ -425,6 +430,45 @@ class DefaultWorkflow(BaseWorkflow):
             if slot.explorer_name:
                 paused.add((EXPLORERS_WORKGROUP_NAME, slot.explorer_name))
         return paused
+
+    def saved_standby_role_configs(self) -> dict[str, AgentConfig]:
+        """Resolve one default `AgentConfig` per team role from the saved `TaskRevision` for standby viewing."""
+        configs: dict[str, AgentConfig] = {}
+        default_harness = self.config.harness_or_default
+        if (existing_revision := self.task.current_task) is None:
+            return configs
+        saved_team = existing_revision.task_submission.agent_team
+        for role_name, allocations in self.effective_team_roles(saved_team.roles).items():
+            for allocation in allocations:
+                if allocation.quota == 0:
+                    continue
+                configs[role_name] = AgentConfig(
+                    harness=allocation.harness or default_harness,
+                    model=allocation.model,
+                    effort=allocation.effort,
+                    max_subagents=allocation.max_subagents,
+                    context_window_tokens=saved_team.effective_context_window_tokens,
+                    auto_compact_percent=saved_team.effective_auto_compact_percent,
+                )
+                break
+        return configs
+
+    async def release_standby_viewer_runtimes(self, *, preserve_panes: bool) -> None:
+        """Close standby viewer runtimes, preserving dormant panes in place when resuming live work."""
+        if not self.standby_viewer_runtimes:
+            return
+        runtimes = list(self.standby_viewer_runtimes)
+        self.standby_viewer_runtimes.clear()
+        if preserve_panes:
+            await asyncio.gather(
+                *(rt.handoff_to_dormant() for rt in runtimes),  # type: ignore[attr-defined]
+                return_exceptions=True,
+            )
+        else:
+            await asyncio.gather(
+                *(rt.close(fast=True) for rt in runtimes),  # type: ignore[attr-defined]
+                return_exceptions=True,
+            )
 
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
         """Bind read-only `--reference` sessions and gate Experimenter seed study until adoption resolves."""
@@ -467,6 +511,7 @@ class DefaultWorkflow(BaseWorkflow):
 
     async def activate_from_coordinator(self, *, force_search_slots: bool = False) -> None:
         """Promote a standby or awaiting-update workflow into live `RUNNING` execution."""
+        await self.release_standby_viewer_runtimes(preserve_panes=True)
         self.operator_pause_reason = None
         self.stop_reason = None
         self.can_clear_task_stop = False

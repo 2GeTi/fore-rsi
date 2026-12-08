@@ -748,6 +748,31 @@ async def verify_dormant_pane_and_persistent_ipc(
             pi_rt.release_stashed_conversation("node-5")
             if await pi_rt.activate_conversation("node-5"):
                 raise AssertionError("Expected `activate_conversation` to return False after release.")
+            from forersi.utils.terminal import ensure_terminal_pane
+
+            long_dormant = "\x1b[1;36mexplorers/explorer-8\x1b[0m\n\n" + "".join(
+                f"scroll-line-{i:03d}\n" for i in range(60)
+            )
+            await ensure_terminal_pane(
+                pi_rt.terminal_session_name,
+                key=pi_rt.pane_key,
+                working_directory=tmp_root,
+                workspace_id=workspace_id,
+                label="explorers/explorer-8",
+                dormant=True,
+                dormant_text=long_dormant,
+            )
+            assert pi_rt.pane_id is not None
+            scroll_res = await call_terminal_rpc(
+                pi_rt.terminal_session_name,
+                "pane.scroll",
+                {"pane_id": pi_rt.pane_id, "offset_from_bottom": 12},
+            )
+            scroll_info = (scroll_res or {}).get("pane", {}).get("scroll")
+            if not isinstance(scroll_info, dict) or scroll_info.get("offset_from_bottom") != 12:
+                raise AssertionError(
+                    f"Expected `pane.scroll` on dormant pane to return offset_from_bottom=12, got: {scroll_res}"
+                )
 
             await claude_rt.start(workspace_id, initial_state="sleeping", is_entry=False, system_prompt="Checker")
             old_claude_id = claude_rt.native_session_id()
@@ -3915,7 +3940,88 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                 f"Expected metric collision & split-signal anomalies in Watchdog snapshot: "
                 f"anoms={detected_anoms}, snap={snap_wd}"
             )
-        _ = anom_b
+        from forersi.reporting.frontier_brief import write_frontier_brief
+        from forersi.rsi_workflows.default.workspaces import reclaim_retired_workspaces
+
+        leader_ws = wf.workspaces_directory / f"{anom_a}-cliff-a"
+        leader_ws.mkdir(parents=True, exist_ok=True)
+        (leader_ws / "kernel.py").write_text("x = 1\n", encoding="utf-8")
+        ordinary_ws = wf.workspaces_directory / f"{anom_b}-cliff-b"
+        ordinary_ws.mkdir(parents=True, exist_ok=True)
+        (ordinary_ws / "kernel.py").write_text("x = 2\n", encoding="utf-8")
+        wf.exploration_pool.update(anom_a, code_workspace_path=str(leader_ws))
+        wf.exploration_pool.update(anom_b, code_workspace_path=str(ordinary_ws))
+        reclaimed_ids = reclaim_retired_workspaces(wf.exploration_pool, wf.workspaces_directory)
+        if anom_a in reclaimed_ids or not leader_ws.is_dir() or anom_b not in reclaimed_ids:
+            raise AssertionError(
+                f"Expected metric-leading retired checkout #{anom_a} preserved and #{anom_b} reclaimed, "
+                f"got reclaimed={reclaimed_ids}"
+            )
+        for pad_idx in range(14):
+            wf.exploration_pool.add(
+                ExplorationItem(
+                    name=f"Pad-Settled-{pad_idx}",
+                    description="Padding settled node",
+                    parent_exploration_ids=["0"],
+                    status="retired",
+                ),
+                task_revision_number=1,
+            )
+        brief_path = write_frontier_brief(wf.exploration_pool, "Maximize throughput")
+        brief_text = brief_path.read_text(encoding="utf-8")
+        if (
+            f"`#{anom_a}` Cliff-A" not in brief_text
+            or f"#{anom_a} Cliff-A [retired, metric leader]" not in brief_text
+        ):
+            raise AssertionError(
+                f"Expected metric-leading retired node #{anom_a} in Exploration Graph and pinned in frontier_brief.md:\n{brief_text}"
+            )
+        synth_child_ws = wf.workspaces_directory / "active-synth-child"
+        synth_child_ws.mkdir(parents=True, exist_ok=True)
+        (synth_child_ws / "kernel.py").write_text("x = 3\n", encoding="utf-8")
+        synth_child_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Active-Synth-Child",
+                description="Active multi-parent synthesis reading secondary retired parent checkout",
+                parent_exploration_ids=["0", anom_a],
+                code_workspace_path=str(synth_child_ws),
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        wf.exploration_pool.add(
+            ExplorationItem(
+                name="New-Metric-Leader",
+                description="Overtakes Cliff-A while Active-Synth-Child is still implementing",
+                parent_exploration_ids=["0"],
+                status="mature",
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="p95_interactivity",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=999.0,
+                        evidence="new.json",
+                    )
+                ],
+            ),
+            task_revision_number=1,
+        )
+        reclaimed_during_synth = reclaim_retired_workspaces(wf.exploration_pool, wf.workspaces_directory)
+        if anom_a in reclaimed_during_synth or not leader_ws.is_dir():
+            raise AssertionError(
+                f"Expected active synthesis child #{synth_child_id} to protect secondary parent #{anom_a} "
+                f"even after `best_source` was overtaken, got reclaimed={reclaimed_during_synth}"
+            )
+        wf.exploration_pool.update(synth_child_id, status="retired")
+        reclaimed_after_synth = reclaim_retired_workspaces(wf.exploration_pool, wf.workspaces_directory)
+        if anom_a not in reclaimed_after_synth or leader_ws.is_dir():
+            raise AssertionError(
+                f"Expected overtaken retired parent #{anom_a} reclaimed once active child settled, "
+                f"got reclaimed={reclaimed_after_synth}"
+            )
 
         shared_dir = wf.session_directory / "shared"
         shared_dir.mkdir(parents=True, exist_ok=True)

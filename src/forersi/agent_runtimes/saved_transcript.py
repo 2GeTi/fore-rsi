@@ -10,27 +10,39 @@ import json
 import re
 import subprocess
 import tempfile
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from collections.abc import Set as AbstractSet
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from forersi.agent_runtimes import (
     HARNESS_STORAGE_DIRS,
+    create_agent_runtime,
     find_saved_member_harnesses,
     get_agent_runtime_class,
 )
 from forersi.agent_runtimes.usage_store import decode_member_entry, workgroup_rank
-from forersi.config import WorkflowConfig, read_ui_language, ui_language_path
+from forersi.config import (
+    AgentConfig,
+    WorkflowConfig,
+    read_ui_language,
+    ui_language_path,
+)
 from forersi.utils.terminal import (
     call_terminal_rpc,
     ensure_terminal_pane,
     run_terminal,
 )
 
+if TYPE_CHECKING:
+    from forersi.agent_runtimes.base_runtime import AgentRuntime
+    from forersi.agent_runtimes.tool_mcp import ToolMcpHost
+
 __all__ = [
     "discover_saved_members",
     "format_dormant_member_transcript",
     "mount_saved_member_panes",
+    "mount_standby_member_runtimes",
     "preview_pane_key",
     "remove_preview_pane",
     "render_saved_member_transcript",
@@ -97,6 +109,147 @@ async def mount_saved_member_panes(
         PREVIEW_TERMINAL_IDS.setdefault(terminal_session_name, {})[pkey] = pane["terminal_id"]
 
     await asyncio.gather(*(mount_member(wg, ag) for wg, ag in ordered))
+
+
+async def mount_standby_member_runtimes(
+    session_directory: Path,
+    workspace_id: str,
+    *,
+    tool_mcp_host: ToolMcpHost,
+    default_harness: str,
+    role_configs: Mapping[str, AgentConfig] = (),  # type: ignore[assignment]
+    paused_members: AbstractSet[tuple[str, str]] | None = None,
+    skip_members: Collection[tuple[str, str]] = (),
+) -> list[AgentRuntime]:
+    """Mount saved members dormant in `standby` and wake their native `--resume` CLI on sidebar focus.
+
+    Called by `DefaultWorkflow.run_workflow` when opening a paused or finished session in `standby`
+    mode. Keeps startup at `0` child PTYs (`<10 ms` scrollable dormant transcripts) while registering
+    each member's `AgentRuntime` with `PaneActivationManager` so clicking any member row in the left
+    sidebar immediately attaches its native CLI conversation view in place. Falls back to read-only
+    dormant panes for any harness whose CLI is unavailable on the viewing host.
+    """
+    skipped = set(skip_members)
+    members = discover_saved_members(session_directory) - skipped
+    if not members:
+        return []
+    ordered = sorted(
+        members,
+        key=lambda pair: (int(workgroup_order(pair[0])), pair[0], agent_sort_key(pair[1])),
+    )
+    configs_by_role = dict(role_configs) if role_configs else {}
+    resolved_specs: list[tuple[str, str, AgentConfig]] = []
+    unique_probes: dict[tuple[str, str | None], bool] = {}
+    for wg, ag in ordered:
+        saved_harnesses = find_saved_member_harnesses(session_directory, wg, ag)
+        harness = saved_harnesses[0] if saved_harnesses else default_harness
+        role_key = infer_member_role_name(wg, ag)
+        role_cfg = configs_by_role.get(role_key)
+        if role_cfg is not None and role_cfg.harness == harness:
+            cfg = AgentConfig(
+                harness=harness,
+                model=role_cfg.model,
+                effort=role_cfg.effort,
+                max_subagents=role_cfg.max_subagents,
+                context_window_tokens=role_cfg.context_window_tokens,
+                auto_compact_percent=role_cfg.auto_compact_percent,
+            )
+        else:
+            cfg = AgentConfig(
+                harness=harness,
+                model=role_cfg.model if role_cfg is not None and harness == default_harness else None,
+                effort=role_cfg.effort if role_cfg is not None and harness == default_harness else None,
+            )
+        probe_key = (harness, cfg.model if harness == "pi" else None)
+        unique_probes.setdefault(probe_key, False)
+        resolved_specs.append((wg, ag, cfg))
+
+    probe_keys = list(unique_probes)
+    probe_results = await asyncio.gather(
+        *(
+            get_agent_runtime_class(h).can_open_standby(model=m)
+            for h, m in probe_keys
+        ),
+        return_exceptions=True,
+    )
+    for key, ok in zip(probe_keys, probe_results):
+        unique_probes[key] = ok is True
+
+    cwd = Path(tempfile.gettempdir())
+    terminal_session_name = session_directory.name
+
+    async def mount_one(wg: str, ag: str, cfg: AgentConfig) -> AgentRuntime | None:
+        is_paused = paused_members is not None and (wg, ag) in paused_members
+        initial_state = "paused" if is_paused else "retired"
+        probe_key = (cfg.harness, cfg.model if cfg.harness == "pi" else None)
+        if unique_probes.get(probe_key, False):
+            runtime = create_agent_runtime(
+                cfg,
+                session_directory,
+                workgroup_name=wg,
+                agent_name=ag,
+                tool_mcp_host=tool_mcp_host,
+                tools=(),
+            )
+            if runtime.has_saved_conversation():
+                try:
+                    await runtime.start(
+                        workspace_id,
+                        initial_state=initial_state,
+                        is_entry=False,
+                        focus_pane=False,
+                    )
+                    return runtime
+                except Exception:  # noqa: BLE001 -- fall back cleanly to dormant transcript preview.
+                    await runtime.close(fast=True)
+
+        tokens = {
+            "forersi_group": wg,
+            "forersi_group_order": workgroup_order(wg),
+            "forersi_member": ag,
+        }
+        if is_paused:
+            tokens["forersi_state"] = "paused"
+        rendered = await asyncio.to_thread(
+            format_dormant_member_transcript, session_directory, wg, ag
+        )
+        pkey = preview_pane_key(wg, ag)
+        pane = await ensure_terminal_pane(
+            terminal_session_name,
+            key=pkey,
+            working_directory=cwd,
+            workspace_id=workspace_id,
+            label=f"{wg}/{ag}",
+            tokens=tokens,
+            dormant=True,
+            dormant_text=rendered,
+        )
+        PREVIEW_TERMINAL_IDS.setdefault(terminal_session_name, {})[pkey] = pane["terminal_id"]
+        return None
+
+    mounted = await asyncio.gather(*(mount_one(wg, ag, cfg) for wg, ag, cfg in resolved_specs))
+    return [rt for rt in mounted if rt is not None]
+
+
+def infer_member_role_name(workgroup_name: str, agent_name: str) -> str:
+    """Map `(workgroup_name, agent_name)` to its canonical `DefaultWorkflow` role name."""
+    prefix = agent_name.split("-", 1)[0].lower()
+    by_prefix = {
+        "coordinator": "Coordinator",
+        "watchdog": "Watchdog",
+        "explorer": "Explorer",
+        "checker": "Checker",
+        "experimenter": "Experimenter",
+    }
+    if prefix in by_prefix:
+        return by_prefix[prefix]
+    by_group = {
+        "watchdogs": "Watchdog",
+        "explorers": "Explorer",
+        "checkers": "Checker",
+        "experimenters": "Experimenter",
+    }
+    return by_group.get(workgroup_name, "")
 
 
 PREVIEW_TERMINAL_IDS: dict[str, dict[str, str]] = {}

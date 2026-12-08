@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 __all__ = [
     "archive_retired_workspace",
     "check_workspace_claim",
+    "frontier_leader_exploration_ids",
     "inside_directory",
     "read_bounded_markdown",
     "reclaim_retired_workspaces",
@@ -52,6 +53,18 @@ SKIPPED_ARCHIVE_DIRS = frozenset(
 )
 
 
+def frontier_leader_exploration_ids(pool: ExplorationPool) -> set[str]:
+    """Return non-baseline `exploration_id`s currently holding `best_source` on any catalog metric."""
+    leaders: set[str] = set()
+    for row in pool.comparison_catalog():
+        best_source = row.get("best_source")
+        if isinstance(best_source, str):
+            norm = best_source.strip().lstrip("#")
+            if norm and norm != BASELINE_ID:
+                leaders.add(norm)
+    return leaders
+
+
 def reclaim_retired_workspaces(
     pool: ExplorationPool,
     workspaces_directory: Path,
@@ -62,8 +75,9 @@ def reclaim_retired_workspaces(
     """Archive diffs (`workspace.patch`) and delete unreferenced `retired` workspaces.
 
     Called by `ExplorationSubflow.collect_finished_work` and `DefaultWorkflow.finalize_progress`
-    so `<session>/workspaces/` holds only `#0`, `mature` checkouts, active branches, and `retired`
-    parents awaiting an immediate `continue_exploration` handoff.
+    so `<session>/workspaces/` holds only `#0`, `mature` checkouts, active branches, current
+    metric-leading (`best_source`) checkouts, and `retired` parents awaiting an immediate
+    `continue_exploration` handoff.
     """
     if not workspaces_directory.is_dir():
         return []
@@ -72,15 +86,11 @@ def reclaim_retired_workspaces(
     if not items:
         return []
 
-    protected_ids = set(protected_parent_ids) | {BASELINE_ID}
+    protected_ids = (
+        set(protected_parent_ids) | {BASELINE_ID} | frontier_leader_exploration_ids(pool)
+    )
     for item in items:
-        if item.status in ("retired", "rejected") or not item.parent_exploration_ids:
-            continue
-        if not item.code_workspace_path:
-            protected_ids.update(item.parent_exploration_ids)
-            continue
-        cand_dir = Path(item.code_workspace_path)
-        if not cand_dir.is_dir() or not any(cand_dir.iterdir()):
+        if item.status not in ("retired", "rejected") and item.parent_exploration_ids:
             protected_ids.update(item.parent_exploration_ids)
     live_paths: list[Path] = []
     baseline_repo: Path | None = None
