@@ -455,10 +455,29 @@ class CodexAgentRuntime(AgentRuntime):
     def has_saved_member(
         cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
     ) -> bool:
-        """Return whether this Codex member already owns a registered native thread ID."""
+        """Return whether this Codex member owns an active, stashed, or archived native thread."""
+        record = cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".id")
         try:
-            record = cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".id")
-            return member_thread_id(workflow_directory, record) is not None
+            if member_thread_id(workflow_directory, record) is not None:
+                return True
+        except ValueError:
+            return False
+        base = record.with_suffix("")
+        parent = base.parent
+        if parent.is_dir() and any(parent.glob(f"{base.name}.scope-*.id")):
+            return True
+        with open_thread_index() as index:
+            row = index.execute(
+                "SELECT 1 FROM codex_thread_history WHERE workflow = ? AND member = ? LIMIT 1",
+                (str(workflow_directory), record.name),
+            ).fetchone()
+        return row is not None
+
+    def has_saved_conversation(self) -> bool:
+        """Return whether this Codex member currently has an active thread in `codex_threads`."""
+        try:
+            record = self.get_agent_file_path(".id")
+            return member_thread_id(self.workflow_directory, record) is not None
         except ValueError:
             return False
 

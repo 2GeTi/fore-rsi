@@ -698,6 +698,7 @@ async def verify_dormant_pane_and_persistent_ipc(
                         "role": "assistant",
                         "model": "gpt-5.4",
                         "provider": "openai",
+                        "content": [{"type": "text", "text": "Stashed node-5 implementation log"}],
                         "usage": {"input": 400, "output": 100, "cacheRead": 0, "cacheWrite": 0},
                     },
                 }) + "\n",
@@ -705,6 +706,24 @@ async def verify_dormant_pane_and_persistent_ipc(
             )
             if not await pi_rt.stash_conversation("node-5"):
                 raise AssertionError("Expected `PiAgentRuntime.stash_conversation` to park `session.jsonl`.")
+            if pi_rt.has_saved_conversation() or not PiAgentRuntime.has_saved_member(
+                rt_session_dir, "explorers", "explorer-8"
+            ):
+                raise AssertionError(
+                    "Expected stashed Pi member to report `has_saved_conversation=False` and `has_saved_member=True`."
+                )
+            from forersi.agent_runtimes.saved_transcript import (
+                discover_saved_members,
+                render_saved_member_transcript,
+            )
+
+            if ("explorers", "explorer-8") not in discover_saved_members(rt_session_dir) or (
+                "Stashed node-5 implementation log"
+                not in render_saved_member_transcript(rt_session_dir, "explorers", "explorer-8")
+            ):
+                raise AssertionError(
+                    "Expected `discover_saved_members` and `render_saved_member_transcript` to surface stashed `scope-node-5.jsonl`."
+                )
             if latest_member_prompt_tokens(rt_session_dir, "explorers", "explorer-8", "pi") != 0:
                 raise AssertionError("Expected active Pi prompt tokens to reset to 0 after stash.")
             pi_rt.record_file.write_text(
@@ -788,9 +807,28 @@ async def verify_dormant_pane_and_persistent_ipc(
             by_member = {(m.workgroup, m.agent): m.usage.total_tokens for m in summary.members}
             if by_member.get(("explorers", "explorer-8")) != 2000 or by_member.get(("checkers", "checker-8")) != 950:
                 raise AssertionError(f"Expected monotonic usage across archived/stashed conversations, got: {by_member}")
+            stashed_scope_id = "00000000-0000-0000-0000-000000000959"
+            stashed_owned_jsonl = old_owned_jsonl.parent / f"{stashed_scope_id}.jsonl"
+            stashed_owned_jsonl.write_text('{"message":{"role":"assistant","content":"stashed"}}\n', encoding="utf-8")
+            stashed_ext_link = ext_link_dir / f"{stashed_scope_id}.jsonl"
+            if os.name != "nt":
+                stashed_ext_link.symlink_to(stashed_owned_jsonl)
+                claude_rt.get_agent_file_path(".scope-node-9.session").write_text(
+                    json.dumps(
+                        {
+                            "id": stashed_scope_id,
+                            "native_profile": old_session_json["native_profile"],
+                            "transcript_link": str(stashed_ext_link),
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
             await ClaudeCodeAgentRuntime.remove_workflow_storage(rt_session_dir)
-            if os.name != "nt" and ext_link.is_symlink():
-                raise AssertionError("Expected `ClaudeCodeAgentRuntime.remove_workflow_storage` to unlink archived symlink.")
+            if os.name != "nt" and (ext_link.is_symlink() or stashed_ext_link.is_symlink()):
+                raise AssertionError(
+                    "Expected `ClaudeCodeAgentRuntime.remove_workflow_storage` to unlink both archived and stashed `.scope-*` symlinks."
+                )
 
             # Verify PTY-less headless turns for `ClaudeCodeAgentRuntime` (40 concurrent turns > PTY cap)
             # and `PiAgentRuntime` (`--mode rpc` IPC socket), plus post-turn dormant suspension.
@@ -3617,8 +3655,20 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                 f"drain={team.estimated_queue_drain_seconds()}, "
                 f"new_run={team.estimated_new_run_completion_seconds()}"
             )
-        if not team.cancel_queued_experiment(dup_queue_id, "Superseded by #10"):
-            raise AssertionError("Expected `cancel_queued_experiment` to retire unstarted queued item.")
+        released_scopes: list[str] = []
+        orig_release_scopes = wf.exploration.release_node_conversations
+        wf.exploration.release_node_conversations = (  # type: ignore[method-assign]
+            lambda item_id: (released_scopes.append(item_id), orig_release_scopes(item_id))[-1]
+        )
+        try:
+            if not team.cancel_queued_experiment(dup_queue_id, "Superseded by #10"):
+                raise AssertionError("Expected `cancel_queued_experiment` to retire unstarted queued item.")
+        finally:
+            wf.exploration.release_node_conversations = orig_release_scopes  # type: ignore[method-assign]
+        if dup_queue_id not in released_scopes:
+            raise AssertionError(
+                f"Expected `cancel_queued_experiment` to release stashed node conversation for {dup_queue_id}."
+            )
         await asyncio.sleep(0)
         if (
             dup_queue_id in team.entries
@@ -9474,7 +9524,10 @@ async def verify_checker_pool_and_subagents() -> None:
         test_slot.idle_search_state = None
         test_slot.enter_conclude(cont_parent_id)
         orig_conclude_exploration = slot_ex.conclude_exploration
+        orig_activate_conversation = slot_ex.activate_conversation
         orig_reset_conversation = slot_ex.reset_conversation
+        activated_scopes: list[str] = []
+        reset_calls = 0
 
         async def stub_conclude_continue(item_id_arg: str, feedback_arg: str | None) -> ConclusionDecision:
             del feedback_arg
@@ -9488,20 +9541,33 @@ async def verify_checker_pool_and_subagents() -> None:
                 publish=False,
             )
 
-        async def noop_reset() -> None:
-            return None
+        async def record_activate(scope_arg: str) -> bool:
+            activated_scopes.append(scope_arg)
+            return True
+
+        async def count_reset() -> bool:
+            nonlocal reset_calls
+            reset_calls += 1
+            return False
 
         slot_ex.conclude_exploration = stub_conclude_continue  # type: ignore[method-assign]
-        slot_ex.reset_conversation = noop_reset  # type: ignore[method-assign]
+        slot_ex.activate_conversation = record_activate  # type: ignore[method-assign]
+        slot_ex.reset_conversation = count_reset  # type: ignore[method-assign]
         try:
             cont_decision = await sub_wf.exploration.drive_item(
-                test_slot, cont_parent_id, reset_on_entry=False
+                test_slot, cont_parent_id, reset_on_entry=True
             )
         finally:
             slot_ex.conclude_exploration = orig_conclude_exploration  # type: ignore[method-assign]
+            slot_ex.activate_conversation = orig_activate_conversation  # type: ignore[method-assign]
             slot_ex.reset_conversation = orig_reset_conversation  # type: ignore[method-assign]
             sub_wf.exploration.settled_candidates_total = saved_settled_total
             sub_wf.exploration.startup_audit_requested = saved_startup_audit
+        if activated_scopes != [f"node-{cont_parent_id}"] or reset_calls != 0:
+            raise AssertionError(
+                f"Expected `drive_item(stage='conclude', reset_on_entry=True)` to resume `node-{cont_parent_id}` "
+                f"without calling `reset_conversation()`, got activated={activated_scopes}, resets={reset_calls}"
+            )
         if (
             not isinstance(cont_decision, NewExplorationRound)
             or cont_decision.required_parent_exploration_id != cont_parent_id

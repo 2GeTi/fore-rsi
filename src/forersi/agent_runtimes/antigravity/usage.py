@@ -346,6 +346,12 @@ def build_agy_dir_signature(agy_dir: Path) -> tuple[object, ...]:
             continue
         child_sig = stat_sig(child)
         tp_sig: tuple[object, ...] | None = None
+        parsed_member = decode_member_entry(child.name)
+        canonical_stem = (
+            encode_member_stem(parsed_member[0], parsed_member[1])
+            if parsed_member is not None
+            else child.stem
+        )
         if suffix == ".id":
             try:
                 cid = child.read_text(encoding="utf-8", errors="replace").strip()
@@ -353,7 +359,9 @@ def build_agy_dir_signature(agy_dir: Path) -> tuple[object, ...]:
                 cid = ""
             if cid:
                 root_cids.append(cid)
-                if (tp := find_agy_transcript(cid, agy_dir=agy_dir, member_stem=child.stem)) is not None:
+                if (
+                    tp := find_agy_transcript(cid, agy_dir=agy_dir, member_stem=canonical_stem)
+                ) is not None:
                     tp_sig = stat_sig(tp)
         elif suffix == ".history-ids":
             hist_sigs: list[tuple[str, tuple[int, int] | None]] = []
@@ -365,7 +373,7 @@ def build_agy_dir_signature(agy_dir: Path) -> tuple[object, ...]:
                 cid = raw_cid.strip()
                 if cid:
                     root_cids.append(cid)
-                    tp = find_agy_transcript(cid, agy_dir=agy_dir, member_stem=child.stem)
+                    tp = find_agy_transcript(cid, agy_dir=agy_dir, member_stem=canonical_stem)
                     hist_sigs.append((cid, stat_sig(tp) if tp is not None else None))
             tp_sig = tuple(hist_sigs)
         entries.append((child.name, child_sig, tp_sig))

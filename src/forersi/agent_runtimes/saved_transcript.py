@@ -213,6 +213,16 @@ def render_saved_member_transcript(
                 cid = id_path.read_text(encoding="utf-8").strip()
                 if cid:
                     candidate_ids.append(cid)
+            if id_path.parent.is_dir():
+                scope_ids = sorted(
+                    id_path.parent.glob(f"{id_path.stem}.scope-*.id"),
+                    key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
+                    reverse=True,
+                )
+                for scope_path in scope_ids:
+                    cid = scope_path.read_text(encoding="utf-8").strip()
+                    if cid and cid not in candidate_ids:
+                        candidate_ids.append(cid)
             history_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".history-ids"
             )
@@ -244,7 +254,10 @@ def render_saved_member_transcript(
                 return text
             if member_dir.is_dir():
                 archives = sorted(
-                    member_dir.glob("archive-*.jsonl"),
+                    [
+                        *member_dir.glob("scope-*.jsonl"),
+                        *member_dir.glob("archive-*.jsonl"),
+                    ],
                     key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
                     reverse=True,
                 )
@@ -263,6 +276,19 @@ def render_saved_member_transcript(
                         conv_ids.append(conv_id)
                 except (OSError, ValueError):
                     pass
+            if session_file.parent.is_dir():
+                scope_files = sorted(
+                    session_file.parent.glob(f"{session_file.stem}.scope-*.session"),
+                    key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
+                    reverse=True,
+                )
+                for scope_file in scope_files:
+                    try:
+                        scope_id = json.loads(scope_file.read_text(encoding="utf-8")).get("id")
+                        if isinstance(scope_id, str) and scope_id and scope_id not in conv_ids:
+                            conv_ids.append(scope_id)
+                    except (OSError, ValueError):
+                        continue
             history_file = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".history-sessions"
             )

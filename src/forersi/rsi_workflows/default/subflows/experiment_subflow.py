@@ -2283,6 +2283,8 @@ class ExperimentSubflow:
                     ),
                     branch_stop_reason=reason,
                 )
+                if (exploration := getattr(self.workflow, "exploration", None)) is not None:
+                    exploration.release_node_conversations(item_id)
             else:
                 self.exploration_pool.update(item_id, branch_stop_reason=reason)
 
@@ -2319,6 +2321,8 @@ class ExperimentSubflow:
             record_entry=f"\n**Retired from experiment queue (Watchdog):** {clean_reason}\n",
         )
         exploration = getattr(self.workflow, "exploration", None)
+        if exploration is not None:
+            exploration.release_node_conversations(clean_id)
         protected = (
             exploration.active_continuation_parent_ids()
             if exploration is not None

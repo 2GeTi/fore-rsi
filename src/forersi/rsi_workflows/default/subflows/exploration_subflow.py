@@ -136,6 +136,7 @@ class ExplorerSlot:
     concluding_item: bool = False
     active_llm_step: bool = False
     fresh_node_session: bool = False
+    needs_entry_reset: bool = False
     finish_review_attempts: int = 0
     rounds_without_progress: int = 0
     consecutive_aborted_rounds: int = 0
@@ -165,6 +166,7 @@ class ExplorerSlot:
         self.continuation_publish = False
         self.continuation_is_finish = False
         self.fresh_node_session = False
+        self.needs_entry_reset = False
 
     def enter_implement(
         self,
@@ -179,6 +181,7 @@ class ExplorerSlot:
         self.continuation_conclusion = None
         self.continuation_publish = False
         self.continuation_is_finish = False
+        self.needs_entry_reset = False
 
     def enter_conclude(self, item_id: str) -> None:
         """Transition into `conclude` once measurement or unmeasured implementation settles."""
@@ -187,6 +190,7 @@ class ExplorerSlot:
         self.continuation_conclusion = None
         self.continuation_publish = False
         self.continuation_is_finish = False
+        self.needs_entry_reset = False
 
     def enter_publication_review(
         self,
@@ -590,7 +594,7 @@ class ExplorationSubflow:
         restored = False
         with suppress(OSError, RuntimeError):
             restored = await explorer.activate_conversation(scope)
-        if not restored:
+        if not restored and explorer.agent_runtime.has_saved_conversation():
             with suppress(OSError, RuntimeError):
                 await explorer.reset_conversation()
         return restored
@@ -914,7 +918,9 @@ class ExplorationSubflow:
             self.workflow.save_checkpoint()
 
         assert slot.item_id is not None
-        return await self.drive_item(slot, slot.item_id, reset_on_entry=False)
+        reset_entry = slot.needs_entry_reset
+        slot.needs_entry_reset = False
+        return await self.drive_item(slot, slot.item_id, reset_on_entry=reset_entry)
 
     async def drive_item(
         self,
@@ -965,8 +971,7 @@ class ExplorationSubflow:
                         self.mark_baseline_settled()
                     return "task_stopped"
                 if needs_reset:
-                    with suppress(OSError, RuntimeError):
-                        await explorer.reset_conversation()
+                    await self.activate_or_reset_for_node(explorer, item_id)
                     needs_reset = False
                 conc_outcome = await self.conclude_item(
                     slot,
@@ -2136,6 +2141,7 @@ class ExplorationSubflow:
             and items_by_id[cid].experiment_result is None
         )
         known_names = {cp.explorer_name for cp in reconciled_slots}
+        rebound_slot_names: set[str] = set()
         for item_id, item in items_by_id.items():
             if (
                 item_id in claimed_items
@@ -2164,6 +2170,7 @@ class ExplorationSubflow:
                 free_cp.stage = "implement"
                 free_cp.item_id = item_id
                 claimed_items.add(item_id)
+                rebound_slot_names.add(free_cp.explorer_name)
             else:
                 self.workflow.agent_scheduler.agent_name_counters["explorer"] += 1
                 new_name = f"explorer-{self.workflow.agent_scheduler.agent_name_counters['explorer']}"
@@ -2173,6 +2180,7 @@ class ExplorationSubflow:
                         f"explorer-{self.workflow.agent_scheduler.agent_name_counters['explorer']}"
                     )
                 known_names.add(new_name)
+                rebound_slot_names.add(new_name)
                 reconciled_slots.append(
                     ExplorerSlotCheckpoint(
                         explorer_name=new_name,
@@ -2190,6 +2198,7 @@ class ExplorationSubflow:
         for cp in reconciled_slots:
             slot = ExplorerSlot(explorer_name=cp.explorer_name)
             slot.apply_checkpoint(cp)
+            slot.needs_entry_reset = cp.explorer_name in rebound_slot_names
             if cp.dormant:
                 self.stash_round_assignment(slot)
                 slot.dormant = True
@@ -2242,6 +2251,10 @@ class ExplorationSubflow:
 
     def clear_group_states(self) -> None:
         """Clear persistent slot and conclusion queues when the session finalizes completely."""
+        with suppress(OSError, RuntimeError):
+            for item in self.workflow.exploration_pool.list():
+                if item.exploration_id is not None:
+                    self.release_node_conversations(item.exploration_id)
         self.slots.clear()
         self.ready_to_conclude.clear()
         self.pending_implementation_items.clear()
