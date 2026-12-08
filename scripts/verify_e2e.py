@@ -1346,13 +1346,19 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     scripts_dir = Path(sys.executable).parent
     expected_forersi = scripts_dir / ("forersi.exe" if os.name == "nt" else "forersi")
     resolved_forersi = shutil.which("forersi")
-    if resolved_forersi is None or Path(resolved_forersi) != expected_forersi:
+    if (
+        resolved_forersi is None
+        or not expected_forersi.is_file()
+        or not os.path.samefile(resolved_forersi, expected_forersi)
+    ):
         raise AssertionError(
             f"Clean-room PATH leaked external `forersi`: got {resolved_forersi!r}, expected {expected_forersi}"
         )
     expected_ruff = scripts_dir / ("ruff.exe" if os.name == "nt" else "ruff")
     resolved_ruff = shutil.which("ruff")
-    if resolved_ruff is not None and Path(resolved_ruff) != expected_ruff:
+    if resolved_ruff is not None and (
+        not expected_ruff.is_file() or not os.path.samefile(resolved_ruff, expected_ruff)
+    ):
         raise AssertionError(
             f"Clean-room PATH leaked ambient `ruff` outside test environment: {resolved_ruff!r}"
         )
@@ -12672,6 +12678,7 @@ def build_cleanroom_sandbox_path(sandbox: Path) -> str:
     else:
         system_dirs = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
 
+    extra_git_dirs: list[str] = []
     git_exe = shutil.which("git")
     if git_exe is not None:
         git_path = Path(git_exe).resolve()
@@ -12680,11 +12687,26 @@ def build_cleanroom_sandbox_path(sandbox: Path) -> str:
         }
         if git_path.parent not in sys_resolved:
             if os.name == "nt":
-                (sandbox_bin / "git.cmd").write_text(f'@"{git_path}" %*\r\n', encoding="utf-8")
+                # Win32 `CreateProcessW("git", ...)` (`shell=False`) resolves `git.exe` rather than
+                # `git.cmd`, and Git for Windows locates `..\mingw64` relative to `git.exe`.
+                prog_files = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+                for candidate_dir in (git_path.parent, prog_files / "Git" / "cmd"):
+                    if (
+                        (candidate_dir / "git.exe").is_file()
+                        and not (candidate_dir / "forersi.exe").exists()
+                        and not (candidate_dir / "ruff.exe").exists()
+                    ):
+                        extra_git_dirs.append(str(candidate_dir))
+                        break
             else:
                 (sandbox_bin / "git").symlink_to(git_path)
 
-    ordered = [scripts_dir, str(sandbox_bin), *(d for d in system_dirs if Path(d).is_dir())]
+    ordered = [
+        scripts_dir,
+        str(sandbox_bin),
+        *(d for d in system_dirs if Path(d).is_dir()),
+        *extra_git_dirs,
+    ]
     return os.pathsep.join(dict.fromkeys(ordered))
 
 
