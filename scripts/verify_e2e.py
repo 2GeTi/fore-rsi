@@ -3915,7 +3915,39 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                 f"Expected metric collision & split-signal anomalies in Watchdog snapshot: "
                 f"anoms={detected_anoms}, snap={snap_wd}"
             )
-        _ = anom_b
+        from forersi.reporting.frontier_brief import write_frontier_brief
+        from forersi.rsi_workflows.default.workspaces import reclaim_retired_workspaces
+
+        leader_ws = wf.workspaces_directory / f"{anom_a}-cliff-a"
+        leader_ws.mkdir(parents=True, exist_ok=True)
+        (leader_ws / "kernel.py").write_text("x = 1\n", encoding="utf-8")
+        ordinary_ws = wf.workspaces_directory / f"{anom_b}-cliff-b"
+        ordinary_ws.mkdir(parents=True, exist_ok=True)
+        (ordinary_ws / "kernel.py").write_text("x = 2\n", encoding="utf-8")
+        wf.exploration_pool.update(anom_a, code_workspace_path=str(leader_ws))
+        wf.exploration_pool.update(anom_b, code_workspace_path=str(ordinary_ws))
+        reclaimed_ids = reclaim_retired_workspaces(wf.exploration_pool, wf.workspaces_directory)
+        if anom_a in reclaimed_ids or not leader_ws.is_dir() or anom_b not in reclaimed_ids:
+            raise AssertionError(
+                f"Expected metric-leading retired checkout #{anom_a} preserved and #{anom_b} reclaimed, "
+                f"got reclaimed={reclaimed_ids}"
+            )
+        for pad_idx in range(14):
+            wf.exploration_pool.add(
+                ExplorationItem(
+                    name=f"Pad-Settled-{pad_idx}",
+                    description="Padding settled node",
+                    parent_exploration_ids=["0"],
+                    status="retired",
+                ),
+                task_revision_number=1,
+            )
+        brief_path = write_frontier_brief(wf.exploration_pool, "Maximize throughput")
+        brief_text = brief_path.read_text(encoding="utf-8")
+        if f"`#{anom_a}` Cliff-A" not in brief_text:
+            raise AssertionError(
+                f"Expected metric-leading retired node #{anom_a} pinned in frontier_brief.md:\n{brief_text}"
+            )
 
         shared_dir = wf.session_directory / "shared"
         shared_dir.mkdir(parents=True, exist_ok=True)

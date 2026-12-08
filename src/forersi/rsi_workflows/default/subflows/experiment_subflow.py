@@ -2353,6 +2353,38 @@ class ExperimentSubflow:
             return 0.0
         return min(loads) + default_screen
 
+    def estimated_new_branch_valid_seconds(self) -> float | None:
+        """Estimate wall-clock seconds for a fresh cold branch to code and finish one evaluation.
+
+        Returns `None` until at least 2 non-baseline candidates have settled with positive
+        `experiment_duration_seconds`, avoiding false endgame gating during cold start or synthetic
+        short-budget checks.
+        """
+        items = self.exploration_pool.list()
+        eval_durations = sorted(
+            float(it.experiment_duration_seconds)
+            for it in items
+            if it.exploration_id != BASELINE_ID
+            and it.status in ("mature", "retired")
+            and it.experiment_duration_seconds is not None
+            and it.experiment_duration_seconds > 0
+        )
+        if len(eval_durations) < 2:
+            return None
+        explore_durations = sorted(
+            float(it.exploration_duration_seconds)
+            for it in items
+            if it.exploration_id != BASELINE_ID
+            and it.status in ("mature", "retired")
+            and it.exploration_duration_seconds is not None
+            and it.exploration_duration_seconds > 0
+        )
+        median_eval = eval_durations[len(eval_durations) // 2]
+        median_explore = explore_durations[len(explore_durations) // 2] if explore_durations else 0.0
+        loads, _ = self.projected_unit_loads()
+        min_unit_load = min(loads, default=0.0)
+        return max(min_unit_load, 0.5 * median_explore) + median_eval
+
     def projected_unit_loads(self) -> tuple[list[float], float]:
         """Project remaining wall-clock load across `resource_units` for active + queued runs."""
         if not self.entries:

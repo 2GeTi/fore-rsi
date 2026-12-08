@@ -40,6 +40,7 @@ from ...reference_adoption import (
 )
 from ...workspaces import (
     check_workspace_claim,
+    frontier_leader_exploration_ids,
     release_empty_checkout,
     require_populated_checkout,
     same_directory,
@@ -165,18 +166,35 @@ async def submit_exploration_item(
             raise ToolError("Choose at least one parent for the proposed direction, such as the baseline.")
         existing_items = exploration_pool.list()
         items_by_id = {existing_item.exploration_id: existing_item for existing_item in existing_items}
+        leader_ids = frontier_leader_exploration_ids(exploration_pool)
+        settled_trunk_ids = {
+            eid
+            for eid, existing_item in items_by_id.items()
+            if eid is not None
+            and (
+                eid == BASELINE_ID
+                or existing_item.status == "mature"
+                or (existing_item.status == "retired" and eid in leader_ids)
+            )
+        }
         for parent_id in item.parent_exploration_ids:
             parent = items_by_id.get(parent_id)
             if parent is None:
                 raise ToolError(f"Parent {parent_id!r} is not in this exploration pool.")
-            # Parallel branches may fork checkouts from `#0` or `mature` nodes, or look ahead from
-            # an in-flight node that already completed at least one positive screening stage.
-            if parent.status == "mature" or parent_id == BASELINE_ID:
+            # Parallel branches may fork from `#0`, `mature` nodes, preserved metric-leading
+            # (`best_source`) nodes, or 1-hop Stage-1-verified in-flight lookahead nodes.
+            if parent_id in settled_trunk_ids:
                 continue
             if (
                 parent.status in ACTIVE_EXPLORATION_STATUSES
                 and parent.prior_stage_evaluations
                 and parent.code_workspace_path
+                and any(
+                    m.value is not None
+                    for m in parent.prior_stage_evaluations[-1].measurements
+                )
+                and bool(parent.parent_exploration_ids)
+                and all(gp_id in settled_trunk_ids for gp_id in parent.parent_exploration_ids)
             ):
                 continue
             # Allow continuations to build on a retired parent that completed analysis or experiments.
@@ -189,8 +207,9 @@ async def submit_exploration_item(
             if parent_id == required_parent_id:
                 raise ToolError(f"Continuation parent {parent_id!r} must be mature or a completed retired item.")
             raise ToolError(
-                f"Parent {parent_id!r} is not mature (or a Stage-1-verified in-flight lookahead node). "
-                "Choose a mature item in this pool."
+                f"Parent {parent_id!r} is not mature, a current metric-leading node, or a 1-hop "
+                "Stage-1-measured in-flight lookahead node rooted on `#0`/`mature`. "
+                "Wait for multi-hop in-flight chains to settle or fork directly from a mature/metric-leading node."
             )
         if checkout is not None:
             check_workspace_claim(

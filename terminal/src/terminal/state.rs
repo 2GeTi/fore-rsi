@@ -168,6 +168,7 @@ pub struct TerminalState {
     pub restore_error: Option<String>,
     pub dormant: bool,
     pub dormant_text: Option<String>,
+    pub dormant_scroll_offset: usize,
 }
 
 impl TerminalState {
@@ -212,6 +213,7 @@ impl TerminalState {
             restore_error: None,
             dormant: false,
             dormant_text: None,
+            dormant_scroll_offset: 0,
         }
     }
 
@@ -2381,8 +2383,11 @@ impl TerminalState {
         self.clear_agent_name();
         self.persisted_agent_session = saved_session;
         self.dormant = true;
-        if text.is_some() {
-            self.dormant_text = text;
+        if let Some(next_text) = text {
+            if self.dormant_text.as_deref() != Some(next_text.as_str()) {
+                self.dormant_scroll_offset = 0;
+            }
+            self.dormant_text = Some(next_text);
         }
         self.revision = self.revision.saturating_add(1);
     }

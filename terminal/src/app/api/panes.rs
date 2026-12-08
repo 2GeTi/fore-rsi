@@ -89,8 +89,11 @@ impl App {
                 if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
                     if has_runtime || !terminal.dormant {
                         terminal.suspend_for_dormant(params.dormant_text);
-                    } else if params.dormant_text.is_some() {
-                        terminal.dormant_text = params.dormant_text;
+                    } else if let Some(next_text) = params.dormant_text {
+                        if terminal.dormant_text.as_deref() != Some(next_text.as_str()) {
+                            terminal.dormant_scroll_offset = 0;
+                        }
+                        terminal.dormant_text = Some(next_text);
                         terminal.revision = terminal.revision.saturating_add(1);
                     }
                     if let Some(label) = params.label {
@@ -302,6 +305,7 @@ impl App {
         if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
             terminal.dormant = false;
             terminal.dormant_text = None;
+            terminal.dormant_scroll_offset = 0;
             terminal.cwd = cwd;
             if !params.argv.is_empty() {
                 terminal.launch_argv = Some(params.argv.clone());
@@ -510,15 +514,36 @@ impl App {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
-        let Some(runtime) =
+        let requested_offset = usize::try_from(params.offset_from_bottom).unwrap_or(usize::MAX);
+        if let Some(runtime) =
             self.state
                 .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
-        else {
+        {
+            runtime.set_scroll_offset_from_bottom(requested_offset);
+        } else if let Some(terminal_id) = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|ws| ws.pane_state(pane_id))
+            .map(|p| p.attached_terminal_id.clone())
+        {
+            let Some(terminal) = self
+                .state
+                .terminals
+                .get_mut(&terminal_id)
+                .filter(|t| t.dormant && t.dormant_text.is_some())
+            else {
+                return pane_not_found(id, &params.pane_id);
+            };
+            if terminal.dormant_scroll_offset != requested_offset {
+                terminal.dormant_scroll_offset = requested_offset;
+                terminal.revision = terminal.revision.saturating_add(1);
+                self.render_dirty.request_generic();
+                self.render_notify.notify_one();
+            }
+        } else {
             return pane_not_found(id, &params.pane_id);
-        };
-        runtime.set_scroll_offset_from_bottom(
-            usize::try_from(params.offset_from_bottom).unwrap_or(usize::MAX),
-        );
+        }
         let Some(pane) = self.pane_info(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };

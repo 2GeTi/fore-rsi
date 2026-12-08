@@ -336,18 +336,53 @@ def write_frontier_brief(
         if item.status in ("retired", "rejected") and item.exploration_id is not None
     ]
     if settled_items:
+        catalog_leader_ids = {
+            norm
+            for entry in catalog
+            if isinstance(entry.get("best_source"), str)
+            and (norm := str(entry["best_source"]).strip().lstrip("#"))
+            and norm != BASELINE_ID
+        }
         recent_settled = settled_items[-MAX_FRONTIER_RECENT_SETTLED:]
+        recent_ids = {item.exploration_id for item in recent_settled}
+        pinned_leaders = [
+            item
+            for item in settled_items
+            if item.exploration_id in catalog_leader_ids and item.exploration_id not in recent_ids
+        ]
+        displayed_settled = [*pinned_leaders, *recent_settled]
         lines.append(
-            f"## 最近结项与驳回分支（最近 {len(recent_settled)} / {len(settled_items)}）"
+            f"## 最近结项与驳回分支（显示 {len(displayed_settled)} / {len(settled_items)}）"
             if is_zh
-            else f"## Recent Retired / Rejected Attempts (latest {len(recent_settled)} of {len(settled_items)})"
+            else f"## Recent Retired / Rejected Attempts (showing {len(displayed_settled)} of {len(settled_items)})"
         )
         lines.append("")
-        for item in reversed(recent_settled):
+        for item in reversed(displayed_settled):
             eid = item.exploration_id or ""
             parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or (
                 "根节点" if is_zh else "root"
             )
+            leader_badge = ""
+            if eid in catalog_leader_ids:
+                rel_rec = (
+                    pool.item_directory(eid, item.name).relative_to(directory)
+                    / EXPLORATION_RECORD_FILENAME
+                )
+                code_hint = ""
+                if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+                    ws_p = Path(item.code_workspace_path)
+                    rel_ws = (
+                        ws_p.relative_to(directory).as_posix()
+                        if ws_p.is_relative_to(directory)
+                        else str(ws_p)
+                    )
+                    code_hint = f" | code: `{rel_ws}`"
+                else:
+                    patch_p = pool.item_directory(eid, item.name) / "workspace.patch"
+                    if patch_p.is_file():
+                        code_hint = f" | patch: `{patch_p.relative_to(directory).as_posix()}`"
+                leader_tag = "单项最强纪录" if is_zh else "metric leader"
+                leader_badge = f" [{leader_tag} | record: `{rel_rec.as_posix()}`{code_hint}]"
             note = (
                 item.experiment_summary
                 or item.analysis_summary
@@ -355,11 +390,11 @@ def write_frontier_brief(
                 or item.description
             )
             lines.append(
-                f"- `#{eid}` {item.name} (`{item.status}`, {'父节点' if is_zh else 'parents'}: {parents}) — "
+                f"- `#{eid}` {item.name} (`{item.status}`, {'父节点' if is_zh else 'parents'}: {parents}){leader_badge} — "
                 f"{compact_report_cell(note, max_chars=160)}"
             )
-        if len(settled_items) > len(recent_settled):
-            omitted = len(settled_items) - len(recent_settled)
+        if len(settled_items) > len(displayed_settled):
+            omitted = len(settled_items) - len(displayed_settled)
             lines.append(
                 f"- （其余 {omitted} 个较早结项节点已折叠；可按目录约定查看 `explorations/<id>-<slug>/record.md` 或 `report.md`。）"
                 if is_zh

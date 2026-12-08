@@ -406,6 +406,21 @@ pub(super) fn compute_pane_infos_for_tab(
                     cell_size.height_px,
                 );
             }
+        } else if let Some(terminal) = tab
+            .terminal_id(focused_id)
+            .and_then(|id| app.terminals.get(id))
+            .filter(|t| t.restore_error.is_none())
+        {
+            if let Some(raw) = terminal.dormant_text.as_deref() {
+                let (dormant_inner, dormant_bar, _) = dormant_pane_layout_and_metrics(
+                    raw,
+                    pane_inner,
+                    app.pane_scrollbars,
+                    terminal.dormant_scroll_offset,
+                );
+                inner_rect = dormant_inner;
+                scrollbar_rect = dormant_bar;
+            }
         }
         return vec![PaneInfo {
             id: focused_id,
@@ -443,6 +458,21 @@ pub(super) fn compute_pane_infos_for_tab(
                     cell_size.width_px,
                     cell_size.height_px,
                 );
+            }
+        } else if let Some(terminal) = tab
+            .terminal_id(info.id)
+            .and_then(|id| app.terminals.get(id))
+            .filter(|t| t.restore_error.is_none())
+        {
+            if let Some(raw) = terminal.dormant_text.as_deref() {
+                let (dormant_inner, dormant_bar, _) = dormant_pane_layout_and_metrics(
+                    raw,
+                    pane_inner,
+                    app.pane_scrollbars,
+                    terminal.dormant_scroll_offset,
+                );
+                inner_rect = dormant_inner;
+                scrollbar_rect = dormant_bar;
             }
         }
 
@@ -517,7 +547,21 @@ pub(super) fn render_panes(
                     info.inner_rect,
                 );
             } else if let Some(dormant_text) = terminal.dormant_text.as_deref() {
-                render_dormant_ansi_text(frame, info.inner_rect, dormant_text);
+                let metrics = render_dormant_ansi_text(
+                    frame,
+                    info.inner_rect,
+                    dormant_text,
+                    terminal.dormant_scroll_offset,
+                );
+                if let (Some(track), Some(metrics)) = (info.scrollbar_rect, metrics) {
+                    super::scrollbar::render_pane_scrollbar_buffer(
+                        frame.buffer_mut(),
+                        metrics,
+                        track,
+                        &app.palette,
+                        info.is_focused,
+                    );
+                }
             }
         }
     }
@@ -525,10 +569,7 @@ pub(super) fn render_panes(
     render_pane_borders(app, ws, pane_infos, split_borders, frame);
 }
 
-fn render_dormant_ansi_text(frame: &mut Frame, area: Rect, raw: &str) {
-    if area.width == 0 || area.height == 0 || raw.is_empty() {
-        return;
-    }
+fn parse_dormant_ansi_lines(raw: &str) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut style = Style::default();
     for raw_line in raw.split('\n') {
@@ -561,64 +602,179 @@ fn render_dormant_ansi_text(frame: &mut Frame, area: Rect, raw: &str) {
         }
         lines.push(Line::from(spans));
     }
-    let visible_rows = area.height as usize;
-    let width = (area.width as usize).max(1);
-    let row_heights: Vec<usize> = lines
+    if lines.len() > 1 && lines.last().is_some_and(|line| line.spans.is_empty()) {
+        lines.pop();
+    }
+    lines
+}
+
+fn dormant_lines_metrics(
+    lines: &[Line<'static>],
+    width: u16,
+    height: u16,
+    offset_from_bottom: usize,
+) -> (bool, usize, crate::pane::ScrollMetrics) {
+    let width_u = usize::from(width.max(1));
+    let visible_rows = usize::from(height.max(1));
+    if lines.is_empty() {
+        return (
+            false,
+            0,
+            crate::pane::ScrollMetrics {
+                offset_from_bottom: 0,
+                max_offset_from_bottom: 0,
+                viewport_rows: visible_rows,
+            },
+        );
+    }
+    let first_width: usize = lines[0]
+        .spans
         .iter()
-        .map(|line| {
-            let line_width: usize = line
-                .spans
-                .iter()
-                .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
-                .sum();
-            if line_width == 0 {
-                1
-            } else {
-                line_width.div_ceil(width)
-            }
-        })
-        .collect();
-    let total_rows: usize = row_heights.iter().sum();
-    if total_rows <= visible_rows {
+        .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
+        .sum();
+    let total_all = Paragraph::new(Text::from(lines.to_vec()))
+        .wrap(Wrap { trim: false })
+        .line_count(width.max(1));
+    if total_all <= visible_rows {
+        return (
+            false,
+            0,
+            crate::pane::ScrollMetrics {
+                offset_from_bottom: 0,
+                max_offset_from_bottom: 0,
+                viewport_rows: visible_rows,
+            },
+        );
+    }
+    let pin_header = lines.len() >= 2 && first_width <= width_u && visible_rows >= 4;
+    let body_start = if pin_header {
+        if lines.get(1).is_some_and(|line| line.spans.is_empty()) && lines.len() > 2 {
+            2
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    let viewport_rows = if pin_header {
+        visible_rows.saturating_sub(2).max(1)
+    } else {
+        visible_rows
+    };
+    let body_rows = Paragraph::new(Text::from(lines[body_start..].to_vec()))
+        .wrap(Wrap { trim: false })
+        .line_count(width.max(1));
+    let max_offset_from_bottom = body_rows.saturating_sub(viewport_rows);
+    (
+        pin_header,
+        body_start,
+        crate::pane::ScrollMetrics {
+            offset_from_bottom: offset_from_bottom.min(max_offset_from_bottom),
+            max_offset_from_bottom,
+            viewport_rows,
+        },
+    )
+}
+
+pub(crate) fn dormant_pane_layout_and_metrics(
+    raw: &str,
+    pane_inner: Rect,
+    pane_scrollbars: bool,
+    offset_from_bottom: usize,
+) -> (Rect, Option<Rect>, crate::pane::ScrollMetrics) {
+    if pane_inner.width == 0 || pane_inner.height == 0 || raw.is_empty() {
+        return (
+            pane_inner,
+            None,
+            crate::pane::ScrollMetrics {
+                offset_from_bottom: 0,
+                max_offset_from_bottom: 0,
+                viewport_rows: usize::from(pane_inner.height),
+            },
+        );
+    }
+    let lines = parse_dormant_ansi_lines(raw);
+    let (_, _, full_metrics) = dormant_lines_metrics(
+        &lines,
+        pane_inner.width,
+        pane_inner.height,
+        offset_from_bottom,
+    );
+    if pane_scrollbars && pane_inner.width > 1 && should_show_scrollbar(full_metrics) {
+        let inner_rect = Rect::new(
+            pane_inner.x,
+            pane_inner.y,
+            pane_inner.width.saturating_sub(1),
+            pane_inner.height,
+        );
+        let gutter = Rect::new(
+            pane_inner.x + pane_inner.width.saturating_sub(1),
+            pane_inner.y,
+            1,
+            pane_inner.height,
+        );
+        let (_, _, gutter_metrics) = dormant_lines_metrics(
+            &lines,
+            inner_rect.width,
+            inner_rect.height,
+            offset_from_bottom,
+        );
+        return (inner_rect, Some(gutter), gutter_metrics);
+    }
+    (pane_inner, None, full_metrics)
+}
+
+fn render_dormant_ansi_text(
+    frame: &mut Frame,
+    area: Rect,
+    raw: &str,
+    offset_from_bottom: usize,
+) -> Option<crate::pane::ScrollMetrics> {
+    if area.width == 0 || area.height == 0 || raw.is_empty() {
+        return None;
+    }
+    let lines = parse_dormant_ansi_lines(raw);
+    let (pin_header, body_start, metrics) =
+        dormant_lines_metrics(&lines, area.width, area.height, offset_from_bottom);
+    if metrics.max_offset_from_bottom == 0 {
         frame.render_widget(
             Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
             area,
         );
-        return;
+        return Some(metrics);
     }
 
-    let pin_header = lines.len() >= 2 && row_heights[0] == 1 && visible_rows >= 4;
-    let budget = if pin_header {
-        visible_rows.saturating_sub(2)
+    let body_area = if pin_header {
+        let header_lines = vec![
+            lines[0].clone(),
+            Line::from(Span::styled(
+                "─".repeat(usize::from(area.width).min(72)),
+                Style::default().add_modifier(Modifier::DIM),
+            )),
+        ];
+        frame.render_widget(
+            Paragraph::new(Text::from(header_lines)),
+            Rect::new(area.x, area.y, area.width, 2),
+        );
+        Rect::new(
+            area.x,
+            area.y + 2,
+            area.width,
+            area.height.saturating_sub(2),
+        )
     } else {
-        visible_rows
+        area
     };
-    let mut used = 0usize;
-    let mut start = lines.len();
-    while start > usize::from(pin_header) {
-        let next_h = row_heights[start - 1];
-        if used + next_h > budget && start < lines.len() {
-            break;
-        }
-        used += next_h;
-        start -= 1;
-        if used >= budget {
-            break;
-        }
-    }
-    let mut selected: Vec<Line<'static>> = Vec::with_capacity(lines.len() - start + 2);
-    if pin_header && start > 0 {
-        selected.push(lines[0].clone());
-        selected.push(Line::from(Span::styled(
-            "─".repeat(width.min(72)),
-            Style::default().add_modifier(Modifier::DIM),
-        )));
-    }
-    selected.extend_from_slice(&lines[start..]);
+    let scroll_top = metrics
+        .max_offset_from_bottom
+        .saturating_sub(metrics.offset_from_bottom);
     frame.render_widget(
-        Paragraph::new(Text::from(selected)).wrap(Wrap { trim: false }),
-        area,
+        Paragraph::new(Text::from(lines[body_start..].to_vec()))
+            .wrap(Wrap { trim: false })
+            .scroll((u16::try_from(scroll_top).unwrap_or(u16::MAX), 0)),
+        body_area,
     );
+    Some(metrics)
 }
 
 fn apply_ansi_sgr(mut style: Style, params: &str) -> Style {
@@ -1801,5 +1957,59 @@ mod tests {
                 fallback
             );
         }
+    }
+
+    #[test]
+    fn dormant_pane_scrolls_and_reserves_scrollbar_gutter() {
+        let mut body = String::from("\x1b[1;36mexperimenters/experimenter-2\x1b[0m\n\n");
+        for idx in 1..=20 {
+            body.push_str(&format!("line-{idx:02} diagnostic output\n"));
+        }
+        let area = Rect::new(0, 0, 40, 8);
+        let (inner, bar, bottom_metrics) = dormant_pane_layout_and_metrics(&body, area, true, 0);
+        assert_eq!(inner, Rect::new(0, 0, 39, 8));
+        assert_eq!(bar, Some(Rect::new(39, 0, 1, 8)));
+        assert_eq!(bottom_metrics.viewport_rows, 6);
+        assert_eq!(bottom_metrics.max_offset_from_bottom, 14);
+        assert_eq!(bottom_metrics.offset_from_bottom, 0);
+
+        let (_, _, top_metrics) = dormant_pane_layout_and_metrics(&body, area, true, 999);
+        assert_eq!(top_metrics.offset_from_bottom, 14);
+
+        let backend = ratatui::backend::TestBackend::new(40, 8);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                render_dormant_ansi_text(frame, inner, &body, 0);
+            })
+            .expect("draw bottom");
+        let bottom_view: String = (0..8)
+            .map(|y| {
+                (0..39)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(bottom_view.contains("experimenters/experimenter-2"));
+        assert!(bottom_view.contains("line-20"));
+        assert!(!bottom_view.contains("line-01"));
+
+        terminal
+            .draw(|frame| {
+                render_dormant_ansi_text(frame, inner, &body, top_metrics.max_offset_from_bottom);
+            })
+            .expect("draw top");
+        let top_view: String = (0..8)
+            .map(|y| {
+                (0..39)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(top_view.contains("experimenters/experimenter-2"));
+        assert!(top_view.contains("line-01"));
+        assert!(!top_view.contains("line-20"));
     }
 }

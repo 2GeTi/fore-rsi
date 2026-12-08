@@ -1447,6 +1447,131 @@ impl HeadlessServer {
         true
     }
 
+    fn apply_dormant_pane_scroll_events(
+        &mut self,
+        client_id: u64,
+        workspace_index: usize,
+        runtime_pane_id: crate::layout::PaneId,
+        public_pane_id: &str,
+        events: &[protocol::ClientPaneInputEvent],
+    ) -> bool {
+        let Some(terminal_id) = self
+            .app
+            .state
+            .workspaces
+            .get(workspace_index)
+            .and_then(|ws| ws.pane_state(runtime_pane_id))
+            .map(|pane| pane.attached_terminal_id.clone())
+        else {
+            return false;
+        };
+        let pane_rect = self
+            .clients
+            .get(&client_id)
+            .and_then(|client| {
+                client
+                    .render_state
+                    .last_pane_surface()
+                    .and_then(|surface| {
+                        surface
+                            .panes
+                            .iter()
+                            .find(|pane| pane.pane_id == public_pane_id)
+                            .map(|pane| {
+                                Rect::new(
+                                    pane.inner_rect.x,
+                                    pane.inner_rect.y,
+                                    pane.inner_rect.width,
+                                    pane.inner_rect.height,
+                                )
+                            })
+                    })
+                    .or_else(|| {
+                        let (cols, rows) = client.terminal_size;
+                        Some(Rect::new(0, 0, cols.max(1), rows.max(1)))
+                    })
+            })
+            .unwrap_or_else(|| Rect::new(0, 0, 80, 24));
+        let Some(terminal) = self
+            .app
+            .state
+            .terminals
+            .get_mut(&terminal_id)
+            .filter(|t| t.dormant && t.dormant_text.is_some())
+        else {
+            return false;
+        };
+        let Some(raw) = terminal.dormant_text.as_deref() else {
+            return false;
+        };
+        let (_, _, metrics) = crate::ui::dormant_pane_layout_and_metrics(
+            raw,
+            pane_rect,
+            false,
+            terminal.dormant_scroll_offset,
+        );
+        let max_offset = metrics.max_offset_from_bottom;
+        let page_step = metrics.viewport_rows.saturating_sub(1).max(1);
+        let before = metrics.offset_from_bottom;
+        let mut next = before;
+        for event in events {
+            match event {
+                protocol::ClientPaneInputEvent::Mouse { kind, lines, .. } => match kind {
+                    protocol::ClientMouseKind::ScrollUp => {
+                        next = next
+                            .saturating_add(usize::from((*lines).max(1)))
+                            .min(max_offset);
+                    }
+                    protocol::ClientMouseKind::ScrollDown => {
+                        next = next.saturating_sub(usize::from((*lines).max(1)));
+                    }
+                    _ => {}
+                },
+                _ => {
+                    if let crate::raw_input::RawInputEvent::Key(key) = event.to_raw_input_event() {
+                        let key_event = key.as_key_event();
+                        if key_event.modifiers.is_empty()
+                            && matches!(
+                                key_event.kind,
+                                crossterm::event::KeyEventKind::Press
+                                    | crossterm::event::KeyEventKind::Repeat
+                            )
+                        {
+                            match key_event.code {
+                                crossterm::event::KeyCode::PageUp => {
+                                    next = next.saturating_add(page_step).min(max_offset);
+                                }
+                                crossterm::event::KeyCode::PageDown => {
+                                    next = next.saturating_sub(page_step);
+                                }
+                                crossterm::event::KeyCode::Up => {
+                                    next = next.saturating_add(1).min(max_offset);
+                                }
+                                crossterm::event::KeyCode::Down => {
+                                    next = next.saturating_sub(1);
+                                }
+                                crossterm::event::KeyCode::Home => {
+                                    next = max_offset;
+                                }
+                                crossterm::event::KeyCode::End => {
+                                    next = 0;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if next != terminal.dormant_scroll_offset {
+            terminal.dormant_scroll_offset = next;
+            terminal.revision = terminal.revision.saturating_add(1);
+            self.app.render_dirty.request_generic();
+            self.app.render_notify.notify_one();
+        }
+        next != before
+    }
+
     /// Pulls only titles reported dirty by the PTY parser. A focused pane title
     /// is forwarded as an independent client side effect; only sidebar title
     /// tokens require a UI render.
@@ -2411,6 +2536,41 @@ impl HeadlessServer {
                 else {
                     return false;
                 };
+                let popup_blocks_input = self.app.state.popup_pane.is_some()
+                    && self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id);
+                if self
+                    .app
+                    .state
+                    .runtime_for_pane_in_workspace(
+                        &self.app.terminal_runtimes,
+                        workspace_index,
+                        runtime_pane_id,
+                    )
+                    .is_none()
+                {
+                    if popup_blocks_input
+                        || !self.shell_client_views_pane(
+                            client_id,
+                            workspace_index,
+                            runtime_pane_id,
+                        )
+                    {
+                        return false;
+                    }
+                    let interaction = client_pane_input_has_interaction(&events);
+                    let foreground_changed =
+                        interaction && self.promote_client_to_foreground(client_id);
+                    let geometry_changed =
+                        interaction && self.claim_shell_tab_geometry(client_id, false);
+                    let scroll_changed = self.apply_dormant_pane_scroll_events(
+                        client_id,
+                        workspace_index,
+                        runtime_pane_id,
+                        &pane_id,
+                        &events,
+                    );
+                    return foreground_changed | geometry_changed || scroll_changed;
+                }
                 let Some(runtime) = self.app.state.runtime_for_pane_in_workspace(
                     &self.app.terminal_runtimes,
                     workspace_index,
@@ -2424,8 +2584,6 @@ impl HeadlessServer {
                     runtime.current_size(),
                     runtime.pixel_size(),
                 );
-                let popup_blocks_input = self.app.state.popup_pane.is_some()
-                    && self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id);
                 if popup_blocks_input
                     || !self.shell_client_views_pane(client_id, workspace_index, runtime_pane_id)
                 {

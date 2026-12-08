@@ -182,7 +182,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     #empty { height: 1fr; width: 1fr; content-align: left middle; color: $text-muted; }
     #panel-divider { height: 1; }
     #resize-handle { height: 1; width: 1fr; color: $text-muted; }
-    #resize-handle:hover { color: #2f6fed; }
+    #resize-handle:hover, #resize-handle.-dragging { color: #2f6fed; }
     #divider-end { height: 1; width: 1; color: $text-muted; }
     #detail-bar { height: 2; padding: 0 2; }
     #detail-tabs { height: 2; width: 1fr; }
@@ -1356,16 +1356,32 @@ class ProgressDivider(Static):
         """Initialize the divider handle in its non-dragging state."""
         super().__init__(id="resize-handle")
         self.dragging = False
+        self.hovered = False
 
     def render(self) -> Text:
-        """Fill the divider width with horizontal box-drawing characters."""
-        return Text("─" * self.size.width)
+        """Fill the divider width with horizontal box-drawing characters (`━` when hovered/dragging)."""
+        glyph = "━" if (self.hovered or self.dragging) and not self.disabled else "─"
+        return Text(glyph * self.size.width)
+
+    def on_enter(self) -> None:
+        """Highlight with a bold rule as soon as the pointer enters the divider row."""
+        if not self.hovered:
+            self.hovered = True
+            self.refresh()
+
+    def on_leave(self) -> None:
+        """Restore the resting hairline rule when the pointer leaves and is not dragging."""
+        if self.hovered:
+            self.hovered = False
+            self.refresh()
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
         """Begin mouse-capture resizing when left-clicked."""
-        if event.button == 1:
+        if event.button == 1 and not self.disabled:
             self.dragging = True
+            self.add_class("-dragging")
             self.capture_mouse()
+            self.refresh()
             event.stop()
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
@@ -1378,8 +1394,10 @@ class ProgressDivider(Static):
         """Commit the final split position and release mouse capture."""
         if self.dragging:
             self.dragging = False
+            self.remove_class("-dragging")
             self.app.resize_panels(event.screen_offset.y)
             self.release_mouse()
+            self.refresh()
             event.stop()
 
 
@@ -1402,7 +1420,7 @@ def scrollbar_thumb_metrics(
 
 
 class ThinScrollBarRender(ScrollBarRender):
-    """Render half-cell scrollbars (`▐` vertical, `▀` horizontal) locked 1:1 to mouse drag."""
+    """Render outer-edge half-cell scrollbars (`▐` vertical, `▄` horizontal) locked 1:1 to mouse drag."""
 
     @classmethod
     def render_bar(
@@ -1419,7 +1437,7 @@ class ThinScrollBarRender(ScrollBarRender):
         """Draw constant-length rounded thumb cells aligned directly with mouse hit coordinates."""
         width_thickness = thickness if vertical else 1
         blank = " " * width_thickness
-        thumb_glyph = ("▐" if vertical else "▀") * width_thickness
+        thumb_glyph = ("▐" if vertical else "▄") * width_thickness
         int_size = int(size)
         start_index, thumb_len, _ = scrollbar_thumb_metrics(
             int_size, virtual_size, window_size, position
@@ -1506,10 +1524,33 @@ async def scrollbar_mouse_move(self: ScrollBar, event: events.MouseMove) -> None
     event.stop()
 
 
+def scrollbar_mouse_scroll_up(self: ScrollBar, event: events.MouseScrollUp) -> None:
+    """Pan horizontal scrollbars left on vertical wheel ticks over the horizontal scrollbar track."""
+    if not self.vertical and self.window_size and self.window_virtual_size > self.window_size:
+        target = max(0.0, self.position - 6.0)
+        self.position = target
+        self.post_message(ScrollTo(x=target, animate=False))
+        event.prevent_default()
+        event.stop()
+
+
+def scrollbar_mouse_scroll_down(self: ScrollBar, event: events.MouseScrollDown) -> None:
+    """Pan horizontal scrollbars right on vertical wheel ticks over the horizontal scrollbar track."""
+    if not self.vertical and self.window_size and self.window_virtual_size > self.window_size:
+        max_scroll = max(0.0, float(self.window_virtual_size - self.window_size))
+        target = min(max_scroll, self.position + 6.0)
+        self.position = target
+        self.post_message(ScrollTo(x=target, animate=False))
+        event.prevent_default()
+        event.stop()
+
+
 ScrollBar.renderer = ThinScrollBarRender
 ScrollBar._on_mouse_down = scrollbar_mouse_down  # type: ignore[method-assign]
 ScrollBar._on_mouse_capture = scrollbar_mouse_capture  # type: ignore[method-assign]
 ScrollBar._on_mouse_move = scrollbar_mouse_move  # type: ignore[method-assign]
+ScrollBar._on_mouse_scroll_up = scrollbar_mouse_scroll_up  # type: ignore[method-assign]
+ScrollBar._on_mouse_scroll_down = scrollbar_mouse_scroll_down  # type: ignore[method-assign]
 
 
 def file_stat_signature(path: Path | None) -> tuple[int, int] | None:

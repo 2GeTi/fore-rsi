@@ -34,7 +34,10 @@ from forersi.workflow_runtimes.base_agent import (
     extract_quota_errors,
     first_recoverable_fault,
 )
-from forersi.workflow_runtimes.exploration_pool import ExplorationPool
+from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
+    ExplorationPool,
+)
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout,
@@ -1461,14 +1464,22 @@ class ExplorationSubflow:
             return True
         waiting = len(exp_subflow.unassigned_waiting_ids)
         remaining = self.workflow.task.remaining_time_seconds
-        if (
-            remaining is not None
-            and (waiting > 0 or bool(exp_subflow.entries))
-            and exp_subflow.estimated_new_run_completion_seconds() >= remaining * 0.85
-        ):
-            # When active + queued hardware work already fills >= 85% of the remaining time budget,
-            # avoid spending tokens opening new branches that cannot drain before deadline.
-            return False
+        if remaining is not None:
+            if (
+                (waiting > 0 or bool(exp_subflow.entries))
+                and exp_subflow.estimated_new_run_completion_seconds() >= remaining * 0.85
+            ):
+                # When active + queued hardware work already fills >= 85% of the remaining time budget,
+                # avoid spending tokens opening new branches that cannot drain before deadline.
+                return False
+            est_branch = exp_subflow.estimated_new_branch_valid_seconds()
+            if est_branch is not None and est_branch >= remaining * 0.9:
+                has_active_candidates = bool(exp_subflow.entries) or any(
+                    it.exploration_id != BASELINE_ID and it.status in ACTIVE_EXPLORATION_STATUSES
+                    for it in self.workflow.exploration_pool.list()
+                )
+                if has_active_candidates:
+                    return False
         if waiting == 0:
             return True
         quota = self.explorer_pool_quota()
