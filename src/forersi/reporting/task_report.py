@@ -396,6 +396,17 @@ def build_metric_progress_rows(
         best_src = entry.get("best_source")
         best_vs_base = entry.get("best_vs_baseline")
         settled_since = int(entry.get("settled_since_best") or 0)
+        ref_val = entry.get("best_reference_value")
+        ref_src = entry.get("best_reference_source")
+        ref_vs_base = entry.get("best_reference_vs_baseline")
+        ref_suffix = ""
+        if ref_val is not None and ref_src is not None:
+            ref_delta = f", {ref_vs_base}" if ref_vs_base else ""
+            ref_suffix = (
+                f"；快筛待转正 {ref_src}: {ref_val}{ref_delta}"
+                if is_zh
+                else f"; ref {ref_src}: {ref_val}{ref_delta}"
+            )
         if best_val is not None and best_src is not None:
             parts = [str(best_src)]
             if best_vs_base:
@@ -406,7 +417,14 @@ def build_metric_progress_rows(
                     if is_zh
                     else f"unbeaten for {settled_since} nodes"
                 )
-            best_cell = f"{best_val} ({', '.join(parts)})"
+            best_cell = f"{best_val} ({', '.join(parts)}{ref_suffix})"
+        elif ref_val is not None and ref_src is not None:
+            ref_delta = f" ({ref_vs_base})" if ref_vs_base else ""
+            best_cell = (
+                f"—（快筛待转正 {ref_src}: {ref_val}{ref_delta}）"
+                if is_zh
+                else f"— (ref {ref_src}: {ref_val}{ref_delta})"
+            )
         else:
             best_cell = "—"
 

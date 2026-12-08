@@ -1067,6 +1067,41 @@ class ExplorationPool:
                     ):
                         best_obs = obs
 
+                # Track any final-stage `status == "reference"` observation on a `#0`-anchored
+                # comparison key that strictly exceeds both `#0` and the strongest `valid` node
+                # so partial-sweep or screen near-winners stay visible and retain their checkouts
+                # until a full `valid` evaluation matches or surpasses them.
+                best_ref_obs: Observation | None = None
+                best_ref_oriented: float | None = None
+                if resolved is not None:
+                    base_oriented = (
+                        resolved.value if direction == "higher" else -resolved.value
+                    )
+                    valid_floor = (
+                        max(base_oriented, best_oriented)
+                        if best_oriented is not None
+                        else base_oriented
+                    )
+                    for obs in observations:
+                        if (
+                            obs.exploration_id == BASELINE_ID
+                            or obs.measurement.status != "reference"
+                            or obs.measurement.value is None
+                            or status_by_id.get(obs.exploration_id) == "rejected"
+                        ):
+                            continue
+                        val = obs.measurement.value
+                        oriented = val if direction == "higher" else -val
+                        if oriented <= valid_floor:
+                            continue
+                        if (
+                            best_ref_obs is None
+                            or best_ref_oriented is None
+                            or oriented > best_ref_oriented
+                        ):
+                            best_ref_obs = obs
+                            best_ref_oriented = oriented
+
                 best_value = (
                     best_obs.measurement.value
                     if best_obs is not None
@@ -1081,6 +1116,26 @@ class ExplorationPool:
                 best_vs_baseline = (
                     format_improvement_percent(best_gain) if best_gain is not None else None
                 )
+                best_ref_value = (
+                    best_ref_obs.measurement.value if best_ref_obs is not None else None
+                )
+                best_ref_source = (
+                    f"#{best_ref_obs.exploration_id}" if best_ref_obs is not None else None
+                )
+                best_ref_vs_baseline: str | None = None
+                if (
+                    best_ref_value is not None
+                    and resolved is not None
+                    and resolved.value != 0
+                ):
+                    ref_change = (
+                        best_ref_value - resolved.value
+                        if direction == "higher"
+                        else resolved.value - best_ref_value
+                    )
+                    best_ref_vs_baseline = format_improvement_percent(
+                        ref_change / abs(resolved.value) * 100.0
+                    )
                 settled_since_best = (
                     sum(1 for idx in settled_non_base_indices if idx > best_obs.index)
                     if best_obs is not None
@@ -1117,6 +1172,9 @@ class ExplorationPool:
                     "settled_since_best": settled_since_best,
                     "expected_value": expected_value,
                     "best_vs_expected": best_vs_expected,
+                    "best_reference_value": best_ref_value,
+                    "best_reference_source": best_ref_source,
+                    "best_reference_vs_baseline": best_ref_vs_baseline,
                 }
                 catalog.append(row)
             self.cached_catalog = tuple(catalog)

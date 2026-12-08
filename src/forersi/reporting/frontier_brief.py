@@ -163,6 +163,9 @@ def write_frontier_brief(
             best_src = entry.get("best_source")
             best_vs_base = entry.get("best_vs_baseline")
             settled_since = int(entry.get("settled_since_best") or 0)
+            ref_val = entry.get("best_reference_value")
+            ref_src = entry.get("best_reference_source")
+            ref_vs_base = entry.get("best_reference_vs_baseline")
             exp_val = entry.get("expected_value")
             best_vs_exp = entry.get("best_vs_expected")
             if is_zh:
@@ -172,6 +175,10 @@ def write_frontier_brief(
                     if bval is not None
                     else "待 #0 实测"
                 )
+                ref_clause = ""
+                if ref_val is not None and ref_src is not None:
+                    ref_delta = f"，较基线 {ref_vs_base}" if ref_vs_base else ""
+                    ref_clause = f"；另有快筛待全量转正 {ref_val} {unit}".strip() + f"（{ref_src}{ref_delta}）"
                 if best_val is not None and best_src is not None:
                     delta_clause = f"，较基线 {best_vs_base}" if best_vs_base else ""
                     streak_clause = (
@@ -179,9 +186,12 @@ def write_frontier_brief(
                         if settled_since >= 3
                         else ""
                     )
-                    best_note = f"{best_val} {unit}（{best_src}{delta_clause}{streak_clause}）".strip()
+                    best_note = (
+                        f"{best_val} {unit}（{best_src}{delta_clause}{streak_clause}）".strip()
+                        + ref_clause
+                    )
                 else:
-                    best_note = "暂无有效实测"
+                    best_note = "暂无有效实测" + ref_clause
                 if exp_val is not None:
                     gap_clause = f"（当前最强较预期 {best_vs_exp}）" if best_vs_exp else ""
                     exp_note = f"{exp_val} {unit}{gap_clause}".strip()
@@ -197,6 +207,13 @@ def write_frontier_brief(
                     if bval is not None
                     else "pending #0"
                 )
+                ref_clause = ""
+                if ref_val is not None and ref_src is not None:
+                    ref_delta = f", {ref_vs_base} vs baseline" if ref_vs_base else ""
+                    ref_clause = (
+                        f"; unverified reference {ref_val} {unit}".strip()
+                        + f" ({ref_src}{ref_delta})"
+                    )
                 if best_val is not None and best_src is not None:
                     delta_clause = f", {best_vs_base} vs baseline" if best_vs_base else ""
                     streak_clause = (
@@ -204,9 +221,12 @@ def write_frontier_brief(
                         if settled_since >= 3
                         else ""
                     )
-                    best_note = f"{best_val} {unit} ({best_src}{delta_clause}{streak_clause})".strip()
+                    best_note = (
+                        f"{best_val} {unit} ({best_src}{delta_clause}{streak_clause})".strip()
+                        + ref_clause
+                    )
                 else:
-                    best_note = "no valid run yet"
+                    best_note = "no valid run yet" + ref_clause
                 if exp_val is not None:
                     gap_clause = f" ({best_vs_exp} vs target)" if best_vs_exp else ""
                     exp_note = f"{exp_val} {unit}{gap_clause}".strip()
@@ -218,18 +238,28 @@ def write_frontier_brief(
                 )
         lines.append("")
 
-    catalog_leader_ids = {
+    valid_leader_ids = {
         norm
         for entry in catalog
         if isinstance(entry.get("best_source"), str)
         and (norm := str(entry["best_source"]).strip().lstrip("#"))
         and norm != BASELINE_ID
     }
+    reference_leader_ids = {
+        norm
+        for entry in catalog
+        if isinstance(entry.get("best_reference_source"), str)
+        and (norm := str(entry["best_reference_source"]).strip().lstrip("#"))
+        and norm != BASELINE_ID
+        and norm not in valid_leader_ids
+    }
+    catalog_leader_ids = valid_leader_ids | reference_leader_ids
     lineage_lines = render_frontier_lineage_graph(
         resolved_items,
         ancestors_by_id=ancestors_by_id,
         pareto_ids=metrics.pareto_ids,
-        leader_ids=catalog_leader_ids,
+        leader_ids=valid_leader_ids,
+        reference_leader_ids=reference_leader_ids,
         is_zh=is_zh,
     )
     if lineage_lines:
@@ -390,7 +420,10 @@ def write_frontier_brief(
                     patch_p = pool.item_directory(eid, item.name) / "workspace.patch"
                     if patch_p.is_file():
                         code_hint = f" | patch: `{patch_p.relative_to(directory).as_posix()}`"
-                leader_tag = "单项最强纪录" if is_zh else "metric leader"
+                if eid in valid_leader_ids:
+                    leader_tag = "单项最强纪录" if is_zh else "metric leader"
+                else:
+                    leader_tag = "快筛领先待转正" if is_zh else "reference leader (needs valid)"
                 leader_badge = f" [{leader_tag} | record: `{rel_rec.as_posix()}`{code_hint}]"
             note = (
                 item.experiment_summary
@@ -414,7 +447,8 @@ def write_frontier_brief(
     synthesis_lines = render_synthesis_reference_lines(
         resolved_items,
         mature_items=mature_items,
-        leader_ids=catalog_leader_ids,
+        leader_ids=valid_leader_ids,
+        reference_leader_ids=reference_leader_ids,
         ancestors_by_id=ancestors_by_id,
         is_zh=is_zh,
     )
@@ -615,6 +649,7 @@ def render_frontier_lineage_graph(
     ancestors_by_id: dict[str, frozenset[str]],
     pareto_ids: frozenset[str],
     leader_ids: AbstractSet[str] = frozenset(),
+    reference_leader_ids: AbstractSet[str] = frozenset(),
     is_zh: bool,
 ) -> list[str]:
     """Render a compact multi-hop ASCII lineage DAG for `explorations/frontier_brief.md`.
@@ -645,7 +680,13 @@ def render_frontier_lineage_graph(
         and (
             item.status == "mature"
             or item.status in ACTIVE_EXPLORATION_STATUSES
-            or (item.status == "retired" and item.exploration_id in leader_ids)
+            or (
+                item.status == "retired"
+                and (
+                    item.exploration_id in leader_ids
+                    or item.exploration_id in reference_leader_ids
+                )
+            )
         )
     }
     if BASELINE_ID in items_by_id:
@@ -751,6 +792,8 @@ def render_frontier_lineage_graph(
         elif node.status == "retired" and nid != BASELINE_ID:
             if nid in leader_ids:
                 tags.append("retired, 单项最强" if is_zh else "retired, metric leader")
+            elif nid in reference_leader_ids:
+                tags.append("retired, 快筛领先待转正" if is_zh else "retired, reference leader")
             else:
                 tags.append("retired 桥接" if is_zh else "retired bridge")
         else:
@@ -858,6 +901,7 @@ def render_synthesis_reference_lines(
     *,
     mature_items: Sequence[ExplorationItem],
     leader_ids: AbstractSet[str] = frozenset(),
+    reference_leader_ids: AbstractSet[str] = frozenset(),
     ancestors_by_id: dict[str, frozenset[str]],
     is_zh: bool,
 ) -> list[str]:
@@ -887,6 +931,15 @@ def render_synthesis_reference_lines(
             or (item.status == "retired" and item.exploration_id in leader_ids)
         )
     ]
+    unpromoted_ref_leaders = [
+        item
+        for item in resolved_items
+        if item.exploration_id is not None
+        and item.exploration_id != BASELINE_ID
+        and item.exploration_id not in mature_ancestors
+        and item.status == "retired"
+        and item.exploration_id in reference_leader_ids
+    ]
     synthesis_attempts = [
         item
         for item in resolved_items
@@ -894,7 +947,7 @@ def render_synthesis_reference_lines(
         and item.status != "rejected"
         and len(item.parent_exploration_ids) >= 2
     ]
-    if len(unmerged_leaves) < 2 and not synthesis_attempts:
+    if len(unmerged_leaves) < 2 and not unpromoted_ref_leaders and not synthesis_attempts:
         return []
 
     out: list[str] = ["## 合流参考" if is_zh else "## Synthesis Reference", ""]
@@ -908,6 +961,19 @@ def render_synthesis_reference_lines(
             out.append(
                 f"- Independent unmerged mature branches: {leaf_tags} — consider synthesizing when "
                 "complementary and clean to integrate; skip when mutually exclusive or awkward to merge."
+            )
+    if unpromoted_ref_leaders:
+        ref_tags = ", ".join(
+            f"`#{it.exploration_id}` ({it.name})" for it in unpromoted_ref_leaders
+        )
+        if is_zh:
+            out.append(
+                f"- 快筛/单工况领先但尚未完成全量 `valid` 转正的分支：{ref_tags} —— 代码目录已保留，可直接派生修复兄弟工况并跑完整 `valid` 评测晋级 `mature`。"
+            )
+        else:
+            out.append(
+                f"- Unverified reference leaders awaiting full `valid` promotion: {ref_tags} — "
+                "checkouts are retained so branches can fork, repair sibling conditions, and run full `valid` evaluation into `mature`."
             )
     if synthesis_attempts:
         out.append(

@@ -723,7 +723,10 @@ def watchdog_snapshot(subflow: ExperimentSubflow) -> dict[str, object]:
     cached_usage = getattr(subflow.workflow, "cached_usage_summary", None)
     model_yield = summarize_explorer_model_yield(
         items,
-        leader_ids=frontier_leader_exploration_ids(subflow.exploration_pool),
+        leader_ids=frontier_leader_exploration_ids(
+            subflow.exploration_pool,
+            include_reference=False,
+        ),
         by_node=cached_usage.by_node if cached_usage is not None else None,
     )
     return {

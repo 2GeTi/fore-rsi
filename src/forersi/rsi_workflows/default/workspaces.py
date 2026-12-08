@@ -53,15 +53,23 @@ SKIPPED_ARCHIVE_DIRS = frozenset(
 )
 
 
-def frontier_leader_exploration_ids(pool: ExplorationPool) -> set[str]:
-    """Return non-baseline `exploration_id`s currently holding `best_source` on any catalog metric."""
+def frontier_leader_exploration_ids(
+    pool: ExplorationPool,
+    *,
+    include_reference: bool = True,
+) -> set[str]:
+    """Return non-baseline `exploration_id`s holding unbeaten `best_source` (or baseline-key `best_reference_source`) records."""
+    source_keys = (
+        ("best_source", "best_reference_source") if include_reference else ("best_source",)
+    )
     leaders: set[str] = set()
     for row in pool.comparison_catalog():
-        best_source = row.get("best_source")
-        if isinstance(best_source, str):
-            norm = best_source.strip().lstrip("#")
-            if norm and norm != BASELINE_ID:
-                leaders.add(norm)
+        for key in source_keys:
+            source = row.get(key)
+            if isinstance(source, str):
+                norm = source.strip().lstrip("#")
+                if norm and norm != BASELINE_ID:
+                    leaders.add(norm)
     return leaders
 
 

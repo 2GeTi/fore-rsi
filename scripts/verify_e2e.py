@@ -4023,6 +4023,134 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                 f"got reclaimed={reclaimed_after_synth}"
             )
 
+        from forersi.rsi_workflows.default.subflows.exploration_subflow import (
+            unpromoted_continuation_streak,
+        )
+
+        anc_1 = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Ref-Anc-1",
+                description="Retired non-leader parent 1",
+                parent_exploration_ids=["0"],
+                explorer_model="ref-test-model",
+                status="retired",
+            ),
+            task_revision_number=1,
+        )
+        anc_2 = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Ref-Anc-2",
+                description="Retired non-leader parent 2",
+                parent_exploration_ids=[anc_1],
+                explorer_model="ref-test-model",
+                status="retired",
+            ),
+            task_revision_number=1,
+        )
+        ref_leader_ws = wf.workspaces_directory / "ref-near-winner"
+        ref_leader_ws.mkdir(parents=True, exist_ok=True)
+        (ref_leader_ws / "kernel.py").write_text("x = 4\n", encoding="utf-8")
+        ref_leader_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Ref-Near-Winner",
+                description="Partial sweep beating #0 and valid best on c16 throughput",
+                parent_exploration_ids=[anc_2],
+                code_workspace_path=str(ref_leader_ws),
+                explorer_model="ref-test-model",
+                status="retired",
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="reference",
+                        value=255.0,
+                        evidence="ref.json",
+                    )
+                ],
+            ),
+            task_revision_number=1,
+        )
+        for pad_idx in range(12):
+            wf.exploration_pool.add(
+                ExplorationItem(
+                    name=f"Ref-Pad-{pad_idx}",
+                    description="Later retired padding node",
+                    parent_exploration_ids=["0"],
+                    status="retired",
+                ),
+                task_revision_number=1,
+            )
+        ref_cat = {
+            (r["condition"], r["metric"]): r for r in wf.exploration_pool.comparison_catalog()
+        }
+        tput_row = ref_cat[("c16", "throughput")]
+        if (
+            tput_row.get("best_source") != "#0"
+            or tput_row.get("best_reference_source") != f"#{ref_leader_id}"
+            or unpromoted_continuation_streak(wf.exploration_pool, ref_leader_id) != 0
+        ):
+            raise AssertionError(
+                f"Expected unbeaten baseline-key reference leader #{ref_leader_id} tracked with 0 continuation streak: {tput_row}"
+            )
+        reclaimed_with_ref = reclaim_retired_workspaces(wf.exploration_pool, wf.workspaces_directory)
+        if ref_leader_id in reclaimed_with_ref or not ref_leader_ws.is_dir():
+            raise AssertionError(
+                f"Expected unbeaten reference leader checkout #{ref_leader_id} preserved, got reclaimed={reclaimed_with_ref}"
+            )
+        ref_yield = watchdog_snapshot(team)["explorer_model_yield"].get("ref-test-model", {})
+        if ref_yield.get("metric_leaders") != 0:
+            raise AssertionError(
+                f"Expected explorer_model_yield.metric_leaders to count only valid leaders, got {ref_yield}"
+            )
+        ref_brief = write_frontier_brief(wf.exploration_pool, "Maximize throughput").read_text(
+            encoding="utf-8"
+        )
+        if (
+            f"unverified reference 255.0 tok/s (#{ref_leader_id}" not in ref_brief
+            or f"#{ref_leader_id} Ref-Near-Winner [retired, reference leader]" not in ref_brief
+            or "Unverified reference leaders awaiting full `valid` promotion" not in ref_brief
+        ):
+            raise AssertionError(
+                f"Expected reference near-winner #{ref_leader_id} pinned and highlighted in frontier_brief.md:\n{ref_brief}"
+            )
+        wf.exploration_pool.add(
+            ExplorationItem(
+                name="Valid-Throughput-Promotion",
+                description="Full valid run surpassing Ref-Near-Winner",
+                parent_exploration_ids=["0"],
+                status="mature",
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=260.0,
+                        evidence="valid.json",
+                    )
+                ],
+            ),
+            task_revision_number=1,
+        )
+        post_cat = {
+            (r["condition"], r["metric"]): r for r in wf.exploration_pool.comparison_catalog()
+        }
+        reclaimed_post_ref = reclaim_retired_workspaces(
+            wf.exploration_pool, wf.workspaces_directory
+        )
+        if (
+            post_cat[("c16", "throughput")].get("best_reference_source") is not None
+            or ref_leader_id not in reclaimed_post_ref
+            or ref_leader_ws.is_dir()
+        ):
+            raise AssertionError(
+                f"Expected overtaken reference leader #{ref_leader_id} cleared and reclaimed: "
+                f"row={post_cat[('c16', 'throughput')]}, reclaimed={reclaimed_post_ref}"
+            )
+
         shared_dir = wf.session_directory / "shared"
         shared_dir.mkdir(parents=True, exist_ok=True)
         (shared_dir / "target_profile.md").write_text("# Target Profile\n\nBounds.\n", encoding="utf-8")

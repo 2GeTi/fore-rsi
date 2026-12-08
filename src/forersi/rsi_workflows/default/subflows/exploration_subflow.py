@@ -1123,7 +1123,6 @@ class ExplorationSubflow:
         slot.enter_implement(exploration_item_id, feedback=initial_feedback)
         slot.required_parent_exploration_id = None
         slot.suggested_direction = None
-        slot.suggested_direction_tier = None
         workflow.save_checkpoint()
 
         if not await explorer.explore_item(exploration_item_id, initial_feedback):
@@ -2556,6 +2555,8 @@ def unpromoted_continuation_streak(
         it.exploration_id: it for it in pool.list() if it.exploration_id is not None
     }
     leader_ids = frontier_leader_exploration_ids(pool)
+    if exploration_item_id in leader_ids:
+        return 0
     streak = 1
     visited = {exploration_item_id}
     current = items_by_id.get(exploration_item_id)
