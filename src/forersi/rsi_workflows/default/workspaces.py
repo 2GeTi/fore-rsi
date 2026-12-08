@@ -90,13 +90,7 @@ def reclaim_retired_workspaces(
         set(protected_parent_ids) | {BASELINE_ID} | frontier_leader_exploration_ids(pool)
     )
     for item in items:
-        if item.status in ("retired", "rejected") or not item.parent_exploration_ids:
-            continue
-        if not item.code_workspace_path:
-            protected_ids.update(item.parent_exploration_ids)
-            continue
-        cand_dir = Path(item.code_workspace_path)
-        if not cand_dir.is_dir() or not any(cand_dir.iterdir()):
+        if item.status not in ("retired", "rejected") and item.parent_exploration_ids:
             protected_ids.update(item.parent_exploration_ids)
     live_paths: list[Path] = []
     baseline_repo: Path | None = None

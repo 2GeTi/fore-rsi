@@ -90,7 +90,8 @@ impl App {
                     if has_runtime || !terminal.dormant {
                         terminal.suspend_for_dormant(params.dormant_text);
                     } else if let Some(next_text) = params.dormant_text {
-                        if terminal.dormant_text.as_deref() != Some(next_text.as_str()) {
+                        let prev_len = terminal.dormant_text.as_ref().map_or(0, String::len);
+                        if next_text.len() < prev_len {
                             terminal.dormant_scroll_offset = 0;
                         }
                         terminal.dormant_text = Some(next_text);

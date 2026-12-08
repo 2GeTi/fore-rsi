@@ -191,16 +191,17 @@ async def mount_standby_member_runtimes(
                 tool_mcp_host=tool_mcp_host,
                 tools=(),
             )
-            try:
-                await runtime.start(
-                    workspace_id,
-                    initial_state=initial_state,
-                    is_entry=False,
-                    focus_pane=False,
-                )
-                return runtime
-            except Exception:  # noqa: BLE001 -- fall back cleanly to dormant transcript preview.
-                await runtime.close(fast=True)
+            if runtime.has_saved_conversation():
+                try:
+                    await runtime.start(
+                        workspace_id,
+                        initial_state=initial_state,
+                        is_entry=False,
+                        focus_pane=False,
+                    )
+                    return runtime
+                except Exception:  # noqa: BLE001 -- fall back cleanly to dormant transcript preview.
+                    await runtime.close(fast=True)
 
         tokens = {
             "forersi_group": wg,

@@ -34,10 +34,7 @@ from forersi.workflow_runtimes.base_agent import (
     extract_quota_errors,
     first_recoverable_fault,
 )
-from forersi.workflow_runtimes.exploration_pool import (
-    ACTIVE_EXPLORATION_STATUSES,
-    ExplorationPool,
-)
+from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout,
@@ -907,7 +904,7 @@ class ExplorationSubflow:
                 self.workflow.save_checkpoint()
                 self.wake_dispatcher()
                 return await self.drive_item(slot, ready_id, reset_on_entry=True)
-            if not self.can_start_new_direction():
+            if not self.can_start_new_direction(already_selected=True):
                 if slot.explorer is not None:
                     with suppress(OSError, RuntimeError):
                         await slot.explorer.stash_conversation(f"node-{selected}")
@@ -1457,7 +1454,7 @@ class ExplorationSubflow:
     # `explorers` pool sizing, backpressure, concurrency gates, and recovery
     # ------------------------------------------------------------------
 
-    def can_start_new_direction(self) -> bool:
+    def can_start_new_direction(self, *, already_selected: bool = False) -> bool:
         """Apply async queue backpressure once one full next wave is pre-staged or endgame drains."""
         exp_subflow = getattr(self.workflow, "experiments", None)
         if exp_subflow is None:
@@ -1472,14 +1469,22 @@ class ExplorationSubflow:
                 # When active + queued hardware work already fills >= 85% of the remaining time budget,
                 # avoid spending tokens opening new branches that cannot drain before deadline.
                 return False
-            est_branch = exp_subflow.estimated_new_branch_valid_seconds()
-            if est_branch is not None and est_branch >= remaining * 0.9:
-                has_active_candidates = bool(exp_subflow.entries) or any(
-                    it.exploration_id != BASELINE_ID and it.status in ACTIVE_EXPLORATION_STATUSES
-                    for it in self.workflow.exploration_pool.list()
-                )
-                if has_active_candidates:
-                    return False
+            if not already_selected and not self.has_pending_implementations():
+                est_branch = exp_subflow.estimated_new_branch_valid_seconds()
+                if est_branch is not None and est_branch >= remaining * 0.9:
+                    has_live_execution = (
+                        bool(exp_subflow.entries)
+                        or bool(self.ready_to_conclude)
+                        or any(
+                            not s.dormant
+                            and s.idle_search_state is None
+                            and not s.waiting_on_backpressure
+                            and s.item_id is not None
+                            for s in self.slots.values()
+                        )
+                    )
+                    if has_live_execution:
+                        return False
         if waiting == 0:
             return True
         quota = self.explorer_pool_quota()

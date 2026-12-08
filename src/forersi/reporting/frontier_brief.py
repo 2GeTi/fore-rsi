@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -210,10 +211,18 @@ def write_frontier_brief(
                 )
         lines.append("")
 
+    catalog_leader_ids = {
+        norm
+        for entry in catalog
+        if isinstance(entry.get("best_source"), str)
+        and (norm := str(entry["best_source"]).strip().lstrip("#"))
+        and norm != BASELINE_ID
+    }
     lineage_lines = render_frontier_lineage_graph(
         resolved_items,
         ancestors_by_id=ancestors_by_id,
         pareto_ids=metrics.pareto_ids,
+        leader_ids=catalog_leader_ids,
         is_zh=is_zh,
     )
     if lineage_lines:
@@ -336,13 +345,6 @@ def write_frontier_brief(
         if item.status in ("retired", "rejected") and item.exploration_id is not None
     ]
     if settled_items:
-        catalog_leader_ids = {
-            norm
-            for entry in catalog
-            if isinstance(entry.get("best_source"), str)
-            and (norm := str(entry["best_source"]).strip().lstrip("#"))
-            and norm != BASELINE_ID
-        }
         recent_settled = settled_items[-MAX_FRONTIER_RECENT_SETTLED:]
         recent_ids = {item.exploration_id for item in recent_settled}
         pinned_leaders = [
@@ -405,6 +407,7 @@ def write_frontier_brief(
     synthesis_lines = render_synthesis_reference_lines(
         resolved_items,
         mature_items=mature_items,
+        leader_ids=catalog_leader_ids,
         ancestors_by_id=ancestors_by_id,
         is_zh=is_zh,
     )
@@ -595,6 +598,7 @@ def render_frontier_lineage_graph(
     *,
     ancestors_by_id: dict[str, frozenset[str]],
     pareto_ids: frozenset[str],
+    leader_ids: AbstractSet[str] = frozenset(),
     is_zh: bool,
 ) -> list[str]:
     """Render a compact multi-hop ASCII lineage DAG for `explorations/frontier_brief.md`.
@@ -622,7 +626,11 @@ def render_frontier_lineage_graph(
         item.exploration_id
         for item in items_in_order
         if item.exploration_id is not None
-        and (item.status == "mature" or item.status in ACTIVE_EXPLORATION_STATUSES)
+        and (
+            item.status == "mature"
+            or item.status in ACTIVE_EXPLORATION_STATUSES
+            or (item.status == "retired" and item.exploration_id in leader_ids)
+        )
     }
     if BASELINE_ID in items_by_id:
         seed_ids.add(BASELINE_ID)
@@ -725,10 +733,10 @@ def render_frontier_lineage_graph(
             if owner_tag := (node.explorer_name or node.workgroup_name):
                 tags.append(owner_tag)
         elif node.status == "retired" and nid != BASELINE_ID:
-            # Every non-#0 `retired` node inside `backbone_ids` is a transitive ancestor of at
-            # least one `mature` or `active` node (either as primary parent or secondary synthesis
-            # parent), so label it consistently as a continuation bridge.
-            tags.append("retired 桥接" if is_zh else "retired bridge")
+            if nid in leader_ids:
+                tags.append("retired, 单项最强" if is_zh else "retired, metric leader")
+            else:
+                tags.append("retired 桥接" if is_zh else "retired bridge")
         else:
             tags.append(node.status)
 
@@ -833,6 +841,7 @@ def render_synthesis_reference_lines(
     resolved_items: Sequence[ExplorationItem],
     *,
     mature_items: Sequence[ExplorationItem],
+    leader_ids: AbstractSet[str] = frozenset(),
     ancestors_by_id: dict[str, frozenset[str]],
     is_zh: bool,
 ) -> list[str]:
@@ -853,10 +862,14 @@ def render_synthesis_reference_lines(
 
     unmerged_leaves = [
         item
-        for item in mature_items
+        for item in resolved_items
         if item.exploration_id is not None
         and item.exploration_id != BASELINE_ID
         and item.exploration_id not in mature_ancestors
+        and (
+            item.status == "mature"
+            or (item.status == "retired" and item.exploration_id in leader_ids)
+        )
     ]
     synthesis_attempts = [
         item

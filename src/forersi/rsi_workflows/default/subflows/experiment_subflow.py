@@ -2354,36 +2354,40 @@ class ExperimentSubflow:
         return min(loads) + default_screen
 
     def estimated_new_branch_valid_seconds(self) -> float | None:
-        """Estimate wall-clock seconds for a fresh cold branch to code and finish one evaluation.
+        """Estimate minimum wall-clock seconds for a cold branch to code and finish one evaluation.
 
         Returns `None` until at least 2 non-baseline candidates have settled with positive
-        `experiment_duration_seconds`, avoiding false endgame gating during cold start or synthetic
-        short-budget checks.
+        evaluation durations, and uses the fastest observed stage evaluation plus half of
+        first-quartile coding duration so fast screens and endgame syntheses on idle GPUs remain
+        open until even a minimal evaluation cycle cannot fit before deadline.
         """
         items = self.exploration_pool.list()
-        eval_durations = sorted(
-            float(it.experiment_duration_seconds)
+        settled_candidates = [
+            it
             for it in items
-            if it.exploration_id != BASELINE_ID
-            and it.status in ("mature", "retired")
-            and it.experiment_duration_seconds is not None
-            and it.experiment_duration_seconds > 0
-        )
-        if len(eval_durations) < 2:
+            if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
+        ]
+        eval_durations: list[float] = []
+        settled_with_eval = 0
+        for it in settled_candidates:
+            stage_durs = [float(d) for d in it.prior_stage_durations if d and d > 0]
+            if it.experiment_duration_seconds is not None and it.experiment_duration_seconds > 0:
+                stage_durs.append(float(it.experiment_duration_seconds))
+            if stage_durs:
+                settled_with_eval += 1
+                eval_durations.extend(stage_durs)
+        if settled_with_eval < 2 or not eval_durations:
             return None
         explore_durations = sorted(
             float(it.exploration_duration_seconds)
-            for it in items
-            if it.exploration_id != BASELINE_ID
-            and it.status in ("mature", "retired")
-            and it.exploration_duration_seconds is not None
-            and it.exploration_duration_seconds > 0
+            for it in settled_candidates
+            if it.exploration_duration_seconds is not None and it.exploration_duration_seconds > 0
         )
-        median_eval = eval_durations[len(eval_durations) // 2]
-        median_explore = explore_durations[len(explore_durations) // 2] if explore_durations else 0.0
+        min_eval = min(eval_durations)
+        q1_explore = explore_durations[len(explore_durations) // 4] if explore_durations else 0.0
         loads, _ = self.projected_unit_loads()
         min_unit_load = min(loads, default=0.0)
-        return max(min_unit_load, 0.5 * median_explore) + median_eval
+        return max(min_unit_load, 0.5 * q1_explore) + min_eval
 
     def projected_unit_loads(self) -> tuple[list[float], float]:
         """Project remaining wall-clock load across `resource_units` for active + queued runs."""

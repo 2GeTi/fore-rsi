@@ -1,3 +1,10 @@
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
+
 use ratatui::{
     buffer::Buffer,
     layout::{Direction, Rect},
@@ -608,14 +615,125 @@ fn parse_dormant_ansi_lines(raw: &str) -> Vec<Line<'static>> {
     lines
 }
 
-fn dormant_lines_metrics(
-    lines: &[Line<'static>],
+struct DormantParsedDoc {
+    lines: Vec<Line<'static>>,
+    span_widths: Vec<usize>,
+}
+
+struct DormantWrappedDoc {
+    parsed: Arc<DormantParsedDoc>,
+    prefix_rows: Vec<usize>,
+}
+
+const MAX_DORMANT_PARSED_CACHE: usize = 16;
+const MAX_DORMANT_WRAPPED_CACHE: usize = 32;
+
+type DormantParsedCacheEntry = ((u64, usize), Arc<DormantParsedDoc>);
+type DormantWrappedCacheEntry = ((u64, usize, u16), Arc<DormantWrappedDoc>);
+
+thread_local! {
+    static DORMANT_PARSED_CACHE: RefCell<VecDeque<DormantParsedCacheEntry>> =
+        const { RefCell::new(VecDeque::new()) };
+    static DORMANT_WRAPPED_CACHE: RefCell<VecDeque<DormantWrappedCacheEntry>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
+fn hash_dormant_raw(raw: &str) -> (u64, usize) {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut hasher);
+    (hasher.finish(), raw.len())
+}
+
+fn cached_dormant_parsed(raw: &str, key: (u64, usize)) -> Arc<DormantParsedDoc> {
+    if let Some(hit) = DORMANT_PARSED_CACHE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            let entry = guard.remove(pos).expect("valid index");
+            let doc = Arc::clone(&entry.1);
+            guard.push_back(entry);
+            return Some(doc);
+        }
+        None
+    }) {
+        return hit;
+    }
+    let lines = parse_dormant_ansi_lines(raw);
+    let span_widths = lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
+                .sum()
+        })
+        .collect();
+    let built = Arc::new(DormantParsedDoc { lines, span_widths });
+    DORMANT_PARSED_CACHE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        if guard.len() >= MAX_DORMANT_PARSED_CACHE {
+            guard.pop_front();
+        }
+        guard.push_back((key, Arc::clone(&built)));
+    });
+    built
+}
+
+fn cached_dormant_wrapped(raw: &str, width: u16) -> Arc<DormantWrappedDoc> {
+    let w = width.max(1);
+    let text_key = hash_dormant_raw(raw);
+    let wrap_key = (text_key.0, text_key.1, w);
+    if let Some(hit) = DORMANT_WRAPPED_CACHE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == wrap_key) {
+            let entry = guard.remove(pos).expect("valid index");
+            let doc = Arc::clone(&entry.1);
+            guard.push_back(entry);
+            return Some(doc);
+        }
+        None
+    }) {
+        return hit;
+    }
+    let parsed = cached_dormant_parsed(raw, text_key);
+    let width_u = usize::from(w);
+    let mut prefix_rows = Vec::with_capacity(parsed.lines.len() + 1);
+    prefix_rows.push(0);
+    let mut acc = 0usize;
+    for (line, &span_w) in parsed.lines.iter().zip(parsed.span_widths.iter()) {
+        let rows = if span_w <= width_u {
+            1
+        } else {
+            Paragraph::new(Text::from(vec![line.clone()]))
+                .wrap(Wrap { trim: false })
+                .line_count(w)
+                .max(1)
+        };
+        acc = acc.saturating_add(rows);
+        prefix_rows.push(acc);
+    }
+    let built = Arc::new(DormantWrappedDoc {
+        parsed,
+        prefix_rows,
+    });
+    DORMANT_WRAPPED_CACHE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        if guard.len() >= MAX_DORMANT_WRAPPED_CACHE {
+            guard.pop_front();
+        }
+        guard.push_back((wrap_key, Arc::clone(&built)));
+    });
+    built
+}
+
+fn dormant_doc_metrics(
+    doc: &DormantWrappedDoc,
     width: u16,
     height: u16,
     offset_from_bottom: usize,
 ) -> (bool, usize, crate::pane::ScrollMetrics) {
     let width_u = usize::from(width.max(1));
     let visible_rows = usize::from(height.max(1));
+    let lines = &doc.parsed.lines;
     if lines.is_empty() {
         return (
             false,
@@ -627,14 +745,8 @@ fn dormant_lines_metrics(
             },
         );
     }
-    let first_width: usize = lines[0]
-        .spans
-        .iter()
-        .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
-        .sum();
-    let total_all = Paragraph::new(Text::from(lines.to_vec()))
-        .wrap(Wrap { trim: false })
-        .line_count(width.max(1));
+    let first_width = doc.parsed.span_widths.first().copied().unwrap_or(0);
+    let total_all = doc.prefix_rows.last().copied().unwrap_or(0);
     if total_all <= visible_rows {
         return (
             false,
@@ -661,9 +773,7 @@ fn dormant_lines_metrics(
     } else {
         visible_rows
     };
-    let body_rows = Paragraph::new(Text::from(lines[body_start..].to_vec()))
-        .wrap(Wrap { trim: false })
-        .line_count(width.max(1));
+    let body_rows = total_all.saturating_sub(doc.prefix_rows[body_start]);
     let max_offset_from_bottom = body_rows.saturating_sub(viewport_rows);
     (
         pin_header,
@@ -693,9 +803,9 @@ pub(crate) fn dormant_pane_layout_and_metrics(
             },
         );
     }
-    let lines = parse_dormant_ansi_lines(raw);
-    let (_, _, full_metrics) = dormant_lines_metrics(
-        &lines,
+    let full_doc = cached_dormant_wrapped(raw, pane_inner.width);
+    let (_, _, full_metrics) = dormant_doc_metrics(
+        &full_doc,
         pane_inner.width,
         pane_inner.height,
         offset_from_bottom,
@@ -713,8 +823,9 @@ pub(crate) fn dormant_pane_layout_and_metrics(
             1,
             pane_inner.height,
         );
-        let (_, _, gutter_metrics) = dormant_lines_metrics(
-            &lines,
+        let gutter_doc = cached_dormant_wrapped(raw, inner_rect.width);
+        let (_, _, gutter_metrics) = dormant_doc_metrics(
+            &gutter_doc,
             inner_rect.width,
             inner_rect.height,
             offset_from_bottom,
@@ -733,12 +844,13 @@ fn render_dormant_ansi_text(
     if area.width == 0 || area.height == 0 || raw.is_empty() {
         return None;
     }
-    let lines = parse_dormant_ansi_lines(raw);
+    let doc = cached_dormant_wrapped(raw, area.width);
+    let lines = &doc.parsed.lines;
     let (pin_header, body_start, metrics) =
-        dormant_lines_metrics(&lines, area.width, area.height, offset_from_bottom);
+        dormant_doc_metrics(&doc, area.width, area.height, offset_from_bottom);
     if metrics.max_offset_from_bottom == 0 {
         frame.render_widget(
-            Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
+            Paragraph::new(Text::from(lines.clone())).wrap(Wrap { trim: false }),
             area,
         );
         return Some(metrics);
@@ -765,13 +877,24 @@ fn render_dormant_ansi_text(
     } else {
         area
     };
+    if body_area.height == 0 || body_start >= lines.len() {
+        return Some(metrics);
+    }
     let scroll_top = metrics
         .max_offset_from_bottom
         .saturating_sub(metrics.offset_from_bottom);
+    let start_abs_row = doc.prefix_rows[body_start].saturating_add(scroll_top);
+    let end_abs_row = start_abs_row.saturating_add(usize::from(body_area.height));
+    let rel_first =
+        doc.prefix_rows[body_start..lines.len()].partition_point(|&r| r <= start_abs_row);
+    let first_line = (body_start + rel_first.saturating_sub(1)).min(lines.len().saturating_sub(1));
+    let rel_end = doc.prefix_rows[first_line + 1..].partition_point(|&r| r < end_abs_row);
+    let last_line = (first_line + 1 + rel_end + 1).min(lines.len());
+    let sub_scroll = start_abs_row.saturating_sub(doc.prefix_rows[first_line]);
     frame.render_widget(
-        Paragraph::new(Text::from(lines[body_start..].to_vec()))
+        Paragraph::new(Text::from(lines[first_line..last_line].to_vec()))
             .wrap(Wrap { trim: false })
-            .scroll((u16::try_from(scroll_top).unwrap_or(u16::MAX), 0)),
+            .scroll((u16::try_from(sub_scroll).unwrap_or(u16::MAX), 0)),
         body_area,
     );
     Some(metrics)
@@ -2011,5 +2134,54 @@ mod tests {
         assert!(top_view.contains("experimenters/experimenter-2"));
         assert!(top_view.contains("line-01"));
         assert!(!top_view.contains("line-20"));
+    }
+
+    #[test]
+    fn dormant_pane_scrolls_past_u16_max_and_wraps_long_lines() {
+        let mut huge = String::from("\x1b[1;36mexplorers/explorer-1\x1b[0m\n\n");
+        huge.push_str("wrapped-top-paragraph-alpha-beta-gamma-delta-epsilon-zeta-eta-theta\n\n");
+        for idx in 1..=70_000 {
+            huge.push_str(&format!("row-{idx:05}\n"));
+        }
+        let area = Rect::new(0, 0, 28, 8);
+        let (inner, bar, bottom) = dormant_pane_layout_and_metrics(&huge, area, true, 0);
+        assert_eq!(inner, Rect::new(0, 0, 27, 8));
+        assert!(bar.is_some());
+        assert!(bottom.max_offset_from_bottom > usize::from(u16::MAX));
+
+        let backend = ratatui::backend::TestBackend::new(27, 8);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                render_dormant_ansi_text(frame, inner, &huge, 0);
+            })
+            .expect("draw 70k bottom");
+        let bottom_view: String = (0..8)
+            .map(|y| {
+                (0..27)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(bottom_view.contains("explorers/explorer-1"));
+        assert!(bottom_view.contains("row-70000"));
+        assert!(!bottom_view.contains("row-00001"));
+
+        terminal
+            .draw(|frame| {
+                render_dormant_ansi_text(frame, inner, &huge, bottom.max_offset_from_bottom);
+            })
+            .expect("draw 70k top");
+        let top_view: String = (0..8)
+            .map(|y| {
+                (0..27)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(top_view.contains("wrapped-top-paragraph"));
+        assert!(!top_view.contains("row-70000"));
     }
 }

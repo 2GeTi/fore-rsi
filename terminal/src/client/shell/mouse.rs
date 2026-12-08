@@ -2463,7 +2463,12 @@ impl ClientShellState {
                     .hits
                     .panes
                     .iter()
-                    .find(|hit| super::contains(hit.inner_rect, point))
+                    .find(|hit| {
+                        super::contains(hit.inner_rect, point)
+                            || hit
+                                .scrollbar_rect
+                                .is_some_and(|track| super::contains(track, point))
+                    })
                     .cloned()
                 {
                     if self.focused_pane_id().as_deref() != Some(hit.pane_id.as_str()) {
@@ -2482,9 +2487,17 @@ impl ClientShellState {
     }
 
     fn pane_mouse_position(&self, hit: &PaneHit, mouse: MouseEvent) -> ClientMousePosition {
+        let clamped_col = mouse
+            .column
+            .saturating_sub(hit.inner_rect.x)
+            .min(hit.inner_rect.width.saturating_sub(1));
+        let clamped_row = mouse
+            .row
+            .saturating_sub(hit.inner_rect.y)
+            .min(hit.inner_rect.height.saturating_sub(1));
         let cell = ClientMousePosition::Cell {
-            column: mouse.column.saturating_sub(hit.inner_rect.x),
-            row: mouse.row.saturating_sub(hit.inner_rect.y),
+            column: clamped_col,
+            row: clamped_row,
         };
         if hit.sgr_pixel_mouse && hit.pixel_width > 0 && hit.pixel_height > 0 {
             self.host_mouse_pixels
@@ -2496,8 +2509,8 @@ impl ClientShellState {
                                 Some(ClientMousePosition::Pixels {
                                     x,
                                     y,
-                                    column: mouse.column.saturating_sub(hit.inner_rect.x),
-                                    row: mouse.row.saturating_sub(hit.inner_rect.y),
+                                    column: clamped_col,
+                                    row: clamped_row,
                                 })
                             }
                             crate::input::mouse::Position::Cell { .. } => None,
