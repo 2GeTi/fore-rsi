@@ -1,8 +1,8 @@
-# Evolve the Inference Workflow (Layer-2 / Dual-Layer RSI)
+# Evolve the Inference Workflow (Workflow Evolution Layer)
 
 English | [简体中文](evolve-inference_zh.md)
 
-Evolve ForeRSI's `inference` workflow directory as baseline `#0` using primary trajectory forensics, forward causal deduction, deterministic `<30s` dry-run preflights, and live hot-switching or scarce inner-task evaluations—delivering a drop-in `mature` workflow directory runnable directly via `forersi --workflow <dir>`.
+Improve ForeRSI's `inference` workflow directory as baseline `#0` by inspecting raw inner session records, stepping through the full role flow before running, passing `<30s` dry-run preflights, and verifying via live hot-switching or a small number of inner-task runs—delivering a `mature` workflow directory runnable directly via `forersi --workflow <dir>`.
 
 ## Launch commands
 
@@ -36,6 +36,6 @@ Dual-layer co-evolution alongside an active Layer-1 session (`outputs/<inner-ses
 
 ## Multi-tier validation protocol
 
-1. Primary forensics & forward logical deduction (zero GPU): Inspect full trajectories, tool errors, `git diff`s, and per-stage wall-clock/token breakdowns from `--reference` or live `outputs/` sessions. Trace root causes to workflow mechanisms, then walk forward step by step through `Coordinator -> Explorer -> Experimenter -> Checker -> Watchdog` to verify expected role behavior, queue pressure shifts, and wall-clock throughput math.
+1. Raw-record root-cause analysis and step-by-step flow check (zero GPU): Read raw transcripts, tool errors, `git diff`s, and per-stage wall-clock/token breakdowns from `--reference` or live `outputs/` sessions. Trace shared failures across branches back to workflow design causes, then walk step by step through `Coordinator -> Explorer -> Experimenter -> Checker -> Watchdog` to verify expected role behavior, queue handoffs, and wall-clock throughput balance.
 2. Deterministic `<30s` workflow preflight (`status: "reference"`): Verify `load_workflow_class_from_directory(candidate_dir)`, smoke-render all role system and step templates (`common`, `explorer`, `checker`, `experimenter`, `watchdog`) with `StrictUndefined`, exercise every overridden `validate_*` / `effective_*` / `extra_role_tools` hook (including `super()` chains and live `activate_workflow_directory` mount + rollback isolation), and confirm net prompt token size stays compact.
 3. Scarce live inner-slice or hot-switch evaluation (`status: "valid"`): For top contenders passing Stage 2, either hot-switch an active inner session (`echo "<abs-candidate-dir>" > outputs/<inner-session>/runtime/.workflow-switch`, verifying `runtime/active_workflow.json` shows `"status": "active"` and observing a full observation window of settled inner nodes) or run a bounded headless inner session reusing warm `--cache-dir` and `--reference` baseline `#0`, measuring net frontier gain rate, GPU occupancy, duplicate-collision rate, and token/USD cost against `#0`.

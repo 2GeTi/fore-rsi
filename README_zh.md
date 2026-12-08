@@ -195,12 +195,12 @@ forersi delete --session sglang-throughput
 | Experimenter | 管理测试资源，运行实验并确认环境清理，提交结构化的实测数据 |
 | Watchdog | 以独立旁观者视角审视跨分支隐性回退、探索盲区与流程损耗，按需推送纠偏提醒，并主导整编会话知识库 |
 
-### 工作流迭代层：监督与演进 Workflow
+### 工作流迭代层：监督与改进 Workflow
 
-工作流迭代层（`--workflow meta-default`）运行在与第一层任务执行完全相同的运行时存储底座之上，采用专属的高推理强度三角色元工作流体系（`Coordinator`、`Designer`、`Supervisor`，不再设任务层的 `Explorer`、`Experimenter` 与独立 `Checker` 池），同时覆盖尚无初始工作流的从零冷启动构建与已有 `#0` 工作流目录（`workflow.py`、同级 `.py` 模块、`prompts/` 及 `knowledge_base/`）的持续演进：
+工作流迭代层（`--workflow meta-default`）运行在与第一层任务执行相同的运行时底座之上，采用精简的三角色分工（`Coordinator`、`Designer`、`Supervisor`），既支持从零新建首版工作流，也支持对已有 `#0` 工作流目录（`workflow.py`、同级 `.py` 模块、`prompts/` 及 `knowledge_base/`）持续改进：
 
-1. 非阻塞监督审校与工作流设计重构并行：`Designer` 专职在隔离候选目录（`workspaces/<id>-<name>/`）中从零构建首版 `v1`（`#0`）或按单重构上游机制，扫除调用链影响面与全量对称路径，通过 `<5s` 确定性预检与历史反事实回放（`preflight_workflow_directory`），并在每次修改工作流代码时自动归档历史版本快照与补丁（`explorations/<id>-<name>/archive/rev-<k>/` 与 `workspace.patch`）；异构家族优先且不直接改写候选代码的 `Supervisor` 通过 `inspect_session_trajectories` 在首波早期穿透查阅实时轨迹与模块代码，全权负责内层工作流运行管控（`manage_inner_session`：`start`、`steer` 修改配额与推送提醒、`hot_switch`、`resume`、`relaunch_with_reference`、`stop`）、向 `Designer` 异步派发 `DesignOrder`，并兼任切入前代码审校（`review_workflow_candidate`）与实跑后 `mature` 结算验收。
-2. 全生命周期切换、历史工作流归档与目录开箱即用：通过审校的候选工作流可按改动深度执行在线 `hot_switch`（自动将内层原先运行的工作流归档至 `runtime/workflow_archive/`，在途分支按启动版本收口，异常毫秒级自动回退）、排空在途实验后 `resume` 重载（`forersi resume --detach --workflow <dir>`）或带历史引用继承重开 `relaunch_with_reference`（`--detach --reference`），并在主路径与对称场景全部验证零复发后晋升为 `mature`——可直接通过 `forersi --workflow <dir>` 独立复用。
+1. 编写与监督审查分开并行：`Designer` 专职在独立候选目录（`workspaces/<id>-<name>/`）中编写或重构工作流，通过 `<5s` 上线前检查与历史节点试跑验证（`preflight_workflow_directory`），并在每次提交时自动备份旧版完整代码与补丁（`explorations/<id>-<name>/archive/rev-<k>/`）；尽量选用不同厂商模型且不直接改候选代码的 `Supervisor` 通过 `inspect_session_trajectories` 直接查阅内层原始对话与源码，统一操控内层会话（`manage_inner_session`）、向 `Designer` 异步派发 `DesignOrder`，并负责上线前审代码与实跑后 `mature` 验收。
+2. 按改动范围安全切换并沉淀可直接复用的工作流目录：通过审查的候选工作流可按需在线 `hot_switch`（自动把内层旧工作流备份至 `runtime/workflow_archive/`，在途分支按旧快照安稳收尾，报错 `<1ms` 自动回退）、等在跑实验结束后 `resume` 重载或带历史成果 `relaunch_with_reference` 重开，验证达标后产出可直接传给 `forersi --workflow <dir>` 独立运行的 `mature` 目录。
 
 ### 基础设施层：演进底层基础设施
 
@@ -213,7 +213,7 @@ forersi delete --session sglang-throughput
 
 - `default`（默认通用工作流）：面向通用软件工程、算法研发与科学探索任务的五角色闭环工作流。
 - `inference`（定制化推理工作流）：围绕“一个模型 × 一个芯片 × 一个特定集群负载状态，交付一套极致定制化推理代码”的理念构建。通用推理框架为兼容数百种模型、硬件与部署拓扑，在热路径上保留了大量动态分发、兼容分支与保守分块开销；`inference` 在启动阶段锁定目标模型的精确层结构、芯片微架构与实机互连拓扑以及目标并发与请求负载分布，深入算子融合、CUDA Graph、KV/循环状态池、调度与集合通信剥离冗余通用层，并将多路验证有效的分支持续合并收敛为一套完整可交付的定制推理代码与启动配置。
-- `meta-default`（默认通用元工作流）：移除任务层 `Explorer`、`Experimenter` 与独立 `Checker` 池，由 `Coordinator`、`Designer`、`Supervisor` 组成的高推理强度三角色元工作流，负责从零设计首版工作流或持续演进已有 `#0` 工作流、对第一层会话执行持续穿透监督与全生命周期管控（`start`、`steer`、`hot_switch`、`resume`、`relaunch_with_reference`、`stop`）、完成 `<5s` 确定性预检与历史回放、自动归档每次修改前后的工作流代码，并验证交付可直接复用的 `mature` 工作流目录（亦可按领域继承派生 `meta-<domain>` 专用元工作流）。
+- `meta-default`（通用元工作流）：面向工作流新建、实时监督与迭代改进的三角色工作流（`Coordinator`、`Designer`、`Supervisor`），也可按领域扩展为 `meta-<domain>` 专用元工作流。
 - 自定义与演进工作流目录：向 `--workflow` 直接传入任意包含 `workflow.py`（及可选同级 `.py` 模块、`prompts/`、`knowledge_base/`）的工作流目录、`<file.py>[:ClassName]` 或 `module:ClassName`——包括工作流演进产出的 `mature` 目录（`workspaces/<id>-<name>/`），架构设计与扩展方法见[自定义工作流](docs/workflows_zh.md)。
 
 ## 文档导航

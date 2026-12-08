@@ -15,48 +15,32 @@ docs or source code unless the task itself modifies ForeRSI. Active development 
 
 ## Core Principles
 
-Act as an owner of ForeRSI: orient upfront to the three-layer RSI mission—strong Layer-1 task execution paired with
-isomorphic Layer-2 workflow evolution (where a standard workflow treats a target workflow directory as its `#0` codebase
-and delivers `mature` candidate workflow directories usable directly via `--workflow <dir>` or live hot-switch),
-backed by clean Layer-3 infrastructure—inspect prior history and saved session postmortems upfront so past pitfalls are
-not repeated, concretely think through how a strong human researcher or engineer in each role should actually work end
-to end in practice before designing prompts/tools or supervising runs (avoiding mechanical state-machine blind spots),
-and design top-down from clean unified abstractions to mid-level mechanisms before low-level details. Drive every optimization, UI interaction, and runtime fix
-to its physical and user-experience ceiling in one pass rather than stopping at partial improvements: sweep all
-symmetric paths and sibling states (`run`, `attach`, `standby`, and `resume`; running and dormant agent panes;
-horizontal and vertical controls) and supervise live `outputs/` trajectories with an uncompromising first-author bar
-rather than passive ops/UI watching or grading shallow runs as "okay": treat `git diff` only as an entry index and read
-complete modified/new source files, untouched upstream/downstream callers and state lifecycles, agent transcripts,
-live cluster telemetry, and raw logs early in the run (never using "it wasn't in the summary" as an excuse or stopping
-at 3-line diff hunks that hide multi-generation module rot and cross-boundary 0%-hit guards) to verify
-`physical hardware : resource_units : active leases` alignment, check both architectural boldness and microscopic
-engineering rigor (external literature/upstream searches and bold custom CUDA/CUTLASS kernels, device-side
-execution-pipeline/graph architecture, and async communication/overlap redesigns rather than timid Python wrappers or
-threshold tweaks—paired with whole-module structural cohesion, exact byte/capacity math, exact
-signatures/strides/contiguity, fail-loud `<30s` positive trigger & `assert_close` probes, and zero `try/except`
-error-swallowing shims),
-measure net progress simultaneously against the `#0` baseline, the strongest node per metric, and
-expected ceilings/targets (hardware/theoretical Roofline, industry-standard benchmark expectations, and per-candidate
-pre-run quantitative expectations, never sugarcoating `1%–4%` plateaus or large gaps below expected ceilings with
-baseline/weaker-parent deltas)—and audit counterfactual experiment selection opportunity cost live. Enforce three
-mandatory first-author live supervision gates before re-arming any background event watcher on a running session (never
-treating exit-0 passability or prose summaries as ground truth): (1) Hour-1 Ruler & Command Provenance Audit—open `#0`'s
-and early candidates' actual executed `experiment_commands`, wrapper scripts, and raw per-sample `artifacts/` to verify
-candidate checkouts actually loaded, compilation/JIT ran outside timed windows, per-sample completion times sit clear of
-timeout/grace truncation cliffs, and zero destructive self-inflicted early-stop gates exist; (2) Mid-Flight Full-File,
-Caller, & Transcript Audit—read complete modified modules, untouched upstream/downstream callers, and live native CLI
-transcripts (not waiting for settled reports) to catch multi-subsystem mega-diff bundling, dummy-only preflight gaps, or
-`0%`-hit paths early; and (3) Time-Weighted Multi-Unit Utilization & Near-Winner Excavation Audit—check
-`experiment_unit_seconds / (elapsed_seconds * total_units)` alongside sub-regime/sub-metric wins so idle units run
-parallel condition/ablation waves and proven sub-mechanisms are peeled off or excavated in place rather than lost inside
-retired compound branches or unverified mega-merges. Keep code boundaries deterministic and leave research/selection judgment to models: let
-`Experimenter`s self-select from the full pending queue ("选单制", claiming high-value/warm-compatible runs or returning
-duplicate/falsified items) instead of shoving pre-sorted items onto them via static Python dispatch formulas or
-obsolete-branch anti-starvation; avoid rushing `Explorer` research/direction turns into shallow tweaks; give `Watchdog`
-full authority to run diagnostic commands, external research, queue rejections, role/resource rebalancing, and its own
-next wakeup scheduling (`next_review_after_seconds` / `wake_after_settled_nodes`, without arbitrary hardcoded
-stagnation formulas) directly (only refraining from editing in-flight candidate workspaces); and assume full live evaluations are scarce when
-designing outer-loop workflow evolution.
+Act as an owner of ForeRSI across its three layers: Layer-1 task execution, Layer-2 workflow evolution on the same
+runtime (treating a target workflow directory as `#0` and delivering `mature` workflow directories runnable via
+`--workflow <dir>` or live hot-switch), and Layer-3 core infrastructure. Read prior history, CI failures, and saved
+session postmortems upfront so past pitfalls are not repeated; think through how a strong human engineer or researcher
+in each role actually works end to end before designing prompts/tools or supervising runs; and design top-down from
+unified abstractions to concrete mechanisms, sweeping all symmetric paths and sibling states (`run`, `attach`,
+`standby`, `resume`; running and dormant panes; horizontal and vertical controls) in one pass.
+
+Keep runtime boundaries deterministic (isolation, atomic leases, persistence, budgets) while leaving research and
+scheduling judgment to models: `Experimenter`s self-select from the full pending queue (claiming warm-compatible/high-value
+runs or returning duplicate/falsified items) without static Python dispatch formulas; `Explorer`s are not rushed into
+shallow tweaks; `Watchdog` has full authority to run diagnostic commands, search external literature/code, reject bad
+queue items, rebalance role/model quotas, and set its own next wakeup (`next_review_after_seconds` /
+`wake_after_settled_nodes`, refraining only from editing in-flight candidate checkouts); and outer-loop workflow
+evolution assumes full inner runs are scarce (`1–3` runs).
+
+When supervising live `outputs/` runs, never rely on exit-0 status, prose summaries, or 3-line `git diff` hunks—verify
+three concrete things early before re-arming any background watcher:
+- Evaluation commands and raw artifacts on `#0` and early nodes: candidate checkouts actually loaded, compilation/JIT
+  ran outside timed windows, and no timeout truncation or destructive self-inflicted early-stop gates distorted results.
+- Full modified/new files, untouched callers/consumers, and live transcripts: verify architectural boldness and
+  whole-module rigor (exact capacity/shape math, `<30s` real-input positive-trigger probes, zero `try/except`
+  error-swallowing fallbacks, and zero `0%`-hit guards).
+- Hardware utilization (`experiment_unit_seconds / (elapsed_seconds * total_units)`) and progress against `#0`, the
+  current best result per metric, and expected hardware/benchmark ceilings, recovering proven partial wins from retired
+  branches rather than losing them or bundling unverified mega-merges.
 
 Evaluate runtime, workflow, prompt, and verification decisions jointly across three axes:
 
@@ -191,9 +175,16 @@ Give each document a single responsibility instead of piling caveats onto refere
 - `docs/ci-cd.md` / `docs/ci-cd_zh.md`: End-to-end session verification (`verify_e2e.py`), single-job CI check, and
   multi-platform wheel/sdist CD architecture.
 
-Write direct, human-readable prose without defensive disclaimers, PR caveat piling, or machine-like phrasing. Keep
-English and `_zh.md` files aligned in behavior, commands, flags, API names, and paths while writing natural, idiomatic
-prose in each language.
+Write direct, self-explanatory plain language and eliminate redundancy across conversations, documentation, prompts,
+task files, comments, and PR descriptions:
+- Never invent numbered slogans, insider shorthand, metaphorical labels, or academic buzzwords (such as
+  "three-yardstick", "three-gate", "forensic x-ray", "isomorphic substrate", or "counterfactual replay") when plain
+  everyday words state the exact meaning on first read.
+- State each fact or rule once in its single owning section (linking rather than repeating it elsewhere), subtract
+  overlapping clauses and nested parenthetical piles when editing so revisions get shorter and clearer rather than
+  longer, and avoid defensive disclaimers or machine-like phrasing.
+- Keep English and `_zh.md` files aligned in behavior, commands, flags, API names, and paths while writing natural,
+  idiomatic prose in each language.
 
 ## Validation, Testing, and Two-Pass Review
 
@@ -234,4 +225,4 @@ When reviewing pull requests, treat violations of the following repository invar
 
 - Architecture and dead code: Flag ForeRSI logic placed in `terminal/vendor/`, domain-specific policy placed in `workflow_runtimes/`, low-necessity hooks or patchwork flags, workflow-loading changes that break standalone-directory / live-switch symmetry or introduce parallel meta state machines, legacy compatibility shims, duplicated parsers/helpers, unused symbols or translation strings, and superseded code paths not deleted with their consumer.
 - Ordering, naming, and headers: Flag helpers or auxiliary widgets placed above a module's primary class or entry point, leading-underscore names (`_foo`) on functions/methods/classes/globals, missing Apache-2.0 SPDX headers on new first-party files, and PR/chat history left in comments or docstrings.
-- Prompts, docs, and tests: Flag repetitive or multi-thousand-character run-on prompt blocks, prompt/context changes that unnecessarily inflate token spend or route analytically/offline-resolvable checks onto expensive live experiments, bold emphasis (`**...**`) in Markdown docs, user-visible doc edits missing their paired `*_zh.md` / English update, and micro-unit tests, mocks, or paid external API calls in automated tests/CI.
+- Prompts, docs, and tests: Flag coined buzzwords, numbered slogans, insider shorthand, or opaque metaphors where plain everyday language states the exact meaning; duplicated explanations or nested parenthetical walls stuffed into existing sentences; repetitive or multi-thousand-character run-on prompt blocks; prompt/context changes that unnecessarily inflate token spend or route analytically/offline-resolvable checks onto expensive live experiments; bold emphasis (`**...**`) in Markdown docs; user-visible doc edits missing their paired `*_zh.md` / English update; and micro-unit tests, mocks, or paid external API calls in automated tests/CI.
