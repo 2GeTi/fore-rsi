@@ -75,8 +75,36 @@ Artifacts are written to `dist/`. The platform wheel bundles the compiled `forer
 
 Active development happens on the `develop` branch. Base feature, bugfix, refactor, and documentation pull requests on `develop` unless maintainers ask for a release-branch target.
 
-- Keep each pull request focused on one clear responsibility. Open an issue first to align on design before changing public SDK contracts, CLI flags, session storage schemas, or role lifecycles.
-- Use a short English pull request title starting with a category tag such as `[Feature]`, `[Bugfix]`, `[Refactor]`, or `[Docs]`, and write commit messages in English.
-- Include the problem context, resulting behavior, and actual validation commands run.
+External contributors should open pull requests from a fork. Maintainers with write access may use one short-lived branch in the main repository for each pull request. Do not create additional bridge or refresh branches; delete the head branch when the pull request is merged or closed. Other branches in the main repository are reserved for explicit long-term development efforts that span multiple related pull requests.
 
-Contributions to ForeRSI are licensed under the [Apache License 2.0](LICENSE).
+Use the [PR template](.github/PULL_REQUEST_TEMPLATE.md) (or [Chinese template](.github/PULL_REQUEST_TEMPLATE_zh.md)), keeping `TLDR`, `Purpose`, and `Validation` and removing sections that do not apply. Keep each pull request focused on one clear responsibility, and keep the motivation in `Purpose` separate from the implementation summary in `Design`. Open an issue or `[Proposal] RFC: <short title>` first to align on design before changing public SDK contracts, CLI flags, session storage schemas, role lifecycles, or permanent CI jobs.
+
+When user-visible behavior, commands, configuration, or status output changes, update the paired English and Chinese documentation and examples together. Keep the pull request in Draft status until it is ready for full review.
+
+Contributors are responsible for all submitted code, including AI-assisted changes. Review every changed line, verify provenance and licensing, and report only commands, environments, and validation results that actually ran without copying raw execution logs. Never commit secrets, model credentials, private server addresses, personal absolute paths, or local runtime outputs.
+
+## Branches and Commit Messages
+
+Use short branch names that describe their purpose, for example:
+
+```text
+feat/standby-native-cli-wakeups
+fix/scheduler-inbox-failover
+docs/contributing-guide
+refactor/workflow-tool-bindings
+```
+
+Use Conventional Commit-style pull request titles and commit messages in English:
+
+```text
+feat(default-workflow): preserve metric-leading frontier checkouts
+fix(terminal): enable scrollback and scrollbar drag on dormant panes
+refactor(tui): align horizontal scrollbar hit boxes in Work progress
+docs: add pull request templates and contributor guidelines
+```
+
+Common prefixes include `feat`, `fix`, `docs`, `refactor`, `perf`, `ci`, and `chore`. Describe the actual change instead of using vague messages such as `update` or `fix issues`.
+
+## License
+
+Contributions to ForeRSI are published under the repository's [Apache License 2.0](LICENSE). Make sure you have the right to submit all code, documentation, and test material included in your contribution.

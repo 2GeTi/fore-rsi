@@ -162,10 +162,16 @@ Trace the complete execution and cleanup path across owning modules before editi
   user session index while sharing reusable assets across sessions under `--cache-dir` (default `./cache/`). Stopped or
   completed sessions can be inspected via `forersi --session <name>` or resumed via `forersi resume --session <name>`;
   pick a fresh session name for isolated test runs and clean up temporary sessions with `forersi delete --session <name>`.
-- Base branches and pull requests on `develop` unless maintainers specify otherwise. Keep each PR focused on one
-  responsibility, use English commit messages and tagged PR titles (`[Feature]`, `[Bugfix]`, `[Refactor]`, `[Docs]`),
-  and never commit credentials, personal absolute paths, or local runtime outputs and caches (`outputs/`, `cache/`,
-  `build/`, `dist/`).
+- Base branches and pull requests on `develop` unless maintainers specify otherwise. External contributors use forks;
+  when opening a PR in the main repository with maintainer write access, use one short-lived branch per PR (no bridge
+  or refresh branches) and delete the head branch once merged or closed.
+- Keep each PR focused on one responsibility, write Conventional Commit-style English commit messages and PR titles
+  (`feat(scope): ...`, `fix(scope): ...`, `refactor(scope): ...`, `docs: ...`, `ci: ...`, `chore: ...`), and format PR
+  descriptions with [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md) or
+  [.github/PULL_REQUEST_TEMPLATE_zh.md](.github/PULL_REQUEST_TEMPLATE_zh.md) (keeping `TLDR`, `Purpose`, and
+  `Validation`, removing inapplicable sections, separating motivation from implementation details, and reporting only
+  commands and environments that actually ran without raw log dumps). Never commit credentials, personal absolute
+  paths, or local runtime outputs and caches (`outputs/`, `cache/`, `build/`, `dist/`).
 
 ## Documentation Principles
 
