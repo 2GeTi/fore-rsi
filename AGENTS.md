@@ -212,18 +212,21 @@ dry-run multi-platform builds via `release.yaml` (`workflow_dispatch`) before pu
 Before reporting completion or committing, perform two full review passes over the final diff:
 
 1. Functional pass: Trace end-to-end startup, concurrency, cancellation, error handling, session cleanup, and
-   producer-consumer contracts across Python, MCP tools, terminal panes, and documentation.
+   producer-consumer contracts across Python, MCP tools, terminal panes, and documentation—explicitly auditing
+   OS-invariant process/descriptor teardown order (such as snapshotting process trees before closing PTY/pipe master
+   descriptors that deliver kernel `SIGHUP` and PID-1 reparenting), clean-room tool fallbacks when optional developer
+   CLIs are absent from `PATH`, and UTF-8 / Windows `.cmd` / Job Object boundaries so cross-platform defects are
+   prevented locally without relying on physical target machines.
 2. Structural deletion and maintainability pass: Challenge unit and job counts first—collapse redundant workflows, CI
    jobs, stages, synthetic test sessions, or shell wrappers into the smallest cohesive implementation, eliminate paid
    API or unnecessary matrix spend, and check ownership boundaries, API minimalism, naming, docstrings, link accuracy,
    bilingual alignment, and repository hygiene.
 
-Run the checks covering your changes and report the actual results:
+Run the checks covering your changes locally before pushing or opening/updating a PR and report the actual results:
 
-- `pre-commit run --all-files`
-- `forersi --help` and `forersi --version`
-- `python scripts/verify_e2e.py` (isolated end-to-end CLI, terminal workspace, MCP bridge, pool, report, and TUI check)
-- End-to-end execution of any additional CLI commands, workflow loading paths, or session actions affected by the change
+- `pre-commit run --all-files` (enforces 3-OS `Linux` + `macOS` + `Windows` `cargo clippy --tests` parity whenever `terminal/` changes)
+- Clean-room packaged wheel verification matching CI (`uv build --wheel --out-dir dist && uvx twine check --strict dist/*.whl` followed by `cd /tmp && uv run --isolated --no-project --python 3.13 --with <repo>/dist/*.whl python -P <repo>/scripts/verify_e2e.py`, which strips ambient developer `PATH` entries inside the sandbox)
+- `forersi --help` and `forersi --version`, plus end-to-end execution of any additional CLI commands, workflow loading paths, or session actions affected by the change
 
 ## Review Guidelines
 

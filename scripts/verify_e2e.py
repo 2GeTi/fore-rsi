@@ -1344,6 +1344,18 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     if version_proc.returncode != 0 or reported_version != dist_version:
         raise AssertionError(f"`forersi --version` mismatch: {version_proc.stdout!r} vs {dist_version!r}")
     scripts_dir = Path(sys.executable).parent
+    expected_forersi = scripts_dir / ("forersi.exe" if os.name == "nt" else "forersi")
+    resolved_forersi = shutil.which("forersi")
+    if resolved_forersi is None or Path(resolved_forersi) != expected_forersi:
+        raise AssertionError(
+            f"Clean-room PATH leaked external `forersi`: got {resolved_forersi!r}, expected {expected_forersi}"
+        )
+    expected_ruff = scripts_dir / ("ruff.exe" if os.name == "nt" else "ruff")
+    resolved_ruff = shutil.which("ruff")
+    if resolved_ruff is not None and Path(resolved_ruff) != expected_ruff:
+        raise AssertionError(
+            f"Clean-room PATH leaked ambient `ruff` outside test environment: {resolved_ruff!r}"
+        )
     for cli_name in ("forersi", "fore-rsi", "frsi"):
         exe_name = f"{cli_name}.exe" if os.name == "nt" else cli_name
         cli_path = scripts_dir / exe_name
@@ -12639,6 +12651,43 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             app.task_stop, app.workflow_state = saved_stop2, saved_state2
 
 
+def build_cleanroom_sandbox_path(sandbox: Path) -> str:
+    """Build a hermetic `PATH` containing only `sys.executable`'s bin dir, `git`, and OS system dirs.
+
+    Stripping ambient developer directories (`~/.local/bin`, `/opt/homebrew/bin`, `~/.cargo/bin`,
+    conda/npm globals) ensures local runs catch missing wheel scripts and clean-room tool fallbacks
+    identically to bare CI runners without needing a separate machine.
+    """
+    scripts_dir = str(Path(sys.executable).parent)
+    sandbox_bin = sandbox / "bin"
+    sandbox_bin.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        sys_root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+        system_dirs = [
+            str(sys_root / "System32"),
+            str(sys_root),
+            str(sys_root / "System32" / "Wbem"),
+            str(sys_root / "System32" / "WindowsPowerShell" / "v1.0"),
+        ]
+    else:
+        system_dirs = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+
+    git_exe = shutil.which("git")
+    if git_exe is not None:
+        git_path = Path(git_exe).resolve()
+        sys_resolved = {
+            Path(d).resolve() for d in (scripts_dir, *system_dirs) if Path(d).is_dir()
+        }
+        if git_path.parent not in sys_resolved:
+            if os.name == "nt":
+                (sandbox_bin / "git.cmd").write_text(f'@"{git_path}" %*\r\n', encoding="utf-8")
+            else:
+                (sandbox_bin / "git").symlink_to(git_path)
+
+    ordered = [scripts_dir, str(sandbox_bin), *(d for d in system_dirs if Path(d).is_dir())]
+    return os.pathsep.join(dict.fromkeys(ordered))
+
+
 def run_in_isolated_sandbox(raw_args: list[str]) -> int:
     """Create a short-path temporary OS state sandbox and re-execute this script inside it."""
     short_root = Path("/tmp") if os.name != "nt" and Path("/tmp").is_dir() else None
@@ -12656,6 +12705,7 @@ def run_in_isolated_sandbox(raw_args: list[str]) -> int:
             **os.environ,
             SANDBOX_SENTINEL: "1",
             SANDBOX_ID_ENV: sandbox_id,
+            "PATH": build_cleanroom_sandbox_path(sandbox),
             "HOME": str(home),
             "USERPROFILE": str(home),
             "XDG_CONFIG_HOME": str(cfg),
@@ -12666,6 +12716,7 @@ def run_in_isolated_sandbox(raw_args: list[str]) -> int:
             "MPLBACKEND": "Agg",
             "MPLCONFIGDIR": str(mpl),
         }
+        env.pop("PYTHONPATH", None)
         try:
             returncode = subprocess.run(
                 [sys.executable, "-P", str(Path(__file__).resolve()), *raw_args],

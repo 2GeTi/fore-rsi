@@ -56,7 +56,7 @@ jobs:
           else
             echo "e2e=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "$CHANGED" | grep -qE '^(terminal/|docs/assets/|setup\.py$|pyproject\.toml$)'; then
+          if echo "$CHANGED" | grep -qE '^(terminal/|docs/assets/|setup\.py$|pyproject\.toml$|\.pre-commit-config\.yaml$|\.github/workflows/ci\.yaml$)'; then
             echo "terminal=true" >> "$GITHUB_OUTPUT"
           else
             echo "terminal=false" >> "$GITHUB_OUTPUT"
@@ -83,7 +83,7 @@ jobs:
           TOOLCHAIN=$(uv run --no-project python -c 'import tomllib; print(tomllib.load(open("terminal/rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
           rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt --component clippy
           if [ "$TERMINAL" = "true" ]; then
-            rustup target add --toolchain "$TOOLCHAIN" x86_64-pc-windows-gnu
+            rustup target add --toolchain "$TOOLCHAIN" aarch64-apple-darwin x86_64-pc-windows-gnu
           fi
           echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
 
@@ -101,7 +101,6 @@ jobs:
           uv sync --frozen --no-install-project
           if [ "$TERMINAL" = "true" ]; then
             uvx pre-commit run --all-files --show-diff-on-failure
-            cargo clippy --manifest-path terminal/Cargo.toml --target x86_64-pc-windows-gnu --bin forersi-terminal --tests --locked --config terminal/.cargo/config.toml -- -D warnings
           else
             SKIP=forersi-terminal-format,forersi-terminal-clippy uvx pre-commit run --all-files --show-diff-on-failure
           fi

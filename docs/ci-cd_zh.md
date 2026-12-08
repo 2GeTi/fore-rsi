@@ -23,7 +23,7 @@ ForeRSI 的自动化测试、持续集成（CI）与持续交付（CD）坚持�
 uv run --no-sync python scripts/verify_e2e.py
 ```
 
-脚本在导入 `forersi` 前自动重入短路径临时沙盒（隔离 `HOME`、`XDG_*`、`APPDATA`、`LOCALAPPDATA`），不触碰宿主机已有会话与索引，随后一次跑完四步完整闭环：
+脚本在导入 `forersi` 前自动重入短路径临时沙盒（隔离 `HOME`、`XDG_*`、`APPDATA`、`LOCALAPPDATA`，并将 `PATH` 收紧至当前被测 Python 环境、`git` 与操作系统基础目录，屏蔽宿主机全局开发工具干扰），不触碰宿主机已有会话与索引，随后一次跑完四步完整闭环：
 
 1. CLI 与包元数据校验：核对 `forersi --version`（含 `fore-rsi` 与 `frsi` 命令别名）、管道重定向下的 `--help` UTF-8 输出、冲突参数退出状态码（`2`）、`DefaultWorkflow` 加载，以及全部 `AGENT_ENTRY_POINTS` 运行时适配类导入。
 2. 终端工作区启动：通过 `TuiRunner` 拉起后台 `forersi-terminal` 服务，写入 `sessions.sqlite3` 绑定并挂载 `Work progress` 窗格。
@@ -37,7 +37,7 @@ uv run --no-sync python scripts/verify_e2e.py
 ```text
 pull_request / push (main)
   |
-  --> pre-commit（YAML/JSON/TOML、actionlint、Python 语法、ruff；涉及 terminal/ 或 docs/assets/ 时含 Linux 与 Windows 目标 rustfmt/clippy）
+  --> pre-commit（YAML/JSON/TOML、actionlint、Python 语法、ruff；涉及 terminal/ 或 docs/assets/ 时含 Linux、macOS 与 Windows 三端目标 rustfmt/clippy）
   --> [仅修改 Markdown 文档或 tasks/*.md 时自动跳过]
         uv build --wheel --> twine check --strict
           --> 仓库外净室执行 `uv run --isolated --no-project --with dist/*.whl python -P scripts/verify_e2e.py`

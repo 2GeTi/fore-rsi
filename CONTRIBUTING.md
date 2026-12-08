@@ -49,14 +49,16 @@ pre-commit install
 pre-commit run --all-files
 ```
 
-The configured hooks check whitespace and structured files (YAML, JSON, TOML), detect private keys and merge conflicts, lint GitHub Actions workflows with `actionlint`, compile and lint Python sources (`python -I -m compileall -q src scripts terminal/scripts` and `ruff check`), and run `cargo fmt --check` and strict `cargo clippy` (`-D warnings`) against `terminal/Cargo.toml`.
+The configured hooks check whitespace and structured files (YAML, JSON, TOML), detect private keys and merge conflicts, lint GitHub Actions workflows with `actionlint`, compile and lint Python sources (`python -I -m compileall -q src scripts terminal/scripts` and `ruff check`), and run `cargo fmt --check` plus cross-target `cargo clippy --tests` (`-D warnings`) across Linux (`x86_64-unknown-linux-gnu`), macOS (`aarch64-apple-darwin`), and Windows (`x86_64-pc-windows-gnu`) targets against `terminal/Cargo.toml` on any host OS.
 
-Verify the installed CLI entry points and exercise the commands or workflows affected by your change:
+Verify the packaged wheel in an isolated clean-room environment (matching CI) and exercise any additional commands or workflows affected by your change:
 
 ```bash
 forersi --help
 forersi --version
-python scripts/verify_e2e.py
+uv build --wheel --out-dir dist
+uvx twine check --strict dist/*.whl
+(cd /tmp && uv run --isolated --no-project --python 3.13 --with "$OLDPWD"/dist/*.whl python -P "$OLDPWD/scripts/verify_e2e.py")
 ```
 
 Record the exact verification commands and observed outcomes in your pull request description. Available flags and session subcommands are documented in [docs/cli.md](docs/cli.md), and the end-to-end testing, CI, and CD architecture is documented in [docs/ci-cd.md](docs/ci-cd.md).

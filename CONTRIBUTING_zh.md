@@ -49,14 +49,16 @@ pre-commit install
 pre-commit run --all-files
 ```
 
-钩子会依次运行仓库文件规范与结构化格式校验（YAML、JSON、TOML）、私钥与合并冲突检测、GitHub Actions 工作流检查（`actionlint`）、Python 字节码语法与静态检查（`python -I -m compileall -q src scripts terminal/scripts` 与 `ruff check`），以及针对 `terminal/Cargo.toml` 的 `cargo fmt --check` 和严格 `cargo clippy`（`-D warnings`）。
+钩子会依次运行仓库文件规范与结构化格式校验（YAML、JSON、TOML）、私钥与合并冲突检测、GitHub Actions 工作流检查（`actionlint`）、Python 字节码语法与静态检查（`python -I -m compileall -q src scripts terminal/scripts` 与 `ruff check`），以及针对 `terminal/Cargo.toml` 的 `cargo fmt --check` 和跨平台三端（Linux `x86_64-unknown-linux-gnu`、macOS `aarch64-apple-darwin`、Windows `x86_64-pc-windows-gnu`）严格 `cargo clippy --tests`（`-D warnings`），在任意单一开发机上直接拦住非本机条件编译分支问题。
 
-随后验证 CLI 入口，并实际运行受本次改动影响的会话命令或工作流路径：
+随后构建 wheel 并在与 CI 一致的仓库外净室隔离环境中执行端到端校验，同时实际运行受本次改动影响的会话命令或工作流路径：
 
 ```bash
 forersi --help
 forersi --version
-python scripts/verify_e2e.py
+uv build --wheel --out-dir dist
+uvx twine check --strict dist/*.whl
+(cd /tmp && uv run --isolated --no-project --python 3.13 --with "$OLDPWD"/dist/*.whl python -P "$OLDPWD/scripts/verify_e2e.py")
 ```
 
 请在 Pull Request 描述中记录实际执行的验证命令与观察到的结果。完整命令行选项说明见 [docs/cli_zh.md](docs/cli_zh.md)，端到端验证、CI 与多平台 CD 架构见 [docs/ci-cd_zh.md](docs/ci-cd_zh.md)。

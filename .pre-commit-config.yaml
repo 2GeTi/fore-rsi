@@ -52,8 +52,19 @@ repos:
         pass_filenames: false
 
       - id: forersi-terminal-clippy
-        name: ForeRSI terminal clippy
-        entry: uv run --no-sync python -c 'import subprocess; raise SystemExit(subprocess.call(["cargo", "clippy", "--all-targets", "--locked", "--", "-D", "warnings"], cwd="terminal"))'
+        name: ForeRSI terminal clippy (Linux, macOS, Windows)
+        entry: >-
+          uv run --no-sync python -c 'import shutil, subprocess;
+          targets = ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-gnu");
+          vv = subprocess.check_output(["rustc", "-vV"], cwd="terminal", text=True);
+          host = next((line.split(":", 1)[1].strip() for line in vv.splitlines() if line.startswith("host:")), "");
+          rc = subprocess.call(["cargo", "clippy", "--all-targets", "--locked", "--", "-D", "warnings"], cwd="terminal");
+          rc and (_ for _ in ()).throw(SystemExit(rc));
+          cross = [t for t in targets if t != host];
+          installed = set(subprocess.check_output(["rustup", "target", "list", "--installed"], cwd="terminal", text=True).split()) if shutil.which("rustup") else set(cross);
+          missing = [t for t in cross if t not in installed];
+          missing and subprocess.check_call(["rustup", "target", "add", *missing], cwd="terminal");
+          [(_ for _ in ()).throw(SystemExit(code)) for t in cross if (code := subprocess.call(["cargo", "clippy", "--bin", "forersi-terminal", "--tests", "--locked", "--config", ".cargo/config.toml", "--target", t, "--", "-D", "warnings"], cwd="terminal"))]'
         language: system
         files: ^terminal/
         pass_filenames: false

@@ -23,7 +23,7 @@ Automated verification is owned by one repository script, [scripts/verify_e2e.py
 uv run --no-sync python scripts/verify_e2e.py
 ```
 
-Before importing `forersi`, the script re-executes inside a short-path disposable OS sandbox (`HOME`, `XDG_*`, `APPDATA`, `LOCALAPPDATA`) so host sessions, locks, and SQLite indices are never touched, then runs one complete lifecycle:
+Before importing `forersi`, the script re-executes inside a short-path disposable OS sandbox (`HOME`, `XDG_*`, `APPDATA`, `LOCALAPPDATA`, plus a hermetic `PATH` restricted to the test Python environment, `git`, and OS system directories) so host sessions, locks, SQLite indices, and ambient developer CLIs never leak into verification, then runs one complete lifecycle:
 
 1. CLI and package provenance: Verify `forersi --version` (plus `fore-rsi` and `frsi` aliases), piped `--help` UTF-8 output, argument validation exit status (`2`), `DefaultWorkflow` resolution, and all registered `AGENT_ENTRY_POINTS` adapters.
 2. Terminal workspace startup: Start a detached `forersi-terminal` server via `TuiRunner`, bind `sessions.sqlite3`, and mount the `Work progress` pane.
@@ -37,7 +37,7 @@ Before importing `forersi`, the script re-executes inside a short-path disposabl
 ```text
 pull_request / push (main)
   |
-  --> pre-commit (YAML/JSON/TOML, actionlint, Python syntax, ruff; + Linux & Windows-target rustfmt/clippy when terminal/ or docs/assets/ changes)
+  --> pre-commit (YAML/JSON/TOML, actionlint, Python syntax, ruff; + Linux, macOS, & Windows-target rustfmt/clippy when terminal/ or docs/assets/ changes)
   --> [skipped when only Markdown docs or tasks/*.md changed]
         uv build --wheel --> twine check --strict
           --> clean-room `uv run --isolated --no-project --with dist/*.whl python -P scripts/verify_e2e.py`
