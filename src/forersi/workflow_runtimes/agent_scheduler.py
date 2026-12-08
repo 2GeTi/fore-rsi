@@ -116,6 +116,7 @@ class AgentScheduler:
         workspace_id: str,
         is_entry_agent: bool,
         focus_pane: bool | None = None,
+        dormant: bool = False,
         initial_state: AgentState | None = None,
         saved_agent_name: str | None = None,
         preferred_exclude_family: str | None = None,
@@ -283,6 +284,7 @@ class AgentScheduler:
                 initial_state=agent.state.value,
                 is_entry=is_entry_agent,
                 focus_pane=focus_pane,
+                dormant=dormant,
                 system_prompt=agent.system_prompt,
             )
             workflow.publish_agent_states()

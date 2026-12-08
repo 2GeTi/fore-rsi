@@ -273,6 +273,7 @@ class BaseAgent:
         )
         self.sync_extra_role_tools(workflow.extra_role_tools(self), initial=True)
         self.agent_runtime.on_model_selection_changed = workflow.publish_agent_states
+        self.agent_runtime.on_entry_pane_activated = self.promote_paused_entry_state
         self.agent_runtime.ephemeral_subagent_count = lambda: self.active_ephemeral_subagents
 
     def sync_extra_role_tools(
@@ -773,6 +774,12 @@ class BaseAgent:
             self.state = state
             self.base_workflow.publish_agent_states()
             await self.agent_runtime.publish_agent_state_to_pane(state.value)
+
+    def promote_paused_entry_state(self) -> None:
+        """Promote a standby `PAUSED` entry agent to `READY` when its interactive CLI wakes."""
+        if self.state == AgentState.PAUSED:
+            self.state = AgentState.READY
+            self.base_workflow.publish_agent_states()
 
     def latest_prompt_tokens(self) -> int:
         """Return the active native conversation's latest single-call prompt size in tokens, or `0`."""

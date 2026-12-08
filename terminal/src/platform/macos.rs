@@ -1128,15 +1128,21 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
         return Vec::new();
     }
 
-    let target_session = unsafe { libc::getsid(child_pid as libc::c_int) };
-    if target_session <= 0 {
-        return Vec::new();
-    }
+    let root_session = {
+        let sid = unsafe { libc::getsid(child_pid as libc::c_int) };
+        (sid > 0).then_some(sid)
+    };
 
-    all_pids()
+    let entries: Vec<(u32, u32, Option<i32>)> = all_pids()
         .into_iter()
-        .filter(|pid| unsafe { libc::getsid(*pid as libc::pid_t) } == target_session)
-        .collect()
+        .map(|pid| {
+            let ppid = process_bsdinfo(pid).map_or(0, |info| info.pbi_ppid);
+            let sid = unsafe { libc::getsid(pid as libc::pid_t) };
+            (pid, ppid, (sid > 0).then_some(sid))
+        })
+        .collect();
+
+    super::collect_session_and_descendant_pids(child_pid, root_session, &entries)
 }
 
 fn all_pids() -> Vec<u32> {

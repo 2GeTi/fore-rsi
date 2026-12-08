@@ -28,7 +28,7 @@ async def main(args: Sequence[str] | None = None) -> None:
                            +-- new session name             --> run_new_workflow (detached host)
                        +-- config.detach                    --> print session directory --> END
                        +-> attach terminal client
-                           +-- user detaches (Ctrl+B, q)    --> leave host running --> END
+                           +-- user detaches (Ctrl+B, q)    --> keep RUNNING host alive; stop if inactive --> END
                            +-- user interrupts (Ctrl+C)     --> stop_session --> END
     """
     arguments = args if args is not None else sys.argv[1:]
@@ -43,6 +43,7 @@ async def main(args: Sequence[str] | None = None) -> None:
         list_sessions,
         resolve_session_storage,
         session_startup,
+        stop_inactive_session,
         stop_session,
     )
 
@@ -136,13 +137,25 @@ async def main(args: Sequence[str] | None = None) -> None:
         return
 
     # Attach the foreground client; `terminal.run` returns True when exited via Ctrl+C.
-    if await terminal.run(progress=focus_progress, live=live):
-        with session_startup(name):
-            stopping = asyncio.create_task(stop_session(name, config.output_dir))
-            try:
-                await asyncio.shield(stopping)
-            except asyncio.CancelledError:
-                await stopping
+    # Detaching or closing an unresumed standby/archived view tears down its idle background daemons.
+    stop_requested = False
+    try:
+        stop_requested = await terminal.run(progress=focus_progress, live=live)
+    finally:
+        try:
+            with session_startup(name):
+                stopping = asyncio.create_task(
+                    stop_session(name, config.output_dir)
+                    if stop_requested
+                    else stop_inactive_session(name, config.output_dir)
+                )
+                try:
+                    await asyncio.shield(stopping)
+                except asyncio.CancelledError:
+                    await stopping
+                    raise
+        except SystemExit:
+            if stop_requested:
                 raise
 
 

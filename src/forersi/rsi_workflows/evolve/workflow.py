@@ -609,6 +609,7 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
                     CoordinatorAgent,
                     workspace_id,
                     focus_pane=False,
+                    dormant=True,
                     initial_state=AgentState.PAUSED,
                 ),
                 mount_standby_member_runtimes(
@@ -1208,13 +1209,16 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
             return
         active_wait = asyncio.create_task(self.active_event.wait())
         stop_wait = asyncio.create_task(self.stop_requested.wait())
-        _, pending = await asyncio.wait(
-            {active_wait, stop_wait},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for item in pending:
-            item.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        try:
+            await asyncio.wait(
+                (active_wait, stop_wait),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for item in (active_wait, stop_wait):
+                if not item.done():
+                    item.cancel()
+            await asyncio.gather(active_wait, stop_wait, return_exceptions=True)
 
     async def wait_for_supervisor_interrupt(self) -> None:
         """Wait at zero LLM cost until `operator_interrupt` or `stop_requested` fires."""
@@ -1449,6 +1453,7 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
                     if self.coordinator is not None:
                         if self.coordinator.state == AgentState.PAUSED:
                             await self.coordinator.set_state(AgentState.READY)
+                        await self.coordinator.agent_runtime.activate_for_viewer()
                         terminal_id = self.coordinator.agent_runtime.terminal_id
                         if terminal_id is not None:
                             await run_terminal(
@@ -1461,6 +1466,9 @@ class WorkflowEvolutionWorkflow(BaseWorkflow):
                         )
                 finally:
                     request_file.unlink(missing_ok=True)
+            if await self.should_exit_unattached_standby(is_active=self.active_event.is_set()):
+                self.stop_requested.set()
+                return
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
 
     async def prompt_coordinator_for_resume_decision(self) -> None:

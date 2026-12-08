@@ -7,8 +7,13 @@ import os
 import signal
 import subprocess
 import sys
+import time
+from contextlib import suppress
 from pathlib import Path
 from uuid import UUID
+
+SHUTDOWN_GRACE_SECONDS = 1.5
+TERMINATION_SIGNALS = frozenset({signal.SIGHUP, signal.SIGTERM, signal.SIGQUIT})
 
 
 def main() -> None:
@@ -22,9 +27,9 @@ def main() -> None:
             +-- Windows (`nt`)    --> prepend `FORERSI_AGY_RUNNER_DIR` to `PATH`, ignore `SIGINT`,
             |                         & `subprocess.call(argv)`
             +-- macOS (`darwin`)  --> enable `CLOCAL` on PTY slave & `run_without_controlling_tty`
-            |                         (`setsid` without `TIOCSCTTY` so neither `open("/dev/tty")`
-            |                         nor `open(ttyname(0))` blocks in XNU `ttyopen` while
-            |                         `agy_launch.py` holds `fg_pgid` and forwards PTY signals)
+            |                         (`setsid` without `TIOCSCTTY`, paired with a pipe-EOF
+            |                         parent-death reaper and bounded `SIGTERM` -> `SIGKILL`
+            |                         process-group teardown so detached children never leak)
             +-- Other POSIX       --> `os.execv(executable, argv)`
     """
     id_path_arg, executable, *options = sys.argv[1:]
@@ -54,32 +59,48 @@ def run_without_controlling_tty(argv: list[str]) -> int:
     before entering raw mode. Enabling `termios.CLOCAL` on inherited `stdin` (`fd 0`) prevents
     XNU's `ttyopen` from sleeping on `!TS_CARR_ON`, while `start_new_session=True` without
     `TIOCSCTTY` clears `P_CONTROLT` so `/dev/tty` returns `ENXIO` immediately without touching
-    wedged host ctty locks. This wrapper stays in the pane's foreground process group and
-    forwards PTY lifecycle and resize signals to the child process group.
+    wedged host ctty locks.
+
+    Detached child lifecycle:
+        open non-inheritable pipe --> spawn `antigravity` (`start_new_session=True`)
+            --> spawn pipe-EOF reaper watching `write_fd`
+            +-- `SIGHUP`/`SIGTERM`/`SIGQUIT` --> forward + `SIGTERM` pgid --> bound wait --> `SIGKILL`
+            +-- launcher `SIGKILL`ed         --> kernel closes `write_fd` --> reaper terminates pgid
+            +-- normal exit                  --> terminate pgid --> close `write_fd` --> reap reaper
     """
     import termios
 
-    try:
+    with suppress(OSError, termios.error):
         attrs = termios.tcgetattr(0)
         if not (attrs[2] & termios.CLOCAL):
             attrs[2] |= termios.CLOCAL
             termios.tcsetattr(0, termios.TCSANOW, attrs)
-    except (OSError, termios.error):
-        pass
 
     child_env = {key: value for key, value in os.environ.items() if key != "HERDR_AGENT"}
     proc: subprocess.Popen[bytes] | None = None
+    reaper: subprocess.Popen[bytes] | None = None
     pending_signals: list[int] = []
+    shutdown_deadline: float | None = None
+
+    def deliver_to_child_group(signum: int) -> None:
+        nonlocal shutdown_deadline
+        assert proc is not None
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signum)
+        if signum in TERMINATION_SIGNALS:
+            # Detached children have no controlling TTY and may ignore `SIGHUP`; pair it with `SIGTERM`.
+            if signum == signal.SIGHUP:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+            if shutdown_deadline is None:
+                shutdown_deadline = time.monotonic() + SHUTDOWN_GRACE_SECONDS
 
     def forward_signal(signum: int, frame: object) -> None:
         del frame
         if proc is None:
             pending_signals.append(signum)
             return
-        try:
-            os.killpg(proc.pid, signum)
-        except ProcessLookupError:
-            pass
+        deliver_to_child_group(signum)
 
     for sig in (
         signal.SIGHUP,
@@ -90,25 +111,102 @@ def run_without_controlling_tty(argv: list[str]) -> int:
     ):
         signal.signal(sig, forward_signal)
 
-    proc = subprocess.Popen(argv, env=child_env, start_new_session=True)
+    read_fd, write_fd = os.pipe()
     try:
+        proc = subprocess.Popen(argv, env=child_env, start_new_session=True)
+        reaper = spawn_parent_death_reaper(proc.pid, read_fd)
+        os.close(read_fd)
+        read_fd = -1
+
         for queued_sig in pending_signals:
-            try:
-                os.killpg(proc.pid, queued_sig)
-            except ProcessLookupError:
-                pass
+            deliver_to_child_group(queued_sig)
         pending_signals.clear()
+
         while True:
             try:
-                return proc.wait()
+                if shutdown_deadline is None:
+                    return proc.wait()
+                remaining = max(0.05, shutdown_deadline - time.monotonic())
+                return proc.wait(timeout=remaining)
             except InterruptedError:
                 continue
+            except subprocess.TimeoutExpired:
+                if shutdown_deadline is not None and time.monotonic() >= shutdown_deadline:
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    return proc.wait()
     finally:
-        if proc.poll() is None:
+        if read_fd >= 0:
+            with suppress(OSError):
+                os.close(read_fd)
+        if proc is not None:
+            terminate_child_process_group(proc)
+        if reaper is not None:
+            if reaper.poll() is None:
+                with suppress(ProcessLookupError, OSError):
+                    reaper.kill()
+            with suppress(OSError):
+                reaper.wait()
+        if write_fd >= 0:
+            with suppress(OSError):
+                os.close(write_fd)
+
+
+def spawn_parent_death_reaper(target_pgid: int, pipe_read_fd: int) -> subprocess.Popen[bytes]:
+    """Spawn a zero-PTY pipe-EOF guard that terminates `-target_pgid` if this launcher is `SIGKILL`ed."""
+    script = (
+        'IFS= read -r _ <&"$1" || true; '
+        'kill -0 -"$2" 2>/dev/null || exit 0; '
+        'kill -TERM -"$2" 2>/dev/null || exit 0; '
+        "step=0; "
+        'while [ "$step" -lt 15 ]; do '
+        'kill -0 -"$2" 2>/dev/null || exit 0; '
+        "sleep 0.1; "
+        "step=$((step + 1)); "
+        "done; "
+        'kill -KILL -"$2" 2>/dev/null || true'
+    )
+    return subprocess.Popen(
+        ["/bin/sh", "-c", script, "forersi-agy-reaper", str(pipe_read_fd), str(target_pgid)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        cwd="/",
+        pass_fds=(pipe_read_fd,),
+        start_new_session=True,
+    )
+
+
+def terminate_child_process_group(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate `-proc.pid` with `SIGTERM` and escalate to `SIGKILL` if any member survives grace."""
+    group_id = proc.pid
+    has_group_member = proc.poll() is None
+    if not has_group_member:
+        try:
+            os.killpg(group_id, 0)
+            has_group_member = True
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            has_group_member = True
+
+    with suppress(ProcessLookupError):
+        os.killpg(group_id, signal.SIGTERM)
+    deadline = time.monotonic() + SHUTDOWN_GRACE_SECONDS
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
             try:
-                os.killpg(proc.pid, signal.SIGTERM)
+                os.killpg(group_id, 0)
             except ProcessLookupError:
+                return
+            except PermissionError:
                 pass
+        time.sleep(0.05)
+    with suppress(ProcessLookupError):
+        os.killpg(group_id, signal.SIGKILL)
+    if proc.poll() is None:
+        with suppress(OSError):
+            proc.wait()
 
 
 def read_conversation_args(id_file: Path) -> list[str]:

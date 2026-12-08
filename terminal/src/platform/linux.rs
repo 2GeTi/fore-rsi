@@ -715,6 +715,7 @@ pub fn live_pane_process_group(shell_pid: u32, pid: u32, start_token: u64) -> Op
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ProcessJobStat {
     state: char,
+    ppid: u32,
     pgrp: i32,
     session: i32,
     start_time: u64,
@@ -731,6 +732,7 @@ fn process_job_stat_from_stat(stat: &str) -> Option<ProcessJobStat> {
     // After (comm): state(0) ppid(1) pgrp(2) session(3) ... starttime(19)
     Some(ProcessJobStat {
         state: fields.first()?.chars().next()?,
+        ppid: fields.get(1)?.parse().ok()?,
         pgrp: fields.get(2)?.parse().ok()?,
         session: fields.get(3)?.parse().ok()?,
         start_time: fields.get(19)?.parse().ok()?,
@@ -825,11 +827,12 @@ pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
 }
 
 pub fn session_processes(child_pid: u32) -> Vec<u32> {
-    let Some(session_id) = process_session_id(child_pid) else {
+    if child_pid == 0 {
         return Vec::new();
-    };
+    }
 
-    let mut pids = Vec::new();
+    let root_session = process_session_id(child_pid).filter(|&sid| sid > 0);
+    let mut entries = Vec::new();
     for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let file_name = entry.file_name();
         let Some(pid_str) = file_name.to_str() else {
@@ -842,11 +845,11 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
         let Ok(pid) = pid_str.parse::<u32>() else {
             continue;
         };
-        if process_session_id(pid) == Some(session_id) {
-            pids.push(pid);
+        if let Some(stat) = process_job_stat(pid) {
+            entries.push((pid, stat.ppid, (stat.session > 0).then_some(stat.session)));
         }
     }
-    pids
+    super::collect_session_and_descendant_pids(child_pid, root_session, &entries)
 }
 
 pub fn signal_processes(pids: &[u32], signal: Signal) {
@@ -1627,6 +1630,7 @@ mod tests {
             process_job_stat_from_stat(stat),
             Some(ProcessJobStat {
                 state: 'T',
+                ppid: 1,
                 pgrp: 456,
                 session: 789,
                 start_time: 987654,

@@ -782,6 +782,50 @@ impl PrefixInputSource for RealPrefixInputSource {
     }
 }
 
+/// Collect all live processes belonging to `child_pid`'s pane session or transitive
+/// descendant tree, including sub-sessions created when a descendant calls `setsid()`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn collect_session_and_descendant_pids(
+    child_pid: u32,
+    root_session: Option<i32>,
+    entries: &[(u32, u32, Option<i32>)],
+) -> Vec<u32> {
+    if child_pid == 0 {
+        return Vec::new();
+    }
+
+    let mut ancestor_pids = std::collections::BTreeSet::from([child_pid]);
+    let mut owned_sessions = std::collections::BTreeSet::new();
+    if let Some(sid) = root_session.filter(|&sid| sid > 0) {
+        owned_sessions.insert(sid);
+    }
+
+    let mut matched_pids = std::collections::BTreeSet::new();
+    loop {
+        let mut progressed = false;
+        for &(pid, ppid, sid) in entries {
+            if pid == 0 || matched_pids.contains(&pid) {
+                continue;
+            }
+            let in_owned_session = sid.is_some_and(|s| s > 0 && owned_sessions.contains(&s));
+            let is_descendant = pid == child_pid || ancestor_pids.contains(&ppid);
+            if in_owned_session || is_descendant {
+                matched_pids.insert(pid);
+                ancestor_pids.insert(pid);
+                if sid == Some(pid as i32) {
+                    owned_sessions.insert(pid as i32);
+                }
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    matched_pids.into_iter().collect()
+}
+
 #[cfg(all(test, any(unix, windows)))]
 #[test]
 fn child_exit_classification_only_checkpoints_interruptions() {
@@ -944,6 +988,24 @@ mod tests {
         assert_eq!(
             pane_custom_command_pty_builder("echo hello").get_argv(),
             &expected
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn collect_session_and_descendant_pids_includes_setsid_descendants() {
+        let entries = vec![
+            (1, 0, Some(1)),
+            (50, 1, Some(50)),
+            (100, 50, Some(100)),
+            (200, 100, Some(200)),
+            (201, 200, Some(200)),
+            (202, 1, Some(200)),
+            (999, 1, Some(999)),
+        ];
+        assert_eq!(
+            collect_session_and_descendant_pids(100, Some(100), &entries),
+            vec![100, 200, 201, 202]
         );
     }
 

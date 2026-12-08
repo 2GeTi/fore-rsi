@@ -11,7 +11,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import asdict, replace
 from pathlib import Path
 from threading import Thread
@@ -33,7 +33,7 @@ from forersi.sessions.manager import (
     unbind_session_storage,
 )
 from forersi.utils.paths import resolve_project_path, write_private_text
-from forersi.utils.terminal import run_terminal
+from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -473,11 +473,14 @@ async def run_interactive_host(
         )
     elif (task := config.workflow.task) is not None:
         config.workflow.task = task.resolve()
-    await create_workflow_runner(
-        config,
-        resume=resume,
-        standby=(mode == "standby"),
-    ).run(workspace_id)
+    try:
+        await create_workflow_runner(
+            config,
+            resume=resume,
+            standby=(mode == "standby"),
+        ).run(workspace_id)
+    finally:
+        await stop_unattached_terminal_on_host_exit(config.session, session_dir)
 
 
 # ------------------------------------------------------------------
@@ -606,6 +609,19 @@ async def rollback_failed_launch(
                 unbind_session_storage(name, output_dir)
     except (OSError, subprocess.CalledProcessError):
         logger.exception("Could not stop the terminal after startup failed for session {}", name)
+
+
+async def stop_unattached_terminal_on_host_exit(session_name: str, session_dir: Path) -> None:
+    """Stop `session_name`'s terminal server when its host exits with zero attached clients."""
+    with suppress(OSError, ValueError, TypeError, KeyError):
+        current = WorkflowRunner.read_workflow_session(session_dir)
+        if current is not None and (
+            current.get("state") == WorkflowState.RUNNING.value or current.get("standby_live")
+        ):
+            return
+    if await terminal_attached_clients(session_name) == 0:
+        with suppress(OSError, subprocess.CalledProcessError):
+            await run_terminal(["session", "stop", "--", session_name], capture_output=True)
 
 
 async def reset_stopped_terminal_session(name: str) -> None:

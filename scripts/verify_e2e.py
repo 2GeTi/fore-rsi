@@ -358,6 +358,43 @@ async def verify_end_to_end(
         ):
             raise AssertionError(f"Unexpected persisted session record: {saved_record!r}")
 
+        # Verify detach/inactive teardown keeps `RUNNING` sessions alive while stopping unattached
+        # stopped/standby terminal servers automatically.
+        from forersi.sessions.manager import stop_inactive_session
+        from forersi.utils.terminal import terminal_attached_clients
+
+        self_proc = psutil.Process()
+        write_private_text(
+            record_file,
+            json.dumps(
+                {
+                    **saved_record,
+                    "state": "running",
+                    "pid": self_proc.pid,
+                    "process_created_at": self_proc.create_time(),
+                }
+            )
+            + "\n",
+        )
+        if await stop_inactive_session(session_name, output_dir) or (
+            await terminal_attached_clients(session_name) != 0
+        ):
+            raise AssertionError(
+                "Expected `stop_inactive_session` to leave an active `RUNNING` session untouched."
+            )
+        write_private_text(record_file, json.dumps(saved_record) + "\n")
+        if not await stop_inactive_session(session_name, output_dir):
+            raise AssertionError(
+                "Expected `stop_inactive_session` to stop an unattached non-running session."
+            )
+        stop_deadline = time.monotonic() + 5.0
+        while await terminal_attached_clients(session_name) is not None:
+            if time.monotonic() >= stop_deadline:
+                raise AssertionError(
+                    "Expected unattached stopped session's `forersi-terminal` server to exit."
+                )
+            await asyncio.sleep(0.05)
+
         # Simulate a dead host PID in `runtime/workflow.json` and verify `forersi stop` reconciles it.
         write_private_text(
             record_file,
@@ -522,14 +559,28 @@ async def verify_dormant_pane_and_persistent_ipc(
         if read_res is None or "Saved turn summary" not in str(read_res.get("read", {}).get("text")):
             raise AssertionError(f"Expected dormant pane.read to return transcript, got: {read_res}")
 
-    # Activate live runtime in place on the exact same `pane_id` and `terminal_id`.
+    # Activate live runtime in place on the exact same `pane_id` and `terminal_id`, including a
+    # `start_new_session=True` grandchild on POSIX to verify full process-tree pane teardown.
+    setsid_pid_file = tmp_root / "setsid_grandchild.pid"
+    setsid_pid_file.unlink(missing_ok=True)
+    pane_script = (
+        "import os, signal, subprocess, sys, time, pathlib\n"
+        "if os.name != 'nt':\n"
+        "    child = subprocess.Popen(\n"
+        "        [sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGHUP, signal.SIG_IGN); time.sleep(30)'],\n"
+        "        start_new_session=True,\n"
+        "    )\n"
+        f"    pathlib.Path({str(setsid_pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n"
+        "print('LIVE_OK', flush=True)\n"
+        "time.sleep(30)\n"
+    )
     live_pane = await ensure_terminal_pane(
         session_name,
         key=dormant_key,
         working_directory=tmp_root,
         workspace_id=workspace_id,
         label="explorers/explorer-9",
-        command=[sys.executable, "-c", "import time; print('LIVE_OK', flush=True); time.sleep(30)"],
+        command=[sys.executable, "-c", pane_script],
         tokens={"forersi_group": "explorers", "forersi_state": "running"},
         dormant=False,
     )
@@ -540,6 +591,14 @@ async def verify_dormant_pane_and_persistent_ipc(
         raise AssertionError(
             f"Expected in-place dormant->live activation to preserve IDs: {dormant_pane} vs {live_pane}"
         )
+    setsid_grandchild_pid: int | None = None
+    if os.name != "nt":
+        pid_deadline = time.monotonic() + 5.0
+        while not setsid_pid_file.is_file():
+            if time.monotonic() >= pid_deadline:
+                raise AssertionError("Timed out waiting for live pane `setsid` grandchild to start.")
+            await asyncio.sleep(0.05)
+        setsid_grandchild_pid = int(setsid_pid_file.read_text(encoding="utf-8").strip())
 
     # Suspend back to zero-PTY dormant mode in place while preserving `pane_id` and `terminal_id`.
     suspended_pane = await ensure_terminal_pane(
@@ -557,6 +616,71 @@ async def verify_dormant_pane_and_persistent_ipc(
         or suspended_pane["terminal_id"] != dormant_pane["terminal_id"]
     ):
         raise AssertionError("Expected live->dormant suspension to preserve pane and terminal IDs.")
+    if setsid_grandchild_pid is not None:
+        reap_deadline = time.monotonic() + 3.0
+        while psutil.pid_exists(setsid_grandchild_pid):
+            with suppress(psutil.Error):
+                if psutil.Process(setsid_grandchild_pid).status() == psutil.STATUS_ZOMBIE:
+                    break
+            if time.monotonic() >= reap_deadline:
+                with suppress(OSError):
+                    os.kill(setsid_grandchild_pid, 9)
+                raise AssertionError(
+                    f"Pane teardown leaked `setsid` grandchild PID {setsid_grandchild_pid}."
+                )
+            await asyncio.sleep(0.05)
+
+    if sys.platform == "darwin":
+        import signal as host_signal
+
+        from forersi.agent_runtimes.antigravity.native_status import stage_agy_script
+        from forersi.utils.paths import write_private_text
+
+        reaper_pid_file = tmp_root / "agy_reaper_child.pid"
+        reaper_pid_file.unlink(missing_ok=True)
+        dummy_agy = tmp_root / "dummy_agy.py"
+        write_private_text(
+            dummy_agy,
+            f"#!{sys.executable}\n"
+            "import os, pathlib, signal, time\n"
+            "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+            f"pathlib.Path({str(reaper_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "time.sleep(30)\n",
+        )
+        dummy_agy.chmod(0o755)
+        launcher_proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",
+            "-S",
+            str(stage_agy_script("agy_launch.py")),
+            "",
+            str(dummy_agy),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            pid_deadline = time.monotonic() + 5.0
+            while not reaper_pid_file.is_file():
+                if time.monotonic() >= pid_deadline:
+                    raise AssertionError("Timed out waiting for `agy_launch.py` child to start.")
+                await asyncio.sleep(0.05)
+            detached_agy_pid = int(reaper_pid_file.read_text(encoding="utf-8").strip())
+            os.kill(launcher_proc.pid, host_signal.SIGKILL)
+            await asyncio.wait_for(launcher_proc.wait(), timeout=3.0)
+            reap_deadline = time.monotonic() + 3.5
+            while psutil.pid_exists(detached_agy_pid):
+                if time.monotonic() >= reap_deadline:
+                    with suppress(OSError):
+                        os.kill(detached_agy_pid, host_signal.SIGKILL)
+                    raise AssertionError(
+                        f"`agy_launch.py` SIGKILL leaked orphan child PID {detached_agy_pid}."
+                    )
+                await asyncio.sleep(0.05)
+        finally:
+            if launcher_proc.returncode is None:
+                launcher_proc.kill()
+                await launcher_proc.wait()
     if os.name != "nt":
         snap_res = await call_terminal_rpc(session_name, "session.snapshot")
         if snap_res is None or snap_res.get("snapshot", {}).get("attached_clients", 0) != 0:
@@ -595,12 +719,45 @@ async def verify_dormant_pane_and_persistent_ipc(
             tool_mcp_host=mcp_host,
         )
         try:
+            manager = get_pane_activation_manager(session_name)
+            standby_entry_rt = PiAgentRuntime(
+                AgentConfig(harness="pi", model="openai/gpt-5.4"),
+                rt_session_dir,
+                workgroup_name="global",
+                agent_name="coordinator-standby",
+                tool_mcp_host=mcp_host,
+            )
+            await standby_entry_rt.start(
+                workspace_id,
+                initial_state="paused",
+                is_entry=True,
+                focus_pane=False,
+                dormant=True,
+                system_prompt="Standby Coordinator",
+            )
+            if (
+                not standby_entry_rt.dormant
+                or standby_entry_rt.has_live_pane_process()
+                or standby_entry_rt.terminal_id is None
+                or standby_entry_rt.pane_id is None
+                or manager.runtimes_by_pane.get(standby_entry_rt.pane_id) is not standby_entry_rt
+            ):
+                raise AssertionError(
+                    "Expected standby entry runtime (`dormant=True`) to mount and register zero-PTY dormant pane."
+                )
+            standby_tid = standby_entry_rt.terminal_id
+            await standby_entry_rt.close(fast=True)
+            await run_terminal(
+                ["pane", "remove", "--key", standby_entry_rt.pane_key, "--terminal-id", standby_tid],
+                session_name,
+                capture_output=True,
+            )
+
             await pi_rt.start(workspace_id, initial_state="sleeping", is_entry=False, system_prompt="Role")
             if not pi_rt.dormant or pi_rt.pane_id is None or pi_rt.terminal_id is None:
                 raise AssertionError("Expected non-entry `PiAgentRuntime.start` to mount zero-PTY dormant pane.")
             initial_pane_id, initial_terminal_id = pi_rt.pane_id, pi_rt.terminal_id
 
-            manager = get_pane_activation_manager(session_name)
             live_sub_pane = await ensure_terminal_pane(
                 session_name,
                 key=pi_rt.pane_key,

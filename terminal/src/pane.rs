@@ -1701,20 +1701,7 @@ pub enum WheelRouting {
 
 impl Drop for PaneRuntime {
     fn drop(&mut self) {
-        // Abort detection task immediately and terminate the owned session.
-        // The PTY actor shuts down before the process/session policy runs.
-        if let Some(handle) = &self.detect_handle {
-            handle.abort();
-        }
-        self.compression.abort();
-        self.io.shutdown();
-        if !self.preserve_processes_on_drop {
-            shutdown_pane_processes(
-                self.pane_id,
-                self.child_pid.load(Ordering::Acquire),
-                self.child_wait_completed.as_deref(),
-            );
-        }
+        self.teardown_runtime();
     }
 }
 
@@ -1760,13 +1747,14 @@ fn wait_for_processes_to_exit(
 fn shutdown_pane_processes(
     pane_id: PaneId,
     child_pid: u32,
+    mut pids: Vec<u32>,
     child_wait_completed: Option<&AtomicBool>,
 ) {
     if child_pid == 0 {
         return;
     }
 
-    let mut pids = crate::platform::session_processes(child_pid);
+    pids.extend(crate::platform::session_processes(child_pid));
     if pids.is_empty() {
         pids.push(child_pid);
     }
@@ -1787,7 +1775,38 @@ fn shutdown_pane_processes(
             std::time::Duration::from_millis(250),
         ),
     ] {
-        crate::platform::signal_processes(&pids, signal);
+        let reaped = child_wait_completed.is_some_and(|flag| flag.load(Ordering::Acquire));
+        let roots = pids.clone();
+        for root_pid in roots {
+            if process_alive_for_shutdown(
+                root_pid,
+                child_pid,
+                reaped,
+                crate::platform::process_exists,
+            ) {
+                pids.extend(crate::platform::session_processes(root_pid));
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
+
+        let reaped = child_wait_completed.is_some_and(|flag| flag.load(Ordering::Acquire));
+        let live_pids: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|&pid| {
+                process_alive_for_shutdown(pid, child_pid, reaped, crate::platform::process_exists)
+            })
+            .collect();
+        if live_pids.is_empty() {
+            info!(
+                pane = pane_id.raw(),
+                pid = child_pid,
+                "pane session terminated"
+            );
+            return;
+        }
+        crate::platform::signal_processes(&live_pids, signal);
         if wait_for_processes_to_exit(&pids, child_pid, child_wait_completed, grace) {
             info!(
                 pane = pane_id.raw(),
@@ -2232,16 +2251,33 @@ fn publish_reported_cwd(
 
 impl PaneRuntime {
     pub fn shutdown(mut self) {
+        self.teardown_runtime();
+    }
+
+    fn teardown_runtime(&mut self) {
         if let Some(handle) = self.detect_handle.take() {
             handle.abort();
         }
         self.compression.abort();
+        let terminate_processes = !self.preserve_processes_on_drop;
+        let child_pid = self.child_pid.load(Ordering::Acquire);
+        // Snapshot the session and descendant tree before closing the PTY master fd: closing the
+        // master on Linux delivers an immediate kernel SIGHUP to `child_pid` and reparents any
+        // `setsid()` grandchildren to PID 1 before post-close `/proc` walks can link them.
+        let initial_pids = if terminate_processes && child_pid != 0 {
+            crate::platform::session_processes(child_pid)
+        } else {
+            Vec::new()
+        };
         self.io.shutdown();
-        shutdown_pane_processes(
-            self.pane_id,
-            self.child_pid.load(Ordering::Acquire),
-            self.child_wait_completed.as_deref(),
-        );
+        if terminate_processes {
+            shutdown_pane_processes(
+                self.pane_id,
+                child_pid,
+                initial_pids,
+                self.child_wait_completed.as_deref(),
+            );
+        }
         self.preserve_processes_on_drop = true;
     }
 

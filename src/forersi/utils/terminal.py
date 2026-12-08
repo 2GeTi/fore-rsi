@@ -23,13 +23,16 @@ from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 __all__ = [
     "PaneLocation",
     "call_terminal_rpc",
+    "can_subscribe_terminal_events",
     "close_terminal_rpc_session",
     "ensure_terminal_pane",
     "report_terminal_metadata",
     "run_terminal",
     "subscribe_terminal_events",
+    "terminal_attached_clients",
     "terminal_command",
     "terminal_executable",
+    "terminal_session_snapshot",
 ]
 
 MAX_IDLE_RPC_CONNECTIONS = 8
@@ -146,16 +149,22 @@ async def call_terminal_rpc(
     return None
 
 
+def can_subscribe_terminal_events(session: str) -> bool:
+    """Return whether `session` supports real-time Unix-socket `events.subscribe` streaming."""
+    if os.name == "nt":
+        return False
+    socket_path = terminal_socket_path(session)
+    return len(str(socket_path)) < 100 and socket_path.exists()
+
+
 async def subscribe_terminal_events(
     session: str,
     subscriptions: Sequence[Mapping[str, object]],
 ) -> AsyncIterator[dict[str, object]]:
     """Stream real-time `SubscriptionEventEnvelope` dicts from `herdr.sock` `events.subscribe`."""
-    if os.name == "nt":
+    if not can_subscribe_terminal_events(session):
         return
     socket_path = terminal_socket_path(session)
-    if len(str(socket_path)) >= 100 or not socket_path.exists():
-        return
     reader, writer = await asyncio.open_unix_connection(str(socket_path), limit=2 * 1024 * 1024)
     conn = TerminalRpcConnection(reader, writer)
     try:
@@ -182,6 +191,30 @@ async def close_terminal_rpc_session(session: str) -> None:
         await asyncio.gather(*(conn.close() for conn in pool), return_exceptions=True)
 
 
+async def terminal_session_snapshot(session: str) -> dict[str, object] | None:
+    """Return `session.snapshot` (`attached_clients`, `viewed_pane_ids`, ...) or `None` if stopped."""
+    result = await call_terminal_rpc(session, "session.snapshot")
+    if result is None:
+        try:
+            proc = await run_terminal(["api", "snapshot"], session, capture_output=True)
+            parsed = json.loads(proc.stdout)
+            raw_result = parsed.get("result") if isinstance(parsed, dict) else None
+            result = raw_result if isinstance(raw_result, dict) else None
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            return None
+    snapshot = result.get("snapshot") if isinstance(result, dict) else None
+    return snapshot if isinstance(snapshot, dict) else None
+
+
+async def terminal_attached_clients(session: str) -> int | None:
+    """Return the live attached client count for `session`, or `None` if its server is stopped."""
+    snapshot = await terminal_session_snapshot(session)
+    if snapshot is None:
+        return None
+    raw_count = snapshot.get("attached_clients")
+    return int(raw_count) if isinstance(raw_count, int) else 0
+
+
 async def run_terminal(
     arguments: list[str],
     session: str | None = None,
@@ -198,6 +231,11 @@ async def run_terminal(
     """
     if session is not None and arguments[:2] in (["session", "stop"], ["session", "delete"]):
         await close_terminal_rpc_session(session)
+    elif len(arguments) == 4 and arguments[:3] in (
+        ["session", "stop", "--"],
+        ["session", "delete", "--"],
+    ):
+        await close_terminal_rpc_session(arguments[3])
     elif session is None and len(arguments) >= 3 and arguments[:2] in (
         ["session", "stop"],
         ["session", "delete"],

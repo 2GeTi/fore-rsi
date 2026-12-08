@@ -13,7 +13,11 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
-from forersi.utils.terminal import call_terminal_rpc, subscribe_terminal_events
+from forersi.utils.terminal import (
+    can_subscribe_terminal_events,
+    subscribe_terminal_events,
+    terminal_session_snapshot,
+)
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.base_runtime import AgentRuntime
@@ -181,13 +185,10 @@ class PaneActivationManager:
         await self.evict_lru_interactive_panes()
 
     async def refresh_snapshot_views(self) -> None:
-        """Sync `attached_clients` and `viewed_pane_ids` from `session.snapshot`."""
+        """Sync `attached_clients` and `viewed_pane_ids` from `session.snapshot` across platforms."""
         with suppress(Exception):
-            result = await call_terminal_rpc(self.terminal_session_name, "session.snapshot")
-            if result is None:
-                return
-            snapshot = result.get("snapshot")
-            if not isinstance(snapshot, dict):
+            snapshot = await terminal_session_snapshot(self.terminal_session_name)
+            if snapshot is None:
                 return
             self.attached_clients = int(snapshot.get("attached_clients") or 0)
             raw_viewed = snapshot.get("viewed_pane_ids")
@@ -224,24 +225,40 @@ class PaneActivationManager:
             self.schedule_task(runtime.suspend_if_idle())
 
     async def watch_focus_events(self) -> None:
-        """Subscribe to `pane.focused` events on `herdr.sock` for the lifetime of active panes."""
+        """Watch `pane.focused` events via `herdr.sock` or cross-platform snapshot polling."""
         await self.refresh_snapshot_views()
         while not self.closed and self.runtimes_by_pane:
             try:
-                async for envelope in subscribe_terminal_events(
-                    self.terminal_session_name,
-                    [{"type": "pane.focused"}, {"type": "pane.closed"}],
-                ):
-                    if self.closed or not self.runtimes_by_pane:
-                        return
-                    event_type = envelope.get("event")
-                    data = envelope.get("data")
-                    pane_id = str(data.get("pane_id") or "") if isinstance(data, dict) else ""
-                    if event_type == "pane_focused" and pane_id:
-                        await self.handle_pane_focused(pane_id)
-                    elif event_type == "pane_closed" and pane_id:
-                        self.viewed_pane_ids.discard(pane_id)
-                        self.last_viewed_at.pop(pane_id, None)
+                if can_subscribe_terminal_events(self.terminal_session_name):
+                    async for envelope in subscribe_terminal_events(
+                        self.terminal_session_name,
+                        [{"type": "pane.focused"}, {"type": "pane.closed"}],
+                    ):
+                        if self.closed or not self.runtimes_by_pane:
+                            return
+                        event_type = envelope.get("event")
+                        data = envelope.get("data")
+                        pane_id = str(data.get("pane_id") or "") if isinstance(data, dict) else ""
+                        if event_type == "pane_focused" and pane_id:
+                            await self.handle_pane_focused(pane_id)
+                        elif event_type == "pane_closed" and pane_id:
+                            self.viewed_pane_ids.discard(pane_id)
+                            self.last_viewed_at.pop(pane_id, None)
+                else:
+                    prior_viewed = set(self.viewed_pane_ids)
+                    prior_clients = self.attached_clients
+                    await self.refresh_snapshot_views()
+                    if self.attached_clients > 0:
+                        now = time.monotonic()
+                        for pane_id in self.viewed_pane_ids - prior_viewed:
+                            self.last_viewed_at[pane_id] = now
+                            runtime = self.runtimes_by_pane.get(pane_id)
+                            if runtime is not None and not runtime.closed:
+                                self.schedule_task(runtime.activate_for_viewer())
+                    if (
+                        prior_clients > 0 and self.attached_clients == 0
+                    ) or self.viewed_pane_ids != prior_viewed:
+                        await self.evict_lru_interactive_panes()
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 -- transient IPC drop before terminal shutdown.

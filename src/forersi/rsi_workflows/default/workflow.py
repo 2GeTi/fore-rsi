@@ -286,6 +286,7 @@ class DefaultWorkflow(BaseWorkflow):
                     CoordinatorAgent,
                     workspace_id,
                     focus_pane=False,
+                    dormant=True,
                     initial_state=AgentState.PAUSED,
                 ),
                 mount_standby_member_runtimes(
@@ -412,8 +413,21 @@ class DefaultWorkflow(BaseWorkflow):
         return None
 
     async def wait_until_active(self) -> None:
-        """Block until the workflow transitions out of standby or awaiting-update mode."""
-        await self.active_event.wait()
+        """Block until the workflow transitions out of standby/awaiting-update mode or stops."""
+        if self.active_event.is_set() or self.stop_requested.is_set():
+            return
+        active_waiter = asyncio.create_task(self.active_event.wait())
+        stop_waiter = asyncio.create_task(self.stop_requested.wait())
+        try:
+            await asyncio.wait(
+                (active_waiter, stop_waiter),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for waiter in (active_waiter, stop_waiter):
+                if not waiter.done():
+                    waiter.cancel()
+            await asyncio.gather(active_waiter, stop_waiter, return_exceptions=True)
 
     def paused_checkpoint_members(self) -> set[tuple[str, str]]:
         """Return `(workgroup_name, agent_name)` pairs active at pause when not `COMPLETED`."""
@@ -478,6 +492,9 @@ class DefaultWorkflow(BaseWorkflow):
         self.operator_pause_reason = None
         self.stop_reason = None
         self.can_clear_task_stop = False
+        if self.standby:
+            self.standby = False
+            self.resume = True
         self.ensure_subflows_restored()
         if force_search_slots:
             self.exploration.clear_idle_search_states()
@@ -605,11 +622,13 @@ class DefaultWorkflow(BaseWorkflow):
         )
 
     async def watch_resume_requests(self) -> None:
-        """Watch `<session>/runtime/.resume-request` from `WorkProgressApp` or `forersi resume` while in standby.
+        """Watch `<session>/runtime/.resume-request` and client presence while in standby.
 
         When the session can continue automatically, activates team execution immediately; when
-        a completed or stopped task awaits user instructions, unpauses and focuses the Coordinator
-        while keeping standby `prior_state` intact until `activate_from_coordinator` runs.
+        a completed or stopped task awaits user instructions, wakes, unpauses, and focuses the
+        Coordinator while keeping standby `prior_state` intact until `activate_from_coordinator`
+        runs. If all terminal clients disconnect while still unactivated in standby, requests a
+        clean host shutdown so viewing a stopped session never leaks idle background daemons.
         """
         request_file = WorkflowRunner.resume_request_path(self.session_directory)
         while not self.active_event.is_set() and not self.shutting_down:
@@ -633,6 +652,7 @@ class DefaultWorkflow(BaseWorkflow):
                     if self.coordinator is not None:
                         if self.coordinator.state == AgentState.PAUSED:
                             await self.coordinator.set_state(AgentState.READY)
+                        await self.coordinator.agent_runtime.activate_for_viewer()
                         terminal_id = self.coordinator.agent_runtime.terminal_id
                         if terminal_id is not None:
                             await run_terminal(
@@ -645,6 +665,9 @@ class DefaultWorkflow(BaseWorkflow):
                         )
                 finally:
                     request_file.unlink(missing_ok=True)
+            if await self.should_exit_unattached_standby(is_active=self.active_event.is_set()):
+                self.stop_requested.set()
+                return
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
 
     async def prompt_coordinator_for_resume_decision(self) -> None:

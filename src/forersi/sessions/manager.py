@@ -3,19 +3,22 @@
 
 """Coordinate ForeRSI session lifecycles (`list`, `stop`, `delete`) and SQLite storage bindings."""
 
+import asyncio
 import errno
 import json
 import os
 import sqlite3
+import subprocess
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
+from time import monotonic
 
 from loguru import logger
 
 from forersi.config import Config, session_index_path
 from forersi.utils.paths import resolve_project_path
-from forersi.utils.terminal import run_terminal
+from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -78,6 +81,48 @@ async def stop_session(name: str, output_dir: Path) -> None:
     if session is None and workflow_state is None:
         raise ValueError(f"Session {name!r} was not found.")
     print(f"stopped session {name}")
+
+
+async def stop_inactive_session(name: str, output_dir: Path) -> bool:
+    """Stop `name`'s standby host and terminal server when unattached and not actively `RUNNING`.
+
+    Called by `forersi.main.main` when the foreground client detaches or closes without `Ctrl+C`.
+    Leaves actively `RUNNING` sessions untouched for background execution, and leaves workspace
+    servers alive if another terminal client is still attached (`attached_clients > 0`).
+
+    Teardown check:
+        read workflow state == RUNNING --> return False (keep running in background)
+            --> poll `terminal_attached_clients(name)` up to 300 ms for socket close to settle
+                +-- `attached > 0`     --> return False (another viewer is still attached)
+                +-- `0` or `None`      --> re-verify not RUNNING --> stop standby host & terminal
+    """
+    output_dir = resolve_session_storage(name, output_dir)
+    session_dir = WorkflowRunner.session_directory(output_dir, name)
+    try:
+        workflow = WorkflowRunner.read_workflow_session(session_dir)
+    except (OSError, ValueError, TypeError, KeyError):
+        workflow = None
+    if workflow is not None and workflow.get("state") == WorkflowState.RUNNING.value:
+        return False
+
+    deadline = monotonic() + 0.3
+    attached = await terminal_attached_clients(name)
+    while attached is not None and attached > 0 and monotonic() < deadline:
+        await asyncio.sleep(0.02)
+        attached = await terminal_attached_clients(name)
+    if attached is not None and attached > 0:
+        return False
+
+    try:
+        latest = WorkflowRunner.read_workflow_session(session_dir)
+    except (OSError, ValueError, TypeError, KeyError):
+        latest = None
+    if latest is not None and latest.get("state") == WorkflowState.RUNNING.value:
+        return False
+
+    terminal_session = await find_terminal_session(name)
+    await stop_workflow_and_terminal(name, output_dir, terminal_session, best_effort=True)
+    return True
 
 
 async def delete_session(name: str, output_dir: Path) -> None:
@@ -253,8 +298,18 @@ async def stop_workflow_and_terminal(
     workflow_state = await WorkflowRunner.stop_workflow_session(
         name, output_dir, best_effort=best_effort
     )
-    if session is not None and (
-        session["running"] or session.get("connection_error") is not None
+    current = await find_terminal_session(name) if session is not None else None
+    if current is not None and (
+        current["running"] or current.get("connection_error") is not None
     ):
-        await run_terminal(["session", "stop", "--", name], capture_output=True)
+        try:
+            await run_terminal(["session", "stop", "--", name], capture_output=True)
+        except subprocess.CalledProcessError:
+            refreshed = await find_terminal_session(name)
+            if (
+                not best_effort
+                and refreshed is not None
+                and (refreshed["running"] or refreshed.get("connection_error") is not None)
+            ):
+                raise
     return workflow_state

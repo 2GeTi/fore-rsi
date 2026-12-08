@@ -216,6 +216,11 @@ class BaseWorkflow(ABC):
         self.last_usage_written_at: float = 0.0
         self.last_published_states_entry: tuple[tuple[int, int] | None, str] | None = None
         self.standby_viewer_runtimes: list[object] = []
+        self.standby_started_at: float = time.monotonic()
+        self.standby_last_client_check: float = 0.0
+        self.standby_saw_terminal_server: bool = False
+        self.standby_saw_attached_client: bool = False
+        self.standby_unattached_since: float | None = None
 
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
         """Bind read-only prior sessions supplied via `--reference` onto this workflow."""
@@ -314,6 +319,31 @@ class BaseWorkflow(ABC):
                 *(rt.close(fast=True) for rt in runtimes),  # type: ignore[attr-defined]
                 return_exceptions=True,
             )
+
+    async def should_exit_unattached_standby(self, *, is_active: bool) -> bool:
+        """Return `True` when an unactivated standby host loses all attached terminal clients."""
+        if not self.standby or is_active:
+            return False
+        now = time.monotonic()
+        if now - self.standby_last_client_check < 0.5:
+            return False
+        self.standby_last_client_check = now
+        from forersi.utils.terminal import terminal_attached_clients
+
+        attached = await terminal_attached_clients(self.session_directory.name)
+        if attached is None:
+            return self.standby_saw_terminal_server
+        self.standby_saw_terminal_server = True
+        if attached > 0:
+            self.standby_saw_attached_client = True
+            self.standby_unattached_since = None
+            return False
+        if self.standby_saw_attached_client:
+            if self.standby_unattached_since is None:
+                self.standby_unattached_since = now
+                return False
+            return now - self.standby_unattached_since >= 1.5
+        return now - self.standby_started_at >= 15.0
 
     @classmethod
     def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
@@ -883,12 +913,14 @@ class BaseWorkflow(ABC):
         *,
         workgroup: Workgroup | None = None,
         focus_pane: bool = True,
+        dormant: bool = False,
         initial_state: AgentState | None = None,
     ) -> AgentT:
         """Start the primary user-facing agent with CLI `--model` and `--effort` overrides.
 
         Called by workflow subclasses inside `run_workflow` (e.g. `CoordinatorAgent` in
-        `DefaultWorkflow`). Focuses the agent's pane in `workspace_id` when `focus_pane=True`.
+        `DefaultWorkflow`). Focuses the agent's pane in `workspace_id` when `focus_pane=True`,
+        or mounts it as a zero-PTY dormant pane in standby when `dormant=True`.
         """
         target_group = workgroup if workgroup is not None else self.workgroups.global_workgroup
         has_cli_override = (
@@ -911,6 +943,7 @@ class BaseWorkflow(ABC):
             workspace_id=workspace_id,
             is_entry_agent=True,
             focus_pane=focus_pane,
+            dormant=dormant,
             initial_state=initial_state,
         )
 
