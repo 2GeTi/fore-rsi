@@ -19,6 +19,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import closing, suppress
 from importlib.metadata import distribution
@@ -12952,6 +12953,30 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 raise AssertionError("Expected sidebar paused status with resume + finish controls when paused.")
         finally:
             app.task_stop, app.workflow_state = saved_stop2, saved_state2
+
+    # Deterministically verify that cancelling an in-flight `refresh_items` poll right as
+    # `on_unmount` runs never overlaps `next(pool_changes)` with `pool_changes.close()`.
+    entered_poll = threading.Event()
+    release_poll = threading.Event()
+    race_app = WorkProgressApp(session_dir)
+
+    def slow_changes():
+        entered_poll.set()
+        release_poll.wait(timeout=2.0)
+        yield True
+
+    race_app.pool_changes = slow_changes()
+    refresh_task = asyncio.create_task(race_app.refresh_items())
+    if not await asyncio.to_thread(entered_poll.wait, 2.0):
+        raise AssertionError("Timed out waiting for WorkProgressApp background poll thread to enter generator.")
+    refresh_task.cancel()
+    unmount_task = asyncio.create_task(race_app.on_unmount())
+    await asyncio.sleep(0.02)
+    release_poll.set()
+    await asyncio.gather(refresh_task, return_exceptions=True)
+    await unmount_task
+    if not race_app.pool_changes_closed:
+        raise AssertionError("Expected `on_unmount` to close `pool_changes` cleanly after cancelled poll settled.")
 
 
 def build_cleanroom_sandbox_path(sandbox: Path) -> str:

@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
@@ -236,6 +237,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.entry_archive_sig = file_stat_signature(self.entry_archive_path)
         self.pool = ExplorationPool(self.session_directory, read_only=True)
         self.pool_changes = self.pool.changes()
+        self.pool_changes_lock = threading.Lock()
+        self.pool_changes_closed = False
         self.refresh_lock = asyncio.Lock()
         self.refresh_pending = False
         self.session_progress = SessionProgress()
@@ -346,7 +349,14 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         """Close the read-only SQLite `PRAGMA data_version` change generator after any in-flight poll."""
         self.refresh_pending = False
         async with self.refresh_lock:
-            await asyncio.to_thread(self.pool_changes.close)
+            await asyncio.to_thread(self.close_pool_changes)
+
+    def close_pool_changes(self) -> None:
+        """Close `self.pool_changes` once any worker thread still inside `poll_disk_snapshot` finishes."""
+        with self.pool_changes_lock:
+            if not self.pool_changes_closed:
+                self.pool_changes_closed = True
+                self.pool_changes.close()
 
     def poll_language_file(self) -> UiLanguage:
         """Read `self.language_path` only when its `st_mtime_ns` changed on disk."""
@@ -393,21 +403,28 @@ class WorkProgressApp(App[None], inherit_bindings=False):
 
         self.sync_language()
 
-        (
-            changed,
-            paths,
-            task_goal,
-            task_budgets,
-            task_stop,
-            workflow,
-            has_report,
-            usage,
-            knowledge_entries,
-            meta_knowledge_entries,
-            shared_entries,
-            team_snapshot,
-            node_inner_sessions,
-        ) = await asyncio.to_thread(self.poll_disk_snapshot)
+        snapshot_task = asyncio.create_task(asyncio.to_thread(self.poll_disk_snapshot))
+        # Invariant: Keep `refresh_lock` held until the worker thread finishes touching `pool_changes`
+        # and snapshot fields, even if Textual cancels an interval timer task during shutdown.
+        try:
+            (
+                changed,
+                paths,
+                task_goal,
+                task_budgets,
+                task_stop,
+                workflow,
+                has_report,
+                usage,
+                knowledge_entries,
+                meta_knowledge_entries,
+                shared_entries,
+                team_snapshot,
+                node_inner_sessions,
+            ) = await asyncio.shield(snapshot_task)
+        except asyncio.CancelledError:
+            await asyncio.gather(snapshot_task, return_exceptions=True)
+            raise
         workflow_name = (
             str(workflow.get("workflow_name") or "") if workflow is not None else ""
         )
@@ -543,7 +560,10 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         dict[str, tuple[NodeInnerSession, ...]],
     ]:
         """Execute all synchronous session disk reads inside a single background thread."""
-        changed = bool(next(self.pool_changes, False))
+        with self.pool_changes_lock:
+            changed = (
+                False if self.pool_changes_closed else bool(next(self.pool_changes, False))
+            )
         if changed:
             self.items, self.session_progress = self.pool.read_progress()
             baseline_index, groups = group_measurements(self.items)

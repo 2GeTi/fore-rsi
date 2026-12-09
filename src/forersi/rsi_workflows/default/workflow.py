@@ -1208,14 +1208,22 @@ class DefaultRsiWorkflow(BaseWorkflow):
                 return
             items = self.exploration_pool.list()
             usage = self.flush_usage(active_seconds=self.task.elapsed_seconds, items=items)
-            await asyncio.to_thread(
-                write_task_report,
-                self.exploration_pool,
-                revision.task_submission.goal,
-                outcome=self.report_outcome,
-                usage=usage,
-                knowledge_base=self.knowledge_base,
+            publication = asyncio.create_task(
+                asyncio.to_thread(
+                    write_task_report,
+                    self.exploration_pool,
+                    revision.task_submission.goal,
+                    outcome=self.report_outcome,
+                    usage=usage,
+                    knowledge_base=self.knowledge_base,
+                )
             )
+            # Invariant: Wait for any in-flight staged file replacement to finish before propagating cancellation.
+            try:
+                await asyncio.shield(publication)
+            except asyncio.CancelledError:
+                await asyncio.gather(publication, return_exceptions=True)
+                raise
             self.report_flushed_seq = target_seq
 
     async def run_report_publisher(self) -> None:
