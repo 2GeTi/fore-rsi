@@ -749,6 +749,8 @@ class BaseAgent:
                 helper.cancel()
                 with suppress(asyncio.CancelledError):
                     await helper
+            for deferred_notice in self.agent_runtime.drain_unconsumed_steers():
+                self.add_to_inbox(deferred_notice)
         if self.state == AgentState.RUNNING:
             await self.set_state(AgentState.SLEEPING)
 

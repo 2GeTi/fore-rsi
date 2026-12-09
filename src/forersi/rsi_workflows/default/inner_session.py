@@ -4,11 +4,11 @@
 """Zero-LLM inner-session anomaly monitor and disk forensic snapshotter for `DefaultRsiWorkflow`.
 
 `InnerSessionMonitor` watches one or more supervised Layer-1 session directories on disk with zero
-LLM token spend, waking `Supervisor` immediately on `#0` baseline settlement (Hour-1 Ruler Audit),
-first-wave live transcripts (Mid-Flight Code/Research Audit), retired sub-metric near-winners,
-inner Watchdog publications, live overlay rollbacks, or session exits. Direct inner-session launch,
-steering, hot-switching, and reload operations are executed by `Supervisor` directly via native
-shell commands (`forersi` CLI, `runtime/.workflow-switch`, and `runtime/.supervisor-steer`).
+LLM token spend, waking `Supervisor` immediately on critical faults (`overlay_rolled_back`,
+`overlay_rejected`, `evolved_hook_error`, or inner session exit) and at debounced milestones on
+`#0` baseline settlement, first-wave live transcripts, node settlements, retired sub-metric
+near-winners, or inner Watchdog publications. Direct inner-session launch, hot-switching, and
+reload operations execute in Bash (`forersi` CLI and `runtime/.workflow-switch`).
 """
 
 from __future__ import annotations
@@ -44,6 +44,7 @@ __all__ = [
     "capture_inner_snapshot",
     "evaluate_wakeup_reasons",
     "resolve_inner_session_target",
+    "summarize_inner_agent_conversations",
 ]
 
 MONITOR_POLL_SECONDS = 0.5
@@ -72,6 +73,9 @@ class InnerSessionSnapshot:
     mature_items: int = 0
     failed_attempts: int = 0
     friction_events: int = 0
+    evolved_hook_errors: int = 0
+    step_retries: int = 0
+    tool_rejections: int = 0
     max_settled_since_best: int = 0
     retired_submetric_wins_count: int = 0
     watchdog_reports_count: int = 0
@@ -118,9 +122,10 @@ class InnerSessionMonitor:
         extra_session_refs: Sequence[str] = (),
         timeout_seconds: float,
         wake_after_events: int = 1,
+        min_routine_interval_seconds: float = 0.0,
         interrupt_event: asyncio.Event | None = None,
     ) -> tuple[InnerSessionSnapshot | None, list[str]]:
-        """Block with zero LLM spend until a meaningful inner-session transition or `timeout_seconds`."""
+        """Block with zero LLM spend until an urgent fault, debounced milestone, or `timeout_seconds`."""
         bounded_timeout = max(0.2, float(timeout_seconds))
         event_target = max(1, int(wake_after_events))
         targets: list[str] = []
@@ -138,25 +143,18 @@ class InnerSessionMonitor:
                 if snap.baseline_settled:
                     self.seen_baseline_settled_sessions.add(snap.session_directory)
 
-        deadline = monotonic() + bounded_timeout
+        started_at = monotonic()
+        routine_ready_at = started_at + max(
+            0.0,
+            min(float(min_routine_interval_seconds), bounded_timeout),
+        )
+        deadline = started_at + bounded_timeout
         while True:
             if interrupt_event is not None and interrupt_event.is_set():
                 return self.snapshot(session_ref), ["operator_or_stop_signal"]
 
             now = monotonic()
-            if now >= deadline:
-                return self.snapshot(session_ref), ["scheduled_check_window"]
-
-            sleep_slice = min(MONITOR_POLL_SECONDS, max(0.05, deadline - now))
-            if interrupt_event is not None:
-                try:
-                    await asyncio.wait_for(interrupt_event.wait(), timeout=sleep_slice)
-                    return self.snapshot(session_ref), ["operator_or_stop_signal"]
-                except TimeoutError:
-                    pass
-            else:
-                await asyncio.sleep(sleep_slice)
-
+            allow_routine = now >= routine_ready_at
             for ref in targets:
                 baseline = baselines.get(ref)
                 current = self.snapshot(ref)
@@ -172,6 +170,7 @@ class InnerSessionMonitor:
                     baseline_already_seen=(
                         current.session_directory in self.seen_baseline_settled_sessions
                     ),
+                    allow_routine=allow_routine or now >= deadline,
                 )
                 if reasons:
                     if "early_first_wave_activity" in reasons:
@@ -186,6 +185,19 @@ class InnerSessionMonitor:
                     tagged = [f"{prefix}{r}" if prefix else r for r in reasons]
                     return current, tagged
 
+            if now >= deadline:
+                return self.snapshot(session_ref), ["scheduled_check_window"]
+
+            sleep_slice = min(MONITOR_POLL_SECONDS, max(0.05, deadline - now))
+            if interrupt_event is not None:
+                try:
+                    await asyncio.wait_for(interrupt_event.wait(), timeout=sleep_slice)
+                    return self.snapshot(session_ref), ["operator_or_stop_signal"]
+                except TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(sleep_slice)
+
 
 def evaluate_wakeup_reasons(
     baseline: InnerSessionSnapshot,
@@ -194,8 +206,9 @@ def evaluate_wakeup_reasons(
     event_target: int,
     early_wave_already_seen: bool,
     baseline_already_seen: bool = False,
+    allow_routine: bool = True,
 ) -> list[str]:
-    """Compare `current` against `baseline` and return non-empty wakeup reason tags when triggered."""
+    """Compare `current` against `baseline`, separating immediate faults from debounced progress."""
     reasons: list[str] = []
     if (
         current.active_workflow_status in ("rolled_back", "rejected")
@@ -205,6 +218,13 @@ def evaluate_wakeup_reasons(
 
     if baseline.state == "running" and current.state != "running":
         reasons.append(f"inner_session_{current.state}")
+
+    hook_delta = max(0, current.evolved_hook_errors - baseline.evolved_hook_errors)
+    if hook_delta > 0:
+        reasons.append(f"evolved_hook_error(count=+{hook_delta})")
+
+    if not allow_routine:
+        return reasons
 
     if not baseline_already_seen and not baseline.baseline_settled and current.baseline_settled:
         reasons.append("baseline_settled_hour1_audit")
@@ -225,10 +245,13 @@ def evaluate_wakeup_reasons(
 
     settled_delta = max(0, current.settled_items - baseline.settled_items)
     failed_delta = max(0, current.failed_attempts - baseline.failed_attempts)
-    friction_delta = max(0, current.friction_events - baseline.friction_events)
-    if settled_delta + failed_delta + friction_delta >= event_target:
+    retry_delta = max(0, current.step_retries - baseline.step_retries)
+    rejection_delta = max(0, current.tool_rejections - baseline.tool_rejections)
+    friction_spike = 1 if (retry_delta >= 2 or rejection_delta >= 6) else 0
+    if settled_delta + failed_delta + friction_spike >= event_target:
         reasons.append(
-            f"inner_events_advanced(settled=+{settled_delta},failed=+{failed_delta},friction=+{friction_delta})"
+            f"inner_events_advanced(settled=+{settled_delta},failed=+{failed_delta},"
+            f"retries=+{retry_delta},rejections=+{rejection_delta})"
         )
     return reasons
 
@@ -373,17 +396,63 @@ def capture_inner_snapshot(output_dir: Path, session_ref: str) -> InnerSessionSn
         mature_items=mature_items,
         failed_attempts=failed_attempts,
         friction_events=total_rej + retries + hook_errs,
+        evolved_hook_errors=hook_errs,
+        step_retries=retries,
+        tool_rejections=total_rej,
         max_settled_since_best=max_settled_since_best,
         retired_submetric_wins_count=retired_submetric_wins_count,
         watchdog_reports_count=wd_count,
     )
 
 
+def decode_member_folder_label(folder_name: str) -> str:
+    """Decode `member-<workgroup_hex>-<agent_hex>` to `<workgroup>/<agent>` when hex-encoded."""
+    parts = folder_name.split("-")
+    if len(parts) == 3 and parts[0] == "member":
+        with suppress(ValueError, UnicodeDecodeError):
+            return f"{bytes.fromhex(parts[1]).decode('utf-8')}/{bytes.fromhex(parts[2]).decode('utf-8')}"
+    return folder_name
+
+
+def summarize_inner_agent_conversations(session_dir: Path) -> list[dict[str, object]]:
+    """List per-member conversation counts and exact `transcript.jsonl` paths for direct inspection."""
+    harnesses_dir = WorkflowRunner.harnesses_directory(session_dir)
+    if not harnesses_dir.is_dir():
+        return []
+    rows_by_member: dict[str, dict[str, object]] = {}
+    for member_dir in sorted(harnesses_dir.glob("*/conversations/member-*")):
+        if not member_dir.is_dir():
+            continue
+        label = decode_member_folder_label(member_dir.name)
+        transcripts: list[tuple[float, Path]] = []
+        for candidate in member_dir.rglob("*.jsonl"):
+            if (
+                candidate.name == "transcript_full.jsonl"
+                or "chunks" in candidate.parts
+                or not candidate.is_file()
+            ):
+                continue
+            with suppress(OSError):
+                transcripts.append((candidate.stat().st_mtime, candidate.resolve()))
+        if not transcripts:
+            continue
+        transcripts.sort(key=lambda item: item[0])
+        ordered_paths = [str(p) for _, p in transcripts]
+        rows_by_member[label] = {
+            "member": label,
+            "conversation_count": len(ordered_paths),
+            "conversations_dir": str(member_dir.resolve()),
+            "latest_transcript_path": ordered_paths[-1],
+            "recent_transcript_paths": ordered_paths[-3:],
+        }
+    return [rows_by_member[k] for k in sorted(rows_by_member)]
+
+
 def build_compact_inner_forensics(
     default_output_dir: Path,
     session_ref: str | None,
 ) -> dict[str, object] | None:
-    """Extract objective metric progress, retired-win, protocol, cohort, and live-agent diagnostics."""
+    """Extract objective metric progress, retired-win, protocol, cohort, and transcript paths."""
     if not session_ref or not session_ref.strip():
         return None
     with suppress(Exception):
@@ -406,6 +475,7 @@ def build_compact_inner_forensics(
                     "total_turns",
                     "cost_usd",
                     "by_role",
+                    "by_model",
                 )
             },
             "metric_progress": exp.get("metric_progress", []),
@@ -415,6 +485,7 @@ def build_compact_inner_forensics(
             "high_cost_or_retry_items": exp.get("high_cost_or_retry_items", []),
             "active_items": exp.get("active_items", []),
             "live_agents": full.get("live_agents", []),
+            "agent_conversations": summarize_inner_agent_conversations(session_dir),
             "tool_and_turn_friction": full.get("tool_and_turn_friction", {}),
         }
     return None

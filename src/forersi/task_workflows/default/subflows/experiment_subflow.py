@@ -1407,8 +1407,10 @@ class ExperimentSubflow:
             ):
                 running_ids = self.member_running_ids(member)
                 if not running_ids:
-                    with suppress(OSError, RuntimeError):
-                        await member.reset_conversation()
+                    await member.reset_conversation_if_bloated(
+                        max_prompt_tokens=member.DEFAULT_CONVERSATION_RESET_TOKENS,
+                        continuous=False,
+                    )
                 elif all(
                     (run := self.entries[rid].running) is not None and run.pid is not None
                     for rid in running_ids
@@ -1516,8 +1518,10 @@ class ExperimentSubflow:
             ):
                 running_ids = self.member_running_ids(member)
                 if not running_ids:
-                    with suppress(OSError, RuntimeError):
-                        await member.reset_conversation()
+                    await member.reset_conversation_if_bloated(
+                        max_prompt_tokens=member.DEFAULT_CONVERSATION_RESET_TOKENS,
+                        continuous=False,
+                    )
                 elif all(
                     (run := self.entries[rid].running) is not None and run.pid is not None
                     for rid in running_ids
@@ -1930,13 +1934,12 @@ class ExperimentSubflow:
         backoff_until = 0.0 if waiting_on_peer_lease else now + EXTERNAL_CAPACITY_BACKOFF_SECONDS
 
         had_running = entry.running is not None
-        had_leased = bool(entry.leased_units)
         healthy_peers = [
             m
             for m in self.members
             if m.state not in (AgentState.RETIRED, AgentState.FAILED)
         ]
-        prior_pin = entry.defer_to_queue(
+        entry.defer_to_queue(
             member,
             peers=healthy_peers,
             backoff_until=backoff_until,
@@ -1959,7 +1962,7 @@ class ExperimentSubflow:
             pool_updates["required_units"] = eff_req
         self.exploration_pool.update(exploration_id, **pool_updates)
         member.turn_settled_ids.add(exploration_id)
-        if had_leased or (prior_pin is not None and prior_pin.units):
+        if had_running:
             unblock_satisfied_deferrals(self, exclude_item_id=exploration_id)
         self.workflow.save_checkpoint()
         self.dispatch_requested.set()
@@ -2376,9 +2379,14 @@ class ExperimentSubflow:
         if settled_with_eval < 2 or not eval_durations:
             return None
         explore_durations = sorted(
-            float(it.exploration_duration_seconds)
+            non_exp
             for it in settled_candidates
-            if it.exploration_duration_seconds is not None and it.exploration_duration_seconds > 0
+            if (
+                non_exp := float(
+                    (it.node_duration_seconds() or 0) - it.total_experiment_seconds()
+                )
+            )
+            > 0.0
         )
         min_eval = min(eval_durations)
         q1_explore = explore_durations[len(explore_durations) // 4] if explore_durations else 0.0
@@ -2742,7 +2750,7 @@ class ExperimentSubflow:
                         created_group.workgroup_name, None
                     )
                 live_names = (
-                    {agent.agent_name for agent in created_group.agents}
+                    set(created_group.agents)
                     if created_group is not None
                     else set()
                 )

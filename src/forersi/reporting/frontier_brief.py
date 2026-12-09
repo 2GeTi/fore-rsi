@@ -166,8 +166,6 @@ def write_frontier_brief(
             ref_val = entry.get("best_reference_value")
             ref_src = entry.get("best_reference_source")
             ref_vs_base = entry.get("best_reference_vs_baseline")
-            exp_val = entry.get("expected_value")
-            best_vs_exp = entry.get("best_vs_expected")
             if is_zh:
                 dir_note = "越高越好" if entry["direction"] == "higher" else "越低越好"
                 base_note = (
@@ -192,14 +190,9 @@ def write_frontier_brief(
                     )
                 else:
                     best_note = "暂无有效实测" + ref_clause
-                if exp_val is not None:
-                    gap_clause = f"（当前最强较预期 {best_vs_exp}）" if best_vs_exp else ""
-                    exp_note = f"{exp_val} {unit}{gap_clause}".strip()
-                else:
-                    exp_note = "见 shared/target_profile.md 理论上限"
                 lines.append(
                     f"- `{entry['condition']} / {entry['metric']}`（{unit}，{dir_note}）："
-                    f"初始基线 {base_note} | 当前最强 {best_note} | 预期目标 {exp_note}"
+                    f"初始基线 {base_note} | 当前最强 {best_note}"
                 )
             else:
                 base_note = (
@@ -227,14 +220,9 @@ def write_frontier_brief(
                     )
                 else:
                     best_note = "no valid run yet" + ref_clause
-                if exp_val is not None:
-                    gap_clause = f" ({best_vs_exp} vs target)" if best_vs_exp else ""
-                    exp_note = f"{exp_val} {unit}{gap_clause}".strip()
-                else:
-                    exp_note = "see shared/target_profile.md ceiling"
                 lines.append(
                     f"- `{entry['condition']} / {entry['metric']}` ({unit}, {entry['direction']} is better): "
-                    f"Baseline {base_note} | Strongest {best_note} | Expected target {exp_note}"
+                    f"Baseline {base_note} | Strongest {best_note}"
                 )
         lines.append("")
 

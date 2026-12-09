@@ -93,6 +93,8 @@ from .i18n import (
     COLOR_SKY,
     STATUS_STYLES,
     DisplayStatus,
+    NodeInnerSession,
+    resolve_node_inner_sessions,
     translate,
 )
 
@@ -220,6 +222,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         )
         self.team_state_sig: object = None
         self.team_snapshot = AgentTeamSnapshot()
+        self.node_inner_sessions: dict[str, tuple[NodeInnerSession, ...]] = {}
         self.reference_model_cache: dict[str, str] = {}
         self.usage_poll_tick = 0
         self.active_graph_mode: Literal["exploration", "team"] = "exploration"
@@ -403,6 +406,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             meta_knowledge_entries,
             shared_entries,
             team_snapshot,
+            node_inner_sessions,
         ) = await asyncio.to_thread(self.poll_disk_snapshot)
         workflow_name = (
             str(workflow.get("workflow_name") or "") if workflow is not None else ""
@@ -438,6 +442,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             meta_knowledge_entries,
             shared_entries,
             team_snapshot,
+            node_inner_sessions,
         ) != (
             self.task_goal,
             self.task_budgets,
@@ -455,6 +460,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             self.meta_knowledge_entries,
             self.shared_entries,
             self.team_snapshot,
+            self.node_inner_sessions,
         ):
             (
                 self.task_goal,
@@ -471,6 +477,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 self.meta_knowledge_entries,
                 self.shared_entries,
                 self.team_snapshot,
+                self.node_inner_sessions,
             ) = (
                 task_goal,
                 task_budgets,
@@ -486,6 +493,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 meta_knowledge_entries,
                 shared_entries,
                 team_snapshot,
+                node_inner_sessions,
             )
             changed = True
         else:
@@ -532,6 +540,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         list[KnowledgeEntry],
         list[SharedDocEntry],
         AgentTeamSnapshot,
+        dict[str, tuple[NodeInnerSession, ...]],
     ]:
         """Execute all synchronous session disk reads inside a single background thread."""
         changed = bool(next(self.pool_changes, False))
@@ -553,7 +562,13 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         knowledge_entries = self.knowledge_base.list_session(KNOWLEDGE_KIND)
         meta_knowledge_entries = self.knowledge_base.list_session(META_KNOWLEDGE_KIND)
         shared_entries = self.shared_docs.list_entries()
-        team_snapshot = self.read_team_snapshot(paths)
+        raw_ckpt = self.read_raw_checkpoint()
+        team_snapshot = self.read_team_snapshot(paths, raw_ckpt=raw_ckpt)
+        node_inner_sessions = resolve_node_inner_sessions(
+            self.session_directory,
+            self.items,
+            raw_ckpt,
+        )
 
         raw_state = None if workflow is None else str(workflow.get("state", WorkflowState.UNKNOWN))
         state_changed = raw_state != (
@@ -579,9 +594,25 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             meta_knowledge_entries,
             shared_entries,
             team_snapshot,
+            node_inner_sessions,
         )
 
-    def read_team_snapshot(self, report_paths: list[Path]) -> AgentTeamSnapshot:
+    def read_raw_checkpoint(self) -> dict[str, object] | None:
+        """Read `runtime/workflow/checkpoint.json` when present and valid JSON."""
+        if not self.checkpoint_path.is_file():
+            return None
+        try:
+            parsed = json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def read_team_snapshot(
+        self,
+        report_paths: list[Path],
+        *,
+        raw_ckpt: Mapping[str, object] | None = None,
+    ) -> AgentTeamSnapshot:
         """Read `runtime/agent_states.json` + `checkpoint.json` + pool into `AgentTeamSnapshot`."""
         states_sig = file_stat_signature(self.agent_states_path)
         ckpt_sig = file_stat_signature(self.checkpoint_path)
@@ -610,12 +641,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 raw_states = json.loads(self.agent_states_path.read_text(encoding="utf-8"))
             except (OSError, UnicodeError, json.JSONDecodeError):
                 raw_states = None
-        raw_ckpt = None
-        if ckpt_sig is not None:
-            try:
-                raw_ckpt = json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, json.JSONDecodeError):
-                raw_ckpt = None
+        if raw_ckpt is None and ckpt_sig is not None:
+            raw_ckpt = self.read_raw_checkpoint()
         self.team_state_sig = combined_sig
         return build_agent_team_snapshot(
             raw_states,

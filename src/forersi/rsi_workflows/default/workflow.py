@@ -12,9 +12,10 @@ RSI workflow team (`Coordinator`, `Designer`, `Supervisor`)—eliminating Task-L
   workflow exists and iterative upstream revisions (`#1..#N`), with automatic prior-code archival
   (`explorations/<id>-<name>/archive/rev-<k>/` + unified `workspace.patch`) on every submission.
 - `Supervisor` (preferentially a distinct flagship model family, never directly editing candidate
-  workflow code) owns continuous Wave-1 inner-session supervision, direct shell inner-session
-  operations (`forersi` CLI, `runtime/.workflow-switch`, `runtime/.supervisor-steer`), pre-cut-in
-  architectural review (`review_workflow_candidate`), and post-run empirical `mature` settlement.
+  workflow code) owns continuous Wave-1 inner-session supervision from primary `transcript.jsonl`
+  trajectories, direct shell inner-session lifecycle operations (`forersi` CLI and
+  `runtime/.workflow-switch`), pre-cut-in architectural review (`review_workflow_candidate`), and
+  post-run empirical `mature` settlement.
 """
 
 from __future__ import annotations
@@ -119,12 +120,12 @@ class DefaultRsiWorkflow(BaseWorkflow):
             |     reactive loop (never blocked by `Designer` coding turns):
             |       - inspect Wave-1 transcripts, complete modules/callers, & hardware telemetry
             |       - pre-cut-in review (`review_workflow_candidate`: approve or request rework) <--+
-            |       - operate inner session via Bash (`forersi`, `.workflow-switch`, `.supervisor-steer`)
+            |       - operate inner session lifecycle via Bash (`forersi`, `.workflow-switch`)      |
             |       - `dispatch_design_order` (`D1..Dn`) ----------------------------------------+  |
             |       - `settle_candidate` (`mature` / `retired`) & `finish` -> COMPLETED          |  |
             +-- [Subflow B: Workflow Design & Prior-Code Archival (`Designer`)] <----------------+--+
-                  clean per-order conversation (retained warm across `rework_requested`)
-                  --> inspect cited primary inner evidence / research domain & existing ForeRSI hooks
+                  persistent warm architect conversation across `D1..Dn` & rework rounds
+                  --> inspect primary inner `transcript.jsonl`s, code/callers, & existing ForeRSI hooks
                   --> caller/consumer Impact analysis & symmetric-path sweep
                   --> author/refactor `workspaces/<id>-<name>/` + `<5s` preflight & historical replay
                   --> `submit_workflow_candidate` (archives `archive/rev-<k>/` + `workspace.patch`)
@@ -251,7 +252,6 @@ class DefaultRsiWorkflow(BaseWorkflow):
             ckpt.model_copy(
                 update={
                     "observing_candidate_id": None,
-                    "designer_conversation_order_id": None,
                     "design_orders": cancelled_orders,
                     "pending_feedback": None,
                     "pending_wake_reasons": [],
@@ -337,6 +337,25 @@ class DefaultRsiWorkflow(BaseWorkflow):
         """Return extra template variables exposed to every rendered `rsi-default` prompt."""
         return {"profile_path": self.profile_path}
 
+    def role_conversation_reset_tokens(
+        self,
+        role_name: str,
+        *,
+        continuous: bool = False,
+    ) -> int | None:
+        """Scale continuous `Supervisor` and `Designer` rotation thresholds to `context_window_tokens`."""
+        base = super().role_conversation_reset_tokens(role_name, continuous=continuous)
+        if base is not None or not continuous:
+            return base
+        revision = self.task.current_task
+        if revision is None:
+            return None
+        team = revision.task_submission.agent_team
+        return max(
+            64_000,
+            team.effective_context_window_tokens * team.effective_auto_compact_percent // 100,
+        )
+
     def team_graph_metadata(self) -> dict[str, object]:
         """Expose generic `pool_queues` and `active_links` for `Work progress -> Agent team`."""
         queued = [
@@ -421,6 +440,71 @@ class DefaultRsiWorkflow(BaseWorkflow):
             self.checkpoint.managed_inner_sessions.append(cleaned)
         if make_active:
             self.checkpoint.active_inner_session = cleaned
+
+    def record_candidate_inner_session(
+        self,
+        candidate_id: str | None,
+        session_ref: str | None,
+        *,
+        register_managed: bool = False,
+    ) -> None:
+        """Associate `session_ref` with workflow node `candidate_id` in `checkpoint.candidate_inner_sessions`."""
+        cid = (candidate_id or "").strip()
+        cleaned = (session_ref or "").strip()
+        if not cid or not cleaned:
+            return
+        session_name = cleaned
+        with suppress(ValueError):
+            resolved_name, _, target_dir = resolve_inner_session_target(
+                self.session_directory.parent.resolve(), cleaned
+            )
+            if target_dir == self.session_directory.resolve():
+                return
+            session_name = resolved_name
+        if register_managed:
+            self.register_managed_inner_session(cleaned, make_active=False)
+        existing = self.checkpoint.candidate_inner_sessions.setdefault(cid, [])
+        if session_name not in existing:
+            existing.append(session_name)
+
+    def match_candidate_id_for_workflow_path(self, raw_path: str | None) -> str | None:
+        """Return the exploration `#ID` whose `workspaces/<id>-<name>` contains `raw_path`, or `None`."""
+        if not raw_path or not raw_path.strip():
+            return None
+        candidate_path = Path(raw_path.strip()).expanduser()
+        if candidate_path.name == "workflow.py":
+            candidate_path = candidate_path.parent
+        with suppress(OSError):
+            resolved = candidate_path.resolve()
+            ws_root = self.workspaces_directory
+            if resolved.parent == ws_root:
+                prefix, sep, _ = resolved.name.partition("-")
+                if sep and prefix.isdigit():
+                    return prefix
+            for item in self.exploration_pool.list():
+                if (
+                    item.exploration_id
+                    and item.code_workspace_path
+                    and Path(item.code_workspace_path).resolve() == resolved
+                ):
+                    return item.exploration_id
+        return None
+
+    def sync_inner_session_candidate_bindings(self) -> None:
+        """Bind any active or managed inner sessions running `<session>/workspaces/<id>-*` to `#ID`."""
+        refs: list[str] = []
+        if self.checkpoint.active_inner_session:
+            refs.append(self.checkpoint.active_inner_session)
+        for item in self.checkpoint.managed_inner_sessions:
+            if item not in refs:
+                refs.append(item)
+        for ref in refs:
+            snap = self.inner_monitor.snapshot(ref)
+            if snap is None or not snap.exists:
+                continue
+            for wf_path in (snap.active_workflow_dir, snap.workflow_spec):
+                if (cid := self.match_candidate_id_for_workflow_path(wf_path)) is not None:
+                    self.record_candidate_inner_session(cid, snap.session_name)
 
     def bind_order_candidate(self, order_id: str, candidate_id: str) -> None:
         """Record `candidate_id` on `order_id` inside `checkpoint.design_orders`."""
@@ -736,11 +820,6 @@ class DefaultRsiWorkflow(BaseWorkflow):
             preferred_exclude_family=supervisor_family,
         )
         self.checkpoint.designer_name = designer.agent_name
-        if (
-            designer.conversation_order_id is None
-            and self.checkpoint.designer_conversation_order_id is not None
-        ):
-            designer.conversation_order_id = self.checkpoint.designer_conversation_order_id
         return designer
 
     async def failover_exhausted_agent(

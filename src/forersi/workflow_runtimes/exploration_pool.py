@@ -46,7 +46,6 @@ from forersi.reporting import (
     format_improvement_percent,
     group_measurements,
     improvement_percent,
-    relative_improvement_percent,
 )
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.experiment_report import (
@@ -1000,11 +999,11 @@ class ExplorationPool:
         return summary
 
     def comparison_catalog(self) -> builtins.list[dict[str, object]]:
-        """Return canonical comparison keys with `#0` baseline, strongest node, and expected target.
+        """Return canonical comparison keys with `#0` baseline and strongest node.
 
         Consumed by reports and role prompt templates so parallel branches reuse identical
-        `(condition, metric, unit, direction)` tuples and compare progress against `#0`, the
-        strongest valid node so far, and any expected target declared on `#0`.
+        `(condition, metric, unit, direction)` tuples and compare progress directly against `#0`
+        and the strongest valid node so far without artificial numeric target caps.
         """
         with self.cache_lock:
             try:
@@ -1019,18 +1018,14 @@ class ExplorationPool:
             comparable = comparable_groups(items, grouped)
             ordered_keys: list[ComparisonKey] = []
             seen: set[ComparisonKey] = set()
-            expected_by_key: dict[ComparisonKey, float] = {}
             for item in items:
                 if item.status == "rejected":
                     continue
-                is_base = item.exploration_id == BASELINE_ID
                 for target in item.target_metrics:
                     key = target.comparison_key()
                     if key not in seen:
                         seen.add(key)
                         ordered_keys.append(key)
-                    if is_base and target.expected_value is not None:
-                        expected_by_key[key] = target.expected_value
             for key in comparable:
                 if key not in seen:
                     seen.add(key)
@@ -1145,15 +1140,6 @@ class ExplorationPool:
                     if best_obs is not None
                     else 0
                 )
-                expected_value = expected_by_key.get(key)
-                exp_rel = (
-                    relative_improvement_percent(best_obs.measurement, expected_value)
-                    if best_obs is not None and expected_value is not None
-                    else None
-                )
-                best_vs_expected = (
-                    format_improvement_percent(exp_rel) if exp_rel is not None else None
-                )
                 row: dict[str, object] = {
                     "condition": condition,
                     "metric": metric,
@@ -1174,8 +1160,6 @@ class ExplorationPool:
                     "best_source": best_source,
                     "best_vs_baseline": best_vs_baseline,
                     "settled_since_best": settled_since_best,
-                    "expected_value": expected_value,
-                    "best_vs_expected": best_vs_expected,
                     "best_reference_value": best_ref_value,
                     "best_reference_source": best_ref_source,
                     "best_reference_vs_baseline": best_ref_vs_baseline,

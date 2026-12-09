@@ -80,14 +80,14 @@ class RsiCheckpoint(BaseModel):
     coordinator_name: str | None = None
     supervisor_name: str | None = None
     designer_name: str | None = None
-    designer_conversation_order_id: str | None = None
     supervisor_review_number: int = 0
     order_sequence: int = 0
     design_orders: list[DesignOrder] = Field(default_factory=list)
     active_inner_session: str | None = None
     managed_inner_sessions: list[str] = Field(default_factory=list)
+    candidate_inner_sessions: dict[str, list[str]] = Field(default_factory=dict)
     observing_candidate_id: str | None = None
-    next_check_after_seconds: int = 300
+    next_check_after_seconds: int = 600
     wake_after_inner_events: int = 1
     pending_feedback: str | None = None
     pending_wake_reasons: list[str] = Field(default_factory=list)

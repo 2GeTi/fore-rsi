@@ -5,21 +5,21 @@
   </picture>
 </h1>
 
-<p align="center">面向 Agent Team 的递归自我改进（RSI）框架</p>
+<p align="center">面向多 Agent 团队的递归自我改进（RSI）框架</p>
 
 <p align="center"><a href="README.md">English</a> | 简体中文</p>
 
-ForeRSI 将多个 Agent 组织为分工协作的 Agent Team，面向需要多轮探索与实验验证的复杂任务，在三个层次上持续推进改进：
+ForeRSI 将多个 Agent 组织成分工明确的协作团队，针对需要多轮探索和实验验证的复杂任务，在三个层次上持续改进：
 
-- 任务层：团队按照 Workflow（工作流）协同解决具体问题——并行尝试不同思路、动手实现并运行真实实验，用实测结果决定取舍并推进下一轮迭代；过程中由独立审查角色与 Watchdog 持续把关提醒，人类也可随时介入沟通，逐步积累行之有效的方案与领域经验。
-- 工作流层：团队遵循的 Workflow 本身也是可演进的代码与知识。针对多次任务运行中反复出现的共性短板，在工作流层编写候选 Workflow 并在同一任务上实测验证，确认带来更好的效果、更高的效率或更低的成本后沉淀至仓库复用。
-- 基础设施层：当工作流中验证有效的通用能力需要下沉，或上层演进对底层提出新要求时，人类与 Agent 在基础设施层扩展底层模块、完成再工程化与人类确认，持续夯实 ForeRSI 底座并支撑更丰富的协作方式。
+- 任务层：团队按工作流分工协作，并行尝试不同方案、修改代码并运行真实实验，凭实测数据决定取舍。独立审查角色与 Watchdog 全程把关纠偏，用户也可随时介入沟通，逐步积累行之有效的方案与领域经验。
+- 工作流层：团队遵循的工作流本身也是代码与经验。针对任务运行中暴露的共性短板，可在工作流层设计候选工作流并放到真实任务上实测；确认效果更好、推进更快或成本更低后，保存为可直接复用的工作流目录。
+- 基础设施层：当工作流中验证有效的机制具备通用价值，或上层迭代需要底层提供新能力时，开发者与 Agent 共同扩展核心模块、整理实验逻辑，经人工确认后合入主干。
 
 ## 快速开始
 
 ### 安装
 
-推荐使用 [uv](https://docs.astral.sh/uv/) 安装，它会自动准备独立的 Python 3.13 环境并将 `forersi`（以及命令别名 `fore-rsi` 与 `frsi`）加入 `PATH`：
+推荐使用 [uv](https://docs.astral.sh/uv/) 安装。它会自动配置独立的 Python 3.13 环境，并将 `forersi`（以及别名 `fore-rsi`、`frsi`）加入 `PATH`：
 
 ```bash
 uv tool install --python 3.13 forersi
@@ -39,9 +39,9 @@ pip install forersi
 <details>
 <summary>从源码可编辑安装</summary>
 
-从源码构建会编译内置的 ForeRSI 终端，需要预先安装 [Rustup](https://rustup.rs/) 以及系统 C/C++ 构建工具。
+源码构建会一并编译内置终端，需预先安装 [Rustup](https://rustup.rs/) 与系统 C/C++ 编译工具。
 
-在 ForeRSI 目录执行以下命令完成可编辑安装：
+进入 ForeRSI 仓库目录执行：
 
 ```bash
 uv tool install --python 3.13 -e .
@@ -49,7 +49,7 @@ uv tool install --python 3.13 -e .
 
 安装后修改 `src/` 下的 Python 代码会直接生效，无需手动激活虚拟环境。
 
-若使用 `pip`，请先创建虚拟环境。在 macOS 上，请将虚拟环境建在 `Desktop` 等系统受保护目录之外，以确保后台终端服务正常启动：
+如果使用 `pip`，请先创建虚拟环境。在 macOS 上，请将虚拟环境放在 `Desktop` 等受系统保护的目录之外，以免后台终端服务无法启动：
 
 ```bash
 python3.13 -m venv "$HOME/.venvs/forersi"
@@ -57,7 +57,7 @@ source "$HOME/.venvs/forersi/bin/activate"
 pip install -e .
 ```
 
-运行 `forersi` 前需先激活该虚拟环境。
+运行 `forersi` 时保持该虚拟环境处于激活状态。
 
 </details>
 
@@ -66,7 +66,7 @@ pip install -e .
 
 更新或卸载前请先[停止正在运行的会话](#停止恢复或删除会话)。卸载程序不会删除已保存的会话数据。
 
-通过 uv 安装发布版时：
+使用 uv 安装发布版时：
 
 ```bash
 # 更新
@@ -76,7 +76,7 @@ uv tool upgrade forersi
 uv tool uninstall forersi
 ```
 
-通过 pip 安装发布版时：
+使用 pip 安装发布版时：
 
 ```bash
 # 更新
@@ -86,7 +86,7 @@ pip install --upgrade forersi
 pip uninstall forersi
 ```
 
-源码可编辑安装如果调整了依赖、终端 Rust 代码或构建配置，请在 ForeRSI 根目录重新安装：
+源码可编辑安装如果修改了依赖、Rust 终端源码或构建配置，请在仓库根目录重新安装：
 
 ```bash
 uv tool install --python 3.13 --reinstall -e .
@@ -99,7 +99,7 @@ uv tool install --python 3.13 --reinstall -e .
 <details>
 <summary>配置 HTTP 代理</summary>
 
-若网络环境需要通过代理下载各 harness CLI 或访问模型服务，请在安装或启动会话前配置环境变量（将 `http://127.0.0.1:7890` 替换为实际代理地址）：
+如果网络环境需要通过代理下载 Agent CLI 或访问模型接口，请在安装或启动会话前设置环境变量（将 `http://127.0.0.1:7890` 换成实际代理地址）：
 
 ```bash
 export HTTP_PROXY=http://127.0.0.1:7890
@@ -111,7 +111,7 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### 启动任务
 
-在交互式终端中进入目标项目目录，指定会话名称并传入工作流、后端、模型与 Markdown 任务文件即可启动。例如在 ForeRSI 根目录使用内置 `inference` 推理工作流运行 [SGLang 吞吐优化任务](tasks/task-workflows/inference-optimization/sglang-throughput_zh.md)：
+在终端进入目标项目目录，指定会话名、工作流、后端、模型和 Markdown 任务文件即可启动。例如在 ForeRSI 根目录使用内置 `inference` 工作流运行 [SGLang 吞吐优化任务](tasks/task-workflows/inference-optimization/sglang-throughput_zh.md)：
 
 ```bash
 forersi --session sglang-throughput \
@@ -121,116 +121,123 @@ forersi --session sglang-throughput \
   --task tasks/task-workflows/inference-optimization/sglang-throughput_zh.md
 ```
 
-常用启动参数均可按需调整或省略以使用默认值：
+以上参数均可按需调整，省略时使用默认值：
 
-- `--workflow`：工作流标识，推理优化使用 `inference`，第二层工作流构建、监督与改进使用 `rsi-default`，传入含 `workflow.py` 的工作流目录或 `.py` 文件可运行自定义或迭代产出的工作流，通用研发与探索任务省略即使用默认的 `default`。
-- `--harness`：原生 Agent CLI 后端，默认为 `pi`，也可选择 `codex`、`claude` 或 `agy`。
-- `--model`（及可选 `--effort`）：入口 Coordinator 使用的模型（如 `gpt-5.4`、`claude-opus-4-6`、`gemini-4-neon`；省略时使用所选后端的默认模型）与推理强度（如 `high`）。
+- `--workflow`：要运行的工作流，可选 `default`、`inference`、`rsi-default` 或自定义工作流路径，默认为 `default`。
+- `--harness`：Agent CLI 后端，默认为 `pi`，可选 `codex`、`claude` 或 `agy`。
+- `--model`（及可选 `--effort`）：入口 Coordinator 使用的模型与推理强度，默认沿用所选后端的配置。
 
-创建新会话前，若所选后端尚未安装，ForeRSI 会自动调用官方安装器，检查登录与 API 凭据状态，并在终端内引导完成原生登录，随后自动启动 Agent Team。
+启动新会话前，如果本机尚未安装所选后端 CLI，ForeRSI 会自动完成安装、检查凭据并在终端内引导登录，随后启动团队。
 
-如果不传 `--task`，可以直接在对话中描述任务：
+如果不传 `--task`，也可以直接在对话中交代任务：
 
 ```bash
 forersi --session my-task
 ```
 
-该命令会新建会话并打开入口对话窗格，你可以在聊天中直接说明目标、约束条件与评测命令。任务模板、多 harness 与模型混搭以及运行期调整方法见[用户指南](docs/guide_zh.md)。
+这会打开入口对话窗格，你可以直接输入优化目标、约束条件与评测命令。任务模板、多后端混搭以及运行中调整团队的方法见[用户指南](docs/guide_zh.md)。
 
 ### 后台运行与查看进展
 
-希望让任务留在后台继续运行并返回当前 Shell 时，可点击侧边栏左下角的 `后台运行`，或先按 `Ctrl+B` 松开后再按 `q`。在运行中的会话内连按两次 `Ctrl+C`（已结束的会话按一次 `Ctrl+C`）会停止整个会话，并保留已记录的数据。
+想让任务留在后台继续运行并退回当前 Shell 时，点击侧边栏左下角的 `后台运行`，或先按 `Ctrl+B` 松开再按 `q`。在运行中的会话里连按两次 `Ctrl+C`（已结束的会话按一次 `Ctrl+C`）会停止整个会话，已记录的数据会完整保留。
 
-在 Shell 中查看会话状态或重新打开工作区：
+在 Shell 中查看会话列表或重新打开界面：
 
 ```bash
 forersi list
 forersi --session sglang-throughput
 ```
 
-当 `sglang-throughput` 已有记录时，`forersi --session sglang-throughput` 会打开终端内的 `Work progress` 页面，同时在 `outputs/sglang-throughput/report.md` 持续更新汇总报告。
+当会话已存在时，`forersi --session sglang-throughput` 会打开终端内的工作进展页，同时在 `outputs/sglang-throughput/report.md` 持续更新汇总报告。
 
 ### 停止、恢复或删除会话
 
-可以在保留检查点、报告与记录的前提下暂停会话，稍后按检查点恢复继续运行，或在不再需要时彻底清理会话：
+你可以随时暂停会话并保留断点、报告和日志，稍后继续运行，或在不再需要时彻底清理：
 
 ```bash
-# 停止工作流与终端服务，保留检查点与会话数据
+# 停止工作流与终端服务，保留断点与会话数据
 forersi stop --session sglang-throughput
 
-# 恢复已停止、异常中断或已结束的会话继续运行
+# 从保存的断点恢复会话继续运行
 forersi resume --session sglang-throughput
 
-# 停止会话并删除该会话的产物目录与关联的原生 Agent 对话记录（保留共享复用缓存）
+# 停止会话并删除产物目录与关联的 Agent 对话记录（保留跨会话共享缓存）
 forersi delete --session sglang-throughput
 ```
 
-## 工作机制
+## 工作原理
 
 <p align="center">
-  <img src="docs/assets/improvement-loop_zh.png" alt="任务层中 Agent Team 按 Workflow 并行探索方案、执行工作并运行实验，由 Watchdog 持续监督提醒；工作流层编写候选 Workflow 并同任务实测验证后沉淀入库；基础设施层由人类与 Agent 扩展底层模块并完成再工程化与人类确认。" width="720">
+  <img src="docs/assets/improvement-loop_zh.png" alt="任务层中团队按工作流并行探索、实现改动并运行实验，由 Watchdog 持续巡检纠偏；工作流层设计候选工作流并在真实任务上验证后沉淀复用；基础设施层由开发者与 Agent 扩展核心模块并经人工确认合入。" width="720">
 </p>
 
-无论在任务执行还是工作流迭代中，ForeRSI 都围绕三个实际标准来衡量好坏：
+无论执行具体任务还是改进工作流，ForeRSI 都用三个标准衡量进展：
 
-- 效果：切实提升任务精度与目标指标。
-- 效率：缩短整体的工作时间，包括探索、验证与合版。
-- 成本：控制取得有效进展所花费的模型调用与实验算力。
+- 效果：实测精度和目标指标取得真实提升。
+- 效率：更快走完从提出想法、实验验证到合并方案的全过程。
+- 成本：用合理的模型调用与实验算力换取有效突破。
 
-### 任务层：执行具体任务
+### 任务层：解决具体问题
 
-围绕给定的任务目标，团队按三步循环推进：
+围绕给定目标，团队按三步循环推进：
 
-1. 探索方案：结合问题背景、初始基线与已有经验，在任务约束内提出具体可检验的改进思路。
-2. 执行工作：在独立工作区中完成方案实现，明确需要验证的指标与条件。
-3. 运行实验：执行测试并确认环境恢复干净，将实测数据与基线对比，沉淀有效结论并决定下一轮方向。
+1. 探索方案：结合问题背景、初始基线与已有经验，在约束范围内提出可检验的改进思路。
+2. 实现改动：在独立工作区完成代码修改，明确需要测试的指标与工况。
+3. 实验验证：运行评测并确认环境清理干净，对比基线记录有效结论，决定下一步方向。
 
-内置的通用工作流由五类角色分工配合：
+内置通用工作流由五类角色协同完成：
 
 | 角色 | 职责 |
 | --- | --- |
-| Coordinator | 理解任务目标与约束，在运行中协调资源预算、团队规模并响应用户指令 |
-| Explorer | 分析问题与已有证据，提出并实现候选方案，依据实测结果总结分支结论 |
-| Checker | 对照任务约束与实测证据，独立审查候选思路、实现改动、测试方案与结束条件 |
-| Experimenter | 管理测试资源，运行实验并确认环境清理，提交结构化的实测数据 |
-| Watchdog | 以独立旁观者视角审视跨分支隐性回退、探索盲区与流程损耗，按需推送纠偏提醒，并主导整编会话知识库 |
+| Coordinator | 解析任务目标与约束，统筹资源预算与团队规模，响应用户指令 |
+| Explorer | 分析问题与已有证据，提出并实现候选方案，根据实测数据总结结论 |
+| Checker | 对照任务约束与实测证据，独立审查候选方案、代码改动、测试口径与结束条件 |
+| Experimenter | 管理实验资源，执行评测并确认清理干净，提交结构化的实测结果 |
+| Watchdog | 独立排查跨分支性能回退、探索盲区与流程浪费，按需发出纠偏提醒，并整理会话知识库 |
 
-### RSI 工作流层：监督与改进 Workflow
+### 工作流层：监督与改进工作流
 
-RSI 工作流层（`--workflow rsi-default`）运行在与第一层任务执行相同的运行时底座之上，采用精简的三角色分工（`Coordinator`、`Designer`、`Supervisor`），既支持从零新建首版工作流，也支持对已有 `#0` 工作流目录（`workflow.py`、`agents/`、`subflows/`、`prompts/` 及 `knowledge_base/`）持续改进：
+工作流层（`--workflow rsi-default`）与任务层共用同一套运行时，由三类角色配合从零构建新工作流，或在真实任务中持续改进现有工作流：
 
-1. 编写与监督审查分开并行：`Designer` 先设计角色协作流程与模块边界，在独立候选目录（`workspaces/<id>-<name>/`）中编写或重构工作流，通过 `<5s` 上线前检查与历史节点回放验证（`forersi.preflight_workflow_directory`），并在每次提交时自动备份旧版完整代码与补丁（`explorations/<id>-<name>/archive/rev-<k>/`）；尽量选用不同厂商模型且不直接改候选代码的 `Supervisor` 直接查阅内层原始对话与完整源码，通过原生 Bash 与控制文件直接操作内层会话（`forersi run --detach`、`runtime/.supervisor-steer`、`runtime/.workflow-switch`、`forersi resume`），向 `Designer` 异步派发 `DesignOrder`，并负责切入前代码与结构优雅度审查（`review_workflow_candidate`）及实跑后 `mature` 验收。
-2. 按改动范围安全切换并沉淀可直接复用的工作流目录：通过审查的候选工作流可按需写入 `runtime/.workflow-switch` 在线热切（自动把内层旧工作流备份至 `runtime/workflow_archive/`，在途分支按旧快照安稳收尾，报错 `<1ms` 自动回退）、等在跑实验结束后 `resume` 重载，或直接基于前序 `--reference` 最强节点重开干净会话，验证达标后产出可直接传给 `forersi --workflow <dir>` 独立运行的 `mature` 目录。
+| 角色 | 职责 |
+| --- | --- |
+| Coordinator | 明确工作流设计目标、验证任务与资源预算，响应用户指令 |
+| Designer | 设计角色分工与协作流程，在独立工作区编写和重构候选工作流 |
+| Supervisor | 结合任务运行记录独立审查候选工作流，并在真实任务会话中验证改进效果 |
 
-### 基础设施层：演进底层基础设施
+验证通过的工作流既可切换到运行中的任务会话，也可通过 `forersi --workflow <dir>` 直接独立运行。
 
-当工作流演进沉淀出跨工作流通用的机制，或需要底层提供新的能力支撑时，演进进入基础设施层，由人类与 Agent 共同改进 ForeRSI 自身：
+### 基础设施层：演进底层底座
 
-1. 扩展底层模块：围绕多 Agent 调度、跨工具协作、工作区管理与知识存储等底层职责补齐通用基础能力，避免在各个工作流里重复造轮子。
-2. 再工程化与人类确认：去掉探索试验阶段的临时拼凑代码，将验证有效的机制收敛为清晰好维护的工程实现，经人类确认后合入主干，向上扩展并简化工作流设计。
+当工作流迭代沉淀出跨领域通用的能力时，开发者与 Agent 会回到基础设施层演进 ForeRSI 本身：
+
+- 扩展核心模块：在多 Agent 调度、后端接入、工作区隔离和知识存储中补齐公共能力，避免各工作流重复造轮子。
+- 收敛实现并人工确认：清理试验性临时代码，整理为简洁易维护的核心实现，经人工确认后合入主干。
 
 ## 内置与自定义工作流
 
-- `default`（默认通用工作流）：面向通用软件工程、算法研发与科学探索任务的五角色闭环工作流。
-- `inference`（定制化推理工作流）：围绕“一个模型 × 一个芯片 × 一个特定集群负载状态，交付一套极致定制化推理代码”的理念构建。通用推理框架为兼容数百种模型、硬件与部署拓扑，在热路径上保留了大量动态分发、兼容分支与保守分块开销；`inference` 在启动阶段锁定目标模型的精确层结构、芯片微架构与实机互连拓扑以及目标并发与请求负载分布，深入算子融合、CUDA Graph、KV/循环状态池、调度与集合通信剥离冗余通用层，并将多路验证有效的分支持续合并收敛为一套完整可交付的定制推理代码与启动配置。
-- `rsi-default`（默认 RSI 工作流）：面向工作流新建、实时监督与持续改进的三角色工作流（`Coordinator`、`Designer`、`Supervisor`），也可按领域扩展为 `rsi-<domain>` 专用工作流。
-- 自定义与迭代产出的工作流目录：向 `--workflow` 直接传入任意包含 `workflow.py`（及可选 `agents/`、`subflows/`、同级 `.py` 模块、`prompts/`、`knowledge_base/`）的工作流目录、`<file.py>[:ClassName]` 或 `module:ClassName`——包括 `--workflow rsi-default` 产出的 `mature` 目录（`workspaces/<id>-<name>/`），架构设计与扩展方法见[自定义工作流](docs/workflows_zh.md)。
+| `--workflow` | 适用场景 |
+| --- | --- |
+| `default` | 通用五角色工作流，适用于软件工程、算法研发与开放式课题探索 |
+| `inference` | 推理优化工作流，围绕目标模型、芯片与真实并发负载协同优化算子、调度、显存管理与通信，交付定制推理代码 |
+| `rsi-default` | 三角色工作流构建与改进工作流，监督真实任务运行并迭代产出可复用的工作流目录 |
+| `<dir>` 或 `<file.py>` | 加载本地工作流目录、Python 文件或 `module:ClassName` 目标，编写方式见[工作流架构与自定义扩展](docs/workflows_zh.md) |
 
 ## 文档导航
 
-可浏览[文档索引](docs/README_zh.md)或直接查阅对应指南：
+可浏览[文档索引](docs/README_zh.md)或直接阅读对应指南：
 
 | 文档 | 内容说明 |
 | --- | --- |
-| [用户指南](docs/guide_zh.md) | 任务编写规范、可选 harness（`pi`、`codex`、`claude`、`agy`）、运行中调整团队、查看 `Work progress` 与 `report.md` |
-| [CLI 参考](docs/cli_zh.md) | 命令语法、`list` 状态说明、启动与日志选项、退出状态码及会话目录结构 |
-| [自定义工作流](docs/workflows_zh.md) | 编写与注册自定义 RSI 工作流、角色定义、调度子流程与 MCP 工具 |
-| [示例任务](tasks/README_zh.md) | 可直接通过 `--task` 启动的推理优化任务示例 |
-| [贡献指南](CONTRIBUTING_zh.md) | 本地源码开发、pre-commit 检查、发行包构建与 Pull Request 规范 |
+| [用户指南](docs/guide_zh.md) | 编写任务文件、配置 `pi` / `codex` / `claude` / `agy` 后端、运行中调控团队、查看工作进展与 `report.md` |
+| [CLI 参考](docs/cli_zh.md) | 命令语法、`list` 状态说明、启动与日志参数、退出码及目录结构 |
+| [工作流架构与自定义扩展](docs/workflows_zh.md) | 内置工作流机制、自定义工作流编写、角色与 MCP 工具接口 |
+| [示例任务](tasks/README_zh.md) | 可直接通过 `--task` 运行的推理优化与工作流改进任务示例 |
+| [贡献指南](CONTRIBUTING_zh.md) | 源码开发配置、代码检查、发行包构建与 Pull Request 规范 |
 
 ## 参与贡献
 
-欢迎提交代码、文档与问题反馈。本地构建前置条件、验证方式与提交规范见[贡献指南](CONTRIBUTING_zh.md)，感谢所有[贡献者](https://github.com/shiweijiezero/fore-rsi/graphs/contributors)。
+欢迎提交代码、工作流、文档和问题反馈。本地构建前置条件、验证步骤与提交规范见[贡献指南](CONTRIBUTING_zh.md)，感谢所有[贡献者](https://github.com/shiweijiezero/fore-rsi/graphs/contributors)。
 
 ## 许可证
 

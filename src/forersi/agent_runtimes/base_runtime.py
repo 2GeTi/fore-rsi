@@ -493,7 +493,10 @@ class AgentRuntime(ABC):
         must deliver `message` through a private control channel without clobbering any human draft
         in the interactive prompt editor.
         """
-        ...
+
+    def drain_unconsumed_steers(self) -> list[str]:
+        """Return and clear any mid-turn steers left over after the workflow step already settled."""
+        return []
 
     @abstractmethod
     async def wait_for_settle(self) -> None:
@@ -868,8 +871,8 @@ class AgentRuntime(ABC):
                 f"subagents or `delegate_subagent` (`max_subagents={limit}` concurrent; use "
                 f"`delegate_subagent` for cross-backend calls or when your CLI lacks a native "
                 f"subagent tool or exact model/effort selector) so only concise conclusions return "
-                f"to your main context. Match subagent model and effort to subtask complexity rather "
-                f"than defaulting to `inherit`."
+                f"to your main context. Keep native CLI subagents on your assigned role model "
+                f"(default/`inherit`) unless the task explicitly authorizes another subagent model."
             )
         return f"{base.rstrip()}\n\n{policy}" if base and base.strip() else policy
 

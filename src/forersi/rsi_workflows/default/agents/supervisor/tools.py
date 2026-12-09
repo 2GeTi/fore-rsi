@@ -3,9 +3,9 @@
 
 """Transactional MCP tools for `SupervisorAgent` (baseline registration, orders, review, settlement).
 
-Inner-session process operations (`forersi run --detach`, `forersi stop`,
-`forersi resume --detach --workflow <dir>`, `runtime/.workflow-switch`, `runtime/.supervisor-steer`)
-and file/transcript reads execute directly via native shell and file tools rather than MCP wrappers.
+Inner-session lifecycle operations (`forersi run --detach`, `forersi stop`,
+`forersi resume --detach --workflow <dir>`, and `runtime/.workflow-switch`) and primary
+file/transcript reads execute directly via native shell and file tools rather than MCP wrappers.
 """
 
 import inspect
@@ -72,7 +72,7 @@ class SupervisionTurnDecision:
 
     action: SupervisionAction
     report_path: Path
-    next_check_after_seconds: int = 300
+    next_check_after_seconds: int = 600
     wake_after_inner_events: int = 1
     active_inner_session: str | None = None
     observing_candidate_id: str | None = None
@@ -152,6 +152,13 @@ async def register_baseline_workflow(
 
     if target_inner_session and target_inner_session.strip():
         workflow.bind_active_inner_session(target_inner_session.strip())
+        workflow.record_candidate_inner_session(
+            BASELINE_ID,
+            target_inner_session.strip(),
+            register_managed=True,
+        )
+    for ref in workflow.reference_sessions:
+        workflow.record_candidate_inner_session(BASELINE_ID, ref.name)
 
     cfg = supervisor.agent_runtime.agent_config
     valid_conditions = list(
@@ -396,6 +403,7 @@ async def review_workflow_candidate(
                 status="approved",
                 review_summary=summary.strip(),
             )
+        clear_consumed_candidate_wake(workflow)
         workflow.save_checkpoint()
         return {
             "candidate_id": clean_cid,
@@ -439,6 +447,7 @@ async def review_workflow_candidate(
             review_summary=summary.strip(),
         )
         workflow.checkpoint.design_orders.append(rework_order)
+    clear_consumed_candidate_wake(workflow)
     workflow.save_checkpoint()
     workflow.notify_designer_wake()
     return {
@@ -453,7 +462,7 @@ async def review_workflow_candidate(
 async def submit_supervision_turn(
     report_path: RequiredText,
     action: SupervisionAction,
-    next_check_after_seconds: int = 300,
+    next_check_after_seconds: int = 600,
     wake_after_inner_events: int = 1,
     active_inner_session: str | None = None,
     observing_candidate_id: str | None = None,
@@ -468,11 +477,10 @@ async def submit_supervision_turn(
 ) -> dict[str, object]:
     """Publish this turn's Markdown supervision report and commit the next supervision decision.
 
-    First complete any candidate reviews (`review_workflow_candidate`) and inner shell operations
-    (`forersi` CLI / `runtime/.workflow-switch` / `runtime/.supervisor-steer`), write your
-    supervision report to `review_path` (`report_path`), pass `active_inner_session` (and
-    `observing_candidate_id` when a reviewed candidate has been deployed to that inner session),
-    and choose `action`:
+    First complete any candidate reviews (`review_workflow_candidate`) and inner lifecycle shell
+    operations (`forersi` CLI / `runtime/.workflow-switch`), write your supervision report to
+    `review_path` (`report_path`), pass `active_inner_session` (and `observing_candidate_id` when
+    a reviewed candidate has been deployed to that inner session), and choose `action`:
     - `'observe'`: continue zero-LLM reactive monitoring (`next_check_after_seconds >= 10`), waking
       immediately on inner-session transitions or `Designer` candidate submissions.
     - `'settle_candidate'`: settle `candidate_id` as `settlement='mature'` (after verifying
@@ -619,6 +627,12 @@ async def submit_supervision_turn(
     if clean_obs is not None:
         obs_item = require_candidate_item(workflow, clean_obs)
         sup_cfg = supervisor.agent_runtime.agent_config
+        if clean_inner:
+            workflow.record_candidate_inner_session(
+                clean_obs,
+                clean_inner,
+                register_managed=True,
+            )
         if obs_item.status != "mature":
             workflow.checkpoint.observing_candidate_id = clean_obs
         if obs_item.status == "approved":
@@ -633,6 +647,12 @@ async def submit_supervision_turn(
                     f"Activated on inner session `{clean_inner or 'inner'}`.\n"
                 ),
             )
+    if action == "settle_candidate" and clean_cid and clean_inner:
+        workflow.record_candidate_inner_session(
+            clean_cid,
+            clean_inner,
+            register_managed=True,
+        )
 
     supervisor.last_decision = SupervisionTurnDecision(
         action=action,
@@ -653,3 +673,18 @@ async def submit_supervision_turn(
         "action": action,
         "candidate_id": clean_cid,
     }
+
+
+def clear_consumed_candidate_wake(workflow: object) -> None:
+    """Clear any mid-turn `designer_candidate_submitted` wakeup once no pending reviews remain."""
+    from ...workflow import DefaultRsiWorkflow
+
+    if not isinstance(workflow, DefaultRsiWorkflow) or workflow.has_pending_candidate_reviews():
+        return
+    workflow.checkpoint.pending_wake_reasons = [
+        reason
+        for reason in workflow.checkpoint.pending_wake_reasons
+        if reason != "designer_candidate_submitted"
+    ]
+    if not workflow.checkpoint.pending_wake_reasons and not workflow.shutting_down:
+        workflow.operator_interrupt.clear()

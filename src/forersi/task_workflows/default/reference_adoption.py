@@ -497,6 +497,11 @@ def commit_reference_adoption(
                     dict.fromkeys(m.condition for m in remapped_measurements if m.status == "valid")
                 )
             )
+            adopted_targets = (
+                [t.model_copy(update={"expected_value": None}) for t in src_item.target_metrics]
+                if node.new_id == BASELINE_ID
+                else list(src_item.target_metrics)
+            )
             adopted_item = ExplorationItem(
                 exploration_id=node.new_id,
                 name=src_item.name,
@@ -511,7 +516,7 @@ def commit_reference_adoption(
                 prior_stage_durations=[],
                 experiment_duration_seconds=None,
                 required_units=src_item.required_units,
-                target_metrics=src_item.target_metrics,
+                target_metrics=adopted_targets,
                 experiment_result=src_item.experiment_result or "succeeded",
                 experiment_summary=src_item.experiment_summary,
                 measurements=remapped_measurements,
@@ -551,7 +556,12 @@ def commit_reference_adoption(
             created_ids.append(assigned_id)
         rollback.pop_all()
 
-    copy_reference_shared_docs(plan.nodes[0].reference.directory, workflow.shared_directory)
+    copy_reference_shared_docs(
+        plan.nodes[0].reference.directory,
+        workflow.shared_directory,
+        dest_session_dir=workflow.session_directory,
+        reference_name=plan.nodes[0].reference.name,
+    )
 
     logger.info(
         "Adopted {} mature node(s) ({}) from reference session '{}'.",
@@ -650,10 +660,28 @@ def remap_measurements(
     return remapped
 
 
-def copy_reference_shared_docs(reference_dir: Path, dest_shared_dir: Path) -> int:
-    """Copy reusable `<reference>/shared/` documents into `dest_shared_dir` without overwriting existing files."""
+REFERENCE_RUNBOOK_NOTE_RE = re.compile(
+    r"^> Inherited from reference session `[^`]+`:[^\n]*\n+",
+    flags=re.MULTILINE,
+)
+
+
+def copy_reference_shared_docs(
+    reference_dir: Path,
+    dest_shared_dir: Path,
+    *,
+    dest_session_dir: Path | None = None,
+    reference_name: str | None = None,
+) -> int:
+    """Copy reusable `<reference>/shared/` docs into `dest_shared_dir`, rewriting local session paths."""
     src_docs = SharedDocs(reference_dir)
     dest_root = dest_shared_dir.resolve()
+    ref_session_str = str(reference_dir.resolve())
+    dest_session_resolved = (
+        dest_session_dir.resolve() if dest_session_dir is not None else dest_root.parent.resolve()
+    )
+    dest_session_str = str(dest_session_resolved)
+    ref_label = (reference_name or reference_dir.resolve().name).strip()
     copied = 0
 
     if src_docs.directory.is_dir() and not src_docs.directory.is_symlink():
@@ -676,7 +704,27 @@ def copy_reference_shared_docs(reference_dir: Path, dest_shared_dir: Path) -> in
                 size = resolved.stat().st_size
                 if 0 < size <= MAX_SHARED_PREVIEW_BYTES:
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(resolved, target)
+                    raw_text = resolved.read_text(encoding="utf-8", errors="replace")
+                    updated_text = raw_text.replace(ref_session_str, dest_session_str)
+                    dest_name = dest_session_resolved.name
+                    if ref_label and dest_name and ref_label != dest_name:
+                        for mutable_sub in ("candidates/", "runs/", "locks/", "scripts/"):
+                            updated_text = updated_text.replace(
+                                f"/{ref_label}/{mutable_sub}",
+                                f"/{dest_name}/{mutable_sub}",
+                            )
+                    if rel == Path("experiment_runbook.md"):
+                        stripped = REFERENCE_RUNBOOK_NOTE_RE.sub("", updated_text).lstrip("\n")
+                        note = (
+                            f"> Inherited from reference session `{ref_label}`: before launching "
+                            f"Wave 1, isolate all remote run/lock paths and `#0` baseline mirror "
+                            f"references under session `{dest_session_resolved.name}` (never writing "
+                            f"into read-only `{ref_label}` directories).\n\n"
+                        )
+                        updated_text = note + stripped
+                    write_private_text(target, updated_text)
+                    with suppress(OSError):
+                        shutil.copymode(resolved, target)
                     copied += 1
     return copied
 

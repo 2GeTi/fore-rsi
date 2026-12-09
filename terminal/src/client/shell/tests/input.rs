@@ -1356,6 +1356,22 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             "ready",
             false,
         ));
+        snap.panes.push(make_member(
+            "pane_sup",
+            "supervisors",
+            "6",
+            "supervisor-1",
+            "running",
+            false,
+        ));
+        snap.panes.push(make_member(
+            "pane_des",
+            "designers",
+            "7",
+            "designer-1",
+            "sleeping",
+            false,
+        ));
 
         let mut state = ClientShellState::new(config);
         state.set_snapshot(Box::new(snap.clone()));
@@ -1503,13 +1519,17 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             assert_eq!(file_mode, 0o600);
         }
 
-        let zh_frame = state.compose(106, 24).expect("compose chinese menu").frame;
+        let zh_frame = state.compose(106, 30).expect("compose chinese menu").frame;
         let zh_text = rendered_lines(&zh_frame).join("\n");
         assert!(zh_text.contains("◈ 工作进展"), "{zh_text}");
         assert!(zh_text.contains("全局"), "{zh_text}");
         assert!(zh_text.contains("coordinator  运行中"), "{zh_text}");
         assert!(zh_text.contains("巡检池"), "{zh_text}");
         assert!(zh_text.contains("watchdog-1  休眠"), "{zh_text}");
+        assert!(zh_text.contains("监督池"), "{zh_text}");
+        assert!(zh_text.contains("supervisor-1  运行中"), "{zh_text}");
+        assert!(zh_text.contains("设计池"), "{zh_text}");
+        assert!(zh_text.contains("designer-1  休眠"), "{zh_text}");
         assert!(zh_text.contains("实验池"), "{zh_text}");
         let exp1_pos = zh_text
             .find("experimenter-1  休眠")

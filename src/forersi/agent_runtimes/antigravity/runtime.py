@@ -139,6 +139,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.changed = asyncio.Condition()
         self.queue: deque[str] = deque()
         self.steers: deque[str] = deque()
+        self.deferred_steers: list[str] = []
         self.dispatcher_task: asyncio.Task[None] | None = None
         self.status_ready = False
         self.mcp_ready = not bool(self.tools)
@@ -659,12 +660,14 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Enqueue `message` for `"queue"` (idle-only) or `"steer"` (mid-turn) native delivery."""
         if mode not in ("queue", "steer") or not message.strip():
             raise ValueError("Expected a nonempty queue or steer message.")
-        if self.dormant and mode == "steer":
-            raise RuntimeError("Antigravity member has no active workflow turn to steer.")
+        if mode == "steer" and (self.dormant or self.step_completed):
+            raise RuntimeError("Antigravity member has no active unfinished workflow turn to steer.")
         if mode == "queue":
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
         async with self.changed:
+            if mode == "steer" and self.step_completed:
+                raise RuntimeError("Antigravity member already completed its workflow step.")
             if self.headless_active:
                 if (
                     mode == "steer"
@@ -698,6 +701,14 @@ class AntigravityAgentRuntime(AgentRuntime):
                 self.failure = None
             (self.steers if mode == "steer" else self.queue).append(message)
             self.changed.notify_all()
+
+    def drain_unconsumed_steers(self) -> list[str]:
+        """Return and clear any steers deferred when a headless turn finished its step first."""
+        if not self.deferred_steers:
+            return []
+        drained = list(self.deferred_steers)
+        self.deferred_steers.clear()
+        return drained
 
     async def wait_for_settle(self) -> None:
         """Wait until all queued/steered workflow prompts have started and settled cleanly.

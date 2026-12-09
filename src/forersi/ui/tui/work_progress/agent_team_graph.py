@@ -889,7 +889,9 @@ class AgentTeamGraph(CanvasPanScrollView):
         builtin_zh = {
             "global": "全局",
             "watchdogs": "巡检池",
+            "supervisors": "监督池",
             "explorers": "探索池",
+            "designers": "设计池",
             "checkers": "审查池",
             "experimenters": "实验池",
         }

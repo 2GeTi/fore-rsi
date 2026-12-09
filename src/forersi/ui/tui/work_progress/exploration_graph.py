@@ -47,6 +47,7 @@ from .i18n import (
     COLOR_SKY,
     STATUS_STYLES,
     DisplayStatus,
+    NodeInnerSession,
     compact_metric_unit,
     compact_model_badge,
     resolve_node_role_model,
@@ -977,7 +978,8 @@ class ExplorationGraph(CanvasPanScrollView):
             if item is None:
                 return ()
             has_signal = bool(
-                item.measurements
+                (item.exploration_id and self.app.node_inner_sessions.get(item.exploration_id))
+                or item.measurements
                 or item.cleanup_pending
                 or item.branch_stop_reason
                 or (status == "experimenting" and item.estimated_seconds)
@@ -1062,10 +1064,48 @@ class ExplorationGraph(CanvasPanScrollView):
         item: ExplorationItem | None,
         status: DisplayStatus | None,
     ) -> tuple[tuple[str, str], ...]:
-        """Return up to three `(row_text, style)` lines for metrics or current activity."""
+        """Return node session binding (when present) plus up to three metric or activity lines."""
         if item is None:
             return (("", "dim"),)
+        language = self.app.language
+        inner_width = max(12, self.box_width - 4)
+        node_sessions = (
+            self.app.node_inner_sessions.get(item.exploration_id, ())
+            if item.exploration_id
+            else ()
+        )
+        prefix_rows: tuple[tuple[str, str], ...] = (
+            (
+                format_node_sessions_card_row(
+                    node_sessions,
+                    language=language,
+                    inner_width=inner_width,
+                ),
+            )
+            if node_sessions
+            else ()
+        )
+        detail_rows = self.card_metric_or_stage_rows(
+            item,
+            status,
+            language=language,
+            inner_width=inner_width,
+            has_session_row=bool(prefix_rows),
+        )
+        if prefix_rows and not detail_rows:
+            return prefix_rows
+        return (*prefix_rows, *detail_rows)
 
+    def card_metric_or_stage_rows(
+        self,
+        item: ExplorationItem,
+        status: DisplayStatus | None,
+        *,
+        language: UiLanguage,
+        inner_width: int,
+        has_session_row: bool = False,
+    ) -> tuple[tuple[str, str], ...]:
+        """Return up to three `(row_text, style)` lines for metrics or current activity."""
         valid_measured = [
             m for m in item.measurements if m.status == "valid" and m.value is not None
         ]
@@ -1074,9 +1114,7 @@ class ExplorationGraph(CanvasPanScrollView):
         ]
         failed_count = sum(1 for m in item.measurements if m.status == "failed")
         multi_condition = self.has_multiple_conditions(item)
-        language = self.app.language
         is_baseline = item.exploration_id == BASELINE_ID
-        inner_width = max(12, self.box_width - 4)
 
         if valid_measured:
             chosen = select_card_measurements(
@@ -1177,6 +1215,8 @@ class ExplorationGraph(CanvasPanScrollView):
                     COLOR_BLUE,
                 ),
             )
+        if has_session_row:
+            return ()
         if is_baseline and status == "mature":
             return ((self.app.tr("Verified & adopted"), "dim"),)
         stage_defaults: dict[DisplayStatus, str] = {
@@ -1826,6 +1866,37 @@ def format_unscored_card_footer(
             f"{full_tag} {val_compact}",
         ),
         inner_width=inner_width,
+    )
+
+
+def format_node_sessions_card_row(
+    sessions: Sequence[NodeInnerSession],
+    *,
+    language: UiLanguage,
+    inner_width: int = INNER_WIDTH,
+) -> tuple[str, str]:
+    """Format subordinate task sessions (`● 任务 sglang-a100-r9 +2`) within `inner_width`."""
+    any_live = any(sess.live for sess in sessions)
+    style = f"bold {COLOR_SKY}" if any_live else "dim"
+    if language == "zh":
+        prefix = "● 任务 " if any_live else "任务 "
+    else:
+        prefix = "● run " if any_live else "run "
+    names = [sess.name for sess in sessions]
+    if len(names) == 1:
+        return (fit_card_candidates((f"{prefix}{names[0]}",), inner_width=inner_width), style)
+    extra_one = f"+{len(names) - 1}"
+    candidates: list[str] = [f"{prefix}{', '.join(names)}"]
+    if len(names) >= 3:
+        candidates.append(f"{prefix}{names[0]}, {names[1]} +{len(names) - 2}")
+    candidates.append(f"{prefix}{names[0]} {extra_one}")
+    return (
+        fit_card_candidates(
+            candidates,
+            inner_width=inner_width,
+            preserve_suffix=extra_one,
+        ),
+        style,
     )
 
 

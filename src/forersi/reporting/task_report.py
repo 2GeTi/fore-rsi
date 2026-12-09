@@ -368,12 +368,12 @@ def build_metric_progress_rows(
     *,
     is_zh: bool,
 ) -> list[dict[str, str]]:
-    """Format compact baseline, strongest-node, and expected-target summary rows for `report.md`."""
+    """Format compact baseline and strongest-node summary rows for `report.md`."""
     rows: list[dict[str, str]] = []
     has_any_signal = any(
         entry.get("baseline_value") is not None
         or entry.get("best_value") is not None
-        or entry.get("expected_value") is not None
+        or entry.get("best_reference_value") is not None
         for entry in catalog
     )
     if not has_any_signal:
@@ -428,19 +428,11 @@ def build_metric_progress_rows(
         else:
             best_cell = "—"
 
-        exp_val = entry.get("expected_value")
-        best_vs_exp = entry.get("best_vs_expected")
-        if exp_val is not None:
-            expected_cell = f"{exp_val} ({best_vs_exp})" if best_vs_exp else str(exp_val)
-        else:
-            expected_cell = "—"
-
         rows.append(
             {
                 "label": label,
                 "baseline": baseline_cell,
                 "best": best_cell,
-                "expected": expected_cell,
             }
         )
     return rows

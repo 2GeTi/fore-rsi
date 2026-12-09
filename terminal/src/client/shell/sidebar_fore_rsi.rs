@@ -2033,8 +2033,8 @@ fn workflow_member_sort_key(member_name: Option<&str>) -> (u8, u64, &str) {
     };
     let role_rank = match prefix {
         "coordinator" => 0,
-        "watchdog" => 1,
-        "explorer" => 2,
+        "supervisor" | "watchdog" => 1,
+        "designer" | "explorer" => 2,
         "checker" => 3,
         "experimenter" => 4,
         _ => 5,
@@ -2049,7 +2049,9 @@ fn localized_group_label(label: &str, is_zh: bool) -> Cow<'_, str> {
     match label {
         "global" => Cow::Borrowed("全局"),
         "watchdogs" => Cow::Borrowed("巡检池"),
+        "supervisors" => Cow::Borrowed("监督池"),
         "explorers" => Cow::Borrowed("探索池"),
+        "designers" => Cow::Borrowed("设计池"),
         "checkers" => Cow::Borrowed("审查池"),
         "experimenters" => Cow::Borrowed("实验池"),
         _ => Cow::Borrowed(label),

@@ -65,7 +65,6 @@ class DesignerAgent(BaseAgent):
     ) -> None:
         """Bind `submit_workflow_candidate` and knowledge-base MCP tools."""
         self.workflow = workflow
-        self.conversation_order_id: str | None = None
         self.active_order_id: str | None = None
         self.active_candidate_id: str | None = None
         self.last_submission: DesignerSubmission | None = None
@@ -97,7 +96,12 @@ class DesignerAgent(BaseAgent):
         order: DesignOrder,
         review_feedback: str | None = None,
     ) -> DesignerSubmission:
-        """Execute one workflow-design or `Supervisor`-rework turn for `order`."""
+        """Execute one workflow-design or `Supervisor`-rework turn on `Designer`'s warm conversation."""
+        reset_limit = (
+            self.workflow.role_conversation_reset_tokens(self.role_name, continuous=True)
+            or BaseAgent.CONTINUOUS_CONVERSATION_RESET_TOKENS
+        )
+        await self.reset_conversation_if_bloated(max_prompt_tokens=reset_limit, continuous=True)
         self.active_order_id = order.order_id
         self.active_candidate_id = order.candidate_id
         self.last_submission = None

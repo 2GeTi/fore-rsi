@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "execute_supervision_decision",
+    "resolve_supervision_wait_bounds",
     "run_supervision_subflow",
 ]
 
@@ -43,6 +44,7 @@ async def run_supervision_subflow(workflow: DefaultRsiWorkflow, workspace_id: st
             break
 
         supervisor = await workflow.ensure_supervisor_member(workspace_id)
+        workflow.sync_inner_session_candidate_bindings()
         inner_snapshot = workflow.inner_monitor.snapshot(workflow.checkpoint.active_inner_session)
         queued_reasons = tuple(workflow.checkpoint.pending_wake_reasons)
         if queued_reasons:
@@ -66,6 +68,7 @@ async def run_supervision_subflow(workflow: DefaultRsiWorkflow, workspace_id: st
                 workflow.register_managed_inner_session(
                     decision.active_inner_session, make_active=True
                 )
+            workflow.sync_inner_session_candidate_bindings()
             workflow.save_checkpoint()
             workflow.request_report_refresh()
 
@@ -117,15 +120,17 @@ async def run_supervision_subflow(workflow: DefaultRsiWorkflow, workspace_id: st
             workflow.checkpoint.pending_wake_reasons.clear()
             continue
 
-        team_interval = latest_rev.task_submission.agent_team.watchdog_interval_seconds
-        timeout_s = float(decision.next_check_after_seconds)
-        if team_interval is not None:
-            timeout_s = min(timeout_s, float(team_interval))
+        timeout_s, min_routine_s = resolve_supervision_wait_bounds(
+            workflow,
+            latest_rev,
+            requested_seconds=decision.next_check_after_seconds,
+        )
         _, next_reasons = await workflow.inner_monitor.wait_for_wakeup(
             workflow.checkpoint.active_inner_session,
             extra_session_refs=tuple(workflow.checkpoint.managed_inner_sessions),
             timeout_seconds=timeout_s,
             wake_after_events=decision.wake_after_inner_events,
+            min_routine_interval_seconds=min_routine_s,
             interrupt_event=workflow.operator_interrupt,
         )
         extra = tuple(workflow.checkpoint.pending_wake_reasons)
@@ -234,3 +239,35 @@ async def execute_supervision_decision(
             "RSI workflow stop condition verified by Supervisor.",
         )
     return True, ()
+
+
+def resolve_supervision_wait_bounds(
+    workflow: DefaultRsiWorkflow,
+    revision: TaskRevision,
+    *,
+    requested_seconds: int,
+) -> tuple[float, float]:
+    """Compute `(timeout_seconds, min_routine_interval_seconds)` balanced for cost and responsiveness.
+
+    Urgent events (`designer_candidate_submitted`, `overlay_rolled_back`, `evolved_hook_error`,
+    inner session stop, or operator steering) bypass `min_routine_interval_seconds` and wake in `0s`.
+    Routine inner events are coalesced across `min_routine_interval_seconds` (`240s` on `<= 2h`
+    budgets, `360s` on longer runs), and `timeout_seconds` scales down near `time_budget` expiry so
+    final `mature` settlement is never skipped mid-sleep.
+    """
+    timeout_s = max(10.0, float(requested_seconds))
+    team_interval = revision.task_submission.agent_team.watchdog_interval_seconds
+    if team_interval is not None and team_interval >= 300:
+        timeout_s = min(timeout_s, float(team_interval))
+
+    time_budget = revision.task_submission.constraints.time_budget
+    min_routine_s = (
+        240.0 if (time_budget is not None and time_budget <= 7200) else 360.0
+    )
+    if time_budget is not None and time_budget > 0:
+        remaining = max(0.0, float(time_budget) - workflow.task.elapsed_seconds)
+        if 0.0 < remaining <= 1200.0:
+            timeout_s = min(timeout_s, max(60.0, remaining * 0.5))
+            min_routine_s = min(min_routine_s, max(60.0, remaining * 0.25))
+
+    return timeout_s, min(min_routine_s, timeout_s)

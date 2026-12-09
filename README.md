@@ -123,9 +123,9 @@ forersi --session sglang-throughput \
 
 Each startup option can be customized or omitted to use its default:
 
-- `--workflow`: Workflow to run (`inference` for inference optimization, `rsi-default` for Layer-2 workflow creation, supervision, and refinement, a workflow directory or `.py` file for custom/refined workflows, or omit for the general-purpose `default` workflow).
-- `--harness`: Native agent CLI backend (`pi` by default, or `codex`, `claude`, or `agy`).
-- `--model` (and optional `--effort`): Entry Coordinator model (such as `gpt-5.4`, `claude-opus-4-6`, or `gemini-4-neon`; defaults to the backend's configured model) and reasoning effort (such as `high`).
+- `--workflow`: Workflow to run (`default`, `inference`, `rsi-default`, or a custom workflow path; defaults to `default`).
+- `--harness`: Agent CLI backend (`pi` by default, or `codex`, `claude`, or `agy`).
+- `--model` (and optional `--effort`): Entry Coordinator model and reasoning effort (defaults to the backend's configured model).
 
 Before opening a new session, ForeRSI installs the selected backend CLI if missing, checks authentication, guides you through native sign-in right in the terminal when needed, and starts the Agent Team automatically.
 
@@ -195,26 +195,33 @@ In the built-in general workflow, five roles divide the work:
 | Experimenter | Manages test resources, runs evaluations, confirms cleanup, and reports structured measurements |
 | Watchdog | Independently critiques cross-branch regressions, blind spots, and process waste, nudges teammates when needed, and curates the session knowledge base |
 
-### RSI workflow layer: supervise and refine workflows
+### Workflow layer: supervise and refine workflows
 
-Built on the same runtime stores as Layer-1 task execution, the RSI workflow layer (`--workflow rsi-default`) uses a focused 3-role team (`Coordinator`, `Designer`, `Supervisor`) to create an initial workflow from scratch or iteratively improve an existing `#0` workflow directory (`workflow.py`, `agents/`, `subflows/`, `prompts/`, and `knowledge_base/`):
+Running on the same runtime as task sessions, `--workflow rsi-default` coordinates three roles to build a new workflow from scratch or refine an existing one against real task runs:
 
-1. Separate authoring from live supervision and review: `Designer` designs the collaboration process and refactors candidate workflow directories (`workspaces/<id>-<name>/`), verifying them with `<5s` `forersi.preflight_workflow_directory` checks and historical-node replay while archiving every prior revision under `explorations/<id>-<name>/archive/rev-<k>/`; `Supervisor` (preferentially a different model vendor, never editing candidate workflow code directly) inspects raw inner transcripts and code directly, operates the inner session natively via Bash (`forersi run --detach`, `runtime/.supervisor-steer`, `runtime/.workflow-switch`, `forersi resume`), dispatches asynchronous `DesignOrder`s to `Designer`, and conducts pre-cut-in review (`review_workflow_candidate`) and post-run `mature` acceptance.
-2. Safe switching and reusable workflow directories: Approved candidates deploy onto the inner session via live hot-switch (`runtime/.workflow-switch`, backing up the prior inner workflow under `runtime/workflow_archive/`, keeping active branches on their starting snapshot, and rolling back in `<1ms` on faults), experiment-draining `resume`, or clean new-session launch seeded directly from the strongest prior `--reference` node, producing standalone `mature` directories runnable directly via `forersi --workflow <dir>`.
+| Role | Responsibility |
+| --- | --- |
+| Coordinator | Clarifies workflow goals, validation tasks, and budgets, and responds to user input |
+| Designer | Designs role collaboration and edits candidate workflows in isolated workspaces |
+| Supervisor | Audits live task runs, reviews candidate workflows independently, and validates approved changes on real sessions |
+
+Validated workflows can switch onto a running task session or run standalone via `forersi --workflow <dir>`.
 
 ### Infrastructure layer: evolve underlying infrastructure
 
-When workflow evolution surfaces broadly reusable mechanisms or calls for new building blocks underneath, work moves down to the infrastructure layer where humans and agents evolve ForeRSI itself:
+When workflow iteration uncovers broadly useful capabilities, humans and agents evolve ForeRSI itself:
 
-1. Extend core modules: Build shared capabilities across multi-agent scheduling, cross-tool coordination, workspace management, and knowledge storage so individual workflows do not reinvent infrastructure piecemeal.
-2. Re-engineer and confirm with humans: Strip away temporary experimental scaffolding, consolidate proven mechanisms into clean, maintainable implementations, and merge them into the core after human confirmation to support and simplify upper-layer workflows.
+- Extend core modules: Add shared scheduling, backend integration, workspace isolation, and storage capabilities once instead of reimplementing them per workflow.
+- Consolidate with human review: Replace experimental scaffolding with clean, maintainable implementations and merge them after human confirmation.
 
 ## Built-in and custom workflows
 
-- `default` (general-purpose workflow): Five-role RSI workflow for software engineering, algorithm design, and open-ended research tasks.
-- `inference` (bespoke inference workflow): Built around the thesis of one model × one chip × one specific cluster workload state, delivering one deeply customized inference codebase. General-purpose serving engines pay recurring runtime dispatch, compatibility-branch, and conservative tiling costs to support hundreds of models, chips, and cluster layouts; `inference` locks onto the exact model dimensions, accelerator microarchitecture and physical interconnect, and live concurrency/traffic regime up front, strips unused generality across fused kernels, CUDA Graphs, KV/recurrent state pools, scheduling, and collectives, and merges proven branches into a single deliverable inference codebase and launch configuration.
-- `rsi-default` (default RSI workflow): Three-role workflow (`Coordinator`, `Designer`, `Supervisor`) for creating new task workflows from scratch or supervising and refining existing task workflows into reusable `mature` workflow directories (extensible into domain-specialized `rsi-<domain>` workflows).
-- Custom and refined workflow directories: Pass any directory containing `workflow.py` (with optional `agents/`, `subflows/`, sibling `.py` modules, `prompts/`, and `knowledge_base/`), `<file.py>[:ClassName]`, or `module:ClassName` to `--workflow`—including `mature` workflow directories (`workspaces/<id>-<name>/`) produced by `--workflow rsi-default`; see [Custom Workflows](docs/workflows.md) for architecture and extension guides.
+| `--workflow` | Use case |
+| --- | --- |
+| `default` | General-purpose five-role workflow for software engineering, algorithm design, and research tasks |
+| `inference` | Inference optimization workflow tailored to a target model, accelerator, and workload across kernels, scheduling, memory management, and communication |
+| `rsi-default` | Three-role workflow for creating, supervising, and refining task workflows into reusable workflow directories |
+| `<dir>` or `<file.py>` | Custom or refined workflow loaded from a local directory, Python file, or `module:ClassName` target; see [Custom Workflows](docs/workflows.md) |
 
 ## Documentation
 

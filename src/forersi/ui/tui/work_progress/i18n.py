@@ -5,17 +5,21 @@
 
 import json
 import re
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from forersi.agent_runtimes.usage_store import infer_role_name
 from forersi.config import UiLanguage
+from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationItemStatus,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 type DisplayStatus = ExplorationItemStatus | Literal["blocked"]
 
@@ -87,6 +91,8 @@ def clean_model_label(raw_model: str | None) -> str:
         return "gemini-4-neon"
     if lower in ("gemini 4 hydrogen", "gemini-4-hydrogen"):
         return "gemini-4-hydrogen"
+    if lower in ("gemini 4 carbon", "gemini-4-carbon"):
+        return "gemini-4-carbon"
     if match := MODEL_EFFORT_SUFFIX_RE.match(cleaned):
         return match.group(1).lower()
     return cleaned
@@ -101,6 +107,7 @@ def compact_model_badge(raw_model: str | None, *, max_cells: int = 14) -> str:
     aliases = {
         "gemini-4-neon": "neon",
         "gemini-4-hydrogen": "hydrogen",
+        "gemini-4-carbon": "carbon",
         "claude-opus-4-6": "opus-4.6",
         "claude-4.6-opus": "opus-4.6",
         "claude-sonnet-4-6": "sonnet-4.6",
@@ -294,6 +301,225 @@ def read_saved_agent_model(
     return ""
 
 
+@dataclass(frozen=True, slots=True)
+class NodeInnerSession:
+    """Subordinate task session associated with an RSI workflow node."""
+
+    name: str
+    live: bool = False
+
+
+def resolve_node_inner_sessions(
+    session_directory: Path,
+    items: Sequence[ExplorationItem],
+    raw_checkpoint: Mapping[str, Any] | None,
+) -> dict[str, tuple[NodeInnerSession, ...]]:
+    """Map workflow node `#ID`s to their subordinate task sessions (`live=True` first).
+
+    Returns `{}` immediately for ordinary Layer-1 task sessions where nodes do not own
+    workflow directories or inner-session bindings.
+    """
+    if not items:
+        return {}
+    session_root = session_directory.resolve()
+    workspaces_root = (session_root / "workspaces").resolve()
+    node_ids: set[str] = set()
+    ws_path_to_id: dict[Path, str] = {}
+    baseline_item: ExplorationItem | None = None
+    for item in items:
+        if not item.exploration_id:
+            continue
+        node_ids.add(item.exploration_id)
+        if item.exploration_id == BASELINE_ID:
+            baseline_item = item
+        if item.code_workspace_path:
+            with suppress(OSError):
+                ws_path_to_id[Path(item.code_workspace_path).resolve()] = item.exploration_id
+
+    has_rsi_ckpt = isinstance(raw_checkpoint, Mapping) and any(
+        key in raw_checkpoint
+        for key in (
+            "candidate_inner_sessions",
+            "managed_inner_sessions",
+            "active_inner_session",
+            "observing_candidate_id",
+        )
+    )
+    has_workflow_workspace = any((ws / "workflow.py").is_file() for ws in ws_path_to_id)
+    if not has_rsi_ckpt and not has_workflow_workspace:
+        return {}
+
+    def match_node_id(raw_wf_path: str | None) -> str | None:
+        if not raw_wf_path or not raw_wf_path.strip():
+            return None
+        candidate = Path(raw_wf_path.strip()).expanduser()
+        if candidate.name == "workflow.py":
+            candidate = candidate.parent
+        with suppress(OSError):
+            resolved = candidate.resolve()
+            if (direct := ws_path_to_id.get(resolved)) is not None:
+                return direct
+            if resolved.parent == workspaces_root:
+                prefix, sep, _ = resolved.name.partition("-")
+                if sep and prefix in node_ids:
+                    return prefix
+        return None
+
+    output_root = session_root.parent.resolve()
+    candidate_dirs: dict[str, Path] = {}
+
+    def register_session_ref(raw_ref: str | None) -> str | None:
+        if not raw_ref or not raw_ref.strip():
+            return None
+        cleaned = raw_ref.strip()
+        p = Path(cleaned).expanduser()
+        target_dir = (
+            p.resolve()
+            if (p.is_absolute() or len(p.parts) > 1)
+            else (output_root / cleaned).resolve()
+        )
+        if target_dir == session_root or not target_dir.name:
+            return None
+        candidate_dirs.setdefault(target_dir.name, target_dir)
+        return target_dir.name
+
+    # Stage 1: Collect explicit per-node bindings from `checkpoint.json`.
+    explicit_by_node: dict[str, list[str]] = {}
+    reference_by_node: dict[str, list[str]] = {}
+    if isinstance(raw_checkpoint, Mapping):
+        raw_map = raw_checkpoint.get("candidate_inner_sessions")
+        if isinstance(raw_map, Mapping):
+            for raw_cid, raw_list in raw_map.items():
+                cid = str(raw_cid).strip()
+                if cid in node_ids and isinstance(raw_list, list):
+                    for entry in raw_list:
+                        if isinstance(entry, str) and (sname := register_session_ref(entry)):
+                            explicit_by_node.setdefault(cid, []).append(sname)
+        active_ref = raw_checkpoint.get("active_inner_session")
+        active_name = register_session_ref(active_ref) if isinstance(active_ref, str) else None
+        managed_list = raw_checkpoint.get("managed_inner_sessions")
+        if isinstance(managed_list, list):
+            for entry in managed_list:
+                if isinstance(entry, str):
+                    register_session_ref(entry)
+        obs_cid = str(raw_checkpoint.get("observing_candidate_id") or "").strip()
+        if obs_cid in node_ids and active_name:
+            explicit_by_node.setdefault(obs_cid, []).append(active_name)
+
+    # Stage 2: Scan sibling sessions in `output_root` for `workflow_spec` / `active_workflow.json` links.
+    with suppress(OSError):
+        for sib in sorted(output_root.iterdir()):
+            if sib != session_root and (sib / "runtime" / "workflow.json").is_file():
+                candidate_dirs.setdefault(sib.name, sib.resolve())
+
+    def read_raw_workflow_record(target_dir: Path) -> dict[str, Any] | None:
+        wf_path = target_dir / "runtime" / "workflow.json"
+        if not wf_path.is_file():
+            return None
+        with suppress(OSError, ValueError):
+            parsed = json.loads(wf_path.read_text("utf-8"))
+            if isinstance(parsed, dict):
+                return parsed
+        return None
+
+    # Stage 3: Check `--reference` sessions on `#0` when `#0` snapshots a matching workflow.
+    outer_raw_wf = read_raw_workflow_record(session_root)
+    if baseline_item is not None and isinstance(outer_raw_wf, Mapping):
+        raw_refs = outer_raw_wf.get("references")
+        base_source = (baseline_item.workflow_source or "").strip()
+        if isinstance(raw_refs, list):
+            for entry in raw_refs:
+                if not isinstance(entry, Mapping):
+                    continue
+                ref_name = str(entry.get("name") or "").strip()
+                ref_dir_raw = str(entry.get("directory") or "").strip()
+                if not ref_name:
+                    continue
+                ref_dir = (
+                    Path(ref_dir_raw).resolve()
+                    if ref_dir_raw
+                    else (output_root / ref_name).resolve()
+                )
+                if ref_dir == session_root:
+                    continue
+                ref_raw_wf = read_raw_workflow_record(ref_dir) if ref_dir.is_dir() else None
+                if ref_raw_wf is not None:
+                    ref_wf_name = str(ref_raw_wf.get("workflow_name") or "").strip()
+                    ref_wf_spec = str(ref_raw_wf.get("workflow_spec") or "").strip()
+                    if base_source and base_source not in (ref_wf_name, ref_wf_spec):
+                        continue
+                reference_by_node.setdefault(BASELINE_ID, []).append(ref_name)
+
+    # Stage 4: Determine live vs historical node ownership across candidate inner session directories.
+    live_by_node: dict[str, list[str]] = {}
+    historical_by_node: dict[str, list[str]] = {}
+    for sname, sdir in candidate_dirs.items():
+        if not sdir.is_dir():
+            continue
+        wf_info: dict[str, Any] | None = None
+        with suppress(OSError, ValueError, KeyError, TypeError):
+            wf_info = WorkflowRunner.read_workflow_session(sdir)
+        raw_inner_wf = read_raw_workflow_record(sdir)
+        is_running = bool(wf_info and str(wf_info.get("state") or "") == "running")
+        spec_cid = (
+            match_node_id(str(raw_inner_wf.get("workflow_spec") or ""))
+            if isinstance(raw_inner_wf, Mapping)
+            else None
+        )
+        active_cid: str | None = None
+        active_wf_file = sdir / "runtime" / "active_workflow.json"
+        if active_wf_file.is_file():
+            with suppress(OSError, ValueError):
+                parsed_aw = json.loads(active_wf_file.read_text("utf-8"))
+                if isinstance(parsed_aw, Mapping) and parsed_aw.get("status") == "active":
+                    active_cid = match_node_id(str(parsed_aw.get("workflow_dir") or ""))
+
+        current_cid = active_cid or spec_cid
+        if current_cid is not None:
+            target_bucket = live_by_node if is_running else historical_by_node
+            target_bucket.setdefault(current_cid, []).append(sname)
+            if spec_cid is not None and spec_cid != current_cid:
+                historical_by_node.setdefault(spec_cid, []).append(sname)
+
+        history_file = sdir / "runtime" / "workflow_archive" / "history.jsonl"
+        if history_file.is_file():
+            with suppress(OSError, ValueError):
+                for line in history_file.read_text("utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    if isinstance(row, Mapping):
+                        for key in (
+                            "previous_workflow_spec",
+                            "previous_workflow_dir",
+                            "next_workflow_dir",
+                        ):
+                            arch_cid = match_node_id(str(row.get(key) or ""))
+                            if arch_cid is not None and arch_cid != current_cid:
+                                historical_by_node.setdefault(arch_cid, []).append(sname)
+
+    resolved_map: dict[str, tuple[NodeInnerSession, ...]] = {}
+    for cid in node_ids:
+        seen: set[str] = set()
+        ordered: list[NodeInnerSession] = []
+        for sname in live_by_node.get(cid, ()):
+            if sname not in seen:
+                seen.add(sname)
+                ordered.append(NodeInnerSession(name=sname, live=True))
+        for bucket in (
+            historical_by_node.get(cid, ()),
+            explicit_by_node.get(cid, ()),
+            reference_by_node.get(cid, ()),
+        ):
+            for sname in bucket:
+                if sname not in seen:
+                    seen.add(sname)
+                    ordered.append(NodeInnerSession(name=sname, live=False))
+        if ordered:
+            resolved_map[cid] = tuple(ordered)
+    return resolved_map
+
+
 ZH_TRANSLATIONS: dict[str, str] = {
     "No explorations to display": "暂无可显示的探索节点",
     "No team members to display": "暂无可显示的团队成员",
@@ -313,7 +539,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Collapse goal": "收起",
     "Explorations": "探索进展",
     "Benchmark comparison": "实测对比",
-    "Expected target": "预期目标",
     "Details →": "详情 →",
     "{count} nodes": "共 {count} 个",
     "Node": "节点",
@@ -375,6 +600,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Cannot read file": "无法读取文件",
     "Loading report…": "正在读取报告…",
     "Parents": "父节点",
+    "Task sessions": "任务会话",
+    "running": "运行中",
     "Outcome": "实验结论",
     "Experiment details": "实验记录",
     "Experiment running…": "评测运行中…",

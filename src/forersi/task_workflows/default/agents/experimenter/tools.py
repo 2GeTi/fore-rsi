@@ -31,7 +31,7 @@ async def claim_experiment(
 ) -> dict[str, object]:
     """Atomically claim a queued candidate from the pending menu and lease `resource_ids` for it.
 
-    Inspect the pending queue menu, metric progress (baseline, strongest node, expected target),
+    Inspect the pending queue menu, metric progress (`#0` baseline and strongest node),
     warm units, and active peer runs, then claim your chosen candidate(s) onto free units in
     `free_resources` (or onto your own leased unit when multiplexing), including your intended
     physical `host=... devices=... port=...` placement in `reason` so peer Experimenters launching

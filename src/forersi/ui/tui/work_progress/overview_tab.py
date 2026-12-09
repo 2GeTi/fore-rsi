@@ -268,15 +268,6 @@ def render_overview_measurements(
                         best_col_gain = g
                 obs_by_item.append((key, item_map, best_col_gain))
 
-            expected_by_key: dict[ComparisonKey, float] = {}
-            for base_item in items:
-                if base_item.exploration_id == BASELINE_ID:
-                    for target in base_item.target_metrics:
-                        if target.expected_value is not None:
-                            expected_by_key[target.comparison_key()] = target.expected_value
-                    break
-            has_expected_in_chunk = any(key in expected_by_key for key, _, _ in obs_by_item)
-
             for item in row_items:
                 eid = item.exploration_id or ""
                 status = app.display_status(item)
@@ -321,20 +312,6 @@ def render_overview_measurements(
                         )
                     )
                 table.add_row(*cells)
-                if eid == BASELINE_ID and has_expected_in_chunk:
-                    target_cells: list[RenderableType] = [
-                        Text(f"◎ {app.tr('Expected target')}", style="dim", no_wrap=True)
-                    ]
-                    for key, _, _ in obs_by_item:
-                        exp_v = expected_by_key.get(key)
-                        target_cells.append(
-                            Text(
-                                format_overview_number(exp_v) if exp_v is not None else "—",
-                                style="dim",
-                                no_wrap=True,
-                            )
-                        )
-                    table.add_row(*target_cells)
             blocks.append(MaxWidthBlock(table, max_width=avail_width, indent="  "))
 
     return blocks
@@ -556,6 +533,15 @@ def append_overview_branch_rows(
             meta_parts.append(f"← {lineage}")
         if model_badge := compact_model_badge(resolve_node_role_model(app, item, "explorer")):
             meta_parts.append(model_badge)
+        if node_sessions := app.node_inner_sessions.get(eid):
+            any_live = any(sess.live for sess in node_sessions)
+            prefix = (
+                ("● 任务 " if any_live else "任务 ")
+                if app.language == "zh"
+                else ("● run " if any_live else "run ")
+            )
+            more = f" +{len(node_sessions) - 1}" if len(node_sessions) > 1 else ""
+            meta_parts.append(f"{prefix}{node_sessions[0].name}{more}")
 
         status_text = app.exploration_status_label(status, item)
         inactive = app.inactive_exploration_label(status, item)

@@ -55,7 +55,7 @@ for concurrency in 1 16; do
     --public-dataset semianalysis_cc_traces_weka_062126_256k \
     --concurrency "$concurrency" \
     --benchmark-duration 300 --warmup-requests-per-lane 1 \
-    --agentic-warmup-grace-period 300 --benchmark-grace-period 30 \
+    --agentic-warmup-grace-period 300 --benchmark-grace-period 300 \
     --random-seed 42 --record-processors 1 --unsafe-override \
     --export-level records --ui none --no-auto-plot --use-legacy-max-tokens \
     --output-artifact-dir "${ARTIFACTS_DIR}/${ITERATION}-agentx-c${concurrency}"

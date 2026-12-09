@@ -34,10 +34,13 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import (
     BASELINE_ID,
     comparison_baseline,
+    comparison_key,
     format_improvement_percent,
     group_measurements,
     improvement_percent,
+    relative_improvement_percent,
 )
+from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -59,6 +62,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "build_trajectory_digest",
+    "detect_pool_measurement_anomalies",
     "inspect_session_trajectories",
     "summarize_explorer_model_yield",
     "summarize_log_friction",
@@ -96,8 +100,8 @@ async def inspect_session_trajectories(
 ) -> dict[str, object]:
     """Inspect structured trajectory forensics (`digest`) or a saved member transcript (`transcript`).
 
-    Use `mode="digest"` first to review metric progress (`#0`, current best, targets), unexcavated near-winners,
-    ruler/protocol forensics, workflow cohorts, compute utilization, tool errors, and available
+    Use `mode="digest"` first to review metric progress (`#0` and strongest node), unexcavated near-winners
+    and unbanked condition winners, ruler/survivorship forensics, workflow cohorts, compute utilization, tool errors, and available
     `saved_transcripts`; then call `mode="transcript"` with `workgroup` and `agent` (or
     `workgroup="ephemeral"` and filename `agent`), passing `offset_chars=0` to inspect Turn-1
     framing/research from the start or omitting `offset_chars` to read the latest `tail_chars`.
@@ -396,9 +400,18 @@ def summarize_explorations(
     by_node: Mapping[str, TokenUsage] | None = None,
     active_seconds: float | None = None,
 ) -> dict[str, object]:
-    """Distill metric progress (`#0`, current best, targets), near-winners, ruler checks, cohorts, and active/retired items."""
+    """Distill metric progress (`#0` and strongest node), near-winners, ruler/survivorship checks, cohorts, and active/retired items."""
     counts = Counter(item.status for item in items)
-    multi_stage_count = sum(1 for item in items if item.prior_stage_durations)
+    non_base_count = sum(
+        1
+        for item in items
+        if item.exploration_id != BASELINE_ID and item.status != "rejected"
+    )
+    multi_stage_count = sum(
+        1
+        for item in items
+        if item.exploration_id != BASELINE_ID and item.prior_stage_durations
+    )
     pool_dir = (session_directory / EXPLORATIONS_DIR_NAME) if session_directory is not None else None
     node_usage = by_node or {}
 
@@ -511,8 +524,16 @@ def summarize_explorations(
         ),
         key=lambda it: (
             attempts_by_id.get(it.exploration_id or "", 0),
-            (node_usage[it.exploration_id].cost_usd if (it.exploration_id in node_usage) else 0.0),
-            (node_usage[it.exploration_id].turns if (it.exploration_id in node_usage) else 0),
+            (
+                node_usage[it.exploration_id].cost_usd
+                if (it.exploration_id is not None and it.exploration_id in node_usage)
+                else 0.0
+            ),
+            (
+                node_usage[it.exploration_id].turns
+                if (it.exploration_id is not None and it.exploration_id in node_usage)
+                else 0
+            ),
         ),
         reverse=True,
     )[:6]
@@ -540,7 +561,12 @@ def summarize_explorations(
         by_node=node_usage,
     )
     near_winners = find_retired_submetric_wins(items)
-    ruler_forensics = summarize_ruler_and_protocol(items)
+    unbanked_winners = find_unbanked_condition_winners(items)
+    ruler_forensics = summarize_ruler_and_protocol(
+        items,
+        metric_progress=metric_progress,
+        retry_counts=attempts_by_id,
+    )
     cohorts = summarize_workflow_cohorts(
         items,
         node_usage=node_usage,
@@ -551,9 +577,13 @@ def summarize_explorations(
         "total_items": len(items),
         "status_counts": dict(counts),
         "multi_stage_screened_items": multi_stage_count,
+        "multi_stage_screen_rate": (
+            round(multi_stage_count / non_base_count, 3) if non_base_count > 0 else 0.0
+        ),
         "total_failed_attempts": sum(attempts_by_id.values()),
         "metric_progress": metric_progress,
         "explorer_model_yield": model_yield,
+        "unbanked_condition_winners": unbanked_winners,
         "retired_submetric_wins": near_winners,
         "ruler_and_protocol_forensics": ruler_forensics,
         "workflow_cohorts": cohorts,
@@ -573,43 +603,46 @@ def summarize_explorer_model_yield(
 ) -> dict[str, dict[str, object]]:
     """Summarize non-baseline exploration outcomes and cost per `explorer_model`."""
     node_usage = by_node or {}
-    buckets: dict[str, dict[str, object]] = {}
+    counts_by_model: dict[str, list[int]] = {}
+    cost_by_model: dict[str, float] = {}
     for item in items:
         eid = item.exploration_id
         if not eid or eid == "0":
             continue
         model_key = item.explorer_model or "default"
-        bucket = buckets.get(model_key)
-        if bucket is None:
-            bucket = {
-                "settled": 0,
-                "mature": 0,
-                "metric_leaders": 0,
-                "retired": 0,
-                "active": 0,
-                "cost_usd": 0.0,
-            }
-            buckets[model_key] = bucket
+        counters = counts_by_model.setdefault(model_key, [0, 0, 0, 0, 0])
         if item.status == "mature":
-            bucket["settled"] = int(bucket["settled"]) + 1  # type: ignore[call-overload]
-            bucket["mature"] = int(bucket["mature"]) + 1  # type: ignore[call-overload]
+            counters[0] += 1
+            counters[1] += 1
         elif item.status == "retired":
-            bucket["settled"] = int(bucket["settled"]) + 1  # type: ignore[call-overload]
-            bucket["retired"] = int(bucket["retired"]) + 1  # type: ignore[call-overload]
+            counters[0] += 1
+            counters[3] += 1
         elif item.status in ACTIVE_EXPLORATION_STATUSES:
-            bucket["active"] = int(bucket["active"]) + 1  # type: ignore[call-overload]
+            counters[4] += 1
         if eid in leader_ids:
-            bucket["metric_leaders"] = int(bucket["metric_leaders"]) + 1  # type: ignore[call-overload]
+            counters[2] += 1
         if (usage_item := node_usage.get(eid)) is not None and usage_item.cost_usd > 0:
-            bucket["cost_usd"] = round(float(bucket["cost_usd"]) + usage_item.cost_usd, 4)  # type: ignore[arg-type]
-    return buckets
+            cost_by_model[model_key] = round(
+                cost_by_model.get(model_key, 0.0) + usage_item.cost_usd, 4
+            )
+    return {
+        model_key: {
+            "settled": counters[0],
+            "mature": counters[1],
+            "metric_leaders": counters[2],
+            "retired": counters[3],
+            "active": counters[4],
+            "cost_usd": cost_by_model.get(model_key, 0.0),
+        }
+        for model_key, counters in counts_by_model.items()
+    }
 
 
 def find_retired_submetric_wins(items: Sequence[ExplorationItem]) -> list[dict[str, object]]:
     """Identify `retired` nodes whose `valid` or `reference` sub-metrics strictly outperform `#0`."""
     if not items:
         return []
-    baseline_index, grouped = group_measurements(items)
+    baseline_index, grouped = group_measurements(list(items))
     status_by_id = {
         it.exploration_id: it.status for it in items if it.exploration_id is not None
     }
@@ -689,15 +722,255 @@ def find_retired_submetric_wins(items: Sequence[ExplorationItem]) -> list[dict[s
     excavation_candidates.sort(
         key=lambda row: (
             bool(row["beats_any_mature_frontier"]),
-            len(row["winning_metrics"]),  # type: ignore[arg-type]
+            len(row["winning_metrics"]) if isinstance(row["winning_metrics"], list) else 0,
         ),
         reverse=True,
     )
     return excavation_candidates[:8]
 
 
-def summarize_ruler_and_protocol(items: Sequence[ExplorationItem]) -> dict[str, object]:
-    """Audit `#0` ruler provenance, zero-valid crash rates, and partial-condition early-stop dropoffs."""
+def find_unbanked_condition_winners(items: Sequence[ExplorationItem]) -> list[dict[str, object]]:
+    """Identify non-`mature` nodes that dominate `#0` and `mature` peers across an entire condition."""
+    if not items:
+        return []
+    baseline = next((it for it in items if it.exploration_id == BASELINE_ID), None)
+    if baseline is None:
+        return []
+    base_by_cond: dict[str, dict[tuple[str, str, str, str], ExperimentMetricResult]] = {}
+    for row in baseline.measurements:
+        if row.status == "valid" and row.value is not None:
+            base_by_cond.setdefault(row.condition, {})[comparison_key(row)] = row
+    if not base_by_cond:
+        return []
+
+    mature_best: dict[tuple[str, str, str, str], float] = {}
+    for item in items:
+        if item.status != "mature":
+            continue
+        for row in item.measurements:
+            if row.status == "valid" and row.value is not None:
+                key = comparison_key(row)
+                oriented = row.value if row.direction == "higher" else -row.value
+                prev = mature_best.get(key)
+                if prev is None or oriented > prev:
+                    mature_best[key] = oriented
+
+    winners: list[dict[str, object]] = []
+    for item in items:
+        eid = item.exploration_id
+        if not eid or eid == BASELINE_ID or item.status in ("mature", "rejected"):
+            continue
+        stages: list[tuple[str, Sequence[ExperimentMetricResult]]] = [
+            ("latest", item.measurements),
+            *(
+                (f"stage-{stage_rec.stage}", stage_rec.measurements)
+                for stage_rec in item.prior_stage_evaluations
+            ),
+        ]
+        winning_conditions: list[dict[str, object]] = []
+        seen_conds: set[str] = set()
+        for stage_label, rows in stages:
+            cand_valid = {
+                comparison_key(r): r for r in rows if r.status == "valid" and r.value is not None
+            }
+            for cond, req_keys in base_by_cond.items():
+                if cond in seen_conds or not req_keys or not (req_keys.keys() <= cand_valid.keys()):
+                    continue
+                gains: list[float] = []
+                beats_frontier = False
+                for key, base_row in req_keys.items():
+                    cand_row = cand_valid[key]
+                    assert base_row.value is not None and cand_row.value is not None
+                    gain = relative_improvement_percent(cand_row, base_row.value)
+                    if gain is None or gain < -0.5:
+                        gains = []
+                        break
+                    gains.append(gain)
+                    oriented = cand_row.value if cand_row.direction == "higher" else -cand_row.value
+                    m_best = mature_best.get(key)
+                    if gain >= 1.0 and (m_best is None or oriented > m_best):
+                        beats_frontier = True
+                if gains and beats_frontier:
+                    seen_conds.add(cond)
+                    winning_conditions.append(
+                        {
+                            "condition": cond,
+                            "stage": stage_label,
+                            "max_gain_vs_baseline": format_improvement_percent(max(gains)),
+                            "mean_gain_vs_baseline": format_improvement_percent(
+                                sum(gains) / len(gains)
+                            ),
+                        }
+                    )
+        if winning_conditions:
+            winners.append(
+                {
+                    "id": eid,
+                    "name": item.name,
+                    "status": item.status,
+                    "winning_conditions": winning_conditions,
+                }
+            )
+    return winners
+
+
+def detect_pool_measurement_anomalies(
+    items: Sequence[ExplorationItem],
+    *,
+    retry_counts: Mapping[str, int] | None = None,
+) -> list[tuple[str, str]]:
+    """Detect ruler truncation cliffs, metric collisions, split signals, and multi-round churn."""
+    baseline = next((it for it in items if it.exploration_id == BASELINE_ID), None)
+    base_metrics: dict[tuple[str, str, str, str], ExperimentMetricResult] = {}
+    if baseline is not None:
+        for row in baseline.measurements:
+            if row.status in ("valid", "reference") and row.value is not None:
+                base_metrics[comparison_key(row)] = row
+
+    retries = retry_counts or {}
+    anomalies: list[tuple[str, str]] = []
+    by_metric: dict[tuple[str, str, str, str], list[tuple[str, float, float | None]]] = {}
+
+    for item in items:
+        cid = item.exploration_id
+        if cid is None or cid == BASELINE_ID:
+            continue
+        by_cond_gains: dict[str, tuple[list[str], list[str]]] = {}
+        for row in item.measurements:
+            if row.status not in ("valid", "reference") or row.value is None:
+                continue
+            key = comparison_key(row)
+            base_row = base_metrics.get(key)
+            gain = (
+                relative_improvement_percent(row, base_row.value)
+                if (base_row is not None and base_row.value is not None)
+                else None
+            )
+            by_metric.setdefault(key, []).append((cid, float(row.value), gain))
+            if gain is not None:
+                improved, regressed = by_cond_gains.setdefault(row.condition, ([], []))
+                if gain >= 3.0:
+                    improved.append(f"{row.metric} ({gain:+.1f}%)")
+                elif gain <= -15.0:
+                    regressed.append(f"{row.metric} ({gain:+.1f}%)")
+
+        for condition, (improved, regressed) in by_cond_gains.items():
+            if improved and regressed:
+                anom_key = f"split:{cid}:{condition}"
+                anom_msg = (
+                    f"Split-signal divergence on #{cid} ({condition}): improved "
+                    f"{', '.join(improved[:2])} vs #0 while {', '.join(regressed[:2])} "
+                    "dropped sharply; inspect raw per-sample artifacts for timeout or early-cutoff "
+                    "sample truncation (survivorship bias) or peel off the winning sub-mechanism."
+                )
+                anomalies.append((anom_key, anom_msg))
+
+        rounds = len(item.prior_stage_durations) + retries.get(cid, 0)
+        if rounds >= 3 and item.status != "mature":
+            has_valid = any(m.status == "valid" for m in item.measurements)
+            if not has_valid:
+                anom_key = f"churn:{cid}:{rounds}"
+                anom_msg = (
+                    f"Multi-round churn on #{cid} ({item.name}, {rounds} stages/retries with "
+                    "zero valid benchmark completion); audit whether multiple coupled "
+                    "subsystems or brittle custom probe scripts are blocking progress."
+                )
+                anomalies.append((anom_key, anom_msg))
+
+    for key, observations in by_metric.items():
+        if len(observations) < 2:
+            continue
+        condition, metric, unit, _ = key
+        regressed_obs: list[tuple[str, float, float]] = [
+            (cid, val, gain)
+            for cid, val, gain in observations
+            if gain is not None
+            and gain <= -5.0
+            and abs(val) not in (0.0, 1.0, 100.0)
+        ]
+        if len(regressed_obs) < 2:
+            continue
+        regressed_obs.sort(key=lambda t: t[1])
+        cluster: list[tuple[str, float, float]] = [regressed_obs[0]]
+        for cid, val, gain in regressed_obs[1:]:
+            anchor_val = cluster[0][1]
+            denom = max(abs(anchor_val), abs(val), 1e-9)
+            if abs(val - anchor_val) / denom <= 0.0005:
+                cluster.append((cid, val, gain))
+            else:
+                if len(cluster) >= 2:
+                    break
+                cluster = [(cid, val, gain)]
+        if len(cluster) >= 2:
+            cids = [c[0] for c in cluster]
+            rep_val, rep_gain = cluster[0][1], cluster[0][2]
+            anom_key = (
+                f"collision:{condition}:{metric}:{round(rep_val, 3)}:{','.join(sorted(cids))}"
+            )
+            anom_msg = (
+                f"Suspicious cross-node metric collision on {condition} · {metric}: distinct "
+                f"nodes {', '.join('#' + c for c in cids)} landed on nearly identical regressed "
+                f"value ~{rep_val:.6g} {unit} ({rep_gain:+.1f}% vs #0); audit evaluation "
+                "wrapper scripts and raw per-sample artifacts for timeout or early-cutoff "
+                "sample truncation or cold-JIT contamination."
+            )
+            anomalies.append((anom_key, anom_msg))
+    return anomalies
+
+
+def find_survivorship_polluted_leaders(
+    items: Sequence[ExplorationItem],
+    metric_progress: Sequence[Mapping[str, object]],
+) -> list[dict[str, object]]:
+    """Flag `best_source` holders that simultaneously regressed `<= -15%` vs `#0` on the same condition."""
+    baseline = next((it for it in items if it.exploration_id == BASELINE_ID), None)
+    if baseline is None or not metric_progress:
+        return []
+    base_metrics = {
+        comparison_key(r): r
+        for r in baseline.measurements
+        if r.status == "valid" and r.value is not None
+    }
+    items_by_id = {it.exploration_id: it for it in items if it.exploration_id}
+    polluted: list[dict[str, object]] = []
+    for entry in metric_progress:
+        raw_src = entry.get("best_source")
+        if not isinstance(raw_src, str):
+            continue
+        src_id = raw_src.strip().lstrip("#")
+        if not src_id or src_id == BASELINE_ID or (holder := items_by_id.get(src_id)) is None:
+            continue
+        cond = str(entry.get("condition") or "")
+        severe_regressions: list[str] = []
+        for row in holder.measurements:
+            if row.condition != cond or row.status != "valid" or row.value is None:
+                continue
+            base_row = base_metrics.get(comparison_key(row))
+            if base_row is None or base_row.value is None:
+                continue
+            gain = relative_improvement_percent(row, base_row.value)
+            if gain is not None and gain <= -15.0:
+                severe_regressions.append(f"{row.metric} ({gain:+.1f}%)")
+        if severe_regressions:
+            polluted.append(
+                {
+                    "condition": cond,
+                    "metric": entry.get("metric"),
+                    "best_source": f"#{src_id}",
+                    "best_value": entry.get("best_value"),
+                    "same_condition_regressions": severe_regressions,
+                }
+            )
+    return polluted
+
+
+def summarize_ruler_and_protocol(
+    items: Sequence[ExplorationItem],
+    *,
+    metric_progress: Sequence[Mapping[str, object]] = (),
+    retry_counts: Mapping[str, int] | None = None,
+) -> dict[str, object]:
+    """Audit `#0` ruler provenance, truncation/survivorship anomalies, and crash/dropoff rates."""
     baseline = next((it for it in items if it.exploration_id == BASELINE_ID), None)
     base_conditions = (
         sorted({m.condition for m in baseline.measurements if m.status == "valid"})
@@ -727,6 +1000,10 @@ def summarize_ruler_and_protocol(items: Sequence[ExplorationItem]) -> dict[str, 
         if item.measurements and not item.experiment_commands and not item.reused_from:
             missing_cmd_ids.append(eid)
     total_settled = len(settled_candidates)
+    anomalies = [
+        msg for _, msg in detect_pool_measurement_anomalies(items, retry_counts=retry_counts)
+    ]
+    polluted_leaders = find_survivorship_polluted_leaders(items, metric_progress)
     return {
         "baseline_valid_conditions": base_conditions,
         "baseline_commands": list(baseline.experiment_commands[:4]) if baseline is not None else [],
@@ -739,6 +1016,8 @@ def summarize_ruler_and_protocol(items: Sequence[ExplorationItem]) -> dict[str, 
         "reference_only_dropoff_node_ids": reference_only_ids[-12:],
         "partial_condition_dropoff_node_ids": partial_dropoff_ids[-12:],
         "missing_command_provenance_node_ids": missing_cmd_ids[-12:],
+        "measurement_anomalies": anomalies,
+        "survivorship_polluted_leaders": polluted_leaders,
     }
 
 

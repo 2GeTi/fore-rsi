@@ -13,13 +13,13 @@ The most common failure mode in automated prompt and workflow iteration is react
 
 ## Principles and Judgment
 
-Every recurring inner-session failure traces back to one of four upstream causes:
-1. Missing fast feedback capability or tool boundary (agents guess or use full benchmarks as debuggers because no lightweight pre-check or reusable runbook contract exists);
-2. Misaligned role topology, quota ratio, or conversation reset cadence (for example, `Experimenter` quota below concurrent hardware units, or bloated cross-round transcripts anchoring stale assumptions);
-3. Ambiguous or example-anchored role guidance that buries first-principles objectives under illustrative recipes;
-4. Misplaced responsibility between deterministic Python code (which should own state safety, lease exclusivity, resource accounting, and `<5s` preflight checks) and model judgment (which should own open-ended research directions, menu-based experiment selection, and multi-metric trade-offs).
+Every recurring inner-session failure or multi-hour `0`-`mature` stall traces back to one of four upstream causes:
+1. Broken evaluation ruler or missing fast ablation loop (grace/timeout cutoffs truncating heavy samples and polluting `"valid"` metrics via survivorship bias, per-node bespoke probe scripts aborting healthy runs, or 3–5 un-ablated changes bundled straight into 20-minute runs without `<2s` offline trace checks and `<60s` standalone component A/B micro-benchmarks);
+2. Misaligned role topology, `explorer_quota_cap` vs `Experimenter` concurrency ratio, or conversation reset cadence (for example, 7 parallel `Explorer`s burning most of the budget in cold divergence from `#0` while `Experimenter` slots lag, or premature context resets dropping warm state);
+3. Missing monotonic `mature` stepping-stone discipline (allowing `Explorer`s to self-retire or overwrite verified condition-dominant winners instead of banking them into `mature` before layering syntheses);
+4. Misplaced responsibility between deterministic Python code and model judgment—including the AST-linter trap, where a meta-workflow piles up sprawling regex/AST workspace scanners on `validate_exploration_submission` (false-positiving on valid language idioms or multi-parent inherited files) instead of fixing ruler parity, component-ablation workflows, canonical harness ownership, and role flow balance.
 
-Apply a strict deletion test on every candidate workflow edit: whenever a mechanism is upgraded or generalized, delete the superseded prose, redundant checks, or ad-hoc rules it replaces so `resident_prompt_delta_chars` in `preflight_workflow_directory` stays near zero or negative.
+Apply a strict deletion and outcome test on every candidate workflow edit: judge changes by inner `mature` breakthrough rate and measurement fidelity rather than rule count, and delete superseded prose or ad-hoc checks so `resident_prompt_delta_chars` in `preflight_workflow_directory` stays near zero or negative.
 
 ## Practice
 

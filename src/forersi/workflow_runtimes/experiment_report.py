@@ -48,8 +48,9 @@ class MetricTarget(BaseModel):
     expected_value: FiniteFloat | None = Field(
         default=None,
         description=(
-            "Optional quantitative target or ceiling for this metric (task/theoretical target on "
-            "baseline #0, or pre-run expected outcome on a candidate exploration)."
+            "Optional pre-run predicted metric outcome for this specific candidate node "
+            "(used to diagnose predicted-vs-measured mechanism deltas; omit on baseline #0, "
+            "as whole-task optimization always pushes toward physical limits without a preset cap)."
         ),
     )
 

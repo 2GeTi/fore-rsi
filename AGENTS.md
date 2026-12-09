@@ -122,8 +122,8 @@ Trace the complete execution and cleanup path across owning modules before editi
 - Keep MCP tools minimal: agents already have native Bash execution, file read/write/edit, and Python invocation.
   Register MCP tools only for transactional workflow state transitions, cross-workgroup wakeups, and shared session
   store writes—never add MCP wrappers around CLI commands (`forersi run --detach`, `forersi stop`, `forersi resume`),
-  control files (`runtime/.workflow-switch`, `runtime/.supervisor-steer`), workspace file copies, local preflight
-  scripts, or log/source inspection that agents can run directly in Bash or Python.
+  control files (`runtime/.workflow-switch`), workspace file copies, local preflight scripts, or log/source inspection
+  that agents can run directly in Bash or Python.
 - Keep built-in role prompts grounded in first-principles reasoning rather than illustrative examples from discussion:
   never hard-code named optimization recipes, fixed trick catalogs, or a single analytical formula as exhaustive review
   or exploration criteria, as prescriptive examples anchor and narrow downstream agent creativity.
@@ -198,11 +198,14 @@ task files, comments, and PR descriptions:
 - Never invent numbered slogans, insider shorthand, metaphorical labels, or academic buzzwords (such as
   "three-yardstick", "three-gate", "forensic x-ray", "isomorphic substrate", or "counterfactual replay") when plain
   everyday words state the exact meaning on first read.
-- State each fact or rule once in its single owning section (linking rather than repeating it elsewhere), subtract
-  overlapping clauses and nested parenthetical piles when editing so revisions get shorter and clearer rather than
-  longer, and avoid defensive disclaimers or machine-like phrasing.
-- Keep English and `_zh.md` files aligned in behavior, commands, flags, API names, and paths while writing natural,
-  idiomatic prose in each language.
+- State each fact or rule once in its single owning section (linking rather than repeating it elsewhere), keep internal
+  function/hook/control-file details out of top-level `README` overviews, subtract overlapping clauses and nested
+  parenthetical piles when editing so revisions get shorter and clearer rather than longer, and avoid defensive
+  disclaimers or machine-like phrasing.
+- Author native prose directly in each language rather than translating sentence by sentence: keep English and `_zh.md`
+  files aligned in behavior, commands, flags, API names, and paths, while writing `_zh.md` directly in natural,
+  idiomatic native Chinese short sentences—never literal English-syntax translationese ("翻译腔"), front-loaded modifier
+  chains, or superfluous English glosses in parentheses.
 
 ## Validation, Testing, and Two-Pass Review
 
@@ -243,4 +246,4 @@ When reviewing pull requests, treat violations of the following repository invar
 
 - Architecture and dead code: Flag ForeRSI logic placed in `terminal/vendor/`, domain-specific policy placed in `workflow_runtimes/`, redundant MCP wrapper tools around operations agents can run directly via native Bash/Python/file tools, flat scattered files inside multi-role workflow packages, mixed `meta`/`evolve` naming instead of `task_workflows` / `rsi_workflows`, low-necessity hooks or patchwork flags, workflow-loading changes that break standalone-directory / live-switch symmetry or introduce parallel state machines, legacy compatibility shims, duplicated parsers/helpers, unused symbols or translation strings, and superseded code paths not deleted with their consumer.
 - Ordering, naming, and headers: Flag helpers or auxiliary widgets placed above a module's primary class or entry point, leading-underscore names (`_foo`) on functions/methods/classes/globals, missing Apache-2.0 SPDX headers on new first-party files, and PR/chat history left in comments or docstrings.
-- Prompts, docs, and tests: Flag coined buzzwords, numbered slogans, insider shorthand, or opaque metaphors where plain everyday language states the exact meaning; duplicated explanations or nested parenthetical walls stuffed into existing sentences; repetitive or multi-thousand-character run-on prompt blocks; prompt/context changes that unnecessarily inflate token spend or route analytically/offline-resolvable checks onto expensive live experiments; bold emphasis (`**...**`) in Markdown docs; user-visible doc edits missing their paired `*_zh.md` / English update; and micro-unit tests, mocks, or paid external API calls in automated tests/CI.
+- Prompts, docs, and tests: Flag coined buzzwords, numbered slogans, insider shorthand, or opaque metaphors where plain everyday language states the exact meaning; stiff literal English-to-Chinese translationese ("翻译腔", front-loaded modifier chains, or gratuitous English parenthetical glosses) in `*_zh.md` instead of natural native Chinese; internal implementation details stuffed into `README` overviews; duplicated explanations or nested parenthetical walls stuffed into existing sentences; repetitive or multi-thousand-character run-on prompt blocks; prompt/context changes that unnecessarily inflate token spend or route analytically/offline-resolvable checks onto expensive live experiments; bold emphasis (`**...**`) in Markdown docs; user-visible doc edits missing their paired `*_zh.md` / English update; and micro-unit tests, mocks, or paid external API calls in automated tests/CI.

@@ -294,21 +294,19 @@ def build_agy_member_usage(
 
 def read_agy_member_ids(entry: Path) -> tuple[str, list[str]]:
     """Read `(active_conv_id, history_conv_ids)` for an Antigravity member."""
-    conv_id = (
-        entry.read_text(encoding="utf-8", errors="replace").strip()
-        if entry.is_file()
-        else ""
-    )
+    try:
+        conv_id = entry.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        conv_id = ""
     history_file = entry.with_suffix(".history-ids")
-    history_cids = (
-        [
+    try:
+        history_cids = [
             line.strip()
             for line in history_file.read_text(encoding="utf-8", errors="replace").splitlines()
             if line.strip()
         ]
-        if history_file.is_file()
-        else []
-    )
+    except OSError:
+        history_cids = []
     return (conv_id, history_cids)
 
 

@@ -29,8 +29,8 @@ async def run_designer_subflow(workflow: DefaultRsiWorkflow, workspace_id: str) 
 
     Authoring loop:
         `next_actionable_design_order_index` (`rework_requested` prioritized over `pending`)
-            --> [new `order_id`] `designer.reset_conversation()` for clean per-order context
-            --> [same `order_id` rework] keep warm coding conversation intact
+            --> retain persistent warm `Designer` conversation across `D1..Dn` & rework rounds
+                (rotating only when approaching `role_conversation_reset_tokens`)
             --> `execute_design_order` --> archive `rev-<k>` & wake `Supervisor` for review
     """
     while not workflow.shutting_down and not workflow.task.should_stop:
@@ -50,15 +50,6 @@ async def run_designer_subflow(workflow: DefaultRsiWorkflow, workspace_id: str) 
             designer = await workflow.ensure_designer_member(workspace_id)
             order = workflow.checkpoint.design_orders[order_idx]
             was_rework = order.status == "rework_requested"
-            if designer.conversation_order_id != order.order_id:
-                if (
-                    designer.conversation_order_id is not None
-                    or designer.agent_runtime.has_saved_conversation()
-                ):
-                    await designer.reset_conversation()
-                designer.conversation_order_id = order.order_id
-                workflow.checkpoint.designer_conversation_order_id = order.order_id
-                workflow.save_checkpoint()
             await execute_design_order(
                 workflow,
                 revision,

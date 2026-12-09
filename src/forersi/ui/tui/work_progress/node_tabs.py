@@ -277,6 +277,20 @@ def render_node_header_block(
                 max_width=TABLE_MAX_WIDTH,
             )
         )
+    if item.exploration_id and (
+        node_sessions := app.node_inner_sessions.get(item.exploration_id)
+    ):
+        sessions_line = Text()
+        sessions_line.append(f"{app.tr('Task sessions')}  ", style="dim")
+        for idx, sess in enumerate(node_sessions):
+            if idx > 0:
+                sessions_line.append("  ·  ", style="dim")
+            if sess.live:
+                sessions_line.append(f"● {sess.name}", style=f"bold {COLOR_SKY}")
+                sessions_line.append(f" ({app.tr('running')})", style=COLOR_SKY)
+            else:
+                sessions_line.append(sess.name, style="dim")
+        out.append(MaxWidthBlock(sessions_line, max_width=TABLE_MAX_WIDTH))
     return out
 
 

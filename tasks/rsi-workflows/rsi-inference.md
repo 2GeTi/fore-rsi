@@ -15,7 +15,7 @@ forersi --session rsi-inference \
   --task tasks/rsi-workflows/rsi-inference.md
 ```
 
-Live dual-layer supervision and refinement alongside a Layer-1 session (`outputs/<inner-session>/`): specify the inner session in this task file or tell the Coordinator so `Supervisor` launches or attaches to it directly via Bash (`forersi run --detach ...`), inspects first-wave live transcripts and full source modules, steers quotas or reminders via `outputs/<inner-session>/runtime/.supervisor-steer`, dispatches systemic upstream `DesignOrder`s asynchronously to `Designer` (with automatic archival of modified workflow revisions under `explorations/<id>-<name>/archive/`), reviews process design and code elegance via `review_workflow_candidate`, and deploys approved workflow directories onto the inner session via `runtime/.workflow-switch`, `forersi resume --detach --workflow <dir>`, or `--reference` launch.
+Live dual-layer supervision and refinement alongside a Layer-1 session (`outputs/<inner-session>/`): specify the inner session in this task file or tell the Coordinator so `Supervisor` launches or attaches to it directly via Bash (`forersi run --detach ...`), inspects first-wave raw `transcript.jsonl` conversations and full source modules without coaching inner agents out-of-band, dispatches systemic upstream `DesignOrder`s asynchronously to `Designer`'s persistent warm conversation (with automatic archival of modified workflow revisions under `explorations/<id>-<name>/archive/`), reviews process design, runtime reachability, and generality via `review_workflow_candidate`, and deploys approved workflow directories onto the inner session via `runtime/.workflow-switch`, `forersi resume --detach --workflow <dir>`, or `--reference` launch.
 
 ## Task requirements
 
@@ -32,7 +32,7 @@ Live dual-layer supervision and refinement alongside a Layer-1 session (`outputs
 
 ## Agent team
 
-1 Designer (`effort = "high"`, flagship reasoning model) and 1 Supervisor (`effort = "high"`, distinct flagship model family when available, owning inner-session lifecycle and independent pre-cut-in & settlement review), with reactive inner-session wakeup ceiling `watchdog_interval_seconds = 300`.
+1 Designer (`effort = "high"`, flagship reasoning model) and 1 Supervisor (`effort = "high"`, distinct flagship model family when available, owning inner-session lifecycle and independent pre-cut-in & settlement review), with reactive inner-session wakeup ceiling `watchdog_interval_seconds = 600`.
 
 ## Multi-tier validation protocol
 

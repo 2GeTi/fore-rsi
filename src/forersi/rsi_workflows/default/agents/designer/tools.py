@@ -158,6 +158,7 @@ async def submit_workflow_candidate(
                 name=name.strip(),
                 description=description.strip(),
                 parent_exploration_ids=clean_parents,
+                code_workspace_path=str(staged_dir),
                 target_metrics=list(target_metrics or ()),
             )
         except ValidationError as error:
@@ -193,15 +194,24 @@ async def submit_workflow_candidate(
             new_item,
             task_revision_number=revision.revision_number,
             record_entry=initial_record,
-            workspace_root=workflow.workspaces_directory,
         )
-        assert new_item.code_workspace_path is not None
-        candidate_dir = Path(new_item.code_workspace_path).resolve()
         ws_root = workflow.workspaces_directory.resolve()
+        canonical_name = workflow.exploration_pool.item_directory(clean_cid, new_item.name).name
+        candidate_dir = (ws_root / canonical_name).resolve()
         if staged_dir != candidate_dir:
+            suffix = 2
+            while candidate_dir.exists() and (
+                not candidate_dir.is_dir() or any(candidate_dir.iterdir())
+            ):
+                candidate_dir = (ws_root / f"{canonical_name}--{suffix}").resolve()
+                suffix += 1
             copy_workflow_tree(staged_dir, candidate_dir)
             if staged_dir.is_relative_to(ws_root) and staged_dir != ws_root:
                 shutil.rmtree(staged_dir, ignore_errors=True)
+            workflow.exploration_pool.update(
+                clean_cid,
+                code_workspace_path=str(candidate_dir),
+            )
         item = workflow.exploration_pool.get(clean_cid)
         if designer.active_order_id is not None:
             workflow.bind_order_candidate(designer.active_order_id, clean_cid)

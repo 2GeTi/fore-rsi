@@ -332,6 +332,7 @@ async def verify_end_to_end(
 
         # Verify direct strongest-node `#0` continuation from a `retired` `valid`-measured node whose
         # live checkout was already reclaimed into `workspace.patch` (zero `#0` re-measurement).
+        from forersi.workflow_runtimes.experiment_report import MetricTarget
         from forersi.workflow_runtimes.workspace_provisioning import (
             archive_retired_workspace,
         )
@@ -352,6 +353,15 @@ async def verify_end_to_end(
                 status="retired",
                 experiment_result="succeeded",
                 experiment_summary="1420 tok/s (+42%)",
+                target_metrics=[
+                    MetricTarget(
+                        condition="c16",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        expected_value=1450.0,
+                    )
+                ],
                 measurements=src_pool.get("0").measurements[:1],
             ),
             task_revision_number=1,
@@ -402,6 +412,8 @@ async def verify_end_to_end(
             direct_committed != ["0"]
             or direct_root.status != "mature"
             or direct_root.reused_from != f"{session_name} #{reclaimed_id}"
+            or not direct_root.target_metrics
+            or any(t.expected_value is not None for t in direct_root.target_metrics)
             or not (direct_root_ws / "patch_only_opt.py").is_file()
             or git_dirty.stdout.strip() != ""
         ):
@@ -3848,8 +3860,8 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                     f"Expected one-shot multiplex onto `gpu0` after `accept_additional=True`, got entry={team.entries.get(mux_item_id)}, capacity={team.member_capacity}"
                 )
 
-            # Drain all active background runs on `exp1`, then verify ANY non-zero prior transcript (`15k`)
-            # resets cleanly at the start of a fresh experiment wave (`not member_running_ids(exp1)`).
+            # Drain all active background runs on `exp1`: a compact `< 90k` transcript stays warm across
+            # short capacity-deferral / fast-bounce turns, whereas `95k` (`>= 90k` wave boundary) rotates cleanly.
             team.entries.pop("hold-3", None)
             for active_id in (bg_base_id, free_follow_id, pipeline_rot_id, mux_item_id):
                 team.finish_measurement(
@@ -3862,7 +3874,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                         estimated_seconds=60,
                     ),
                 )
-            append_exp1_prompt_tokens(15_000)
+            append_exp1_prompt_tokens(95_000)
             team.queue_exploration_item_for_experiment(drained_wave_id)
             async with asyncio.TaskGroup() as tg:
                 team.dispatch_to_idle_experimenters(tg)
@@ -3871,7 +3883,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                 or latest_member_prompt_tokens(wf.session_directory, "experimenters", "experimenter-1", "pi") != 0
             ):
                 raise AssertionError(
-                    "Expected fresh experiment wave on idle Experimenter to reset transcript cleanly: "
+                    "Expected 95k drained wave on idle Experimenter to rotate transcript cleanly at 90k boundary: "
                     f"entry={team.entries.get(drained_wave_id)}, tokens={latest_member_prompt_tokens(wf.session_directory, 'experimenters', 'experimenter-1', 'pi')}"
                 )
         finally:
@@ -6279,37 +6291,95 @@ async def verify_directory_workflow_and_live_switching() -> None:
             json.dumps({"status": "active", "workflow_dir": str(base_ws_path)}, indent=2) + "\n",
         )
 
-        # Verify surgical inner steering (`runtime/.supervisor-steer` JSON directive with `nudges` +
-        # `requested_directions`) consumed by `DefaultWorkflow` and writing `supervisor_steer_receipt.json`!
-        live_ex_group.agents["explorer-1"] = live_ex
-        steer_req_file = live_wf.supervisor_steer_request_path(live_wf.session_directory)
-        write_private_text(
-            steer_req_file,
-            json.dumps(
-                {
-                    "nudges": {
-                        "explorers/explorer-1": "Verify chain width <= 9 fits verify_mask before queueing C=16.",
-                        "watchdog": "Audit GPU occupancy across all 4 A100 units immediately.",
-                    },
-                    "requested_directions": [
-                        "Excavate #2 p95_interactivity sub-winner into clean single-feature branch."
-                    ],
-                }
-            )
-            + "\n",
+        # Verify clean Layer-2 / Layer-1 isolation (no out-of-band `.supervisor-steer` backdoor),
+        # two-tier wakeup signal filtering (urgent `evolved_hook_error` bypasses routine debounce
+        # while a single benign `tool_rejections=+1` mutex race does not wake `Supervisor`), and
+        # per-member `agent_conversations` transcript discovery!
+        from forersi.rsi_workflows.default.inner_session import (
+            InnerSessionSnapshot,
+            build_compact_inner_forensics,
+            evaluate_wakeup_reasons,
         )
-        await live_wf.consume_supervisor_steer_requests(steer_req_file)
-        steer_receipt_file = live_wf.supervisor_steer_receipt_path(live_wf.session_directory)
-        steer_receipt = json.loads(steer_receipt_file.read_text(encoding="utf-8"))
-        if (
-            not any("verify_mask" in m["message"] for m in live_ex.inbox)
-            or not live_wf.watchdog_wake.is_set()
-            or "Excavate #2 p95_interactivity sub-winner into clean single-feature branch."
-            not in steer_receipt.get("queued_directions", ())
+
+        if hasattr(live_wf, "consume_supervisor_steer_requests"):
+            raise AssertionError("Out-of-band `.supervisor-steer` backdoor must not exist on DefaultWorkflow")
+
+        member_conv_dir = (
+            inner_live_dir
+            / "runtime"
+            / "harnesses"
+            / "agy"
+            / "conversations"
+            / f"member-{b'explorers'.hex()}-{b'explorer-1'.hex()}"
+            / "conv-1"
+            / ".system_generated"
+            / "logs"
+        )
+        member_conv_dir.mkdir(parents=True, exist_ok=True)
+        (member_conv_dir / "chunks").mkdir(parents=True, exist_ok=True)
+        sample_tx = member_conv_dir / "transcript.jsonl"
+        write_private_text(sample_tx, '{"step_index": 1}\n')
+        write_private_text(member_conv_dir / "chunks" / "transcript_0.jsonl", '{"step_index": 1}\n')
+        forensics_digest = build_compact_inner_forensics(ev_outputs, inner_live_name)
+        conv_rows = forensics_digest.get("agent_conversations", []) if forensics_digest else []
+        if not any(
+            row.get("member") == "explorers/explorer-1"
+            and row.get("conversation_count") == 1
+            and row.get("latest_transcript_path") == str(sample_tx.resolve())
+            for row in conv_rows
+            if isinstance(row, dict)
         ):
-            raise AssertionError(
-                f"Expected surgical Layer-2 steering receipt & inbox delivery: inbox={live_ex.inbox}, receipt={steer_receipt}"
-            )
+            raise AssertionError(f"Expected `agent_conversations` transcript discovery: {conv_rows}")
+
+        snap_base = InnerSessionSnapshot(
+            session_name=inner_live_name,
+            session_directory=str(inner_live_dir),
+            exists=True,
+            state="running",
+            has_transcripts=True,
+            baseline_settled=True,
+            total_items=3,
+        )
+        snap_mutex_noise = InnerSessionSnapshot(
+            session_name=inner_live_name,
+            session_directory=str(inner_live_dir),
+            exists=True,
+            state="running",
+            has_transcripts=True,
+            baseline_settled=True,
+            total_items=3,
+            friction_events=1,
+            tool_rejections=1,
+        )
+        snap_hook_err = InnerSessionSnapshot(
+            session_name=inner_live_name,
+            session_directory=str(inner_live_dir),
+            exists=True,
+            state="running",
+            has_transcripts=True,
+            baseline_settled=True,
+            total_items=3,
+            friction_events=1,
+            evolved_hook_errors=1,
+        )
+        if evaluate_wakeup_reasons(
+            snap_base,
+            snap_mutex_noise,
+            event_target=1,
+            early_wave_already_seen=True,
+            baseline_already_seen=True,
+            allow_routine=True,
+        ):
+            raise AssertionError("Single benign `tool_rejections=+1` mutex race must not wake Supervisor")
+        if "evolved_hook_error(count=+1)" not in evaluate_wakeup_reasons(
+            snap_base,
+            snap_hook_err,
+            event_target=1,
+            early_wave_already_seen=True,
+            baseline_already_seen=True,
+            allow_routine=False,
+        ):
+            raise AssertionError("Urgent `evolved_hook_error` must wake immediately during routine debounce")
         # Re-bind `inner_live_name` as active inner session and dispatch a non-blocking `DesignOrder`
         # from `Supervisor` to `Designer`!
         outer_wf.bind_active_inner_session(inner_live_name)
@@ -6345,7 +6415,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             designer.active_candidate_id = order.candidate_id
             designer.step_tool_calls = StepToolCalls(designer.design_tools, attempt_number=1)
             if des_turn_count == 1:
-                staged_ws = outer_wf.workspaces_directory / "staged-fast-probe"
+                staged_ws = outer_wf.workspaces_directory / "1-FastProbeContract"
                 copy_workflow_tree(base_ws_path, staged_ws)
                 (staged_ws / "prompts" / "explorer" / "exploration.j2").write_text(
                     '{% extends "inference/explorer/exploration.j2" %}\n'
@@ -6396,6 +6466,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
         cand_item_dir = outer_wf.exploration_pool.item_directory(cid, "FastProbeContract")
         if (
             round1_order.status != "awaiting_review"
+            or cand_ws.name != "1-FastProbeContract"
             or outer_wf.exploration_pool.get(cid).status != "pending_confirmation"
             or not (cand_item_dir / "archive" / "rev-1" / "prompts" / "explorer" / "exploration.j2").is_file()
             or "designer_candidate_submitted" not in outer_wf.checkpoint.pending_wake_reasons
@@ -6427,7 +6498,11 @@ async def verify_directory_workflow_and_live_switching() -> None:
             summary="Sweep symmetric `retry_experiment` path alongside initial `exploration.j2`.",
             supervisor=supervisor,
         )
-        if rework_res["order_status"] != "rework_requested" or not outer_wf.designer_wake.is_set():
+        if (
+            rework_res["order_status"] != "rework_requested"
+            or not outer_wf.designer_wake.is_set()
+            or "designer_candidate_submitted" in outer_wf.checkpoint.pending_wake_reasons
+        ):
             raise AssertionError(f"Expected `review_workflow_candidate(approved=False)` to queue rework: {rework_res}")
 
         round2_order = await execute_design_order(
@@ -6609,10 +6684,26 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         from rich.console import Console
 
+        from forersi.ui.tui.work_progress.i18n import resolve_node_inner_sessions
+
+        hist_only_sessions = resolve_node_inner_sessions(
+            outer_wf.session_directory,
+            outer_wf.exploration_pool.list(),
+            {},
+        )
+        if not any(s.name == inner_live_name for s in hist_only_sessions.get("0", ())):
+            raise AssertionError(
+                f"Expected `history.jsonl` `previous_workflow_spec` to bind #0 to {inner_live_name}: {hist_only_sessions}"
+            )
+
+        outer_wf.save_checkpoint()
         ev_app = WorkProgressApp(outer_wf.session_directory)
         async with ev_app.run_test(size=(150, 36)) as pilot:
+            await pilot.pause()
             ev_app.language = "en"
             ev_app.sync_tab_labels()
+            ev_app.graph.show_items(ev_app.items, ev_app.selected, frozenset(), ev_app.report_paths)
+            en_dag_text = str(ev_app.graph.canvas_surface.render())
             ev_app.team_graph.show_team(ev_snap, live=True)
             await pilot.pause()
             en_team_text = str(ev_app.team_graph.canvas_surface.render())
@@ -6623,6 +6714,8 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
             ev_app.language = "zh"
             ev_app.sync_tab_labels()
+            ev_app.graph.show_items(ev_app.items, ev_app.selected, frozenset(), ev_app.report_paths)
+            zh_dag_text = str(ev_app.graph.canvas_surface.render())
             ev_app.team_graph.show_team(ev_snap, live=True)
             await pilot.pause()
             zh_team_text = str(ev_app.team_graph.canvas_surface.render())
@@ -6671,6 +6764,10 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 or "设计池" not in zh_team_text
                 or "Designer designer" not in prop_text
                 or prop_text.count("Supervisor supervisor") != 1
+                or "Task sessions" not in prop_text
+                or inner_live_name not in prop_text
+                or f"run {inner_live_name}" not in en_dag_text
+                or f"任务 {inner_live_name}" not in zh_dag_text
                 or "Diagnoser pool" not in custom_meta_text
                 or "Synthesizer pool" not in custom_meta_text
                 or "Benchmarker pool" not in custom_meta_text
@@ -6685,7 +6782,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         # Verify standby role config resolution (`saved_standby_role_configs` + `infer_member_role_name`),
         # built-in `rsi-default` Knowledge Base Digest inclusion in `frontier_brief.md`, `Pause`/`Resume`
-        # checkpoint recovery (`designer_conversation_order_id`, non-inflated `rework_rounds` on an
+        # checkpoint recovery (persistent warm `Designer` conversation, non-inflated `rework_rounds` on an
         # interrupted pre-review `in_progress` order, and `active_workflow.json` self-overlay reload),
         # and offline paused termination (`finalize_paused_session_stop`) archiving + reclaiming drafts.
         from forersi.agent_runtimes.saved_transcript import infer_member_role_name
@@ -6740,7 +6837,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         # Simulate an interrupted `in_progress` order before `Supervisor` review (`review_summary=None`),
         # plus an active self-refinement overlay in `runtime/active_workflow.json`, and verify `resume`
-        # restores both `designer_conversation_order_id` and `"pending"` status (no false rework!).
+        # restores `"pending"` status (no false rework!) and context-window-scaled continuous reset tokens.
         self_overlay_dir = scratch / "self-rsi-overlay"
         self_overlay_dir.mkdir(parents=True, exist_ok=True)
         (self_overlay_dir / "workflow.py").write_text(
@@ -6787,7 +6884,6 @@ async def verify_directory_workflow_and_live_switching() -> None:
             assigned_designer="designer",
             candidate_id=cid2,
         )
-        outer_wf.checkpoint.designer_conversation_order_id = d2_id
         outer_wf.save_checkpoint()
 
         resumed_outer = forersi.DefaultRsiWorkflow(
@@ -6805,13 +6901,12 @@ async def verify_directory_workflow_and_live_switching() -> None:
         if (
             recovered_d2.status != "pending"
             or recovered_d2.candidate_id != cid2
-            or resumed_outer.checkpoint.designer_conversation_order_id != d2_id
             or resumed_outer.active_overlay_dir != self_overlay_dir.resolve()
             or "SELF_OVERLAY_ACTIVE" not in rendered_sup_overlay
         ):
             raise AssertionError(
                 f"Expected resume checkpoint recovery to preserve pending status, candidate #{cid2}, "
-                f"designer_conversation_order_id={d2_id}, and self-overlay: {recovered_d2}"
+                f"and self-overlay: {recovered_d2}"
             )
 
         forersi.DefaultRsiWorkflow.finalize_paused_session_stop(
@@ -7195,15 +7290,15 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             "## Metric Progress" not in en_pareto_brief
             or "Baseline 100.0 tok/s (#0) | Strongest 130.0 tok/s (#1, +30% vs baseline, unbeaten across "
             not in en_pareto_brief
-            or "Expected target 200.0 tok/s (-35% vs target)" not in en_pareto_brief
+            or "Expected target" in en_pareto_brief
             or "★best" not in en_mature_section
             or "## 核心指标进展" not in zh_pareto_brief
             or "初始基线 100.0 tok/s（#0） | 当前最强 130.0 tok/s（#1，较基线 +30%，此后 "
             not in zh_pareto_brief
-            or "预期目标 200.0 tok/s（当前最强较预期 -35%）" not in zh_pareto_brief
+            or "预期目标" in zh_pareto_brief
             or "## Metric progress" not in pareto_report_en
-            or "| Condition & metric | Baseline | Strongest node | Expected target |" not in pareto_report_en
-            or "200.0 (-35%)" not in pareto_report_en
+            or "| Condition & metric | Baseline | Strongest node |" not in pareto_report_en
+            or "Expected target" in pareto_report_en
             or "## Exploration Graph" not in en_pareto_brief
             or "├── #1 C1 Spike 1 [mature, Pareto]\n│   └── #21 Balanced Dual Coalesce [mature, Pareto] (+1 retired)\n│       ├── #22 In-Flight Child [experimenting, explorer-2]\n│       └── #27 Unified Coalesce Engine (merge: #21 #2 #28) [mature, Pareto]"
             not in en_pareto_brief
@@ -7235,6 +7330,77 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             raise AssertionError(
                 f"Expected multi-hop Exploration Graph, retired bridge + merge links, and clean Mature Nodes:\n"
                 f"{en_pareto_brief}\n---\n{zh_pareto_brief}"
+            )
+
+        from forersi.workflow_runtimes.trajectory_digest import build_trajectory_digest
+
+        pareto_pool.add(
+            ExplorationItem(
+                name="Truncated Grace Cliff",
+                description="Dropped heaviest request at grace cutoff",
+                parent_exploration_ids=["0"],
+                status="retired",
+                experiment_result="succeeded",
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=58.0,
+                        evidence="39/40 reqs finished at cutoff",
+                    ),
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="interactivity",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=195.0,
+                        evidence="survivorship-biased tail",
+                    ),
+                ],
+            ),
+            task_revision_number=1,
+        )
+        unbanked_id = pareto_pool.add(
+            ExplorationItem(
+                name="Unbanked C1 Winner",
+                description="Full C1 frontier record self-retired unbanked",
+                parent_exploration_ids=["0"],
+                status="retired",
+                experiment_result="succeeded",
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="c1",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=165.0,
+                        evidence="all c1 reqs completed",
+                    ),
+                ],
+            ),
+            task_revision_number=1,
+        )
+        pareto_digest = build_trajectory_digest(pareto_pool.directory.parent)
+        pareto_exp = pareto_digest["explorations"]  # type: ignore[index]
+        pareto_ruler = pareto_exp["ruler_and_protocol_forensics"]  # type: ignore[index]
+        if (
+            not any(
+                row.get("metric") == "interactivity" and row.get("condition") == "c16"
+                for row in pareto_ruler["survivorship_polluted_leaders"]
+            )
+            or not any(
+                "Suspicious cross-node metric collision" in msg
+                for msg in pareto_ruler["measurement_anomalies"]
+            )
+            or not any(row.get("id") == unbanked_id for row in pareto_exp["unbanked_condition_winners"])
+        ):
+            raise AssertionError(
+                f"Expected survivorship-bias and unbanked-winner forensics in trajectory digest: {pareto_exp!r}"
             )
 
         # Verify chart PNG LRU cache, `time` vs `step` X-axis rendering on both templates,

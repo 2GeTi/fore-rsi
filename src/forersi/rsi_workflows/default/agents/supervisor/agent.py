@@ -41,15 +41,16 @@ __all__ = ["SupervisorAgent"]
 class SupervisorAgent(BaseAgent):
     """Lead supervisor owning live Layer-1 oversight, pre-cut-in review, and empirical settlement.
 
-    `Supervisor` inspects primary inner transcripts, codebases, and logs directly via native file
-    and shell tools, operates inner sessions directly in Bash (`forersi` CLI, `.workflow-switch`,
-    and `.supervisor-steer`), and uses lean MCP tools solely for workflow state transitions:
+    `Supervisor` inspects primary inner `transcript.jsonl` trajectories, codebases, and logs
+    directly via native file and shell tools, operates inner-session lifecycles directly in Bash
+    (`forersi` CLI and `runtime/.workflow-switch`), and uses lean MCP tools solely for workflow
+    state transitions:
 
         allocate `<session>/watchdog/<agent>-review-<N>.md`
-            --> inject compact live inner metric-progress, retired-win, protocol, & cohort digest
+            --> inject compact live inner metric-progress, retired-win, protocol, cohort, & transcript digest
             --> render `supervisor/bootstrap.j2` (turn 1) or `supervisor/supervise.j2`
             --> review any `pending_confirmation` candidates (`review_workflow_candidate`)
-            --> start / steer / hot-switch / reload inner session directly via Bash
+            --> start / hot-switch / reload / stop inner session directly via Bash
             --> dispatch non-blocking `dispatch_design_order` to `Designer` when upstream fixes are needed
             --> write supervision report & commit `observe` / `settle_candidate` / `finish`
     """

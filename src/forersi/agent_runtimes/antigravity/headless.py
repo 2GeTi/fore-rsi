@@ -49,6 +49,9 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
     try:
         while not runtime.closed:
             async with runtime.changed:
+                if runtime.step_completed and runtime.steers and not runtime.queue:
+                    runtime.deferred_steers.extend(runtime.steers)
+                    runtime.steers.clear()
                 if runtime.failure is not None or (not runtime.steers and not runtime.queue):
                     runtime.awaiting_turn_start = False
                     runtime.awaiting_start_deadline = None
@@ -124,6 +127,9 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                             if err_tail
                             else f"Antigravity headless turn exited with status {rc}"
                         )
+                if runtime.step_completed and runtime.steers and not runtime.queue:
+                    runtime.deferred_steers.extend(runtime.steers)
+                    runtime.steers.clear()
                 if runtime.failure is not None or (not runtime.steers and not runtime.queue):
                     runtime.workflow_turn_active = False
                 runtime.changed.notify_all()
@@ -164,6 +170,7 @@ async def stop_agy_headless_turn(runtime: AntigravityAgentRuntime) -> None:
         if runtime.headless_active:
             runtime.queue.clear()
             runtime.steers.clear()
+            runtime.deferred_steers.clear()
             runtime.awaiting_turn_start = False
             runtime.awaiting_start_deadline = None
             runtime.active_turn = False

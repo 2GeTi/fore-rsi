@@ -28,10 +28,10 @@
 {% if metric_progress %}
 ## {{ '核心指标进展' if is_zh else 'Metric progress' }}
 
-| {{ '工况与指标' if is_zh else 'Condition & metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '当前最强节点' if is_zh else 'Strongest node' }} | {{ '预期目标' if is_zh else 'Expected target' }} |
-| --- | ---: | ---: | ---: |
+| {{ '工况与指标' if is_zh else 'Condition & metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '当前最强节点' if is_zh else 'Strongest node' }} |
+| --- | ---: | ---: |
 {% for row in metric_progress -%}
-| {{ markdown_cell(row.label) }} | {{ markdown_cell(row.baseline) }} | {{ markdown_cell(row.best) }} | {{ markdown_cell(row.expected) }} |
+| {{ markdown_cell(row.label) }} | {{ markdown_cell(row.baseline) }} | {{ markdown_cell(row.best) }} |
 {% endfor %}
 {% endif %}
 {% if efficiency_cost %}

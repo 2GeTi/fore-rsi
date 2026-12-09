@@ -20,6 +20,7 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.workflow_runtimes.base_agent import (
     AgentState,
     AgentTransientTurnError,
+    BaseAgent,
     extract_quota_errors,
 )
 
@@ -216,7 +217,10 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
         ) -> bool:
             if not workflow.shutting_down:
                 with suppress(OSError, RuntimeError):
-                    await member.reset_conversation()
+                    await member.reset_conversation_if_bloated(
+                        max_prompt_tokens=BaseAgent.CONTINUOUS_CONVERSATION_RESET_TOKENS,
+                        continuous=True,
+                    )
             return await member.review_progress(
                 active_revision,
                 wake_reasons=reasons,
