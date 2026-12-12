@@ -1381,6 +1381,29 @@ async def verify_dormant_pane_and_persistent_ipc(
                         agy_auth_Peers.append(peer_rt)
 
                     gate_runtimes = [hl_agy_rt, *agy_auth_Peers]
+                    auth_transitions: list[bool] = []
+                    for rt_member in gate_runtimes:
+                        rt_member.on_auth_required_changed = auth_transitions.append
+
+                    from forersi.config import WorkflowConfig
+                    from forersi.ui.tui.work_progress.agent_team_graph import (
+                        build_agent_team_snapshot,
+                    )
+                    from forersi.workflows.default.workflow import DefaultWorkflow
+
+                    auth_wf_dir = tmp_root / "auth-indicator-session"
+                    auth_wf = DefaultWorkflow(WorkflowConfig(harness="agy"), auth_wf_dir)
+                    coord_cls = auth_wf.agent_roles["Coordinator"]
+                    coord_member = coord_cls(
+                        "coordinator",
+                        auth_wf.workgroups.global_workgroup,
+                        AgentConfig(harness="agy"),
+                        workflow=auth_wf,
+                    )
+                    auth_wf.workgroups.global_workgroup.agents["coordinator"] = coord_member
+                    hl_agy_rt.on_auth_required_changed = (
+                        lambda req: auth_wf.set_harness_auth_required("agy", req)
+                    )
 
                     async def run_gated_agy_turn(idx: int, rt_member: AntigravityAgentRuntime) -> None:
                         await rt_member.send_message(f"Post-switch account turn {idx}", mode="queue")
@@ -1392,6 +1415,30 @@ async def verify_dormant_pane_and_persistent_ipc(
                             if agy_models_log.is_file() and agy_models_log.read_text(encoding="utf-8").strip():
                                 break
                             await asyncio.sleep(0.05)
+                        deadline_badge = time.monotonic() + 2.0
+                        while "agy" not in auth_wf.auth_required_harnesses and time.monotonic() < deadline_badge:
+                            await asyncio.sleep(0.02)
+                        if auth_wf.effective_sidebar_state(coord_member) != "auth_required":
+                            raise AssertionError(
+                                "Expected Coordinator sidebar state to switch to `auth_required` while signed out."
+                            )
+                        raw_auth_states = json.loads(
+                            (auth_wf.runtime_directory / "agent_states.json").read_text(encoding="utf-8")
+                        )
+                        auth_team_snap = build_agent_team_snapshot(
+                            raw_auth_states,
+                            None,
+                            items=(),
+                            explorer_slots=None,
+                            watchdog_review_count=0,
+                        )
+                        if (
+                            auth_team_snap.auth_required_harnesses != ("agy",)
+                            or auth_team_snap.members[0].state != "auth_required"
+                        ):
+                            raise AssertionError(
+                                f"Expected `agent_states.json` to project Coordinator `auth_required`: {raw_auth_states}"
+                            )
                         mid_calls = [
                             json.loads(line)
                             for line in agy_hl_log.read_text(encoding="utf-8").splitlines()
@@ -1411,6 +1458,16 @@ async def verify_dormant_pane_and_persistent_ipc(
                         ),
                         timeout=20.0,
                     )
+                    if (
+                        auth_wf.auth_required_harnesses
+                        or auth_wf.effective_sidebar_state(coord_member) != "ready"
+                        or True not in auth_transitions
+                        or auth_transitions[-1] is not False
+                    ):
+                        raise AssertionError(
+                            f"Expected Coordinator `auth_required` to auto-clear after re-login: "
+                            f"harnesses={auth_wf.auth_required_harnesses}, transitions={auth_transitions}"
+                        )
                     post_switch_calls = [
                         json.loads(line)
                         for line in agy_hl_log.read_text(encoding="utf-8").splitlines()

@@ -684,6 +684,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Monitoring {item}": "监控 {item} 实验",
     "Ready": "就绪",
     "Queued": "排队中",
+    "Sign in required": "需登录",
+    "Sign in required ({harnesses})": "需登录（{harnesses}）",
     "Idle": "休眠",
     "Finished": "已结束",
     "{count} reviews": "已发 {count} 份报告",

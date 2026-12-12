@@ -95,6 +95,7 @@ class AgentRuntime(ABC):
         self.agent_config = agent_config
         self.live_model_selection: tuple[str, str | None] | None = None
         self.on_model_selection_changed: Callable[[], None] | None = None
+        self.on_auth_required_changed: Callable[[bool], None] | None = None
         self.on_entry_pane_activated: Callable[[], None] | None = None
         self.ephemeral_subagent_count: Callable[[], int] | None = None
         self.tool_mcp_host = tool_mcp_host
@@ -753,6 +754,11 @@ class AgentRuntime(ABC):
     def native_active_subagents(self) -> int:
         """Return the number of native CLI subagents currently running inside this runtime."""
         return 0
+
+    def notify_auth_required(self, required: bool) -> None:
+        """Report whether this member's CLI backend currently requires interactive sign-in."""
+        if self.on_auth_required_changed is not None:
+            self.on_auth_required_changed(required)
 
     def model_selection(self) -> tuple[str | None, str | None]:
         """Return the native pane's reported model and effort, falling back to launch settings."""

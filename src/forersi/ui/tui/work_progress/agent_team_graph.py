@@ -124,6 +124,7 @@ class AgentTeamSnapshot:
     control_pools: tuple[str, ...] = ()
     pool_queues: tuple[tuple[str, tuple[str, ...]], ...] = ()
     active_links: tuple[tuple[str, str], ...] = ()
+    auth_required_harnesses: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -566,14 +567,19 @@ class AgentTeamGraph(CanvasPanScrollView):
         """Build a four-row entry or oversight card with its model in the border."""
         eff_state = effective_member_state(member.state, live=live, completed=completed)
         working = live and eff_state in ("running", "queued")
+        auth_needed = eff_state == "auth_required"
         is_entry = member.workgroup == "global"
         color = (
             COLOR_ROSE
             if eff_state == "failed"
             else (
-                COLOR_LAVENDER
-                if is_entry
-                else (COLOR_SKY if working else "default")
+                COLOR_AMBER
+                if auth_needed
+                else (
+                    COLOR_LAVENDER
+                    if is_entry
+                    else (COLOR_SKY if working else "default")
+                )
             )
         )
         muted = eff_state in ("paused", "sleeping", "retired") and not working
@@ -589,17 +595,17 @@ class AgentTeamGraph(CanvasPanScrollView):
             width=width,
         )
         status_text = self.describe_member_activity(member, eff_state)
-        if review_count > 0 and not working:
+        if review_count > 0 and not working and not auth_needed:
             reviews_note = self.app.tr("{count} reviews").format(count=review_count)
             status_text = f"{status_text} · {reviews_note}"
 
-        base_glyph = "✕" if eff_state == "failed" else "○"
+        base_glyph = "✕" if eff_state == "failed" else ("!" if auth_needed else "○")
         status_style = (
             "dim"
             if muted
             else (
                 f"bold {color}"
-                if working and color != "default"
+                if (working or auth_needed) and color != "default"
                 else (color if color != "default" else "")
             )
         )
@@ -643,8 +649,13 @@ class AgentTeamGraph(CanvasPanScrollView):
         """Build a 4-row member card inside a Column 0 auxiliary sub-pool (`Oversight` / `Review`)."""
         eff_state = effective_member_state(member.state, live=live, completed=completed)
         working = live and eff_state in ("running", "queued")
+        auth_needed = eff_state == "auth_required"
         active_color = COLOR_SKY if member.workgroup == "watchdogs" else COLOR_AMBER
-        color = COLOR_ROSE if eff_state == "failed" else (active_color if working else "default")
+        color = (
+            COLOR_ROSE
+            if eff_state == "failed"
+            else (COLOR_AMBER if auth_needed else (active_color if working else "default"))
+        )
         muted = eff_state in ("paused", "sleeping") and not working
         item_badge = " ".join(f"#{eid}" for eid in member.item_ids) if working else ""
         member_model = format_member_model(member)
@@ -660,11 +671,19 @@ class AgentTeamGraph(CanvasPanScrollView):
             width=width,
         )
         status_text = self.describe_member_activity(member, eff_state)
-        if review_count > 0 and not working:
+        if review_count > 0 and not working and not auth_needed:
             reviews_note = self.app.tr("{count} reviews").format(count=review_count)
             status_text = f"{status_text} · {reviews_note}"
-        base_glyph = "✕" if eff_state == "failed" else "○"
-        status_style = "dim" if muted else (f"bold {active_color}" if working else "")
+        base_glyph = "✕" if eff_state == "failed" else ("!" if auth_needed else "○")
+        status_style = (
+            "dim"
+            if muted
+            else (
+                f"bold {COLOR_AMBER}"
+                if auth_needed
+                else (f"bold {active_color}" if working else "")
+            )
+        )
 
         def build_interior(spinner: str | None) -> list[Text]:
             glyph = spinner if (spinner is not None and working) else base_glyph
@@ -714,6 +733,8 @@ class AgentTeamGraph(CanvasPanScrollView):
 
         if ex_state == "failed":
             color, muted = COLOR_ROSE, False
+        elif ex_state == "auth_required":
+            color, muted = COLOR_AMBER, False
         elif working:
             color, muted = COLOR_BLUE, False
         elif is_queued:
@@ -752,11 +773,15 @@ class AgentTeamGraph(CanvasPanScrollView):
             right=Text(item_badge, style=badge_style, no_wrap=True),
             width=width,
         )
-        base_ex_glyph = "✕" if ex_state == "failed" else "○"
+        base_ex_glyph = "✕" if ex_state == "failed" else ("!" if ex_state == "auth_required" else "○")
         ex_status_style = (
-            f"bold {COLOR_BLUE}"
-            if working
-            else (COLOR_SKY if awaiting_exp else ("dim" if muted else ""))
+            f"bold {COLOR_AMBER}"
+            if ex_state == "auth_required"
+            else (
+                f"bold {COLOR_BLUE}"
+                if working
+                else (COLOR_SKY if awaiting_exp else ("dim" if muted else ""))
+            )
         )
 
         def build_interior(spinner: str | None) -> list[Text]:
@@ -811,6 +836,8 @@ class AgentTeamGraph(CanvasPanScrollView):
 
         if eff_state == "failed":
             color, muted = COLOR_ROSE, False
+        elif eff_state == "auth_required":
+            color, muted = COLOR_AMBER, False
         elif working or member.leased_units:
             color, muted = COLOR_SKY, False
         elif eff_state == "ready" and live:
@@ -842,11 +869,19 @@ class AgentTeamGraph(CanvasPanScrollView):
             width=width,
         )
         status_text = self.describe_member_activity(member, eff_state)
-        base_glyph = "✕" if eff_state == "failed" else "○"
+        base_glyph = "✕" if eff_state == "failed" else ("!" if eff_state == "auth_required" else "○")
         status_style = (
             "dim"
             if muted
-            else (f"bold {COLOR_SKY}" if working else (COLOR_GREEN if color == COLOR_GREEN else ""))
+            else (
+                f"bold {COLOR_AMBER}"
+                if eff_state == "auth_required"
+                else (
+                    f"bold {COLOR_SKY}"
+                    if working
+                    else (COLOR_GREEN if color == COLOR_GREEN else "")
+                )
+            )
         )
 
         def build_interior(spinner: str | None) -> list[Text]:
@@ -1004,6 +1039,13 @@ class AgentTeamGraph(CanvasPanScrollView):
                 return f"{label} · {sub_note}"
             return label
 
+        if eff_state == "auth_required":
+            if member.workgroup == "global" and self.snapshot.auth_required_harnesses:
+                return self.app.tr("Sign in required ({harnesses})").format(
+                    harnesses=", ".join(self.snapshot.auth_required_harnesses)
+                )
+            return self.app.tr("Sign in required")
+
         if eff_state != "paused":
             if member.slot_stage == "await_experiment" and item_tag:
                 if member.item_id in queued_ids:
@@ -1017,6 +1059,7 @@ class AgentTeamGraph(CanvasPanScrollView):
         state_labels = {
             "ready": "Ready",
             "queued": "Queued",
+            "auth_required": "Sign in required",
             "sleeping": "Idle",
             "paused": "Paused",
             "retired": "Finished",
@@ -1465,6 +1508,11 @@ def build_agent_team_snapshot(
 
     members: list[AgentMemberSnapshot] = []
     seen: set[tuple[str, str]] = set()
+    auth_harnesses: set[str] = set()
+    if isinstance(raw_states, Mapping) and isinstance(raw_states.get("auth_required_harnesses"), list):
+        for raw_h in raw_states["auth_required_harnesses"]:
+            if isinstance(raw_h, str) and raw_h.strip():
+                auth_harnesses.add(raw_h.strip())
     raw_list: Sequence[Any] = (
         raw_states.get("members", ())
         if isinstance(raw_states, Mapping) and isinstance(raw_states.get("members"), list)
@@ -1477,6 +1525,8 @@ def build_agent_team_snapshot(
         ag = str(raw.get("agent") or "")
         role = str(raw.get("role") or "")
         state = str(raw.get("state") or "ready")
+        if state == "auth_required" and isinstance(raw.get("harness"), str) and raw["harness"].strip():
+            auth_harnesses.add(raw["harness"].strip())
         if not wg or not ag or not role:
             continue
         seen.add((wg, ag))
@@ -1590,6 +1640,7 @@ def build_agent_team_snapshot(
         control_pools=tuple(control_pools),
         pool_queues=tuple((wg, tuple(qs)) for wg, qs in pool_queues.items() if qs),
         active_links=tuple(active_links),
+        auth_required_harnesses=tuple(sorted(auth_harnesses)),
     )
 
 

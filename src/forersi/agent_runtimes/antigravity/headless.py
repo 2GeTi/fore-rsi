@@ -81,6 +81,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 executable,
                 env,
                 cancel_check=lambda: runtime.closed or runtime.completed_step_cancelled,
+                on_auth_state_change=lambda ok: runtime.notify_auth_required(not ok),
             )
             process, job = await spawn_headless_tree(
                 command,
@@ -139,6 +140,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                         )
                     if is_agy_session_auth_error(runtime.failure):
                         invalidate_agy_headless_auth(executable)
+                        runtime.notify_auth_required(True)
                 if runtime.step_completed and runtime.steers and not runtime.queue:
                     runtime.deferred_steers.extend(runtime.steers)
                     runtime.steers.clear()

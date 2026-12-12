@@ -1548,6 +1548,25 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         assert!(zh_text.contains("重载配置"), "{zh_text}");
         assert!(state.hits.sidebar_resume.is_empty());
 
+        // Expired login projects `"auth_required"` (`coordinator  需登录`) onto Coordinator in sidebar.
+        let mut auth_snap = snap.clone();
+        auth_snap.panes[1]
+            .tokens
+            .retain(|(k, _)| k != "forersi_state");
+        auth_snap.panes[1]
+            .tokens
+            .push(("forersi_state".into(), "auth_required".into()));
+        let mut auth_surface = surface();
+        auth_surface.projection_revision = auth_snap.revision;
+        state.set_snapshot(Box::new(auth_snap));
+        state.set_pane_surface(auth_surface);
+        let auth_frame = state
+            .compose(106, 30)
+            .expect("compose auth-required sidebar")
+            .frame;
+        let auth_text = rendered_lines(&auth_frame).join("\n");
+        assert!(auth_text.contains("coordinator  需登录"), "{auth_text}");
+
         // Advertising a resumable session pins workflow status + `▶ 恢复运行` above the footer.
         let resume_session_dir = temp_dir.join("resumable-session");
         snap.panes[0].tokens.push((

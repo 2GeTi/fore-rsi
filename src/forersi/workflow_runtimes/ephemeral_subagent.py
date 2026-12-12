@@ -91,21 +91,40 @@ async def delegate_subagent(
         if effective_effort is None:
             effective_effort = caller_cfg.effort
     if not await runtime_class.can_open_standby(model=clean_model):
+        if any(
+            member.agent_runtime.harness_name == canonical
+            for wg in caller.base_workflow.workgroups.values()
+            for member in wg.agents.values()
+        ):
+            caller.base_workflow.set_harness_auth_required(canonical, True)
         raise ToolError(
             f"Target subagent harness {canonical!r} is not installed or signed in on this host"
             + (f" for model {clean_model!r}." if clean_model else ".")
         )
     executable = await runtime_class.ensure_installed()
 
-    async with caller.acquire_subagent_slot():
-        result = await runtime_class.run_ephemeral_subagent(
-            executable,
-            prompt=prompt,
-            cwd=cwd,
-            model=clean_model,
-            effort=effective_effort,
-            timeout_seconds=float(timeout_seconds),
+    try:
+        async with caller.acquire_subagent_slot():
+            result = await runtime_class.run_ephemeral_subagent(
+                executable,
+                prompt=prompt,
+                cwd=cwd,
+                model=clean_model,
+                effort=effective_effort,
+                timeout_seconds=float(timeout_seconds),
+            )
+    except ToolError as error:
+        from forersi.workflow_runtimes.base_agent import (
+            INVALID_API_KEY_RE,
+            SESSION_AUTH_EXPIRED_RE,
         )
+
+        detail = str(error)
+        if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
+            caller.base_workflow.set_harness_auth_required(canonical, True)
+        raise
+    if not result.timed_out:
+        caller.base_workflow.set_harness_auth_required(canonical, False)
 
     transcript_path = write_ephemeral_audit_log(
         caller,

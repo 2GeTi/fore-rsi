@@ -1631,6 +1631,12 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 label += f" ({self.tr('New explorations paused' if active else 'Paused')})"
             segments.append(Text(label, style="bold"))
 
+        if self.show_live_progress and self.team_snapshot.auth_required_harnesses:
+            harnesses_text = ", ".join(self.team_snapshot.auth_required_harnesses)
+            auth_label = self.tr("Sign in required ({harnesses})").format(harnesses=harnesses_text)
+            segments.append(Text(f"! {auth_label}", style=f"bold {COLOR_AMBER}"))
+            details.append(auth_label)
+
         if self.show_live_progress and self.session_progress.experiment_blocker:
             title = self.tr("Experiment team blocked")
             reason = " ".join(self.session_progress.experiment_blocker.split())

@@ -46,6 +46,7 @@ __all__ = [
     "AGY_HEADLESS_AUTH_STATE_FILENAME",
     "ensure_agy_headless_auth",
     "has_fresh_agy_auth_stamp",
+    "has_unauthenticated_agy_auth_stamp",
     "invalidate_agy_headless_auth",
     "is_agy_session_auth_error",
     "probe_agy_account_models",
@@ -79,6 +80,7 @@ async def ensure_agy_headless_auth(
     cancel_check: Callable[[], bool] | None = None,
     wait_timeout_seconds: float | None = None,
     poll_interval_seconds: float | None = None,
+    on_auth_state_change: Callable[[bool], None] | None = None,
 ) -> None:
     """Coordinate non-browser `agy models` verification across processes before spawning `agy --print`.
 
@@ -88,9 +90,19 @@ async def ensure_agy_headless_auth(
     lock and waits quietly for fresh credentials when logged out so concurrent workers never pop
     duplicate OAuth browser tabs.
     """
+    notified_state: bool | None = None
+
+    def notify(authenticated: bool) -> None:
+        nonlocal notified_state
+        if on_auth_state_change is not None and notified_state is not authenticated:
+            notified_state = authenticated
+            on_auth_state_change(authenticated)
+
     if environment.get("AGY_ADC_AUTH", "").lower() == "true" or environment.get("GEMINI_API_KEY"):
+        notify(True)
         return
     if has_fresh_agy_auth_stamp(executable):
+        notify(True)
         return
 
     effective_wait = (
@@ -107,15 +119,19 @@ async def ensure_agy_headless_auth(
         executable=executable,
         cancel_check=cancel_check,
         deadline=deadline,
+        on_unauthenticated_peer=lambda: notify(False),
     ) as already_verified:
         if already_verified or has_fresh_agy_auth_stamp(executable):
+            notify(True)
             return
         if await probe_agy_account_models(executable, environment):
             write_agy_auth_stamp(executable, status="ok")
+            notify(True)
             return
 
         write_agy_auth_stamp(executable, status="unauthenticated")
         clear_stale_agy_auth_probe_cache()
+        notify(False)
         remaining = max(1.0, deadline - time.monotonic())
         logger.warning(
             "Antigravity is not signed in; holding headless turns under singleflight auth gate "
@@ -130,6 +146,7 @@ async def ensure_agy_headless_auth(
             )
             if await probe_agy_account_models(executable, environment):
                 write_agy_auth_stamp(executable, status="ok")
+                notify(True)
                 logger.info("Antigravity fresh account login detected; resuming headless turns.")
                 return
 
@@ -182,6 +199,7 @@ async def acquire_agy_auth_singleflight(
     executable: Path,
     cancel_check: Callable[[], bool] | None,
     deadline: float,
+    on_unauthenticated_peer: Callable[[], None] | None = None,
 ) -> AsyncGenerator[bool]:
     """Acquire in-process and OS file locks, yielding `True` early if a peer already verified auth."""
     loop = asyncio.get_running_loop()
@@ -189,6 +207,9 @@ async def acquire_agy_auth_singleflight(
     if async_lock is None:
         async_lock = asyncio.Lock()
         LOOP_AUTH_LOCKS[loop] = async_lock
+
+    if on_unauthenticated_peer is not None and has_unauthenticated_agy_auth_stamp(executable):
+        on_unauthenticated_peer()
 
     async with async_lock:
         if cancel_check is not None and cancel_check():
@@ -213,6 +234,10 @@ async def acquire_agy_auth_singleflight(
                 if try_lock_file_nonblocking(handle):
                     locked = True
                     break
+                if on_unauthenticated_peer is not None and has_unauthenticated_agy_auth_stamp(
+                    executable
+                ):
+                    on_unauthenticated_peer()
                 if time.monotonic() >= deadline:
                     raise RuntimeError(
                         "Antigravity authentication unavailable: timed out waiting for "
@@ -293,6 +318,12 @@ def has_fresh_agy_auth_stamp(
         return False
     age = time.time() - float(verified_at)
     return 0.0 <= age <= ttl_seconds
+
+
+def has_unauthenticated_agy_auth_stamp(executable: Path) -> bool:
+    """Return whether `agy_headless_auth.json` currently records `executable` as unauthenticated."""
+    entry = read_agy_auth_state().get(agy_auth_key(executable))
+    return isinstance(entry, dict) and entry.get("status") == "unauthenticated"
 
 
 def write_agy_auth_stamp(executable: Path, *, status: str) -> None:

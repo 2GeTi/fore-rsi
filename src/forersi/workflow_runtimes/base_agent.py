@@ -371,6 +371,11 @@ class BaseAgent:
         )
         self.sync_extra_role_tools(workflow.extra_role_tools(self), initial=True)
         self.agent_runtime.on_model_selection_changed = workflow.publish_agent_states
+        self.agent_runtime.on_auth_required_changed = (
+            lambda required: workflow.set_harness_auth_required(
+                self.agent_runtime.harness_name, required
+            )
+        )
         self.agent_runtime.on_entry_pane_activated = self.promote_paused_entry_state
         self.agent_runtime.ephemeral_subagent_count = lambda: self.active_ephemeral_subagents
 
@@ -596,6 +601,9 @@ class BaseAgent:
                     sent_this_attempt = True
                     await self.wait_for_settle()
                     self.model_verified = True
+                    self.base_workflow.set_harness_auth_required(
+                        self.agent_runtime.harness_name, False
+                    )
                     prompt_accepted = True
                 except TURN_RUNTIME_EXCEPTIONS as error:
                     accepted_this_attempt = sent_this_attempt and self.agent_runtime.last_prompt_accepted
@@ -689,6 +697,9 @@ class BaseAgent:
                     sent_this_attempt = True
                     await self.wait_for_settle()
                     self.model_verified = True
+                    self.base_workflow.set_harness_auth_required(
+                        self.agent_runtime.harness_name, False
+                    )
                     return
                 except TURN_RUNTIME_EXCEPTIONS as error:
                     accepted_this_attempt = sent_this_attempt and self.agent_runtime.last_prompt_accepted
@@ -752,6 +763,11 @@ class BaseAgent:
         while True:
             if self.base_workflow.shutting_down or self.state in (AgentState.RETIRED, AgentState.FAILED):
                 raise error
+            detail = str(error).strip() or type(error).__name__
+            if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
+                self.base_workflow.set_harness_auth_required(
+                    self.agent_runtime.harness_name, True
+                )
             typed_error, base_delay = classify_turn_error(
                 label, error, model_verified=self.model_verified
             )
@@ -943,7 +959,9 @@ class BaseAgent:
         if self.state != state:
             self.state = state
             self.base_workflow.publish_agent_states()
-            await self.agent_runtime.publish_agent_state_to_pane(state.value)
+            await self.agent_runtime.publish_agent_state_to_pane(
+                self.base_workflow.effective_sidebar_state(self)
+            )
 
     def promote_paused_entry_state(self) -> None:
         """Promote a standby `PAUSED` entry agent to `READY` when its interactive CLI wakes."""
@@ -1101,6 +1119,9 @@ class BaseAgent:
         async def observed(*args: object, **kwargs: object) -> dict[str, object]:
             # Bind to the step active when the call began so late completions never leak across steps.
             step_tool_calls = self.active_step_calls
+            self.base_workflow.set_harness_auth_required(
+                self.agent_runtime.harness_name, False
+            )
             try:
                 result = await tool(*args, **kwargs)
             except ToolError as error:

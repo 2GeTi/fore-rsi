@@ -228,6 +228,9 @@ class BaseWorkflow(ABC):
         self.standby_saw_attached_client: bool = False
         self.standby_unattached_since: float | None = None
         self.parent_usage_listener: Callable[[], None] | None = None
+        self.parent_auth_listener: Callable[[str, bool], None] | None = None
+        self.auth_required_harnesses: set[str] = set()
+        self.auth_badge_sync_tasks: set[asyncio.Task[None]] = set()
 
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
         """Bind read-only prior sessions supplied via `--reference` onto this workflow."""
@@ -963,6 +966,57 @@ class BaseWorkflow(ABC):
             f"Unknown team member {raw_member!r} (eligible members: {known_members})."
         )
 
+    def effective_sidebar_state(self, agent: BaseAgent) -> str:
+        """Return `agent`'s published state, surfacing `'auth_required'` on entry/Coordinator and affected backends."""
+        raw = agent.state.value
+        if self.shutting_down or raw in ("retired", "failed", "paused"):
+            return raw
+        if self.auth_required_harnesses and (
+            agent.agent_runtime.harness_name in self.auth_required_harnesses
+            or agent.agent_runtime.is_entry_pane
+            or agent.role_name == "Coordinator"
+        ):
+            return "auth_required"
+        return raw
+
+    def set_harness_auth_required(self, harness_name: str, required: bool) -> None:
+        """Update live sign-in-required status for `harness_name` and refresh Coordinator/sidebar badges."""
+        key = harness_name.strip().lower()
+        if not key:
+            return
+        changed = False
+        if required:
+            if key not in self.auth_required_harnesses:
+                self.auth_required_harnesses.add(key)
+                changed = True
+        elif key in self.auth_required_harnesses:
+            self.auth_required_harnesses.discard(key)
+            changed = True
+        if self.parent_auth_listener is not None:
+            self.parent_auth_listener(key, required)
+        if not changed:
+            return
+        self.publish_agent_states()
+        if self.standby or self.shutting_down:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.sync_sidebar_auth_badges())
+        self.auth_badge_sync_tasks.add(task)
+        task.add_done_callback(self.auth_badge_sync_tasks.discard)
+
+    async def sync_sidebar_auth_badges(self) -> None:
+        """Push `effective_sidebar_state` to every mounted terminal pane (including `Coordinator`)."""
+        for wg in self.workgroups.values():
+            for agent in list(wg.agents.values()):
+                if agent.agent_runtime.pane_id is None or self.shutting_down:
+                    continue
+                await agent.agent_runtime.publish_agent_state_to_pane(
+                    self.effective_sidebar_state(agent)
+                )
+
     def publish_agent_states(self, *, paused_all: bool = False) -> None:
         """Persist `<session>/runtime/agent_states.json` for real-time `Agent team` visualization."""
         if self.standby or self.storage_abandoned or (self.shutting_down and not paused_all):
@@ -982,7 +1036,7 @@ class BaseWorkflow(ABC):
                 state_val = (
                     "paused"
                     if (paused_all and agent.state.value != "failed")
-                    else agent.state.value
+                    else self.effective_sidebar_state(agent)
                 )
                 members.append(
                     {
@@ -1023,6 +1077,8 @@ class BaseWorkflow(ABC):
 
         payload_obj: dict[str, object] = {"members": members}
         if not paused_all:
+            if self.auth_required_harnesses:
+                payload_obj["auth_required_harnesses"] = sorted(self.auth_required_harnesses)
             with suppress(Exception):
                 for key, val in self.team_graph_metadata().items():
                     if key != "members" and val:
@@ -1198,6 +1254,7 @@ class BaseWorkflow(ABC):
             parent_node_id=clean_node_id,
         )
         runner.workflow.parent_usage_listener = self.refresh_from_subworkflow_usage
+        runner.workflow.parent_auth_listener = self.set_harness_auth_required
         upsert_subworkflow_binding(
             self.session_directory,
             SubworkflowBinding(

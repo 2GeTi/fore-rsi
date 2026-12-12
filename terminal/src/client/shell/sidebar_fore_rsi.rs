@@ -1526,15 +1526,19 @@ fn render_row(
             let state_color = match agent_state {
                 Some("ready") => palette.blue,
                 Some("running") => palette.green,
-                Some("queued" | "pausing") => palette.yellow,
+                Some("auth_required" | "queued" | "pausing") => palette.yellow,
                 Some("sleeping" | "paused") => palette.overlay1,
                 Some("retired") => palette.overlay0,
                 Some("failed") => palette.red,
                 _ => palette.subtext0,
             };
-            let status = agent
-                .map(|agent| agent.agent_status)
-                .unwrap_or(crate::api::schema::AgentStatus::Unknown);
+            let status = if agent_state == Some("auth_required") {
+                crate::api::schema::AgentStatus::Blocked
+            } else {
+                agent
+                    .map(|agent| agent.agent_status)
+                    .unwrap_or(crate::api::schema::AgentStatus::Unknown)
+            };
             let status_icon = status_icon(status, context.config.status_indicators);
             let status_icon_width = display_width(status_icon);
             let avail_text_w = content
@@ -2721,12 +2725,16 @@ fn localized_group_label(label: &str, is_zh: bool) -> Cow<'_, str> {
 
 fn compact_agent_state(state: &str, is_zh: bool) -> &str {
     if !is_zh {
-        return state;
+        return match state {
+            "auth_required" => "sign in",
+            _ => state,
+        };
     }
     match state {
         "ready" => "就绪",
         "queued" => "排队",
         "running" => "运行",
+        "auth_required" => "需登录",
         "sleeping" => "休眠",
         "pausing" | "paused" => "暂停",
         "retired" => "结束",
@@ -2737,12 +2745,16 @@ fn compact_agent_state(state: &str, is_zh: bool) -> &str {
 
 fn localized_agent_state(state: &str, is_zh: bool) -> &str {
     if !is_zh {
-        return state;
+        return match state {
+            "auth_required" => "sign in required",
+            _ => state,
+        };
     }
     match state {
         "ready" => "就绪",
         "queued" => "排队中",
         "running" => "运行中",
+        "auth_required" => "需登录",
         "sleeping" => "休眠",
         "pausing" => "暂停中",
         "paused" => "已暂停",
