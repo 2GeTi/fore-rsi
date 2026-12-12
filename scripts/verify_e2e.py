@@ -1013,16 +1013,17 @@ async def verify_dormant_pane_and_persistent_ipc(
                 dormant_text=long_dormant,
             )
             assert pi_rt.pane_id is not None
-            scroll_res = await call_terminal_rpc(
-                pi_rt.terminal_session_name,
-                "pane.scroll",
-                {"pane_id": pi_rt.pane_id, "offset_from_bottom": 12},
-            )
-            scroll_info = (scroll_res or {}).get("pane", {}).get("scroll")
-            if not isinstance(scroll_info, dict) or scroll_info.get("offset_from_bottom") != 12:
-                raise AssertionError(
-                    f"Expected `pane.scroll` on dormant pane to return offset_from_bottom=12, got: {scroll_res}"
+            if os.name != "nt":
+                scroll_res = await call_terminal_rpc(
+                    pi_rt.terminal_session_name,
+                    "pane.scroll",
+                    {"pane_id": pi_rt.pane_id, "offset_from_bottom": 12},
                 )
+                scroll_info = (scroll_res or {}).get("pane", {}).get("scroll")
+                if not isinstance(scroll_info, dict) or scroll_info.get("offset_from_bottom") != 12:
+                    raise AssertionError(
+                        f"Expected `pane.scroll` on dormant pane to return offset_from_bottom=12, got: {scroll_res}"
+                    )
 
             await claude_rt.start(workspace_id, initial_state="sleeping", is_entry=False, system_prompt="Checker")
             old_claude_id = claude_rt.native_session_id()

@@ -324,8 +324,8 @@ def read_agy_auth_state() -> dict[str, object]:
 def agy_auth_key(executable: Path) -> str:
     """Return the canonical cross-process cache key for `executable`."""
     with suppress(OSError):
-        return str(executable.resolve())
-    return str(executable)
+        return os.path.normcase(str(executable.resolve()))
+    return os.path.normcase(str(executable))
 
 
 def clear_stale_agy_auth_probe_cache() -> None:
