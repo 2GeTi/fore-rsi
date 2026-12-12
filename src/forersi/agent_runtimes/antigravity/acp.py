@@ -4,9 +4,9 @@
 """Antigravity authentication probe and transcript label formatting helpers."""
 
 import asyncio
-import os
 import re
 from collections.abc import Mapping
+from contextlib import suppress
 from importlib.metadata import version
 from pathlib import Path
 from typing import cast
@@ -38,31 +38,55 @@ async def check_auth_method(
     `AGY_ADC_AUTH=true` (`agent-platform`) and `GEMINI_API_KEY` (`gemini-api-key`) modes.
 
     Auth probe flow:
-        strip `ANTIGRAVITY_*` env --> spawn `agy acp --stdio --process-per-session`
+        strip `ANTIGRAVITY_*` env --> spawn windowless `agy acp --stdio --process-per-session`
             --> `connection.initialize` --> `connection.authenticate(method_id)` --> True | False
     """
-    from acp import PROTOCOL_VERSION, Client, RequestError, schema, spawn_agent_process
+    from acp import (
+        PROTOCOL_VERSION,
+        Client,
+        RequestError,
+        connect_to_agent,
+        default_environment,
+        schema,
+    )
 
-    clean_env = {
-        key: value
-        for key, value in environment.items()
-        if not key.startswith("ANTIGRAVITY_")
-    }
-    transport_kwargs: dict[str, object] = {"stderr": asyncio.subprocess.DEVNULL}
-    if os.name == "nt":
-        transport_kwargs["creationflags"] = BACKGROUND_PROCESS_FLAGS
-    process = spawn_agent_process(
-        cast(Client, AuthProbeClient()),
-        str(executable),
-        "acp",
-        "--stdio",
-        "--process-per-session",
-        env=clean_env,
-        cwd=Path.cwd(),
-        transport_kwargs=transport_kwargs,
+    clean_env = dict(default_environment())
+    clean_env.update(
+        {
+            key: value
+            for key, value in environment.items()
+            if not key.startswith("ANTIGRAVITY_")
+        }
     )
     try:
-        async with asyncio.timeout(20), process as (connection, _):
+        process = await asyncio.create_subprocess_exec(
+            str(executable),
+            "acp",
+            "--stdio",
+            "--process-per-session",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=clean_env,
+            cwd=str(Path.cwd()),
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+    except OSError:
+        return False
+
+    if process.stdin is None or process.stdout is None:
+        with suppress(OSError, ProcessLookupError):
+            process.kill()
+        await process.wait()
+        return False
+
+    connection = connect_to_agent(
+        cast(Client, AuthProbeClient()),
+        process.stdin,
+        process.stdout,
+    )
+    try:
+        async with asyncio.timeout(20):
             await connection.initialize(
                 protocol_version=PROTOCOL_VERSION,
                 client_info=schema.Implementation(
@@ -71,8 +95,23 @@ async def check_auth_method(
             )
             await connection.authenticate(method_id=method_id)
             return True
-    except (OSError, RequestError, TimeoutError, RuntimeError):
+    except (OSError, EOFError, RequestError, TimeoutError, RuntimeError):
         return False
+    finally:
+        with suppress(Exception):
+            await connection.close()
+        with suppress(Exception):
+            process.stdin.close()
+            await asyncio.wait_for(process.stdin.wait_closed(), timeout=2.0)
+        if process.returncode is None:
+            with suppress(OSError, ProcessLookupError):
+                process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=2.0)
+            except TimeoutError:
+                with suppress(OSError, ProcessLookupError):
+                    process.kill()
+                await process.wait()
 
 
 def extract_user_request(content: str) -> str:
