@@ -127,7 +127,7 @@ forersi --session sglang-throughput \
 
 Each startup option can be customized or omitted to use its default:
 
-- `--workflow`: Workflow to run (`default`, `inference`, `rsi-default`, or a custom workflow path; defaults to `default`).
+- `--workflow`: Workflow to run (`default`, `inference`, `knowledge`, `rsi-default`, or a custom workflow path; defaults to `default`).
 - `--harness`: Agent CLI backend (`pi` by default, or `codex`, `claude`, or `agy`).
 - `--model` (and optional `--effort`): Entry Coordinator model and reasoning effort (defaults to the backend's configured model).
 
@@ -224,6 +224,7 @@ When workflow iteration uncovers broadly useful capabilities, humans and agents 
 | --- | --- |
 | `default` | General-purpose five-role workflow for software engineering, algorithm design, and research tasks |
 | `inference` | Inference optimization workflow tailored to a target model, accelerator, and workload across kernels, scheduling, memory management, and communication |
+| `knowledge` | Three-role workflow (`Coordinator`, `Curator`, `Checker`) for offline primary-source community knowledge curation and consolidating prior session or workflow findings into formal `knowledge_base/` trees |
 | `rsi-default` | Three-role workflow (`Coordinator`, `Supervisor`, `Checker`) for creating, supervising, and refining task workflows into reusable workflow directories |
 | `<dir>` or `<file.py>` | Custom or refined workflow loaded from a local directory, Python file, or `module:ClassName` target; see [Custom Workflows](docs/workflows.md) |
 

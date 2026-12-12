@@ -49,13 +49,13 @@ from .i18n import (
     STATUS_STYLES,
     DisplayStatus,
     GainTier,
-    NodeInnerSession,
     classify_measurement_gain,
     compact_metric_unit,
     compact_node_owner_badge,
     measurement_parent_gains,
     resolve_node_display_color,
 )
+from .subworkflow_sessions import NodeInnerSession
 
 __all__ = [
     "ANIMATION_INTERVAL_SECONDS",

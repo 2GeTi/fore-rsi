@@ -251,7 +251,7 @@ def build_step_submission_tool(agent: "BaseAgent", model_cls: type[BaseModel]) -
         parameters.append(
             inspect.Parameter(
                 field_name,
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
                 default=default,
                 annotation=annotation,
             )

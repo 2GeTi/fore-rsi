@@ -28,7 +28,6 @@ from .detail_widgets import (
     TABLE_MAX_WIDTH,
     DisclosureBody,
     MaxWidthBlock,
-    section_heading,
 )
 from .i18n import COLOR_AMBER, COLOR_BLUE, COLOR_GREEN, localize_role_noun
 
@@ -72,7 +71,7 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
             kpi.append(f" / {format_token_count(budgets.token_budget)}", style="dim")
         if tot.turns > 0:
             kpi.append(
-                " · " + app.tr("{turns} calls").format(turns=tot.turns),
+                " · " + app.tr("{turns} calls").format(turns=f"{tot.turns:,}"),
                 style="dim",
             )
 
@@ -121,52 +120,59 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
         )
         parts.append(MaxWidthBlock(unpriced_line, max_width=PROSE_MAX_WIDTH))
 
-    # Section 2: Concise 6-column role breakdown table.
+    # Section 2: Collapsible 6-column role breakdown table.
     if summary.by_role:
         if parts:
             parts.append(Text(""))
-        parts.append(section_heading(app.tr("By role")))
-        parts.append(
-            MaxWidthBlock(
-                build_usage_table(
-                    details,
-                    app.tr("Role"),
-                    [
-                        (localize_role_noun(role, app.language), u)
-                        for role, u in summary.by_role.items()
-                    ],
-                    total=tot,
-                ),
-                max_width=TABLE_MAX_WIDTH,
-                indent="  ",
-            )
+        role_heading, role_expanded = details.collapsible_section_heading(
+            app.tr("By role"),
+            section_key="cost:by_role",
+            subtitle=str(len(summary.by_role)),
         )
+        parts.append(role_heading)
+        if role_expanded:
+            parts.append(
+                MaxWidthBlock(
+                    build_usage_table(
+                        details,
+                        app.tr("Role"),
+                        [
+                            (localize_role_noun(role, app.language), u)
+                            for role, u in summary.by_role.items()
+                        ],
+                        total=tot,
+                    ),
+                    max_width=TABLE_MAX_WIDTH,
+                    indent="  ",
+                )
+            )
 
-    # Section 3: Concise 6-column model breakdown table with resolved per-1M USD rates.
+    # Section 3: Collapsible 6-column model breakdown table with resolved per-1M USD rates.
     if summary.by_model:
         if parts:
             parts.append(Text(""))
-        parts.append(
-            section_heading(
-                app.tr("By model"),
-                app.tr("($/1M: in/cache/out, ↑ tiered)"),
-            )
+        model_heading, model_expanded = details.collapsible_section_heading(
+            app.tr("By model"),
+            section_key="cost:by_model",
+            subtitle=f"{len(summary.by_model)}  {app.tr('($/1M: in/cache/out, ↑ tiered)')}",
         )
-        parts.append(
-            MaxWidthBlock(
-                build_usage_table(
-                    details,
-                    app.tr("Model"),
-                    list(summary.by_model.items()),
-                    total=tot,
-                    show_rates=True,
-                ),
-                max_width=TABLE_MAX_WIDTH,
-                indent="  ",
+        parts.append(model_heading)
+        if model_expanded:
+            parts.append(
+                MaxWidthBlock(
+                    build_usage_table(
+                        details,
+                        app.tr("Model"),
+                        list(summary.by_model.items()),
+                        total=tot,
+                        show_rates=True,
+                    ),
+                    max_width=TABLE_MAX_WIDTH,
+                    indent="  ",
+                )
             )
-        )
 
-    # Section 4: Per-exploration node cost, duration, and token breakdown (with session overhead row).
+    # Section 4: Collapsible per-node cost, duration, and token breakdown (with session overhead row).
     if summary.by_node:
         if parts:
             parts.append(Text(""))
@@ -194,20 +200,26 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
         overhead = session_overhead_usage(summary)
         if overhead.total_tokens > 0 or overhead.cost_usd > 0.0:
             node_rows.append((app.tr("Session overhead"), overhead))
-        parts.append(section_heading(app.tr("By node")))
-        parts.append(
-            MaxWidthBlock(
-                build_usage_table(
-                    details,
-                    app.tr("Node"),
-                    node_rows,
-                    total=tot,
-                    durations=node_durations,
-                ),
-                max_width=TABLE_MAX_WIDTH,
-                indent="  ",
-            )
+        node_heading, node_expanded = details.collapsible_section_heading(
+            app.tr("By node"),
+            section_key="cost:by_node",
+            subtitle=str(len(node_rows)),
         )
+        parts.append(node_heading)
+        if node_expanded:
+            parts.append(
+                MaxWidthBlock(
+                    build_usage_table(
+                        details,
+                        app.tr("Node"),
+                        node_rows,
+                        total=tot,
+                        durations=node_durations,
+                    ),
+                    max_width=TABLE_MAX_WIDTH,
+                    indent="  ",
+                )
+            )
 
     # Section 5: Collapsible per-member drill-down.
     if summary.members:
@@ -285,7 +297,7 @@ def build_usage_table(
         if durations is not None:
             row_cells.append(Text(durations.get(name, "—"), style="dim"))
         if not show_rates:
-            row_cells.append(Text(str(u.turns), style="dim"))
+            row_cells.append(Text(f"{u.turns:,}", style="dim"))
         row_cells.extend(
             (
                 input_cell,
@@ -301,13 +313,14 @@ def render_collapsible_members(
     details: ProgressDetails,
     summary: SessionUsageSummary,
 ) -> list[RenderableType]:
-    """Render a clickable 1-line toggle and optional per-agent token/cost table."""
+    """Render a clickable major-section toggle and optional per-agent token/cost table."""
     app = details.app
-    header = details.collapsible_header(
+    header, _ = details.collapsible_section_heading(
         app.tr("Members"),
-        expanded=details.members_expanded,
+        section_key="cost:by_member",
+        subtitle=str(len(summary.members)),
+        default_expanded=details.members_expanded,
         action="app.toggle_members",
-        badge=str(len(summary.members)),
     )
     if not details.members_expanded:
         return [header]

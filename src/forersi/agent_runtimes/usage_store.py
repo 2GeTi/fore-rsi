@@ -55,6 +55,7 @@ AGENT_NUMBER_SUFFIX_RE = re.compile(r"-(\d+)$")
 BUILTIN_ROLE_NAMES: dict[str, str] = {
     "coordinator": "Coordinator",
     "supervisor": "Supervisor",
+    "curator": "Curator",
     "explorer": "Explorer",
     "checker": "Checker",
     "experimenter": "Experimenter",
@@ -449,7 +450,7 @@ def workgroup_rank(workgroup_name: str) -> int:
         return 0
     if workgroup_name in ("supervisors", "watchdogs"):
         return 1
-    if workgroup_name == "explorers":
+    if workgroup_name in ("explorers", "curators"):
         return 2
     if workgroup_name == "checkers":
         return 3

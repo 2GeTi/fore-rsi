@@ -1,0 +1,393 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Subworkflow binding persistence, discovery, staging, and result assembly across ForeRSI sessions.
+
+Every workflow can invoke subordinate workflows (`BaseWorkflow.run_subworkflow`) or register
+node-scoped child sessions under `<session>/subworkflows/<name>/` and
+`<session>/runtime/subworkflows.json`. Both `collect_session_usage` (cost/budget attribution) and
+`Work progress` (node-page `Subworkflows` cards and 1-click breadcrumb drill-down) read this
+single store without workflow-specific special cases.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from forersi.config import WorkflowConfig
+from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.run_state import WorkflowState
+
+if TYPE_CHECKING:
+    from forersi.agent_runtimes.usage import SessionUsageSummary
+    from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+
+__all__ = [
+    "SubworkflowBinding",
+    "SubworkflowResult",
+    "allocate_subworkflow_name",
+    "build_subworkflow_result",
+    "discover_session_subworkflows",
+    "materialize_subworkflow_task",
+    "read_subworkflow_bindings",
+    "resolve_subworkflow_target",
+    "subworkflows_directory",
+    "subworkflows_record_path",
+    "summarize_subworkflow_outcome",
+    "upsert_subworkflow_binding",
+]
+
+SUBWORKFLOW_SLUG_RE = re.compile(r"[^a-z0-9]+")
+NODE_PREFIX_RE = re.compile(r"^(?:node-)?(\d+)-")
+
+
+@dataclass(frozen=True, slots=True)
+class SubworkflowBinding:
+    """Persisted metadata linking one child workflow run to an optional parent exploration `#ID`."""
+
+    name: str
+    workflow_name: str
+    directory: Path
+    node_id: str | None = None
+    state: str = WorkflowState.UNKNOWN.value
+    summary: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SubworkflowResult:
+    """Completed or stopped outcome returned to Python callers of `BaseWorkflow.run_subworkflow`."""
+
+    name: str
+    workflow_name: str
+    state: WorkflowState
+    session_directory: Path
+    node_id: str | None
+    summary: str
+    report_path: Path | None
+    knowledge_base_dir: Path | None
+    mature_items: tuple[ExplorationItem, ...]
+    usage: SessionUsageSummary
+
+
+def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowBinding, ...]:
+    """Discover all subworkflows bound via `runtime/subworkflows.json` or `<session>/subworkflows/*`."""
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+    session_root = session_directory.resolve()
+    by_name: dict[str, SubworkflowBinding] = {
+        item.name: item for item in read_subworkflow_bindings(session_root)
+    }
+    sub_root = subworkflows_directory(session_root)
+    if sub_root.is_dir():
+        children: list[Path] = []
+        with suppress(OSError):
+            children = sorted(sub_root.iterdir())
+        for child in children:
+            if not child.is_dir():
+                continue
+            wf_json = child / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+            if not wf_json.is_file():
+                continue
+            raw_record: dict[str, Any] = {}
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                parsed = json.loads(wf_json.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    raw_record = parsed
+            observed_info: dict[str, object] | None = None
+            with suppress(Exception):
+                observed_info = WorkflowRunner.read_workflow_session(child)
+            live_state = str(
+                (observed_info or {}).get("state")
+                or raw_record.get("state")
+                or WorkflowState.UNKNOWN.value
+            ).strip().lower()
+            wf_name = str(raw_record.get("workflow_name") or "").strip()
+            raw_parent_nid = raw_record.get("parent_node_id")
+            inferred_nid = (
+                str(raw_parent_nid).strip()
+                if raw_parent_nid is not None and str(raw_parent_nid).strip()
+                else None
+            )
+            if inferred_nid is None and (match := NODE_PREFIX_RE.match(child.name)):
+                inferred_nid = match.group(1)
+
+            prior = by_name.get(child.name)
+            summary = (prior.summary if prior and prior.summary else "") or str(
+                raw_record.get("stop_reason") or ""
+            ).strip()
+            by_name[child.name] = SubworkflowBinding(
+                name=child.name,
+                workflow_name=wf_name or (prior.workflow_name if prior else "default"),
+                directory=child.resolve(),
+                node_id=prior.node_id if (prior and prior.node_id is not None) else inferred_nid,
+                state=live_state,
+                summary=summary,
+            )
+    return tuple(item for item in by_name.values() if item.directory.is_dir())
+
+
+def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBinding, ...]:
+    """Read persisted `SubworkflowBinding` entries from `<session>/runtime/subworkflows.json`."""
+    record_file = subworkflows_record_path(session_directory)
+    if not record_file.is_file():
+        return ()
+    try:
+        payload = json.loads(record_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return ()
+    raw_items = payload.get("subworkflows") if isinstance(payload, dict) else None
+    if not isinstance(raw_items, list):
+        return ()
+
+    session_root = session_directory.resolve()
+    sub_root = subworkflows_directory(session_root)
+    bindings: list[SubworkflowBinding] = []
+    seen: set[str] = set()
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not name or name in seen:
+            continue
+        raw_dir = str(entry.get("directory") or "").strip()
+        resolved_dir = (
+            Path(raw_dir).expanduser().resolve() if raw_dir else (sub_root / name).resolve()
+        )
+        if resolved_dir == session_root:
+            continue
+        wf_name = str(entry.get("workflow_name") or "").strip() or "default"
+        raw_nid = entry.get("node_id")
+        node_id = str(raw_nid).strip() if raw_nid is not None and str(raw_nid).strip() else None
+        state = str(entry.get("state") or WorkflowState.UNKNOWN.value).strip().lower()
+        summary = str(entry.get("summary") or "").strip()
+        seen.add(name)
+        bindings.append(
+            SubworkflowBinding(
+                name=name,
+                workflow_name=wf_name,
+                directory=resolved_dir,
+                node_id=node_id,
+                state=state,
+                summary=summary,
+            )
+        )
+    return tuple(bindings)
+
+
+def upsert_subworkflow_binding(
+    session_directory: Path,
+    binding: SubworkflowBinding,
+) -> None:
+    """Insert or update `binding` by `name` inside `<session>/runtime/subworkflows.json`."""
+    record_file = subworkflows_record_path(session_directory)
+    existing = list(read_subworkflow_bindings(session_directory))
+    replaced = False
+    for idx, item in enumerate(existing):
+        if item.name == binding.name:
+            existing[idx] = binding
+            replaced = True
+            break
+    if not replaced:
+        existing.append(binding)
+    serialized = {
+        "subworkflows": [
+            {
+                "name": item.name,
+                "workflow_name": item.workflow_name,
+                "directory": str(item.directory),
+                "node_id": item.node_id,
+                "state": item.state,
+                "summary": item.summary,
+            }
+            for item in existing
+        ]
+    }
+    record_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_private_text(record_file, json.dumps(serialized, ensure_ascii=False, indent=2) + "\n")
+
+
+# ----------------------------------------------------------------------
+# Subworkflow launch staging, naming, and result assembly helpers
+# ----------------------------------------------------------------------
+
+
+def resolve_subworkflow_target(
+    workflow: str | Path | type[BaseWorkflow],
+) -> tuple[type[BaseWorkflow], str]:
+    """Resolve `workflow` (built-in name, directory/file path, or class) to `(cls, spec)`."""
+    from forersi.workflow_runtimes.base_workflow import (
+        BaseWorkflow as RuntimeBaseWorkflow,
+    )
+    from forersi.workflow_runtimes.loader import (
+        BUILTIN_WORKFLOWS,
+        canonicalize_workflow_spec,
+        load_workflow_class,
+    )
+
+    if isinstance(workflow, type) and issubclass(workflow, RuntimeBaseWorkflow):
+        target_qual = f"{workflow.__module__}:{workflow.__qualname__}"
+        builtin_match = next(
+            (key for key, target in BUILTIN_WORKFLOWS.items() if target == target_qual),
+            None,
+        )
+        workflow_spec = builtin_match or (
+            str(workflow.workflow_package_dir)
+            if workflow.workflow_package_dir is not None
+            else target_qual
+        )
+        return workflow, workflow_spec
+    workflow_spec = canonicalize_workflow_spec(str(workflow))
+    return load_workflow_class(workflow_spec), workflow_spec
+
+
+def materialize_subworkflow_task(task: str | Path, *, subworkflow_directory: Path) -> Path:
+    """Resolve `task` as an existing Markdown path or materialize inline Markdown into `runtime/`."""
+    if isinstance(task, Path):
+        task_path = task.expanduser().resolve()
+        if not task_path.is_file():
+            raise FileNotFoundError(f"Subworkflow task file does not exist: {task_path}")
+        return task_path
+    maybe_path = Path(task).expanduser()
+    is_existing_file = False
+    if "\n" not in task and len(task) <= 1024:
+        with suppress(OSError):
+            is_existing_file = maybe_path.is_file()
+    if is_existing_file:
+        return maybe_path.resolve()
+    task_text = task.strip()
+    if not task_text:
+        raise ValueError("Subworkflow `task` must be a non-empty task string or file path.")
+    task_path = (
+        subworkflow_directory / WorkflowConfig.RUNTIME_DIR_NAME / "subworkflow_task.md"
+    )
+    task_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_private_text(task_path, task_text + "\n")
+    return task_path
+
+
+def allocate_subworkflow_name(
+    session_directory: Path,
+    *,
+    workflow_name: str,
+    requested_name: str | None = None,
+    node_id: str | None = None,
+) -> str:
+    """Choose a collision-free single-segment directory name under `<session>/subworkflows/`."""
+    raw_base = (
+        requested_name.strip()
+        if requested_name and requested_name.strip()
+        else (f"node-{node_id}-{workflow_name}" if node_id else workflow_name)
+    )
+    slug = SUBWORKFLOW_SLUG_RE.sub("-", raw_base.lower()).strip("-") or "subworkflow"
+    root = subworkflows_directory(session_directory)
+    existing_names = {entry.name for entry in read_subworkflow_bindings(session_directory)}
+    if root.is_dir():
+        with suppress(OSError):
+            existing_names.update(child.name for child in root.iterdir())
+    if slug not in existing_names:
+        return slug
+    seq = 2
+    while f"{slug}-{seq}" in existing_names:
+        seq += 1
+    return f"{slug}-{seq}"
+
+
+def build_subworkflow_result(
+    *,
+    name: str,
+    workflow_name: str,
+    state: WorkflowState,
+    subworkflow_directory: Path,
+    node_id: str | None,
+    summary: str,
+    usage: SessionUsageSummary,
+) -> SubworkflowResult:
+    """Assemble `SubworkflowResult` with settled `mature_items` and output artifact paths."""
+    from forersi.workflow_runtimes.exploration_pool import ExplorationPool
+
+    mature_items: tuple[ExplorationItem, ...] = ()
+    if (subworkflow_directory / "explorations" / "lineage.sqlite3").is_file():
+        with suppress(Exception):
+            mature_items = tuple(
+                it
+                for it in ExplorationPool(subworkflow_directory, read_only=True).list()
+                if it.status == "mature"
+            )
+    report_file = subworkflow_directory / "report.md"
+    kb_dir = subworkflow_directory / "knowledge_base"
+    return SubworkflowResult(
+        name=name,
+        workflow_name=workflow_name,
+        state=state,
+        session_directory=subworkflow_directory,
+        node_id=node_id,
+        summary=summary,
+        report_path=report_file if report_file.is_file() else None,
+        knowledge_base_dir=kb_dir if kb_dir.is_dir() else None,
+        mature_items=mature_items,
+        usage=usage,
+    )
+
+
+def summarize_subworkflow_outcome(session_directory: Path, fallback_reason: str = "") -> str:
+    """Extract a concise 1-line outcome summary from a subworkflow's pool and knowledge base."""
+    from forersi.workflow_runtimes.exploration_pool import ExplorationPool
+    from forersi.workflow_runtimes.knowledge_base import (
+        KNOWLEDGE_KIND,
+        META_KNOWLEDGE_KIND,
+        KnowledgeBase,
+    )
+
+    latest_mature_summary = ""
+    mature_count = 0
+    db_file = session_directory / "explorations" / "lineage.sqlite3"
+    if db_file.is_file():
+        with suppress(Exception):
+            items = ExplorationPool(session_directory, read_only=True).list()
+            mature_items = [it for it in items if it.status == "mature"]
+            mature_count = len(mature_items)
+            if mature_items:
+                chosen = mature_items[-1]
+                raw_text = (chosen.analysis_summary or chosen.description or chosen.name).strip()
+                first_line = next((ln.strip() for ln in raw_text.splitlines() if ln.strip()), "")
+                latest_mature_summary = first_line[:160]
+
+    kb_total = 0
+    kb_root = session_directory / "knowledge_base"
+    if kb_root.is_dir():
+        with suppress(Exception):
+            kb = KnowledgeBase(session_directory)
+            kb_total = len(kb.list_session(KNOWLEDGE_KIND)) + len(
+                kb.list_session(META_KNOWLEDGE_KIND)
+            )
+
+    if latest_mature_summary:
+        return latest_mature_summary
+    bits: list[str] = []
+    if mature_count > 0:
+        bits.append(f"{mature_count} mature")
+    if kb_total > 0:
+        bits.append(f"{kb_total} knowledge entries")
+    if bits:
+        return " · ".join(bits)
+    return fallback_reason.strip()[:160]
+
+
+def subworkflows_directory(session_directory: Path) -> Path:
+    """Return `<session_directory>/subworkflows` holding nested subworkflow session directories."""
+    return session_directory.resolve() / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+
+
+def subworkflows_record_path(session_directory: Path) -> Path:
+    """Return `<session_directory>/runtime/subworkflows.json` storing explicit subworkflow bindings."""
+    return (
+        session_directory.resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.SUBWORKFLOWS_RECORD_NAME
+    )

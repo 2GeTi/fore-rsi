@@ -44,6 +44,7 @@ __all__ = [
     "renderable_to_selectable_text",
     "section_heading",
     "split_balanced_chunks",
+    "split_markdown_h2_sections",
     "strip_markdown_inline",
     "summarize_goal_preview",
     "summarize_lead_text",
@@ -108,7 +109,12 @@ class SelectableBody(Static):
     def get_selection(self, selection: Selection) -> tuple[str, str] | None:
         """Extract mouse-selected characters from the rendered `Content` visual."""
         width = self.content_size.width or max(20, self.app.size.width - 4)
-        return selection.extract(str(self.ensure_visual(width))), "\n"
+        extracted = selection.extract(str(self.ensure_visual(width)))
+        cleaned = "\n".join(
+            "" if not line.strip() else line.rstrip()
+            for line in extracted.splitlines()
+        )
+        return cleaned, "\n"
 
 
 class MaxWidthBlock:
@@ -380,11 +386,49 @@ def renderable_to_selectable_text(
     for line_idx, segments in enumerate(lines):
         if line_idx:
             output.append("\n")
+        wrote_chars = False
         for segment in segments:
             if segment.control:
                 continue
-            output.append(segment.text, style=segment.style)
+            if segment.text:
+                wrote_chars = True
+                output.append(segment.text, style=segment.style)
+        if not wrote_chars:
+            # Keep a 1-space cell on blank spacer rows so Textual's compositor always resolves a line offset.
+            output.append(" ")
     return output
+
+
+def split_markdown_h2_sections(source: str) -> tuple[str, list[tuple[str, str]]]:
+    """Split Markdown `source` outside fenced code blocks into `(preamble, [(h2_title, body), ...])`."""
+    normalized = normalize_prose_markdown(source).lstrip("\ufeff").strip()
+    if not normalized:
+        return ("", [])
+    preamble_lines: list[str] = []
+    sections: list[tuple[str, list[str]]] = []
+    in_fence = False
+    fence_marker = ""
+    for raw_line in normalized.splitlines():
+        stripped = raw_line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            marker = stripped[:3]
+            if not in_fence:
+                in_fence = True
+                fence_marker = marker
+            elif marker == fence_marker:
+                in_fence = False
+                fence_marker = ""
+        if not in_fence and (h2_match := re.match(r"^##[ \t]+(.+)$", raw_line.strip())):
+            sections.append((h2_match.group(1).strip(), []))
+            continue
+        if sections:
+            sections[-1][1].append(raw_line)
+        else:
+            preamble_lines.append(raw_line)
+    return (
+        "\n".join(preamble_lines).strip(),
+        [(title, "\n".join(body_lines).strip()) for title, body_lines in sections],
+    )
 
 
 def clean_goal_display(goal: str) -> str:

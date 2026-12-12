@@ -36,6 +36,7 @@ from .detail_widgets import (
     read_companion_preview,
     read_document,
     section_heading,
+    split_markdown_h2_sections,
     summarize_lead_text,
 )
 from .i18n import COLOR_BLUE
@@ -84,6 +85,7 @@ class ProgressDetails(Vertical):
         self.controls_expanded = False
         self.result_expanded = False
         self.members_expanded = False
+        self.section_states: dict[str, bool] = {}
         self.expanded_knowledge_keys: set[str] = set()
         self.expanded_shared_keys: set[str] = set()
         self.file_cache: dict[Path, tuple[int, int, str, Markdown | None]] = {}
@@ -124,7 +126,17 @@ class ProgressDetails(Vertical):
         self.commands_expanded = False
         self.controls_expanded = False
         self.result_expanded = False
+        for key in [k for k in self.section_states if k.startswith("node:")]:
+            self.section_states.pop(key, None)
         self.read_error = ""
+
+    def is_section_expanded(self, section_key: str, *, default: bool = True) -> bool:
+        """Return whether `section_key` is currently expanded (`default` when untouched)."""
+        return self.section_states.get(section_key, default)
+
+    def toggle_section(self, section_key: str, *, default: bool = True) -> None:
+        """Flip the expanded/collapsed state of `section_key`."""
+        self.section_states[section_key] = not self.section_states.get(section_key, default)
 
     def scroll_active_home(self) -> None:
         """Reset scroll position of the currently active tab pane without animation."""
@@ -216,6 +228,10 @@ class ProgressDetails(Vertical):
         if switcher.current != pane_id:
             switcher.current = pane_id
 
+        section_sig = tuple(sorted(self.section_states.items()))
+        charts_view = getattr(self.app, "charts_view", None)
+        active_chart_kind = getattr(charts_view, "chart_kind", "milestones")
+
         # Mode 1a: Leftmost session-wide `Overview` (concise goal, highlights, metrics, branches).
         if self.tab == "overview-tab":
             baseline_sig = tuple(
@@ -234,7 +250,10 @@ class ProgressDetails(Vertical):
                 self.app.session_progress,
                 self.app.team_snapshot.members,
                 tuple(self.app.items),
+                self.app.root_inner_sessions,
                 baseline_sig,
+                active_chart_kind,
+                section_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
                 self.update_pane_if_changed(pane_id, body_id, sig, render_overview_view(self))
@@ -254,6 +273,7 @@ class ProgressDetails(Vertical):
                 usage.unpriced_models,
                 self.app.task_budgets,
                 self.members_expanded,
+                section_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
                 self.update_pane_if_changed(
@@ -273,6 +293,7 @@ class ProgressDetails(Vertical):
                 tuple(self.app.shared_entries),
                 frozenset(self.expanded_shared_keys),
                 expanded_sigs,
+                section_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
                 self.update_pane_if_changed(pane_id, body_id, sig, self.render_shared_view())
@@ -298,6 +319,7 @@ class ProgressDetails(Vertical):
                 tuple(self.app.meta_knowledge_entries),
                 frozenset(self.expanded_knowledge_keys),
                 expanded_sigs,
+                section_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
                 self.update_pane_if_changed(pane_id, body_id, sig, self.render_knowledge_view())
@@ -312,7 +334,14 @@ class ProgressDetails(Vertical):
             )
             rel_path = selected.relative_to(self.app.session_directory)
             cached = self.file_cache.get(selected)
-            sig = (lang, selected, number, cached[:2] if cached else None, self.read_error)
+            sig = (
+                lang,
+                selected,
+                number,
+                cached[:2] if cached else None,
+                self.read_error,
+                section_sig,
+            )
             if self.pane_signatures.get(pane_id) == sig:
                 return
             header = section_heading(
@@ -324,7 +353,11 @@ class ProgressDetails(Vertical):
                     f"{self.app.tr('Cannot read file')}: {self.read_error}"
                 )
             elif cached is not None and cached[3] is not None:
-                review_body = MaxWidthBlock(cached[3], max_width=PROSE_MAX_WIDTH, indent="  ")
+                review_body = self.render_watchdog_markdown_sections(
+                    number=number,
+                    raw_text=cached[2],
+                    fallback_markdown=cached[3],
+                )
             else:
                 review_body = Text(f"  {self.app.tr('Loading report…')}", style="dim")
             self.update_pane_if_changed(
@@ -359,10 +392,12 @@ class ProgressDetails(Vertical):
                 self.app.usage_summary.by_node.get(item.exploration_id)
                 if item.exploration_id is not None
                 else None,
+                self.app.node_inner_sessions.get(item.exploration_id or "", ()),
                 self.spec_expanded,
                 self.commands_expanded,
                 self.controls_expanded,
                 self.result_expanded,
+                section_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
                 self.update_pane_if_changed(
@@ -381,10 +416,12 @@ class ProgressDetails(Vertical):
             self.app.usage_summary.by_node.get(item.exploration_id)
             if item.exploration_id is not None
             else None,
+            self.app.node_inner_sessions.get(item.exploration_id or "", ()),
             self.record_expanded,
             self.spec_expanded,
             self.commands_expanded,
             record_cached[:2] if record_cached else None,
+            section_sig,
         )
         if self.pane_signatures.get(pane_id) != sig:
             self.update_pane_if_changed(pane_id, body_id, sig, render_proposal_view(self, item))
@@ -415,71 +452,121 @@ class ProgressDetails(Vertical):
 
         parts: list[RenderableType] = []
         sections = (
-            ("Domain knowledge ({count})", knowledge_entries),
-            ("Meta-knowledge ({count})", meta_entries),
+            ("kb:knowledge", "Domain knowledge ({count})", knowledge_entries),
+            ("kb:meta", "Meta-knowledge ({count})", meta_entries),
         )
-        for label_template, entries in sections:
+        for sec_key, label_template, entries in sections:
             if not entries:
                 continue
             if parts:
                 parts.append(Text(""))
-            parts.append(section_heading(self.app.tr(label_template).format(count=len(entries))))
-            for idx, entry in enumerate(entries):
-                if idx > 0:
-                    parts.append(Text(""))
-                entry_key = f"{entry.kind}/{entry.relative_path}"
-                expanded = entry_key in self.expanded_knowledge_keys
-                assets = entry.list_asset_files()
-                badge = (
-                    f"{entry.category_title} · "
-                    + self.app.tr("+{count} files").format(count=len(assets))
-                    if assets
-                    else entry.category_title
-                )
-                parts.append(
-                    self.collapsible_header(
-                        entry.title,
-                        expanded=expanded,
-                        action=f"app.toggle_knowledge_entry({entry_key!r})",
-                        badge=badge,
+            sec_heading, sec_expanded = self.collapsible_section_heading(
+                self.app.tr(label_template).format(count=len(entries)),
+                section_key=sec_key,
+            )
+            parts.append(sec_heading)
+            if not sec_expanded:
+                continue
+
+            by_category: dict[str, list[KnowledgeEntry]] = defaultdict(list)
+            for entry in entries:
+                by_category[entry.category_title].append(entry)
+            use_category_groups = len(by_category) >= 2 and len(entries) >= 4
+            if use_category_groups:
+                for cat_idx, (cat_title, cat_entries) in enumerate(by_category.items()):
+                    if cat_idx > 0:
+                        parts.append(Text(""))
+                    cat_heading, cat_expanded = self.collapsible_section_heading(
+                        f"{cat_title} ({len(cat_entries)})",
+                        section_key=f"{sec_key}:cat:{cat_title}",
                         indent="  ",
                     )
-                )
-                if expanded:
-                    body = self.render_disclosed_document(
-                        entry.path, fallback=entry.summary, title=entry.title
-                    )
-                    expanded_blocks: list[RenderableType] = [
-                        MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH)
-                    ]
-                    if assets:
-                        assets_root = entry.assets_directory.resolve()
-                        expanded_blocks.append(Text(""))
-                        expanded_blocks.append(
-                            Text(
-                                self.app.tr("Companion files ({count})").format(count=len(assets)),
-                                style="bold",
-                            )
-                        )
-                        for asset in assets:
-                            rel_asset = asset.relative_to(assets_root).as_posix()
-                            expanded_blocks.append(Text(f"• {rel_asset}", style="cyan"))
-                            cached_asset = self.file_cache.get(asset)
-                            if cached_asset is not None and cached_asset[3] is not None:
-                                expanded_blocks.append(
-                                    MaxWidthBlock(cached_asset[3], max_width=TABLE_MAX_WIDTH)
-                                )
-                    parts.append(DisclosureBody(Group(*expanded_blocks)))
-                elif entry.summary:
-                    snippet, _ = summarize_lead_text(entry.summary, OVERVIEW_NOTE_CELLS)
-                    parts.append(
-                        MaxWidthBlock(
-                            Text(snippet, style="dim"),
-                            max_width=PROSE_MAX_WIDTH,
+                    parts.append(cat_heading)
+                    if cat_expanded:
+                        self.append_knowledge_entry_rows(
+                            parts,
+                            cat_entries,
                             indent="    ",
+                            show_category_badge=False,
+                        )
+            else:
+                self.append_knowledge_entry_rows(
+                    parts,
+                    entries,
+                    indent="  ",
+                    show_category_badge=True,
+                )
+        return Group(*parts)
+
+    def append_knowledge_entry_rows(
+        self,
+        parts: list[RenderableType],
+        entries: list[KnowledgeEntry],
+        *,
+        indent: str,
+        show_category_badge: bool,
+    ) -> None:
+        """Append expandable knowledge article headers and previews/bodies onto `parts`."""
+        for idx, entry in enumerate(entries):
+            if idx > 0:
+                parts.append(Text(""))
+            entry_key = f"{entry.kind}/{entry.relative_path}"
+            expanded = entry_key in self.expanded_knowledge_keys
+            assets = entry.list_asset_files()
+            files_tag = (
+                self.app.tr("+{count} files").format(count=len(assets)) if assets else ""
+            )
+            if show_category_badge:
+                badge = (
+                    f"{entry.category_title} · {files_tag}"
+                    if files_tag
+                    else entry.category_title
+                )
+            else:
+                badge = files_tag
+            parts.append(
+                self.collapsible_header(
+                    entry.title,
+                    expanded=expanded,
+                    action=f"app.toggle_knowledge_entry({entry_key!r})",
+                    badge=badge,
+                    indent=indent,
+                )
+            )
+            if expanded:
+                body = self.render_disclosed_document(
+                    entry.path, fallback=entry.summary, title=entry.title
+                )
+                expanded_blocks: list[RenderableType] = [
+                    MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH)
+                ]
+                if assets:
+                    assets_root = entry.assets_directory.resolve()
+                    expanded_blocks.append(Text(""))
+                    expanded_blocks.append(
+                        Text(
+                            self.app.tr("Companion files ({count})").format(count=len(assets)),
+                            style="bold",
                         )
                     )
-        return Group(*parts)
+                    for asset in assets:
+                        rel_asset = asset.relative_to(assets_root).as_posix()
+                        expanded_blocks.append(Text(f"• {rel_asset}", style="cyan"))
+                        cached_asset = self.file_cache.get(asset)
+                        if cached_asset is not None and cached_asset[3] is not None:
+                            expanded_blocks.append(
+                                MaxWidthBlock(cached_asset[3], max_width=TABLE_MAX_WIDTH)
+                            )
+                parts.append(DisclosureBody(Group(*expanded_blocks)))
+            elif entry.summary:
+                snippet, _ = summarize_lead_text(entry.summary, OVERVIEW_NOTE_CELLS)
+                parts.append(
+                    MaxWidthBlock(
+                        Text(snippet, style="dim"),
+                        max_width=PROSE_MAX_WIDTH,
+                        indent=f"{indent}  ",
+                    )
+                )
 
     def render_shared_view(self) -> RenderableType:
         """Render expandable cross-workgroup messages and files from `<session>/shared/`."""
@@ -539,7 +626,13 @@ class ProgressDetails(Vertical):
                     )
             else:
                 heading = f"{group} ({count})"
-            parts.append(section_heading(heading))
+            group_heading, group_expanded = self.collapsible_section_heading(
+                heading,
+                section_key=f"shared:group:{group or 'global'}",
+            )
+            parts.append(group_heading)
+            if not group_expanded:
+                continue
             for idx, entry in enumerate(group_entries):
                 if idx > 0:
                     parts.append(Text(""))
@@ -596,9 +689,95 @@ class ProgressDetails(Vertical):
             )
         return cached[3]
 
+    def render_watchdog_markdown_sections(
+        self,
+        *,
+        number: int,
+        raw_text: str,
+        fallback_markdown: Markdown,
+    ) -> RenderableType:
+        """Render a Watchdog review with collapsible `##` sections when 2+ sections exist."""
+        preamble, h2_sections = split_markdown_h2_sections(raw_text)
+        if len(h2_sections) < 2:
+            return MaxWidthBlock(fallback_markdown, max_width=PROSE_MAX_WIDTH, indent="  ")
+        blocks: list[RenderableType] = []
+        if preamble:
+            lead_lines = preamble.splitlines()
+            if lead_lines and re.match(r"^#[ \t]+", lead_lines[0].strip()):
+                preamble = "\n".join(lead_lines[1:]).strip()
+            if preamble:
+                blocks.append(
+                    MaxWidthBlock(
+                        self.cached_markdown(preamble),
+                        max_width=PROSE_MAX_WIDTH,
+                        indent="  ",
+                    )
+                )
+        for idx, (sec_title, sec_body) in enumerate(h2_sections):
+            if blocks:
+                blocks.append(Text(""))
+            sec_heading, sec_expanded = self.collapsible_section_heading(
+                sec_title,
+                section_key=f"watchdog:{number}:{idx}",
+                indent="  ",
+            )
+            blocks.append(sec_heading)
+            if sec_expanded and sec_body:
+                blocks.append(
+                    DisclosureBody(
+                        MaxWidthBlock(self.cached_markdown(sec_body), max_width=PROSE_MAX_WIDTH)
+                    )
+                )
+        return Group(*blocks)
+
     # ------------------------------------------------------------------
     # Shared disclosure header and Markdown file-caching helpers
     # ------------------------------------------------------------------
+
+    def collapsible_section_heading(
+        self,
+        title: str,
+        *,
+        section_key: str,
+        subtitle: str = "",
+        default_expanded: bool = True,
+        indent: str = "",
+        action: str | None = None,
+    ) -> tuple[Text, bool]:
+        """Build a clickable `▍ ▾/▸ Title   subtitle` major section header and return `(heading, expanded)`."""
+        expanded = self.is_section_expanded(section_key, default=default_expanded)
+        resolved_action = (
+            action
+            if action is not None
+            else f"app.toggle_section({section_key!r}, {default_expanded!r})"
+        )
+        icon = "▾" if expanded else "▸"
+        heading = Text(indent)
+        if not indent:
+            heading.append(
+                "▍ ",
+                style=Style(color=COLOR_BLUE, bold=True, meta={"@click": resolved_action}),
+            )
+            heading.append(
+                f"{icon} ",
+                style=Style(color=COLOR_BLUE, meta={"@click": resolved_action}),
+            )
+            heading.append(
+                title,
+                style=Style(bold=True, meta={"@click": resolved_action}),
+            )
+        else:
+            heading.append(
+                f"{icon} {title}",
+                style=Style(
+                    color=COLOR_BLUE,
+                    bold=expanded,
+                    meta={"@click": resolved_action},
+                ),
+            )
+        if subtitle:
+            heading.append(f"   {subtitle}", style="dim")
+        return heading, expanded
 
     def collapsible_header(
         self,

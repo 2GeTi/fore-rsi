@@ -24,6 +24,7 @@ from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.dom import DOMNode
 from textual.scrollbar import ScrollBar, ScrollBarRender, ScrollTo
 from textual.widget import Widget
 from textual.widgets import Button, Static, Tab, Tabs
@@ -106,13 +107,16 @@ from .i18n import (
     COLOR_SKY,
     STATUS_STYLES,
     DisplayStatus,
+    format_model_effort_badge,
+    translate,
+)
+from .subworkflow_sessions import (
+    ChildSessionStatsCache,
     InnerSessionSummary,
     NodeInnerSession,
     format_inner_session_catalog_token,
-    format_model_effort_badge,
     resolve_node_inner_sessions,
     summarize_inner_sessions,
-    translate,
 )
 
 MARKDOWN_CONSOLE_THEME = Theme(
@@ -239,7 +243,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.root_session_directory = self.session_directory
         self.view_stack: list[tuple[Path, str | None]] = []
         self.root_inner_sessions: tuple[InnerSessionSummary, ...] = ()
-        self.inner_db_count_cache: dict[Path, tuple[tuple[int, int] | None, int, int]] = {}
+        self.inner_stats_cache: ChildSessionStatsCache = {}
         self.mounted_inner_pane_sigs: dict[str, object] = {}
         self.task_report_path = self.session_directory / "report.md"
         self.task_dir = self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
@@ -303,6 +307,11 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.split_ratio = 0.42
         self.applied_split_key: tuple[int, bool, int] | None = None
         self.initial_redraw_done = False
+        self.pointer_down_offset: tuple[int, int] | None = None
+        self.pointer_button_down = False
+        self.pointer_dragged = False
+        self.last_mouseup_was_drag = False
+        self.deferred_refresh_after_drag = False
 
     # -------------------------------------------------------------------------
     # App composition, lifecycle, polling (`refresh_items`), and node selection
@@ -432,19 +441,26 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         self.details.reset_node_state()
 
     def resolve_inner_target_directory(self, session_name: str) -> tuple[Path, str | None] | None:
-        """Resolve a verified inner session directory and its primary outer node ID by name."""
+        """Resolve a verified subworkflow or inner session directory and its parent node ID by name."""
         cleaned = session_name.strip()
         if not cleaned:
             return None
         for entry in self.root_inner_sessions:
             if entry.name == cleaned and entry.directory.is_dir():
                 return (entry.directory, entry.primary_node_id)
+        sub_root = (self.session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).resolve()
         for ns_cid, ns_list in self.node_inner_sessions.items():
             for ns in ns_list:
                 if ns.name == cleaned:
-                    candidate = (self.session_directory.parent / cleaned).resolve()
-                    if candidate.is_dir() and candidate != self.session_directory:
-                        return (candidate, ns_cid)
+                    if ns.directory is not None and ns.directory.is_dir():
+                        return (ns.directory.resolve(), ns_cid)
+                    for base in (sub_root, self.session_directory.parent):
+                        candidate = (base / cleaned).resolve()
+                        if candidate.is_dir() and candidate != self.session_directory:
+                            return (candidate, ns_cid)
+        nested_direct = (sub_root / cleaned).resolve()
+        if nested_direct.is_dir() and nested_direct != self.session_directory:
+            return (nested_direct, None)
         return None
 
     async def action_open_inner_session(
@@ -578,6 +594,52 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         if language != self.language:
             self.apply_language(language)
 
+    async def on_event(self, event: events.Event) -> None:
+        """Track mouse drag vs stationary click so drag-selecting clickable text never fires `@click`."""
+        if isinstance(event, events.MouseDown):
+            self.pointer_down_offset = (event.screen_x, event.screen_y)
+            self.pointer_button_down = True
+            self.pointer_dragged = False
+            self.last_mouseup_was_drag = False
+        elif isinstance(event, events.MouseMove) and (
+            self.pointer_button_down or event.button != 0
+        ):
+            if (
+                self.pointer_down_offset is not None
+                and (event.screen_x, event.screen_y) != self.pointer_down_offset
+            ):
+                self.pointer_dragged = True
+        elif isinstance(event, events.MouseUp):
+            self.pointer_button_down = False
+            self.last_mouseup_was_drag = self.pointer_dragged
+            self.pointer_dragged = False
+            self.pointer_down_offset = None
+            try:
+                await super().on_event(event)
+            finally:
+                if self.last_mouseup_was_drag:
+                    self.call_later(self.clear_drag_click_guard)
+                if self.deferred_refresh_after_drag:
+                    self.deferred_refresh_after_drag = False
+                    self.call_later(self.refresh_items)
+            return
+        await super().on_event(event)
+
+    def clear_drag_click_guard(self) -> None:
+        """Reset `last_mouseup_was_drag` once any synthesized `Click` from `MouseUp` has drained."""
+        self.last_mouseup_was_drag = False
+
+    async def _broker_event(
+        self,
+        event_name: str,
+        event: events.Event,
+        default_namespace: DOMNode,
+    ) -> bool:
+        """Suppress `@click` actions when the user dragged to select text rather than clicking in place."""
+        if event_name == "click" and self.last_mouseup_was_drag:
+            return False
+        return await super()._broker_event(event_name, event, default_namespace)
+
     @on(events.TextSelected)
     def copy_selected_text(self) -> None:
         """Copy mouse-selected text to the clipboard via OSC 52 (forwarded by Herdr to OS clipboard)."""
@@ -586,6 +648,11 @@ class WorkProgressApp(App[None], inherit_bindings=False):
 
     async def refresh_items(self) -> None:
         """Serialize and coalesce incremental session polls across the 3-second timer and manual wakes."""
+        if self.initial_redraw_done and (
+            self.pointer_button_down or bool(getattr(self.screen, "_selecting", False))
+        ):
+            self.deferred_refresh_after_drag = True
+            return
         if self.refresh_lock.locked():
             self.refresh_pending = True
             return
@@ -798,10 +865,15 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         shared_entries = self.shared_docs.list_entries()
         raw_ckpt = self.read_raw_checkpoint()
         team_snapshot = self.read_team_snapshot(paths, raw_ckpt=raw_ckpt)
+        from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
+
+        discovered_subs = discover_session_subworkflows(self.session_directory)
         node_inner_sessions = resolve_node_inner_sessions(
             self.session_directory,
             self.items,
             raw_ckpt,
+            stats_cache=self.inner_stats_cache,
+            discovered_subworkflows=discovered_subs,
         )
         inner_summaries = (
             summarize_inner_sessions(
@@ -809,7 +881,8 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 self.items,
                 raw_ckpt,
                 node_inner_sessions,
-                db_count_cache=self.inner_db_count_cache,
+                stats_cache=self.inner_stats_cache,
+                discovered_subworkflows=discovered_subs,
             )
             if self.is_root_view
             else self.root_inner_sessions
@@ -1188,6 +1261,11 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     def action_toggle_experiment_result(self) -> None:
         """Expand or collapse lengthy Markdown experiment notes inside `Experiments`."""
         self.details.result_expanded = not self.details.result_expanded
+        self.details.show_selection()
+
+    def action_toggle_section(self, section_key: str, default_expanded: bool = True) -> None:
+        """Expand or collapse any major or nested section (`Message space`, `Cost`, `Overview`, etc.)."""
+        self.details.toggle_section(section_key, default=default_expanded)
         self.details.show_selection()
 
     async def action_jump_to_node(

@@ -1,0 +1,23 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+{% if is_finish %}Audit `Curator`'s request to conclude the knowledge-curation session (`action='finish'`) for task revision {{ revision }} (`{{ task_file }}`).{% else %}Audit knowledge batch `#{{ candidate.exploration_id }}` (`{{ candidate.name }}`) for `mature` promotion against task revision {{ revision }} (`{{ task_file }}`).{% endif %}
+
+{% if candidate %}- Batch `#{{ candidate.exploration_id }}`: `{{ candidate.name }}` (parents={{ candidate.parent_exploration_ids }})
+{% endif %}- Candidate `knowledge_base/`: `{{ candidate_kb_dir }}`
+{% if parent_kb_dir %}- Parent `knowledge_base/`: `{{ parent_kb_dir }}`
+{% endif %}{% if baseline_kb_dir %}- Baseline `#0` `knowledge_base/`: `{{ baseline_kb_dir }}`
+{% endif %}{% if record_path %}- Batch record: `{{ record_path }}`
+{% endif %}{% if sync_target_dir %}- Formal write-back target on approval: `{{ sync_target_dir }}`
+{% endif %}- `Curator` summary: {{ analysis_summary }}
+{% if tree_diff %}
+Deterministic entry diff vs comparison tree:
+{% for line in tree_diff.to_markdown_lines() %}{{ line }}
+{% endfor %}{% endif %}
+Curation pool:
+{% for item in pool_items %}- `#{{ item.exploration_id }}` `{{ item.name }}` (`{{ item.status }}`, parents={{ item.parent_exploration_ids }}){% if item.experiment_summary %} — {{ item.experiment_summary }}{% endif %}
+{% endfor %}
+
+Re-anchor your blind audit on primary evidence, mechanism depth, and signal-to-noise discipline: read `{{ task_file }}` and every added, updated, and pruned entry in full (comparing `diff -ru` between `{{ parent_kb_dir or baseline_kb_dir }}` and `{{ candidate_kb_dir }}`), verify referenced code/papers/`--reference` records directly, confirm community methods are framed with their underlying assumptions and physical-limit gaps rather than shallow summaries, confirm zero single-incident paths/magic numbers or duplicate bloat remain, and verify any `sync_target_dir` matches the task's authorized target before calling `{{ tool }}(approved=..., summary=...)`.

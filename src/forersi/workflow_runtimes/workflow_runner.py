@@ -36,6 +36,7 @@ from forersi.workflow_runtimes.loader import (
 from forersi.workflow_runtimes.run_state import WorkflowState
 
 if TYPE_CHECKING:
+    from forersi.agent_runtimes.tool_mcp import ToolMcpHost
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
 
@@ -57,6 +58,8 @@ class WorkflowRunner:
         resume: bool = False,
         standby: bool = False,
         workflow_spec: str | None = None,
+        shared_tool_mcp_host: "ToolMcpHost | None" = None,
+        parent_node_id: str | None = None,
     ) -> None:
         """Bind `<output_dir>/<session_name>/runtime/workflow.json` and instantiate `workflow_class`."""
         self.session_name = (
@@ -67,6 +70,10 @@ class WorkflowRunner:
         self.resume = resume
         self.prior_state: WorkflowState | None = None
         self.workflow_spec = workflow_spec or workflow_config.workflow_name
+        self.owns_mcp_host = shared_tool_mcp_host is None
+        self.parent_node_id = (
+            parent_node_id.strip() if parent_node_id and parent_node_id.strip() else None
+        )
         self.working_directory = Path.cwd().resolve()
         resolved_cache = (
             cache_dir.resolve()
@@ -125,6 +132,8 @@ class WorkflowRunner:
             session_directory=self.session_dir,
             cache_directory=resolved_cache,
         )
+        if shared_tool_mcp_host is not None:
+            self.workflow.tool_mcp_host = shared_tool_mcp_host
         self.workflow.bind_reference_sessions(self.reference_sessions)
         self.workflow.resume = resume
         self.workflow.standby = standby
@@ -173,7 +182,12 @@ class WorkflowRunner:
         else:
             self.write_session_record(WorkflowState.RUNNING, process)
         try:
-            async with self.workflow.tool_mcp_host.serve():
+            if self.owns_mcp_host:
+                async with self.workflow.tool_mcp_host.serve():
+                    if on_started is not None:
+                        on_started()
+                    outcome = await self.run_supervised_workflow(workspace_id, process, stop_request)
+            else:
                 if on_started is not None:
                     on_started()
                 outcome = await self.run_supervised_workflow(workspace_id, process, stop_request)
@@ -399,15 +413,47 @@ class WorkflowRunner:
 
         resolved: list[ReferenceSession] = []
         seen: set[str] = set()
+        resolved_output = output_dir.resolve()
+        parent_output = (
+            resolved_output.parent.parent
+            if resolved_output.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+            else None
+        )
         for name in names:
             if name in seen:
                 continue
             seen.add(name)
-            ref_output_dir = resolve_session_storage(name, output_dir)
-            ref_record = WorkflowRunner.session_record_path(ref_output_dir, name)
+            candidate_path = Path(name).expanduser()
+            if (
+                candidate_path.is_absolute()
+                or len(candidate_path.parts) > 1
+                or (
+                    candidate_path.is_dir()
+                    and (
+                        candidate_path
+                        / WorkflowConfig.RUNTIME_DIR_NAME
+                        / WorkflowConfig.SESSION_RECORD_NAME
+                    ).is_file()
+                )
+            ):
+                ref_dir = candidate_path.resolve()
+                ref_record = (
+                    WorkflowRunner.runtime_directory(ref_dir) / WorkflowConfig.SESSION_RECORD_NAME
+                )
+                ref_label = ref_dir.name or name
+            else:
+                ref_label = name
+                ref_output_dir = resolve_session_storage(name, resolved_output)
+                ref_record = WorkflowRunner.session_record_path(ref_output_dir, name)
+                if not ref_record.is_file() and parent_output is not None:
+                    alt_output = resolve_session_storage(name, parent_output)
+                    alt_record = WorkflowRunner.session_record_path(alt_output, name)
+                    if alt_record.is_file():
+                        ref_output_dir = alt_output
+                        ref_record = alt_record
+                ref_dir = WorkflowRunner.session_directory(ref_output_dir, name).resolve()
             if not ref_record.is_file():
                 raise ValueError(f"Referenced session {name!r} does not exist.")
-            ref_dir = WorkflowRunner.session_directory(ref_output_dir, name).resolve()
             try:
                 WorkflowRunner.validate_reference_session_directory(ref_dir)
             except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
@@ -415,7 +461,7 @@ class WorkflowRunner:
                     f"Referenced session {name!r} uses an incompatible or corrupted format ({error}); "
                     f"delete it with 'forersi delete --session {name}' or omit '--reference {name}'."
                 ) from error
-            resolved.append(ReferenceSession(name=name, directory=ref_dir))
+            resolved.append(ReferenceSession(name=ref_label, directory=ref_dir))
         return tuple(resolved)
 
     @staticmethod
@@ -676,13 +722,20 @@ class WorkflowRunner:
         if isinstance(recorded_harness, str) and recorded_harness:
             with suppress(ValueError):
                 runtime_classes.add(get_agent_runtime_class(recorded_harness))
-        harnesses_root = WorkflowRunner.harnesses_directory(session_dir)
-        if harnesses_root.is_dir():
-            for harness_key, storage_dir in HARNESS_STORAGE_DIRS.items():
-                if (harnesses_root / storage_dir).is_dir():
-                    runtime_classes.add(get_agent_runtime_class(harness_key))
-        for runtime_class in runtime_classes:
-            await runtime_class.remove_workflow_storage(session_dir)
+        cleanup_targets = [session_dir]
+        sub_root = session_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        if sub_root.is_dir():
+            with suppress(OSError):
+                cleanup_targets.extend(p for p in sorted(sub_root.iterdir()) if p.is_dir())
+        for target_dir in cleanup_targets:
+            harnesses_root = WorkflowRunner.harnesses_directory(target_dir)
+            if harnesses_root.is_dir():
+                for harness_key, storage_dir in HARNESS_STORAGE_DIRS.items():
+                    if (harnesses_root / storage_dir).is_dir():
+                        runtime_classes.add(get_agent_runtime_class(harness_key))
+        for target_dir in cleanup_targets:
+            for runtime_class in runtime_classes:
+                await runtime_class.remove_workflow_storage(target_dir)
         remove_directory_tree(session_dir)
         cache_root = (
             Path(saved_cache_dir).expanduser().resolve()
@@ -883,6 +936,8 @@ class WorkflowRunner:
             "working_directory": str(self.working_directory),
             "state": state,
         }
+        if self.parent_node_id is not None:
+            record["parent_node_id"] = self.parent_node_id
         if self.reference_sessions:
             record["references"] = [
                 {"name": ref.name, "directory": str(ref.directory)}

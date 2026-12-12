@@ -44,11 +44,13 @@ SLUG_CLEAN_RE = re.compile(r"[^A-Za-z0-9_]+")
 BUILTIN_WORKFLOWS = {
     "default": "forersi.workflows.default.workflow:DefaultWorkflow",
     "inference": "forersi.workflows.inference.workflow:InferenceWorkflow",
+    "knowledge": "forersi.workflows.knowledge.workflow:KnowledgeWorkflow",
     "rsi-default": "forersi.workflows.rsi_default.workflow:RsiDefaultWorkflow",
 }
 BUILTIN_STANDBY_SUPPORT = {
     "default": True,
     "inference": True,
+    "knowledge": True,
     "rsi-default": True,
 }
 SKIPPED_WORKFLOW_COPY_NAMES: frozenset[str] = frozenset(

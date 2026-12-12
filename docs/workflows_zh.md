@@ -107,6 +107,20 @@ forersi --session sglang-throughput \
 - 18 类推理领域知识库：内置涵盖注意力、MoE、投机解码、量化、算子融合、CUDA Graph、集合通信与 KV 调度等分类知识，供成员按需检索并持续补充实测结论。
 - 分级快筛与热权重复用：持久化共享编译缓存与热权重，先用秒级独立微基准或热重绑快筛（`reference`）校验数值无损与单点收益，再进入完整多并发正式评测（`valid`）并合流至统一主干。
 
+### Knowledge 知识沉淀工作流
+
+`KnowledgeWorkflow`（`--workflow knowledge`，位于 `forersi/workflows/knowledge/`）在统一的节点底座上由 `Coordinator`、`Curator`、`Checker` 三角色协同，支持离线沉淀外部社区前沿方案，以及将历史会话或演进工作流中的实战经验去重转正到正式 `knowledge_base/` 目录：
+
+```bash
+forersi --session inference-kb \
+  --workflow knowledge \
+  --reference sglang-round1 \
+  --task tasks/knowledge/curate-inference_zh.md
+```
+
+- 基线盘点与分批隔离编纂：`#0` 快照指定的已有正式工作流知识库（如 `inference`、`default` 或显式目录）或初始化干净空索引，后续 `#1..#K` 节点在隔离工作区按专题执行新增、合并升级与冗余精简。
+- 一手源码核证与独立盲审：`Curator` 直查上游源码、论文与 `--reference` 实测记录，同时写清现有社区方案的假设妥协与距物理极限的突破空间；`Checker` 在全新上下文中逐条核对变更并执行 `validate_knowledge_tree`，通过后自动同步至 `<session>/knowledge_base/` 及任务授权的正式目标目录。
+
 ## RSI 工作流：内置 `rsi-default` 与工作流目录演进
 
 `RsiDefaultWorkflow`（`--workflow rsi-default`，位于 `forersi/workflows/rsi_default/`）属于第二类工作流。它把某个任务工作流目录当作待优化的 `#0` 代码库，由 `Coordinator`、`Supervisor`、`Checker` 三类角色构建、监督并递归演进工作流本身：
@@ -283,4 +297,5 @@ forersi --session review-1 --workflow code-review
 ## 复用内置存储与 DefaultWorkflow
 
 - 继承扩展 `DefaultWorkflow`：可保留五角色闭环，按需替换 `agent_roles`、重写 `effective_team_roles`、`extra_role_tools`、`effective_watchdog_interval_seconds`、通过 `prompts_dirs`（支持 `{% extends "default/<role>/<step>.j2" %}` 按块覆盖）与 `knowledge_base_dirs` 叠加领域提示词和知识库，或重写 `validate_direction_submission`、`validate_exploration_submission`、`validate_experiment_report`、`validate_conclusion_submission` 等校验钩子。
+- 通过 `BaseWorkflow.run_subworkflow` 组合调用其他工作流：任意工作流均可调用 `await self.run_subworkflow(workflow, task=..., node_id=...)`（传入 `"knowledge"` 等内置工作流名、工作流目录路径或 `BaseWorkflow` 子类），在 `<session>/subworkflows/<name>/` 下后台静默执行子工作流。子工作流直接共享父会话的 `ToolMcpHost` 与 `SharedCache`，Token 与费用自动汇总进父会话及关联 `node_id`，并在对应节点的 `节点方案 -> 子工作流` 区域直接展示，支持一键原地下钻查看。
 - 在自定义 `BaseWorkflow` 中接入 `Work progress` 与 `report.md`：直接复用 `ExplorationPool`、`Task`、`ExperimentReport`、`WatchdogReports`、`KnowledgeBase` 与 `write_task_report`。`Work progress` 直接只读解析会话目录下的 SQLite 与 JSON 存储（并支持通过 `BaseWorkflow.team_graph_metadata()` 声明自定义工作组队列与连线），无需修改 UI 代码即可展示探索图、团队协作图、指标对比、巡查报告与知识库。

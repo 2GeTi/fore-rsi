@@ -58,10 +58,13 @@ class WorkflowConfig:
     """Workflow and agent execution options."""
 
     GLOBAL_WORKGROUP_NAME: ClassVar[str] = "global"
+    WORKSPACES_DIR_NAME: ClassVar[str] = "workspaces"
+    SUBWORKFLOWS_DIR_NAME: ClassVar[str] = "subworkflows"
     RUNTIME_DIR_NAME: ClassVar[str] = "runtime"
     HARNESSES_DIR_NAME: ClassVar[str] = "harnesses"
     WORKFLOW_RUNTIME_DIR_NAME: ClassVar[str] = "workflow"
     SESSION_RECORD_NAME: ClassVar[str] = "workflow.json"
+    SUBWORKFLOWS_RECORD_NAME: ClassVar[str] = "subworkflows.json"
     USAGE_RECORD_NAME: ClassVar[str] = "usage.json"
     HOST_LOG_NAME: ClassVar[str] = "workflow.log"
     RESUME_REQUEST_NAME: ClassVar[str] = ".resume-request"
@@ -69,7 +72,7 @@ class WorkflowConfig:
     STOP_POLL_INTERVAL_SECONDS: ClassVar[float] = 0.1
     STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
 
-    # Built-in workflow (default, inference, rsi-default), workflow directory, .py file, plugin, or module:ClassName target.
+    # Built-in workflow (default, inference, knowledge, rsi-default), workflow directory, .py file, plugin, or module:ClassName target.
     workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = "default"
     # Markdown task file to start with. Omit to describe the task in the conversation.
     task: Annotated[Path | None, arg(prefix_name=False, help_behavior_hint="")] = None

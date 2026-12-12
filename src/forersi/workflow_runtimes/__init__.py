@@ -54,6 +54,10 @@ if TYPE_CHECKING:
         validate_knowledge_markdown,
         validate_knowledge_tree,
     )
+    from forersi.workflow_runtimes.lead_checker_workflow import (
+        LeadCheckerCheckpoint,
+        LeadCheckerPoolWorkflow,
+    )
     from forersi.workflow_runtimes.run_state import WorkflowState
     from forersi.workflow_runtimes.shared_docs import (
         MESSAGES_DIR_NAME,
@@ -62,6 +66,10 @@ if TYPE_CHECKING:
         SharedDocEntry,
         SharedDocs,
         SharedVisibilityScope,
+    )
+    from forersi.workflow_runtimes.subworkflows import (
+        SubworkflowBinding,
+        SubworkflowResult,
     )
     from forersi.workflow_runtimes.task import (
         Task,
@@ -102,6 +110,8 @@ LAZY_EXPORTS = {
     "KnowledgeBase": "forersi.workflow_runtimes.knowledge_base:KnowledgeBase",
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge_base:KnowledgeEntry",
     "KnowledgeKind": "forersi.workflow_runtimes.knowledge_base:KnowledgeKind",
+    "LeadCheckerCheckpoint": "forersi.workflow_runtimes.lead_checker_workflow:LeadCheckerCheckpoint",
+    "LeadCheckerPoolWorkflow": "forersi.workflow_runtimes.lead_checker_workflow:LeadCheckerPoolWorkflow",
     "MESSAGES_DIR_NAME": "forersi.workflow_runtimes.shared_docs:MESSAGES_DIR_NAME",
     "MemberUsage": "forersi.agent_runtimes.usage:MemberUsage",
     "MetricTarget": "forersi.workflow_runtimes.experiment_report:MetricTarget",
@@ -115,6 +125,8 @@ LAZY_EXPORTS = {
     "SharedDocEntry": "forersi.workflow_runtimes.shared_docs:SharedDocEntry",
     "SharedDocs": "forersi.workflow_runtimes.shared_docs:SharedDocs",
     "SharedVisibilityScope": "forersi.workflow_runtimes.shared_docs:SharedVisibilityScope",
+    "SubworkflowBinding": "forersi.workflow_runtimes.subworkflows:SubworkflowBinding",
+    "SubworkflowResult": "forersi.workflow_runtimes.subworkflows:SubworkflowResult",
     "Task": "forersi.workflow_runtimes.task:Task",
     "TaskBudgets": "forersi.workflow_runtimes.task:TaskBudgets",
     "TaskPoolWorkflow": "forersi.workflow_runtimes.task_pool_workflow:TaskPoolWorkflow",
@@ -162,6 +174,8 @@ __all__ = [
     "KnowledgeBase",
     "KnowledgeEntry",
     "KnowledgeKind",
+    "LeadCheckerCheckpoint",
+    "LeadCheckerPoolWorkflow",
     "MemberUsage",
     "MetricTarget",
     "ModelPricing",
@@ -173,6 +187,8 @@ __all__ = [
     "SharedDocEntry",
     "SharedDocs",
     "SharedVisibilityScope",
+    "SubworkflowBinding",
+    "SubworkflowResult",
     "Task",
     "TaskBudgets",
     "TaskPoolWorkflow",

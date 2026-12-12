@@ -32,7 +32,6 @@ from .detail_widgets import (
     display_cell_len,
     format_metric_column_header,
     format_overview_number,
-    section_heading,
     split_balanced_chunks,
     strip_markdown_inline,
     summarize_goal_preview,
@@ -114,41 +113,46 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         )
         parts.append(MaxWidthBlock(warn, max_width=PROSE_MAX_WIDTH))
 
-    # Section 2: Concise 1–2 line collapsible task goal.
+    # Section 2: Collapsible task goal (major section fold + inline preview/full toggle when long).
     if goal:
         if parts:
             parts.append(Text(""))
-        parts.append(section_heading(app.tr("Goal")))
-        compact_goal = " ".join(goal.split())
-        is_long_goal = (
-            display_cell_len(compact_goal) > GOAL_COLLAPSE_CELLS or goal.count("\n") >= 3
+        goal_heading, goal_sec_expanded = details.collapsible_section_heading(
+            app.tr("Goal"),
+            section_key="overview:goal",
         )
-        if not is_long_goal:
-            parts.append(
-                MaxWidthBlock(Text(compact_goal), max_width=PROSE_MAX_WIDTH, indent="  ")
+        parts.append(goal_heading)
+        if goal_sec_expanded:
+            compact_goal = " ".join(goal.split())
+            is_long_goal = (
+                display_cell_len(compact_goal) > GOAL_COLLAPSE_CELLS or goal.count("\n") >= 3
             )
-        elif not details.goal_expanded:
-            snippet = summarize_goal_preview(compact_goal, GOAL_PREVIEW_CELLS)
-            preview = Text(snippet)
-            preview.append(
-                f"  ▸ {app.tr('Show full goal')}",
-                style=Style(color=COLOR_BLUE, meta={"@click": "app.toggle_goal"}),
-            )
-            parts.append(MaxWidthBlock(preview, max_width=PROSE_MAX_WIDTH, indent="  "))
-        else:
-            parts.append(
-                MaxWidthBlock(
-                    details.cached_markdown(goal), max_width=PROSE_MAX_WIDTH, indent="  "
+            if not is_long_goal:
+                parts.append(
+                    MaxWidthBlock(Text(compact_goal), max_width=PROSE_MAX_WIDTH, indent="  ")
                 )
-            )
-            parts.append(
-                Text(
-                    f"  ▾ {app.tr('Collapse goal')}",
+            elif not details.goal_expanded:
+                snippet = summarize_goal_preview(compact_goal, GOAL_PREVIEW_CELLS)
+                preview = Text(snippet)
+                preview.append(
+                    f"  ▸ {app.tr('Show full goal')}",
                     style=Style(color=COLOR_BLUE, meta={"@click": "app.toggle_goal"}),
                 )
-            )
+                parts.append(MaxWidthBlock(preview, max_width=PROSE_MAX_WIDTH, indent="  "))
+            else:
+                parts.append(
+                    MaxWidthBlock(
+                        details.cached_markdown(goal), max_width=PROSE_MAX_WIDTH, indent="  "
+                    )
+                )
+                parts.append(
+                    Text(
+                        f"  ▾ {app.tr('Collapse goal')}",
+                        style=Style(color=COLOR_BLUE, meta={"@click": "app.toggle_goal"}),
+                    )
+                )
 
-    # Section 2b: Subordinate task sessions run/managed by an outer RSI workflow.
+    # Section 2b: Subordinate subworkflows and task sessions.
     inner_sessions = (
         getattr(app, "root_inner_sessions", ())
         if getattr(app, "is_root_view", True)
@@ -157,70 +161,75 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
     if inner_sessions:
         if parts:
             parts.append(Text(""))
-        parts.append(
-            section_heading(
-                app.tr("Inner sessions"),
-                app.tr("{count} sessions").format(count=len(inner_sessions)),
-            )
+        inner_heading, inner_expanded = details.collapsible_section_heading(
+            app.tr("Subworkflows"),
+            section_key="overview:inner_sessions",
+            subtitle=app.tr("{count} runs").format(count=len(inner_sessions)),
         )
-        sess_grid = Table.grid(padding=(0, 2))
-        sess_grid.add_column(no_wrap=True)
-        sess_grid.add_column(no_wrap=True)
-        sess_grid.add_column(no_wrap=True)
-        sess_grid.add_column(no_wrap=True)
-        state_labels = {
-            "running": app.tr("Running"),
-            "stopped": app.tr("Paused"),
-            "paused": app.tr("Paused"),
-            "completed": app.tr("Completed"),
-            "failed": app.tr("Failed"),
-            "interrupted": app.tr("Interrupted"),
-        }
-        for sess in inner_sessions:
-            ret_node = sess.primary_node_id or ""
-            click_meta = {"@click": f"app.open_inner_session({sess.name!r}, {ret_node!r})"}
-            name_cell = Text("  ")
-            dot = "● " if sess.live else "○ "
-            name_cell.append(
-                f"{dot}{sess.name}",
-                style=Style(
-                    color=COLOR_SKY if sess.live else COLOR_BLUE,
-                    bold=True,
-                    meta=click_meta,
-                ),
-            )
-            node_cell = Text()
-            if sess.node_ids:
-                chain = " → ".join(f"#{nid}" for nid in sess.node_ids)
-                node_cell.append(chain, style=f"bold {COLOR_BLUE}" if sess.live else "dim")
-                if sess.primary_node_name:
-                    clean_nm = " ".join(sess.primary_node_name.split())
-                    if len(clean_nm) > 28:
-                        clean_nm = clean_nm[:27] + "…"
-                    node_cell.append(f" {clean_nm}", style="" if sess.live else "dim")
-            else:
-                node_cell.append("—", style="dim")
-
-            state_text = state_labels.get(sess.state, sess.state or "—")
-            if sess.inner_node_count > 0:
-                counts_text = (
-                    app.tr("{total} nodes ({mature} mature)").format(
-                        total=sess.inner_node_count,
-                        mature=sess.inner_mature_count,
-                    )
-                    if sess.inner_mature_count > 0
-                    else app.tr("{total} nodes").format(total=sess.inner_node_count)
+        parts.append(inner_heading)
+        if inner_expanded:
+            sess_grid = Table.grid(padding=(0, 2))
+            sess_grid.add_column(no_wrap=True)
+            sess_grid.add_column(no_wrap=True)
+            sess_grid.add_column(no_wrap=True)
+            sess_grid.add_column(no_wrap=True)
+            sess_grid.add_column(no_wrap=True)
+            state_labels = {
+                "running": app.tr("Running"),
+                "stopped": app.tr("Paused"),
+                "paused": app.tr("Paused"),
+                "completed": app.tr("Completed"),
+                "failed": app.tr("Failed"),
+                "interrupted": app.tr("Interrupted"),
+            }
+            for sess in inner_sessions:
+                ret_node = sess.primary_node_id or ""
+                click_meta = {"@click": f"app.open_inner_session({sess.name!r}, {ret_node!r})"}
+                name_cell = Text("  ")
+                dot = "● " if sess.live else "○ "
+                name_cell.append(
+                    f"{dot}{sess.name}",
+                    style=Style(
+                        color=COLOR_SKY if sess.live else COLOR_BLUE,
+                        bold=True,
+                        meta=click_meta,
+                    ),
                 )
-                progress_str = f"{state_text} · {counts_text}"
-            else:
-                progress_str = state_text
-            prog_cell = Text(progress_str, style=COLOR_SKY if sess.live else "dim")
-            open_cell = Text(
-                app.tr("Open →"),
-                style=Style(color=COLOR_BLUE, meta=click_meta),
-            )
-            sess_grid.add_row(name_cell, node_cell, prog_cell, open_cell)
-        parts.append(MaxWidthBlock(sess_grid, max_width=TABLE_MAX_WIDTH))
+                wf_cell = Text(sess.workflow_name or "—", style="dim")
+                node_cell = Text()
+                if sess.node_ids:
+                    chain = " → ".join(f"#{nid}" for nid in sess.node_ids)
+                    node_cell.append(chain, style=f"bold {COLOR_BLUE}" if sess.live else "dim")
+                    if sess.primary_node_name:
+                        clean_nm = " ".join(sess.primary_node_name.split())
+                        if len(clean_nm) > 28:
+                            clean_nm = clean_nm[:27] + "…"
+                        node_cell.append(f" {clean_nm}", style="" if sess.live else "dim")
+                else:
+                    node_cell.append("—", style="dim")
+
+                progress_parts = [state_labels.get(sess.state, sess.state or "—")]
+                if sess.inner_node_count > 0:
+                    counts_text = (
+                        app.tr("{total} nodes ({mature} mature)").format(
+                            total=sess.inner_node_count,
+                            mature=sess.inner_mature_count,
+                        )
+                        if sess.inner_mature_count > 0
+                        else app.tr("{total} nodes").format(total=sess.inner_node_count)
+                    )
+                    progress_parts.append(counts_text)
+                if sess.knowledge_count > 0:
+                    progress_parts.append(
+                        app.tr("{count} articles").format(count=sess.knowledge_count)
+                    )
+                prog_cell = Text(" · ".join(progress_parts), style=COLOR_SKY if sess.live else "dim")
+                open_cell = Text(
+                    app.tr("Open →"),
+                    style=Style(color=COLOR_BLUE, meta=click_meta),
+                )
+                sess_grid.add_row(name_cell, wf_cell, node_cell, prog_cell, open_cell)
+            parts.append(MaxWidthBlock(sess_grid, max_width=TABLE_MAX_WIDTH))
 
     # Section 3: Condition-grouped benchmark tables (shown when numeric measurements exist).
     active_conditions = active_benchmark_conditions(details)
@@ -282,16 +291,27 @@ def render_overview_measurements(
     app = details.app
     blocks: list[RenderableType] = []
     single_condition = len(active_conditions) == 1
-    if single_condition:
-        blocks.append(section_heading(app.tr("Benchmark comparison"), active_conditions[0][0]))
-    else:
-        blocks.append(section_heading(app.tr("Benchmark comparison")))
+    bench_heading, bench_expanded = details.collapsible_section_heading(
+        app.tr("Benchmark comparison"),
+        section_key="overview:benchmark",
+        subtitle=active_conditions[0][0] if single_condition else "",
+    )
+    blocks.append(bench_heading)
+    if not bench_expanded:
+        return blocks
 
     for cond_idx, (condition, series) in enumerate(active_conditions):
         if not single_condition:
             if cond_idx > 0:
                 blocks.append(Text(""))
-            blocks.append(Text(f"  ◆ {condition}", style=f"bold {COLOR_BLUE}"))
+            cond_heading, cond_expanded = details.collapsible_section_heading(
+                f"◆ {condition}",
+                section_key=f"overview:benchmark:{condition}",
+                indent="  ",
+            )
+            blocks.append(cond_heading)
+            if not cond_expanded:
+                continue
 
         measured_ids = {
             obs.exploration_id for _, observations in series for obs in observations
@@ -549,9 +569,14 @@ def render_overview_explorations(
         count = status_counts.get(status_key, 0)
         if count:
             subtitle_parts.append(f"{count} {app.exploration_status_label(status_key)}")
-    blocks: list[RenderableType] = [
-        section_heading(app.tr("Explorations"), " · ".join(subtitle_parts))
-    ]
+    exp_heading, exp_expanded = details.collapsible_section_heading(
+        app.tr("Explorations"),
+        section_key="overview:explorations",
+        subtitle=" · ".join(subtitle_parts),
+    )
+    blocks: list[RenderableType] = [exp_heading]
+    if not exp_expanded:
+        return blocks
 
     ordered_items = sorted(
         items,
@@ -561,7 +586,27 @@ def render_overview_explorations(
             else OVERVIEW_STATUS_PRIORITY.get(app.display_status(it), 99),
         ),
     )
-    if ordered_items:
+    primary_items: list[ExplorationItem] = []
+    unadopted_items: list[ExplorationItem] = []
+    for it in ordered_items:
+        if it.exploration_id != BASELINE_ID and app.display_status(it) in ("retired", "rejected"):
+            unadopted_items.append(it)
+        else:
+            primary_items.append(it)
+
+    if primary_items and len(unadopted_items) >= 4:
+        append_overview_branch_rows(details, blocks, primary_items)
+        blocks.append(Text(""))
+        unadopted_heading, unadopted_expanded = details.collapsible_section_heading(
+            app.tr("Unadopted ({count})").format(count=len(unadopted_items)),
+            section_key="overview:explorations:unadopted",
+            default_expanded=len(unadopted_items) <= 8,
+            indent="  ",
+        )
+        blocks.append(unadopted_heading)
+        if unadopted_expanded:
+            append_overview_branch_rows(details, blocks, unadopted_items)
+    elif ordered_items:
         append_overview_branch_rows(details, blocks, ordered_items)
     for actor, activity in prenode_rows:
         row = Text("  ")

@@ -367,38 +367,25 @@ async def run_resilient_checker_audit(
     checker: CheckerAgent | None = None,
 ) -> tuple[CheckerAgent, WorkflowCheckDecision]:
     """Run `Checker.review_workflow_submission` with in-place transient backoff and quota failover."""
-    transient_failures = 0
-    while True:
-        active_checker = checker or await workflow.ensure_checker_member(workspace_id)
-        try:
-            inner_snap = workflow.inner_monitor.snapshot(workflow.checkpoint.active_inner_session)
-            cand_item = (
-                workflow.exploration_pool.get(candidate_id) if candidate_id is not None else None
-            )
-            verdict = await active_checker.review_workflow_submission(
-                revision,
-                decision=decision,
-                candidate=cand_item,
-                inner_snapshot=inner_snap,
-            )
-            return active_checker, verdict
-        except AgentTransientTurnError as transient_error:
-            transient_failures += 1
-            workflow.save_checkpoint()
-            if transient_failures >= workflow.config.max_attempts:
-                raise
-            logger.warning(
-                "Checker audit interrupted by transient error (recovery {}/{}); retrying in 30s without rerunning Supervisor: {}",
-                transient_failures,
-                workflow.config.max_attempts,
-                transient_error,
-            )
-            await asyncio.sleep(30.0)
-        except AgentQuotaExhaustedError as quota_error:
-            if checker is not None or not await workflow.failover_exhausted_agent(
-                quota_error, required_roles=(CheckerAgent,)
-            ):
-                raise
+
+    async def invoke(active_checker: CheckerAgent) -> WorkflowCheckDecision:
+        inner_snap = workflow.inner_monitor.snapshot(workflow.checkpoint.active_inner_session)
+        cand_item = (
+            workflow.exploration_pool.get(candidate_id) if candidate_id is not None else None
+        )
+        return await active_checker.review_workflow_submission(
+            revision,
+            decision=decision,
+            candidate=cand_item,
+            inner_snapshot=inner_snap,
+        )
+
+    return await workflow.run_resilient_checker_turn(
+        workspace_id,
+        invoke,
+        explicit_checker=checker,
+        retry_delay_seconds=30.0,
+    )
 
 
 def settlement_reserve_seconds(time_budget: float) -> float:

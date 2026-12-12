@@ -252,7 +252,7 @@ def collect_session_usage(
             chosen = replace(chosen, role=resolved_role)
         merged_members.append(chosen)
 
-    # Stage 3: Aggregate totals by role and model, and resolve runtime/experiment durations.
+    # Stage 3: Fold nested subworkflow transcripts (`<session>/subworkflows/<name>/`) and node spend.
     resolved_active = read_active_elapsed_seconds(session_dir, active_seconds, saved)
     exp_seconds, exp_unit_seconds = sum_experiment_compute(items, saved)
     resolved_by_node = (
@@ -265,6 +265,45 @@ def collect_session_usage(
         if member_watermarks is not None
         else (dict(saved.member_watermarks) if saved is not None else {})
     )
+    if (session_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).is_dir():
+        from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
+
+        existing_member_keys = {(m.workgroup, m.agent, m.harness) for m in merged_members}
+        for binding in discover_session_subworkflows(session_dir):
+            if binding.directory == session_dir or not binding.directory.is_dir():
+                continue
+            sub_summary = collect_session_usage(
+                binding.directory,
+                custom_pricing=pricing_overrides,
+            )
+            exp_seconds += sub_summary.experiment_seconds
+            exp_unit_seconds += sub_summary.experiment_unit_seconds
+            for sub_member in sub_summary.members:
+                prefixed_wg = f"{binding.name}/{sub_member.workgroup}"
+                sub_key = (prefixed_wg, sub_member.agent, sub_member.harness)
+                if sub_key in existing_member_keys:
+                    merged_members = [
+                        replace(sub_member, workgroup=prefixed_wg)
+                        if (m.workgroup, m.agent, m.harness) == sub_key
+                        else m
+                        for m in merged_members
+                    ]
+                else:
+                    existing_member_keys.add(sub_key)
+                    merged_members.append(replace(sub_member, workgroup=prefixed_wg))
+            if binding.node_id and (
+                sub_summary.total.total_tokens > 0 or sub_summary.total.cost_usd > 0.0
+            ):
+                wm_key = f"subworkflow/{binding.name}"
+                prior_wm = resolved_watermarks.get(wm_key, TokenUsage())
+                delta = sub_summary.total.subtract(prior_wm)
+                if delta.total_tokens > 0 or delta.cost_usd > 0.0:
+                    resolved_by_node[binding.node_id] = resolved_by_node.get(
+                        binding.node_id, TokenUsage()
+                    ).add(delta)
+                    resolved_watermarks[wm_key] = sub_summary.total
+
+    # Stage 4: Aggregate totals by role and model, and resolve runtime/experiment durations.
     return build_session_usage_summary(
         merged_members,
         by_node=resolved_by_node,

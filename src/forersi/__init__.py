@@ -48,12 +48,20 @@ if TYPE_CHECKING:
         validate_knowledge_markdown,
         validate_knowledge_tree,
     )
+    from forersi.workflow_runtimes.lead_checker_workflow import (
+        LeadCheckerCheckpoint,
+        LeadCheckerPoolWorkflow,
+    )
     from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
     from forersi.workflow_runtimes.run_state import WorkflowState
     from forersi.workflow_runtimes.shared_docs import (
         SharedDocEntry,
         SharedDocs,
         SharedVisibilityScope,
+    )
+    from forersi.workflow_runtimes.subworkflows import (
+        SubworkflowBinding,
+        SubworkflowResult,
     )
     from forersi.workflow_runtimes.task_pool_workflow import (
         BaseCoordinatorAgent,
@@ -62,6 +70,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
     from forersi.workflows.default.workflow import DefaultWorkflow
     from forersi.workflows.inference.workflow import InferenceWorkflow
+    from forersi.workflows.knowledge.workflow import KnowledgeWorkflow
     from forersi.workflows.rsi_default.workflow import RsiDefaultWorkflow
 
 LAZY_EXPORTS = {
@@ -81,6 +90,9 @@ LAZY_EXPORTS = {
     "KnowledgeBase": "forersi.workflow_runtimes.knowledge_base:KnowledgeBase",
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge_base:KnowledgeEntry",
     "KnowledgeKind": "forersi.workflow_runtimes.knowledge_base:KnowledgeKind",
+    "KnowledgeWorkflow": "forersi.workflows.knowledge.workflow:KnowledgeWorkflow",
+    "LeadCheckerCheckpoint": "forersi.workflow_runtimes.lead_checker_workflow:LeadCheckerCheckpoint",
+    "LeadCheckerPoolWorkflow": "forersi.workflow_runtimes.lead_checker_workflow:LeadCheckerPoolWorkflow",
     "MemberUsage": "forersi.agent_runtimes.usage:MemberUsage",
     "ModelPricing": "forersi.agent_runtimes.pricing:ModelPricing",
     "PricingTier": "forersi.agent_runtimes.pricing:PricingTier",
@@ -92,6 +104,8 @@ LAZY_EXPORTS = {
     "SharedDocEntry": "forersi.workflow_runtimes.shared_docs:SharedDocEntry",
     "SharedDocs": "forersi.workflow_runtimes.shared_docs:SharedDocs",
     "SharedVisibilityScope": "forersi.workflow_runtimes.shared_docs:SharedVisibilityScope",
+    "SubworkflowBinding": "forersi.workflow_runtimes.subworkflows:SubworkflowBinding",
+    "SubworkflowResult": "forersi.workflow_runtimes.subworkflows:SubworkflowResult",
     "TaskPoolWorkflow": "forersi.workflow_runtimes.task_pool_workflow:TaskPoolWorkflow",
     "TokenUsage": "forersi.agent_runtimes.usage:TokenUsage",
     "Workgroup": "forersi.workflow_runtimes.workgroup:Workgroup",
@@ -125,6 +139,9 @@ __all__ = [
     "KnowledgeBase",
     "KnowledgeEntry",
     "KnowledgeKind",
+    "KnowledgeWorkflow",
+    "LeadCheckerCheckpoint",
+    "LeadCheckerPoolWorkflow",
     "MemberUsage",
     "ModelPricing",
     "PricingTier",
@@ -136,6 +153,8 @@ __all__ = [
     "SharedDocEntry",
     "SharedDocs",
     "SharedVisibilityScope",
+    "SubworkflowBinding",
+    "SubworkflowResult",
     "TaskPoolWorkflow",
     "TokenUsage",
     "WorkflowConfig",

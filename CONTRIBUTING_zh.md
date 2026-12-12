@@ -18,11 +18,11 @@ uv tool install --python 3.13 -e .
 
 | 路径 | 职责说明 |
 | --- | --- |
-| `src/forersi/__init__.py` | 按需延迟加载的公开 SDK 导出符号（`BaseWorkflow`、`TaskPoolWorkflow`、`BaseCoordinatorAgent`、`SharedCache`、`BaseAgent`、`DefaultWorkflow`、`InferenceWorkflow`、`RsiDefaultWorkflow`、`KnowledgeBase`、`Workgroup`、`Workgroups`、`AgentScheduler`、`ExpectedToolCalls`、`record_knowledge_entry`、`remove_knowledge_entry`、`register_agent_tool` 及配置与状态类型）。 |
+| `src/forersi/__init__.py` | 按需延迟加载的公开 SDK 导出符号（`BaseWorkflow`、`TaskPoolWorkflow`、`LeadCheckerPoolWorkflow`、`LeadCheckerCheckpoint`、`BaseCoordinatorAgent`、`SharedCache`、`BaseAgent`、`DefaultWorkflow`、`InferenceWorkflow`、`KnowledgeWorkflow`、`RsiDefaultWorkflow`、`SubworkflowBinding`、`SubworkflowResult`、`KnowledgeBase`、`Workgroup`、`Workgroups`、`AgentScheduler`、`ExpectedToolCalls`、`record_knowledge_entry`、`remove_knowledge_entry`、`register_agent_tool` 及配置与状态类型）。 |
 | `src/forersi/cli/`、`main.py` | 命令行参数解析、合法性校验与顶层命令分发。 |
 | `src/forersi/sessions/` | 独立工作流宿主启动、待命与恢复编排（`host.py`）、会话文件锁，以及基于 SQLite 的会话路径绑定管理（`manager.py`：`list`、`stop`、`delete`）。 |
-| `src/forersi/workflow_runtimes/` | 与具体工作流无关的运行时底座和工作流加载器（`loader.py`：支持 `forersi.workflows` 入口点、含 `workflow.py` 的目录、`<file.py>[:ClassName]` 与 `module:ClassName`），包含 `BaseWorkflow`、`TaskPoolWorkflow`、`BaseCoordinatorAgent`、`SharedCache`、`WorkflowRunner`、`BaseAgent`、`Workgroups`、`AgentScheduler`、`Task`、`ExplorationPool`、`ExperimentReport`、`WatchdogReports` 与 `KnowledgeBase`。 |
-| `src/forersi/workflows/` | 内置工作流：`default/`（`DefaultWorkflow`）、`inference/`（`InferenceWorkflow`）与 `rsi_default/`（`RsiDefaultWorkflow`，对应 `--workflow rsi-default`）。详见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
+| `src/forersi/workflow_runtimes/` | 与具体工作流无关的运行时底座和工作流加载器（`loader.py`：支持 `forersi.workflows` 入口点、含 `workflow.py` 的目录、`<file.py>[:ClassName]` 与 `module:ClassName`），包含 `BaseWorkflow`、`TaskPoolWorkflow`、`LeadCheckerPoolWorkflow`、`BaseCoordinatorAgent`、`SharedCache`、`WorkflowRunner`、`BaseAgent`、`Workgroups`、`AgentScheduler`、`Task`、`ExplorationPool`、`ExperimentReport`、`WatchdogReports` 与 `KnowledgeBase`。 |
+| `src/forersi/workflows/` | 内置工作流：`default/`（`DefaultWorkflow`）、`inference/`（`InferenceWorkflow`）、`knowledge/`（`KnowledgeWorkflow`，对应 `--workflow knowledge`）与 `rsi_default/`（`RsiDefaultWorkflow`，对应 `--workflow rsi-default`）。详见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
 | `src/forersi/agent_runtimes/` | 原生 Agent CLI 适配层（`pi`、`codex`、`claude_code`、`antigravity`）、安装与登录检查、跨后端用量统计与模型定价（`usage.py`、`usage_store.py`、`pricing.py` 及各适配器的 `<adapter>/usage.py`），以及本地回环 MCP 工具宿主（[tool_mcp.py](src/forersi/agent_runtimes/tool_mcp.py)、`tool_stdio.py`）。 |
 | `src/forersi/reporting/` | 实时 `report.md` 与 `explorations/frontier_brief.md` 生成、基线对比汇总表与趋势图绘制。 |
 | `src/forersi/ui/tui/` | 终端工作区编排，以及基于 Textual 的 `Work progress` 界面（探索图、团队拓扑、概览、成本、消息空间与知识库）。 |

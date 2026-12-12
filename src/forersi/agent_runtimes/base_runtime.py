@@ -183,34 +183,39 @@ class AgentRuntime(ABC):
         """
         if self.terminal_id is not None and not self.dormant:
             raise RuntimeError("This runtime already controls a terminal.")
+        headless_only = not workspace_id
         self.workspace_id = workspace_id
-        self.is_entry_pane = is_entry
+        self.is_entry_pane = False if headless_only else is_entry
         self.current_pane_state = initial_state
         if system_prompt is not None:
             self.system_prompt_text = system_prompt
 
-        # Step 1: Remove any pane left by an aborted startup and mount standby/non-entry members dormant.
+        # Step 1: Remove any pane left by an aborted startup and mount standby/non-entry/headless members dormant.
         await self.remove_failed_pane()
-        if dormant or not is_entry:
+        if headless_only or dormant or not self.is_entry_pane:
             try:
                 await self.tool_mcp_host.publish(
                     self.tool_mcp,
                     address_file=self.get_agent_file_path(".mcp-url"),
                 )
                 self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
-                pane = await self.mount_dormant_pane(workspace_id, initial_state=initial_state)
-                self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
-                if is_entry:
-                    await report_terminal_metadata(
-                        self.terminal_session_name,
-                        "workspace",
-                        pane["workspace_id"],
-                        {"forersi_entry": pane["terminal_id"]},
-                    )
+                if headless_only:
+                    self.pane_id = None
+                    self.terminal_id = None
+                else:
+                    pane = await self.mount_dormant_pane(workspace_id, initial_state=initial_state)
+                    self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
+                    if self.is_entry_pane:
+                        await report_terminal_metadata(
+                            self.terminal_session_name,
+                            "workspace",
+                            pane["workspace_id"],
+                            {"forersi_entry": pane["terminal_id"]},
+                        )
+                    get_pane_activation_manager(self.terminal_session_name).register(self)
                 self.dormant = True
                 self.headless_active = False
                 self.failed_pane_id = None
-                get_pane_activation_manager(self.terminal_session_name).register(self)
                 return
             except BaseException:
                 await self.rollback_failed_start()
@@ -309,7 +314,7 @@ class AgentRuntime(ABC):
                         if await self.open_headless_turn():
                             self.dormant = False
                             self.headless_active = True
-                            if manager.is_pane_viewed(self.pane_id):
+                            if self.workspace_id and manager.is_pane_viewed(self.pane_id):
                                 with suppress(Exception):
                                     pane = await self.mount_dormant_pane(
                                         self.workspace_id,
@@ -324,6 +329,10 @@ class AgentRuntime(ABC):
                         manager.release_turn_permit(self)
                         raise
                     manager.release_turn_permit(self)
+                if not self.workspace_id:
+                    raise RuntimeError(
+                        f"{self.harness_name!r} does not support headless execution without a terminal workspace."
+                    )
                 if not self.is_entry_pane:
                     await manager.acquire_turn_permit(self)
                 try:
@@ -418,7 +427,7 @@ class AgentRuntime(ABC):
         """Suspend this member in place to zero-PTY dormant mode while holding `lifecycle`."""
         manager = get_pane_activation_manager(self.terminal_session_name)
         try:
-            if self.workspace_id is not None:
+            if self.workspace_id:
                 if self.headless_active:
                     self.headless_active = False
                     await self.stop_agent_runtime(fast=True)
@@ -439,6 +448,7 @@ class AgentRuntime(ABC):
             elif not self.dormant:
                 self.headless_active = False
                 await self.stop_agent_runtime(fast=True)
+                self.dormant = True
         finally:
             manager.release_turn_permit(self)
 
@@ -510,7 +520,7 @@ class AgentRuntime(ABC):
             self.headless_active
             and self.turn_in_progress
             and not self.closed
-            and self.workspace_id is not None
+            and bool(self.workspace_id)
             and get_pane_activation_manager(self.terminal_session_name).is_pane_viewed(self.pane_id)
         ):
             self.headless_preview_dirty = True
@@ -664,7 +674,7 @@ class AgentRuntime(ABC):
         if self.closed:
             return False
         if self.dormant or self.headless_active:
-            return self.pane_id is not None
+            return self.pane_id is not None or self.workspace_id == ""
         try:
             return await self.get_agent() is not None
         except (OSError, subprocess.CalledProcessError, ValueError):

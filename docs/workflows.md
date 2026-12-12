@@ -107,6 +107,20 @@ It extends the five-role loop with three domain capabilities:
 - 18-category inference knowledge base: Ships structured guidance covering attention, MoE, speculative decoding, quantization, kernel fusion, CUDA Graphs, collectives, disaggregated serving, and KV scheduling under `forersi/workflows/inference/knowledge_base/`.
 - Tiered warm screening and parity gates: Persists compiler and weight caches across runs, screens local kernel/graph edits in seconds (`status: "reference"`), verifies numerical fidelity and full output-token completion parity against `#0` (`status: "valid"`), and merges orthogonal wins into one clean trunk.
 
+### Knowledge Curation Task Workflow
+
+`KnowledgeWorkflow` (`--workflow knowledge`, located under `forersi/workflows/knowledge/`) coordinates `Coordinator`, `Curator`, and `Checker` on the standard node runtime to curate offline community research and consolidate empirical findings from prior sessions or evolved workflows into formal `knowledge_base/` trees:
+
+```bash
+forersi --session inference-kb \
+  --workflow knowledge \
+  --reference sglang-round1 \
+  --task tasks/knowledge/curate-inference.md
+```
+
+- Baseline inventory and isolated batch workspaces: `#0` snapshots an existing formal workflow `knowledge_base/` (such as `inference` or `default`) or initializes clean empty indices under `workspaces/0-<slug>/knowledge_base/`, while derived nodes `#1..#K` curate cohesive thematic batches (`add`, `upgrade & merge`, and `prune`).
+- Primary-source horizon and blind verification: `Curator` verifies upstream source code, papers, and `--reference` trajectories while framing community baselines alongside their underlying assumptions and physical-limit gaps; `Checker` audits every entry diff in a fresh conversation and runs `validate_knowledge_tree` before mirroring approved trees to `<session>/knowledge_base/` (and any authorized `sync_target_dir`).
+
 ## RSI Workflows: Built-in `rsi-default` and Directory Evolution
 
 `RsiDefaultWorkflow` (`--workflow rsi-default`, located under `forersi/workflows/rsi_default/`) belongs to the second workflow category. It treats a task workflow directory as its `#0` codebase and coordinates three roles (`Coordinator`, `Supervisor`, `Checker`) to diagnose, author, and validate upgraded workflows:
@@ -289,4 +303,5 @@ forersi --session review-1 --workflow code-review
 Custom workflows can reuse ForeRSI's built-in persistence, reporting, and default role implementations:
 
 - Extend `DefaultWorkflow`: Import `DefaultWorkflow` from `forersi` and subclass it when you want the five-role RSI loop with custom `agent_roles`, `effective_team_roles`, `extra_role_tools`, `effective_watchdog_interval_seconds`, layered `prompts_dirs` (using `{% extends "default/<role>/<step>.j2" %}` to override only domain `{% block %}`s), `knowledge_base_dirs`, `extra_prompt_context()` overrides, deterministic submission policy hooks (`validate_direction_submission`, `validate_exploration_submission`, `validate_experiment_report`, `validate_conclusion_submission`), or additional lifecycle hooks in `run_workflow` and `close_workflow`.
+- Invoke subordinate workflows via `BaseWorkflow.run_subworkflow`: Any workflow can call `await self.run_subworkflow(workflow, task=..., node_id=...)` (passing a built-in workflow name such as `"knowledge"`, a workflow directory path, or a `BaseWorkflow` subclass) to run a headless child workflow under `<session>/subworkflows/<name>/`. Subworkflows share the parent session's loopback `ToolMcpHost` and `SharedCache`, fold token and USD spend into the parent session and owning `node_id`, and appear directly in the `Subworkflows` section of the owning node's `Proposal` page for 1-click drill-down.
 - Populate `Work progress` and `report.md` from a custom `BaseWorkflow`: Import `ExplorationPool`, `ExplorationItem`, `Task`, `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`, `record_knowledge_entry`, and `remove_knowledge_entry` from `forersi.workflow_runtimes`, and `write_task_report` from `forersi.reporting.task_report`. Because the built-in `Work progress` TUI reads `explorations/lineage.sqlite3`, `runtime/agent_states.json`, `runtime/task/stop.json`, `watchdog/published.json`, and `knowledge_base/` directly from `self.session_directory`—and lays out `Agent team` columns dynamically from active workgroups plus optional `BaseWorkflow.team_graph_metadata()` (`pool_queues`, `active_links`, and `control_pools`)—any custom workflow or meta-workflow automatically gains interactive lineage and team topology graphs, measurement comparisons, report browsing, and inline knowledge inspection without UI changes.

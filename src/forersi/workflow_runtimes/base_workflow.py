@@ -27,7 +27,7 @@ from forersi.agent_runtimes.usage import (
     read_saved_session_usage,
     save_session_usage,
 )
-from forersi.config import AgentConfig, WorkflowConfig
+from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
 from forersi.utils.paths import resolve_project_path, write_private_text
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocs, SharedVisibilityScope
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
     from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+    from forersi.workflow_runtimes.subworkflows import SubworkflowResult
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
 
 AgentT = TypeVar("AgentT", bound="BaseAgent")
@@ -226,6 +227,7 @@ class BaseWorkflow(ABC):
         self.standby_saw_terminal_server: bool = False
         self.standby_saw_attached_client: bool = False
         self.standby_unattached_since: float | None = None
+        self.parent_usage_listener: Callable[[], None] | None = None
 
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
         """Bind read-only prior sessions supplied via `--reference` onto this workflow."""
@@ -485,7 +487,7 @@ class BaseWorkflow(ABC):
             )
             if matched is None:
                 if self.cached_usage_summary is not None:
-                    self.on_usage_updated(self.cached_usage_summary)
+                    self.notify_usage_listeners(self.cached_usage_summary)
                 return
 
             self.cached_member_usages[member_key] = matched
@@ -522,7 +524,7 @@ class BaseWorkflow(ABC):
                     ),
                 )
                 self.cached_usage_summary = updated_idle
-                self.on_usage_updated(updated_idle)
+                self.notify_usage_listeners(updated_idle)
                 return
 
             self.member_usage_watermarks[wm_key] = matched.usage
@@ -549,7 +551,7 @@ class BaseWorkflow(ABC):
             self.cached_usage_summary = updated
             if not updated.is_empty:
                 self.persist_usage_coalesced(updated)
-            self.on_usage_updated(updated)
+            self.notify_usage_listeners(updated)
 
     def record_ephemeral_member_usage(
         self,
@@ -640,7 +642,7 @@ class BaseWorkflow(ABC):
             if not updated.is_empty:
                 save_session_usage(self.session_directory, updated)
                 self.last_usage_written_at = time.monotonic()
-            self.on_usage_updated(updated)
+            self.notify_usage_listeners(updated)
 
     def list_team_members(
         self,
@@ -1095,8 +1097,153 @@ class BaseWorkflow(ABC):
             self.last_usage_written_at = time.monotonic()
         return summary
 
+    def notify_usage_listeners(self, summary: SessionUsageSummary) -> None:
+        """Invoke `on_usage_updated` and propagate nested subworkflow spend to any parent workflow."""
+        self.on_usage_updated(summary)
+        if self.parent_usage_listener is not None:
+            self.parent_usage_listener()
+
+    def refresh_from_subworkflow_usage(self) -> None:
+        """Fold live nested subworkflow usage deltas into this parent session's summary and budgets."""
+        if self.storage_abandoned:
+            return
+        with suppress(OSError, ValueError):
+            self.ensure_node_usage_loaded()
+            updated = self.collect_usage(
+                active_seconds=(
+                    self.cached_usage_summary.active_seconds
+                    if self.cached_usage_summary is not None
+                    else None
+                )
+            )
+            self.by_node_usage = dict(updated.by_node)
+            self.member_usage_watermarks = dict(updated.member_watermarks)
+            if not updated.is_empty:
+                self.persist_usage_coalesced(updated)
+            self.notify_usage_listeners(updated)
+
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
         """Optional event-loop hook invoked when turn or report usage snapshots are refreshed."""
+
+    async def run_subworkflow(
+        self,
+        workflow: str | Path | type[BaseWorkflow],
+        *,
+        task: str | Path,
+        name: str | None = None,
+        node_id: str | None = None,
+        references: Sequence[str | Path] = (),
+        harness: str | None = None,
+        model: str | None = None,
+        effort: ReasoningEffort | None = None,
+        max_attempts: int | None = None,
+    ) -> SubworkflowResult:
+        """Execute a subordinate workflow headless under `<session>/subworkflows/<name>/`.
+
+        Shares this session's loopback `ToolMcpHost` and `SharedCache`, rolls token/USD spend up
+        into this session (and `node_id` when supplied) for unified cost accounting and budget
+        enforcement, and publishes `<session>/runtime/subworkflows.json` so `Work progress`
+        displays the run directly on the owning node page with 1-click drill-down.
+
+        Subworkflow flow:
+            resolve workflow class/spec --> allocate `<session>/subworkflows/<name>/`
+                --> materialize inline `task` Markdown if needed
+                --> record `RUNNING` binding in `runtime/subworkflows.json`
+                --> run `WorkflowRunner(..., shared_tool_mcp_host=self.tool_mcp_host).run("")`
+                --> fold final usage + update terminal state/summary in `runtime/subworkflows.json`
+                --> return `SubworkflowResult`
+        """
+        from forersi.workflow_runtimes.subworkflows import (
+            SubworkflowBinding,
+            allocate_subworkflow_name,
+            build_subworkflow_result,
+            materialize_subworkflow_task,
+            resolve_subworkflow_target,
+            subworkflows_directory,
+            summarize_subworkflow_outcome,
+            upsert_subworkflow_binding,
+        )
+        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+        workflow_cls, workflow_spec = resolve_subworkflow_target(workflow)
+        clean_node_id = node_id.strip() if node_id and node_id.strip() else None
+        sub_root = subworkflows_directory(self.session_directory)
+        sub_name = allocate_subworkflow_name(
+            self.session_directory,
+            workflow_name=workflow_cls.workflow_name,
+            requested_name=name,
+            node_id=clean_node_id,
+        )
+        sub_dir = (sub_root / sub_name).resolve()
+        task_path = materialize_subworkflow_task(task, subworkflow_directory=sub_dir)
+
+        child_config = WorkflowConfig(
+            workflow_name=workflow_spec,
+            task=task_path,
+            references=tuple(str(ref) for ref in references if str(ref).strip()),
+            harness=harness or self.default_agent_config.harness,
+            entry_model=model if model is not None else self.config.entry_model,
+            entry_effort=effort if effort is not None else self.config.entry_effort,
+            max_attempts=max_attempts if max_attempts is not None else self.config.max_attempts,
+            max_rounds_without_progress=self.config.max_rounds_without_progress,
+        )
+        runner = WorkflowRunner(
+            workflow_class=workflow_cls,
+            workflow_config=child_config,
+            session_name=sub_name,
+            output_dir=sub_root,
+            cache_dir=self.cache_directory,
+            workflow_spec=workflow_spec,
+            shared_tool_mcp_host=self.tool_mcp_host,
+            parent_node_id=clean_node_id,
+        )
+        runner.workflow.parent_usage_listener = self.refresh_from_subworkflow_usage
+        upsert_subworkflow_binding(
+            self.session_directory,
+            SubworkflowBinding(
+                name=sub_name,
+                workflow_name=workflow_cls.workflow_name,
+                directory=sub_dir,
+                node_id=clean_node_id,
+                state=WorkflowState.RUNNING.value,
+            ),
+        )
+
+        final_state = WorkflowState.FAILED
+        summary = ""
+        try:
+            final_state = await runner.run("")
+        except asyncio.CancelledError:
+            final_state = WorkflowState.STOPPED
+            raise
+        finally:
+            runner.workflow.parent_usage_listener = None
+            summary = summarize_subworkflow_outcome(
+                sub_dir,
+                fallback_reason=runner.workflow.stop_reason or "",
+            )
+            upsert_subworkflow_binding(
+                self.session_directory,
+                SubworkflowBinding(
+                    name=sub_name,
+                    workflow_name=workflow_cls.workflow_name,
+                    directory=sub_dir,
+                    node_id=clean_node_id,
+                    state=final_state.value,
+                    summary=summary,
+                ),
+            )
+            self.refresh_from_subworkflow_usage()
+
+        return build_subworkflow_result(
+            name=sub_name,
+            workflow_name=workflow_cls.workflow_name,
+            state=final_state,
+            subworkflow_directory=sub_dir,
+            node_id=clean_node_id,
+            summary=summary,
+            usage=runner.workflow.collect_usage(),
+        )
 
     async def run(self, workspace_id: str) -> WorkflowState:
         """Execute `run_workflow`, drain `subflow_tasks`, and close all agent sessions concurrently.
@@ -1166,6 +1313,8 @@ class BaseWorkflow(ABC):
 
     async def mount_post_run_transcript_panes(self, workspace_id: str, *, paused: bool) -> None:
         """Keep agent entries visible in the left sidebar as read-only transcripts after live panes close."""
+        if not workspace_id:
+            return
         session_name = self.session_directory.name
         try:
             from forersi.agent_runtimes.saved_transcript import (
@@ -1226,15 +1375,16 @@ class BaseWorkflow(ABC):
             if has_cli_override
             else None
         )
+        headless_only = not workspace_id
         return await self.agent_scheduler.create_agent(
             agent_class=agent_class,
             workgroup=target_group,
             agent_config=entry_config,
             workflow=self,
             workspace_id=workspace_id,
-            is_entry_agent=True,
-            focus_pane=focus_pane,
-            dormant=dormant,
+            is_entry_agent=not headless_only,
+            focus_pane=focus_pane and not headless_only,
+            dormant=dormant or headless_only,
             initial_state=initial_state,
         )
 

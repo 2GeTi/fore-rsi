@@ -67,6 +67,7 @@ frsi = "forersi.__main__:cli"
 [project.entry-points."forersi.workflows"]
 default = "forersi.workflows.default.workflow:DefaultWorkflow"
 inference = "forersi.workflows.inference.workflow:InferenceWorkflow"
+knowledge = "forersi.workflows.knowledge.workflow:KnowledgeWorkflow"
 rsi-default = "forersi.workflows.rsi_default.workflow:RsiDefaultWorkflow"
 
 [tool.setuptools]

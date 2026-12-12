@@ -1,0 +1,6 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Read the task file at {{ startup_task_file | tojson }} and submit its knowledge-curation declaration via `submit_task` to launch `Curator` and `Checker`. Allocate `Curator` and `Checker` in `agent_team.roles`, and preserve every specified upstream repository/paper topic, `--reference` session or source workflow directory, and formal target `knowledge_base/` path in `goal`, `constraints`, and `task_comments`.

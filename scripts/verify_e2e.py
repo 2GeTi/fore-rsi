@@ -5341,18 +5341,299 @@ async def verify_directory_workflow_and_live_switching() -> None:
     )
 
     registered_eps = {ep.name: ep for ep in entry_points(group=WORKFLOW_ENTRY_POINT_GROUP)}
-    if tuple(available_workflow_names()) != ("default", "inference", "rsi-default") or set(registered_eps) != {
+    if tuple(available_workflow_names()) != (
         "default",
         "inference",
+        "knowledge",
+        "rsi-default",
+    ) or set(registered_eps) != {
+        "default",
+        "inference",
+        "knowledge",
         "rsi-default",
     }:
         raise AssertionError(
-            f"Expected built-in `default`, `inference`, and `rsi-default` workflows, got names={available_workflow_names()}, eps={sorted(registered_eps)}"
+            f"Expected built-in `default`, `inference`, `knowledge`, and `rsi-default` workflows, got names={available_workflow_names()}, eps={sorted(registered_eps)}"
         )
     for ep_name, ep in registered_eps.items():
         loaded_ep = ep.load()
         if load_workflow_class(ep_name) is not loaded_ep:
             raise AssertionError(f"Entry point {ep_name!r} failed workflow loading symmetry.")
+
+    # Verify `KnowledgeWorkflow` (`--workflow knowledge`) end-to-end batch curation, blind check,
+    # formal target write-back, and `BaseWorkflow.run_subworkflow` headless execution + cost rollup.
+    from forersi.agent_runtimes.usage import (
+        TokenUsage,
+        collect_session_usage,
+        save_session_usage,
+    )
+    from forersi.agent_runtimes.usage_store import MemberUsage
+    from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+    from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
+    from forersi.workflow_runtimes.run_state import WorkflowState
+    from forersi.workflows.knowledge.agents.checker.tools import (
+        KnowledgeCheckDecision,
+        validate_knowledge_check,
+    )
+    from forersi.workflows.knowledge.agents.curator.tools import (
+        CurationTurnDecision,
+        commit_curation_turn,
+        create_knowledge_batch,
+    )
+    from forersi.workflows.knowledge.subflows.curation_subflow import (
+        execute_curation_decision,
+    )
+    from forersi.workflows.knowledge.workflow import KnowledgeWorkflow
+
+    with tempfile.TemporaryDirectory(prefix="frsi-kb-subwf-") as kb_tmp:
+        kb_root = Path(kb_tmp).resolve()
+        formal_kb = kb_root / "formal_workflow" / "knowledge_base"
+        (formal_kb / "knowledge" / "attention").mkdir(parents=True)
+        (formal_kb / "meta-knowledge").mkdir(parents=True)
+        legacy_article = (
+            "# Legacy Flash Attention Note\n\n"
+            "Baseline notes on attention tiling across hopper and ampere tensor cores.\n\n"
+            "## Motivation\n"
+            "During long-context prefill beyond 16k tokens on Hopper and Ampere GPUs, naive materialized "
+            "attention writes the full N-by-N score and probability matrices to HBM. That quadratic HBM "
+            "traffic saturates memory bandwidth, stalls tensor cores below 25% utilization, and triggers "
+            "out-of-memory failures long before compute limits are reached.\n\n"
+            "## Principles and Analysis\n"
+            "Online softmax tiles Q and KV in SRAM to avoid materializing the N by N score matrix.\n\n"
+            "## Method\n"
+            "Partition Q along sequence blocks and stream KV tiles through shared memory accumulators.\n\n"
+            "## Results and Boundaries\n"
+            "Reduces HBM traffic from quadratic to linear in sequence length under causal masking.\n\n"
+            "## References\n"
+            "Primary kernel loop in flash_fwd_kernel.h.\n"
+        )
+        (formal_kb / "knowledge" / "attention" / "legacy-flash-note.md").write_text(
+            legacy_article, encoding="utf-8"
+        )
+        (formal_kb / "knowledge" / "index.md").write_text(
+            "# Domain Knowledge\n\n## Attention\n"
+            "- [Legacy Flash Attention Note](attention/legacy-flash-note.md): Online softmax SRAM tiling baseline.\n",
+            encoding="utf-8",
+        )
+        (formal_kb / "meta-knowledge" / "index.md").write_text(
+            "# Meta-Knowledge\n", encoding="utf-8"
+        )
+        validate_knowledge_tree(formal_kb, source="builtin")
+
+        kb_session = kb_root / "outputs" / "kb-curation"
+        kb_wf = KnowledgeWorkflow(WorkflowConfig(workflow_name="knowledge"), kb_session)
+        kb_rev = kb_wf.task.publish_task(
+            TaskSubmission(
+                goal="Curate MTP community mechanisms and consolidate formal attention knowledge.",
+                constraints=TaskConstraints(
+                    common_constraints={},
+                    resources=Resource(
+                        deployment_resources={},
+                        experiment_resources=ExperimentResources(units={}),
+                    ),
+                    stop_conditions=["All target topics consolidated"],
+                ),
+                agent_team=AgentTeam(roles={}, team_comments=[]),
+                environment_variables={},
+                task_comments=[],
+            )
+        )
+        kb_curator_wg = kb_wf.workgroups.ensure("curators")
+        from forersi.config import AgentConfig as RuntimeAgentConfig
+        from forersi.workflows.knowledge.agents import CheckerAgent as KbCheckerAgent
+        from forersi.workflows.knowledge.agents import CuratorAgent as KbCuratorAgent
+
+        kb_curator = KbCuratorAgent(
+            "curator-1", kb_curator_wg, RuntimeAgentConfig(), workflow=kb_wf
+        )
+        kb_checker = KbCheckerAgent(
+            "checker-1", kb_wf.workgroups.ensure("checkers"), RuntimeAgentConfig(), workflow=kb_wf
+        )
+        if "source_knowledge" not in kb_curator.system_prompt and "index.md" not in kb_curator.system_prompt:
+            raise AssertionError("Expected rendered `Curator` system prompt.")
+        if "submit_knowledge_check" not in kb_checker.system_prompt:
+            raise AssertionError("Expected rendered `Checker` system prompt.")
+
+        base_res = await create_knowledge_batch(
+            name="Formal attention baseline",
+            description="Snapshot existing formal knowledge base.",
+            parent_exploration_ids=[],
+            source_knowledge=str(formal_kb),
+            curator=kb_curator,
+        )
+        if base_res["exploration_id"] != "0" or base_res["total_entries"] != 1:
+            raise AssertionError(f"Unexpected `#0` knowledge baseline snapshot: {base_res}")
+
+        batch_res = await create_knowledge_batch(
+            name="MTP speculative & upgraded FA3",
+            description="Add MTP physical-limit analysis and upgrade attention entry.",
+            parent_exploration_ids=["0"],
+            curator=kb_curator,
+        )
+        b1_kb = Path(str(batch_res["workspace_knowledge_dir"]))
+        (b1_kb / "knowledge" / "speculative").mkdir(parents=True, exist_ok=True)
+        mtp_article = (
+            "# Multi-Token Prediction Verification Bounds\n\n"
+            "Exact acceptance-length and KV-bandwidth roofline bounds for multi-token draft heads.\n\n"
+            "## Motivation\n"
+            "During autoregressive LLM decode at batch sizes 1 to 16 on A100 80GB GPUs, single-token "
+            "generation streams the entire model weight footprint from HBM for just one output token per "
+            "request, leaving tensor cores below 5% arithmetic intensity while HBM bandwidth bottlenecking "
+            "caps throughput far below hardware compute capacity.\n\n"
+            "## Principles and Analysis\n"
+            "Community MTP implementations default to fixed small tree widths, leaving 3x arithmetic intensity unused before hitting ridge point.\n\n"
+            "## Method\n"
+            "Fuse draft-head projection with target verification in a single persistent graph pass over shared KV pages.\n\n"
+            "## Results and Boundaries\n"
+            "Raises effective tokens per weight read from 1.0 to 3.2 when acceptance exceeds 0.72 at batch size 1 to 16.\n\n"
+            "## References\n"
+            "Verified against SGLang eagle_worker.py and A100 2 TB/s HBM roofline.\n"
+        )
+        (b1_kb / "knowledge" / "speculative" / "mtp-verification-bounds.md").write_text(
+            mtp_article, encoding="utf-8"
+        )
+        (b1_kb / "knowledge" / "index.md").write_text(
+            "# Domain Knowledge\n\n"
+            "## Attention\n"
+            "- [Legacy Flash Attention Note](attention/legacy-flash-note.md): Online softmax SRAM tiling and warp specialization baseline.\n\n"
+            "## Speculative\n"
+            "- [Multi-Token Prediction Verification Bounds](speculative/mtp-verification-bounds.md): Roofline bounds and persistent draft-verify fusion.\n",
+            encoding="utf-8",
+        )
+        promote_dec = commit_curation_turn(
+            kb_curator,
+            CurationTurnDecision(
+                action="promote_batch",
+                candidate_id="1",
+                analysis_summary="Added MTP roofline bounds and upgraded attention index summary.",
+                sync_target_dir=str(formal_kb),
+            ),
+        )
+        diff_1 = kb_curator.last_validated_diff
+        if diff_1 is None or len(diff_1.added) != 1 or len(diff_1.updated) != 1:
+            raise AssertionError(f"Expected +1 added and ↑1 updated in diff, got: {diff_1}")
+
+        validate_knowledge_check(
+            candidate_kb_dir=b1_kb,
+            decision=KnowledgeCheckDecision(approved=True, summary="Primary sources verified."),
+        )
+
+        async def exercise_kb_and_subworkflow() -> None:
+            orig_audit = KnowledgeWorkflow.ensure_checker_member
+
+            class StubChecker:
+                agent_name = "checker-1"
+
+                class StubRuntime:
+                    @staticmethod
+                    def model_selection() -> tuple[str, str]:
+                        return ("claude-opus-4-6", "high")
+
+                agent_runtime = StubRuntime()
+
+                def __init__(self, verdicts: list[KnowledgeCheckDecision]) -> None:
+                    self.verdicts = verdicts
+
+                async def review_curation_submission(self, *_a: object, **_kw: object) -> KnowledgeCheckDecision:
+                    return self.verdicts.pop(0)
+
+            stub = StubChecker(
+                [
+                    KnowledgeCheckDecision(approved=False, summary="Clarify acceptance threshold."),
+                    KnowledgeCheckDecision(approved=True, summary="Verified primary evidence."),
+                    KnowledgeCheckDecision(approved=True, summary="Whole tree coherent and clean."),
+                ]
+            )
+            kb_wf.ensure_checker_member = lambda _ws: asyncio.sleep(0, result=stub)  # type: ignore[method-assign]
+            try:
+                fin0, reasons0 = await execute_curation_decision(
+                    kb_wf, kb_rev, promote_dec, tree_diff=diff_1, workspace_id=""
+                )
+                if fin0 or kb_wf.exploration_pool.get("1").status != "exploring" or "checker_rework_batch_1" not in reasons0:
+                    raise AssertionError("Expected Checker rejection to return batch #1 to `exploring`.")
+
+                fin1, _ = await execute_curation_decision(
+                    kb_wf, kb_rev, promote_dec, tree_diff=diff_1, workspace_id=""
+                )
+                if fin1 or kb_wf.exploration_pool.get("1").status != "mature":
+                    raise AssertionError("Expected Checker approval to promote batch #1 to `mature`.")
+
+                finish_dec = commit_curation_turn(
+                    kb_curator,
+                    CurationTurnDecision(
+                        action="finish",
+                        analysis_summary="Consolidated 2 verified entries into formal knowledge base.",
+                        sync_target_dir=str(formal_kb),
+                        confirmed_stop_condition="All target topics consolidated",
+                    ),
+                )
+                fin2, _ = await execute_curation_decision(
+                    kb_wf, kb_rev, finish_dec, tree_diff=None, workspace_id=""
+                )
+                synced_tree = validate_knowledge_tree(formal_kb, source="builtin")
+                if not fin2 or sum(len(v) for v in synced_tree.values()) != 2:
+                    raise AssertionError("Expected formal `sync_target_dir` to contain 2 validated entries after `finish`.")
+            finally:
+                kb_wf.ensure_checker_member = orig_audit  # type: ignore[method-assign]
+
+            # Exercise `BaseWorkflow.run_subworkflow` sharing parent `ToolMcpHost` and rolling up cost.
+            from forersi.agent_runtimes.usage import build_session_usage_summary
+
+            def build_quick_usage():  # type: ignore[no-untyped-def]
+                tu = TokenUsage(turns=2, input_tokens=1200, output_tokens=300, cost_usd=0.25, priced_tokens=1500)
+                return build_session_usage_summary(
+                    (
+                        MemberUsage(
+                            workgroup="curators",
+                            agent="curator-1",
+                            role="Curator",
+                            harness="codex",
+                            models=("gpt-5.4",),
+                            usage=tu,
+                            by_model={"gpt-5.4": tu},
+                        ),
+                    ),
+                    active_seconds=4.0,
+                )
+
+            class QuickChild(BaseWorkflow):
+                workflow_name = "quick-kb"
+
+                async def run_workflow(self, workspace_id: str) -> None:
+                    if workspace_id != "":
+                        raise AssertionError(f"Expected headless empty workspace_id, got {workspace_id!r}")
+                    save_session_usage(self.session_directory, build_quick_usage())
+                    (self.session_directory / "report.md").write_text("# Quick Child Report\n", encoding="utf-8")
+
+            parent_dir = kb_root / "outputs" / "parent-run"
+            parent_wf = KnowledgeWorkflow(WorkflowConfig(workflow_name="knowledge"), parent_dir)
+            async with parent_wf.tool_mcp_host.serve():
+                sub_res = await parent_wf.run_subworkflow(
+                    QuickChild,
+                    task="Distill MTP roofline bounds for node #1.",
+                    name="mtp-kb",
+                    node_id="1",
+                )
+            if (
+                sub_res.state != WorkflowState.COMPLETED
+                or sub_res.name != "mtp-kb"
+                or sub_res.node_id != "1"
+                or round(sub_res.usage.total.cost_usd, 2) != 0.25
+            ):
+                raise AssertionError(f"Unexpected `run_subworkflow` result: {sub_res}")
+            rolled_once = collect_session_usage(parent_dir)
+            save_session_usage(parent_dir, rolled_once)
+            rolled_twice = collect_session_usage(parent_dir)
+            if (
+                round(rolled_once.total.cost_usd, 2) != 0.25
+                or round(rolled_twice.total.cost_usd, 2) != 0.25
+                or round(rolled_twice.by_node["1"].cost_usd, 2) != 0.25
+            ):
+                raise AssertionError(
+                    f"Expected idempotent subworkflow cost rollup to parent & node #1: once={rolled_once}, twice={rolled_twice}"
+                )
+
+        await exercise_kb_and_subworkflow()
 
     with tempfile.TemporaryDirectory(prefix="frsi-dir-wf-") as tmp:
         scratch = Path(tmp).resolve()
@@ -6949,7 +7230,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         from rich.console import Console
 
-        from forersi.ui.tui.work_progress.i18n import resolve_node_inner_sessions
+        from forersi.ui.tui.work_progress.subworkflow_sessions import (
+            resolve_node_inner_sessions,
+        )
 
         hist_only_sessions = resolve_node_inner_sessions(
             outer_wf.session_directory,
@@ -7029,7 +7312,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 or "审查池" not in zh_team_text
                 or "Checker checker" not in prop_text
                 or prop_text.count("Supervisor supervisor") != 1
-                or "Task sessions" not in prop_text
+                or "Subworkflows" not in prop_text
                 or inner_live_name not in prop_text
                 or f"run {inner_live_name}" not in en_dag_text
                 or f"任务 {inner_live_name}" not in zh_dag_text
@@ -7053,13 +7336,13 @@ async def verify_directory_workflow_and_live_switching() -> None:
             rsi_ov_console.print(render_overview_view(ev_app.details))
             rsi_ov_text = rsi_ov_console.export_text()
             if (
-                "Inner sessions" not in rsi_ov_text
+                "Subworkflows" not in rsi_ov_text
                 or inner_live_name not in rsi_ov_text
                 or f"#0 → #{cid}" not in rsi_ov_text
                 or "Open →" not in rsi_ov_text
             ):
                 raise AssertionError(
-                    f"Expected `Inner sessions` summary table in outer RSI Overview, got:\n{rsi_ov_text}"
+                    f"Expected `Subworkflows` summary table in outer RSI Overview, got:\n{rsi_ov_text}"
                 )
 
             await ev_app.action_open_inner_session(inner_live_name, cid)
@@ -13178,11 +13461,12 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         zh_cost_text = zh_cost_console.export_text()
         if (
             "估算成本" not in zh_cost_text
-            or "按角色拆分" not in zh_cost_text
+            or "按角色查看" not in zh_cost_text
             or "探索者" not in zh_cost_text
             or "审查者" not in zh_cost_text
-            or "按节点拆分" not in zh_cost_text
-            or "成员明细" not in zh_cost_text
+            or "按节点查看" not in zh_cost_text
+            or "按成员查看" not in zh_cost_text
+            or "拆分" in zh_cost_text
             or str(app.query_one("#knowledge-tab").label) != "任务知识库"
             or str(app.query_one("#shared-tab").label) != "消息空间"
         ):
@@ -13249,6 +13533,106 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "性能画像（1 项）" not in shared_zh_text
         ):
             raise AssertionError(f"Expected localized Chinese scoped headings, got:\n{shared_zh_text}")
+
+        # Verify section folding, drag-select across clickable `@click` headers without collapsing,
+        # and Node-page (`Proposal`) `Subworkflows` rendering + 1-click drill-down/return.
+        from forersi.ui.tui.work_progress.detail_widgets import SelectableBody
+        from forersi.workflow_runtimes.exploration_pool import (
+            ExplorationItem,
+            ExplorationPool,
+        )
+        from forersi.workflow_runtimes.subworkflows import (
+            SubworkflowBinding,
+            upsert_subworkflow_binding,
+        )
+
+        shared_body_widget = app.query_one("#shared-pane SelectableBody", SelectableBody)
+        drag_x = shared_body_widget.region.x + 2
+        drag_y = shared_body_widget.region.y + 0
+        await pilot.mouse_down(offset=(drag_x, drag_y))
+        await pilot.hover(offset=(drag_x + 18, drag_y))
+        await pilot.mouse_up(offset=(drag_x + 18, drag_y))
+        await pilot.pause()
+        if not app.details.is_section_expanded("shared:group:global"):
+            raise AssertionError("Mouse drag-selection across a clickable section header must not collapse it.")
+        app.action_toggle_section("shared:group:global", True)
+        await pilot.pause()
+        folded_shared_console = Console(file=io.StringIO(), width=120, record=True)
+        folded_shared_console.print(app.details.render_shared_view())
+        if "target_profile.md" in folded_shared_console.export_text():
+            raise AssertionError("Expected `Global shared` files to hide when section is collapsed.")
+        app.action_toggle_section("shared:group:global", True)
+        await pilot.pause()
+
+        sub_dir = app.session_directory / "subworkflows" / "mtp-kb"
+        (sub_dir / "runtime").mkdir(parents=True, exist_ok=True)
+        (sub_dir / "runtime" / "workflow.json").write_text(
+            json.dumps(
+                {
+                    "session_name": "mtp-kb",
+                    "workflow_name": "knowledge",
+                    "workflow_spec": "knowledge",
+                    "harness": "codex",
+                    "state": "completed",
+                    "parent_node_id": "1",
+                }
+            ),
+            encoding="utf-8",
+        )
+        ExplorationPool(sub_dir).add(
+            ExplorationItem(
+                exploration_id="0",
+                name="Curated MTP Roofline",
+                description="Distilled MTP draft-verify bounds.",
+                status="mature",
+                analysis_summary="Distilled 2 community MTP articles with roofline bounds.",
+            ),
+            task_revision_number=1,
+        )
+        upsert_subworkflow_binding(
+            app.session_directory,
+            SubworkflowBinding(
+                name="mtp-kb",
+                workflow_name="knowledge",
+                directory=sub_dir,
+                node_id="1",
+                state="completed",
+                summary="Distilled 2 community MTP articles with roofline bounds.",
+            ),
+        )
+        prev_selected_id = (
+            app.selected.exploration_id
+            if isinstance(app.selected, ExplorationItem) and app.selected.exploration_id
+            else "0"
+        )
+        await app.refresh_items()
+        await app.action_jump_to_node("1", "proposal-tab")
+        await pilot.pause()
+        prop_sub_console = Console(file=io.StringIO(), width=120, record=True)
+        node_1_cur = next(item for item in app.items if item.exploration_id == "1")
+        prop_sub_console.print(render_proposal_view(app.details, node_1_cur))
+        prop_sub_text = prop_sub_console.export_text()
+        if (
+            "Subworkflows" not in prop_sub_text
+            or "mtp-kb" not in prop_sub_text
+            or "knowledge" not in prop_sub_text
+            or "Distilled 2 community MTP articles" not in prop_sub_text
+        ):
+            raise AssertionError(f"Expected `Subworkflows` block on node #1 Proposal page, got:\n{prop_sub_text}")
+        await app.action_open_inner_session("mtp-kb", "1")
+        await pilot.pause()
+        if app.is_root_view or app.session_directory != sub_dir.resolve():
+            raise AssertionError(f"Expected 1-click drill-down into subworkflow `mtp-kb`, got {app.session_directory}")
+        await app.action_return_parent_session()
+        await pilot.pause()
+        if (
+            not app.is_root_view
+            or not isinstance(app.selected, ExplorationItem)
+            or app.selected.exploration_id != "1"
+        ):
+            raise AssertionError("Expected `return_parent_session` to restore root view with node #1 selected.")
+        await app.action_jump_to_node(prev_selected_id, "overview-tab")
+        await pilot.pause()
 
         app.query_one("#detail-tabs", Tabs).active = "knowledge-tab"
         await pilot.pause()
