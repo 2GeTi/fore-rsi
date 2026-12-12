@@ -9,6 +9,7 @@ import os
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
+from importlib.metadata import version
 from pathlib import Path
 from secrets import token_urlsafe
 from typing import Any, Literal
@@ -166,7 +167,11 @@ class CodexAppServer:
                 initialized = await self.request(
                     "initialize",
                     {
-                        "clientInfo": {"name": "forersi", "title": "ForeRSI", "version": "0.0.1"},
+                        "clientInfo": {
+                            "name": "forersi",
+                            "title": "ForeRSI",
+                            "version": version("forersi"),
+                        },
                         "capabilities": {"experimentalApi": True},
                     },
                 )

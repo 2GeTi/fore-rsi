@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forersi"
-version = "0.0.1"
-description = "An RSI framework for agent teams that explore, execute, and improve through feedback."
+version = "0.1.0"
+description = "Recursive self-improvement (RSI) framework for coding agent teams across tasks, workflows, and core runtime."
 dynamic = ["readme"]
 requires-python = ">=3.13"
 license = "Apache-2.0"
@@ -15,7 +15,16 @@ license-files = [
     "terminal/vendor/libghostty-vt/LICENSE",
     "terminal/vendor/portable-pty/LICENSE.md",
 ]
-keywords = ["agents", "rsi", "self-improvement", "optimization", "workflow"]
+keywords = [
+    "rsi",
+    "recursive-self-improvement",
+    "self-improving-agents",
+    "agent-teams",
+    "multi-agent",
+    "coding-agents",
+    "workflow-evolution",
+    "optimization",
+]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -45,9 +54,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/shiweijiezero/fore-rsi"
+Homepage = "https://shiweijiezero.github.io/fore-rsi/"
+Documentation = "https://shiweijiezero.github.io/fore-rsi/docs/"
 Repository = "https://github.com/shiweijiezero/fore-rsi"
-Documentation = "https://github.com/shiweijiezero/fore-rsi/blob/main/docs/guide.md"
 Issues = "https://github.com/shiweijiezero/fore-rsi/issues"
 
 [project.scripts]
