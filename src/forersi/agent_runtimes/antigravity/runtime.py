@@ -179,6 +179,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.headless_job: object | None = None
         self.headless_in_flight_steps: set[str] = set()
         self.headless_stop_error: str | None = None
+        self.headless_awaiting_background = False
+        self.headless_steer_preempted = False
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation, authentication, and workspace trust
@@ -622,6 +624,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         if mode == "queue":
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
+        preempt_proc: asyncio.subprocess.Process | None = None
+        preempt_job: object | None = None
         async with self.changed:
             if mode == "steer" and self.step_completed:
                 raise RuntimeError("Antigravity member already completed its workflow step.")
@@ -635,7 +639,19 @@ class AntigravityAgentRuntime(AgentRuntime):
                 if mode == "queue":
                     self.failure = None
                 (self.steers if mode == "steer" else self.queue).append(message)
-                if self.headless_runner_task is None or self.headless_runner_task.done():
+                if (
+                    mode == "steer"
+                    and self.headless_process is not None
+                    and self.headless_awaiting_background
+                    and not self.headless_in_flight_steps
+                    and self.native_active_subagents() == 0
+                ):
+                    # Wake a turn sitting idle in `Stop(fullyIdle=false)` waiting on a background command.
+                    self.headless_awaiting_background = False
+                    self.headless_steer_preempted = True
+                    preempt_proc = self.headless_process
+                    preempt_job = self.headless_job
+                elif self.headless_runner_task is None or self.headless_runner_task.done():
                     self.awaiting_turn_start = True
                     self.awaiting_start_deadline = (
                         time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
@@ -644,20 +660,22 @@ class AntigravityAgentRuntime(AgentRuntime):
                         run_agy_headless_turn_loop(self)
                     )
                 self.changed.notify_all()
-                return
-            if (
-                self.closed
-                or self.terminal_id is None
-                or not self.status_ready
-                or not self.mcp_ready
-            ):
-                raise RuntimeError("Antigravity workflow dispatch requires a live TUI member.")
-            if mode == "steer" and not self.workflow_turn_active:
-                raise RuntimeError("Antigravity member has no active workflow turn to steer.")
-            if mode == "queue":
-                self.failure = None
-            (self.steers if mode == "steer" else self.queue).append(message)
-            self.changed.notify_all()
+            else:
+                if (
+                    self.closed
+                    or self.terminal_id is None
+                    or not self.status_ready
+                    or not self.mcp_ready
+                ):
+                    raise RuntimeError("Antigravity workflow dispatch requires a live TUI member.")
+                if mode == "steer" and not self.workflow_turn_active:
+                    raise RuntimeError("Antigravity member has no active workflow turn to steer.")
+                if mode == "queue":
+                    self.failure = None
+                (self.steers if mode == "steer" else self.queue).append(message)
+                self.changed.notify_all()
+        if preempt_proc is not None:
+            await terminate_ephemeral_tree(preempt_proc, preempt_job)  # type: ignore[arg-type]
 
     def drain_unconsumed_steers(self) -> list[str]:
         """Return and clear any steers deferred when a headless turn finished its step first."""
@@ -1374,8 +1392,24 @@ class AntigravityAgentRuntime(AgentRuntime):
                 self.pending_step_spawns = 0
                 self.record_stream_activity(assistant_output=False)
                 if self.headless_active:
+                    self.headless_awaiting_background = False
+                    injected: list[dict[str, object]] = []
+                    if (
+                        not self.step_completed
+                        and not self.completed_step_cancelled
+                        and self.steers
+                    ):
+                        while self.steers:
+                            steered_text = self.steers.popleft().strip()
+                            if steered_text:
+                                injected.append(
+                                    {"systemMessage": {"systemMessage": steered_text}}
+                                )
+                        self.changed.notify_all()
                     if self.on_model_selection_changed is not None:
                         self.on_model_selection_changed()
+                    if injected:
+                        return JSONResponse({"injectSteps": injected})
                     return JSONResponse({})
                 self.active_turn = True
                 self.pre_invocation_seen = True
@@ -1478,7 +1512,33 @@ class AntigravityAgentRuntime(AgentRuntime):
                 if self.headless_active:
                     # Stage: `run_agy_headless_turn_loop` owns `active_turn` and `workflow_turn_active`
                     # until the `agy --print` subprocess exits and unlocks `<conversation_id>.db`.
-                    if not accepted:
+                    if (
+                        accepted
+                        and reason in {"", "NO_TOOL_CALL", "INJECTED_RESPONSE"}
+                        and not self.step_completed
+                        and not self.completed_step_cancelled
+                        and self.steers
+                    ):
+                        steered_msgs = [item.strip() for item in self.steers if item.strip()]
+                        self.steers.clear()
+                        self.headless_awaiting_background = False
+                        self.changed.notify_all()
+                        if self.on_model_selection_changed is not None:
+                            self.on_model_selection_changed()
+                        if steered_msgs:
+                            return JSONResponse(
+                                {
+                                    "decision": "continue",
+                                    "reason": "\n\n".join(steered_msgs),
+                                }
+                            )
+                    self.headless_awaiting_background = bool(
+                        accepted
+                        and not fully_idle
+                        and not self.step_completed
+                        and not self.completed_step_cancelled
+                    )
+                    if not accepted and not self.headless_steer_preempted:
                         self.headless_stop_error = (
                             error_detail or f"Antigravity turn ended: {reason}."
                         )

@@ -113,6 +113,7 @@ class DefaultWorkflowCheckpoint(BaseModel):
     reference_runbook_needs_refresh: bool = False
     watchdog_next_interval_seconds: float | None = None
     watchdog_wake_settled_target: int | None = None
+    watchdog_audit_in_progress: bool = False
     settled_since_watchdog: int = 0
     watchdog_pool_agents: dict[str, int] = Field(default_factory=dict)
     checker_pool_agents: list[str] = Field(default_factory=list)

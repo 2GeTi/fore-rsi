@@ -1238,10 +1238,23 @@ async def verify_dormant_pane_and_persistent_ipc(
                 "hooks = json.loads((ws_dir / '.agents' / 'hooks.json').read_text(encoding='utf-8'))['forersi']\n"
                 "hook_cmd = hooks['PreInvocation'][0]['command']\n"
                 "shell_argv = ['cmd', '/c', hook_cmd] if os.name == 'nt' else ['sh', '-c', hook_cmd]\n"
-                "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreInvocation', 'conversationId': cid}), text=True, encoding='utf-8', capture_output=True, check=True)\n"
+                "pre0 = json.loads(subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreInvocation', 'conversationId': cid, 'invocationNum': 0}), text=True, encoding='utf-8', capture_output=True, check=True).stdout or '{}')\n"
                 "deny_ask = json.loads(subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreToolUse', 'conversationId': cid, 'toolCall': {'name': 'ask_permission'}}), text=True, encoding='utf-8', capture_output=True, check=True).stdout)\n"
                 "if deny_ask.get('decision') != 'deny':\n"
                 "    raise SystemExit(3)\n"
+                "injected_steps = pre0.get('injectSteps')\n"
+                "stop_reply = None\n"
+                "if 'STEER_HOLD' in prompt:\n"
+                "    print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'model': 'gemini-4-hydrogen-low'}}), flush=True)\n"
+                "    import time as _t\n"
+                "    for _ in range(40):\n"
+                "        if injected_steps:\n"
+                "            break\n"
+                "        _t.sleep(0.05)\n"
+                "        pre1 = json.loads(subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'PreInvocation', 'conversationId': cid, 'invocationNum': 1}), text=True, encoding='utf-8', capture_output=True, check=True).stdout or '{}')\n"
+                "        if pre1.get('injectSteps'):\n"
+                "            injected_steps = pre1['injectSteps']\n"
+                "            break\n"
                 "store = Path.home() / '.gemini' / 'antigravity-cli'\n"
                 "(store / 'conversations').mkdir(parents=True, exist_ok=True)\n"
                 "(store / 'conversations' / f'{cid}.db').write_bytes(b'headless-agy')\n"
@@ -1250,9 +1263,13 @@ async def verify_dormant_pane_and_persistent_ipc(
                 "with tp.open('a', encoding='utf-8') as fh:\n"
                 "    fh.write(json.dumps({'type': 'USER_INPUT', 'content': f'<USER_REQUEST>{prompt}</USER_REQUEST>'}) + '\\n')\n"
                 "    fh.write(json.dumps({'type': 'PLANNER_RESPONSE', 'step_index': 1, 'created_at': f't-{prompt}', 'model': 'gemini-4-hydrogen-low', 'input_tokens': 60, 'output_tokens': 15, 'content': f'Agy headless: {prompt}'}) + '\\n')\n"
-                "print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'model': 'gemini-4-hydrogen-low'}}), flush=True)\n"
+                "if 'STEER_HOLD' not in prompt:\n"
+                "    print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'model': 'gemini-4-hydrogen-low'}}), flush=True)\n"
                 "print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 1, 'state': 'DONE', 'step_type': 'agent_response'}}), flush=True)\n"
-                "subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'Stop', 'conversationId': cid, 'terminationReason': 'NO_TOOL_CALL', 'fullyIdle': True}), text=True, encoding='utf-8', capture_output=True, check=True)\n"
+                "stop_reply = json.loads(subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'Stop', 'conversationId': cid, 'terminationReason': 'NO_TOOL_CALL', 'fullyIdle': True}), text=True, encoding='utf-8', capture_output=True, check=True).stdout or '{}')\n"
+                "if 'STEER_HOLD' in prompt:\n"
+                f"    with Path({str(agy_hl_log)!r}).open('a', encoding='utf-8') as lf:\n"
+                "        lf.write(json.dumps({'hook_steer_observed': True, 'injected_steps': injected_steps, 'stop_reply': stop_reply}) + '\\n')\n"
                 "print(json.dumps({'event': 'result', 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'response': f'Agy headless: {prompt}'}}), flush=True)\n",
                 encoding="utf-8",
             )
@@ -1326,20 +1343,32 @@ async def verify_dormant_pane_and_persistent_ipc(
                         f"Expected headless `agy` turn settle to migrate `transcript.jsonl` into `{rt_session_dir}` "
                         f"before notifying state publishers, got files={turn1_files}, published={observed_hl_tps}"
                     )
-                await hl_agy_rt.send_message("Turn 2 headless Agy", mode="queue")
+                await hl_agy_rt.send_message("Turn 2 headless Agy STEER_HOLD", mode="queue")
+                steer_deadline = time.monotonic() + 5.0
+                while hl_agy_rt.headless_process is None and time.monotonic() < steer_deadline:
+                    await asyncio.sleep(0.02)
+                await hl_agy_rt.send_message("Urgent Watchdog steer: bank milestone now", mode="steer")
                 await hl_agy_rt.wait_for_settle()
-                agy_calls = [
+                raw_agy_entries = [
                     json.loads(line)
                     for line in agy_hl_log.read_text(encoding="utf-8").splitlines()
                     if line.strip()
                 ]
+                agy_calls = [entry for entry in raw_agy_entries if "conv_arg" in entry]
+                steer_obs = [entry for entry in raw_agy_entries if entry.get("hook_steer_observed")]
                 if (
                     len(agy_calls) != 2
                     or agy_calls[0]["conv_arg"] is not None
                     or agy_calls[1]["conv_arg"] != agy_hl_cid
                     or hl_agy_rt.native_session_id() != agy_hl_cid
+                    or not steer_obs
+                    or steer_obs[0].get("injected_steps")
+                    != [{"systemMessage": {"systemMessage": "Urgent Watchdog steer: bank milestone now"}}]
                 ):
-                    raise AssertionError(f"Expected 2-turn headless `agy` session continuity, got {agy_calls}")
+                    raise AssertionError(
+                        f"Expected 2-turn headless `agy` session continuity + in-turn `PreInvocation` steer injection, "
+                        f"got calls={agy_calls}, steer_obs={steer_obs}"
+                    )
                 await hl_agy_rt.publish_agent_state_to_pane("sleeping")
                 hl_agy_deadline = time.monotonic() + 5.0
                 while not hl_agy_rt.dormant and time.monotonic() < hl_agy_deadline:
@@ -1440,9 +1469,9 @@ async def verify_dormant_pane_and_persistent_ipc(
                                 f"Expected `agent_states.json` to project Coordinator `auth_required`: {raw_auth_states}"
                             )
                         mid_calls = [
-                            json.loads(line)
+                            entry
                             for line in agy_hl_log.read_text(encoding="utf-8").splitlines()
-                            if line.strip()
+                            if line.strip() and not (entry := json.loads(line)).get("hook_steer_observed")
                         ]
                         if len(mid_calls) != calls_before_switch:
                             raise AssertionError(
@@ -1469,9 +1498,9 @@ async def verify_dormant_pane_and_persistent_ipc(
                             f"harnesses={auth_wf.auth_required_harnesses}, transitions={auth_transitions}"
                         )
                     post_switch_calls = [
-                        json.loads(line)
+                        entry
                         for line in agy_hl_log.read_text(encoding="utf-8").splitlines()
-                        if line.strip()
+                        if line.strip() and not (entry := json.loads(line)).get("hook_steer_observed")
                     ]
                     model_probes = [
                         json.loads(line)

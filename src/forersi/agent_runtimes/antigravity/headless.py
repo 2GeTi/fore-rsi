@@ -72,6 +72,8 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 runtime.awaiting_turn_start = False
                 runtime.awaiting_start_deadline = None
                 runtime.completed_step_cancelled = False
+                runtime.headless_steer_preempted = False
+                runtime.headless_awaiting_background = False
                 runtime.headless_stop_error = None
                 runtime.headless_in_flight_steps.clear()
                 runtime.changed.notify_all()
@@ -115,6 +117,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     await process.wait()
                 runtime.headless_process = None
                 runtime.headless_job = None
+                runtime.headless_awaiting_background = False
                 runtime.headless_in_flight_steps.clear()
                 runtime.pending_step_spawns = 0
                 runtime.sync_owned_conversations()
@@ -122,9 +125,12 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
             rc = process.returncode or 0
             async with runtime.changed:
                 runtime.active_turn = False
-                was_cancelled = runtime.completed_step_cancelled
+                was_cancelled = (
+                    runtime.completed_step_cancelled or runtime.headless_steer_preempted
+                )
                 stop_error = runtime.headless_stop_error
                 runtime.completed_step_cancelled = False
+                runtime.headless_steer_preempted = False
                 runtime.headless_stop_error = None
                 if not was_cancelled and not runtime.closed:
                     if result_error:
@@ -159,6 +165,8 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
             runtime.active_turn = False
             runtime.workflow_turn_active = False
             runtime.completed_step_cancelled = False
+            runtime.headless_steer_preempted = False
+            runtime.headless_awaiting_background = False
             runtime.headless_stop_error = None
             runtime.changed.notify_all()
         if runtime.on_model_selection_changed is not None:
@@ -179,6 +187,8 @@ async def stop_agy_headless_turn(runtime: AntigravityAgentRuntime) -> None:
     runtime.sync_owned_conversations()
     async with runtime.changed:
         runtime.headless_in_flight_steps.clear()
+        runtime.headless_awaiting_background = False
+        runtime.headless_steer_preempted = False
         runtime.headless_stop_error = None
         runtime.pending_step_spawns = 0
         if runtime.headless_active:

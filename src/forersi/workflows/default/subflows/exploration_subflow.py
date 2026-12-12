@@ -657,8 +657,25 @@ class ExplorationSubflow(ExplorerPoolBase):
                 self.workflow.save_checkpoint()
                 self.wake_dispatcher()
                 return await self.drive_item(slot, ready_id)
+            seeded_high = bool(slot.suggested_direction)
+            if (
+                ready_id := self.pop_ready_conclusion(preferred_explorer=slot.explorer_name)
+            ) is not None:
+                self.enqueue_pending_implementation(selected, high_priority=seeded_high)
+                slot.enter_conclude(ready_id)
+                self.workflow.save_checkpoint()
+                return await self.drive_item(slot, ready_id)
+            if (
+                fast_fix := self.pop_fast_fix_implementation(
+                    preferred_explorer=slot.explorer_name
+                )
+            ) is not None:
+                fast_id, fast_fb = fast_fix
+                self.enqueue_pending_implementation(selected, high_priority=seeded_high)
+                slot.enter_implement(fast_id, feedback=fast_fb)
+                self.workflow.save_checkpoint()
+                return await self.drive_item(slot, fast_id)
             if not self.can_start_new_direction():
-                seeded_high = bool(slot.suggested_direction)
                 slot.begin_round(NewExplorationRound())
                 self.enqueue_pending_implementation(selected, high_priority=seeded_high)
                 slot.waiting_on_backpressure = True

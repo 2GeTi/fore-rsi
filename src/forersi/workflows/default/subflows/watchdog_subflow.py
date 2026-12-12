@@ -50,8 +50,11 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
     """
     scheduler = workflow.agent_scheduler
     loop = asyncio.get_running_loop()
-    last_review_at = loop.time()
-    last_actual_review_at = last_review_at
+    resumed_interrupted_audit = workflow.watchdog_audit_in_progress
+    if resumed_interrupted_audit:
+        workflow.request_watchdog_review("resuming interrupted watchdog review")
+    last_review_at = loop.time() - 86400.0 if resumed_interrupted_audit else loop.time()
+    last_actual_review_at = loop.time()
     last_audited_sig = pool_audit_signature(workflow)
     group: Workgroup | None = None
 
@@ -201,6 +204,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
 
         workflow.watchdog_next_interval_seconds = None
         workflow.watchdog_wake_settled_target = None
+        workflow.watchdog_audit_in_progress = True
         if hasattr(workflow, "exploration"):
             workflow.exploration.settled_since_watchdog = 0
         workflow.save_checkpoint()
@@ -279,6 +283,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                 workflow.shutting_down = True
             raise
 
+        workflow.watchdog_audit_in_progress = False
         last_audited_sig = pool_audit_signature(workflow)
         workflow.save_checkpoint()
         for wd, ok in zip(selected, outcomes, strict=False):

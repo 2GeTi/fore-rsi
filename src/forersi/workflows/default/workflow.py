@@ -159,6 +159,7 @@ class DefaultWorkflow(TaskPoolWorkflow):
         self.watchdog_wake_reasons: list[str] = []
         self.watchdog_next_interval_seconds: float | None = None
         self.watchdog_wake_settled_target: int | None = None
+        self.watchdog_audit_in_progress = False
         self.base_knowledge_roots = tuple(Path(p).resolve() for p in self.knowledge_base_dirs)
         self.explorer_quota_cap: int | None = type(self).explorer_quota_cap
         self.host_workflow: DefaultWorkflow = self
@@ -506,6 +507,7 @@ class DefaultWorkflow(TaskPoolWorkflow):
                 "reference_runbook_needs_refresh": False,
                 "watchdog_next_interval_seconds": None,
                 "watchdog_wake_settled_target": None,
+                "watchdog_audit_in_progress": False,
                 "settled_since_watchdog": 0,
                 "explorer_pool_slots": [],
                 "pending_conclusion_items": [],
@@ -533,6 +535,7 @@ class DefaultWorkflow(TaskPoolWorkflow):
         self.reference_runbook_needs_refresh = self.checkpoint.reference_runbook_needs_refresh
         self.watchdog_next_interval_seconds = self.checkpoint.watchdog_next_interval_seconds
         self.watchdog_wake_settled_target = self.checkpoint.watchdog_wake_settled_target
+        self.watchdog_audit_in_progress = self.checkpoint.watchdog_audit_in_progress
         self.agent_scheduler.agent_name_counters.update(self.checkpoint.agent_name_counters)
         if self.checkpoint.coordinator_name is not None:
             self.workgroups.global_workgroup.saved_agent_names[
@@ -623,6 +626,7 @@ class DefaultWorkflow(TaskPoolWorkflow):
                     "reference_runbook_needs_refresh": self.reference_runbook_needs_refresh,
                     "watchdog_next_interval_seconds": self.watchdog_next_interval_seconds,
                     "watchdog_wake_settled_target": self.watchdog_wake_settled_target,
+                    "watchdog_audit_in_progress": self.watchdog_audit_in_progress,
                     "watchdog_pool_agents": watchdog_agents,
                     "pending_agent_inboxes": pending_inboxes,
                     "retired_records": retired_records,
@@ -642,6 +646,7 @@ class DefaultWorkflow(TaskPoolWorkflow):
             reference_runbook_needs_refresh=self.reference_runbook_needs_refresh,
             watchdog_next_interval_seconds=self.watchdog_next_interval_seconds,
             watchdog_wake_settled_target=self.watchdog_wake_settled_target,
+            watchdog_audit_in_progress=self.watchdog_audit_in_progress,
             settled_since_watchdog=self.exploration.settled_since_watchdog,
             watchdog_pool_agents=watchdog_agents,
             checker_pool_agents=(
