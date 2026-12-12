@@ -62,6 +62,7 @@ __all__ = [
     "ARROWHEAD",
     "BOX_LINE_GLYPHS",
     "BRIDGE_CROSS_GLYPH",
+    "HORIZONTAL_WHEEL_CELLS",
     "LINE_DOWN",
     "LINE_LEFT",
     "LINE_RIGHT",

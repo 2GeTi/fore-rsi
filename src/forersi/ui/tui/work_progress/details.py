@@ -15,7 +15,7 @@ from rich.console import Group, RenderableType
 from rich.markdown import Markdown
 from rich.style import Style
 from rich.text import Text
-from textual import on
+from textual import events, on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import ContentSwitcher, Tab, Tabs
@@ -39,6 +39,7 @@ from .detail_widgets import (
     split_markdown_h2_sections,
     summarize_lead_text,
 )
+from .exploration_graph import HORIZONTAL_WHEEL_CELLS
 from .i18n import COLOR_BLUE
 from .node_tabs import render_experiments_view, render_proposal_view
 from .overview_tab import OVERVIEW_NOTE_CELLS, render_overview_view
@@ -110,7 +111,7 @@ class ProgressDetails(Vertical):
             yield tabs
         with ContentSwitcher(initial="overview-pane", id="detail-switcher"):
             for pane_id, body_id in TAB_PANES.values():
-                pane = VerticalScroll(id=pane_id, classes="detail-pane")
+                pane = DetailScroll(id=pane_id, classes="detail-pane")
                 pane.can_focus = False
                 with pane:
                     yield SelectableBody(id=body_id)
@@ -940,6 +941,24 @@ class ProgressDetails(Vertical):
                 updated = updated or asset_changed
         if updated and self.tab == "knowledge-tab":
             self.show_selection()
+
+
+class DetailScroll(VerticalScroll):
+    """Vertical detail scroller routing modifier-held wheel ticks to upper-graph horizontal pan."""
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        """Forward `Shift`/`Ctrl`/`Option` + wheel-up to horizontal panning on the active graph."""
+        if event.shift or event.ctrl or event.meta:
+            if self.app.pan_active_graph_horizontal(-HORIZONTAL_WHEEL_CELLS):
+                event.prevent_default()
+            event.stop()
+
+    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        """Forward `Shift`/`Ctrl`/`Option` + wheel-down to horizontal panning on the active graph."""
+        if event.shift or event.ctrl or event.meta:
+            if self.app.pan_active_graph_horizontal(HORIZONTAL_WHEEL_CELLS):
+                event.prevent_default()
+            event.stop()
 
 
 def format_shared_entry_badge(entry: SharedDocEntry) -> str:

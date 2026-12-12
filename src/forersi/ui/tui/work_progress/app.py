@@ -94,6 +94,8 @@ from .brand_logo import EmptyBrandState
 from .charts_view import ProgressChartsView, hide_charts_overlay
 from .details import SESSION_TABS, ProgressDetails
 from .exploration_graph import (
+    HORIZONTAL_WHEEL_CELLS,
+    CanvasPanScrollView,
     ExplorationGraph,
     GraphNode,
     nodes_equal,
@@ -157,6 +159,10 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     BINDINGS = (
         Binding("escape", "return_parent_session", show=False),
         Binding("backspace", "return_parent_session", show=False),
+        Binding("h,left_square_bracket", "pan_graph_horizontal(-16)", show=False),
+        Binding("l,right_square_bracket", "pan_graph_horizontal(16)", show=False),
+        Binding("H", "pan_graph_horizontal(-40)", show=False),
+        Binding("L", "pan_graph_horizontal(40)", show=False),
     )
 
     CSS = """
@@ -1899,6 +1905,51 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         """Translate UI label `text` into `self.language`."""
         return translate(text, self.language)
 
+    def active_pan_canvas(self) -> CanvasPanScrollView | None:
+        """Return the currently visible upper `CanvasPanScrollView` (`ExplorationGraph` or `AgentTeamGraph`)."""
+        if self.active_graph_mode == "team" and self.team_graph.display:
+            return self.team_graph
+        if self.graph.display:
+            return self.graph
+        return None
+
+    def pan_active_graph_horizontal(self, delta_x: int) -> bool:
+        """Pan the active upper graph canvas horizontally by `delta_x` cells when overflow exists."""
+        canvas = self.active_pan_canvas()
+        return canvas.pan_horizontal_by(delta_x) if canvas is not None else False
+
+    def action_pan_graph_horizontal(self, delta_x: int) -> None:
+        """Pan the active upper graph horizontally from anywhere in `Work progress` via `h`/`l` or `[`/`]`."""
+        self.pan_active_graph_horizontal(delta_x)
+
+    def on_mouse_scroll_left(self, event: events.MouseScrollLeft) -> None:
+        """Route unhandled horizontal trackpad scroll-left anywhere on the page to the active graph."""
+        if self.pan_active_graph_horizontal(-HORIZONTAL_WHEEL_CELLS):
+            event.prevent_default()
+            event.stop()
+
+    def on_mouse_scroll_right(self, event: events.MouseScrollRight) -> None:
+        """Route unhandled horizontal trackpad scroll-right anywhere on the page to the active graph."""
+        if self.pan_active_graph_horizontal(HORIZONTAL_WHEEL_CELLS):
+            event.prevent_default()
+            event.stop()
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        """Route unhandled `Shift`/`Ctrl`/`Option` + wheel-up anywhere on the page to horizontal pan."""
+        if (event.shift or event.ctrl or event.meta) and self.pan_active_graph_horizontal(
+            -HORIZONTAL_WHEEL_CELLS
+        ):
+            event.prevent_default()
+            event.stop()
+
+    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        """Route unhandled `Shift`/`Ctrl`/`Option` + wheel-down anywhere on the page to horizontal pan."""
+        if (event.shift or event.ctrl or event.meta) and self.pan_active_graph_horizontal(
+            HORIZONTAL_WHEEL_CELLS
+        ):
+            event.prevent_default()
+            event.stop()
+
 
 class ProgressPanels(Vertical):
     """Vertical split container reapplying `WorkProgressApp.apply_split()` on terminal resize."""
@@ -2092,25 +2143,35 @@ async def scrollbar_mouse_move(self: ScrollBar, event: events.MouseMove) -> None
     event.stop()
 
 
-def scrollbar_mouse_scroll_up(self: ScrollBar, event: events.MouseScrollUp) -> None:
-    """Pan horizontal scrollbars left on vertical wheel ticks over the horizontal scrollbar track."""
+def scrollbar_pan_horizontal(self: ScrollBar, delta_x: float, event: events.Event) -> None:
+    """Pan horizontal scrollbars immediately by `delta_x` cells without animation lag."""
     if not self.vertical and self.window_size and self.window_virtual_size > self.window_size:
-        target = max(0.0, self.position - 6.0)
+        max_scroll = max(0.0, float(self.window_virtual_size - self.window_size))
+        target = max(0.0, min(max_scroll, self.position + delta_x))
         self.position = target
         self.post_message(ScrollTo(x=target, animate=False))
         event.prevent_default()
         event.stop()
+
+
+def scrollbar_mouse_scroll_up(self: ScrollBar, event: events.MouseScrollUp) -> None:
+    """Pan horizontal scrollbars left on vertical wheel ticks over the horizontal scrollbar track."""
+    scrollbar_pan_horizontal(self, -float(HORIZONTAL_WHEEL_CELLS), event)
 
 
 def scrollbar_mouse_scroll_down(self: ScrollBar, event: events.MouseScrollDown) -> None:
     """Pan horizontal scrollbars right on vertical wheel ticks over the horizontal scrollbar track."""
-    if not self.vertical and self.window_size and self.window_virtual_size > self.window_size:
-        max_scroll = max(0.0, float(self.window_virtual_size - self.window_size))
-        target = min(max_scroll, self.position + 6.0)
-        self.position = target
-        self.post_message(ScrollTo(x=target, animate=False))
-        event.prevent_default()
-        event.stop()
+    scrollbar_pan_horizontal(self, float(HORIZONTAL_WHEEL_CELLS), event)
+
+
+def scrollbar_mouse_scroll_left(self: ScrollBar, event: events.MouseScrollLeft) -> None:
+    """Pan horizontal scrollbars left on two-finger horizontal trackpad swipes over the track."""
+    scrollbar_pan_horizontal(self, -float(HORIZONTAL_WHEEL_CELLS), event)
+
+
+def scrollbar_mouse_scroll_right(self: ScrollBar, event: events.MouseScrollRight) -> None:
+    """Pan horizontal scrollbars right on two-finger horizontal trackpad swipes over the track."""
+    scrollbar_pan_horizontal(self, float(HORIZONTAL_WHEEL_CELLS), event)
 
 
 ScrollBar.renderer = ThinScrollBarRender
@@ -2119,6 +2180,8 @@ ScrollBar._on_mouse_capture = scrollbar_mouse_capture  # type: ignore[method-ass
 ScrollBar._on_mouse_move = scrollbar_mouse_move  # type: ignore[method-assign]
 ScrollBar._on_mouse_scroll_up = scrollbar_mouse_scroll_up  # type: ignore[method-assign]
 ScrollBar._on_mouse_scroll_down = scrollbar_mouse_scroll_down  # type: ignore[method-assign]
+ScrollBar._on_mouse_scroll_left = scrollbar_mouse_scroll_left  # type: ignore[method-assign]
+ScrollBar._on_mouse_scroll_right = scrollbar_mouse_scroll_right  # type: ignore[method-assign]
 
 
 def file_stat_signature(path: Path | None) -> tuple[int, int] | None:

@@ -13349,6 +13349,31 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 raise AssertionError(
                     "Expected click-and-drag on ExplorationGraph to pan horizontally without changing selection."
                 )
+            from textual._xterm_parser import XTermParser
+
+            graph.scroll_to(x=0, animate=False, immediate=True)
+            await pilot.pause()
+            detail_y = app.details.region.y + 4
+            xterm_parser = XTermParser()
+            for seq in (f"\x1b[<67;12;{detail_y}M", f"\x1b[<73;12;{detail_y}M"):
+                before_sx = graph.scroll_x
+                for ev in xterm_parser.feed(seq):
+                    app.post_message(ev)
+                await pilot.pause()
+                if round(graph.scroll_x) <= round(before_sx):
+                    raise AssertionError(
+                        f"Expected horizontal swipe / Option+wheel over lower detail pane ({seq!r}) to pan ExplorationGraph."
+                    )
+            hsb = graph.horizontal_scrollbar
+            hsb_y = hsb.region.y + 1
+            before_hsb_sx = graph.scroll_x
+            for ev in xterm_parser.feed(f"\x1b[<66;10;{hsb_y}M"):
+                app.post_message(ev)
+            await pilot.pause()
+            if round(graph.scroll_x) >= round(before_hsb_sx):
+                raise AssertionError(
+                    "Expected horizontal wheel over ExplorationGraph horizontal ScrollBar to pan left."
+                )
 
         await pilot.press("0")
         await pilot.pause()
