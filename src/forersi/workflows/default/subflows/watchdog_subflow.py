@@ -51,7 +51,8 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
     scheduler = workflow.agent_scheduler
     loop = asyncio.get_running_loop()
     last_review_at = loop.time()
-    last_audited_seq = workflow.report_dirty_seq
+    last_actual_review_at = last_review_at
+    last_audited_sig = pool_audit_signature(workflow)
     group: Workgroup | None = None
 
     while not workflow.task.submissions_closed and not workflow.task.should_stop:
@@ -104,7 +105,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                 except AgentTransientTurnError as error:
                     logger.warning("Watchdog startup deferred after transient error: {}", error)
                     await group.discard_failed_members()
-                    last_review_at = loop.time()
+                    await asyncio.sleep(30.0)
                     break
                 except BaseException as error:
                     if not isinstance(error, asyncio.CancelledError) and (
@@ -151,9 +152,9 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
         )
         has_completed_audit = any(wd.review_number > 0 for wd in active_watchdogs)
         min_cooldown = (
-            min(180.0, effective_interval / 4.0)
+            min(600.0, effective_interval / 2.0)
             if has_completed_audit
-            else min(60.0, effective_interval / 4.0)
+            else min(120.0, effective_interval / 3.0)
         )
         next_review_at = last_review_at + effective_interval
         now = loop.time()
@@ -186,10 +187,17 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
             continue
 
         wake_reasons = workflow.consume_watchdog_wake_reasons()
-        if not wake_reasons and workflow.report_dirty_seq <= last_audited_seq:
-            # Skip blind timer sweeps when zero pool items or knowledge entries changed.
-            last_review_at = loop.time()
-            continue
+        current_sig = pool_audit_signature(workflow)
+        if not wake_reasons and current_sig == last_audited_sig:
+            # Skip timer sweeps when no exploration node changed status or measurements,
+            # unless leased experiments have run completely unchanged past a long stall horizon.
+            has_leased_units = hasattr(workflow, "experiments") and any(
+                entry.leased_units for entry in workflow.experiments.entries.values()
+            )
+            stall_horizon = max(3600.0, effective_interval * 2.0)
+            if not has_leased_units or (loop.time() - last_actual_review_at) < stall_horizon:
+                last_review_at = loop.time()
+                continue
 
         workflow.watchdog_next_interval_seconds = None
         workflow.watchdog_wake_settled_target = None
@@ -206,7 +214,6 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
             continue
         wave_size = 1 if len(workflow.exploration_pool.list()) < 6 else len(active_watchdogs)
         selected = active_watchdogs[:wave_size]
-        captured_seq = workflow.report_dirty_seq
 
         async def run_member_audit(
             member: WatchdogAgent,
@@ -237,9 +244,14 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                 if isinstance(res, BaseException):
                     raise res
         except AgentTransientTurnError as error:
-            logger.warning("Watchdog review interrupted by transient error: {}", error)
+            logger.warning(
+                "Watchdog review interrupted by transient error; retrying in 60s on existing session: {}",
+                error,
+            )
             await group.discard_failed_members()
-            last_review_at = loop.time()
+            for reason in wake_reasons:
+                workflow.request_watchdog_review(reason)
+            last_review_at = loop.time() - effective_interval + 60.0
             continue
         except BaseException as error:
             if not isinstance(error, asyncio.CancelledError) and (
@@ -267,7 +279,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                 workflow.shutting_down = True
             raise
 
-        last_audited_seq = max(last_audited_seq, captured_seq)
+        last_audited_sig = pool_audit_signature(workflow)
         workflow.save_checkpoint()
         for wd, ok in zip(selected, outcomes, strict=False):
             if not ok:
@@ -277,6 +289,20 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                     revision.revision_number,
                 )
         last_review_at = loop.time()
+        last_actual_review_at = last_review_at
+
+
+def pool_audit_signature(workflow: "DefaultWorkflow") -> tuple[tuple[object, ...], ...]:
+    """Capture node statuses and measurement counts so Watchdog's own report refresh does not self-wake."""
+    return tuple(
+        (
+            item.exploration_id,
+            item.status,
+            len(item.measurements),
+            item.cleanup_pending,
+        )
+        for item in workflow.exploration_pool.list()
+    )
 
 
 def desired_watchdog_count(workflow: "DefaultWorkflow") -> int:

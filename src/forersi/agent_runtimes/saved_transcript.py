@@ -8,18 +8,19 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import subprocess
 import tempfile
 from collections.abc import Collection, Mapping
 from collections.abc import Set as AbstractSet
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from forersi.agent_runtimes import (
     HARNESS_STORAGE_DIRS,
-    create_agent_runtime,
     find_saved_member_harnesses,
     get_agent_runtime_class,
+)
+from forersi.agent_runtimes.base_runtime import (
+    AGENT_STATE_METADATA_KEY,
+    member_pane_key,
 )
 from forersi.agent_runtimes.usage_store import (
     AGENT_NUMBER_SUFFIX_RE,
@@ -34,15 +35,7 @@ from forersi.config import (
     read_ui_language,
     ui_language_path,
 )
-from forersi.utils.terminal import (
-    call_terminal_rpc,
-    ensure_terminal_pane,
-    run_terminal,
-)
-
-if TYPE_CHECKING:
-    from forersi.agent_runtimes.base_runtime import AgentRuntime
-    from forersi.agent_runtimes.tool_mcp import ToolMcpHost
+from forersi.utils.terminal import ensure_terminal_pane
 
 __all__ = [
     "discover_saved_members",
@@ -50,14 +43,11 @@ __all__ = [
     "infer_member_role_name",
     "list_saved_member_transcript_files",
     "mount_saved_member_panes",
-    "mount_standby_member_runtimes",
-    "preview_pane_key",
-    "remove_preview_pane",
+    "normalize_model_and_effort",
+    "normalize_transcript_model_label",
     "render_saved_member_transcript",
     "workgroup_order",
 ]
-
-PREVIEW_KEY_PREFIX = "preview"
 
 
 async def mount_saved_member_panes(
@@ -66,21 +56,21 @@ async def mount_saved_member_panes(
     workspace_id: str,
     *,
     paused_members: AbstractSet[tuple[str, str]] | None = None,
+    default_state: str = "retired",
+    role_configs: Mapping[str, AgentConfig] = (),
     skip_members: Collection[tuple[str, str]] = (),
 ) -> None:
-    """Mount read-only transcript panes for saved workflow members in `session_directory`.
+    """Mount zero-PTY transcript panes on canonical `member_pane_key`s for saved workflow members.
 
-    Called by `DefaultWorkflow.run_workflow` in `standby` mode (skipping the live standby
-    Coordinator) and by `sessions.host.resume_existing_workflow` when opening an offline archived
-    viewer. Each preview pane displays the member's saved transcript on the primary terminal
-    buffer without starting an LLM CLI process, and is automatically replaced in place by
-    `AgentRuntime.get_pane()` if the member resumes later.
+    Called during `standby`, `resume`, offline archived viewing, and post-run shutdown. Because
+    every pane uses the exact same `member_pane_key(workgroup, agent)` as `AgentRuntime.pane_key`,
+    any member that later wakes up during `resume` or standby promotion updates its existing
+    sidebar entry in place without creating duplicate tabs.
 
-    Preview mount flow:
+    Mount flow:
         scan `<session>/runtime/harnesses/*` for saved `(workgroup, agent)` pairs
-            --> sort by `(int(workgroup_order), workgroup, agent)`
-            --> skip `skip_members` (e.g. live standby Coordinator)
-            --> `ensure_terminal_pane(key="preview-<group>-<agent>", tokens={group, order, member, state})`
+            --> sort by `(int(workgroup_order), workgroup, agent)` and skip `skip_members`
+            --> `ensure_terminal_pane(key=member_pane_key(wg, ag), dormant=True, tokens={group, order, member, state})`
     """
     skipped = set(skip_members)
     members = discover_saved_members(session_directory) - skipped
@@ -90,23 +80,35 @@ async def mount_saved_member_panes(
         members,
         key=lambda pair: (int(workgroup_order(pair[0])), pair[0], agent_sort_key(pair[1])),
     )
+    configs_by_role = dict(role_configs) if role_configs else {}
+    role_lookup = {name.lower(): name for name in configs_by_role}
     cwd = Path(tempfile.gettempdir())
 
     async def mount_member(workgroup_name: str, agent_name: str) -> None:
+        is_paused = paused_members is not None and (workgroup_name, agent_name) in paused_members
+        state = "paused" if is_paused else default_state
         tokens = {
             "forersi_group": workgroup_name,
             "forersi_group_order": workgroup_order(workgroup_name),
             "forersi_member": agent_name,
+            AGENT_STATE_METADATA_KEY: state,
         }
-        if paused_members is not None and (workgroup_name, agent_name) in paused_members:
-            tokens["forersi_state"] = "paused"
-        rendered = await asyncio.to_thread(
-            format_dormant_member_transcript, session_directory, workgroup_name, agent_name
+        role_cfg = configs_by_role.get(
+            infer_member_role_name(workgroup_name, agent_name, role_lookup)
         )
-        pkey = preview_pane_key(workgroup_name, agent_name)
-        pane = await ensure_terminal_pane(
+        model_label = ""
+        if role_cfg is not None:
+            model_label = normalize_transcript_model_label(role_cfg.model, role_cfg.effort)
+        rendered = await asyncio.to_thread(
+            format_dormant_member_transcript,
+            session_directory,
+            workgroup_name,
+            agent_name,
+            model_label=model_label,
+        )
+        await ensure_terminal_pane(
             terminal_session_name,
-            key=pkey,
+            key=member_pane_key(workgroup_name, agent_name),
             working_directory=cwd,
             workspace_id=workspace_id,
             label=f"{workgroup_name}/{agent_name}",
@@ -114,130 +116,8 @@ async def mount_saved_member_panes(
             dormant=True,
             dormant_text=rendered,
         )
-        PREVIEW_TERMINAL_IDS.setdefault(terminal_session_name, {})[pkey] = pane["terminal_id"]
 
     await asyncio.gather(*(mount_member(wg, ag) for wg, ag in ordered))
-
-
-async def mount_standby_member_runtimes(
-    session_directory: Path,
-    workspace_id: str,
-    *,
-    tool_mcp_host: ToolMcpHost,
-    default_harness: str,
-    role_configs: Mapping[str, AgentConfig] = (),  # type: ignore[assignment]
-    paused_members: AbstractSet[tuple[str, str]] | None = None,
-    skip_members: Collection[tuple[str, str]] = (),
-) -> list[AgentRuntime]:
-    """Mount saved members dormant in `standby` and wake their native `--resume` CLI on sidebar focus.
-
-    Called by `DefaultWorkflow.run_workflow` when opening a paused or finished session in `standby`
-    mode. Keeps startup at `0` child PTYs (`<10 ms` scrollable dormant transcripts) while registering
-    each member's `AgentRuntime` with `PaneActivationManager` so clicking any member row in the left
-    sidebar immediately attaches its native CLI conversation view in place. Falls back to read-only
-    dormant panes for any harness whose CLI is unavailable on the viewing host.
-    """
-    skipped = set(skip_members)
-    members = discover_saved_members(session_directory) - skipped
-    if not members:
-        return []
-    ordered = sorted(
-        members,
-        key=lambda pair: (int(workgroup_order(pair[0])), pair[0], agent_sort_key(pair[1])),
-    )
-    configs_by_role = dict(role_configs) if role_configs else {}
-    role_lookup = {name.lower(): name for name in configs_by_role}
-    resolved_specs: list[tuple[str, str, AgentConfig]] = []
-    unique_probes: dict[tuple[str, str | None], bool] = {}
-    for wg, ag in ordered:
-        saved_harnesses = find_saved_member_harnesses(session_directory, wg, ag)
-        harness = saved_harnesses[0] if saved_harnesses else default_harness
-        role_key = infer_member_role_name(wg, ag, role_lookup)
-        role_cfg = configs_by_role.get(role_key)
-        if role_cfg is not None and role_cfg.harness == harness:
-            cfg = AgentConfig(
-                harness=harness,
-                model=role_cfg.model,
-                effort=role_cfg.effort,
-                max_subagents=role_cfg.max_subagents,
-                context_window_tokens=role_cfg.context_window_tokens,
-                auto_compact_percent=role_cfg.auto_compact_percent,
-            )
-        else:
-            cfg = AgentConfig(
-                harness=harness,
-                model=role_cfg.model if role_cfg is not None and harness == default_harness else None,
-                effort=role_cfg.effort if role_cfg is not None and harness == default_harness else None,
-            )
-        probe_key = (harness, cfg.model if harness == "pi" else None)
-        unique_probes.setdefault(probe_key, False)
-        resolved_specs.append((wg, ag, cfg))
-
-    probe_keys = list(unique_probes)
-    probe_results = await asyncio.gather(
-        *(
-            get_agent_runtime_class(h).can_open_standby(model=m)
-            for h, m in probe_keys
-        ),
-        return_exceptions=True,
-    )
-    for key, ok in zip(probe_keys, probe_results):
-        unique_probes[key] = ok is True
-
-    cwd = Path(tempfile.gettempdir())
-    terminal_session_name = session_directory.name
-
-    async def mount_one(wg: str, ag: str, cfg: AgentConfig) -> AgentRuntime | None:
-        is_paused = paused_members is not None and (wg, ag) in paused_members
-        initial_state = "paused" if is_paused else "retired"
-        probe_key = (cfg.harness, cfg.model if cfg.harness == "pi" else None)
-        if unique_probes.get(probe_key, False):
-            runtime = create_agent_runtime(
-                cfg,
-                session_directory,
-                workgroup_name=wg,
-                agent_name=ag,
-                tool_mcp_host=tool_mcp_host,
-                tools=(),
-            )
-            if runtime.has_saved_conversation():
-                try:
-                    await runtime.start(
-                        workspace_id,
-                        initial_state=initial_state,
-                        is_entry=False,
-                        focus_pane=False,
-                    )
-                    return runtime
-                except Exception:  # noqa: BLE001 -- fall back cleanly to dormant transcript preview.
-                    await runtime.close(fast=True)
-
-        tokens = {
-            "forersi_group": wg,
-            "forersi_group_order": workgroup_order(wg),
-            "forersi_member": ag,
-        }
-        if is_paused:
-            tokens["forersi_state"] = "paused"
-        rendered = await asyncio.to_thread(
-            format_dormant_member_transcript, session_directory, wg, ag
-        )
-        pkey = preview_pane_key(wg, ag)
-        pane = await ensure_terminal_pane(
-            terminal_session_name,
-            key=pkey,
-            working_directory=cwd,
-            workspace_id=workspace_id,
-            label=f"{wg}/{ag}",
-            tokens=tokens,
-            dormant=True,
-            dormant_text=rendered,
-        )
-        PREVIEW_TERMINAL_IDS.setdefault(terminal_session_name, {})[pkey] = pane["terminal_id"]
-        return None
-
-    mounted = await asyncio.gather(*(mount_one(wg, ag, cfg) for wg, ag, cfg in resolved_specs))
-    return [rt for rt in mounted if rt is not None]
 
 
 def infer_member_role_name(
@@ -257,56 +137,62 @@ def infer_member_role_name(
     return infer_role_name(agent_name, extra)
 
 
-PREVIEW_TERMINAL_IDS: dict[str, dict[str, str]] = {}
-PREVIEW_SCANNED_SESSIONS: set[str] = set()
+EFFORT_TOKEN_SET = frozenset({"low", "medium", "high", "xhigh", "max"})
+EMBEDDED_EFFORT_PAREN_RE = re.compile(
+    r"\s*\((low|medium|high|xhigh|max)\)\s*$",
+    flags=re.IGNORECASE,
+)
+EMBEDDED_EFFORT_SUFFIX_RE = re.compile(
+    r"^(gemini-[0-9a-z.-]+?)-(low|medium|high|xhigh|max)$",
+    flags=re.IGNORECASE,
+)
 
 
-async def remove_preview_pane(
-    terminal_session_name: str,
-    workgroup_name: str,
-    agent_name: str,
-) -> None:
-    """Remove any read-only standby preview pane for `(workgroup_name, agent_name)` in O(1)."""
-    target_key = preview_pane_key(workgroup_name, agent_name)
-    known = PREVIEW_TERMINAL_IDS.get(terminal_session_name)
-    if known is None and terminal_session_name not in PREVIEW_SCANNED_SESSIONS:
-        PREVIEW_SCANNED_SESSIONS.add(terminal_session_name)
-        known = PREVIEW_TERMINAL_IDS.setdefault(terminal_session_name, {})
-        try:
-            rpc_res = await call_terminal_rpc(terminal_session_name, "pane.list", {})
-            if rpc_res is not None:
-                panes = rpc_res.get("panes", ())
-            else:
-                listing = await run_terminal(
-                    ["pane", "list"], terminal_session_name, capture_output=True
-                )
-                panes = json.loads(listing.stdout)["result"]["panes"]
-            for pane in panes:
-                mkey = pane.get("managed_key")
-                tid = pane.get("terminal_id")
-                if isinstance(mkey, str) and mkey.startswith(f"{PREVIEW_KEY_PREFIX}-") and tid:
-                    known[mkey] = str(tid)
-        except (OSError, subprocess.CalledProcessError, KeyError, ValueError):
-            return
-    if not known:
-        return
-    terminal_id = known.pop(target_key, None)
-    if terminal_id is None:
-        return
-    try:
-        rpc_removed = await call_terminal_rpc(
-            terminal_session_name,
-            "pane.remove",
-            {"key": target_key, "terminal_id": terminal_id},
-        )
-        if rpc_removed is None:
-            await run_terminal(
-                ["pane", "remove", "--key", target_key, "--terminal-id", terminal_id],
-                terminal_session_name,
-                capture_output=True,
-            )
-    except (OSError, subprocess.CalledProcessError):
-        pass
+def normalize_model_and_effort(
+    raw_model: str | None,
+    raw_effort: str | None = None,
+) -> tuple[str, str]:
+    """Return `(canonical_model, effort)` without duplicate embedded effort suffixes."""
+    effort = (raw_effort or "").strip().lower()
+    text = (raw_model or "").strip()
+    if not text:
+        return ("", effort)
+    if not effort:
+        if " · " in text:
+            head, _, tail = text.rpartition(" · ")
+            if tail.strip().lower() in EFFORT_TOKEN_SET:
+                text, effort = head.strip(), tail.strip().lower()
+        else:
+            head, sep, tail = text.rpartition(" ")
+            if sep and tail.strip().lower() in EFFORT_TOKEN_SET:
+                text, effort = head.strip(), tail.strip().lower()
+    if match := EMBEDDED_EFFORT_PAREN_RE.search(text):
+        if not effort:
+            effort = match.group(1).lower()
+        text = EMBEDDED_EFFORT_PAREN_RE.sub("", text).strip()
+    lower = text.lower()
+    if lower in ("gemini 4 neon", "gemini-4-neon"):
+        text = "gemini-4-neon"
+    elif lower in ("gemini 4 hydrogen", "gemini-4-hydrogen"):
+        text = "gemini-4-hydrogen"
+    elif lower in ("gemini 4 carbon", "gemini-4-carbon"):
+        text = "gemini-4-carbon"
+    elif suffix_match := EMBEDDED_EFFORT_SUFFIX_RE.match(text):
+        if not effort:
+            effort = suffix_match.group(2).lower()
+        text = suffix_match.group(1).lower()
+    return (text, effort)
+
+
+def normalize_transcript_model_label(
+    raw_model: str | None,
+    raw_effort: str | None = None,
+) -> str:
+    """Format a clean `model · effort` header tag without duplicated effort suffixes."""
+    model, effort = normalize_model_and_effort(raw_model, raw_effort)
+    if not model:
+        return effort
+    return f"{model} · {effort}" if effort else model
 
 
 def format_dormant_member_transcript(
@@ -318,15 +204,16 @@ def format_dormant_member_transcript(
     live_headless: bool = False,
 ) -> str:
     """Build the ANSI-styled header, saved transcript body, and optional live footer."""
-    badge = f" \x1b[2m· {model_label}\x1b[0m" if model_label else ""
+    clean_model = normalize_transcript_model_label(model_label)
+    badge = f" \x1b[2m· {clean_model}\x1b[0m" if clean_model else ""
     header = f"\x1b[1;36m{workgroup_name}/{agent_name}\x1b[0m{badge}"
     body = render_saved_member_transcript(session_directory, workgroup_name, agent_name).strip()
     is_zh = read_ui_language(ui_language_path()) == "zh"
     if live_headless:
         live_notice = (
-            "\x1b[36m● 后台回合实时执行中（推理与工具步骤实时流式刷新；本轮结束后自动切换为交互式终端）\x1b[0m"
+            "\x1b[36m● 后台执行中\x1b[0m"
             if is_zh
-            else "\x1b[36m● Running live turn (streaming steps; interactive CLI attaches when turn completes)\x1b[0m"
+            else "\x1b[36m● Running in background\x1b[0m"
         )
         if body:
             return f"{header}\n\n{body}\n\n{live_notice}\n"
@@ -518,11 +405,6 @@ def render_saved_member_transcript(
 def workgroup_order(workgroup_name: str) -> str:
     """Return a zero-free numeric sort token ordering `global`, `watchdogs`, `explorers`, `checkers`, and `experimenters`."""
     return str(workgroup_rank(workgroup_name))
-
-
-def preview_pane_key(workgroup_name: str, agent_name: str) -> str:
-    """Return the managed pane key used for a member's read-only standby/archived preview pane."""
-    return f"{PREVIEW_KEY_PREFIX}-{workgroup_name}-{agent_name}"
 
 
 def discover_saved_members(session_directory: Path) -> set[tuple[str, str]]:

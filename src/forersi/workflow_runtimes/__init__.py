@@ -56,9 +56,12 @@ if TYPE_CHECKING:
     )
     from forersi.workflow_runtimes.run_state import WorkflowState
     from forersi.workflow_runtimes.shared_docs import (
+        MESSAGES_DIR_NAME,
         SHARED_DIR_NAME,
+        WORKGROUPS_SHARED_DIR_NAME,
         SharedDocEntry,
         SharedDocs,
+        SharedVisibilityScope,
     )
     from forersi.workflow_runtimes.task import (
         Task,
@@ -99,6 +102,7 @@ LAZY_EXPORTS = {
     "KnowledgeBase": "forersi.workflow_runtimes.knowledge_base:KnowledgeBase",
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge_base:KnowledgeEntry",
     "KnowledgeKind": "forersi.workflow_runtimes.knowledge_base:KnowledgeKind",
+    "MESSAGES_DIR_NAME": "forersi.workflow_runtimes.shared_docs:MESSAGES_DIR_NAME",
     "MemberUsage": "forersi.agent_runtimes.usage:MemberUsage",
     "MetricTarget": "forersi.workflow_runtimes.experiment_report:MetricTarget",
     "ModelPricing": "forersi.agent_runtimes.usage:ModelPricing",
@@ -110,6 +114,7 @@ LAZY_EXPORTS = {
     "SharedCache": "forersi.workflow_runtimes.base_workflow:SharedCache",
     "SharedDocEntry": "forersi.workflow_runtimes.shared_docs:SharedDocEntry",
     "SharedDocs": "forersi.workflow_runtimes.shared_docs:SharedDocs",
+    "SharedVisibilityScope": "forersi.workflow_runtimes.shared_docs:SharedVisibilityScope",
     "Task": "forersi.workflow_runtimes.task:Task",
     "TaskBudgets": "forersi.workflow_runtimes.task:TaskBudgets",
     "TaskPoolWorkflow": "forersi.workflow_runtimes.task_pool_workflow:TaskPoolWorkflow",
@@ -117,6 +122,7 @@ LAZY_EXPORTS = {
     "TaskStop": "forersi.workflow_runtimes.task:TaskStop",
     "TaskSubmission": "forersi.workflow_runtimes.task:TaskSubmission",
     "TokenUsage": "forersi.agent_runtimes.usage:TokenUsage",
+    "WORKGROUPS_SHARED_DIR_NAME": "forersi.workflow_runtimes.shared_docs:WORKGROUPS_SHARED_DIR_NAME",
     "WatchdogReports": "forersi.workflow_runtimes.watchdog_reports:WatchdogReports",
     "WorkflowRunner": "forersi.workflow_runtimes.workflow_runner:WorkflowRunner",
     "WorkflowState": "forersi.workflow_runtimes.run_state:WorkflowState",
@@ -136,7 +142,9 @@ LAZY_EXPORTS = {
 
 __all__ = [
     "ACTIVE_EXPLORATION_STATUSES",
+    "MESSAGES_DIR_NAME",
     "SHARED_DIR_NAME",
+    "WORKGROUPS_SHARED_DIR_NAME",
     "AgentAllocation",
     "AgentScheduler",
     "AgentState",
@@ -164,6 +172,7 @@ __all__ = [
     "SharedCache",
     "SharedDocEntry",
     "SharedDocs",
+    "SharedVisibilityScope",
     "Task",
     "TaskBudgets",
     "TaskPoolWorkflow",

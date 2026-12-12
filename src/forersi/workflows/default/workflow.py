@@ -33,8 +33,6 @@ from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import (
-    TURN_RUNTIME_EXCEPTIONS,
-    AgentState,
     AgentTurnError,
     BaseAgent,
     first_recoverable_fault,
@@ -359,7 +357,6 @@ class DefaultWorkflow(TaskPoolWorkflow):
                         )
             if self.was_activated or paused_by_fault:
                 self.finalize_progress(completed=completed, task_stop=task_stop)
-            await self.release_standby_viewer_runtimes(preserve_panes=False)
             if self.stop_requested.is_set():
                 # Give `ToolMcpHost` time to flush the `stop_workflow` HTTP reply to the Coordinator CLI.
                 await asyncio.sleep(0.25)
@@ -721,30 +718,6 @@ class DefaultWorkflow(TaskPoolWorkflow):
             scheduled["wake_after_settled_nodes"] = wake_after_settled_nodes
         self.save_checkpoint()
         return scheduled
-
-    async def deliver_agent_notice(
-        self,
-        agent: BaseAgent,
-        message: str,
-        *,
-        sender: BaseAgent | None = None,
-        steer: bool = True,
-    ) -> None:
-        """Deliver `message` via bounded mid-turn `steer` when `agent` is `RUNNING`, else via `inbox`."""
-        if steer and agent.state == AgentState.RUNNING:
-            try:
-                async with asyncio.timeout(5.0):
-                    await agent.send_message(message, mode="steer")
-                return
-            except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
-                logger.warning(
-                    "Could not steer {} immediately; queued notice for next turn: {}",
-                    agent.get_full_name(),
-                    error,
-                )
-        if agent.state not in (AgentState.RETIRED, AgentState.FAILED):
-            agent.add_to_inbox(message, sender=sender)
-            self.save_checkpoint()
 
     @staticmethod
     def same_task_requirements(
@@ -1577,11 +1550,14 @@ class DefaultWorkflow(TaskPoolWorkflow):
     def base_prompt_context(self) -> dict[str, object]:
         """Return base workflow-scoped Jinja2 variables merged into `render_role_prompt`."""
         return {
+            "session_directory": self.session_directory,
+            "workspaces_directory": self.workspaces_directory,
             "overview_report_path": self.overview_report_path,
             "frontier_brief_path": self.frontier_brief_path,
             "pool_directory": self.exploration_pool.directory.resolve(),
             "shared_directory": self.shared_directory,
             "shared_docs": self.shared_docs,
+            "shared_cache": self.shared_cache,
             "target_profile_path": self.target_profile_path,
             "runbook_path": self.runbook_path,
             "knowledge_base": self.knowledge_base,

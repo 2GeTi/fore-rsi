@@ -4,6 +4,7 @@
 """Antigravity authentication probe and transcript label formatting helpers."""
 
 import asyncio
+import os
 import re
 from collections.abc import Mapping
 from importlib.metadata import version
@@ -47,6 +48,9 @@ async def check_auth_method(
         for key, value in environment.items()
         if not key.startswith("ANTIGRAVITY_")
     }
+    transport_kwargs: dict[str, object] = {"stderr": asyncio.subprocess.DEVNULL}
+    if os.name == "nt":
+        transport_kwargs["creationflags"] = BACKGROUND_PROCESS_FLAGS
     process = spawn_agent_process(
         cast(Client, AuthProbeClient()),
         str(executable),
@@ -55,10 +59,7 @@ async def check_auth_method(
         "--process-per-session",
         env=clean_env,
         cwd=Path.cwd(),
-        transport_kwargs={
-            "stderr": asyncio.subprocess.DEVNULL,
-            "creationflags": BACKGROUND_PROCESS_FLAGS,
-        },
+        transport_kwargs=transport_kwargs,
     )
     try:
         async with asyncio.timeout(20), process as (connection, _):

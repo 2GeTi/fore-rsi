@@ -30,6 +30,7 @@ from forersi.agent_runtimes.usage import (
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import resolve_project_path, write_private_text
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.shared_docs import SharedDocs, SharedVisibilityScope
 from forersi.workflow_runtimes.workspace_provisioning import (
     prune_git_common_dir,
     prune_git_worktrees,
@@ -190,6 +191,8 @@ class BaseWorkflow(ABC):
             else resolve_project_path(Path("./cache"))
         )
         self.shared_cache = SharedCache(self.cache_directory)
+        self.shared_docs = SharedDocs(self.session_directory)
+        self.shared_directory = self.shared_docs.directory.resolve()
         self.reference_sessions: tuple[ReferenceSession, ...] = ()
         from forersi.agent_runtimes.tool_mcp import ToolMcpHost
         from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
@@ -218,9 +221,6 @@ class BaseWorkflow(ABC):
         self.pending_usage_handle: asyncio.TimerHandle | None = None
         self.last_usage_written_at: float = 0.0
         self.last_published_states_entry: tuple[tuple[int, int] | None, str] | None = None
-        from forersi.agent_runtimes.base_runtime import AgentRuntime
-
-        self.standby_viewer_runtimes: list[AgentRuntime] = []
         self.standby_started_at: float = time.monotonic()
         self.standby_last_client_check: float = 0.0
         self.standby_saw_terminal_server: bool = False
@@ -230,6 +230,9 @@ class BaseWorkflow(ABC):
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
         """Bind read-only prior sessions supplied via `--reference` onto this workflow."""
         self.reference_sessions = tuple(reference_sessions)
+
+    def save_checkpoint(self) -> None:
+        """Persist workflow-specific checkpoint state to disk (overridden by stateful subclasses)."""
 
     def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
         """Return additional workflow-bound MCP tools registered on `agent` alongside its core tools."""
@@ -289,23 +292,6 @@ class BaseWorkflow(ABC):
                 auto_compact_percent=saved_team.effective_auto_compact_percent,
             )
         return configs
-
-    async def release_standby_viewer_runtimes(self, *, preserve_panes: bool) -> None:
-        """Close standby viewer runtimes, preserving dormant panes in place when resuming live work."""
-        if not self.standby_viewer_runtimes:
-            return
-        runtimes = list(self.standby_viewer_runtimes)
-        self.standby_viewer_runtimes.clear()
-        if preserve_panes:
-            await asyncio.gather(
-                *(rt.handoff_to_dormant() for rt in runtimes),  # type: ignore[attr-defined]
-                return_exceptions=True,
-            )
-        else:
-            await asyncio.gather(
-                *(rt.close(fast=True) for rt in runtimes),  # type: ignore[attr-defined]
-                return_exceptions=True,
-            )
 
     async def should_exit_unattached_standby(self, *, is_active: bool) -> bool:
         """Return `True` when an unactivated standby host loses all attached terminal clients."""
@@ -444,7 +430,6 @@ class BaseWorkflow(ABC):
                             output_tokens=max(
                                 existing_wm.output_tokens, member.usage.output_tokens
                             ),
-                            total_tokens=max(existing_wm.total_tokens, member.usage.total_tokens),
                             cost_usd=round(
                                 max(existing_wm.cost_usd, member.usage.cost_usd), 6
                             ),
@@ -707,6 +692,275 @@ class BaseWorkflow(ABC):
                 members.append(entry)
         return members
 
+    async def deliver_agent_notice(
+        self,
+        agent: BaseAgent,
+        message: str,
+        *,
+        sender: BaseAgent | str | None = None,
+        steer: bool = True,
+    ) -> bool:
+        """Deliver `message` via bounded mid-turn `steer` when `agent` is `RUNNING`, else via `inbox`."""
+        from forersi.workflow_runtimes.base_agent import (
+            TURN_RUNTIME_EXCEPTIONS,
+            AgentState,
+        )
+
+        if steer and agent.state == AgentState.RUNNING:
+            try:
+                async with asyncio.timeout(5.0):
+                    await agent.send_message(message, mode="steer")
+                return True
+            except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
+                logger.warning(
+                    "Could not steer {} immediately; queued notice for next turn: {}",
+                    agent.get_full_name(),
+                    error,
+                )
+        can_queue = (
+            agent.state != AgentState.FAILED
+            and not agent.agent_runtime.closed
+            and (agent.state != AgentState.RETIRED or agent in self.agent_scheduler.dormant_agents)
+        )
+        if can_queue:
+            agent.add_to_inbox(message, sender=sender)
+            self.save_checkpoint()
+            return True
+        return False
+
+    async def send_team_message(
+        self,
+        *,
+        sender: BaseAgent,
+        scope: SharedVisibilityScope,
+        message: str,
+        target: str | None = None,
+        urgent: bool = False,
+    ) -> dict[str, object]:
+        """Persist a scoped message (`global`, `workgroup`, or `member`) and notify matching teammates.
+
+        Visibility and delivery contract:
+            - `scope="global"`    --> writes `shared/messages/global.md` and notifies all internal
+              working teammates across workgroups (excluding the operator `Coordinator` entry pane
+              and independent blind `Checker` reviewers).
+            - `scope="workgroup"` --> writes `shared/messages/workgroups/<wg>.md` and notifies
+              teammates in `target` (defaulting to `sender.workgroup.workgroup_name`).
+            - `scope="member"`    --> writes `shared/messages/direct/<wg>--<agent>.md` and notifies
+              the single addressed teammate (`<workgroup>/<agent>` or unambiguous `<agent>`).
+        """
+        if scope not in ("global", "workgroup", "member"):
+            raise ValueError("scope must be one of: 'global', 'workgroup', 'member'.")
+        clean_msg = message.strip()
+        if not clean_msg:
+            raise ValueError("message must be non-empty.")
+        if len(clean_msg) > 4000:
+            raise ValueError(
+                "message exceeds 4000 characters; write detailed artifacts under `<session>/shared/` "
+                "and reference the file path in your message."
+            )
+
+        sender_id = sender.get_full_name()
+        delivered_to: list[str] = []
+
+        def is_eligible_recipient(candidate: BaseAgent) -> bool:
+            return (
+                candidate is not sender
+                and not candidate.agent_runtime.is_entry_pane
+                and candidate.role_name != "Checker"
+            )
+
+        if scope == "global":
+            if target is not None and target.strip() and target.strip().lower() != "global":
+                raise ValueError("Omit `target` (or pass 'global') when scope='global'.")
+            resolved_audience = "global"
+            channel_path = self.shared_docs.append_message(
+                sender=sender_id,
+                scope="global",
+                audience="global",
+                message=clean_msg,
+            )
+            notice = f"[Team message · global from {sender_id} (`{channel_path}`)]\n{clean_msg}"
+            for wg in self.workgroups.values():
+                if wg.workgroup_name == "checkers":
+                    continue
+                for member in tuple(wg.agents.values()):
+                    if is_eligible_recipient(member) and await self.deliver_agent_notice(
+                        member, notice, sender=sender, steer=urgent
+                    ):
+                        delivered_to.append(member.get_full_name())
+                if wg.workgroup_name != self.config.GLOBAL_WORKGROUP_NAME:
+                    for saved_name in tuple(wg.saved_member_names):
+                        if saved_name not in wg.agents:
+                            wg.stash_saved_inbox(
+                                saved_name, [{"sender": sender_id, "message": notice}]
+                            )
+                            self.save_checkpoint()
+                            delivered_to.append(f"{wg.workgroup_name}/{saved_name}")
+            return {
+                "scope": scope,
+                "audience": resolved_audience,
+                "delivered_to": delivered_to,
+                "channel_path": str(channel_path),
+            }
+
+        if scope == "workgroup":
+            raw_wg = target.strip() if target and target.strip() else sender.workgroup.workgroup_name
+            wg = self.workgroups.workgroups_by_name.get(raw_wg)
+            if wg is None:
+                lowered = raw_wg.lower()
+                matched_wgs = [
+                    candidate_wg
+                    for candidate_wg in self.workgroups.values()
+                    if candidate_wg.workgroup_name.lower() == lowered
+                    or any(a.role_name.lower() == lowered for a in candidate_wg.agents.values())
+                ]
+                if len(matched_wgs) == 1:
+                    wg = matched_wgs[0]
+            if wg is None:
+                known = sorted(
+                    name
+                    for name in self.workgroups
+                    if name not in (self.config.GLOBAL_WORKGROUP_NAME, "checkers")
+                )
+                raise ValueError(
+                    f"Unknown workgroup {raw_wg!r} (available workgroups: {known or list(self.workgroups)})."
+                )
+            if wg.workgroup_name == "checkers" or any(
+                a.role_name == "Checker" for a in wg.agents.values()
+            ):
+                raise ValueError("Independent Checker workgroups do not accept team messages.")
+            if (
+                wg.workgroup_name == self.config.GLOBAL_WORKGROUP_NAME
+                and all(a.agent_runtime.is_entry_pane for a in wg.agents.values())
+                and not wg.saved_member_names
+            ):
+                raise ValueError(
+                    "Use scope='global' to broadcast across all working roles rather than targeting the Coordinator workgroup."
+                )
+            resolved_audience = wg.workgroup_name
+            channel_path = self.shared_docs.append_message(
+                sender=sender_id,
+                scope="workgroup",
+                audience=resolved_audience,
+                message=clean_msg,
+            )
+            notice = (
+                f"[Team message · workgroup:{resolved_audience} from {sender_id} (`{channel_path}`)]\n"
+                f"{clean_msg}"
+            )
+            for member in tuple(wg.agents.values()):
+                if is_eligible_recipient(member) and await self.deliver_agent_notice(
+                    member, notice, sender=sender, steer=urgent
+                ):
+                    delivered_to.append(member.get_full_name())
+            for saved_name in tuple(wg.saved_member_names):
+                if saved_name not in wg.agents:
+                    wg.stash_saved_inbox(saved_name, [{"sender": sender_id, "message": notice}])
+                    self.save_checkpoint()
+                    delivered_to.append(f"{wg.workgroup_name}/{saved_name}")
+            return {
+                "scope": scope,
+                "audience": resolved_audience,
+                "delivered_to": delivered_to,
+                "channel_path": str(channel_path),
+            }
+
+        raw_member = target.strip() if target and target.strip() else ""
+        if not raw_member:
+            raise ValueError(
+                "Pass `target='<workgroup>/<agent>'` (or unambiguous `'<agent>'`) when scope='member'."
+            )
+        target_agent: BaseAgent | None = None
+        saved_target: tuple[Workgroup, str] | None = None
+        if "/" in raw_member:
+            wg_part, agent_part = raw_member.split("/", 1)
+            wg = self.workgroups.workgroups_by_name.get(wg_part.strip())
+            if wg is not None:
+                target_agent = wg.agents.get(agent_part.strip())
+                if target_agent is None and agent_part.strip() in wg.saved_member_names:
+                    saved_target = (wg, agent_part.strip())
+        else:
+            matches = [
+                member
+                for candidate_wg in self.workgroups.values()
+                for member in candidate_wg.agents.values()
+                if member.agent_name == raw_member
+            ]
+            if len(matches) > 1:
+                options = [m.get_full_name() for m in matches]
+                raise ValueError(
+                    f"Ambiguous member name {raw_member!r}; qualify as `<workgroup>/<agent>` ({options})."
+                )
+            if len(matches) == 1:
+                target_agent = matches[0]
+            else:
+                saved_matches = [
+                    (candidate_wg, raw_member)
+                    for candidate_wg in self.workgroups.values()
+                    if raw_member in candidate_wg.saved_member_names
+                ]
+                if len(saved_matches) == 1:
+                    saved_target = saved_matches[0]
+
+        if target_agent is not None:
+            if target_agent is sender:
+                raise ValueError("Cannot send a direct message to yourself.")
+            if target_agent.agent_runtime.is_entry_pane:
+                raise ValueError("The operator-facing entry pane does not accept peer team messages.")
+            if target_agent.role_name == "Checker":
+                raise ValueError("Independent Checker agents do not accept team messages.")
+            resolved_audience = target_agent.get_full_name()
+            channel_path = self.shared_docs.append_message(
+                sender=sender_id,
+                scope="member",
+                audience=resolved_audience,
+                message=clean_msg,
+            )
+            notice = f"[Team message · direct from {sender_id} (`{channel_path}`)]\n{clean_msg}"
+            if await self.deliver_agent_notice(
+                target_agent, notice, sender=sender, steer=urgent
+            ):
+                delivered_to.append(resolved_audience)
+            return {
+                "scope": scope,
+                "audience": resolved_audience,
+                "delivered_to": delivered_to,
+                "channel_path": str(channel_path),
+            }
+
+        if saved_target is not None:
+            saved_wg, saved_name = saved_target
+            if saved_wg.workgroup_name == "checkers":
+                raise ValueError("Independent Checker agents do not accept team messages.")
+            resolved_audience = f"{saved_wg.workgroup_name}/{saved_name}"
+            if resolved_audience == sender_id:
+                raise ValueError("Cannot send a direct message to yourself.")
+            channel_path = self.shared_docs.append_message(
+                sender=sender_id,
+                scope="member",
+                audience=resolved_audience,
+                message=clean_msg,
+            )
+            notice = f"[Team message · direct from {sender_id} (`{channel_path}`)]\n{clean_msg}"
+            saved_wg.stash_saved_inbox(saved_name, [{"sender": sender_id, "message": notice}])
+            self.save_checkpoint()
+            delivered_to.append(resolved_audience)
+            return {
+                "scope": scope,
+                "audience": resolved_audience,
+                "delivered_to": delivered_to,
+                "channel_path": str(channel_path),
+            }
+
+        known_members = [
+            m["member"]
+            for m in self.list_team_members(caller=sender, include_retired=True)
+            if not m.get("is_self") and m.get("role") not in ("Coordinator", "Checker")
+        ]
+        raise ValueError(
+            f"Unknown team member {raw_member!r} (eligible members: {known_members})."
+        )
+
     def publish_agent_states(self, *, paused_all: bool = False) -> None:
         """Persist `<session>/runtime/agent_states.json` for real-time `Agent team` visualization."""
         if self.standby or self.storage_abandoned or (self.shutting_down and not paused_all):
@@ -877,7 +1131,6 @@ class BaseWorkflow(ABC):
         finally:
             self.shutting_down = True
             self.flush_pending_usage()
-            await self.release_standby_viewer_runtimes(preserve_panes=False)
             final_paused = failed or outcome == WorkflowState.STOPPED or bool(self.stop_reason)
             if final_paused:
                 self.publish_agent_states(paused_all=True)
@@ -939,6 +1192,7 @@ class BaseWorkflow(ABC):
                 self.session_directory,
                 workspace_id,
                 paused_members=paused_set,
+                role_configs=self.saved_standby_role_configs(),
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Skipping post-run transcript pane mount for {}: {}", session_name, exc)

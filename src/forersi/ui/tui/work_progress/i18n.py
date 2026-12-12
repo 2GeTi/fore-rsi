@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from forersi.agent_runtimes.saved_transcript import normalize_model_and_effort
 from forersi.agent_runtimes.usage_store import infer_role_name
 from forersi.config import UiLanguage
 from forersi.reporting import (
@@ -204,28 +205,56 @@ def compact_metric_unit(unit: str) -> str:
     )
 
 
-MODEL_EFFORT_PAREN_RE = re.compile(r"\s*\((?:low|medium|high|xhigh|max)\)\s*$", flags=re.IGNORECASE)
-MODEL_EFFORT_SUFFIX_RE = re.compile(
-    r"^(gemini-[0-9a-z.-]+?)-(?:low|medium|high|xhigh|max)$",
-    flags=re.IGNORECASE,
-)
-
-
 def clean_model_label(raw_model: str | None) -> str:
     """Normalize display or transcript model strings into clean canonical model IDs."""
-    if not raw_model:
+    return normalize_model_and_effort(raw_model)[0]
+
+
+def format_model_effort_badge(
+    raw_model: str | None,
+    raw_effort: str | None = None,
+    *,
+    max_cells: int | None = None,
+) -> str:
+    """Format `model · effort` without duplicate effort tokens, compacting cleanly when tight."""
+    model, effort = normalize_model_and_effort(raw_model, raw_effort)
+    if not model and not effort:
         return ""
-    cleaned = MODEL_EFFORT_PAREN_RE.sub("", raw_model.strip()).strip()
-    lower = cleaned.lower()
-    if lower in ("gemini 4 neon", "gemini-4-neon"):
-        return "gemini-4-neon"
-    if lower in ("gemini 4 hydrogen", "gemini-4-hydrogen"):
-        return "gemini-4-hydrogen"
-    if lower in ("gemini 4 carbon", "gemini-4-carbon"):
-        return "gemini-4-carbon"
-    if match := MODEL_EFFORT_SUFFIX_RE.match(cleaned):
-        return match.group(1).lower()
-    return cleaned
+    if not model:
+        return effort
+    full = f"{model} · {effort}" if effort else model
+    if max_cells is None or len(full) <= max_cells:
+        return full
+    short_model = compact_model_badge(model, max_cells=max_cells)
+    compact = f"{short_model} · {effort}" if effort else short_model
+    if len(compact) <= max_cells:
+        return compact
+    if max_cells <= 1:
+        return "…"
+    return compact[: max_cells - 1] + "…"
+
+
+ROLE_NOUNS_ZH: dict[str, str] = {
+    "Coordinator": "协调者",
+    "Explorer": "探索者",
+    "Experimenter": "实验者",
+    "Checker": "审查者",
+    "Watchdog": "巡检者",
+    "Supervisor": "监督者",
+    "Designer": "设计者",
+}
+
+
+def localize_role_noun(role: str, language: UiLanguage) -> str:
+    """Return natural role nouns (`探索者`, `实验者`, `监督者`) in Chinese, or `role` in English."""
+    if language != "zh":
+        return role
+    if noun := ROLE_NOUNS_ZH.get(role):
+        return noun
+    translated = translate(role, language)
+    if translated != role and not translated.endswith("者"):
+        return f"{translated}者"
+    return translated
 
 
 def compact_model_badge(raw_model: str | None, *, max_cells: int = 14) -> str:
@@ -250,6 +279,65 @@ def compact_model_badge(raw_model: str | None, *, max_cells: int = 14) -> str:
     if len(short) > max_cells:
         return short[: max(1, max_cells - 1)] + "…"
     return short
+
+
+MEMBER_INDEX_SUFFIX_RE = re.compile(r"^(.+?)([-_]\d+)$")
+
+
+def compact_author_badge(raw_author: str | None, *, max_cells: int = 16) -> str:
+    """Shorten a node author member or workgroup name while preserving any trailing `-<N>` index."""
+    if not raw_author:
+        return ""
+    cleaned = raw_author.strip()
+    if len(cleaned) <= max_cells:
+        return cleaned
+    if max_cells <= 1:
+        return "…"
+    if (match := MEMBER_INDEX_SUFFIX_RE.match(cleaned)) is not None:
+        stem, suffix = match.group(1), match.group(2)
+        if len(suffix) + 2 <= max_cells:
+            keep = max_cells - len(suffix) - 1
+            return f"{stem[:keep]}…{suffix}"
+    return cleaned[: max_cells - 1] + "…"
+
+
+def resolve_node_author_name(item: ExplorationItem | None) -> str:
+    """Return the workflow-neutral member (or workgroup fallback) that authored `item` in this session."""
+    if item is None or item.reused_from:
+        return ""
+    if item.explorer_name and (member := item.explorer_name.strip()):
+        return member
+    if item.workgroup_name and (wg := item.workgroup_name.strip()) and wg != "global":
+        return wg
+    return ""
+
+
+def compact_node_owner_badge(
+    app: Any,
+    item: ExplorationItem | None,
+    *,
+    max_cells: int = 28,
+) -> str:
+    """Format a workflow-neutral `author · model` badge (`explorer-1 · neon`, `supervisor · gpt-5.4`)."""
+    author = resolve_node_author_name(item)
+    raw_model = resolve_node_role_model(app, item, "explorer")
+    model_tag = compact_model_badge(raw_model, max_cells=min(16, max(6, max_cells)))
+    if author and model_tag:
+        full = f"{author} · {model_tag}"
+        if len(full) <= max_cells:
+            return full
+        if max_cells >= 11:
+            model_budget = min(len(model_tag), max(6, (max_cells - 3) // 2))
+            short_model = compact_model_badge(raw_model, max_cells=model_budget)
+            author_budget = max(4, max_cells - 3 - len(short_model))
+            short_author = compact_author_badge(author, max_cells=author_budget)
+            return f"{short_author} · {short_model}"
+        return compact_author_badge(author, max_cells=max_cells)
+    if author:
+        return compact_author_badge(author, max_cells=max_cells)
+    if model_tag:
+        return compact_model_badge(raw_model, max_cells=max_cells)
+    return ""
 
 
 def resolve_node_role_model(
@@ -437,6 +525,21 @@ class NodeInnerSession:
 
     name: str
     live: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class InnerSessionSummary:
+    """Summary of one subordinate task session run or tracked by an outer RSI workflow."""
+
+    name: str
+    directory: Path
+    live: bool
+    state: str
+    node_ids: tuple[str, ...]
+    primary_node_id: str | None
+    primary_node_name: str
+    inner_node_count: int
+    inner_mature_count: int
 
 
 def resolve_node_inner_sessions(
@@ -650,9 +753,143 @@ def resolve_node_inner_sessions(
     return resolved_map
 
 
+def summarize_inner_sessions(
+    session_directory: Path,
+    items: Sequence[ExplorationItem],
+    raw_checkpoint: Mapping[str, Any] | None,
+    node_inner_sessions: Mapping[str, Sequence[NodeInnerSession]],
+    *,
+    db_count_cache: dict[Path, tuple[tuple[int, int] | None, int, int]] | None = None,
+) -> tuple[InnerSessionSummary, ...]:
+    """Summarize unique subordinate task sessions run or managed by an outer RSI workflow."""
+    has_managed = isinstance(raw_checkpoint, Mapping) and bool(
+        raw_checkpoint.get("active_inner_session") or raw_checkpoint.get("managed_inner_sessions")
+    )
+    if not node_inner_sessions and not has_managed:
+        return ()
+
+    session_root = session_directory.resolve()
+    output_root = session_root.parent.resolve()
+    items_by_id = {it.exploration_id: it for it in items if it.exploration_id}
+    ordered_item_ids = [it.exploration_id for it in items if it.exploration_id]
+
+    target_dirs: dict[str, Path] = {}
+
+    def register(raw_ref: str | None) -> str | None:
+        if not raw_ref or not raw_ref.strip():
+            return None
+        cleaned = raw_ref.strip()
+        p = Path(cleaned).expanduser()
+        sdir = (
+            p.resolve()
+            if (p.is_absolute() or len(p.parts) > 1)
+            else (output_root / cleaned).resolve()
+        )
+        if sdir == session_root or not sdir.name or not sdir.is_dir():
+            return None
+        target_dirs.setdefault(sdir.name, sdir)
+        return sdir.name
+
+    for ns_list in node_inner_sessions.values():
+        for ns in ns_list:
+            register(ns.name)
+
+    active_name: str | None = None
+    if isinstance(raw_checkpoint, Mapping):
+        raw_active = raw_checkpoint.get("active_inner_session")
+        if isinstance(raw_active, str):
+            active_name = register(raw_active)
+        raw_managed = raw_checkpoint.get("managed_inner_sessions")
+        if isinstance(raw_managed, list):
+            for entry in raw_managed:
+                if isinstance(entry, str):
+                    register(entry)
+
+    if not target_dirs:
+        return ()
+
+    summaries: list[InnerSessionSummary] = []
+    for sname, sdir in target_dirs.items():
+        wf_info: dict[str, Any] | None = None
+        with suppress(OSError, ValueError, KeyError, TypeError):
+            wf_info = WorkflowRunner.read_workflow_session(sdir)
+        raw_state = str((wf_info or {}).get("state") or "").strip().lower()
+        bound_nodes: list[str] = []
+        live_node_id: str | None = None
+        for cid in ordered_item_ids:
+            for ns in node_inner_sessions.get(cid, ()):
+                if ns.name == sname:
+                    if cid not in bound_nodes:
+                        bound_nodes.append(cid)
+                    if ns.live:
+                        live_node_id = cid
+        is_live = raw_state == "running" or live_node_id is not None
+        state = "running" if is_live else (raw_state or "completed")
+        primary_id = live_node_id or (bound_nodes[-1] if bound_nodes else None)
+        primary_name = items_by_id[primary_id].name if primary_id and primary_id in items_by_id else ""
+
+        db_path = sdir / "explorations" / "lineage.sqlite3"
+        db_sig: tuple[int, int] | None = None
+        with suppress(OSError):
+            st = db_path.stat()
+            db_sig = (st.st_mtime_ns, st.st_size)
+        cached = db_count_cache.get(sdir) if db_count_cache is not None else None
+        if cached is not None and cached[0] == db_sig:
+            total_nodes, mature_nodes = cached[1], cached[2]
+        elif db_sig is not None:
+            total_nodes = 0
+            mature_nodes = 0
+            with suppress(Exception):
+                inner_items = ExplorationPool(sdir, read_only=True).list()
+                total_nodes = len(inner_items)
+                mature_nodes = sum(1 for it in inner_items if it.status == "mature")
+            if db_count_cache is not None:
+                db_count_cache[sdir] = (db_sig, total_nodes, mature_nodes)
+        else:
+            total_nodes, mature_nodes = 0, 0
+
+        summaries.append(
+            InnerSessionSummary(
+                name=sname,
+                directory=sdir,
+                live=is_live,
+                state=state,
+                node_ids=tuple(bound_nodes),
+                primary_node_id=primary_id,
+                primary_node_name=primary_name,
+                inner_node_count=total_nodes,
+                inner_mature_count=mature_nodes,
+            )
+        )
+
+    def sort_key(entry: InnerSessionSummary) -> tuple[int, int, int, str]:
+        node_num = int(entry.primary_node_id) if (entry.primary_node_id or "").isdigit() else -1
+        return (
+            0 if entry.live else 1,
+            0 if entry.name == active_name else 1,
+            -node_num,
+            entry.name,
+        )
+
+    summaries.sort(key=sort_key)
+    return tuple(summaries)
+
+
+def format_inner_session_catalog_token(summaries: Sequence[InnerSessionSummary]) -> str:
+    """Serialize `summaries` as `<name>|<#node>|<live>;...` for the left terminal sidebar."""
+    parts: list[str] = []
+    for entry in summaries:
+        clean_name = entry.name.replace("|", "-").replace(";", "-")
+        badge = f"#{entry.primary_node_id}" if entry.primary_node_id is not None else ""
+        live_flag = "1" if entry.live else "0"
+        parts.append(f"{clean_name}|{badge}|{live_flag}")
+    return ";".join(parts)
+
+
 ZH_TRANSLATIONS: dict[str, str] = {
     "No explorations to display": "暂无可显示的探索节点",
     "No team members to display": "暂无可显示的团队成员",
+    "No measured metrics to plot yet": "暂无可绘制的实测指标",
     "Zoom out (-)": "缩小进展图 (-)",
     "Reset zoom (0)": "重置进展图缩放 (0)",
     "Zoom in (+)": "放大进展图 (+)",
@@ -665,6 +902,11 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Waiting for baseline #0 to be registered…": "等待登记基线 #0…",
     "Overview": "概览",
     "Goal": "优化目标",
+    "Inner sessions": "子会话",
+    "{count} sessions": "共 {count} 个",
+    "Open →": "进入 →",
+    "{total} nodes ({mature} mature)": "{total} 节点（{mature} 已成熟）",
+    "{total} nodes": "{total} 节点",
     "Show full goal": "展开全文",
     "Collapse goal": "收起",
     "Explorations": "探索进展",
@@ -681,6 +923,17 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Cost & usage": "成本与用量",
     "Message space": "消息空间",
     "Message space ({count})": "消息空间（{count} 条）",
+    "Global shared ({count})": "全局共享（{count} 项）",
+    "Global messages ({count})": "全局消息（{count} 频道）",
+    "Workgroup · {name} ({count})": "同组可见 · {name}（{count} 项）",
+    "Direct messages ({count})": "定向消息（{count} 频道）",
+    "Shared benchmarks ({count})": "基准与验证（{count} 项）",
+    "Shared profiles ({count})": "性能画像（{count} 项）",
+    "Shared tools ({count})": "共享工具（{count} 项）",
+    "Shared simulators ({count})": "模拟与重放（{count} 项）",
+    "Shared scripts ({count})": "运行脚本（{count} 项）",
+    "Shared fixtures ({count})": "测试样本（{count} 项）",
+    "Shared folder · {name} ({count})": "{name}（{count} 项）",
     "No messages in message space yet": "消息空间暂无内容",
     "Task knowledge": "任务知识库",
     "Domain knowledge ({count})": "知识（{count} 篇）",
@@ -743,6 +996,20 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Adopted conditions": "采纳工况",
     "Exploration graph": "探索图",
     "Agent team": "Agent 团队",
+    "Progress charts": "进展曲线",
+    "Milestones": "里程碑演进",
+    "Search trajectory": "探索轨迹",
+    "X-axis": "横轴",
+    "Time": "时间",
+    "Step": "步次",
+    "Tokens": "Token",
+    "Compute": "算力",
+    "PNG ↗": "高清图 ↗",
+    "Opened {name}": "已打开 {name}",
+    "Rendering chart PNG…": "正在生成高清图表…",
+    "{valid} valid": "{valid} 有效",
+    "{screen} screen": "{screen} 快筛",
+    "{failed} failed": "{failed} 失败",
     "Control": "全局统筹",
     "Control & oversight": "全局与巡检",
     "Oversight pool": "巡检池",
@@ -772,8 +1039,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Auditing publication batch…": "批量终审候选发布…",
     "Auditing workflow…": "终审候选工作流…",
     "Cross-branch review…": "跨分支巡检与总结…",
-    "Supervising {item}…": "实时监督与审校 {item}…",
-    "Supervising inner run…": "实时监督内层运行…",
+    "Supervising {item}…": "监督 {item}…",
+    "Supervising inner run…": "监督内层运行…",
     "Running…": "运行中…",
     "sub {active}/{limit}": "子代理 {active}/{limit}",
     "sub {active}": "子代理 {active}",
@@ -786,8 +1053,11 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Finished": "已结束",
     "{count} reviews": "已发 {count} 份报告",
     "Team": "负责组",
+    "Coordinator": "协调",
     "Explorer": "探索",
     "Supervisor": "监督",
+    "Designer": "设计",
+    "Watchdog": "巡检",
     "Checker": "审查",
     "Experimenter": "实验",
     "Design & iteration log": "方案与推进记录",

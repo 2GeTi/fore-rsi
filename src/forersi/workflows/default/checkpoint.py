@@ -70,8 +70,6 @@ class ExplorerSlotCheckpoint(BaseModel):
     explorer_name: str
     dormant: bool = False
     idle_search: bool = False
-    session_dirty: bool = False
-    needs_entry_reset: bool = False
     finish_review_attempts: int = 0
     rounds_without_progress: int = 0
     stage: ExplorerSlotStage = "select_direction"
@@ -146,6 +144,12 @@ def load_checkpoint(session_directory: Path) -> DefaultWorkflowCheckpoint:
         raw_parsed = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(raw_parsed, dict):
             raw_parsed.pop("meta_members", None)
+            slots_raw = raw_parsed.get("explorer_pool_slots")
+            if isinstance(slots_raw, list):
+                for entry in slots_raw:
+                    if isinstance(entry, dict):
+                        entry.pop("session_dirty", None)
+                        entry.pop("needs_entry_reset", None)
         checkpoint = DefaultWorkflowCheckpoint.model_validate(raw_parsed)
     else:
         checkpoint = DefaultWorkflowCheckpoint()
@@ -200,7 +204,7 @@ def load_checkpoint(session_directory: Path) -> DefaultWorkflowCheckpoint:
         ):
             known_explorers.add(agent_name)
             checkpoint.explorer_pool_slots.append(
-                ExplorerSlotCheckpoint(explorer_name=agent_name, session_dirty=True)
+                ExplorerSlotCheckpoint(explorer_name=agent_name)
             )
 
     for wd_name, saved_num in list(checkpoint.watchdog_pool_agents.items()):

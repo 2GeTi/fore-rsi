@@ -29,6 +29,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 from . import BASELINE_ID, MeasuredBaseline, Observation
 from .chart_layout import (
     BAND_DIVIDER,
+    CONTINUOUS_X_AXES,
     FAILED_RED,
     FONT_SEMIBOLD,
     FRONTIER_INDIGO,
@@ -50,21 +51,22 @@ from .chart_layout import (
     build_chart_scale,
     build_phase_bands,
     choose_multiplier_tick_step,
-    choose_time_axis_scale,
     clip_by_visual_units,
     compute_search_frontier,
     format_axis_multiplier,
     format_chart_headline,
     format_chart_subtitle,
     format_compact_number,
+    format_compact_token_total,
+    format_compact_usd,
+    format_continuous_axis_tick,
     format_hero_gain_pill,
     format_milestone_step_tick,
-    format_time_tick,
     has_meaningful_time_axis,
     infer_fallback_meta,
     place_milestone_callouts,
     place_search_callouts,
-    resolve_milestone_seconds,
+    resolve_milestone_coordinates,
     resolve_search_coordinates,
     select_milestone_chain,
     select_ring_steps,
@@ -349,38 +351,33 @@ def render_milestones_chart(
     high_bound = max(y_max_data, proj_y) + span * 0.42
     axis.set_ylim(low_bound, high_bound)
 
-    use_time_axis = x_axis == "time"
-    if use_time_axis:
-        raw_secs = resolve_milestone_seconds(stops)
-        max_secs = max([*raw_secs, meta.active_seconds or 0.0, 1.0])
-        unit_suffix, divisor, x_label = choose_time_axis_scale(max_secs, is_zh=meta.is_zh)
-        xs = [sec / divisor for sec in raw_secs]
-        base_span_x = max(
-            (xs[-1] - xs[0]) if len(xs) > 1 else 0.0,
-            (meta.active_seconds or 0.0) / divisor,
-            1.0 / divisor,
-        )
+    is_continuous = x_axis in CONTINUOUS_X_AXES
+    xs, end_x, x_label, unit_suffix = resolve_milestone_coordinates(
+        stops,
+        observations,
+        baseline,
+        meta,
+        x_axis=x_axis,
+    )
+    if is_continuous:
+        raw_range = max((xs[-1] - xs[0]) if len(xs) > 1 else 0.0, end_x - xs[0])
+        fallback_floor = 0.05 if x_axis == "cost" else 0.4
+        base_span_x = raw_range if raw_range > 1e-9 else max(abs(end_x) * 0.25, fallback_floor)
         min_gap = base_span_x * 0.022
         for idx in range(1, len(xs)):
             xs[idx] = max(xs[idx], xs[idx - 1] + min_gap)
-        span_x = max(xs[-1] - xs[0], base_span_x, 0.4)
+        span_x = max(xs[-1] - xs[0], base_span_x)
         x_left = min(0.0, xs[0]) - span_x * 0.065
-        active_end_x = max(xs[-1], (meta.active_seconds or 0.0) / divisor)
-        tail_span = max(span_x * 0.23, 0.28)
+        active_end_x = max(xs[-1], end_x)
+        tail_span = span_x * 0.23
         x_right = active_end_x + tail_span
         tail_boundary = active_end_x + tail_span * 0.16
     else:
-        unit_suffix = ""
-        xs = [float(idx) for idx in range(len(stops))]
+        active_end_x = end_x
         x_left = -0.58
         tail_span = max(1.32, len(stops) * 0.22)
         x_right = (len(stops) - 1) + tail_span
         tail_boundary = (len(stops) - 1) + 0.46
-        x_label = (
-            "演进里程碑步序（按实测突破达成顺序）"
-            if meta.is_zh
-            else "Milestone step (in breakthrough completion order)"
-        )
 
     axis.set_xlim(x_left, x_right)
 
@@ -573,13 +570,25 @@ def render_milestones_chart(
         tail_end=(tail_x, proj_y),
         reserved_boxes=reserved,
         is_zh=meta.is_zh,
-        include_node_id=use_time_axis,
+        include_node_id=is_continuous,
     )
 
-    if use_time_axis:
-        axis.xaxis.set_major_locator(MaxNLocator(nbins=8))
+    if is_continuous:
+        max_tick_x = tail_boundary + span_x * 0.025
+        axis.xaxis.set_major_locator(MaxNLocator(nbins=8, integer=(x_axis == "calls")))
         axis.xaxis.set_major_formatter(
-            FuncFormatter(lambda val, _: format_time_tick(val, unit_suffix))
+            FuncFormatter(
+                lambda val, _: (
+                    ""
+                    if val > max_tick_x
+                    else format_continuous_axis_tick(
+                        x_axis,
+                        val,
+                        unit_suffix,
+                        max_value=active_end_x,
+                    )
+                )
+            )
         )
     else:
         show_tick_times = any(
@@ -709,7 +718,8 @@ def render_search_chart(
     y_top = max_y + span * 0.35
     axis.set_ylim(y_bottom, y_top)
 
-    x_by_row, baseline_x, end_x, x_label, time_unit = resolve_search_coordinates(
+    is_continuous = x_axis in CONTINUOUS_X_AXES
+    x_by_row, baseline_x, end_x, x_label, unit_suffix = resolve_search_coordinates(
         observations,
         baseline,
         meta,
@@ -719,11 +729,13 @@ def render_search_chart(
     if baseline is not None:
         all_xs.append(baseline_x)
     min_x = min(0.0, min(all_xs, default=0.0))
-    max_x = max(end_x, max(all_xs, default=1.0))
-    x_span = max(max_x - min_x, 0.25 if x_axis == "time" else 1.0)
+    max_x = max(end_x, max(all_xs, default=0.0 if is_continuous else 1.0))
+    raw_span = max_x - min_x
+    fallback_floor = 0.05 if x_axis == "cost" else (0.25 if is_continuous else 1.0)
+    x_span = raw_span if raw_span > 1e-9 else max(abs(max_x) * 0.25, fallback_floor)
     plateau_end = max(max_x, max(all_xs, default=0.0) + x_span * 0.045)
-    x_right = plateau_end + (x_span * 0.075 if x_axis == "time" else max(0.65, x_span * 0.075))
-    x_left_pad = x_span * 0.035 if x_axis == "time" else max(0.45, x_span * 0.03)
+    x_right = plateau_end + (x_span * 0.075 if is_continuous else max(0.65, x_span * 0.075))
+    x_left_pad = x_span * 0.035 if is_continuous else max(0.45, x_span * 0.03)
     axis.set_xlim(min_x - x_left_pad, x_right)
 
     min_tick_y = (rail_sep_y + span * 0.035) if rail_sep_y is not None else (y_bottom - 1e-6)
@@ -745,10 +757,17 @@ def render_search_chart(
                 )
             )
 
-    if x_axis == "time":
-        axis.xaxis.set_major_locator(MaxNLocator(nbins=9))
+    if is_continuous:
+        axis.xaxis.set_major_locator(MaxNLocator(nbins=9, integer=(x_axis == "calls")))
         axis.xaxis.set_major_formatter(
-            FuncFormatter(lambda val, _: format_time_tick(val, time_unit))
+            FuncFormatter(
+                lambda val, _: format_continuous_axis_tick(
+                    x_axis,
+                    val,
+                    unit_suffix,
+                    max_value=max_x,
+                )
+            )
         )
     else:
         axis.xaxis.set_major_locator(MaxNLocator(nbins=10, integer=True))
@@ -1105,9 +1124,16 @@ def draw_editorial_footer(
 ) -> None:
     """Draw a cohesive brand signature and session telemetry bar along `[PLOT_LEFT, PLOT_RIGHT]`."""
     stats: list[str] = []
+    if meta.total_cost_usd > 0.0:
+        stats.append(format_compact_usd(meta.total_cost_usd))
+    if meta.total_tokens > 0:
+        tok_label = format_compact_token_total(meta.total_tokens)
+        stats.append(f"{tok_label} Token" if meta.is_zh else f"{tok_label} tokens")
     if meta.total_turns > 0:
         stats.append(
-            f"{meta.total_turns} 次调用" if meta.is_zh else f"{meta.total_turns} tool/LLM calls"
+            f"{meta.total_turns:,} 次调用"
+            if meta.is_zh
+            else f"{meta.total_turns:,} tool/LLM calls"
         )
     exp_count = max(meta.total_explorations, len({row.exploration_id for row in observations}))
     if exp_count > 0:
@@ -1286,6 +1312,10 @@ def build_chart_series_key(
         meta.is_zh,
         meta.is_evolving,
         meta.baseline_name,
+        round(meta.total_cost_usd, 4),
+        meta.total_tokens,
+        meta.experiment_unit_seconds,
+        meta.resource_ledger,
         obs_tuple,
     )
 

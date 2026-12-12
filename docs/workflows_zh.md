@@ -21,9 +21,9 @@ ForeRSI 将团队编排逻辑与底层 Agent CLI、会话存储解耦。所有�
 
 | 层次 | 核心类型与模块 | 职责边界 |
 | --- | --- | --- |
-| 工作流编排层 | `BaseWorkflow` / `TaskPoolWorkflow` / `BaseCoordinatorAgent` / `SharedCache` / `WorkflowRunner` / `Workgroups` / `AgentScheduler` / `BaseAgent` | 管理角色注册、后端/模型并发配额、工作组生命周期、待命恢复、消息投递、步骤级 MCP 工具校验与跨会话共享缓存。 |
-| 原生 Agent 运行时 | `AgentRuntime` 各后端适配器（`pi` / `codex` / `claude` / `agy`） / `ToolMcpHost` / `collect_session_usage` | 检查 CLI 登录凭据，分配 `forersi-terminal` 终端窗格与成员专属 MCP 端点，驱动回合与自动压缩，并跨后端统计 Token 与成本。 |
-| 会话存储与视图 | `Task` / `ExplorationPool` / `ExperimentReport` / `WatchdogReports` / `KnowledgeBase` / `SharedDocs` / `Work progress` | 在 `<output-dir>/<session>/` 持久化探索图、单节点记录、共享目录 `shared/`、知识库 `knowledge_base/` 与实时 `report.md`。 |
+| 工作流编排层 | `BaseWorkflow` / `TaskPoolWorkflow` / `BaseCoordinatorAgent` / `SharedCache` / `WorkflowRunner` / `Workgroups` / `AgentScheduler` / `BaseAgent` | 管理角色注册、后端/模型并发配额、工作组生命周期、待命恢复、分级消息投递、步骤级 MCP 工具校验与跨会话共享缓存。 |
+| 原生 Agent 运行时 | `AgentRuntime` 各后端适配器（`pi` / `codex` / `claude` / `agy`） / `ToolMcpHost` / `collect_session_usage` | 检查 CLI 登录凭据，分配前台入口窗格与后台无头回合及成员专属 MCP 端点，保持连续自动压缩对话，并跨后端统计 Token 与成本。 |
+| 会话存储与视图 | `Task` / `ExplorationPool` / `ExperimentReport` / `WatchdogReports` / `KnowledgeBase` / `SharedDocs` / `Work progress` | 在 `<output-dir>/<session>/` 持久化探索图、单节点记录、按 `global` / `workgroup` / `member` 分级可见的共享与消息空间 `shared/`、知识库 `knowledge_base/`、进展曲线与实时 `report.md`。 |
 
 ### 生命周期归属
 
@@ -34,7 +34,7 @@ ForeRSI 将团队编排逻辑与底层 Agent CLI、会话存储解耦。所有�
 3. 执行 `await workflow.run(workspace_id)`：在 `self.subflow_tasks` 任务组中运行 `run_workflow(workspace_id)`，退出前调用 `close_workflow()` 并统一关闭所有工作组成员。
 4. 将最终 `WorkflowState`（`completed`、`stopped` 或 `failed`）写回 `runtime/workflow.json`。
 
-工作流内部由 `AgentScheduler` 按角色配额（`AgentAllocation`，含默认 `5` 的子代理并发上限 `max_subagents`）分配成员名称与模型槽位；某款模型额度耗尽时，会自动将槽位递补给同角色其余可用模型（含 `quota: 0` 的后备模型）。每个 `BaseAgent` 默认挂载 `list_team_members` 与跨后端子代理工具 `delegate_subagent`，后台未聚焦回合以无头模式运行，Token 与美元成本由 `collect_session_usage` 统一归集到成员、角色与节点。
+工作流内部由 `AgentScheduler` 按角色配额（`AgentAllocation`，含默认 `5` 的子代理并发上限 `max_subagents`）分配成员名称与模型槽位；某款模型额度耗尽时，会自动将槽位递补给同角色其余可用模型（含 `quota: 0` 的后备模型）。每个 `BaseAgent` 默认挂载 `list_team_members`、分级可见消息工具 `send_team_message`（`global` 全局、`workgroup` 同组、`member` 定向，独立终审 `Checker` 自动隔离防污染）与跨后端子代理工具 `delegate_subagent`，后台未聚焦回合以无头模式运行，Token 与美元成本由 `collect_session_usage` 统一归集到成员、角色与节点。
 
 ## 任务工作流：内置 Default 与 Inference
 
@@ -47,10 +47,10 @@ ForeRSI 将团队编排逻辑与底层 Agent CLI、会话存储解耦。所有�
 | 角色 | 所属工作组 | 核心职责 | 专属 MCP 工具 |
 | --- | --- | --- | --- |
 | `Coordinator` | `global` 入口工作组 | 解析 `--task` 或用户对话生成 `TaskRevision`，调控配额、预算与启停状态，下发指定探索方向。 | `submit_task`、`resume_workflow`、`stop_workflow`、`request_exploration_direction`、`relay_experiment_result`、`confirm_experiment_cleanup` |
-| `Explorer` | `explorers` 探索池 | 建立或从 `--reference` 继承 `#0` 基线；每个分支在独立 worktree 实现单一核心方案，送测期间暂存对话并在实验返回后恢复分析，胜出方案提请晋级 `mature`。 | `submit_exploration_item`、`submit_reference_adoption`、`report_no_viable_direction`、`submit_exploration_update`、`submit_next_action`、`record_knowledge_entry` |
+| `Explorer` | `explorers` 探索池 | 建立或从 `--reference` 继承 `#0` 基线；全程保持连续自动压缩对话跨节点积累认知，每个分支在独立 worktree 实现单一核心方案，实验异步返回后优先在原作者热会话分析结项，胜出方案提请晋级 `mature`。 | `announce_exploration_focus`、`submit_exploration_item`、`submit_reference_adoption`、`report_no_viable_direction`、`submit_exploration_update`、`submit_next_action`、`record_knowledge_entry` |
 | `Checker` | `checkers` 弹性审查池 | 在 `--reference` 迁入、晋级 `mature` 或申请结项时按需唤醒，独立盲审完整改动源码、评测命令与原始 `artifacts/`，审完即重置对话。 | `submit_publication_check`、`submit_reference_check` |
-| `Experimenter` | `experimenters` 实验池 | 维护共享热环境与运行手册，结合待测队列与设备状态自主选单认领实验、退回重复或启动报错分支、提前止损落后运行，并提交结构化测量报告。 | `claim_experiment`、`return_queued_experiment`、`set_experiment_resources`、`set_experiment_capacity`、`track_experiment`、`list_experiments`、`confirm_experiment_cleanup`、`submit_experiment_report`、`record_knowledge_entry` |
-| `Watchdog` | `watchdogs` 巡检池 | 按实质进展与异常信号唤醒，执行现场诊断与外部检索，作废截断失真数据、清理冗余排队实验、调度分支合流、调优角色配额并整编 `knowledge_base/`。 | `submit_watchdog_report`、`record_knowledge_entry`、`remove_knowledge_entry` |
+| `Experimenter` | `experimenters` 实验池 | 开局实测调通资源锁、共享热环境、渐进快筛与运行手册，在连续对话中结合待测队列与设备状态自主选单认领实验、退回重复或启动报错分支、提前止损落后运行，并提交结构化测量报告。 | `claim_experiment`、`return_queued_experiment`、`set_experiment_resources`、`set_experiment_capacity`、`track_experiment`、`list_experiments`、`confirm_experiment_cleanup`、`submit_experiment_report`、`record_knowledge_entry` |
+| `Watchdog` | `watchdogs` 巡检池 | 在连续对话中按实质进展与异常信号唤醒，执行现场诊断与外部检索，作废截断失真数据、清理冗余排队实验、调度分支合流、调优角色配额并整编 `knowledge_base/`。 | `submit_watchdog_report`、`record_knowledge_entry`、`remove_knowledge_entry` |
 
 #### 执行流程
 
@@ -65,10 +65,10 @@ flowchart TD
     BasePub -->|"退回修改"| Seed
     BasePub -->|"通过"| OpenPool["放开 explorers 探索池并发 (explorer-1..K)"]
     OpenPool --> NextTask{"是否有待结项的已完成实验？"}
-    NextTask -->|"有"| Conclude["原作者 Explorer 恢复节点热对话分析结果"]
-    NextTask -->|"无"| Propose["新对话 Explorer 阅读 frontier_brief.md 并注册候选 (#ID)"]
-    Propose --> Implement["在独立工作区实现改动、本地预检并提交实验需求"]
-    Implement -->|"暂存节点对话并送测"| ExpQueue["释放 Explorer；Experimenter 选单租卡跑评测"]
+    NextTask -->|"有"| Conclude["原作者 Explorer 在连续热会话中分析结果"]
+    NextTask -->|"无"| Propose["Explorer 阅读 frontier_brief.md 并注册候选 (#ID)"]
+    Propose --> Implement["在独立工作区实现改动、快速探针验证并提交实验需求"]
+    Implement -->|"异步排队送测"| ExpQueue["释放 Explorer；Experimenter 选单租卡跑评测"]
     ExpQueue -->|"启动预检失败直退 (retire=false)"| Implement
     ExpQueue --> ExpReport["Experimenter 写入报告并释放设备"]
     ExpReport --> ReadyQueue["加入待结项队列并刷新 report.md 与 frontier_brief.md"]
@@ -86,9 +86,9 @@ flowchart TD
 内置任务工作流分四个协同环节运转：
 
 1. 任务发布与在线修订：`Coordinator` 发布首版 `TaskRevision` 后，探索、实验、巡检与报告子流程并发启动。后续目标变更会实时通知在岗成员；仅调整配额或预算时写入收件箱，不打断在跑实验。
-2. 基线建立与并行分支探索：首名 `Explorer` 建立 `#0` 基线并生成 `shared/target_profile.md`（或从 `--reference` 迁入前沿节点），定稿后放开并发配额。每个分支在独立目录验证单一核心假设，送测期间暂存对话让出槽位，结果返回后恢复原对话结项，申请晋级 `mature` 时交由 `Checker` 终审。
-3. 自主选单实测与前段止损：`Experimenter` 维护热环境并对照待测队列选单认领实验。重复方案直接退回归档，启动报错直接弹回原作者热对话修复，运行中明显落后的分支提前终止并释放设备。
-4. 实时报告与异常巡检：状态变更自动刷新 `report.md` 与 `frontier_brief.md`。`Watchdog` 按异常信号与阶段进展唤醒，核查源码与原始日志、作废截断失真测量、促成互补分支合流并精简知识库。
+2. 基线建立、连续会话与异步探索：首名 `Explorer` 从 `--reference` 迁入前沿节点，或登记 `#0` 优先送测并编写 `shared/target_profile.md`，同时放开 `explorers` 并发配额。每名 `Explorer` 全程保持一条连续自动压缩对话，在独立目录验证单一核心假设，提交 `experiment_spec` 后立即腾出槽位推进新方向，结果返回后优先回到原作者连续热会话结项，申请晋级 `mature` 时交由 `Checker` 终审。
+3. 开局链路调通、自主选单与前段止损：首名 `Experimenter` 开局先在真机调通资源锁、热复用与渐进快筛流程，随后在连续对话中对照待测队列自主选单认领实验。重复方案直接退回归档，启动报错直接弹回原作者热对话修复，运行中明显落后的分支提前终止并释放设备。
+4. 实时报告与异常巡检：状态变更自动刷新 `report.md`、`frontier_brief.md` 与进展曲线。`Watchdog` 按异常信号与阶段进展唤醒，核查源码与原始对话、通过 `invalidate_measurements` 作废截断失真测量、促成互补分支合流、调配配额并精简知识库。
 
 ### Inference 推理优化任务工作流
 
@@ -239,7 +239,7 @@ class ReviewWorkflow(BaseWorkflow):
 
 每个角色继承 `BaseAgent` 并设置类属性 `role_name`：
 
-- 构造函数签名保持 `(self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: MyWorkflow)`，将绑定好的 `tools` 传给 `super().__init__(...)`。
+- 构造函数签名保持 `(self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: MyWorkflow)`，将绑定好的 `tools` 传给 `super().__init__(...)`（`BaseAgent` 会自动挂载 `list_team_members`、`send_team_message` 与 `delegate_subagent`）。
 - 在 `__init__` 中设置 `self.system_prompt`，调度器创建实例后会立即传入该提示词启动终端窗格。
 - 单次强类型提交步骤可在子类上声明 `step_models = (VerdictDecision,)`（继承 `BaseModel` 并指定 `tool_name`），一行调用 `decision = await self.ask(prompt, VerdictDecision, validate=...)` 直接获取校验后的返回值；单轮需多次调用工具或多工具二选一时，使用 `await self.request_submission(prompt, ExpectedToolCalls(...))`（多工具任选其一设 `require_all=False`，补交重试通过 `retry_prompt` 传入简短提示）。
 

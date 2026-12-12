@@ -86,6 +86,22 @@ pub(super) enum ClientMobileTarget {
     Menu(usize),
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ForeRsiViewSwitchHit {
+    pub(super) rect: Rect,
+    pub(super) progress_pane_id: String,
+    pub(super) root_session_dir: String,
+    pub(super) inner_session: Option<String>,
+    pub(super) default_open: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ForeRsiInnerToggleHit {
+    pub(super) rect: Rect,
+    pub(super) inner_session: String,
+    pub(super) default_open: bool,
+}
+
 #[derive(Default)]
 pub(super) struct ShellHitMap {
     pub(super) machines: Vec<MachineHit>,
@@ -100,6 +116,8 @@ pub(super) struct ShellHitMap {
     pub(super) pane_splits: Vec<PaneSplitHit>,
     pub(super) agents: Vec<(Rect, String)>,
     pub(super) endpoint_agents: Vec<(Rect, ClientEndpointId, String)>,
+    pub(super) fore_rsi_view_switches: Vec<ForeRsiViewSwitchHit>,
+    pub(super) fore_rsi_inner_toggles: Vec<ForeRsiInnerToggleHit>,
     pub(super) agent_body: Rect,
     pub(super) agent_scrollbar: Rect,
     pub(super) agent_scroll_metrics: Option<crate::pane::ScrollMetrics>,

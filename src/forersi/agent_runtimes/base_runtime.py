@@ -5,7 +5,6 @@
 
 import asyncio
 import json
-import re
 import subprocess
 import sys
 import time
@@ -46,8 +45,13 @@ __all__ = [
     "AGENT_STATE_METADATA_KEY",
     "AgentRuntime",
     "MessageDeliveryMode",
-    "sanitize_conversation_scope",
+    "member_pane_key",
 ]
+
+
+def member_pane_key(workgroup_name: str, agent_name: str) -> str:
+    """Return the canonical managed pane key shared across live, dormant, and saved member views."""
+    return f"forersi.agent/{quote(workgroup_name, safe='')}/{quote(agent_name, safe='')}"
 
 
 class AgentRuntime(ABC):
@@ -62,7 +66,6 @@ class AgentRuntime(ABC):
 
     harness_name: ClassVar[str]
     supports_ephemeral_subagent: ClassVar[bool] = False
-    can_attach_pane_mid_turn: ClassVar[bool] = False
     TERMINAL_READY_TIMEOUT_MS: ClassVar[int] = 90_000
 
     def __init__(
@@ -83,7 +86,7 @@ class AgentRuntime(ABC):
         """
         self.workgroup_name = workgroup_name
         self.agent_name = agent_name
-        self.pane_key = f"forersi.agent/{quote(workgroup_name, safe='')}/{quote(agent_name, safe='')}"
+        self.pane_key = member_pane_key(workgroup_name, agent_name)
         self.terminal_session_name = workflow_directory.name
         # Native session pickers list conversations across workflows; prefix with session and workgroup.
         self.session_display_name = f"{self.terminal_session_name}/{workgroup_name}/{agent_name}"
@@ -188,7 +191,7 @@ class AgentRuntime(ABC):
 
         # Step 1: Remove any pane left by an aborted startup and mount standby/non-entry members dormant.
         await self.remove_failed_pane()
-        if dormant or (not is_entry and not focus_pane):
+        if dormant or not is_entry:
             try:
                 await self.tool_mcp_host.publish(
                     self.tool_mcp,
@@ -292,15 +295,7 @@ class AgentRuntime(ABC):
             try:
                 if not self.dormant:
                     if self.headless_active:
-                        if manager.is_pane_viewed(self.pane_id):
-                            if not self.is_entry_pane:
-                                await manager.acquire_turn_permit(self)
-                            try:
-                                await self.attach_live_pane_runtime()
-                            except BaseException:
-                                manager.release_turn_permit(self)
-                                raise
-                        elif not self.is_entry_pane:
+                        if not self.is_entry_pane:
                             await manager.acquire_headless_turn_permit(self)
                         return
                     if not self.is_entry_pane and self.has_live_pane_process():
@@ -308,12 +303,22 @@ class AgentRuntime(ABC):
                     return
                 if self.workspace_id is None:
                     raise RuntimeError("Start the runtime before dispatching a workflow turn.")
-                if not self.is_entry_pane and not manager.is_pane_viewed(self.pane_id):
+                if not self.is_entry_pane:
                     await manager.acquire_headless_turn_permit(self)
                     try:
                         if await self.open_headless_turn():
                             self.dormant = False
                             self.headless_active = True
+                            if manager.is_pane_viewed(self.pane_id):
+                                with suppress(Exception):
+                                    pane = await self.mount_dormant_pane(
+                                        self.workspace_id,
+                                        initial_state=self.current_pane_state,
+                                    )
+                                    self.pane_id, self.terminal_id = (
+                                        pane["pane_id"],
+                                        pane["terminal_id"],
+                                    )
                             return
                     except BaseException:
                         manager.release_turn_permit(self)
@@ -338,8 +343,7 @@ class AgentRuntime(ABC):
         if was_headless:
             await self.release_headless_for_pane_attach()
         executable = await self.ensure_installed()
-        if not (was_headless and self.can_attach_pane_mid_turn):
-            await self.open_conversation()
+        await self.open_conversation()
         command = self.build_launch_command(
             executable, system_prompt=self.effective_system_prompt()
         )
@@ -356,8 +360,7 @@ class AgentRuntime(ABC):
         self.headless_active = False
         try:
             agent = await self.wait_for_terminal_ready(pane, is_entry=self.is_entry_pane)
-            if not (was_headless and self.can_attach_pane_mid_turn):
-                await self.wait_for_dispatch_ready(agent)
+            await self.wait_for_dispatch_ready(agent)
         except BaseException:
             if promoted_entry:
                 self.current_pane_state = "paused"
@@ -372,13 +375,13 @@ class AgentRuntime(ABC):
         get_pane_activation_manager(self.terminal_session_name).register(self)
 
     async def activate_for_viewer(self) -> None:
-        """Materialize the interactive CLI in place when an attached operator focuses this pane."""
+        """Wake the entry Coordinator CLI on focus, or refresh a background member's transcript pane."""
         if self.closed or self.workspace_id is None or self.has_live_pane_process():
             return
         async with self.lifecycle:
             if self.closed or self.workspace_id is None or self.has_live_pane_process():
                 return
-            if self.headless_active and self.turn_in_progress and not self.can_attach_pane_mid_turn:
+            if not self.is_entry_pane:
                 pane = await self.mount_dormant_pane(
                     self.workspace_id, initial_state=self.current_pane_state
                 )
@@ -388,7 +391,7 @@ class AgentRuntime(ABC):
             await self.attach_live_pane_runtime()
 
     async def suspend_if_idle(self) -> None:
-        """Stop the live CLI/server and revert `self.pane_id` to a zero-PTY dormant transcript view."""
+        """Stop any idle background turn runner and render `self.pane_id` as a zero-PTY transcript view."""
         if (
             self.closed
             or self.is_entry_pane
@@ -399,9 +402,6 @@ class AgentRuntime(ABC):
             or self.message_lock.locked()
         ):
             return
-        manager = get_pane_activation_manager(self.terminal_session_name)
-        if manager.is_pane_viewed(self.pane_id):
-            return
         async with self.lifecycle, self.message_lock:
             if (
                 self.closed
@@ -410,7 +410,6 @@ class AgentRuntime(ABC):
                 or self.turn_in_progress
                 or self.workspace_id is None
                 or self.current_pane_state not in {"sleeping", "paused", "retired", "failed"}
-                or manager.is_pane_viewed(self.pane_id)
             ):
                 return
             await self.suspend_to_dormant_pane()
@@ -457,20 +456,6 @@ class AgentRuntime(ABC):
     async def reset_conversation(self) -> bool:
         """Archive the active native conversation so the next turn starts from clean zero context."""
         return False
-
-    async def stash_conversation(self, scope: str) -> bool:
-        """Archive and bind the active native conversation under `scope` for later in-node resume."""
-        sanitize_conversation_scope(scope)
-        return await self.reset_conversation()
-
-    async def activate_conversation(self, scope: str) -> bool:
-        """Restore a conversation previously stashed under `scope`, returning True when resumed."""
-        sanitize_conversation_scope(scope)
-        return False
-
-    def release_stashed_conversation(self, scope: str) -> None:
-        """Release any stashed handle for `scope` while keeping historical transcripts for usage."""
-        sanitize_conversation_scope(scope)
 
     async def wait_for_operator_turn(self) -> None:
         """Wait for any human-submitted turn to settle before arming the next workflow step.
@@ -524,7 +509,6 @@ class AgentRuntime(ABC):
         if (
             self.headless_active
             and self.turn_in_progress
-            and not self.can_attach_pane_mid_turn
             and not self.closed
             and self.workspace_id is not None
             and get_pane_activation_manager(self.terminal_session_name).is_pane_viewed(self.pane_id)
@@ -642,22 +626,6 @@ class AgentRuntime(ABC):
             self.closed = True
             await self.release_runtime(fast=fast)
 
-    async def handoff_to_dormant(self) -> None:
-        """Close a standby viewer runtime while keeping its sidebar pane dormant for resumed adoption."""
-        async with self.lifecycle, self.message_lock:
-            self.closed = True
-            manager = get_pane_activation_manager(self.terminal_session_name)
-            manager.unregister(self)
-            try:
-                await self.remove_failed_pane()
-                if not self.dormant and self.workspace_id is not None:
-                    await self.suspend_to_dormant_pane()
-                    manager.unregister(self)
-                elif not self.dormant:
-                    await self.stop_agent_runtime(fast=True)
-            finally:
-                await self.tool_mcp_host.unpublish(self.tool_mcp)
-
     @classmethod
     def has_saved_member(
         cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
@@ -721,7 +689,6 @@ class AgentRuntime(ABC):
             if self.workspace_id is None or not self.has_saved_conversation():
                 return False
             was_dormant = self.dormant
-            was_live_pane = self.has_live_pane_process()
             async with self.message_lock:
                 await self.release_runtime(fast=True)
             await self.open_runtime(
@@ -730,17 +697,8 @@ class AgentRuntime(ABC):
                 is_entry=self.is_entry_pane,
                 focus_pane=False,
                 system_prompt=self.system_prompt_text,
-                dormant=was_dormant,
+                dormant=(not self.is_entry_pane) or was_dormant,
             )
-            if (
-                was_live_pane
-                and not was_dormant
-                and not self.is_entry_pane
-                and get_pane_activation_manager(self.terminal_session_name).is_pane_viewed(
-                    self.pane_id
-                )
-            ):
-                await self.attach_live_pane_runtime()
             return True
 
     @classmethod
@@ -993,11 +951,10 @@ class AgentRuntime(ABC):
         """Create or update this member's zero-PTY dormant sidebar pane with its saved transcript."""
         from forersi.agent_runtimes.saved_transcript import (
             format_dormant_member_transcript,
-            remove_preview_pane,
+            normalize_transcript_model_label,
             workgroup_order,
         )
 
-        await remove_preview_pane(self.terminal_session_name, self.workgroup_name, self.agent_name)
         pane_metadata = {
             "forersi_group": self.workgroup_name,
             "forersi_group_order": workgroup_order(self.workgroup_name),
@@ -1005,10 +962,7 @@ class AgentRuntime(ABC):
             AGENT_STATE_METADATA_KEY: initial_state,
         }
         model_name, effort_name = self.model_selection()
-        model_parts = [part for part in (model_name, effort_name) if part]
-        if len(model_parts) == 2 and model_parts[0].endswith(f"-{model_parts[1]}"):
-            model_parts = [model_parts[0]]
-        model_label = " ".join(model_parts)
+        model_label = normalize_transcript_model_label(model_name, effort_name)
         live_headless = (
             self.headless_active
             and self.turn_in_progress
@@ -1061,16 +1015,11 @@ class AgentRuntime(ABC):
     ) -> PaneLocation:
         """Create or reuse this member's keyed terminal pane and publish its initial sidebar tokens.
 
-        Replaces any read-only standby preview pane (`preview-<group>-<agent>`) before ensuring
-        `self.pane_key`, and records `self.failed_pane_id` whenever a brand-new pane is created so
+        Records `self.failed_pane_id` whenever a brand-new pane is created so
         `rollback_failed_start` can remove an orphaned pane if startup fails before completion.
         """
-        from forersi.agent_runtimes.saved_transcript import (
-            remove_preview_pane,
-            workgroup_order,
-        )
+        from forersi.agent_runtimes.saved_transcript import workgroup_order
 
-        await remove_preview_pane(self.terminal_session_name, self.workgroup_name, self.agent_name)
         pane_metadata = {
             "forersi_group": self.workgroup_name,
             "forersi_group_order": workgroup_order(self.workgroup_name),
@@ -1291,14 +1240,6 @@ class AgentRuntime(ABC):
         raise NotImplementedError(
             f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."
         )
-
-
-def sanitize_conversation_scope(scope: str) -> str:
-    """Validate and normalize a node/task conversation stash key into a safe filename token."""
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", scope.strip()).strip("._-")
-    if not cleaned:
-        raise ValueError(f"Conversation stash scope must contain alphanumeric characters: {scope!r}")
-    return cleaned
 
 
 def tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> bool:

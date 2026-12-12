@@ -1,32 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Session-wide cross-workgroup message space stored under `<session>/shared/`."""
+"""Scoped session message space (`global`, `workgroup`, `member`) under `<session>/shared/`."""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
+
+from forersi.utils.paths import write_private_text
 
 __all__ = [
+    "MESSAGES_DIR_NAME",
+    "PER_ITEM_WRAPPER_RE",
     "SHARED_DIR_NAME",
+    "WORKGROUPS_SHARED_DIR_NAME",
     "SharedDocEntry",
     "SharedDocs",
+    "SharedVisibilityScope",
 ]
 
+type SharedVisibilityScope = Literal["global", "workgroup", "member"]
+
 SHARED_DIR_NAME = "shared"
+MESSAGES_DIR_NAME = "messages"
+WORKGROUPS_SHARED_DIR_NAME = "workgroups"
 MAX_SHARED_PREVIEW_BYTES = 512 * 1024
 TEXT_EXTENSIONS = frozenset(
     {".md", ".markdown", ".json", ".py", ".sh", ".toml", ".yaml", ".yml", ".txt", ".csv"}
 )
 SHELL_WRAPPER_EXTENSIONS = frozenset({".sh", ".bash", ".ps1", ".cmd", ".bat"})
 PER_ITEM_WRAPPER_RE = re.compile(r"(?:^|[_.-])item[_-]?\d+(?:[_.-]|$)", re.IGNORECASE)
+SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 @dataclass(frozen=True, slots=True)
 class SharedDocEntry:
-    """Metadata and disk location for one readable file in `<session>/shared/`."""
+    """Metadata, visibility scope, and disk location for one readable file in `<session>/shared/`."""
 
     key: str
     title: str
@@ -36,57 +49,236 @@ class SharedDocEntry:
     path: Path
     root: Path
     is_markdown: bool
+    scope: SharedVisibilityScope = "global"
+    audience: str = "global"
+    is_message_channel: bool = False
+
+    @property
+    def scope_label(self) -> str:
+        """Return a concise audience tag (`global`, `workgroup:<wg>`, or `member:<target>`)."""
+        if self.scope == "global":
+            return "global"
+        return f"{self.scope}:{self.audience}"
 
 
 class SharedDocs:
-    """Manage `<session>/shared/`, the workflow-neutral cross-workgroup message space."""
+    """Manage `<session>/shared/` files and scoped team message boards (`global`, `workgroup`, `member`).
+
+    Directory visibility layout under `<session>/shared/`:
+        - `shared/<file>` & `shared/<topic>/...`          --> `scope="global"`, `audience="global"`
+        - `shared/messages/global.md`                     --> `scope="global"`, `audience="global"`
+        - `shared/workgroups/<wg>/...`                    --> `scope="workgroup"`, `audience="<wg>"`
+        - `shared/messages/workgroups/<wg>.md`            --> `scope="workgroup"`, `audience="<wg>"`
+        - `shared/messages/direct/<wg>--<agent>.md`       --> `scope="member"`, `audience="<wg>/<agent>"`
+    """
 
     def __init__(self, session_directory: Path) -> None:
         """Bind `<session>/shared/` for `session_directory`."""
         self.session_directory = session_directory.resolve()
         self.directory = self.session_directory / SHARED_DIR_NAME
 
-    def list_entries(self) -> list[SharedDocEntry]:
-        """List readable files in `<session>/shared/` grouped neutrally by top-level directory."""
+    def workgroup_directory(self, workgroup_name: str) -> Path:
+        """Return `<session>/shared/workgroups/<workgroup_name>` for same-group shared files."""
+        token = sanitize_scope_token(workgroup_name)
+        return self.directory / WORKGROUPS_SHARED_DIR_NAME / token
+
+    def append_message(
+        self,
+        *,
+        sender: str,
+        scope: SharedVisibilityScope,
+        audience: str,
+        message: str,
+    ) -> Path:
+        """Append a timestamped Markdown message to the channel file matching `(scope, audience)`."""
+        stamp = datetime.now(UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        messages_root = self.directory / MESSAGES_DIR_NAME
+        if scope == "global":
+            channel_path = messages_root / "global.md"
+            heading = "# Global Team Messages\n"
+            target_label = "global"
+        elif scope == "workgroup":
+            wg_token = sanitize_scope_token(audience)
+            channel_path = messages_root / WORKGROUPS_SHARED_DIR_NAME / f"{wg_token}.md"
+            heading = f"# Workgroup Messages ({audience})\n"
+            target_label = f"workgroup:{audience}"
+        else:
+            if "/" in audience:
+                wg_part, agent_part = audience.split("/", 1)
+                file_stem = f"{sanitize_scope_token(wg_part)}--{sanitize_scope_token(agent_part)}"
+            else:
+                file_stem = sanitize_scope_token(audience)
+            channel_path = messages_root / "direct" / f"{file_stem}.md"
+            heading = f"# Direct Messages ({audience})\n"
+            target_label = f"member:{audience}"
+
+        existing = (
+            channel_path.read_text(encoding="utf-8", errors="replace").rstrip()
+            if channel_path.is_file()
+            else heading.rstrip()
+        )
+        block = f"\n\n### [{stamp}] `{sender}` -> `{target_label}`\n\n{message.strip()}\n"
+        write_private_text(channel_path, existing + block)
+        return channel_path.resolve()
+
+    def list_entries(
+        self,
+        *,
+        viewer_workgroup: str | None = None,
+        viewer_member: str | None = None,
+        include_messages: bool = True,
+    ) -> list[SharedDocEntry]:
+        """List readable files in `<session>/shared/` filtered by the viewer's visibility scope.
+
+        When `viewer_workgroup` and `viewer_member` are both `None` (oversight roles and the
+        `Work progress -> Message space` UI), all entries across global, workgroup, and direct
+        scopes are returned. Otherwise, only `global` entries, same-`workgroup` entries matching
+        `viewer_workgroup`, and `member` entries matching `viewer_member` are returned.
+        """
         entries: list[SharedDocEntry] = []
+        if not self.directory.is_dir():
+            return entries
 
-        if self.directory.is_dir():
-            candidates = sorted(
-                (p for p in self.directory.rglob("*") if p.is_file()),
-                key=lambda p: p.relative_to(self.directory).as_posix(),
-            )
-            for path in candidates:
-                resolved = path.resolve()
-                if not resolved.is_relative_to(self.directory):
+        oversight_view = viewer_workgroup is None and viewer_member is None
+        candidates = sorted(
+            (p for p in self.directory.rglob("*") if p.is_file()),
+            key=lambda p: p.relative_to(self.directory).as_posix(),
+        )
+        for path in candidates:
+            resolved = path.resolve()
+            if not resolved.is_relative_to(self.directory):
+                continue
+            rel = resolved.relative_to(self.directory)
+            if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+                continue
+            suffix = resolved.suffix.lower()
+            if suffix not in TEXT_EXTENSIONS:
+                continue
+            if suffix in SHELL_WRAPPER_EXTENSIONS and PER_ITEM_WRAPPER_RE.search(resolved.stem):
+                continue
+            try:
+                size = resolved.stat().st_size
+            except OSError:
+                continue
+            if size == 0 or size > MAX_SHARED_PREVIEW_BYTES:
+                continue
+
+            scope, audience, is_msg, group = classify_shared_path(rel)
+            if is_msg and not include_messages:
+                continue
+            if not oversight_view:
+                if scope == "workgroup" and audience != viewer_workgroup:
                     continue
-                rel = resolved.relative_to(self.directory)
-                if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+                if scope == "member" and (viewer_member is None or audience != viewer_member):
                     continue
-                suffix = resolved.suffix.lower()
-                if suffix not in TEXT_EXTENSIONS:
-                    continue
-                if suffix in SHELL_WRAPPER_EXTENSIONS and PER_ITEM_WRAPPER_RE.search(resolved.stem):
-                    continue
-                try:
-                    size = resolved.stat().st_size
-                except OSError:
-                    continue
-                if size == 0 or size > MAX_SHARED_PREVIEW_BYTES:
-                    continue
-                rel_posix = rel.as_posix()
-                group = rel.parts[0] if len(rel.parts) > 1 else ""
-                entries.append(
-                    build_shared_entry(
-                        key=f"shared/{rel_posix}",
-                        group=group,
-                        badge=f"shared/{rel_posix} · {format_byte_size(size)}",
-                        path=resolved,
-                        root=self.directory,
-                    )
+
+            rel_posix = rel.as_posix()
+            scope_tag = "global" if scope == "global" else f"{scope}:{audience}"
+            entries.append(
+                build_shared_entry(
+                    key=f"shared/{rel_posix}",
+                    group=group,
+                    badge=f"{scope_tag} · shared/{rel_posix} · {format_byte_size(size)}",
+                    path=resolved,
+                    root=self.directory,
+                    scope=scope,
+                    audience=audience,
+                    is_message_channel=is_msg,
                 )
+            )
 
-        entries.sort(key=lambda e: (0 if e.group == "" else 1, e.group, e.key))
+        entries.sort(
+            key=lambda e: (
+                0
+                if e.group == ""
+                else (1 if e.is_message_channel else (2 if e.scope == "workgroup" else 3)),
+                e.group,
+                bool(PER_ITEM_WRAPPER_RE.search(e.path.stem)),
+                e.key,
+            )
+        )
         return entries
+
+    def prompt_entries(
+        self,
+        *,
+        viewer_workgroup: str | None = None,
+        viewer_member: str | None = None,
+        include_messages: bool = True,
+        limit: int = 28,
+    ) -> tuple[list[SharedDocEntry], int]:
+        """Select up to `limit` visible `shared/` entries balanced across subdirectories.
+
+        Root reference docs and active message channels take priority, followed by deterministic
+        round-robin selection across workgroup and capability subdirectories (`tools/`, `sim/`,
+        `profiles/`, `scripts/`, `benchmarks/`, ...) so no populous folder silently starves
+        sibling shared tools from the prompt index. Returns `(selected_entries, omitted_count)`.
+        """
+        all_entries = self.list_entries(
+            viewer_workgroup=viewer_workgroup,
+            viewer_member=viewer_member,
+            include_messages=include_messages,
+        )
+        if len(all_entries) <= limit:
+            return (all_entries, 0)
+
+        rank_by_key = {entry.key: idx for idx, entry in enumerate(all_entries)}
+        selected: list[SharedDocEntry] = []
+        buckets: dict[str, list[SharedDocEntry]] = {}
+        for entry in all_entries:
+            if (entry.group == "" or entry.is_message_channel) and len(selected) < limit:
+                selected.append(entry)
+            else:
+                buckets.setdefault(entry.group, []).append(entry)
+
+        bucket_keys = list(buckets)
+        cursor = 0
+        while len(selected) < limit and bucket_keys:
+            active_keys: list[str] = []
+            for group_key in bucket_keys:
+                group_items = buckets[group_key]
+                if cursor < len(group_items):
+                    selected.append(group_items[cursor])
+                    if len(selected) >= limit:
+                        break
+                    if cursor + 1 < len(group_items):
+                        active_keys.append(group_key)
+            bucket_keys = active_keys
+            cursor += 1
+
+        selected.sort(key=lambda e: rank_by_key[e.key])
+        return (selected, max(0, len(all_entries) - len(selected)))
+
+
+def classify_shared_path(
+    rel: Path,
+) -> tuple[SharedVisibilityScope, str, bool, str]:
+    """Resolve `(scope, audience, is_message_channel, ui_group)` from a `shared/`-relative path."""
+    parts = rel.parts
+    if len(parts) >= 2 and parts[0] == WORKGROUPS_SHARED_DIR_NAME:
+        wg = parts[1]
+        return ("workgroup", wg, False, f"workgroup:{wg}")
+    if len(parts) >= 2 and parts[0] == MESSAGES_DIR_NAME:
+        if len(parts) == 2 and parts[1] == "global.md":
+            return ("global", "global", True, "messages (global)")
+        if len(parts) >= 3 and parts[1] == WORKGROUPS_SHARED_DIR_NAME:
+            wg = Path(parts[2]).stem
+            return ("workgroup", wg, True, f"workgroup:{wg}")
+        if len(parts) >= 3 and parts[1] == "direct":
+            stem = Path(parts[2]).stem
+            audience = stem.replace("--", "/", 1) if "--" in stem else stem
+            return ("member", audience, True, "messages (direct)")
+        return ("global", "global", True, "messages (global)")
+    group = parts[0] if len(parts) > 1 else ""
+    return ("global", "global", False, group)
+
+
+def sanitize_scope_token(raw: str) -> str:
+    """Normalize a workgroup or agent name into a safe single-segment filename token."""
+    cleaned = SAFE_TOKEN_RE.sub("-", raw.strip()).strip("._-")
+    if not cleaned:
+        raise ValueError(f"Scope identifier must contain alphanumeric characters: {raw!r}")
+    return cleaned
 
 
 def build_shared_entry(
@@ -96,16 +288,21 @@ def build_shared_entry(
     badge: str,
     path: Path,
     root: Path,
+    scope: SharedVisibilityScope = "global",
+    audience: str = "global",
+    is_message_channel: bool = False,
 ) -> SharedDocEntry:
-    """Extract human-friendly title and lead summary from a Markdown or text file."""
+    """Extract human-friendly title and lead/latest summary from a Markdown or text file."""
     suffix = path.suffix.lower()
     is_markdown = suffix in (".md", ".markdown")
     title = path.name
     summary = ""
     try:
-        head = path.read_text(encoding="utf-8", errors="replace")[:4096]
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        head = ""
+        raw_text = ""
+
+    head = raw_text[:4096]
     if is_markdown and head:
         lines = [line.strip() for line in head.splitlines()]
         for line in lines:
@@ -114,17 +311,26 @@ def build_shared_entry(
                 if heading:
                     title = heading
                     break
-        body_lines: list[str] = []
-        for line in lines:
-            if not line or line.startswith(("#", "|", "```", "---", "<!--")):
-                if body_lines:
+        if is_message_channel and raw_text:
+            tail_lines = [
+                ln.strip()
+                for ln in raw_text[-4096:].splitlines()
+                if ln.strip() and not ln.lstrip().startswith(("#", "---", "<!--"))
+            ]
+            if tail_lines:
+                summary = " ".join(tail_lines[-1].replace("`", "").split())[:160]
+        else:
+            body_lines: list[str] = []
+            for line in lines:
+                if not line or line.startswith(("#", "|", "```", "---", "<!--")):
+                    if body_lines:
+                        break
+                    continue
+                cleaned = re.sub(r"^\s*(?:[-*+]|\d+\.)\s+", "", line)
+                body_lines.append(cleaned)
+                if sum(len(part) for part in body_lines) >= 160:
                     break
-                continue
-            cleaned = re.sub(r"^\s*(?:[-*+]|\d+\.)\s+", "", line)
-            body_lines.append(cleaned)
-            if sum(len(part) for part in body_lines) >= 160:
-                break
-        summary = " ".join(" ".join(body_lines).replace("`", "").split())
+            summary = " ".join(" ".join(body_lines).replace("`", "").split())
     elif head:
         for line in head.splitlines():
             stripped = line.strip()
@@ -148,6 +354,9 @@ def build_shared_entry(
         path=path,
         root=root,
         is_markdown=is_markdown,
+        scope=scope,
+        audience=audience,
+        is_message_channel=is_message_channel,
     )
 
 

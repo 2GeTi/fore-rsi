@@ -30,6 +30,7 @@ from .detail_widgets import (
     DisclosureBody,
     MaxWidthBlock,
     format_overview_number,
+    normalize_prose_markdown,
     section_heading,
     split_balanced_chunks,
 )
@@ -85,7 +86,7 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
         append_meta_line(
             callout,
             app.tr("Conclusion"),
-            " ".join(item.analysis_summary.split()),
+            " ".join(normalize_prose_markdown(item.analysis_summary).split()),
             label_style=summary_style,
             value_style="",
         )
@@ -147,7 +148,7 @@ def render_experiments_view(details: ProgressDetails, item: ExplorationItem) -> 
     if item.experiment_summary:
         summary_line = Text()
         summary_line.append(f"{app.tr('Outcome')}  ", style=f"bold {COLOR_BLUE}")
-        summary_line.append(" ".join(item.experiment_summary.split()))
+        summary_line.append(" ".join(normalize_prose_markdown(item.experiment_summary).split()))
         parts.append(MaxWidthBlock(summary_line, max_width=PROSE_MAX_WIDTH))
     elif status == "experimenting" and not inactive:
         parts.append(Text(app.tr("Experiment running…"), style=f"bold {COLOR_SKY}"))
@@ -300,11 +301,21 @@ def render_node_header_block(
         for idx, sess in enumerate(node_sessions):
             if idx > 0:
                 sessions_line.append("  ·  ", style="dim")
+            click_meta = {"@click": f"app.open_inner_session({sess.name!r}, {item.exploration_id!r})"}
             if sess.live:
-                sessions_line.append(f"● {sess.name}", style=f"bold {COLOR_SKY}")
-                sessions_line.append(f" ({app.tr('running')})", style=COLOR_SKY)
+                sessions_line.append(
+                    f"● {sess.name}",
+                    style=Style(color=COLOR_SKY, bold=True, meta=click_meta),
+                )
+                sessions_line.append(
+                    f" ({app.tr('running')})",
+                    style=Style(color=COLOR_SKY, meta=click_meta),
+                )
             else:
-                sessions_line.append(sess.name, style="dim")
+                sessions_line.append(
+                    f"○ {sess.name}",
+                    style=Style(color=COLOR_BLUE, meta=click_meta),
+                )
         out.append(MaxWidthBlock(sessions_line, max_width=TABLE_MAX_WIDTH))
     return out
 

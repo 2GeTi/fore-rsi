@@ -1660,6 +1660,130 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             "finish\n"
         );
 
+        // Nested RSI inner sessions (`子会话`): live inner sessions expand with their own
+        // `工作进展` and dormant members; historical ones start collapsed; clicking switches views.
+        let mut rsi_snap = state.snapshot.as_deref().expect("snapshot").clone();
+        rsi_snap.revision = 5;
+        rsi_snap.panes[0].focused = true;
+        rsi_snap.panes[0].tokens.push((
+            "forersi_root_session_dir".into(),
+            resume_session_dir.to_string_lossy().into_owned(),
+        ));
+        rsi_snap.panes[0].tokens.push((
+            "forersi_inner_catalog".into(),
+            "inner-live|#1|1;inner-old|#0|0".into(),
+        ));
+        let mut inner_member = make_member(
+            "pane_inner_exp",
+            "explorers",
+            "3",
+            "explorer-9",
+            "running",
+            false,
+        );
+        inner_member
+            .tokens
+            .push(("forersi_inner_session".into(), "inner-live".into()));
+        let mut old_member = make_member(
+            "pane_old_exp",
+            "explorers",
+            "3",
+            "explorer-7",
+            "retired",
+            false,
+        );
+        old_member
+            .tokens
+            .push(("forersi_inner_session".into(), "inner-old".into()));
+        rsi_snap.panes.push(inner_member);
+        rsi_snap.panes.push(old_member);
+        let mut rsi_surface = surface();
+        rsi_surface.projection_revision = 5;
+        state.set_snapshot(Box::new(rsi_snap));
+        state.set_pane_surface(rsi_surface);
+        let rsi_frame = state.compose(106, 40).expect("compose nested rsi").frame;
+        let rsi_text = rendered_lines(&rsi_frame).join("\n");
+        assert!(rsi_text.contains("子会话"), "{rsi_text}");
+        assert!(rsi_text.contains("▾ ● inner-live"), "{rsi_text}");
+        assert!(rsi_text.contains("#1"), "{rsi_text}");
+        assert!(rsi_text.contains("explorer-9  运行中"), "{rsi_text}");
+        assert!(rsi_text.contains("▸ ○ inner-old"), "{rsi_text}");
+        assert!(!rsi_text.contains("explorer-7"), "{rsi_text}");
+
+        // Clicking `inner-live` writes `inner:inner-live` to `.view-request` and highlights nested `◉ 工作进展`.
+        let inner_switch = state
+            .hits
+            .fore_rsi_view_switches
+            .iter()
+            .find(|h| h.inner_session.as_deref() == Some("inner-live"))
+            .expect("inner-live view switch")
+            .rect;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: inner_switch.x + 1,
+            row: inner_switch.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert_eq!(
+            std::fs::read_to_string(resume_session_dir.join("runtime").join(".view-request"))
+                .expect("written inner view request"),
+            "inner:inner-live\n"
+        );
+        let inner_active_frame = state.compose(106, 40).expect("compose inner active").frame;
+        let inner_active_text = rendered_lines(&inner_active_frame).join("\n");
+        assert!(
+            inner_active_text.contains(" ◈ 工作进展"),
+            "{inner_active_text}"
+        );
+        assert!(
+            inner_active_text.contains("   ◉ 工作进展"),
+            "{inner_active_text}"
+        );
+
+        // Clicking `▸` on `inner-old` expands its dormant members (`explorer-7`).
+        let old_toggle = state
+            .hits
+            .fore_rsi_inner_toggles
+            .iter()
+            .find(|h| h.inner_session == "inner-old")
+            .expect("inner-old toggle")
+            .rect;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: old_toggle.x + 1,
+            row: old_toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        let expanded_old_frame = state
+            .compose(106, 44)
+            .expect("compose expanded old inner")
+            .frame;
+        let expanded_old_text = rendered_lines(&expanded_old_frame).join("\n");
+        assert!(
+            expanded_old_text.contains("explorer-7  已结束"),
+            "{expanded_old_text}"
+        );
+
+        // Clicking the top outer `◈ 工作进展` writes `root\n` and restores top `◉ 工作进展`.
+        let root_switch = state
+            .hits
+            .fore_rsi_view_switches
+            .iter()
+            .find(|h| h.inner_session.is_none() && h.rect.height == 1)
+            .expect("root view switch")
+            .rect;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: root_switch.x + 1,
+            row: root_switch.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert_eq!(
+            std::fs::read_to_string(resume_session_dir.join("runtime").join(".view-request"))
+                .expect("written root view request"),
+            "root\n"
+        );
+
         // Right-click context menu and Prefix mode bar also localize in Chinese.
         let pane_rect = state.hits.panes[0].rect;
         let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {

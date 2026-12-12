@@ -51,6 +51,7 @@ class Observation:
     measured_at_seconds: float | None = None
     evaluation_step: int | None = None
     node_duration_seconds: int | None = None
+    experiment_unit_seconds: int | None = None
     reused_from: str | None = None
     stage: int | None = None
 
@@ -115,9 +116,25 @@ def group_measurements(
             baseline_index = index
         ancestors = ancestors_by_id[exploration_id]
         node_dur = item.node_duration_seconds(current_elapsed_seconds)
+        unit_scale = max(1, item.required_units)
         if include_stage_history:
             for stage_rec in item.prior_stage_evaluations:
                 stage_dur = stage_rec.duration_seconds if stage_rec.duration_seconds > 0 else None
+                stage_idx = stage_rec.stage - 1
+                raw_stage_units = (
+                    item.prior_stage_unit_durations[stage_idx]
+                    if 0 <= stage_idx < len(item.prior_stage_unit_durations)
+                    else 0
+                )
+                stage_unit_secs = (
+                    raw_stage_units
+                    if raw_stage_units > 0
+                    else (
+                        stage_rec.duration_seconds * unit_scale
+                        if stage_rec.duration_seconds > 0
+                        else None
+                    )
+                )
                 for result in stage_rec.measurements:
                     groups[comparison_key(result)].append(
                         Observation(
@@ -131,10 +148,20 @@ def group_measurements(
                             measured_at_seconds=stage_rec.measured_at_seconds,
                             evaluation_step=stage_rec.evaluation_step,
                             node_duration_seconds=stage_dur,
+                            experiment_unit_seconds=stage_unit_secs,
                             reused_from=item.reused_from,
                             stage=stage_rec.stage,
                         )
                     )
+            latest_units = (
+                item.experiment_unit_seconds
+                if item.experiment_unit_seconds is not None
+                else (item.experiment_duration_seconds or 0) * unit_scale
+            )
+            final_unit_secs = latest_units if latest_units > 0 else None
+        else:
+            total_units = item.total_experiment_unit_seconds()
+            final_unit_secs = total_units if total_units > 0 else None
         for result in item.measurements:
             groups[comparison_key(result)].append(
                 Observation(
@@ -148,6 +175,7 @@ def group_measurements(
                     measured_at_seconds=item.measured_at_seconds,
                     evaluation_step=item.evaluation_step,
                     node_duration_seconds=node_dur,
+                    experiment_unit_seconds=final_unit_secs,
                     reused_from=item.reused_from,
                     stage=None,
                 )

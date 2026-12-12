@@ -317,12 +317,18 @@ impl App {
         let pane_id = ws
             .focused_pane_id()
             .ok_or_else(|| std::io::Error::other("no focused pane"))?;
-        let scrollback = self
-            .state
-            .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
-            .ok_or_else(|| std::io::Error::other("focused pane has no scrollback runtime"))?
-            .recent_unwrapped_text_snapshot(usize::MAX)
-            .text;
+        let scrollback = if let Some(runtime) =
+            self.state
+                .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
+        {
+            runtime.recent_unwrapped_text_snapshot(usize::MAX).text
+        } else if let Some((_, raw, _)) = self.dormant_pane_snapshot(ws_idx, pane_id) {
+            crate::app::api::panes::strip_ansi_codes(raw)
+        } else {
+            return Err(std::io::Error::other(
+                "focused pane has no scrollback runtime",
+            ));
+        };
 
         let path = write_scrollback_temp_file(&scrollback)?;
 

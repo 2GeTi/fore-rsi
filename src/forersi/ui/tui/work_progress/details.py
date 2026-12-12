@@ -32,6 +32,7 @@ from .detail_widgets import (
     DisclosureBody,
     MaxWidthBlock,
     SelectableBody,
+    normalize_prose_markdown,
     read_companion_preview,
     read_document,
     section_heading,
@@ -490,7 +491,18 @@ class ProgressDetails(Vertical):
         for entry in entries:
             by_group[entry.group].append(entry)
 
-        group_order = sorted(by_group, key=lambda g: (0 if g == "" else 1, g))
+        def shared_group_rank(group_key: str) -> tuple[int, str]:
+            if group_key == "":
+                return (0, "")
+            if group_key == "messages (global)":
+                return (1, "")
+            if group_key.startswith("workgroup:"):
+                return (3, group_key)
+            if group_key == "messages (direct)":
+                return (4, "")
+            return (2, group_key)
+
+        group_order = sorted(by_group, key=shared_group_rank)
         parts: list[RenderableType] = []
         for group in group_order:
             group_entries = by_group[group]
@@ -498,11 +510,35 @@ class ProgressDetails(Vertical):
                 continue
             if parts:
                 parts.append(Text(""))
-            heading = (
-                self.app.tr("Message space ({count})").format(count=len(group_entries))
-                if group == ""
-                else f"{group} ({len(group_entries)})"
-            )
+            count = len(group_entries)
+            if group == "":
+                heading = self.app.tr("Global shared ({count})").format(count=count)
+            elif group == "messages (global)":
+                heading = self.app.tr("Global messages ({count})").format(count=count)
+            elif group.startswith("workgroup:"):
+                wg_name = group.removeprefix("workgroup:")
+                heading = self.app.tr("Workgroup · {name} ({count})").format(
+                    name=wg_name, count=count
+                )
+            elif group == "messages (direct)":
+                heading = self.app.tr("Direct messages ({count})").format(count=count)
+            elif self.app.language == "zh":
+                zh_folder_keys = {
+                    "benchmarks": "Shared benchmarks ({count})",
+                    "profiles": "Shared profiles ({count})",
+                    "tools": "Shared tools ({count})",
+                    "sim": "Shared simulators ({count})",
+                    "scripts": "Shared scripts ({count})",
+                    "fixtures": "Shared fixtures ({count})",
+                }
+                if folder_key := zh_folder_keys.get(group):
+                    heading = self.app.tr(folder_key).format(count=count)
+                else:
+                    heading = self.app.tr("Shared folder · {name} ({count})").format(
+                        name=group, count=count
+                    )
+            else:
+                heading = f"{group} ({count})"
             parts.append(section_heading(heading))
             for idx, entry in enumerate(group_entries):
                 if idx > 0:
@@ -513,7 +549,7 @@ class ProgressDetails(Vertical):
                         entry.title,
                         expanded=expanded,
                         action=f"app.toggle_shared_entry({entry.key!r})",
-                        badge=entry.badge,
+                        badge=format_shared_entry_badge(entry),
                         indent="  ",
                     )
                 )
@@ -590,13 +626,14 @@ class ProgressDetails(Vertical):
 
     def cached_markdown(self, source: str) -> Markdown:
         """Return a cached `CleanMarkdown` instance for `source`, bounding cache size."""
-        cached = self.markdown_cache.get(source)
+        normalized = normalize_prose_markdown(source)
+        cached = self.markdown_cache.get(normalized)
         if cached is not None:
             return cached
         if len(self.markdown_cache) >= 64:
             self.markdown_cache.clear()
-        rendered = CleanMarkdown(source)
-        self.markdown_cache[source] = rendered
+        rendered = CleanMarkdown(normalized)
+        self.markdown_cache[normalized] = rendered
         return rendered
 
     async def cache_markdown_file(
@@ -724,3 +761,18 @@ class ProgressDetails(Vertical):
                 updated = updated or asset_changed
         if updated and self.tab == "knowledge-tab":
             self.show_selection()
+
+
+def format_shared_entry_badge(entry: SharedDocEntry) -> str:
+    """Build a concise `Message space` metadata badge without repeating `global` or `entry.title`."""
+    size_part = entry.badge.rpartition(" · ")[2].strip() or entry.badge
+    bits: list[str] = []
+    if entry.scope == "member" or (
+        entry.scope == "workgroup" and not entry.group.startswith("workgroup:")
+    ):
+        bits.append(entry.audience)
+    if entry.title != entry.path.name and not entry.is_message_channel:
+        bits.append(entry.key)
+    if size_part:
+        bits.append(size_part)
+    return " · ".join(bits)

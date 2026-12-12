@@ -1,0 +1,334 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Cross-process singleflight authentication gate for headless `agy --print` turns.
+
+When Antigravity (`agy`) is signed out or an OAuth session expires mid-run, launching concurrent
+`agy --print` subprocesses triggers interactive OAuth browser tabs from every worker on every retry.
+`ensure_agy_headless_auth` coordinates headless turns across all coroutines and OS processes via a
+lightweight `agy models` probe (which never opens a browser):
+- While signed in, a short cross-process stamp (`AGY_AUTH_STAMP_TTL_SECONDS`) avoids redundant
+  probes while still letting every `agy --print` subprocess load the latest OS Keychain account on
+  each turn (so switching Google accounts elsewhere takes effect immediately).
+- While signed out, one singleflight coordinator holds the cross-process lock and polls `agy models`
+  quietly (zero browser tabs) until a fresh sign-in appears or the wait window expires, then wakes
+  all waiting turns onto the newly signed-in account.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import json
+import os
+import re
+import time
+from collections.abc import AsyncGenerator, Callable, Mapping
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
+from typing import BinaryIO
+from weakref import WeakKeyDictionary
+
+from loguru import logger
+
+from forersi.agent_runtimes.authentication import (
+    AUTH_PROBE_CACHE_FILENAME,
+    run_auth_probe,
+)
+from forersi.config import user_state_dir
+from forersi.utils.paths import write_private_text
+
+__all__ = [
+    "AGY_AUTH_POLL_INTERVAL_SECONDS",
+    "AGY_AUTH_STAMP_TTL_SECONDS",
+    "AGY_AUTH_WAIT_TIMEOUT_SECONDS",
+    "AGY_HEADLESS_AUTH_LOCK_FILENAME",
+    "AGY_HEADLESS_AUTH_STATE_FILENAME",
+    "ensure_agy_headless_auth",
+    "has_fresh_agy_auth_stamp",
+    "invalidate_agy_headless_auth",
+    "is_agy_session_auth_error",
+    "probe_agy_account_models",
+]
+
+AGY_HEADLESS_AUTH_STATE_FILENAME = "agy_headless_auth.json"
+AGY_HEADLESS_AUTH_LOCK_FILENAME = "agy_headless_auth.lock"
+AGY_AUTH_STAMP_TTL_SECONDS = 15.0
+AGY_AUTH_POLL_INTERVAL_SECONDS = 4.0
+AGY_AUTH_WAIT_TIMEOUT_SECONDS = 180.0
+
+AGY_SESSION_AUTH_ERROR_RE = re.compile(
+    r"authentication[_ ](?:error|failed(?:\s+or\s+timed\s+out)?|required|unavailable)"
+    r"|\bauth\s+timed\s+out\b"
+    r"|token[_ ]expired"
+    r"|not logged in(?:to)?"
+    r"|\b(?:unauthorized|unauthenticated)\b"
+    r"|re-authenticate"
+    r"|please sign in"
+    r"|sign in again",
+    re.IGNORECASE,
+)
+
+LOOP_AUTH_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+
+
+async def ensure_agy_headless_auth(
+    executable: Path,
+    environment: Mapping[str, str],
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+    wait_timeout_seconds: float | None = None,
+    poll_interval_seconds: float | None = None,
+) -> None:
+    """Coordinate non-browser `agy models` verification across processes before spawning `agy --print`.
+
+    Called by `run_agy_headless_turn_loop` and `run_agy_ephemeral_subagent` before launching
+    `agy --print`. Bypasses immediately for `AGY_ADC_AUTH=true` and `GEMINI_API_KEY` modes or when
+    a recent verified stamp exists; otherwise serializes `agy models` under a single cross-process
+    lock and waits quietly for fresh credentials when logged out so concurrent workers never pop
+    duplicate OAuth browser tabs.
+    """
+    if environment.get("AGY_ADC_AUTH", "").lower() == "true" or environment.get("GEMINI_API_KEY"):
+        return
+    if has_fresh_agy_auth_stamp(executable):
+        return
+
+    effective_wait = (
+        AGY_AUTH_WAIT_TIMEOUT_SECONDS if wait_timeout_seconds is None else wait_timeout_seconds
+    )
+    effective_poll = (
+        AGY_AUTH_POLL_INTERVAL_SECONDS if poll_interval_seconds is None else poll_interval_seconds
+    )
+    bounded_wait = max(1.0, float(effective_wait))
+    bounded_poll = max(0.1, float(effective_poll))
+    deadline = time.monotonic() + bounded_wait
+
+    async with acquire_agy_auth_singleflight(
+        executable=executable,
+        cancel_check=cancel_check,
+        deadline=deadline,
+    ) as already_verified:
+        if already_verified or has_fresh_agy_auth_stamp(executable):
+            return
+        if await probe_agy_account_models(executable, environment):
+            write_agy_auth_stamp(executable, status="ok")
+            return
+
+        write_agy_auth_stamp(executable, status="unauthenticated")
+        clear_stale_agy_auth_probe_cache()
+        remaining = max(1.0, deadline - time.monotonic())
+        logger.warning(
+            "Antigravity is not signed in; holding headless turns under singleflight auth gate "
+            "for up to {:.0f}s until a fresh account login is detected "
+            "(sign in via Antigravity or 'agy acp --login')...",
+            remaining,
+        )
+        while time.monotonic() < deadline:
+            await sleep_until_next_poll(
+                min(bounded_poll, max(0.05, deadline - time.monotonic())),
+                cancel_check=cancel_check,
+            )
+            if await probe_agy_account_models(executable, environment):
+                write_agy_auth_stamp(executable, status="ok")
+                logger.info("Antigravity fresh account login detected; resuming headless turns.")
+                return
+
+        raise RuntimeError(
+            "Antigravity authentication unavailable: not signed in after waiting for fresh login "
+            "(sign in via Antigravity or 'agy acp --login')."
+        )
+
+
+def invalidate_agy_headless_auth(executable: Path) -> None:
+    """Mark `executable`'s headless auth stamp unauthenticated after a mid-turn auth failure."""
+    write_agy_auth_stamp(executable, status="unauthenticated")
+    clear_stale_agy_auth_probe_cache()
+
+
+def is_agy_session_auth_error(detail: str | None) -> bool:
+    """Return whether `detail` indicates an expired or missing interactive Antigravity sign-in."""
+    return bool(detail and AGY_SESSION_AUTH_ERROR_RE.search(detail))
+
+
+async def probe_agy_account_models(
+    executable: Path,
+    environment: Mapping[str, str],
+) -> bool:
+    """Run `agy models` non-interactively (zero browser popups) and return whether signed in."""
+    clean_env = {
+        key: value
+        for key, value in environment.items()
+        if not key.startswith("ANTIGRAVITY_") and not key.startswith("FORERSI_AGY_")
+    }
+    try:
+        returncode, stdout, stderr = await run_auth_probe(
+            [str(executable), "models"],
+            environment=clean_env,
+            timeout_seconds=15.0,
+        )
+    except (OSError, TimeoutError):
+        return False
+    return (
+        returncode == 0
+        and "Error:" not in stdout
+        and "Error:" not in stderr
+        and any("\t" in line for line in stdout.splitlines())
+    )
+
+
+@asynccontextmanager
+async def acquire_agy_auth_singleflight(
+    *,
+    executable: Path,
+    cancel_check: Callable[[], bool] | None,
+    deadline: float,
+) -> AsyncGenerator[bool]:
+    """Acquire in-process and OS file locks, yielding `True` early if a peer already verified auth."""
+    loop = asyncio.get_running_loop()
+    async_lock = LOOP_AUTH_LOCKS.get(loop)
+    if async_lock is None:
+        async_lock = asyncio.Lock()
+        LOOP_AUTH_LOCKS[loop] = async_lock
+
+    async with async_lock:
+        if cancel_check is not None and cancel_check():
+            raise RuntimeError("Antigravity headless turn cancelled while waiting for sign-in.")
+        if has_fresh_agy_auth_stamp(executable):
+            yield True
+            return
+
+        lock_path = user_state_dir() / AGY_HEADLESS_AUTH_LOCK_FILENAME
+        lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        handle = lock_path.open("a+b")
+        locked = False
+        try:
+            while True:
+                if cancel_check is not None and cancel_check():
+                    raise RuntimeError(
+                        "Antigravity headless turn cancelled while waiting for sign-in."
+                    )
+                if has_fresh_agy_auth_stamp(executable):
+                    yield True
+                    return
+                if try_lock_file_nonblocking(handle):
+                    locked = True
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        "Antigravity authentication unavailable: timed out waiting for "
+                        "singleflight sign-in check."
+                    )
+                await asyncio.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
+            yield has_fresh_agy_auth_stamp(executable)
+        finally:
+            if locked:
+                unlock_file(handle)
+            with suppress(OSError):
+                handle.close()
+
+
+def try_lock_file_nonblocking(handle: BinaryIO) -> bool:
+    """Attempt a non-blocking exclusive OS lock on `handle`, returning `False` when contended."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError as error:
+        if error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            return False
+        if os.name == "nt":
+            return False
+        raise
+
+
+def unlock_file(handle: BinaryIO) -> None:
+    """Release an exclusive OS lock previously acquired by `try_lock_file_nonblocking`."""
+    with suppress(OSError):
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+async def sleep_until_next_poll(
+    seconds: float,
+    *,
+    cancel_check: Callable[[], bool] | None,
+) -> None:
+    """Sleep for `seconds` in short slices so stop/cancel signals abort immediately."""
+    end = time.monotonic() + max(0.05, seconds)
+    while True:
+        if cancel_check is not None and cancel_check():
+            raise RuntimeError("Antigravity headless turn cancelled while waiting for sign-in.")
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return
+        await asyncio.sleep(min(0.25, remaining))
+
+
+def has_fresh_agy_auth_stamp(
+    executable: Path,
+    *,
+    ttl_seconds: float = AGY_AUTH_STAMP_TTL_SECONDS,
+) -> bool:
+    """Return whether `agy_headless_auth.json` has a verified `status == 'ok'` within `ttl_seconds`."""
+    state = read_agy_auth_state()
+    entry = state.get(agy_auth_key(executable))
+    if not isinstance(entry, dict) or entry.get("status") != "ok":
+        return False
+    verified_at = entry.get("verified_at")
+    if not isinstance(verified_at, (int, float)):
+        return False
+    age = time.time() - float(verified_at)
+    return 0.0 <= age <= ttl_seconds
+
+
+def write_agy_auth_stamp(executable: Path, *, status: str) -> None:
+    """Persist `status` (`'ok'` or `'unauthenticated'`) for `executable` in `agy_headless_auth.json`."""
+    state_file = user_state_dir() / AGY_HEADLESS_AUTH_STATE_FILENAME
+    state = read_agy_auth_state()
+    now = time.time()
+    state[agy_auth_key(executable)] = (
+        {"status": "ok", "verified_at": now}
+        if status == "ok"
+        else {"status": status, "checked_at": now}
+    )
+    with suppress(OSError):
+        write_private_text(state_file, json.dumps(state, separators=(",", ":")) + "\n")
+
+
+def read_agy_auth_state() -> dict[str, object]:
+    """Read `agy_headless_auth.json` from `user_state_dir()`, returning `{}` when absent or corrupt."""
+    state_file = user_state_dir() / AGY_HEADLESS_AUTH_STATE_FILENAME
+    if not state_file.is_file():
+        return {}
+    try:
+        parsed = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def agy_auth_key(executable: Path) -> str:
+    """Return the canonical cross-process cache key for `executable`."""
+    with suppress(OSError):
+        return str(executable.resolve())
+    return str(executable)
+
+
+def clear_stale_agy_auth_probe_cache() -> None:
+    """Evict `auth_probe_cache.json` when an expired or logged-out `agy` session is detected."""
+    with suppress(OSError):
+        (user_state_dir() / AUTH_PROBE_CACHE_FILENAME).unlink(missing_ok=True)

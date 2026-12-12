@@ -38,6 +38,7 @@ __all__ = [
     "display_cell_len",
     "format_metric_column_header",
     "format_overview_number",
+    "normalize_prose_markdown",
     "read_companion_preview",
     "read_document",
     "renderable_to_selectable_text",
@@ -131,9 +132,14 @@ class MaxWidthBlock:
         inner_width = max(16, effective - len(self.indent))
         prefix = Segment(self.indent) if self.indent else None
         newline = Segment.line()
-        for line in console.render_lines(
+        lines = console.render_lines(
             self.renderable, options.update_width(inner_width), pad=False
-        ):
+        )
+        while lines and not any(segment.text.strip() for segment in lines[0]):
+            lines.pop(0)
+        while lines and not any(segment.text.strip() for segment in lines[-1]):
+            lines.pop()
+        for line in lines:
             if prefix is not None:
                 yield prefix
             yield from line
@@ -285,9 +291,31 @@ def summarize_lead_text(text: str, max_cells: int) -> tuple[str, bool]:
     return "".join(chars).rstrip() + "…", True
 
 
+CODE_SPAN_OR_FENCE_RE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`)")
+
+
+def normalize_prose_markdown(text: str) -> str:
+    """Unescape literal `\\n` and `\\\"` sequences outside inline backticks and fenced code blocks."""
+    if not text or ("\\n" not in text and '\\"' not in text):
+        return text
+    parts = CODE_SPAN_OR_FENCE_RE.split(text)
+    normalized: list[str] = []
+    has_escaped_newline = "\\n" in text
+    for idx, chunk in enumerate(parts):
+        if idx % 2 == 1:
+            normalized.append(chunk)
+        else:
+            updated = chunk.replace("\\r\\n", "\n").replace("\\n", "\n")
+            if has_escaped_newline:
+                updated = updated.replace('\\"', '"')
+            normalized.append(updated)
+    return "".join(normalized)
+
+
 def strip_markdown_inline(text: str) -> str:
     """Strip noisy leading Markdown list markers and backticks for compact 1-line previews."""
-    cleaned = re.sub(r"^\s*(?:[-*+]|\d+\.)\s+", "", text.strip())
+    expanded = normalize_prose_markdown(text)
+    cleaned = re.sub(r"(?:^|\n)\s*(?:[-*+•]|\d+\.)\s+", " ", expanded.strip())
     return " ".join(cleaned.replace("`", "").split())
 
 
@@ -322,14 +350,19 @@ def split_balanced_chunks(items: list, max_cols: int) -> list[list]:
 
 
 def format_metric_column_header(metric: str, short_unit: str, arrow: str) -> str:
-    """Format a compact <=2-line benchmark column header (`metric\\n(unit) ↑`)."""
+    """Format a clean <=2-line benchmark column header (`output token\\nthroughput (tok/s) ↑`)."""
     unit_suffix = f"({short_unit}) {arrow}" if short_unit else arrow
-    if len(metric) <= 24 or "_" not in metric:
-        return f"{metric}\n{unit_suffix}"
-    mid = len(metric) // 2
-    splits = [idx for idx, ch in enumerate(metric) if ch == "_"]
+    cleaned = metric.strip()
+    if "_" not in cleaned:
+        return f"{cleaned}\n{unit_suffix}"
+    words = [part for part in cleaned.split("_") if part]
+    humanized = " ".join(words)
+    if len(humanized) <= 18 or len(words) <= 1:
+        return f"{humanized}\n{unit_suffix}"
+    mid = len(humanized) // 2
+    splits = [idx for idx, ch in enumerate(humanized) if ch == " "]
     best = min(splits, key=lambda idx: abs(idx - mid))
-    return f"{metric[:best]}_\n{metric[best + 1 :]} {unit_suffix}"
+    return f"{humanized[:best]}\n{humanized[best + 1 :]} {unit_suffix}"
 
 
 def renderable_to_selectable_text(
@@ -356,10 +389,11 @@ def renderable_to_selectable_text(
 
 def clean_goal_display(goal: str) -> str:
     """Strip parenthesized commit SHAs (`(297e54fd...)`) from `goal` for clean Overview reading."""
+    expanded = normalize_prose_markdown(goal)
     cleaned = re.sub(
         r"([0-9A-Za-z])\s*[（(][0-9a-fA-F]{12,40}[)）]\s*(?=[\u4e00-\u9fff])",
         r"\1 ",
-        goal,
+        expanded,
     )
     return re.sub(r"\s*[（(][0-9a-fA-F]{12,40}[)）]", "", cleaned).strip()
 

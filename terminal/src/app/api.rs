@@ -5,7 +5,7 @@ mod agents;
 mod env;
 mod integrations;
 mod layouts;
-mod panes;
+pub(crate) mod panes;
 pub(crate) mod plugins;
 pub(super) mod responses;
 mod session;

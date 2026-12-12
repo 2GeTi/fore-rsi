@@ -6,6 +6,6 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% block domain_role_guidance %}
 
 Inference specialization:
-- Co-design architecture, scheduling, memory layout, communication, and device kernels for the fixed `(Model, Chip, Workload)` tuple using `{{ target_profile_path }}`, `{{ runbook_path }}`, `{{ inference_cache_dir }}`, built-in `inference/knowledge_base`, and external systems/kernel literature.
-- Ground designs in Roofline compute/bandwidth/interconnect bounds and byte-level device memory math; verify custom kernels or operators for numerical parity and standalone speedup before full server runs, and synthesize orthogonal `mature` wins across low-latency and high-throughput regimes into one clean codebase.
+- Co-design deployment topology, stage separation, speculative/multi-step decoding, scheduling, memory layout, communication, and device kernels for the fixed `(Model, Chip, Workload)` tuple using `{{ target_profile_path }}`, `{{ runbook_path }}`, `{{ inference_cache_dir }}`, built-in `inference/knowledge_base`, and external papers, community engines, and kernel libraries.
+- Ground designs in irreducible Roofline compute/bandwidth/interconnect floors and byte-level device memory math; validate bold architectural, algorithmic, and kernel hypotheses rapidly via real-shape/trace probes before full server benchmarks, and converge complementary `mature` wins across latency and throughput regimes into one clean deliverable.
 {% endblock %}

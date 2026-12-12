@@ -95,14 +95,17 @@ type ConclusionOutcome = InNodeContinuation | RoundDecision
 class ExplorerSlot:
     """Single source of truth for one `ExplorerAgent` slot (`explorers/explorer-k`).
 
+    Each `ExplorerAgent` preserves one continuous auto-compacted conversation across its full
+    lifetime so codebase understanding, external research, and probe findings compound across nodes.
+
     Stage transitions:
-        [Priority 1: `ready_to_conclude`] --> `activate_or_reset_for_node` --> `conclude`
+        [Priority 1: `ready_to_conclude`] --> author-preferred warm slot --> `conclude`
             +-- `InNodeContinuation` (`retry_experiment` / `advance_experiment`) --> `implement`
             +-- `publish=False` (`start_new_round` / `continue_exploration`)     --> self-retire
             +-- `publish=True` or `finish` --> `review_publication` (`CheckerPool`)
-        [Priority 2: new node] --> `reset_conversation` --> `select_direction` --> `implement`
-            +-- `has_experiment=True`  --> stash warm node session & detach async experiment
-            +-- `has_experiment=False` --> `conclude` in same coherent session
+        [Priority 2: new node] --> continuous warm session --> `select_direction` --> `implement`
+            +-- `has_experiment=True`  --> detach async experiment & continue next round
+            +-- `has_experiment=False` --> `conclude` immediately in same session
     """
 
     explorer_name: str
@@ -123,9 +126,6 @@ class ExplorerSlot:
     concluding_item: bool = False
     active_llm_step: bool = False
     working_focus: str | None = None
-    session_dirty: bool = False
-    fresh_node_session: bool = False
-    needs_entry_reset: bool = False
     finish_review_attempts: int = 0
     rounds_without_progress: int = 0
     consecutive_aborted_rounds: int = 0
@@ -155,30 +155,24 @@ class ExplorerSlot:
         self.continuation_publish = False
         self.continuation_is_finish = False
         self.working_focus = None
-        self.fresh_node_session = False
-        self.needs_entry_reset = False
 
     def enter_implement(
         self,
         item_id: str,
         *,
         feedback: str | None = None,
-        needs_entry_reset: bool = False,
     ) -> None:
-        """Transition into `implement` on `item_id` within the current or restored session."""
+        """Transition into `implement` on `item_id` within this slot's continuous session."""
         self.stage = "implement"
         self.item_id = item_id
         self.direction_feedback = feedback
         self.continuation_conclusion = None
         self.continuation_publish = False
         self.continuation_is_finish = False
-        self.needs_entry_reset = needs_entry_reset
 
     def enter_conclude(
         self,
         item_id: str,
-        *,
-        needs_entry_reset: bool = False,
     ) -> None:
         """Transition into `conclude` once measurement or unmeasured implementation settles."""
         self.stage = "conclude"
@@ -186,7 +180,6 @@ class ExplorerSlot:
         self.continuation_conclusion = None
         self.continuation_publish = False
         self.continuation_is_finish = False
-        self.needs_entry_reset = needs_entry_reset
 
     def enter_publication_review(
         self,
@@ -221,8 +214,6 @@ class ExplorerSlot:
         """Populate slot fields from a reconciled `ExplorerSlotCheckpoint`."""
         self.stage = cp.stage
         self.item_id = cp.item_id
-        self.session_dirty = cp.session_dirty
-        self.needs_entry_reset = cp.needs_entry_reset
         self.suggested_direction = cp.suggested_direction
         self.required_parent_exploration_id = cp.required_parent_exploration_id
         self.direction_feedback = cp.direction_feedback
@@ -242,8 +233,6 @@ class ExplorerSlot:
             explorer_name=self.explorer_name,
             dormant=self.dormant,
             idle_search=self.idle_search_state is not None,
-            session_dirty=self.session_dirty,
-            needs_entry_reset=self.needs_entry_reset,
             finish_review_attempts=self.finish_review_attempts,
             rounds_without_progress=self.rounds_without_progress,
             stage=self.stage,
@@ -261,7 +250,7 @@ class ExplorerSlot:
 class ExplorerPoolBase:
     """Manage `explorers` worker slots, quota scaling, transient/quota recovery, and checkpoints."""
 
-    PAUSED_SLOT_COOLDOWN_SECONDS: ClassVar[float] = 60.0
+    PAUSED_SLOT_COOLDOWN_SECONDS: ClassVar[float] = 30.0
     EARLY_STARTUP_AUDIT_CANDIDATES: ClassVar[int] = 2
 
     workflow: DefaultWorkflow
@@ -279,6 +268,8 @@ class ExplorerPoolBase:
     baseline_settled: bool
     baseline_attempts: int
     target_profile_attempted: bool
+    target_profile_in_progress: bool
+    target_profile_done: asyncio.Event
     settled_candidates_total: int
     startup_audit_requested: bool
 
@@ -323,9 +314,6 @@ class ExplorerPoolBase:
     ) -> NewExplorationRound:
         raise NotImplementedError
 
-    def release_node_conversations(self, item_id: str) -> None:
-        raise NotImplementedError
-
     def waiting_author_names(self) -> set[str]:
         raise NotImplementedError
 
@@ -349,7 +337,7 @@ class ExplorerPoolBase:
         return existing
 
     def can_start_new_direction(self) -> bool:
-        """Apply async queue backpressure once one full next wave of unmeasured items is waiting."""
+        """Apply async queue backpressure only once a deep multi-wave buffer of unmeasured items waits."""
         exp_subflow = getattr(self.workflow, "experiments", None)
         if exp_subflow is None:
             return True
@@ -357,10 +345,11 @@ class ExplorerPoolBase:
         if waiting == 0:
             return True
         quota = self.explorer_pool_quota()
-        eff_units = max(1, len(exp_subflow.resource_units))
         if quota == 0:
             return False
-        return waiting < max(2, eff_units)
+        eff_units = max(1, len(exp_subflow.resource_units))
+        slot_count = quota if isinstance(quota, int) else max(4, len(self.slots))
+        return waiting < max(12, eff_units * 4, slot_count * 3)
 
     async def reconcile_explorer_pool(
         self,
@@ -625,11 +614,11 @@ class ExplorerPoolBase:
                     await self.discard_slot_member(slot)
                 else:
                     if self.baseline_initialized and self.workflow.needs_target_profile_study():
-                        await self.ensure_target_profile(existing, slot=slot)
+                        await self.ensure_target_profile(existing)
                     return existing
             else:
                 if self.baseline_initialized and self.workflow.needs_target_profile_study():
-                    await self.ensure_target_profile(existing, slot=slot)
+                    await self.ensure_target_profile(existing)
                 return existing
 
         spawned = await self.workflow.agent_scheduler.create_agent(
@@ -645,34 +634,38 @@ class ExplorerPoolBase:
         self.slots[spawned.agent_name] = slot
         self.workflow.save_checkpoint()
         if self.baseline_initialized and self.workflow.needs_target_profile_study():
-            await self.ensure_target_profile(spawned, slot=slot)
+            await self.ensure_target_profile(spawned)
         return None if self.workflow.task.should_stop else spawned
 
     async def ensure_target_profile(
         self,
         explorer: ExplorerAgent,
-        *,
-        slot: ExplorerSlot | None = None,
     ) -> None:
-        """Generate or refresh `shared/target_profile.md` once on the first entrant without blocking peers."""
-        if (
-            self.workflow.task.should_stop
-            or not self.workflow.needs_target_profile_study()
-            or self.target_profile_attempted
-        ):
+        """Generate or refresh `shared/target_profile.md` once, holding cold-start peers until written."""
+        if self.workflow.task.should_stop or not self.workflow.needs_target_profile_study():
+            if self.target_profile_in_progress and not self.workflow.has_target_profile():
+                await self.workflow.wait_for_first_signal(
+                    self.target_profile_done.wait(),
+                    self.workflow.stop_requested.wait(),
+                )
+            return
+        if self.target_profile_attempted:
+            if self.target_profile_in_progress and not self.workflow.has_target_profile():
+                await self.workflow.wait_for_first_signal(
+                    self.target_profile_done.wait(),
+                    self.workflow.stop_requested.wait(),
+                )
             return
         refresh_existing = self.workflow.reference_profile_needs_refresh
+        cold_missing = not self.workflow.has_target_profile()
         self.target_profile_attempted = True
+        self.target_profile_in_progress = True
+        if cold_missing:
+            self.target_profile_done.clear()
         self.workflow.reference_profile_needs_refresh = False
-        if slot is not None and slot.session_dirty:
-            with suppress(OSError, RuntimeError):
-                await explorer.reset_conversation()
-            slot.session_dirty = False
         try:
             await explorer.study_framework(self.workflow.task.current_revision_file)
-            if slot is not None:
-                slot.session_dirty = True
-                self.workflow.save_checkpoint()
+            self.workflow.save_checkpoint()
         except BaseException:
             if not self.workflow.has_target_profile():
                 self.target_profile_attempted = False
@@ -680,6 +673,9 @@ class ExplorerPoolBase:
                 self.workflow.reference_profile_needs_refresh = True
                 self.target_profile_attempted = False
             raise
+        finally:
+            self.target_profile_in_progress = False
+            self.target_profile_done.set()
 
     def can_reuse_slot(self, slot: ExplorerSlot) -> bool:
         """Return whether `slot.explorer` fits within current `Explorer` model quotas."""
@@ -763,10 +759,10 @@ class ExplorerPoolBase:
         slot: ExplorerSlot,
         error: AgentTransientTurnError,
     ) -> bool:
-        """Cool down `slot` while siblings remain active, returning True to retry or False to stop."""
-        if not self.has_unpaused_live_progress(exclude=slot):
-            return False
+        """Cool down `slot` in place on its existing warm session, returning True to retry or False to stop."""
         if slot.transient_recoveries >= self.workflow.config.max_attempts:
+            if not self.has_unpaused_live_progress(exclude=slot):
+                return False
             logger.warning(
                 "Explorer {} remained paused after exhausting recovery budget while siblings continue: {}",
                 slot.explorer_name,
@@ -784,7 +780,7 @@ class ExplorerPoolBase:
         deadline = asyncio.get_running_loop().time() + self.PAUSED_SLOT_COOLDOWN_SECONDS
         slot.paused_retry_at = deadline
         logger.warning(
-            "{} paused after transient errors; scheduling recovery {}/{} in {:.0f}s while siblings continue: {}",
+            "{} paused after transient errors; scheduling in-place recovery {}/{} in {:.0f}s: {}",
             slot.explorer_name,
             slot.transient_recoveries,
             self.workflow.config.max_attempts,
@@ -794,9 +790,6 @@ class ExplorerPoolBase:
         while not self.workflow.task.should_stop:
             state_changed = self.state_changed
             quota_changed = self.workflow.agent_scheduler.quota_changed
-            if not self.has_unpaused_live_progress(exclude=slot):
-                slot.paused_retry_at = None
-                return False
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 slot.clear_pause()
@@ -1197,7 +1190,6 @@ class ExplorerPoolBase:
             if cp.item_id is not None and item is None:
                 cp.stage = "select_direction"
                 cp.item_id = None
-                cp.needs_entry_reset = False
             elif cp.item_id is not None and item is not None:
                 if (
                     item.status in ("mature", "retired")
@@ -1207,7 +1199,6 @@ class ExplorerPoolBase:
                     cp.stage = "select_direction"
                     cp.item_id = None
                     cp.direction_feedback = None
-                    cp.needs_entry_reset = False
                 elif item.status in ("approved", "exploring", "pending_confirmation"):
                     claimed_items.add(cp.item_id)
                     if cp.item_id in self.ready_to_conclude:
@@ -1252,7 +1243,6 @@ class ExplorerPoolBase:
             and items_by_id[cid].experiment_result is None
         )
         known_names = {cp.explorer_name for cp in reconciled_slots}
-        rebound_slot_names: set[str] = set()
         for item_id, item in items_by_id.items():
             if (
                 item_id in claimed_items
@@ -1281,7 +1271,6 @@ class ExplorerPoolBase:
                 free_cp.stage = "implement"
                 free_cp.item_id = item_id
                 claimed_items.add(item_id)
-                rebound_slot_names.add(free_cp.explorer_name)
             else:
                 self.workflow.agent_scheduler.agent_name_counters["explorer"] += 1
                 new_name = f"explorer-{self.workflow.agent_scheduler.agent_name_counters['explorer']}"
@@ -1291,7 +1280,6 @@ class ExplorerPoolBase:
                         f"explorer-{self.workflow.agent_scheduler.agent_name_counters['explorer']}"
                     )
                 known_names.add(new_name)
-                rebound_slot_names.add(new_name)
                 reconciled_slots.append(
                     ExplorerSlotCheckpoint(
                         explorer_name=new_name,
@@ -1309,11 +1297,6 @@ class ExplorerPoolBase:
         for cp in reconciled_slots:
             slot = ExplorerSlot(explorer_name=cp.explorer_name)
             slot.apply_checkpoint(cp)
-            if slot.stage == "select_direction" and slot.item_id is None:
-                slot.session_dirty = True
-            slot.needs_entry_reset = cp.needs_entry_reset or (
-                cp.explorer_name in rebound_slot_names
-            )
             if cp.dormant:
                 self.stash_round_assignment(slot)
                 slot.dormant = True
@@ -1370,10 +1353,6 @@ class ExplorerPoolBase:
 
     def clear_group_states(self) -> None:
         """Clear persistent slot and conclusion queues when the session finalizes completely."""
-        with suppress(OSError, RuntimeError):
-            for item in self.workflow.exploration_pool.list():
-                if item.exploration_id is not None:
-                    self.release_node_conversations(item.exploration_id)
         self.slots.clear()
         self.ready_to_conclude.clear()
         self.pending_implementation_items.clear()

@@ -50,6 +50,8 @@ from forersi.workflow_runtimes.exploration_pool import (
 from forersi.workflow_runtimes.knowledge_base import import_reference_knowledge
 from forersi.workflow_runtimes.shared_docs import (
     MAX_SHARED_PREVIEW_BYTES,
+    MESSAGES_DIR_NAME,
+    PER_ITEM_WRAPPER_RE,
     TEXT_EXTENSIONS,
     SharedDocs,
 )
@@ -711,7 +713,11 @@ def copy_reference_shared_docs(
             rel = resolved.relative_to(src_root)
             if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
                 continue
+            if rel.parts and rel.parts[0] == MESSAGES_DIR_NAME:
+                continue
             if resolved.suffix.lower() not in TEXT_EXTENSIONS:
+                continue
+            if PER_ITEM_WRAPPER_RE.search(resolved.stem):
                 continue
             target = (dest_root / rel).resolve()
             if not target.is_relative_to(dest_root) or target.exists():

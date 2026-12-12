@@ -41,6 +41,7 @@ from .experiment_leases import (
     interrupted_item_units,
     member_warm_affinity,
     ordered_waiting_ids,
+    record_unit_warm_state,
     reusable_member_units,
 )
 from .experiment_recovery import (
@@ -1031,6 +1032,16 @@ class ExperimenterPoolBase:
                         return None
                     await member.study_framework(self.workflow.task.current_revision_file)
                     self.workflow.reference_runbook_needs_refresh = False
+                    if not self.unit_warm_states and self.resource_units:
+                        first_unit = next(iter(self.resource_units))
+                        record_unit_warm_state(
+                            cast("Any", self),
+                            (first_unit,),
+                            owner=member,
+                            item_id=BASELINE_ID,
+                            parent_ids=(),
+                            note=f"Startup bring-up warm unit (see {self.workflow.runbook_path.name})",
+                        )
                     self.workflow.save_checkpoint()
                 except BaseException as error:
                     if (

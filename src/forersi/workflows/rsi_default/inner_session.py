@@ -62,11 +62,15 @@ class InnerSessionSnapshot:
     active_workflow_status: str | None = None
     active_workflow_dir: str | None = None
     active_workflow_error: str | None = None
+    experiment_blocker: str | None = None
     live_running_agents: int = 0
     baseline_settled: bool = False
     total_items: int = 0
+    queued_items: int = 0
+    experimenting_items: int = 0
     settled_items: int = 0
     mature_items: int = 0
+    stage_evaluations_count: int = 0
     failed_attempts: int = 0
     watchdog_reports_count: int = 0
 
@@ -201,6 +205,9 @@ def evaluate_wakeup_reasons(
     if baseline.state == "running" and current.state != "running":
         reasons.append(f"inner_session_{current.state}")
 
+    if current.experiment_blocker and current.experiment_blocker != baseline.experiment_blocker:
+        reasons.append("inner_experiment_team_blocked")
+
     if not allow_routine:
         return reasons
 
@@ -212,8 +219,12 @@ def evaluate_wakeup_reasons(
 
     settled_delta = max(0, current.settled_items - baseline.settled_items)
     failed_delta = max(0, current.failed_attempts - baseline.failed_attempts)
-    if settled_delta + failed_delta >= event_target:
-        reasons.append(f"inner_progress_advanced(settled=+{settled_delta},failed=+{failed_delta})")
+    stage_delta = max(0, current.stage_evaluations_count - baseline.stage_evaluations_count)
+    if settled_delta + failed_delta + stage_delta >= event_target:
+        parts = [f"settled=+{settled_delta}", f"failed=+{failed_delta}"]
+        if stage_delta > 0:
+            parts.append(f"stages=+{stage_delta}")
+        reasons.append(f"inner_progress_advanced({','.join(parts)})")
     return reasons
 
 
@@ -324,26 +335,36 @@ def capture_inner_snapshot(output_dir: Path, session_ref: str) -> InnerSessionSn
     running_agents = sum(1 for row in live_agents if row.get("state") in ("running", "queued"))
 
     total_items = 0
+    queued_items = 0
+    experimenting_items = 0
     settled_items = 0
     mature_items = 0
+    stage_evaluations_count = 0
     failed_attempts = 0
     baseline_settled = False
+    exp_blocker: str | None = None
     db_path = session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
     if db_path.is_file():
         with suppress(Exception):
             pool = ExplorationPool(session_dir, read_only=True)
-            items = pool.list()
+            items, session_progress = pool.read_progress()
+            exp_blocker = session_progress.experiment_blocker
             total_items = len(items)
             for item in items:
                 eid = item.exploration_id or ""
                 if eid == BASELINE_ID and item.status in ("mature", "retired"):
                     baseline_settled = True
-                if item.status == "mature":
+                if item.status == "queued_for_experiment":
+                    queued_items += 1
+                elif item.status == "experimenting":
+                    experimenting_items += 1
+                elif item.status == "mature":
                     mature_items += 1
                     if eid != BASELINE_ID:
                         settled_items += 1
                 elif item.status in ("retired", "rejected"):
                     settled_items += 1
+                stage_evaluations_count += len(item.prior_stage_evaluations)
                 if eid:
                     failed_attempts += pool.archived_attempt_count(eid, name=item.name)
 
@@ -358,11 +379,15 @@ def capture_inner_snapshot(output_dir: Path, session_ref: str) -> InnerSessionSn
         active_workflow_status=aw_status,
         active_workflow_dir=aw_dir,
         active_workflow_error=aw_err,
+        experiment_blocker=exp_blocker,
         live_running_agents=running_agents,
         baseline_settled=baseline_settled,
         total_items=total_items,
+        queued_items=queued_items,
+        experimenting_items=experimenting_items,
         settled_items=settled_items,
         mature_items=mature_items,
+        stage_evaluations_count=stage_evaluations_count,
         failed_attempts=failed_attempts,
         watchdog_reports_count=wd_count,
     )
@@ -380,8 +405,9 @@ def summarize_inner_agent_conversations(session_dir: Path) -> list[dict[str, obj
             {
                 "member": f"{wg}/{ag}",
                 "conversation_count": len(ordered_paths),
+                "reset_count": max(0, len(ordered_paths) - 1),
                 "latest_transcript_path": ordered_paths[-1],
-                "recent_transcript_paths": ordered_paths[-3:],
+                "all_transcript_paths": ordered_paths,
             }
         )
     return rows
@@ -391,7 +417,7 @@ def build_inner_session_context(
     default_output_dir: Path,
     session_ref: str | None,
 ) -> dict[str, object] | None:
-    """Return objective ground-truth file paths, metric catalog, usage, and transcript paths for `session_ref`."""
+    """Return objective ground-truth file paths, node velocity, usage, and transcript paths for `session_ref`."""
     if not session_ref or not session_ref.strip():
         return None
     with suppress(Exception):
@@ -421,6 +447,37 @@ def build_inner_session_context(
             if active_secs >= 1.0 and configured_units >= 1
             else None
         )
+        nodes_summary: list[dict[str, object]] = []
+        for it in items:
+            eid = it.exploration_id or ""
+            nu = usage.by_node.get(eid)
+            nodes_summary.append(
+                {
+                    "id": eid,
+                    "name": it.name,
+                    "status": it.status,
+                    "parents": list(it.parent_exploration_ids),
+                    "reused_from": it.reused_from,
+                    "stages": len(it.prior_stage_evaluations) + (1 if it.measurements else 0),
+                    "adopted_conditions": list(it.adopted_conditions),
+                    "started_at_seconds": it.started_at_seconds,
+                    "measured_at_seconds": it.measured_at_seconds,
+                    "experiment_seconds": it.total_experiment_seconds(),
+                    "turns": nu.turns if nu is not None else 0,
+                    "cost_usd": round(nu.cost_usd, 4) if nu is not None else 0.0,
+                    "author": it.explorer_name,
+                    "model": it.explorer_model,
+                }
+            )
+        conversations = summarize_inner_agent_conversations(session_dir)
+        stateful_resets = {
+            str(row["member"]): rc
+            for row in conversations
+            if isinstance(rc := row.get("reset_count"), int)
+            and rc > 0
+            and not str(row.get("member", "")).startswith(("checkers/", "global/"))
+        }
+        watchdog_paths = [str(p.resolve()) for p in WatchdogReports(session_dir).list()]
         return {
             "session_directory": str(session_dir),
             "report_path": str((session_dir / "report.md").resolve()),
@@ -428,13 +485,25 @@ def build_inner_session_context(
                 (session_dir / EXPLORATIONS_DIR_NAME / FRONTIER_BRIEF_FILENAME).resolve()
             ),
             "database_path": str(db_path.resolve()),
+            "shared_directory": str((session_dir / "shared").resolve()),
+            "knowledge_base_directory": str((session_dir / "knowledge_base").resolve()),
             "workflow_log_path": str(WorkflowRunner.host_log_path(session_dir).resolve()),
+            "watchdog_report_paths": watchdog_paths,
             "metric_progress": metric_progress,
+            "nodes_summary": nodes_summary,
             "usage": {
                 "active_seconds": round(active_secs, 1) if active_secs > 0 else 0.0,
+                "experiment_seconds": usage.experiment_seconds,
+                "experiment_unit_seconds": usage.experiment_unit_seconds,
                 "configured_resource_units": configured_units,
                 "time_weighted_unit_utilization": unit_utilization,
                 "total_turns": usage.total.turns,
+                "total_tokens": usage.total.total_tokens,
+                "cache_hit_rate": (
+                    round(usage.total.cache_hit_rate, 3)
+                    if usage.total.cache_hit_rate is not None
+                    else None
+                ),
                 "cost_usd": round(usage.total.cost_usd, 4),
                 "by_role": {
                     role: {
@@ -445,7 +514,8 @@ def build_inner_session_context(
                     for role, stats in usage.by_role.items()
                 },
             },
+            "stateful_role_resets": stateful_resets,
             "live_agents": live_agents,
-            "agent_conversations": summarize_inner_agent_conversations(session_dir),
+            "agent_conversations": conversations,
         }
     return None

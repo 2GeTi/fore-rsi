@@ -3,4 +3,4 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Read the RSI workflow task file at {{ startup_task_file | tojson }} and submit its declaration with `submit_task` to start `Supervisor` and `Checker`.
+Read the task file at {{ startup_task_file | tojson }} and submit its Layer-2 declaration via `submit_task` to start `Supervisor` and `Checker`. If {{ startup_task_file | tojson }} is an ordinary domain task specification (listing Layer-1 `Explorer`/`Experimenter` roles or a target optimization benchmark rather than explicit Layer-2 instructions), wrap it seamlessly into a Layer-2 co-evolution declaration: allocate `Supervisor` and `Checker` in outer `agent_team.roles`, and record {{ startup_task_file | tojson }}, the appropriate starting inner workflow (`inference` for LLM serving/inference tasks, `default` otherwise), inner team sizing, and authorized compute resources in `goal`, `constraints`, and `task_comments` so `Supervisor` launches and leads the inner session end to end.

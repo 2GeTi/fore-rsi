@@ -15,7 +15,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ## Code Architecture and Plain-Language Clarity
 
-- [Keep Multi-Generation Code Cohesive, Verify Active Execution, and Explain Changes in Plain Words](engineering/cohesive-code-evolution-and-active-path-verification.md): Read complete modules and callers, refactor multi-generation edits by subtraction without silent fallbacks, confirm active fast-path execution, and write plain-language proposals and summaries accessible to non-specialist readers.
+- [Keep Multi-Generation Code Cohesive, Verify Active Execution, and Explain Changes in Plain Words](engineering/cohesive-code-evolution-and-active-path-verification.md): Read full modules and callers, refactor by subtraction without silent fallbacks, reuse parameterized `shared/` probes instead of per-node scratch scripts, confirm active path execution, and write plain-language summaries.
 
 ## Experimental Design and Fidelity
 

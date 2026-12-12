@@ -50,6 +50,11 @@ if TYPE_CHECKING:
     )
     from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
     from forersi.workflow_runtimes.run_state import WorkflowState
+    from forersi.workflow_runtimes.shared_docs import (
+        SharedDocEntry,
+        SharedDocs,
+        SharedVisibilityScope,
+    )
     from forersi.workflow_runtimes.task_pool_workflow import (
         BaseCoordinatorAgent,
         TaskPoolWorkflow,
@@ -84,6 +89,9 @@ LAZY_EXPORTS = {
     "RsiDefaultWorkflow": "forersi.workflows.rsi_default.workflow:RsiDefaultWorkflow",
     "SessionUsageSummary": "forersi.agent_runtimes.usage:SessionUsageSummary",
     "SharedCache": "forersi.workflow_runtimes.base_workflow:SharedCache",
+    "SharedDocEntry": "forersi.workflow_runtimes.shared_docs:SharedDocEntry",
+    "SharedDocs": "forersi.workflow_runtimes.shared_docs:SharedDocs",
+    "SharedVisibilityScope": "forersi.workflow_runtimes.shared_docs:SharedVisibilityScope",
     "TaskPoolWorkflow": "forersi.workflow_runtimes.task_pool_workflow:TaskPoolWorkflow",
     "TokenUsage": "forersi.agent_runtimes.usage:TokenUsage",
     "Workgroup": "forersi.workflow_runtimes.workgroup:Workgroup",
@@ -125,6 +133,9 @@ __all__ = [
     "RsiDefaultWorkflow",
     "SessionUsageSummary",
     "SharedCache",
+    "SharedDocEntry",
+    "SharedDocs",
+    "SharedVisibilityScope",
     "TaskPoolWorkflow",
     "TokenUsage",
     "WorkflowConfig",

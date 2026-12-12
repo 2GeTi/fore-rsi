@@ -432,8 +432,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 branch_stop_reason=stop_note,
                 record_entry=f"\n**Retired from experiment queue ({actor}):** {clean_reason}\n",
             )
-            if exploration is not None:
-                exploration.release_node_conversations(clean_id)
             protected = (
                 exploration.active_continuation_parent_ids()
                 if exploration is not None
@@ -707,6 +705,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
     ) -> None:
         """Wake `member` to self-select, claim, launch, or return items from `menu_item_ids`."""
         failure_reason: str | None = None
+        transient_interrupted = False
         member.turn_settled_ids.clear()
         member.turn_claimed_ids.clear()
         try:
@@ -723,6 +722,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         except AgentQuotaExhaustedError as error:
             await failover_exhausted_experimenter(self, member, error)
         except AgentTransientTurnError as error:
+            transient_interrupted = True
             await recover_transient_experimenter(self, member, error)
         except BaseException as error:
             if first_recoverable_fault(error) is not None:
@@ -731,18 +731,19 @@ class ExperimentSubflow(ExperimenterPoolBase):
         finally:
             self.active_menu_members.discard(member)
             self.busy_members.discard(member)
-            for item_id in tuple(member.turn_claimed_ids):
-                entry = self.entries.get(item_id)
-                if entry is not None and entry.phase == "launching" and entry.owner is member:
-                    if self.workflow.is_resumable_shutdown:
-                        record_fast_shutdown_interruption(self, item_id, fallback_owner=member)
-                    else:
-                        self.finish_measurement(
-                            item_id,
-                            member.unsettled_report(failure_reason or "Measurement interrupted."),
-                        )
+            if not transient_interrupted:
+                for item_id in tuple(member.turn_claimed_ids):
+                    entry = self.entries.get(item_id)
+                    if entry is not None and entry.phase == "launching" and entry.owner is member:
+                        if self.workflow.is_resumable_shutdown:
+                            record_fast_shutdown_interruption(self, item_id, fallback_owner=member)
+                        else:
+                            self.finish_measurement(
+                                item_id,
+                                member.unsettled_report(failure_reason or "Measurement interrupted."),
+                            )
             if (
-                failure_reason is not None
+                (failure_reason is not None or transient_interrupted)
                 and not member.turn_settled_ids
                 and not member.turn_claimed_ids
                 and not self.workflow.shutting_down
@@ -772,6 +773,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 +-- unsettled / error / cancel  --> resumable on fast shutdown, else `cleanup_pending`
         """
         failure_reason: str | None = None
+        transient_interrupted = False
         member.turn_settled_ids.clear()
         member.turn_claimed_ids.clear()
         try:
@@ -808,6 +810,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         except AgentQuotaExhaustedError as error:
             await failover_exhausted_experimenter(self, member, error)
         except AgentTransientTurnError as error:
+            transient_interrupted = True
             await recover_transient_experimenter(self, member, error)
         except BaseException as error:
             if first_recoverable_fault(error) is not None:
@@ -815,16 +818,17 @@ class ExperimentSubflow(ExperimenterPoolBase):
             raise
         finally:
             self.busy_members.discard(member)
-            for item_id in (*exploration_item_ids, *tuple(member.turn_claimed_ids)):
-                entry = self.entries.get(item_id)
-                if entry is not None and entry.phase == "launching" and entry.owner is member:
-                    if self.workflow.is_resumable_shutdown:
-                        record_fast_shutdown_interruption(self, item_id, fallback_owner=member)
-                    else:
-                        self.finish_measurement(
-                            item_id,
-                            member.unsettled_report(failure_reason or "Measurement interrupted."),
-                        )
+            if not transient_interrupted:
+                for item_id in (*exploration_item_ids, *tuple(member.turn_claimed_ids)):
+                    entry = self.entries.get(item_id)
+                    if entry is not None and entry.phase == "launching" and entry.owner is member:
+                        if self.workflow.is_resumable_shutdown:
+                            record_fast_shutdown_interruption(self, item_id, fallback_owner=member)
+                        else:
+                            self.finish_measurement(
+                                item_id,
+                                member.unsettled_report(failure_reason or "Measurement interrupted."),
+                            )
             settle_failed_member_runs(self, member)
             self.workflow.save_checkpoint()
             if not self.workflow.shutting_down:
@@ -837,6 +841,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
     ) -> None:
         """Run a status-check turn on `member` for due or exited background experiments."""
         failure_reason: str | None = None
+        transient_interrupted = False
         member.turn_settled_ids.clear()
         member.turn_claimed_ids.clear()
         try:
@@ -846,6 +851,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         except AgentQuotaExhaustedError as error:
             await failover_exhausted_experimenter(self, member, error)
         except AgentTransientTurnError as error:
+            transient_interrupted = True
             await recover_transient_experimenter(self, member, error)
         except BaseException as error:
             if first_recoverable_fault(error) is not None:
@@ -853,23 +859,24 @@ class ExperimentSubflow(ExperimenterPoolBase):
             raise
         finally:
             self.busy_members.discard(member)
-            for item_id in due_ids:
-                entry = self.entries.get(item_id)
-                if (
-                    entry is not None
-                    and entry.phase == "running"
-                    and entry.owner is member
-                    and item_id not in member.turn_settled_ids
-                ):
-                    if self.workflow.is_resumable_shutdown:
-                        record_fast_shutdown_interruption(self, item_id, fallback_owner=member)
-                    else:
-                        self.finish_measurement(
-                            item_id,
-                            member.unsettled_report(
-                                failure_reason or "Experiment status check did not settle."
-                            ),
-                        )
+            if not transient_interrupted:
+                for item_id in due_ids:
+                    entry = self.entries.get(item_id)
+                    if (
+                        entry is not None
+                        and entry.phase == "running"
+                        and entry.owner is member
+                        and item_id not in member.turn_settled_ids
+                    ):
+                        if self.workflow.is_resumable_shutdown:
+                            record_fast_shutdown_interruption(self, item_id, fallback_owner=member)
+                        else:
+                            self.finish_measurement(
+                                item_id,
+                                member.unsettled_report(
+                                    failure_reason or "Experiment status check did not settle."
+                                ),
+                            )
             settle_failed_member_runs(self, member)
             self.workflow.save_checkpoint()
             if not self.workflow.shutting_down:
@@ -1003,9 +1010,9 @@ class ExperimentSubflow(ExperimenterPoolBase):
             else None
         )
 
-        # Stage: Schedule recurring periodic progress inspections (`periodic_progress_check`) on
-        # multi-minute runs so streaming health/metrics are checked throughout execution rather than
-        # only once during startup, while OS `pid` exit still wakes within 2s on fast completion.
+        # Stage: Schedule coarse periodic progress inspections (`periodic_progress_check`) on long
+        # multi-minute runs (`>= 360s`) without short-interval polling churn, while OS `pid` exit
+        # and `report_file_ready` still wake within 2s on fast completion.
         early_check_scheduled = False
         if check_after_seconds is not None:
             interval = max(
@@ -1018,13 +1025,13 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 resolved_estimate is not None
                 and resolved_estimate >= AUTO_EARLY_CHECK_MIN_ESTIMATE_SECONDS
             ) or (now - started_at) >= AUTO_EARLY_CHECK_MIN_ESTIMATE_SECONDS
-            if is_long_run and (remaining_estimate is None or remaining_estimate > 120.0):
+            if is_long_run and (remaining_estimate is None or remaining_estimate > 240.0):
                 base_est = (
                     float(resolved_estimate)
                     if resolved_estimate is not None
                     else AUTO_EARLY_CHECK_MIN_ESTIMATE_SECONDS
                 )
-                interval = min(240.0, max(120.0, base_est * 0.25))
+                interval = min(480.0, max(240.0, base_est * 0.35))
                 early_check_scheduled = True
             elif remaining_estimate is not None and remaining_estimate > 0:
                 interval = min(
@@ -1041,7 +1048,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 interval = PID_STALL_CHECK_INTERVAL_SECONDS
         else:
             interval = (
-                min(240.0, max(120.0, float(resolved_estimate) * 0.25))
+                min(480.0, max(240.0, float(resolved_estimate) * 0.35))
                 if resolved_estimate is not None
                 and resolved_estimate >= AUTO_EARLY_CHECK_MIN_ESTIMATE_SECONDS
                 else DEFAULT_CHECK_INTERVAL_SECONDS
@@ -1579,8 +1586,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
                     ),
                     branch_stop_reason=reason,
                 )
-                if (exploration := getattr(self.workflow, "exploration", None)) is not None:
-                    exploration.release_node_conversations(item_id)
             else:
                 self.exploration_pool.update(item_id, branch_stop_reason=reason)
 
@@ -1617,8 +1622,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
             record_entry=f"\n**Retired from experiment queue (Watchdog):** {clean_reason}\n",
         )
         exploration = getattr(self.workflow, "exploration", None)
-        if exploration is not None:
-            exploration.release_node_conversations(clean_id)
         protected = (
             exploration.active_continuation_parent_ids()
             if exploration is not None

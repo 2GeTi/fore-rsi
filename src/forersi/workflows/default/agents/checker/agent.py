@@ -195,9 +195,16 @@ class CheckerAgent(BaseAgent):
 
         tool_name = submit_publication_check.__name__
         pinned_id = batch_ids[0] if len(batch_ids) == 1 else None
+        viewer_ctx = {
+            "viewer_workgroup": self.workgroup.workgroup_name,
+            "viewer_member": self.get_full_name(),
+            "include_shared_messages": False,
+        }
         prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/user.j2", exploration_id=pinned_id),
+                self.workflow.render_role_prompt(
+                    "common/user.j2", viewer_ctx, exploration_id=pinned_id
+                ),
                 f"Current task: {revision.revision_file_path.resolve()}",
                 self.workflow.render_role_prompt(
                     "checker/check_publication.j2",
@@ -280,7 +287,14 @@ class CheckerAgent(BaseAgent):
         tool_name = ReferenceCheckDecision.tool_name
         prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/user.j2"),
+                self.workflow.render_role_prompt(
+                    "common/user.j2",
+                    {
+                        "viewer_workgroup": self.workgroup.workgroup_name,
+                        "viewer_member": self.get_full_name(),
+                        "include_shared_messages": False,
+                    },
+                ),
                 f"Current task: {revision.revision_file_path.resolve()}",
                 self.workflow.render_role_prompt(
                     "checker/check_reference_adoption.j2",

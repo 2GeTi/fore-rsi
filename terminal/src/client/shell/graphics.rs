@@ -106,10 +106,18 @@ impl ClientShellState {
             .as_ref()
             .map(|popup| (popup.inner_rect.x, popup.inner_rect.y));
         let mut chrome = Vec::new();
-        if self.kitty_brand_logo_active() && !self.hits.sidebar_brand.is_empty() {
+        let kitty_active = self.kitty_brand_logo_active();
+        if kitty_active && !self.hits.sidebar_brand.is_empty() {
             chrome.push(render::sidebar_fore_rsi::brand_logo_placement(
                 self.hits.sidebar_brand,
                 self.sidebar_is_light(),
+            ));
+        }
+        if self.config.fore_rsi {
+            chrome.extend(render::sidebar_fore_rsi::sync_and_collect_chart_placements(
+                self.snapshot.as_deref(),
+                layout.pane_surface,
+                kitty_active,
             ));
         }
         self.graphics.encode_output_with_chrome(

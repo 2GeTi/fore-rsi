@@ -333,7 +333,7 @@ impl App {
     }
 }
 
-fn strip_ansi_codes(raw: &str) -> String {
+pub(crate) fn strip_ansi_codes(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -585,6 +585,28 @@ impl App {
             self.state
                 .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
         else {
+            if let Some((terminal, raw, inner_rect)) = self.dormant_pane_snapshot(ws_idx, pane_id) {
+                let expected_rev = terminal.revision.saturating_mul(2);
+                if params
+                    .content_revision
+                    .is_some_and(|revision| revision != expected_rev)
+                {
+                    return Err(("stale_content", "pane content changed".to_owned()));
+                }
+                return crate::ui::extract_dormant_selection_text(
+                    raw,
+                    inner_rect,
+                    terminal.dormant_scroll_offset,
+                    (params.anchor.row, params.anchor.col),
+                    (params.cursor.row, params.cursor.col),
+                )
+                .ok_or_else(|| {
+                    (
+                        "selection_unavailable",
+                        "selection text is unavailable".to_owned(),
+                    )
+                });
+            }
             return Err((
                 "pane_not_found",
                 format!("pane not found: {}", params.pane_id),
@@ -643,6 +665,33 @@ impl App {
             self.state
                 .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
         else {
+            if let Some((terminal, raw, inner_rect)) = self.dormant_pane_snapshot(ws_idx, pane_id) {
+                let expected_rev = terminal.revision.saturating_mul(2);
+                if params
+                    .content_revision
+                    .is_some_and(|revision| revision != expected_rev)
+                {
+                    return encode_error(id, "stale_content", "pane content changed");
+                }
+                let target = crate::ui::dormant_copy_motion_target(
+                    raw,
+                    inner_rect,
+                    terminal.dormant_scroll_offset,
+                    (params.cursor.row, params.cursor.col),
+                    params.motion,
+                );
+                return encode_success(
+                    id,
+                    ResponseResult::PaneCopyMotion {
+                        pane_id: params.pane_id,
+                        cursor: crate::api::schema::PaneTextPoint {
+                            row: target.row,
+                            col: target.col,
+                        },
+                        content_revision: expected_rev,
+                    },
+                );
+            }
             return pane_not_found(id, &params.pane_id);
         };
         let before = runtime.content_seq();
@@ -754,17 +803,51 @@ impl App {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
-        let Some(runtime) =
-            self.state
-                .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
-        else {
-            return pane_not_found(id, &params.pane_id);
-        };
         const MAX_QUERY_BYTES: usize = 4096;
         const MAX_RETURNED_MATCHES: usize = 1024;
         if params.query.len() > MAX_QUERY_BYTES {
             return encode_error(id, "query_too_large", "copy search query is too large");
         }
+        let Some(runtime) =
+            self.state
+                .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
+        else {
+            if let Some((terminal, raw, inner_rect)) = self.dormant_pane_snapshot(ws_idx, pane_id) {
+                let expected_rev = terminal.revision.saturating_mul(2);
+                if expected_rev != params.content_revision {
+                    return encode_error(id, "stale_content", "pane content changed");
+                }
+                let previous = params.previous.map(|prev| {
+                    (
+                        (prev.start.row, prev.start.col),
+                        (prev.end.row, prev.end.col),
+                    )
+                });
+                let (matches, total, current, current_global) = crate::ui::search_dormant_text(
+                    raw,
+                    inner_rect,
+                    terminal.dormant_scroll_offset,
+                    &params.query,
+                    params.query.chars().any(char::is_uppercase),
+                    params.direction == PaneCopySearchDirection::Forward,
+                    (params.cursor.row, params.cursor.col),
+                    previous,
+                    MAX_RETURNED_MATCHES,
+                );
+                return encode_success(
+                    id,
+                    ResponseResult::PaneCopySearch {
+                        pane_id: params.pane_id,
+                        content_revision: expected_rev,
+                        matches,
+                        total: u64::try_from(total).unwrap_or(u64::MAX),
+                        current: current.and_then(|index| u32::try_from(index).ok()),
+                        current_global: current_global.and_then(|index| u64::try_from(index).ok()),
+                    },
+                );
+            }
+            return pane_not_found(id, &params.pane_id);
+        };
         let before = runtime.content_seq();
         if before != params.content_revision || !before.is_multiple_of(2) {
             return encode_error(id, "stale_content", "pane content changed");
@@ -3013,6 +3096,83 @@ mod tests {
                 text: "hello".into(),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn api_dormant_pane_selection_motion_and_search_work_without_pty_runtime() {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        app.terminal_runtimes.remove(&terminal_id);
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.suspend_for_dormant(Some(
+            "\x1b[1;36mexperimenters/experimenter-2\x1b[0m\n\n第一行 模块验证 ok\nhttps://example.com/run\n\x1b[36m● 后台执行中\x1b[0m\n"
+                .to_owned(),
+        ));
+        terminal.revision = 7;
+        terminal.record_dormant_inner_size(40, 10);
+
+        let cjk_resp = app.handle_pane_selection_read(
+            "sel-1".into(),
+            PaneSelectionReadParams {
+                pane_id: public_pane_id.clone(),
+                anchor: crate::api::schema::PaneTextPoint { row: 2, col: 0 },
+                cursor: crate::api::schema::PaneTextPoint { row: 2, col: 17 },
+                content_revision: Some(14),
+            },
+        );
+        let cjk_ok: SuccessResponse = serde_json::from_str(&cjk_resp).unwrap();
+        assert_eq!(
+            cjk_ok.result,
+            ResponseResult::PaneSelection {
+                pane_id: public_pane_id.clone(),
+                text: "第一行 模块验证 ok".into(),
+            }
+        );
+
+        let motion_resp = app.handle_pane_copy_motion(
+            "mot-1".into(),
+            PaneCopyMotionParams {
+                pane_id: public_pane_id.clone(),
+                cursor: crate::api::schema::PaneTextPoint { row: 3, col: 0 },
+                motion: PaneCopyMotion::LineEnd,
+                content_revision: Some(14),
+            },
+        );
+        let motion_ok: SuccessResponse = serde_json::from_str(&motion_resp).unwrap();
+        assert_eq!(
+            motion_ok.result,
+            ResponseResult::PaneCopyMotion {
+                pane_id: public_pane_id.clone(),
+                cursor: crate::api::schema::PaneTextPoint { row: 3, col: 22 },
+                content_revision: 14,
+            }
+        );
+
+        let search_resp = app.handle_pane_copy_search(
+            "srch-1".into(),
+            PaneCopySearchParams {
+                pane_id: public_pane_id.clone(),
+                query: "模块验证".into(),
+                direction: PaneCopySearchDirection::Forward,
+                cursor: crate::api::schema::PaneTextPoint { row: 0, col: 0 },
+                previous: None,
+                content_revision: 14,
+            },
+        );
+        let search_ok: SuccessResponse = serde_json::from_str(&search_resp).unwrap();
+        assert!(matches!(
+            search_ok.result,
+            ResponseResult::PaneCopySearch {
+                total: 1,
+                current: Some(0),
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

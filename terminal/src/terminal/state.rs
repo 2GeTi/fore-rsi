@@ -169,6 +169,7 @@ pub struct TerminalState {
     pub dormant: bool,
     pub dormant_text: Option<String>,
     pub dormant_scroll_offset: usize,
+    dormant_inner_size: std::sync::atomic::AtomicU32,
 }
 
 impl TerminalState {
@@ -214,7 +215,25 @@ impl TerminalState {
             dormant: false,
             dormant_text: None,
             dormant_scroll_offset: 0,
+            dormant_inner_size: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    pub fn record_dormant_inner_size(&self, width: u16, height: u16) {
+        if width > 0 && height > 0 {
+            let packed = (u32::from(width) << 16) | u32::from(height);
+            self.dormant_inner_size
+                .store(packed, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn dormant_inner_rect(&self) -> Option<ratatui::layout::Rect> {
+        let packed = self
+            .dormant_inner_size
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let width = (packed >> 16) as u16;
+        let height = (packed & 0xFFFF) as u16;
+        (width > 0 && height > 0).then(|| ratatui::layout::Rect::new(0, 0, width, height))
     }
 
     pub fn set_detected_agent_process_at(

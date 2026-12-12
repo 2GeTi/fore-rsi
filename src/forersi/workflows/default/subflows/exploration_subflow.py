@@ -4,12 +4,12 @@
 """Decoupled `explorers` pool (`explorer-1..K`) with async experiments and batch `mature` review.
 
 `ExplorationSubflow` runs baseline `#0` setup (or `--reference` frontier adoption) on `explorer-1`,
-scales `explorer-1..K` inside the shared `explorers` pool, keeps a coherent single session within
-each node's coding loop while resetting conversations across nodes, detaches queued experiments
-asynchronously so `Explorer`s never sit blocked waiting on GPU hardware, prioritizes settled
-measurements (`ready_to_conclude`) ahead of opening new branches, self-retires `publish=False`
-branches directly, and routes `publish=True` (`mature` promotions) and `finish` claims to
-`CheckerPool` for side-by-side batch verification.
+scales `explorer-1..K` inside the shared `explorers` pool, preserves one continuous auto-compacted
+conversation across each `Explorer`'s lifetime so codebase understanding and probe lessons compound
+across nodes, detaches queued experiments asynchronously so `Explorer`s never sit blocked waiting
+on GPU hardware, prioritizes settled measurements (`ready_to_conclude`) on their author's warm
+session ahead of opening new branches, self-retires `publish=False` branches directly, and routes
+`publish=True` (`mature` promotions) and `finish` claims to `CheckerPool` for batch verification.
 """
 
 from __future__ import annotations
@@ -30,7 +30,6 @@ from forersi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout,
 )
 
-from ..agents.explorer import ExplorerAgent
 from ..checkpoint import EXPLORERS_WORKGROUP_NAME, ExperimentQueueHint
 from ..workspaces import (
     frontier_leader_exploration_ids,
@@ -97,9 +96,9 @@ class ExplorationSubflow(ExplorerPoolBase):
             |                              launch full `explorer-1..K` pool in parallel while `#0` runs
             +-- `experiment_spec` null --> conclude & batch-review `#0` (`mature`)
         [`explorers/explorer-1..K` slot coroutines (`run_slot`)]
-            Priority 1: pop `ready_to_conclude` --> resume warm node session --> `conclude_item`
+            Priority 1: pop `ready_to_conclude` --> author-preferred continuous session --> `conclude_item`
                         (`retry_experiment` / `advance_experiment` stays in same session)
-            Priority 2: fresh session --> `select_direction` --> `implement_item`
+            Priority 2: continuous warm session --> `select_direction` --> `implement_item`
                         (`has_experiment=True` detaches async; `has_experiment=False` concludes)
     """
 
@@ -121,6 +120,9 @@ class ExplorationSubflow(ExplorerPoolBase):
         self.baseline_settled = False
         self.baseline_attempts = 0
         self.target_profile_attempted = False
+        self.target_profile_in_progress = False
+        self.target_profile_done = asyncio.Event()
+        self.target_profile_done.set()
         self.consecutive_no_direction_count = 0
         self.settled_candidates_total = 0
         self.startup_audit_requested = False
@@ -356,33 +358,6 @@ class ExplorationSubflow(ExplorerPoolBase):
         self.pending_implementation_items.remove(cand_id)
         return cand_id, self.pending_implementation_feedback.pop(cand_id, None)
 
-    async def activate_or_reset_for_node(self, explorer: ExplorerAgent, item_id: str) -> bool:
-        """Resume `explorer`'s stashed `node-<item_id>` conversation when present, else clean reset."""
-        scope = f"node-{item_id}"
-        restored = False
-        with suppress(OSError, RuntimeError):
-            restored = await explorer.activate_conversation(scope)
-        if not restored and explorer.agent_runtime.has_saved_conversation():
-            with suppress(OSError, RuntimeError):
-                await explorer.reset_conversation()
-        return restored
-
-    def release_node_conversations(self, item_id: str) -> None:
-        """Release stashed `node-<item_id>` conversation handles once `item_id` settles permanently."""
-        scope = f"node-{item_id}"
-        seen: set[ExplorerAgent] = set()
-        for slot in self.slots.values():
-            if slot.explorer is not None and slot.explorer not in seen:
-                seen.add(slot.explorer)
-                with suppress(OSError, RuntimeError):
-                    slot.explorer.release_stashed_conversation(scope)
-        if self.workgroup is not None:
-            for agent in self.workgroup.agents.values():
-                if isinstance(agent, ExplorerAgent) and agent not in seen:
-                    seen.add(agent)
-                    with suppress(OSError, RuntimeError):
-                        agent.release_stashed_conversation(scope)
-
     def waiting_author_names(self) -> set[str]:
         """Return `explorer_name`s whose own settled conclusions or pending implementations are waiting."""
         authors: set[str] = set()
@@ -594,8 +569,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                 is not None
             ):
                 self.stash_round_assignment(slot)
-                slot.enter_conclude(ready_id, needs_entry_reset=True)
-                slot.fresh_node_session = False
+                slot.enter_conclude(ready_id)
                 self.workflow.save_checkpoint()
                 return await self.drive_item(slot, ready_id)
 
@@ -612,8 +586,7 @@ class ExplorationSubflow(ExplorerPoolBase):
             ):
                 fast_id, fast_fb = fast_fix
                 self.stash_round_assignment(slot)
-                slot.enter_implement(fast_id, feedback=fast_fb, needs_entry_reset=True)
-                slot.fresh_node_session = False
+                slot.enter_implement(fast_id, feedback=fast_fb)
                 self.workflow.save_checkpoint()
                 return await self.drive_item(slot, fast_id)
 
@@ -636,8 +609,7 @@ class ExplorationSubflow(ExplorerPoolBase):
             ):
                 deferred_id, deferred_fb = deferred_pair
                 self.stash_round_assignment(slot)
-                slot.enter_implement(deferred_id, feedback=deferred_fb, needs_entry_reset=True)
-                slot.fresh_node_session = False
+                slot.enter_implement(deferred_id, feedback=deferred_fb)
                 self.workflow.save_checkpoint()
                 return await self.drive_item(slot, deferred_id)
 
@@ -664,11 +636,6 @@ class ExplorationSubflow(ExplorerPoolBase):
                         slot.required_parent_exploration_id = claimed.required_parent_exploration_id
                         slot.suggested_direction = claimed.suggested_direction
                         self.workflow.save_checkpoint()
-                if slot.direction_feedback is None and not slot.fresh_node_session and slot.session_dirty:
-                    with suppress(OSError, RuntimeError):
-                        await explorer.reset_conversation()
-                    slot.session_dirty = False
-                slot.fresh_node_session = True
                 selected = await self.select_direction(slot, slot.current_round_spec())
             if isinstance(selected, (NewExplorationRound, NoViableDirectionFound)):
                 await self.reclaim_workspaces_if_needed()
@@ -682,22 +649,15 @@ class ExplorationSubflow(ExplorerPoolBase):
             if (
                 ready_id := self.pop_ready_conclusion(preferred_explorer=slot.explorer_name)
             ) is not None:
-                if slot.explorer is not None:
-                    with suppress(OSError, RuntimeError):
-                        await slot.explorer.stash_conversation(f"node-{selected}")
                 seeded_high = bool(slot.suggested_direction)
                 slot.required_parent_exploration_id = None
                 slot.suggested_direction = None
                 self.enqueue_pending_implementation(selected, high_priority=seeded_high)
-                slot.enter_conclude(ready_id, needs_entry_reset=True)
-                slot.fresh_node_session = False
+                slot.enter_conclude(ready_id)
                 self.workflow.save_checkpoint()
                 self.wake_dispatcher()
                 return await self.drive_item(slot, ready_id)
             if not self.can_start_new_direction():
-                if slot.explorer is not None:
-                    with suppress(OSError, RuntimeError):
-                        await slot.explorer.stash_conversation(f"node-{selected}")
                 seeded_high = bool(slot.suggested_direction)
                 slot.begin_round(NewExplorationRound())
                 self.enqueue_pending_implementation(selected, high_priority=seeded_high)
@@ -714,29 +674,20 @@ class ExplorationSubflow(ExplorerPoolBase):
         self,
         slot: ExplorerSlot,
         item_id: str,
-        *,
-        reset_on_entry: bool = False,
     ) -> RoundDecision:
         """Run coherent `implement -> [async detach | conclude]` or `conclude -> [implement]` steps."""
         conclude_feedback: str | None = None
-        needs_reset = reset_on_entry or slot.needs_entry_reset
 
         while not self.workflow.task.should_stop:
             if slot.stage == "implement":
                 async with self.llm_step_gate(slot):
-                    if needs_reset and item_id != BASELINE_ID:
+                    if item_id != BASELINE_ID:
                         await self.replace_reconfigured_slot_member(slot)
                     explorer = await self.ensure_slot_explorer(slot)
                     if explorer is None:
                         if item_id == BASELINE_ID:
                             self.mark_baseline_settled()
                         return "task_stopped"
-                    if needs_reset:
-                        await self.activate_or_reset_for_node(explorer, item_id)
-                        needs_reset = False
-                        if slot.needs_entry_reset:
-                            slot.needs_entry_reset = False
-                            self.workflow.save_checkpoint()
                     impl_outcome = await self.implement_item(
                         slot,
                         item_id,
@@ -758,30 +709,18 @@ class ExplorationSubflow(ExplorerPoolBase):
                 return "task_stopped"
 
             async with self.llm_step_gate(slot):
-                if needs_reset and item_id != BASELINE_ID:
+                if item_id != BASELINE_ID:
                     await self.replace_reconfigured_slot_member(slot)
                 explorer = await self.ensure_slot_explorer(slot)
                 if explorer is None:
                     if item_id == BASELINE_ID:
                         self.mark_baseline_settled()
                     return "task_stopped"
-                warm_session = explorer.agent_runtime.has_saved_conversation()
-                if needs_reset:
-                    warm_session = await self.activate_or_reset_for_node(explorer, item_id)
-                    needs_reset = False
-                    if slot.needs_entry_reset:
-                        slot.needs_entry_reset = False
-                        self.workflow.save_checkpoint()
-                explorer.warm_node_session = warm_session
-                try:
-                    conc_outcome = await self.conclude_item(
-                        slot,
-                        item_id,
-                        initial_feedback=conclude_feedback,
-                    )
-                    slot.session_dirty = True
-                finally:
-                    explorer.warm_node_session = False
+                conc_outcome = await self.conclude_item(
+                    slot,
+                    item_id,
+                    initial_feedback=conclude_feedback,
+                )
             conclude_feedback = None
             if isinstance(conc_outcome, InNodeContinuation):
                 slot.enter_implement(item_id, feedback=conc_outcome.feedback)
@@ -814,7 +753,6 @@ class ExplorationSubflow(ExplorerPoolBase):
         explorer.current_exploration_item_id = None
         explorer.refresh_system_prompt()
         slot.begin_round(assignment)
-        slot.fresh_node_session = True
         self.workflow.save_checkpoint()
         state_before_propose = self.current_search_state()
         was_unconstrained = (
@@ -864,19 +802,32 @@ class ExplorationSubflow(ExplorerPoolBase):
                 slot.rounds_without_progress = 0
                 return NewExplorationRound()
             if explorer.reported_no_viable_direction:
-                self.consecutive_no_direction_count += 1
-                if (
-                    self.consecutive_no_direction_count >= 3
-                    and self.consecutive_no_direction_count % 3 == 0
-                ):
-                    self.workflow.request_watchdog_review(
-                        f"{self.consecutive_no_direction_count} consecutive Explorers reported no "
-                        "viable direction; audit whether the frontier is saturated or stuck in local optima."
-                    )
+                has_in_flight = any(
+                    it.exploration_id != BASELINE_ID
+                    and it.status
+                    in {
+                        "exploring",
+                        "pending_confirmation",
+                        "approved",
+                        "queued_for_experiment",
+                        "experimenting",
+                    }
+                    for it in self.workflow.exploration_pool.list()
+                )
+                if not has_in_flight:
+                    self.consecutive_no_direction_count += 1
+                    if (
+                        self.consecutive_no_direction_count >= 3
+                        and self.consecutive_no_direction_count % 3 == 0
+                    ):
+                        self.workflow.request_watchdog_review(
+                            f"{self.consecutive_no_direction_count} consecutive Explorers reported no "
+                            "viable direction with zero in-flight candidates; audit whether the "
+                            "frontier is saturated or stuck in local optima."
+                        )
             return NoViableDirectionFound(state_before_propose)
 
         self.consecutive_no_direction_count = 0
-        slot.session_dirty = True
         return exploration_item_id
 
     async def implement_item(
@@ -941,13 +892,10 @@ class ExplorationSubflow(ExplorerPoolBase):
         if completion is None:
             return "task_stopped"
 
-        # Asynchronous pool decoupling: stash this node's warm coding session for later continuation,
-        # clear slot ownership, and detach from GPU queue immediately.
-        with suppress(OSError, RuntimeError):
-            await explorer.stash_conversation(f"node-{exploration_item_id}")
+        # Asynchronous pool decoupling: clear slot ownership and detach from GPU queue immediately
+        # while keeping `explorer`'s continuous warm conversation intact for future nodes and conclusions.
         next_round = self.next_unconstrained_round()
         slot.begin_round(next_round)
-        slot.fresh_node_session = True
         slot.consecutive_aborted_rounds = 0
         workflow.save_checkpoint()
         self.register_in_flight_experiment(exploration_item_id, completion)
@@ -1053,7 +1001,6 @@ class ExplorationSubflow(ExplorerPoolBase):
                     status="retired",
                     branch_stop_reason=stop_reason,
                 )
-                self.release_node_conversations(exploration_item_id)
                 slot.consecutive_aborted_rounds = 0
                 slot.rounds_without_progress = 0 if stop_reason else streak
                 resolved_next = (
@@ -1174,7 +1121,6 @@ class ExplorationSubflow(ExplorerPoolBase):
             self.record_settlement_telemetry()
             if publish and not stopped_by_checker and not self.workflow.task.should_stop:
                 broadcast_mature_node_notice(self, exploration_item_id, exclude_explorer=explorer)
-        self.release_node_conversations(exploration_item_id)
 
         slot.consecutive_aborted_rounds = 0
         if stopped_by_checker or self.workflow.task.should_stop:
@@ -1329,7 +1275,6 @@ class ExplorationSubflow(ExplorerPoolBase):
                 record_entry=f"\n**Direction stopped:** {reason}\n",
             )
             release_empty_checkout(item.code_workspace_path, self.workflow.workspaces_directory)
-        self.release_node_conversations(exploration_item_id)
 
     def finalize_aborted_item(
         self,
@@ -1351,7 +1296,6 @@ class ExplorationSubflow(ExplorerPoolBase):
             status=status,
             branch_stop_reason=reason,
         )
-        self.release_node_conversations(exploration_item_id)
         if exploration_item_id == BASELINE_ID:
             self.mark_baseline_settled()
         slot.finish_review_attempts = 0

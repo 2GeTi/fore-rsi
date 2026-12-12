@@ -42,7 +42,7 @@ class SupervisorAgent(BaseAgent):
     refinement while relying on an independent `Checker` for `mature` promotion and `finish`:
 
         attach ground-truth inner session paths, metric catalog, usage, & transcript paths
-            --> render `supervisor/bootstrap.j2` (turn 1) or `supervisor/supervise.j2`
+            --> render `supervisor/supervise.j2` (covers initial `#0` setup and ongoing supervision)
             --> inspect primary inner conversation transcripts, full modules/callers, & raw `artifacts/`
             --> `create_workflow_candidate` + edit `workspaces/<id>-<slug>/` & `record.md` directly
             --> start / hot-switch / reload / stop inner session directly via Bash
@@ -96,16 +96,13 @@ class SupervisorAgent(BaseAgent):
         feedback: str | None = None,
     ) -> SupervisionTurnDecision:
         """Execute one reactive supervision and workflow authoring turn in the continuous conversation."""
-        published_count = len(self.reports.published_names())
-        self.review_number = max(self.review_number, published_count) + 1
+        self.review_number = len(self.reports.published_names()) + 1
         review_path = self.reports.start_review(self.agent_name, self.review_number)
         self.review_path = review_path
         self.active_candidate_id = self.workflow.checkpoint.observing_candidate_id
 
         await self.workflow.ensure_fresh_report()
         pool_items: list[ExplorationItem] = self.workflow.exploration_pool.list()
-        is_bootstrap = self.workflow.exploration_pool.is_empty()
-        template_name = "supervisor/bootstrap.j2" if is_bootstrap else "supervisor/supervise.j2"
         inner_context = build_inner_session_context(
             self.workflow.session_directory.parent,
             self.workflow.checkpoint.active_inner_session,
@@ -122,20 +119,26 @@ class SupervisorAgent(BaseAgent):
             "feedback": feedback,
             "baseline_path": self.workflow.baseline_workspace_path(),
             "pool_items": pool_items,
-            "prior_reports": self.reports.list(),
             "review_path": review_path,
             "workspaces_directory": self.workflow.workspaces_directory,
             "output_directory": self.workflow.session_directory.parent.resolve(),
             "reference_sessions": self.workflow.reference_sessions,
             "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
             "budget_status": self.workflow.task.budget_status(),
+            "spend_telemetry": self.workflow.combined_spend_telemetry(),
             "create_tool": create_workflow_candidate.__name__,
             "tool": SupervisionTurnDecision.tool_name,
         }
         prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/user.j2"),
-                self.workflow.render_role_prompt(template_name, context),
+                self.workflow.render_role_prompt(
+                    "common/user.j2",
+                    {
+                        "viewer_workgroup": self.workgroup.workgroup_name,
+                        "viewer_member": self.get_full_name(),
+                    },
+                ),
+                self.workflow.render_role_prompt("supervisor/supervise.j2", context),
             ]
         )
         return await self.ask(

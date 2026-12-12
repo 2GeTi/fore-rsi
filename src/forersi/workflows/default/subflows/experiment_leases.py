@@ -109,7 +109,11 @@ def unit_warm_level(
     shared_parents = (frozenset(item.parent_exploration_ids) - {BASELINE_ID}) & (
         warm.lineage_ids - {BASELINE_ID}
     )
-    return 1 if shared_parents else 0
+    if shared_parents:
+        return 1
+    if warm.last_item_id == BASELINE_ID and BASELINE_ID in item.parent_exploration_ids:
+        return 1
+    return 0
 
 
 def member_warm_affinity(

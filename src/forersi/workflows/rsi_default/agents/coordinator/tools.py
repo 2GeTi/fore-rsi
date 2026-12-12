@@ -77,13 +77,17 @@ async def submit_task(
                 "must contain at least one non-zero allocation."
             )
 
+    had_prior_task = workflow.task.current_task is not None
     _, revision = await commit_coordinator_task_submission(
         workflow,
         task_submission,
         effective_roles,
     )
     await workflow.activate_from_coordinator()
-    workflow.notify_operator_interrupt()
+    if had_prior_task:
+        await workflow.notify_task_revision_updated(revision)
+    else:
+        workflow.notify_operator_interrupt()
     return {"revision_number": revision.revision_number}
 
 

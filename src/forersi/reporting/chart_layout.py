@@ -36,8 +36,12 @@ if TYPE_CHECKING:
     from matplotlib.backend_bases import RendererBase
     from matplotlib.transforms import Bbox
 
-type ChartXAxis = Literal["auto", "time", "step"]
-type ResolvedXAxis = Literal["time", "step"]
+    from forersi.agent_runtimes.usage import SessionUsageSummary
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+
+type ChartXAxis = Literal["auto", "time", "step", "cost", "calls", "tokens", "compute"]
+type ResolvedXAxis = Literal["time", "step", "cost", "calls", "tokens", "compute"]
+CONTINUOUS_X_AXES: tuple[ResolvedXAxis, ...] = ("time", "cost", "calls", "tokens", "compute")
 type Point2D = tuple[float, float]
 type Segment2D = tuple[Point2D, Point2D]
 
@@ -46,6 +50,7 @@ __all__ = [
     "BAND_BLUE_B",
     "BAND_DIVIDER",
     "BAND_MINT",
+    "CONTINUOUS_X_AXES",
     "FAILED_RED",
     "FONT_SEMIBOLD",
     "FRONTIER_INDIGO",
@@ -66,10 +71,14 @@ __all__ = [
     "ChartXAxis",
     "FrontierJump",
     "MilestoneStop",
+    "NodeResourceEntry",
     "ResolvedXAxis",
     "best_valid_candidate",
     "build_chart_scale",
+    "build_chart_session_meta",
     "build_phase_bands",
+    "build_resource_ledger",
+    "choose_continuous_axis_scale",
     "choose_multiplier_tick_step",
     "choose_time_axis_scale",
     "clip_by_visual_units",
@@ -78,6 +87,10 @@ __all__ = [
     "format_chart_headline",
     "format_chart_subtitle",
     "format_compact_number",
+    "format_compact_token_total",
+    "format_compact_usd",
+    "format_continuous_axis_endpoints",
+    "format_continuous_axis_tick",
     "format_hero_gain_pill",
     "format_milestone_step_tick",
     "format_stop_badge",
@@ -87,6 +100,7 @@ __all__ = [
     "observation_completion_key",
     "place_milestone_callouts",
     "place_search_callouts",
+    "resolve_milestone_coordinates",
     "resolve_milestone_seconds",
     "resolve_search_coordinates",
     "select_milestone_chain",
@@ -122,8 +136,26 @@ MAX_SEARCH_CALLOUTS = 8
 
 
 @dataclass(frozen=True)
+class NodeResourceEntry:
+    """Session-wide completion timing and incremental resource spend for one node or stage."""
+
+    exploration_id: str
+    index: int = 0
+    stage: int | None = None
+    placed: bool = True
+    measured_at_seconds: float | None = None
+    evaluation_step: int | None = None
+    node_duration_seconds: int | None = None
+    reused_from: str | None = None
+    cost_usd: float = 0.0
+    turns: int = 0
+    tokens: int = 0
+    compute_unit_seconds: int = 0
+
+
+@dataclass(frozen=True)
 class ChartSessionMeta:
-    """Session-level metadata enriching chart titles, phase bands, and editorial footers."""
+    """Session-level metadata enriching chart titles, cumulative axes, phase bands, and footers."""
 
     condition: str = ""
     metric: str = ""
@@ -132,8 +164,198 @@ class ChartSessionMeta:
     is_evolving: bool = False
     total_explorations: int = 0
     total_turns: int = 0
+    total_cost_usd: float = 0.0
+    total_tokens: int = 0
+    experiment_unit_seconds: int = 0
     active_seconds: float | None = None
     baseline_name: str = ""
+    resource_ledger: tuple[NodeResourceEntry, ...] = ()
+
+
+def build_resource_ledger(
+    items: Sequence[ExplorationItem],
+    usage: SessionUsageSummary | None,
+    *,
+    include_stage_history: bool = True,
+) -> tuple[NodeResourceEntry, ...]:
+    """Build session-wide per-node/per-stage timing and resource entries across `items`."""
+    entries: list[NodeResourceEntry] = []
+    for index, item in enumerate(items):
+        eid = item.exploration_id
+        if eid is None:
+            continue
+        node_u = usage.by_node.get(eid) if usage is not None else None
+        node_cost = float(node_u.cost_usd) if node_u is not None else 0.0
+        node_turns = int(node_u.turns) if node_u is not None else 0
+        node_tokens = int(node_u.total_tokens) if node_u is not None else 0
+        unit_scale = max(1, item.required_units)
+        is_settled = item.status in ("mature", "retired", "rejected")
+
+        if include_stage_history and item.prior_stage_evaluations:
+            specs: list[tuple[int | None, bool, float | None, int | None, int | None, int, int]] = []
+            for stage_rec in item.prior_stage_evaluations:
+                stage_idx = stage_rec.stage - 1
+                raw_u = (
+                    item.prior_stage_unit_durations[stage_idx]
+                    if 0 <= stage_idx < len(item.prior_stage_unit_durations)
+                    else 0
+                )
+                comp_u = (
+                    raw_u
+                    if raw_u > 0
+                    else (
+                        stage_rec.duration_seconds * unit_scale
+                        if stage_rec.duration_seconds > 0
+                        else 0
+                    )
+                )
+                specs.append(
+                    (
+                        stage_rec.stage,
+                        True,
+                        stage_rec.measured_at_seconds,
+                        stage_rec.evaluation_step,
+                        stage_rec.duration_seconds if stage_rec.duration_seconds > 0 else None,
+                        max(1, stage_rec.duration_seconds),
+                        comp_u,
+                    )
+                )
+            final_placed = bool(
+                item.measurements
+                or item.experiment_result is not None
+                or item.measured_at_seconds is not None
+                or is_settled
+            )
+            latest_dur = item.experiment_duration_seconds or 0
+            latest_u = (
+                item.experiment_unit_seconds
+                if item.experiment_unit_seconds is not None
+                else latest_dur * unit_scale
+            )
+            final_meas = (
+                item.measured_at_seconds
+                if item.measured_at_seconds is not None
+                else item.completed_at_seconds
+            )
+            specs.append(
+                (
+                    None,
+                    final_placed,
+                    final_meas,
+                    item.evaluation_step,
+                    latest_dur if latest_dur > 0 else item.node_duration_seconds(),
+                    max(1, latest_dur),
+                    max(0, latest_u),
+                )
+            )
+            total_weight = sum(sp[5] for sp in specs)
+            rem_cost = node_cost
+            rem_turns = node_turns
+            rem_tokens = node_tokens
+            for pos, (stg, plc, mat, estep, ndur, wgt, comp_u) in enumerate(specs):
+                if pos == len(specs) - 1:
+                    c_part, t_part, tok_part = max(0.0, rem_cost), max(0, rem_turns), max(0, rem_tokens)
+                else:
+                    ratio = wgt / max(1, total_weight)
+                    c_part = round(node_cost * ratio, 6)
+                    t_part = round(node_turns * ratio)
+                    tok_part = round(node_tokens * ratio)
+                    rem_cost -= c_part
+                    rem_turns -= t_part
+                    rem_tokens -= tok_part
+                entries.append(
+                    NodeResourceEntry(
+                        exploration_id=eid,
+                        index=index,
+                        stage=stg,
+                        placed=plc,
+                        measured_at_seconds=mat,
+                        evaluation_step=estep,
+                        node_duration_seconds=ndur,
+                        reused_from=item.reused_from,
+                        cost_usd=c_part,
+                        turns=t_part,
+                        tokens=tok_part,
+                        compute_unit_seconds=comp_u,
+                    )
+                )
+        else:
+            placed = bool(
+                item.measurements
+                or item.experiment_result is not None
+                or item.measured_at_seconds is not None
+                or is_settled
+            )
+            meas_at = (
+                item.measured_at_seconds
+                if item.measured_at_seconds is not None
+                else (item.completed_at_seconds if is_settled else None)
+            )
+            comp_u = (
+                item.total_experiment_unit_seconds()
+                if item.total_experiment_seconds() > 0
+                else 0
+            )
+            entries.append(
+                NodeResourceEntry(
+                    exploration_id=eid,
+                    index=index,
+                    stage=None,
+                    placed=placed,
+                    measured_at_seconds=meas_at,
+                    evaluation_step=item.evaluation_step,
+                    node_duration_seconds=item.node_duration_seconds(),
+                    reused_from=item.reused_from,
+                    cost_usd=node_cost,
+                    turns=node_turns,
+                    tokens=node_tokens,
+                    compute_unit_seconds=comp_u,
+                )
+            )
+    return tuple(entries)
+
+
+def build_chart_session_meta(
+    *,
+    condition: str,
+    metric: str,
+    unit: str,
+    is_zh: bool,
+    is_evolving: bool,
+    items: Sequence[ExplorationItem] = (),
+    usage: SessionUsageSummary | None = None,
+    baseline_name: str = "",
+    include_stage_history: bool = True,
+) -> ChartSessionMeta:
+    """Construct `ChartSessionMeta` populated with session-wide telemetry and resource ledger."""
+    exp_units = (
+        (usage.experiment_unit_seconds or usage.experiment_seconds)
+        if usage is not None
+        else sum(
+            it.total_experiment_unit_seconds()
+            for it in items
+            if it.total_experiment_seconds() > 0
+        )
+    )
+    return ChartSessionMeta(
+        condition=condition,
+        metric=metric,
+        unit=unit,
+        is_zh=is_zh,
+        is_evolving=is_evolving,
+        total_explorations=len(items),
+        total_turns=usage.total.turns if usage is not None else 0,
+        total_cost_usd=usage.total.cost_usd if usage is not None else 0.0,
+        total_tokens=usage.total.total_tokens if usage is not None else 0,
+        experiment_unit_seconds=exp_units,
+        active_seconds=usage.active_seconds if usage is not None else None,
+        baseline_name=baseline_name,
+        resource_ledger=build_resource_ledger(
+            items,
+            usage,
+            include_stage_history=include_stage_history,
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -1272,6 +1494,149 @@ def observation_completion_key(row: Observation) -> tuple[int, float, int, int, 
     return (1, float("inf"), 10**9, row.index, stage_rank)
 
 
+def entry_completion_key(entry: NodeResourceEntry) -> tuple[int, float, int, int, int]:
+    """Order `NodeResourceEntry` events by true completion order matching `observation_completion_key`."""
+    stage_rank = entry.stage if entry.stage is not None else 10**6
+    if entry.exploration_id == BASELINE_ID:
+        return (-2, entry.measured_at_seconds or 0.0, 0, entry.index, stage_rank)
+    if entry.reused_from is not None and entry.measured_at_seconds is None:
+        return (-1, 0.0, 0, entry.index, stage_rank)
+    if entry.measured_at_seconds is not None or entry.evaluation_step is not None:
+        return (
+            0,
+            entry.measured_at_seconds if entry.measured_at_seconds is not None else float("inf"),
+            entry.evaluation_step if entry.evaluation_step is not None else 10**9,
+            entry.index,
+            stage_rank,
+        )
+    return (1, float("inf"), 10**9, entry.index, stage_rank)
+
+
+def resolve_continuous_event_ledger(
+    observations: Sequence[Observation],
+    baseline: MeasuredBaseline | None,
+    meta: ChartSessionMeta,
+    *,
+    x_axis: ResolvedXAxis,
+) -> tuple[dict[tuple[str, int | None], float], float, float, float, str, str]:
+    """Resolve `(raw_by_event, base_raw, end_raw, divisor, unit_suffix, axis_label)` for continuous axes."""
+    placed_map: dict[tuple[str, int | None], NodeResourceEntry] = {}
+    unplaced_entries: list[NodeResourceEntry] = []
+    for entry in meta.resource_ledger:
+        if entry.placed:
+            placed_map[(entry.exploration_id, entry.stage)] = entry
+        else:
+            unplaced_entries.append(entry)
+
+    for row in sorted(observations, key=observation_completion_key):
+        key = (row.exploration_id, row.stage)
+        if key not in placed_map:
+            placed_map[key] = NodeResourceEntry(
+                exploration_id=row.exploration_id,
+                index=row.index,
+                stage=row.stage,
+                placed=True,
+                measured_at_seconds=row.measured_at_seconds,
+                evaluation_step=row.evaluation_step,
+                node_duration_seconds=row.node_duration_seconds,
+                reused_from=row.reused_from,
+                compute_unit_seconds=row.experiment_unit_seconds or 0,
+            )
+
+    ordered_entries = sorted(placed_map.values(), key=entry_completion_key)
+    sec_by_key: dict[tuple[str, int | None], float] = {}
+    running_sec = 0.0
+    for entry in ordered_entries:
+        key = (entry.exploration_id, entry.stage)
+        if entry.measured_at_seconds is not None:
+            sec = max(0.0, float(entry.measured_at_seconds))
+            if entry.exploration_id != BASELINE_ID:
+                sec = max(running_sec, sec)
+            running_sec = max(running_sec, sec)
+        elif entry.exploration_id == BASELINE_ID or entry.reused_from is not None:
+            sec = 0.0
+        else:
+            running_sec += max(float(entry.node_duration_seconds or 0), 1.0)
+            sec = running_sec
+        sec_by_key[key] = sec
+
+    max_sec = max([*sec_by_key.values(), meta.active_seconds or 0.0, 0.0])
+
+    if x_axis == "time":
+        raw_by_key = sec_by_key
+        base_raw = 0.0
+        if baseline is not None and baseline.source.exploration_id == BASELINE_ID:
+            base_raw = raw_by_key.get(
+                (BASELINE_ID, baseline.source.stage),
+                baseline.source.measured_at_seconds or 0.0,
+            )
+        end_raw = max([*raw_by_key.values(), base_raw, meta.active_seconds or 0.0])
+    else:
+
+        def direct_value(item: NodeResourceEntry) -> float:
+            if x_axis == "cost":
+                return max(0.0, float(item.cost_usd))
+            if x_axis == "calls":
+                return max(0.0, float(item.turns))
+            if x_axis == "tokens":
+                return max(0.0, float(item.tokens))
+            return max(0.0, float(item.compute_unit_seconds))
+
+        meta_total = {
+            "cost": max(0.0, float(meta.total_cost_usd)),
+            "calls": max(0.0, float(meta.total_turns)),
+            "tokens": max(0.0, float(meta.total_tokens)),
+            "compute": max(0.0, float(meta.experiment_unit_seconds)),
+        }[x_axis]
+        all_direct = sum(direct_value(e) for e in ordered_entries) + sum(
+            direct_value(e) for e in unplaced_entries
+        )
+        session_total = max(meta_total, all_direct)
+        overhead = max(0.0, session_total - all_direct)
+
+        raw_by_key = {}
+        cum_direct = 0.0
+        prev_val = 0.0
+        total_count = max(1, len(ordered_entries))
+        non_base_count = max(1, sum(1 for e in ordered_entries if e.exploration_id != BASELINE_ID))
+        seen_non_base = 0
+        for pos, entry in enumerate(ordered_entries):
+            key = (entry.exploration_id, entry.stage)
+            d_val = direct_value(entry)
+            cum_direct += d_val
+            is_zero_baseline = (
+                entry.exploration_id == BASELINE_ID
+                and d_val <= 0.0
+                and (entry.reused_from is not None or (entry.measured_at_seconds or 0.0) <= 0.0)
+            )
+            if is_zero_baseline:
+                val = 0.0
+            else:
+                if entry.exploration_id != BASELINE_ID:
+                    seen_non_base += 1
+                if max_sec > 0.0:
+                    frac = min(1.0, sec_by_key[key] / max_sec)
+                elif entry.exploration_id == BASELINE_ID:
+                    frac = (pos + 1) / total_count if len(ordered_entries) == 1 else 0.0
+                else:
+                    frac = seen_non_base / non_base_count
+                val = max(prev_val, cum_direct + overhead * frac)
+            prev_val = max(prev_val, val)
+            raw_by_key[key] = val
+
+        base_raw = 0.0
+        if baseline is not None and baseline.source.exploration_id == BASELINE_ID:
+            base_raw = raw_by_key.get((BASELINE_ID, baseline.source.stage), 0.0)
+        end_raw = max(prev_val, base_raw, session_total)
+
+    unit_suffix, divisor, axis_label = choose_continuous_axis_scale(
+        x_axis,
+        end_raw,
+        is_zh=meta.is_zh,
+    )
+    return raw_by_key, base_raw, end_raw, divisor, unit_suffix, axis_label
+
+
 def resolve_search_coordinates(
     observations: Sequence[Observation],
     baseline: MeasuredBaseline | None,
@@ -1279,45 +1644,25 @@ def resolve_search_coordinates(
     *,
     x_axis: ResolvedXAxis,
 ) -> tuple[dict[int, float], float, float, str, str]:
-    """Map every `Observation` to its `time` or `step` X coordinate."""
-    ordered = sorted(observations, key=observation_completion_key)
-    if x_axis == "time":
-        raw_by_event: dict[tuple[str, int | None], float] = {}
-        running_fallback = 0.0
-        for row in ordered:
-            event_key = (row.exploration_id, row.stage)
-            if event_key in raw_by_event:
-                continue
-            if row.measured_at_seconds is not None:
-                sec = max(0.0, float(row.measured_at_seconds))
-                running_fallback = max(running_fallback, sec)
-            elif row.exploration_id == BASELINE_ID or row.reused_from is not None:
-                sec = 0.0
-            else:
-                running_fallback += max(float(row.node_duration_seconds or 0), 1.0)
-                sec = running_fallback
-            raw_by_event[event_key] = sec
-
-        base_sec = 0.0
-        if baseline is not None and baseline.source.exploration_id == BASELINE_ID:
-            base_sec = raw_by_event.get(
-                (BASELINE_ID, baseline.source.stage),
-                baseline.source.measured_at_seconds or 0.0,
+    """Map every `Observation` to its `time`, `step`, `cost`, `calls`, `tokens`, or `compute` X coordinate."""
+    if x_axis in CONTINUOUS_X_AXES:
+        raw_by_key, base_raw, end_raw, divisor, unit_suffix, axis_label = (
+            resolve_continuous_event_ledger(
+                observations,
+                baseline,
+                meta,
+                x_axis=x_axis,
             )
-        max_secs = max([*raw_by_event.values(), base_sec, meta.active_seconds or 0.0, 1.0])
-        unit_suffix, divisor, axis_label = choose_time_axis_scale(max_secs, is_zh=meta.is_zh)
+        )
         x_by_row = {
-            id(row): raw_by_event[(row.exploration_id, row.stage)] / divisor
+            id(row): raw_by_key.get((row.exploration_id, row.stage), 0.0) / divisor
             for row in observations
         }
-        base_x = base_sec / divisor
-        end_x = max(
-            max(x_by_row.values(), default=0.0),
-            base_x,
-            (meta.active_seconds or 0.0) / divisor,
-        )
+        base_x = base_raw / divisor
+        end_x = max(max(x_by_row.values(), default=0.0), base_x, end_raw / divisor)
         return x_by_row, base_x, end_x, axis_label, unit_suffix
 
+    ordered = sorted(observations, key=observation_completion_key)
     has_completion_metadata = any(
         row.evaluation_step is not None
         or row.measured_at_seconds is not None
@@ -1364,6 +1709,44 @@ def resolve_search_coordinates(
     return x_by_row, base_x, max_step, axis_label, ""
 
 
+def resolve_milestone_coordinates(
+    stops: Sequence[MilestoneStop],
+    observations: Sequence[Observation],
+    baseline: MeasuredBaseline | None,
+    meta: ChartSessionMeta,
+    *,
+    x_axis: ResolvedXAxis,
+) -> tuple[list[float], float, str, str]:
+    """Resolve `(stop_xs, end_x, axis_label, unit_suffix)` along `stops` for any `ResolvedXAxis`."""
+    if x_axis == "step":
+        xs = [float(idx) for idx in range(len(stops))]
+        end_x = float(max(0, len(stops) - 1))
+        label = (
+            "演进里程碑步序（按实测突破达成顺序）"
+            if meta.is_zh
+            else "Milestone step (in breakthrough completion order)"
+        )
+        return xs, end_x, label, ""
+
+    raw_by_key, _, end_raw, divisor, unit_suffix, axis_label = resolve_continuous_event_ledger(
+        observations,
+        baseline,
+        meta,
+        x_axis=x_axis,
+    )
+    xs = []
+    running = 0.0
+    for stop in stops:
+        raw_val = raw_by_key.get((stop.exploration_id, None))
+        if raw_val is None and x_axis == "time" and stop.measured_at_seconds is not None:
+            raw_val = float(stop.measured_at_seconds)
+        scaled = (raw_val / divisor) if raw_val is not None else running
+        running = max(running, scaled)
+        xs.append(running)
+    end_x = max(running, end_raw / divisor)
+    return xs, end_x, axis_label, unit_suffix
+
+
 def resolve_milestone_seconds(stops: Sequence[MilestoneStop]) -> list[float]:
     """Resolve monotonically non-decreasing active-runtime seconds along `stops`."""
     out: list[float] = []
@@ -1389,6 +1772,54 @@ def choose_time_axis_scale(max_seconds: float, *, is_zh: bool) -> tuple[str, flo
     return ("h", 3600.0, "会话累计活跃耗时（小时）" if is_zh else "Active runtime (h)")
 
 
+def choose_continuous_axis_scale(
+    x_axis: ResolvedXAxis,
+    max_raw: float,
+    *,
+    is_zh: bool,
+) -> tuple[str, float, str]:
+    """Select `(unit_suffix, divisor, axis_label)` for any continuous `ResolvedXAxis`."""
+    if x_axis == "time":
+        return choose_time_axis_scale(max(max_raw, 1.0), is_zh=is_zh)
+    if x_axis == "compute":
+        if max_raw < 120.0:
+            return (
+                "s",
+                1.0,
+                "累计实验算力耗时（秒）" if is_zh else "Cumulative experiment compute (s)",
+            )
+        if max_raw < 7200.0:
+            return (
+                "m",
+                60.0,
+                "累计实验算力耗时（分钟）" if is_zh else "Cumulative experiment compute (min)",
+            )
+        return (
+            "h",
+            3600.0,
+            "累计实验算力耗时（小时）" if is_zh else "Cumulative experiment compute (h)",
+        )
+    if x_axis == "cost":
+        return (
+            "$",
+            1.0,
+            "累计估算模型费用（USD）" if is_zh else "Cumulative estimated cost (USD)",
+        )
+    if x_axis == "calls":
+        return (
+            "",
+            1.0,
+            "累计模型与工具调用轮次" if is_zh else "Cumulative tool & LLM calls",
+        )
+    if max_raw >= 1_000_000_000.0:
+        return ("B", 1_000_000_000.0, "累计模型 Token 消耗" if is_zh else "Cumulative LLM tokens")
+    if max_raw >= 1_000_000.0:
+        return ("M", 1_000_000.0, "累计模型 Token 消耗" if is_zh else "Cumulative LLM tokens")
+    if max_raw >= 1_000.0:
+        return ("K", 1_000.0, "累计模型 Token 消耗" if is_zh else "Cumulative LLM tokens")
+    return ("", 1.0, "累计模型 Token 消耗" if is_zh else "Cumulative LLM tokens")
+
+
 def format_time_tick(value: float, unit_suffix: str) -> str:
     """Format an X-axis runtime tick (`0m`, `15m`, `1.5h`, `30s`) without negative zero."""
     if abs(value) < 1e-6:
@@ -1398,6 +1829,104 @@ def format_time_tick(value: float, unit_suffix: str) -> str:
     if abs(value - round(value)) < 1e-4:
         return f"{round(value)}{unit_suffix}"
     return f"{value:.1f}".rstrip("0").rstrip(".") + unit_suffix
+
+
+def format_continuous_axis_tick(
+    x_axis: ResolvedXAxis,
+    value: float,
+    unit_suffix: str,
+    *,
+    max_value: float = 0.0,
+) -> str:
+    """Format one X-axis tick label on `time`, `cost`, `calls`, `tokens`, or `compute`."""
+    if x_axis in ("time", "compute"):
+        return format_time_tick(value, unit_suffix)
+    if value < -1e-7:
+        return ""
+    if x_axis == "cost":
+        if abs(value) < 1e-7:
+            return "$0"
+        if max_value < 0.1:
+            if abs(value * 100 - round(value * 100)) < 1e-3:
+                return f"${value:.2f}"
+            return f"${value:.3f}".rstrip("0").rstrip(".")
+        if max_value < 10.0:
+            if abs(value - round(value)) < 1e-4:
+                return f"${round(value)}"
+            if abs(value * 10 - round(value * 10)) < 1e-3:
+                return f"${value:.1f}"
+            return f"${value:.2f}"
+        if max_value < 100.0:
+            if abs(value - round(value)) < 1e-4:
+                return f"${round(value)}"
+            return f"${value:.1f}".rstrip("0").rstrip(".")
+        if value >= 10_000.0:
+            return f"${value / 1000.0:.1f}".rstrip("0").rstrip(".") + "K"
+        if abs(value - round(value)) < 1e-3:
+            return f"${round(value):,}"
+        return f"${value:,.1f}".rstrip("0").rstrip(".")
+    if x_axis == "calls":
+        if abs(value) < 1e-6:
+            return "0"
+        if abs(value - round(value)) > 1e-3:
+            return ""
+        count = round(value)
+        if count >= 10_000:
+            return f"{count / 1000.0:.1f}".rstrip("0").rstrip(".") + "K"
+        return f"{count:,}"
+    if abs(value) < 1e-6:
+        return "0"
+    if abs(value - round(value)) < 1e-4:
+        return f"{round(value)}{unit_suffix}"
+    return f"{value:.2f}".rstrip("0").rstrip(".") + unit_suffix
+
+
+def format_compact_usd(amount: float) -> str:
+    """Format cumulative USD totals cleanly (`$0.00`, `$0.08`, `$12.40`, `$179.45`, `$1,240`)."""
+    if amount <= 0.0:
+        return "$0.00"
+    if amount < 0.01:
+        return f"${amount:.4f}"
+    if amount < 1000.0:
+        return f"${amount:,.2f}"
+    return f"${amount:,.0f}"
+
+
+def format_compact_token_total(tokens: float) -> str:
+    """Format cumulative token totals cleanly (`0`, `850`, `42.5K`, `436.2M`, `1.24B`)."""
+    n = max(0, round(tokens))
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.2f}B".replace(".00B", "B")
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M".replace(".0M", "M")
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K".replace(".0K", "K")
+    return str(n)
+
+
+def format_continuous_axis_endpoints(
+    x_axis: ResolvedXAxis,
+    end_scaled: float,
+    unit_suffix: str,
+    *,
+    is_zh: bool,
+) -> tuple[str, str]:
+    """Format `(left_label, right_label)` for compact TUI vector X-axes."""
+    if x_axis in ("time", "compute"):
+        divisor = {"s": 1.0, "m": 60.0, "h": 3600.0}.get(unit_suffix, 1.0)
+        end_secs = max(0, round(end_scaled * divisor))
+        right_lbl = format_compact_duration(end_secs) if end_secs > 0 else f"0{unit_suffix or 's'}"
+        return (f"0{unit_suffix or 's'}", right_lbl)
+    if x_axis == "cost":
+        return ("$0", format_compact_usd(end_scaled))
+    if x_axis == "calls":
+        count = max(0, round(end_scaled))
+        suffix = " 次" if is_zh else " calls"
+        return ("0", f"{count:,}{suffix}")
+    divisor = {"B": 1_000_000_000.0, "M": 1_000_000.0, "K": 1_000.0}.get(unit_suffix, 1.0)
+    raw_toks = end_scaled * divisor
+    tok_unit = " Token" if is_zh else " tok"
+    return ("0", f"{format_compact_token_total(raw_toks)}{tok_unit}")
 
 
 def format_milestone_step_tick(

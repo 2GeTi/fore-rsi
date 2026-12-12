@@ -30,7 +30,7 @@ from .detail_widgets import (
     MaxWidthBlock,
     section_heading,
 )
-from .i18n import COLOR_AMBER, COLOR_BLUE, COLOR_GREEN
+from .i18n import COLOR_AMBER, COLOR_BLUE, COLOR_GREEN, localize_role_noun
 
 if TYPE_CHECKING:
     from .details import ProgressDetails
@@ -131,7 +131,10 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
                 build_usage_table(
                     details,
                     app.tr("Role"),
-                    list(summary.by_role.items()),
+                    [
+                        (localize_role_noun(role, app.language), u)
+                        for role, u in summary.by_role.items()
+                    ],
                     total=tot,
                 ),
                 max_width=TABLE_MAX_WIDTH,
@@ -242,7 +245,7 @@ def build_usage_table(
         pad_edge=False,
         box=None,
     )
-    table.add_column(label_header, ratio=2)
+    table.add_column(label_header, ratio=2, no_wrap=True, overflow="ellipsis")
     if show_rates:
         table.add_column(app.tr("Rate ($/1M)"), justify="right")
     table.add_column(app.tr("Share"), width=15)
@@ -321,10 +324,10 @@ def render_collapsible_members(
         pad_edge=False,
         box=None,
     )
-    table.add_column(app.tr("Member"), ratio=2)
-    table.add_column(app.tr("Role"), ratio=1)
-    table.add_column(app.tr("Harness"), ratio=1)
-    table.add_column(app.tr("Model"), ratio=2)
+    table.add_column(app.tr("Member"), ratio=2, no_wrap=True, overflow="ellipsis")
+    table.add_column(app.tr("Role"), ratio=1, no_wrap=True, overflow="ellipsis")
+    table.add_column(app.tr("Harness"), ratio=1, no_wrap=True)
+    table.add_column(app.tr("Model"), ratio=2, no_wrap=True, overflow="ellipsis")
     table.add_column(app.tr("Calls"), justify="right")
     table.add_column(app.tr("Total"), justify="right")
     table.add_column(app.tr("Est. cost"), justify="right")
@@ -332,7 +335,7 @@ def render_collapsible_members(
         u = member.usage
         table.add_row(
             Text(f"{member.workgroup}/{member.agent}", style=COLOR_BLUE),
-            Text(member.role),
+            Text(localize_role_noun(member.role, app.language)),
             Text(member.harness, style="dim"),
             Text(", ".join(member.models) or "—", style="dim"),
             Text(str(u.turns), style="dim"),

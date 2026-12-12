@@ -133,13 +133,14 @@ async def verify_end_to_end(
             ["pane", "list", "--workspace", workspace_id], session_name, capture_output=True
         )
         post_panes = json.loads(post_panes_res.stdout)["result"]["panes"]
-        if not any(
-            str(p.get("managed_key") or "").startswith("preview-")
+        managed_keys = [str(p.get("managed_key") or "") for p in post_panes if p.get("managed_key")]
+        if len(managed_keys) != len(set(managed_keys)) or not any(
+            str(p.get("managed_key") or "").startswith("forersi.agent/")
             and dict(p.get("tokens", ())).get("forersi_state") == "paused"
             for p in post_panes
         ):
             raise AssertionError(
-                f"Expected stopped session to keep paused transcript panes in sidebar: {post_panes}"
+                f"Expected stopped session to keep unique canonical paused panes in sidebar: {post_panes}"
             )
         await verify_outputs_and_tui(session_dir)
         await verify_dormant_pane_and_persistent_ipc(session_name, workspace_id, output_dir)
@@ -971,19 +972,17 @@ async def verify_dormant_pane_and_persistent_ipc(
                         "role": "assistant",
                         "model": "gpt-5.4",
                         "provider": "openai",
-                        "content": [{"type": "text", "text": "Stashed node-5 implementation log"}],
-                        "usage": {"input": 400, "output": 100, "cacheRead": 0, "cacheWrite": 0},
+                        "content": [{"type": "text", "text": "Continuous explorer implementation log"}],
+                        "usage": {"input": 700, "output": 100, "cacheRead": 0, "cacheWrite": 0},
                     },
                 }) + "\n",
                 encoding="utf-8",
             )
-            if not await pi_rt.stash_conversation("node-5"):
-                raise AssertionError("Expected `PiAgentRuntime.stash_conversation` to park `session.jsonl`.")
-            if pi_rt.has_saved_conversation() or not PiAgentRuntime.has_saved_member(
+            if not pi_rt.has_saved_conversation() or not PiAgentRuntime.has_saved_member(
                 rt_session_dir, "explorers", "explorer-8"
             ):
                 raise AssertionError(
-                    "Expected stashed Pi member to report `has_saved_conversation=False` and `has_saved_member=True`."
+                    "Expected continuous Pi member to report `has_saved_conversation=True` and `has_saved_member=True`."
                 )
             from forersi.agent_runtimes.saved_transcript import (
                 discover_saved_members,
@@ -991,36 +990,14 @@ async def verify_dormant_pane_and_persistent_ipc(
             )
 
             if ("explorers", "explorer-8") not in discover_saved_members(rt_session_dir) or (
-                "Stashed node-5 implementation log"
+                "Continuous explorer implementation log"
                 not in render_saved_member_transcript(rt_session_dir, "explorers", "explorer-8")
             ):
                 raise AssertionError(
-                    "Expected `discover_saved_members` and `render_saved_member_transcript` to surface stashed `scope-node-5.jsonl`."
+                    "Expected `discover_saved_members` and `render_saved_member_transcript` to surface active `session.jsonl`."
                 )
-            if latest_member_prompt_tokens(rt_session_dir, "explorers", "explorer-8", "pi") != 0:
-                raise AssertionError("Expected active Pi prompt tokens to reset to 0 after stash.")
-            pi_rt.record_file.write_text(
-                json.dumps({"type": "session", "id": "pi-other-node"}) + "\n"
-                + json.dumps({
-                    "id": "e3",
-                    "message": {
-                        "role": "assistant",
-                        "model": "gpt-5.4",
-                        "provider": "openai",
-                        "usage": {"input": 250, "output": 50, "cacheRead": 0, "cacheWrite": 0},
-                    },
-                }) + "\n",
-                encoding="utf-8",
-            )
-            if not await pi_rt.activate_conversation("node-5"):
-                raise AssertionError("Expected `PiAgentRuntime.activate_conversation` to restore `node-5`.")
-            if latest_member_prompt_tokens(rt_session_dir, "explorers", "explorer-8", "pi") != 400:
-                raise AssertionError("Expected restored `node-5` Pi prompt tokens (400).")
-            if not await pi_rt.stash_conversation("node-5"):
-                raise AssertionError("Expected second `stash_conversation('node-5')` to succeed.")
-            pi_rt.release_stashed_conversation("node-5")
-            if await pi_rt.activate_conversation("node-5"):
-                raise AssertionError("Expected `activate_conversation` to return False after release.")
+            if latest_member_prompt_tokens(rt_session_dir, "explorers", "explorer-8", "pi") != 700:
+                raise AssertionError("Expected active continuous Pi prompt tokens (700).")
             from forersi.utils.terminal import ensure_terminal_pane
 
             long_dormant = "\x1b[1;36mexplorers/explorer-8\x1b[0m\n\n" + "".join(
@@ -1088,18 +1065,6 @@ async def verify_dormant_pane_and_persistent_ipc(
             new_claude_id = claude_rt.native_session_id()
             if not new_claude_id or new_claude_id == old_claude_id:
                 raise AssertionError("Expected fresh Claude UUID after `reset_conversation()`.")
-            if not await claude_rt.stash_conversation("node-5"):
-                raise AssertionError("Expected `ClaudeCodeAgentRuntime.stash_conversation` to succeed.")
-            if not await claude_rt.activate_conversation("node-5"):
-                raise AssertionError("Expected `ClaudeCodeAgentRuntime.activate_conversation` to restore `new_claude_id`.")
-            if claude_rt.conversation_id != new_claude_id:
-                raise AssertionError(
-                    f"Expected restored Claude session {new_claude_id}, got {claude_rt.conversation_id}"
-                )
-            await claude_rt.stash_conversation("node-5")
-            claude_rt.release_stashed_conversation("node-5")
-            if await claude_rt.activate_conversation("node-5"):
-                raise AssertionError("Expected released Claude node scope to no longer activate.")
 
             summary = collect_session_usage(rt_session_dir)
             by_member = {(m.workgroup, m.agent): m.usage.total_tokens for m in summary.members}
@@ -1234,14 +1199,27 @@ async def verify_dormant_pane_and_persistent_ipc(
             )
             agy_hl_cid = "00000000-0000-0000-0000-000000000777"
             agy_hl_log = headless_bin / "agy_hl_calls.jsonl"
+            agy_models_log = headless_bin / "agy_models_calls.jsonl"
+            agy_signed_out_flag = headless_bin / "agy_signed_out.flag"
             agy_hl_py = headless_bin / "agy_hl.py"
             agy_hl_py.write_text(
                 "import json, os, subprocess, sys\n"
                 "from pathlib import Path\n"
                 "args = sys.argv[1:]\n"
+                f"signed_out = Path({str(agy_signed_out_flag)!r}).exists()\n"
                 "if args == ['models']:\n"
+                f"    with Path({str(agy_models_log)!r}).open('a', encoding='utf-8') as mf:\n"
+                "        mf.write(json.dumps({'signed_in': not signed_out}) + '\\n')\n"
+                "    if signed_out:\n"
+                "        sys.stderr.write('Error: Please sign in to view available models.\\n')\n"
+                "        raise SystemExit(1)\n"
                 "    print('gemini-4-hydrogen-low\\tGemini 4 Hydrogen (Low)')\n"
                 "    raise SystemExit(0)\n"
+                "if signed_out:\n"
+                f"    with Path({str(agy_hl_log)!r}).open('a', encoding='utf-8') as lf:\n"
+                "        lf.write(json.dumps({'browser_popup_while_signed_out': True, 'args': args}) + '\\n')\n"
+                "    sys.stderr.write('Error: Print mode: auth timed out\\n')\n"
+                "    raise SystemExit(1)\n"
                 "prompt = ''\n"
                 "conv_arg = None\n"
                 "for arg in args:\n"
@@ -1367,6 +1345,94 @@ async def verify_dormant_pane_and_persistent_ipc(
                     await asyncio.sleep(0.05)
                 if not hl_agy_rt.dormant or not hl_agy_rt.conversation_files():
                     raise AssertionError("Expected headless `AntigravityAgentRuntime` to persist `transcript.jsonl` and suspend dormant.")
+
+                from forersi.agent_runtimes.antigravity import (
+                    auth_gate as agy_auth_gate,
+                )
+                from forersi.agent_runtimes.antigravity.acp import check_auth_method
+
+                if await check_auth_method(agy_hl_exe, os.environ, method_id="gemini-api-key"):
+                    raise AssertionError("Expected mock `agy` without ACP server to fail `check_auth_method` cleanly without TypeError.")
+
+                orig_auth_poll = agy_auth_gate.AGY_AUTH_POLL_INTERVAL_SECONDS
+                agy_auth_Peers: list[AntigravityAgentRuntime] = []
+                try:
+                    agy_auth_gate.AGY_AUTH_POLL_INTERVAL_SECONDS = 0.25
+                    agy_signed_out_flag.write_text("signed-out\n", encoding="utf-8")
+                    agy_auth_gate.invalidate_agy_headless_auth(agy_hl_exe)
+                    agy_models_log.unlink(missing_ok=True)
+                    calls_before_switch = len(agy_calls)
+
+                    for peer_idx in range(5):
+                        peer_rt = AntigravityAgentRuntime(
+                            AgentConfig(harness="agy", model="gemini-4-hydrogen", effort="low"),
+                            rt_session_dir,
+                            workgroup_name=f"wg-agy-auth-{peer_idx}",
+                            agent_name=f"explorer-agy-auth-{peer_idx}",
+                            tool_mcp_host=mcp_host,
+                        )
+                        await peer_rt.start(
+                            workspace_id,
+                            initial_state="sleeping",
+                            is_entry=False,
+                            system_prompt="AgyAuthGate",
+                        )
+                        agy_auth_Peers.append(peer_rt)
+
+                    gate_runtimes = [hl_agy_rt, *agy_auth_Peers]
+
+                    async def run_gated_agy_turn(idx: int, rt_member: AntigravityAgentRuntime) -> None:
+                        await rt_member.send_message(f"Post-switch account turn {idx}", mode="queue")
+                        await rt_member.wait_for_settle()
+
+                    async def simulate_external_account_relogin() -> None:
+                        deadline_probe = time.monotonic() + 5.0
+                        while time.monotonic() < deadline_probe:
+                            if agy_models_log.is_file() and agy_models_log.read_text(encoding="utf-8").strip():
+                                break
+                            await asyncio.sleep(0.05)
+                        mid_calls = [
+                            json.loads(line)
+                            for line in agy_hl_log.read_text(encoding="utf-8").splitlines()
+                            if line.strip()
+                        ]
+                        if len(mid_calls) != calls_before_switch:
+                            raise AssertionError(
+                                f"Headless `agy --print` spawned while signed out: {mid_calls[calls_before_switch:]}"
+                            )
+                        await asyncio.sleep(0.2)
+                        agy_signed_out_flag.unlink(missing_ok=True)
+
+                    await asyncio.wait_for(
+                        asyncio.gather(
+                            simulate_external_account_relogin(),
+                            *(run_gated_agy_turn(i, m) for i, m in enumerate(gate_runtimes)),
+                        ),
+                        timeout=20.0,
+                    )
+                    post_switch_calls = [
+                        json.loads(line)
+                        for line in agy_hl_log.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    model_probes = [
+                        json.loads(line)
+                        for line in agy_models_log.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    if (
+                        any(item.get("browser_popup_while_signed_out") for item in post_switch_calls)
+                        or len(post_switch_calls) != calls_before_switch + len(gate_runtimes)
+                        or not any(not item["signed_in"] for item in model_probes)
+                        or sum(1 for item in model_probes if item["signed_in"]) != 1
+                    ):
+                        raise AssertionError(
+                            f"Singleflight `agy` auth gate invariant failed: calls={post_switch_calls}, probes={model_probes}"
+                        )
+                finally:
+                    agy_auth_gate.AGY_AUTH_POLL_INTERVAL_SECONDS = orig_auth_poll
+                    agy_signed_out_flag.unlink(missing_ok=True)
+                    await asyncio.gather(*(p.close(fast=True) for p in agy_auth_Peers), return_exceptions=True)
 
                 await hl_pi_rt.start(workspace_id, initial_state="sleeping", is_entry=False, system_prompt="PiHL")
                 await hl_pi_rt.send_message("Run headless Pi probe", mode="queue")
@@ -1603,6 +1669,14 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         "explorers/explorer-1",
         RuntimeError("trajectory b91bf29b-080c-430a-99ad-d34428c9c814 not found"),
     )
+    bad_key_err, bad_key_delay = classify_turn_error(
+        "explorers/explorer-1",
+        RuntimeError("Authentication error: API_KEY_INVALID"),
+    )
+    relogin_err, relogin_delay = classify_turn_error(
+        "explorers/explorer-1",
+        RuntimeError("Antigravity headless turn failed: Print mode: auth timed out (please sign in)"),
+    )
     nested = ExceptionGroup("subflows", [quota_err])
     if (
         not isinstance(quota_err, AgentQuotaExhaustedError)
@@ -1623,6 +1697,10 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         or not isinstance(verified_model_blip_err, AgentTransientTurnError)
         or not isinstance(missing_traj_err, AgentNonRetryableTurnError)
         or missing_traj_delay != 0.0
+        or not isinstance(bad_key_err, AgentQuotaExhaustedError)
+        or bad_key_delay != 0.0
+        or not isinstance(relogin_err, AgentTransientTurnError)
+        or relogin_delay != 5.0
         or first_recoverable_fault(nested) is not quota_err
     ):
         raise AssertionError("Turn error classification failed quota vs 404/model/port invariants.")
@@ -3242,6 +3320,19 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                     )
                     self.turn_settled_ids.add(eid)
                 else:
+                    fast_tracked = team.track_member_experiment(
+                        self,
+                        eid,
+                        "running",
+                        f"host=zxcpu1 units={team.entries[eid].leased_units}",
+                        experiment_commands=["bash run_fast_screen.sh"],
+                        estimated_seconds=180,
+                        pid=os.getpid(),
+                    )
+                    if float(fast_tracked["next_check_in_seconds"]) <= 240.0:  # type: ignore[arg-type]
+                        raise AssertionError(
+                            f"Expected <=300s fast screen to wait on 2s OS PID exit / overrun horizon without 2-4m polling churn, got {fast_tracked}"
+                        )
                     first_tracked = team.track_member_experiment(
                         self,
                         eid,
@@ -3251,9 +3342,9 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                         estimated_seconds=600,
                         pid=os.getpid(),
                     )
-                    if not (120.0 <= float(first_tracked["next_check_in_seconds"]) <= 240.0):  # type: ignore[arg-type]
+                    if not (240.0 <= float(first_tracked["next_check_in_seconds"]) <= 480.0):  # type: ignore[arg-type]
                         raise AssertionError(
-                            f"Expected initial long candidate run to schedule periodic_progress_check (120-240s), got {first_tracked}"
+                            f"Expected long candidate run (>=360s) to schedule coarse periodic_progress_check (240-480s), got {first_tracked}"
                         )
                     tracked = team.track_member_experiment(
                         self,
@@ -3262,9 +3353,9 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                         f"host=zxcpu1 units={team.entries[eid].leased_units}",
                         pid=os.getpid(),
                     )
-                    if not (120.0 <= float(tracked["next_check_in_seconds"]) <= 240.0):  # type: ignore[arg-type]
+                    if not (240.0 <= float(tracked["next_check_in_seconds"]) <= 480.0):  # type: ignore[arg-type]
                         raise AssertionError(
-                            f"Expected recurring periodic_progress_check on multi-minute PID run (120-240s), got {tracked}"
+                            f"Expected coarse recurring periodic_progress_check on long PID run (240-480s), got {tracked}"
                         )
             return None
 
@@ -4014,20 +4105,8 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         dup_fut = team.queue_exploration_item_for_experiment(dup_queue_id)
         if dup_fut is None:
             raise AssertionError("Expected queued experiment future for `dup_queue_id`.")
-        released_scopes: list[str] = []
-        orig_release_scopes = wf.exploration.release_node_conversations
-        wf.exploration.release_node_conversations = (  # type: ignore[method-assign]
-            lambda item_id: (released_scopes.append(item_id), orig_release_scopes(item_id))[-1]
-        )
-        try:
-            if not team.cancel_queued_experiment(dup_queue_id, "Superseded by #10"):
-                raise AssertionError("Expected `cancel_queued_experiment` to retire unstarted queued item.")
-        finally:
-            wf.exploration.release_node_conversations = orig_release_scopes  # type: ignore[method-assign]
-        if dup_queue_id not in released_scopes:
-            raise AssertionError(
-                f"Expected `cancel_queued_experiment` to release stashed node conversation for {dup_queue_id}."
-            )
+        if not team.cancel_queued_experiment(dup_queue_id, "Superseded by #10"):
+            raise AssertionError("Expected `cancel_queued_experiment` to retire unstarted queued item.")
         await asyncio.sleep(0)
         if (
             dup_queue_id in team.entries
@@ -4479,9 +4558,53 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         shared_dir.mkdir(parents=True, exist_ok=True)
         (shared_dir / "target_profile.md").write_text("# Target Profile\n\nBounds.\n", encoding="utf-8")
         (shared_dir / "run_item13_valid.sh").write_text("#!/usr/bin/env bash\necho hi\n", encoding="utf-8")
-        shared_keys = [e.key for e in SharedDocs(wf.session_directory).list_entries()]
-        if "shared/target_profile.md" not in shared_keys or "shared/run_item13_valid.sh" in shared_keys:
-            raise AssertionError(f"Expected per-item wrapper filtered from SharedDocs: {shared_keys}")
+        (shared_dir / "benchmarks").mkdir(parents=True, exist_ok=True)
+        for idx in range(1, 15):
+            (shared_dir / "benchmarks" / f"verify_item{idx}_probe.py").write_text(
+                f"# Item {idx} throwaway\n", encoding="utf-8"
+            )
+        (shared_dir / "benchmarks" / "attention_probe.py").write_text(
+            "# Reusable attention probe\n", encoding="utf-8"
+        )
+        (shared_dir / "tools").mkdir(parents=True, exist_ok=True)
+        (shared_dir / "tools" / "warm_weights.py").write_text("# Warm weights\n", encoding="utf-8")
+        (shared_dir / "sim").mkdir(parents=True, exist_ok=True)
+        (shared_dir / "sim" / "replay_sim.py").write_text("# Trace replay\n", encoding="utf-8")
+        sd = SharedDocs(wf.session_directory)
+        sd.append_message(sender="explorers/explorer-1", scope="global", audience="global", message="Ready")
+        shared_keys = [e.key for e in sd.list_entries()]
+        prompt_sel, prompt_omitted = sd.prompt_entries(limit=8)
+        prompt_keys = {e.key for e in prompt_sel}
+        if (
+            "shared/target_profile.md" not in shared_keys
+            or "shared/run_item13_valid.sh" in shared_keys
+            or shared_keys.index("shared/benchmarks/attention_probe.py")
+            > shared_keys.index("shared/benchmarks/verify_item1_probe.py")
+            or "shared/tools/warm_weights.py" not in prompt_keys
+            or "shared/sim/replay_sim.py" not in prompt_keys
+            or "shared/benchmarks/attention_probe.py" not in prompt_keys
+            or prompt_omitted <= 0
+        ):
+            raise AssertionError(
+                f"Expected balanced capability-first SharedDocs prompt index, got keys={shared_keys}, prompt={prompt_keys}, omitted={prompt_omitted}"
+            )
+        from forersi.workflows.default.reference_adoption import (
+            copy_reference_shared_docs,
+        )
+
+        copied_ref_shared = wf.session_directory / "copied-shared"
+        copy_reference_shared_docs(
+            wf.session_directory,
+            copied_ref_shared,
+            dest_session_dir=wf.session_directory.parent / "next-sess",
+        )
+        if (
+            not (copied_ref_shared / "tools" / "warm_weights.py").is_file()
+            or not (copied_ref_shared / "benchmarks" / "attention_probe.py").is_file()
+            or (copied_ref_shared / "benchmarks" / "verify_item1_probe.py").exists()
+            or (copied_ref_shared / "messages").exists()
+        ):
+            raise AssertionError("Expected `copy_reference_shared_docs` to keep reusable modules while skipping messages and `item<N>` scripts.")
 
         tool_line = format_transcript_tool_call(
             {
@@ -5110,8 +5233,8 @@ def verify_builtin_workflows_and_prompts() -> None:
             "supervisor/system": rsi_wf.render_role_prompt(
                 "supervisor/system.j2", {"role_name": "Supervisor"}
             ),
-            "supervisor/bootstrap": rsi_wf.render_role_prompt(
-                "supervisor/bootstrap.j2",
+            "supervisor/supervise_bootstrap": rsi_wf.render_role_prompt(
+                "supervisor/supervise.j2",
                 {
                     "revision": 1,
                     "task_file": scratch / "task.md",
@@ -6446,6 +6569,78 @@ async def verify_directory_workflow_and_live_switching() -> None:
         ):
             raise AssertionError("Overlay rollback must wake immediately during routine debounce")
 
+        snap_blocked = InnerSessionSnapshot(
+            session_name=inner_live_name,
+            session_directory=str(inner_live_dir),
+            exists=True,
+            state="running",
+            baseline_settled=True,
+            total_items=3,
+            experiment_blocker="GPU cleanup unconfirmed on #1",
+        )
+        if "inner_experiment_team_blocked" not in evaluate_wakeup_reasons(
+            snap_base,
+            snap_blocked,
+            event_target=1,
+            baseline_already_seen=True,
+            allow_routine=False,
+        ):
+            raise AssertionError("Inner experiment blocker must wake immediately during routine debounce")
+        snap_stage = InnerSessionSnapshot(
+            session_name=inner_live_name,
+            session_directory=str(inner_live_dir),
+            exists=True,
+            state="running",
+            baseline_settled=True,
+            total_items=3,
+            stage_evaluations_count=1,
+        )
+        if "inner_progress_advanced(settled=+0,failed=+0,stages=+1)" not in evaluate_wakeup_reasons(
+            snap_base,
+            snap_stage,
+            event_target=1,
+            baseline_already_seen=True,
+            allow_routine=True,
+        ):
+            raise AssertionError("Expected progressive stage evaluation delta to trigger inner wakeup")
+        if (
+            "shared_directory" not in inner_ctx
+            or "nodes_summary" not in inner_ctx
+            or "stateful_role_resets" not in inner_ctx
+            or any("all_transcript_paths" not in row for row in inner_ctx["agent_conversations"])  # type: ignore[union-attr]
+        ):
+            raise AssertionError(f"Expected enriched `build_inner_session_context` fields, got: {inner_ctx}")
+        from forersi.workflows.rsi_default.subflows.supervision_subflow import (
+            resolve_supervision_wait_bounds,
+            settlement_reserve_seconds,
+        )
+
+        budget_rev_sub = ev_rev.task_submission.model_copy(
+            update={
+                "constraints": ev_rev.task_submission.constraints.model_copy(
+                    update={"time_budget": 3600}
+                )
+            }
+        )
+        budget_wf = forersi.RsiDefaultWorkflow(
+            WorkflowConfig(workflow_name="rsi-default"),
+            ev_outputs / "budget-clamp-check",
+            cache_directory=scratch / "cache",
+        )
+        budget_rev = budget_wf.task.publish_task(budget_rev_sub)
+        budget_wf.task.base_elapsed_seconds = 2300.0
+        clamped_t, _ = resolve_supervision_wait_bounds(
+            budget_wf,
+            budget_rev,
+            requested_seconds=1800,
+            pre_deadline_woken=False,
+        )
+        expected_clamped = 1300.0 - settlement_reserve_seconds(3600.0)
+        if abs(clamped_t - expected_clamped) > 1.0:
+            raise AssertionError(
+                f"Expected pre-deadline clamp ~{expected_clamped}s before 3600s expiry, got {clamped_t}s"
+            )
+
         # Drive unified `Supervisor` + independent `Checker` loop:
         # Round 1: `Supervisor` allocates `#1` via `create_workflow_candidate`, edits files in place,
         #          hot-switches `inner_live_dir`, and submits `promote_candidate` -> `Checker` rejects (`approved=False`).
@@ -6515,6 +6710,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
         outer_wf.checkpoint.observing_candidate_id = cid
 
         checker_rounds = 0
+        checker_transient_injected = False
 
         async def fake_checker_review(
             revision_arg: Any,
@@ -6523,8 +6719,14 @@ async def verify_directory_workflow_and_live_switching() -> None:
             candidate: Any,
             inner_snapshot: Any,
         ) -> WorkflowCheckDecision:
-            nonlocal checker_rounds
+            nonlocal checker_rounds, checker_transient_injected
             _ = (revision_arg, decision, inner_snapshot)
+            if not checker_transient_injected:
+                checker_transient_injected = True
+                raise forersi.workflow_runtimes.base_agent.AgentTransientTurnError(
+                    "Simulated transient 502 during Checker audit",
+                    rsi_checker,
+                )
             checker_rounds += 1
             if candidate is None or candidate.status != "pending_confirmation":
                 raise AssertionError(f"Expected candidate in `pending_confirmation` during Checker audit: {candidate}")
@@ -6561,13 +6763,26 @@ async def verify_directory_workflow_and_live_switching() -> None:
             candidate_id=cid,
             analysis_summary="Initial boundary-probe upgrade tested on C=16.",
         )
-        done_r1, reasons_r1 = await execute_supervision_decision(
-            outer_wf,
-            ev_rev,
-            promote_r1_decision,
-            supervisor=supervisor,
-            checker=rsi_checker,
-        )
+        import forersi.workflows.rsi_default.subflows.supervision_subflow as rsi_sup_subflow
+
+        orig_subflow_sleep = rsi_sup_subflow.asyncio.sleep
+
+        async def fast_subflow_sleep(delay: float) -> None:
+            await orig_subflow_sleep(0.0 if delay >= 1.0 else delay)
+
+        rsi_sup_subflow.asyncio.sleep = fast_subflow_sleep  # type: ignore[assignment]
+        try:
+            done_r1, reasons_r1 = await execute_supervision_decision(
+                outer_wf,
+                ev_rev,
+                promote_r1_decision,
+                supervisor=supervisor,
+                checker=rsi_checker,
+            )
+        finally:
+            rsi_sup_subflow.asyncio.sleep = orig_subflow_sleep  # type: ignore[assignment]
+        if not checker_transient_injected or checker_rounds != 1:
+            raise AssertionError("Expected transient Checker error to retry Checker in place without rerunning Supervisor")
         if (
             done_r1
             or reasons_r1 != ("checker_rework_requested",)
@@ -6827,6 +7042,52 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 raise AssertionError(
                     "Expected universal workflow-agnostic `AgentTeamGraph` and Supervisor+Checker node header:\n"
                     f"EN:\n{en_team_text}\nZH:\n{zh_team_text}\nPROP:\n{prop_text}\nCUSTOM:\n{custom_meta_text}"
+                )
+
+            from textual.widgets import Static
+
+            from forersi.ui.tui.work_progress.overview_tab import render_overview_view
+
+            rsi_ov_console = Console(file=io.StringIO(), width=120, record=True)
+            rsi_ov_console.print(render_overview_view(ev_app.details))
+            rsi_ov_text = rsi_ov_console.export_text()
+            if (
+                "Inner sessions" not in rsi_ov_text
+                or inner_live_name not in rsi_ov_text
+                or f"#0 → #{cid}" not in rsi_ov_text
+                or "Open →" not in rsi_ov_text
+            ):
+                raise AssertionError(
+                    f"Expected `Inner sessions` summary table in outer RSI Overview, got:\n{rsi_ov_text}"
+                )
+
+            await ev_app.action_open_inner_session(inner_live_name, cid)
+            await pilot.pause()
+            inner_masthead = str(ev_app.query_one("#session-status", Static).render())
+            if (
+                ev_app.is_root_view
+                or ev_app.session_directory.name != inner_live_name
+                or f"← {outer_wf.session_directory.name} · #{cid}" not in inner_masthead
+                or inner_live_name not in inner_masthead
+            ):
+                raise AssertionError(
+                    f"Expected nested RSI drill-down into {inner_live_name} with parent return breadcrumb, got masthead={inner_masthead!r}, dir={ev_app.session_directory}"
+                )
+
+            write_private_text(
+                outer_wf.session_directory / "runtime" / ".view-request",
+                "root\n",
+            )
+            await ev_app.watch_sidebar_view_request()
+            await pilot.pause()
+            if (
+                not ev_app.is_root_view
+                or ev_app.session_directory != outer_wf.session_directory.resolve()
+                or not isinstance(ev_app.selected, ExplorationItem)
+                or ev_app.selected.exploration_id != cid
+            ):
+                raise AssertionError(
+                    f"Expected `.view-request=root` to return to outer RSI node #{cid}, got selected={ev_app.selected!r}"
                 )
 
         # Verify standby role config resolution (`saved_standby_role_configs` + `infer_member_role_name`),
@@ -7580,7 +7841,6 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             member_thread_id,
             open_thread_index,
             register_subagent_thread,
-            restore_member_thread,
         )
 
         hist_tid = "00000000-0000-0000-0000-000000000901"
@@ -7712,21 +7972,9 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             codex_single = collect_single_member_usage(
                 sess, workgroup="explorers", agent="explorer-1", harness="codex"
             )
-            if not restore_member_thread(sess, codex_record, hist_tid) or (
-                member_thread_id(sess, codex_record) != hist_tid
-            ):
-                raise AssertionError("Expected `restore_member_thread` to re-activate stashed Codex thread.")
-            if not restore_member_thread(sess, codex_record, mem_tid) or (
-                member_thread_id(sess, codex_record) != mem_tid
-            ):
-                raise AssertionError("Expected `restore_member_thread` round-trip back to `mem_tid`.")
-            codex_after_restore = collect_single_member_usage(
-                sess, workgroup="explorers", agent="explorer-1", harness="codex"
-            )
-            if codex_after_restore.usage.total_tokens != codex_single.usage.total_tokens:
+            if member_thread_id(sess, codex_record) != mem_tid or codex_single.usage.total_tokens <= 0:
                 raise AssertionError(
-                    "Expected Codex thread restore to preserve monotonic usage with zero double-count: "
-                    f"before={codex_single.usage.total_tokens}, after={codex_after_restore.usage.total_tokens}"
+                    f"Expected Codex active thread `{mem_tid}` with positive monotonic usage, got {codex_single}"
                 )
             write_private_text(
                 agy_tp_1,
@@ -7895,18 +8143,8 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
                     "`pending_step_spawns` across `brain/<uuid> -> conversations/` path migration."
                 )
             agy_rt_probe.dormant = True
-            if not await agy_rt_probe.stash_conversation("node-5"):
-                raise AssertionError("Expected `AntigravityAgentRuntime.stash_conversation` to succeed.")
-            if agy_rt_probe.id_file.is_file() or agy_rt_probe.conversation_id is not None:
-                raise AssertionError("Expected active Antigravity `.id` cleared after stash.")
-            if not await agy_rt_probe.activate_conversation("node-5"):
-                raise AssertionError("Expected `AntigravityAgentRuntime.activate_conversation` to restore `agy_cid_live`.")
-            if agy_rt_probe.conversation_id != agy_cid_live:
-                raise AssertionError(f"Expected restored Antigravity UUID {agy_cid_live}, got {agy_rt_probe.conversation_id}")
-            await agy_rt_probe.stash_conversation("node-5")
-            agy_rt_probe.release_stashed_conversation("node-5")
-            if await agy_rt_probe.activate_conversation("node-5"):
-                raise AssertionError("Expected released Antigravity node scope to return False.")
+            if not agy_rt_probe.id_file.is_file() or agy_rt_probe.conversation_id != agy_cid_live:
+                raise AssertionError("Expected continuous Antigravity `.id` and `conversation_id` preserved.")
             await AntigravityAgentRuntime.remove_workflow_storage(sess)
             if (
                 is_link_or_junction(agy_tp_1.parents[2])
@@ -10338,7 +10576,11 @@ async def verify_checker_pool_and_subagents() -> None:
                 ):
                     await mcp_session.initialize()
                     tool_names = {t.name for t in (await mcp_session.list_tools()).tools}
-                    if "delegate_subagent" not in tool_names or "query_explorations" in tool_names:
+                    if (
+                        "delegate_subagent" not in tool_names
+                        or "send_team_message" not in tool_names
+                        or "query_explorations" in tool_names
+                    ):
                         raise AssertionError(f"Unexpected tool surface on Explorer MCP: {tool_names}")
 
                     sub_started = time.monotonic()
@@ -10544,6 +10786,168 @@ async def verify_checker_pool_and_subagents() -> None:
                         raise AssertionError(
                             f"Expected `max_subagents=0` to block `delegate_subagent`, got {disabled_res}"
                         )
+
+                    # Verify scoped team messaging (`workgroup`, `global`, `member`), dormant-parked
+                    # inbox delivery, `Checker` blind isolation, and role-filtered `common/user.j2`.
+                    from forersi.workflows.default.agents.experimenter.agent import (
+                        ExperimenterAgent,
+                    )
+
+                    exp_msg_wg = wf.workgroups.ensure("experimenters")
+                    exp_peer = ExperimenterAgent(
+                        "experimenter-1",
+                        exp_msg_wg,
+                        AgentConfig(harness="pi", model="gpt-5.4"),
+                        workflow=wf,
+                    )
+                    exp_msg_wg.agents[exp_peer.agent_name] = exp_peer
+                    chk_msg_wg = wf.workgroups.ensure("checkers")
+                    blind_chk = HeadlessChecker(
+                        "checker-1",
+                        chk_msg_wg,
+                        AgentConfig(harness="codex", model="gpt-5.4"),
+                        workflow=wf,
+                    )
+                    chk_msg_wg.agents[blind_chk.agent_name] = blind_chk
+
+                    parked_ex = spawned_explorers[-1]
+                    await parked_ex.park_in_place()
+                    write_private_text(
+                        wf.shared_directory / "target_profile.md",
+                        "# Target Profile\n\nBaseline Roofline bounds.\n",
+                    )
+                    write_private_text(
+                        wf.shared_docs.workgroup_directory("experimenters") / "locks.md",
+                        "# Experimenter Locks\n\nAtomic GPU0..3 reservation verified live.\n",
+                    )
+
+                    wg_msg_res = await mcp_session.call_tool(
+                        "send_team_message",
+                        {
+                            "scope": "workgroup",
+                            "message": "Fused QKV probe confirmed 1.8x floor; skip naive split.",
+                        },
+                    )
+                    if wg_msg_res.is_error:
+                        raise AssertionError(f"Workgroup `send_team_message` failed: {wg_msg_res}")
+                    wg_msg_payload = json.loads(wg_msg_res.content[0].text)
+                    expected_wg_recipients = {
+                        ex.get_full_name() for ex in spawned_explorers if ex is not claude_ex
+                    }
+                    if (
+                        wg_msg_payload["scope"] != "workgroup"
+                        or wg_msg_payload["audience"] != "explorers"
+                        or set(wg_msg_payload["delivered_to"]) != expected_wg_recipients
+                        or not parked_ex.inbox
+                        or exp_peer.inbox
+                        or blind_chk.inbox
+                    ):
+                        raise AssertionError(
+                            f"Unexpected `workgroup` delivery or isolation breach: {wg_msg_payload}, "
+                            f"parked_inbox={parked_ex.inbox}, exp_inbox={exp_peer.inbox}, chk_inbox={blind_chk.inbox}"
+                        )
+
+                    await wf.send_team_message(
+                        sender=exp_peer,
+                        scope="workgroup",
+                        message="Live bring-up verified progressive default on gpu0.",
+                    )
+                    dm_peer = next(
+                        ex for ex in spawned_explorers if ex not in (claude_ex, parked_ex)
+                    )
+                    dm_res = await mcp_session.call_tool(
+                        "send_team_message",
+                        {
+                            "scope": "member",
+                            "target": dm_peer.agent_name,
+                            "message": "Coordinate RoPE layout with #1.",
+                        },
+                    )
+                    glob_res = await mcp_session.call_tool(
+                        "send_team_message",
+                        {
+                            "scope": "global",
+                            "message": "Shared fast probe available at shared/qkv_probe.py.",
+                        },
+                    )
+                    if dm_res.is_error or glob_res.is_error:
+                        raise AssertionError(f"Direct/global `send_team_message` failed: {dm_res} / {glob_res}")
+                    glob_payload = json.loads(glob_res.content[0].text)
+                    if (
+                        "experimenters/experimenter-1" not in glob_payload["delivered_to"]
+                        or "checkers/checker-1" in glob_payload["delivered_to"]
+                        or blind_chk.inbox
+                    ):
+                        raise AssertionError(
+                            f"Expected `global` message to reach Experimenter while isolating Checker: {glob_payload}"
+                        )
+
+                    chk_reject_wg = await mcp_session.call_tool(
+                        "send_team_message",
+                        {"scope": "workgroup", "target": "checkers", "message": "No lobby."},
+                    )
+                    chk_reject_dm = await mcp_session.call_tool(
+                        "send_team_message",
+                        {"scope": "member", "target": "checkers/checker-1", "message": "No lobby."},
+                    )
+                    if not chk_reject_wg.is_error or not chk_reject_dm.is_error:
+                        raise AssertionError("Expected Checker targets to reject team messages.")
+
+                    other_ex = next(
+                        ex
+                        for ex in spawned_explorers
+                        if ex not in (claude_ex, parked_ex, dm_peer)
+                    )
+                    dm_rendered = wf.render_role_prompt(
+                        "common/user.j2",
+                        {
+                            "viewer_workgroup": "explorers",
+                            "viewer_member": dm_peer.get_full_name(),
+                        },
+                    )
+                    other_ex_rendered = wf.render_role_prompt(
+                        "common/user.j2",
+                        {
+                            "viewer_workgroup": "explorers",
+                            "viewer_member": other_ex.get_full_name(),
+                        },
+                    )
+                    exp_rendered = wf.render_role_prompt(
+                        "common/user.j2",
+                        {
+                            "viewer_workgroup": "experimenters",
+                            "viewer_member": exp_peer.get_full_name(),
+                        },
+                    )
+                    chk_rendered = wf.render_role_prompt(
+                        "common/user.j2",
+                        {
+                            "viewer_workgroup": "checkers",
+                            "viewer_member": blind_chk.get_full_name(),
+                            "include_shared_messages": False,
+                        },
+                    )
+                    oversight_keys = {e.key for e in wf.shared_docs.list_entries()}
+                    if (
+                        "[workgroup:explorers]" not in dm_rendered
+                        or f"[member:{dm_peer.get_full_name()}]" not in dm_rendered
+                        or "workgroup:experimenters" in dm_rendered
+                        or f"member:{dm_peer.get_full_name()}" in other_ex_rendered
+                        or "[workgroup:experimenters]" not in exp_rendered
+                        or "locks.md" not in exp_rendered
+                        or "workgroup:explorers" in exp_rendered
+                        or "target_profile.md" not in chk_rendered
+                        or "messages/" in chk_rendered
+                        or "locks.md" in chk_rendered
+                        or len(oversight_keys) < 5
+                    ):
+                        raise AssertionError(
+                            f"Scoped `common/user.j2` visibility mismatch:\ndm={dm_rendered}\n"
+                            f"other={other_ex_rendered}\nexp={exp_rendered}\nchk={chk_rendered}"
+                        )
+                    await wf.agent_scheduler.reactivate_agent(parked_ex)
+                    exp_msg_wg.agents.clear()
+                    chk_msg_wg.agents.clear()
                 await wf.tool_mcp_host.unpublish(mcp_server)
         finally:
             claude_ex.current_exploration_item_id = None
@@ -11513,7 +11917,7 @@ async def verify_checker_pool_and_subagents() -> None:
             or max_pre_baseline_explorers < 1
             or max_pre_baseline_explorers > 4
             or len(propose_calls_by_agent) != 4
-            or explorer_reset_calls < 1
+            or explorer_reset_calls != 0
             or "host=zxcpu1 CUDA_VISIBLE_DEVICES=2 port=30102" not in warm_notes
             or not settled_1.code_workspace_path
             or not Path(settled_1.code_workspace_path).is_dir()
@@ -11595,9 +11999,7 @@ async def verify_checker_pool_and_subagents() -> None:
         test_slot.idle_search_state = None
         test_slot.enter_conclude(cont_parent_id)
         orig_conclude_exploration = slot_ex.conclude_exploration
-        orig_activate_conversation = slot_ex.activate_conversation
         orig_reset_conversation = slot_ex.reset_conversation
-        activated_scopes: list[str] = []
         reset_calls = 0
 
         async def stub_conclude_continue(item_id_arg: str, feedback_arg: str | None) -> ConclusionDecision:
@@ -11612,32 +12014,50 @@ async def verify_checker_pool_and_subagents() -> None:
                 publish=False,
             )
 
-        async def record_activate(scope_arg: str) -> bool:
-            activated_scopes.append(scope_arg)
-            return True
-
         async def count_reset() -> bool:
             nonlocal reset_calls
             reset_calls += 1
             return False
 
         slot_ex.conclude_exploration = stub_conclude_continue  # type: ignore[method-assign]
-        slot_ex.activate_conversation = record_activate  # type: ignore[method-assign]
         slot_ex.reset_conversation = count_reset  # type: ignore[method-assign]
         try:
-            cont_decision = await sub_wf.exploration.drive_item(
-                test_slot, cont_parent_id, reset_on_entry=True
-            )
+            cont_decision = await sub_wf.exploration.drive_item(test_slot, cont_parent_id)
         finally:
             slot_ex.conclude_exploration = orig_conclude_exploration  # type: ignore[method-assign]
-            slot_ex.activate_conversation = orig_activate_conversation  # type: ignore[method-assign]
             slot_ex.reset_conversation = orig_reset_conversation  # type: ignore[method-assign]
             sub_wf.exploration.settled_candidates_total = saved_settled_total
             sub_wf.exploration.startup_audit_requested = saved_startup_audit
-        if activated_scopes != [f"node-{cont_parent_id}"] or reset_calls != 0:
+        if reset_calls != 0:
             raise AssertionError(
-                f"Expected `drive_item(stage='conclude', reset_on_entry=True)` to resume `node-{cont_parent_id}` "
-                f"without calling `reset_conversation()`, got activated={activated_scopes}, resets={reset_calls}"
+                f"Expected `drive_item(stage='conclude')` to preserve continuous Explorer session without calling `reset_conversation()`, got resets={reset_calls}"
+            )
+        # Also verify in-place `AgentTransientTurnError` survival: exhausting turn retries must keep
+        # stateful agents (`Explorer`, `Watchdog`, `Experimenter`, `Supervisor`) at `AgentState.READY`
+        # instead of `AgentState.FAILED` so workgroups never destroy their live instances or memory.
+        from forersi.workflow_runtimes.base_agent import (
+            AgentState,
+            AgentTransientTurnError,
+        )
+
+        prior_shutting_down = sub_wf.shutting_down
+        sub_wf.shutting_down = False
+        slot_ex.state = AgentState.RUNNING
+        try:
+            await slot_ex.recover_after_turn_error(
+                RuntimeError("503 Service Unavailable: transient upstream EOF"),
+                attempt=slot_ex.TRANSIENT_TURN_RETRY_LIMIT + 1,
+                limit=slot_ex.TRANSIENT_TURN_RETRY_LIMIT,
+                step="select_direction",
+            )
+            raise AssertionError("Expected `recover_after_turn_error` past limit to raise `AgentTransientTurnError`.")
+        except AgentTransientTurnError:
+            pass
+        finally:
+            sub_wf.shutting_down = prior_shutting_down
+        if slot_ex.state != AgentState.READY:
+            raise AssertionError(
+                f"Expected exhausted transient turn error to preserve `AgentState.READY` in place, got {slot_ex.state}"
             )
         if (
             not isinstance(cont_decision, NewExplorationRound)
@@ -12032,13 +12452,47 @@ async def verify_checker_pool_and_subagents() -> None:
             )
         sub_wf.exploration.requested_directions.clear()
 
+        # Verify `run_watchdog_subflow` zero-change timer skip with active leased experiment entries:
+        # when no exploration node changed status/measurements and no wake reason fired, timer expiry
+        # skips the LLM audit cleanly without self-waking or crashing on leased entries.
+        from forersi.workflows.default.subflows.watchdog_subflow import (
+            run_watchdog_subflow,
+        )
+
+        wd_wg.agents[wd1.agent_name] = wd1
+        sub_wf.consume_watchdog_wake_reasons()
+        sub_wf.watchdog_next_interval_seconds = 0.01
+        wd_audit_calls = 0
+
+        async def unexpected_watchdog_audit(*_args: Any, **_kwargs: Any) -> bool:
+            nonlocal wd_audit_calls
+            wd_audit_calls += 1
+            return True
+
+        orig_review_progress = wd1.review_progress
+        wd1.review_progress = unexpected_watchdog_audit  # type: ignore[method-assign]
+        wd_task = asyncio.create_task(run_watchdog_subflow(sub_wf, "ws-sub"))
+        try:
+            await asyncio.sleep(0.05)
+        finally:
+            wd_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await wd_task
+            wd1.review_progress = orig_review_progress  # type: ignore[method-assign]
+            sub_wf.watchdog_next_interval_seconds = None
+            wd_wg.agents.pop(wd1.agent_name, None)
+        if wd_audit_calls != 0:
+            raise AssertionError(
+                f"Expected zero-change Watchdog timer tick to skip LLM audit, got {wd_audit_calls} calls"
+            )
+
         # Verify:
         # (d) Flexible AI-decided `role_allocations` rebalancing via `Watchdog`, parent-relative
         #     workspace change manifests (Git + non-Git CoW, zero inline unified diff hunks), and
         #     in-flight multi-unit utilization accounting (`time_weighted_unit_utilization`);
         # (e) DAG lineage-based `unpromoted_continuation_streak` (zero cross-branch worker-slot
         #     contamination on `start_new_round`, accurate 3-hop cap across worker slots); and
-        # (f) Warm-session `conclude_exploration` context deduplication (`warm_node_session=True`).
+        # (f) Primary-file pointer `conclude_exploration` context deduplication.
         from forersi.workflows.default.subflows.experiment_leases import (
             time_weighted_unit_utilization,
             watchdog_snapshot,
@@ -12150,16 +12604,37 @@ async def verify_checker_pool_and_subagents() -> None:
         del util_before
 
         # Verify lineage-based continuation streak vs unrelated `start_new_round` probes,
-        # plus `needs_entry_reset` checkpoint persistence across `restore_from_checkpoint`.
+        # plus legacy `session_dirty` / `needs_entry_reset` stripping in `load_checkpoint`.
         streak_slot_a = sub_wf.exploration.slot("explorer-1")
         streak_slot_b = sub_wf.exploration.slot("explorer-2")
         ex_a = await sub_wf.exploration.ensure_slot_explorer(streak_slot_a)
         ex_b = await sub_wf.exploration.ensure_slot_explorer(streak_slot_b)
         assert ex_a is not None and ex_b is not None
-        streak_slot_a.enter_conclude("1", needs_entry_reset=True)
-        cp_reset = streak_slot_a.to_checkpoint(sub_wf.exploration_pool)
-        if not cp_reset.needs_entry_reset:
-            raise AssertionError("Expected `needs_entry_reset=True` persisted on `ExplorerSlotCheckpoint`.")
+        legacy_cp_dir = sub_sess / "legacy-cp-session"
+        legacy_cp_file = legacy_cp_dir / "runtime" / "workflow" / "checkpoint.json"
+        legacy_cp_file.parent.mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            legacy_cp_file,
+            json.dumps(
+                {
+                    "explorer_pool_slots": [
+                        {
+                            "explorer_name": "explorer-1",
+                            "stage": "conclude",
+                            "item_id": "1",
+                            "session_dirty": True,
+                            "needs_entry_reset": True,
+                        }
+                    ]
+                }
+            ),
+        )
+        loaded_legacy_cp = load_checkpoint(legacy_cp_dir)
+        if (
+            len(loaded_legacy_cp.explorer_pool_slots) != 1
+            or loaded_legacy_cp.explorer_pool_slots[0].stage != "conclude"
+        ):
+            raise AssertionError(f"Expected `load_checkpoint` to load legacy slot fields cleanly, got {loaded_legacy_cp}")
         streak_slot_a.begin_round()
         for idx in range(3):
             p_ws = sub_wf.workspaces_directory / f"indep-probe-{idx}"
@@ -12245,9 +12720,8 @@ async def verify_checker_pool_and_subagents() -> None:
                         f"Expected 3rd unpromoted continuation hop across worker slots to cap continuation, got stop={stop_txt!r}, out={hop_out}"
                     )
 
-        # Warm vs cold conclusion file pointers: neither warm nor cold turns inline truncated
-        # `record.md` excerpts; warm turns emit `"Resumed warm node session"` while cold turns
-        # list `"Primary node files (read directly on disk):"`.
+        # Conclusion primary file pointers: `conclude_exploration` passes `Primary node files`
+        # paths directly without inlining truncated `record.md` bodies.
         captured_prompts: list[str] = []
         orig_req_sub = ex_a.request_submission
 
@@ -12260,23 +12734,17 @@ async def verify_checker_pool_and_subagents() -> None:
 
         ex_a.request_submission = capture_prompt_only  # type: ignore[method-assign]
         try:
-            ex_a.warm_node_session = True
-            await ExplorerAgent.conclude_exploration(ex_a, "1", None)
-            ex_a.warm_node_session = False
             await ExplorerAgent.conclude_exploration(ex_a, "1", None)
         finally:
-            ex_a.warm_node_session = False
             ex_a.request_submission = orig_req_sub  # type: ignore[method-assign]
         if (
-            len(captured_prompts) != 2
-            or "Resumed warm node session" not in captured_prompts[0]
-            or "Primary node files (read directly on disk):" not in captured_prompts[1]
-            or str(item1_rec_path) not in captured_prompts[1]
+            len(captured_prompts) != 1
+            or "Primary node files (read directly on disk):" not in captured_prompts[0]
+            or str(item1_rec_path) not in captured_prompts[0]
             or "Two-stage fused kernel." in captured_prompts[0]
-            or "Two-stage fused kernel." in captured_prompts[1]
         ):
             raise AssertionError(
-                "Expected warm and cold `conclude_exploration` turns to pass primary file pointers without inlining `record.md`."
+                "Expected `conclude_exploration` to pass primary file pointers without inlining `record.md`."
             )
 
 
@@ -12394,6 +12862,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "5m10s" not in canvas_text
             or "c16 out_tput 1000 tok/s" not in canvas_text
             or "#1 Fused QKV Rope" not in canvas_text
+            or "explorer-1 · claude-opus-5-5" not in canvas_text
             or "9m22s" not in canvas_text
             or "from #0" not in canvas_text
             or "#3 Fused QKV + Batch Coalescer" not in canvas_text
@@ -12416,6 +12885,20 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
 
         selected = app.selected
         original_width, original_height = graph.canvas_width, graph.canvas_height
+        wrapped_reports = [Path(f"watchdog-1-review-{idx}.md") for idx in range(1, 7)]
+        graph.show_items(app.items, app.selected, frozenset(), wrapped_reports)
+        wrapped_text = str(graph.canvas_surface.render())
+        if (
+            graph.canvas_width > original_width
+            or "Watchdog #6" not in wrapped_text
+            or "─╮" not in wrapped_text
+            or "╰─►" not in wrapped_text
+        ):
+            raise AssertionError(
+                f"Expected wrapped Watchdog chain to stay within DAG width ({graph.canvas_width} vs {original_width}) "
+                f"with row-wrap connector:\n{wrapped_text}"
+            )
+        graph.show_items(app.items, app.selected, frozenset(), app.report_paths)
         zoom_out = app.query_one("#graph-zoom-out", Button)
         zoom_in = app.query_one("#graph-zoom-in", Button)
         zoom_reset = app.query_one("#graph-zoom-reset", Button)
@@ -12425,6 +12908,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         if (
             str(zoom_reset.label) != "75%"
             or "(+25%)" not in canvas_75
+            or "explorer-1 · claude" not in canvas_75
             or "#1 #2" not in canvas_75
             or "from #0" in canvas_75
         ):
@@ -12521,6 +13005,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         overview_text = overview_console.export_text()
         if (
             "Maximize single-node output throughput under 256K context." not in overview_text
+            or "explorer-1 · claude-opus-5-5" not in overview_text
             or "◆ agentx-256k-c16" not in overview_text
             or "◆ stress-c32" not in overview_text
             or "1250 (+25%)" not in overview_text
@@ -12614,7 +13099,52 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         if not app.details.record_expanded:
             raise AssertionError("Expected `action_toggle_record` to expand `Design & iteration log`.")
         app.action_toggle_record()
+        from forersi.ui.tui.work_progress.i18n import compact_node_owner_badge
         from forersi.ui.tui.work_progress.node_tabs import format_branch_stop_reason
+
+        sup_badge = compact_node_owner_badge(
+            app,
+            node_1.model_copy(
+                update={
+                    "workgroup_name": "supervisors",
+                    "explorer_name": "supervisor-1",
+                    "explorer_model": "claude-opus-4-6",
+                }
+            ),
+            max_cells=30,
+        )
+        long_badge = compact_node_owner_badge(
+            app,
+            node_1.model_copy(
+                update={
+                    "workgroup_name": "custom",
+                    "explorer_name": "architecture-researcher-12",
+                    "explorer_model": "gemini-3.1-pro-preview",
+                }
+            ),
+            max_cells=24,
+        )
+        reused_badge = compact_node_owner_badge(
+            app,
+            node_1.model_copy(
+                update={
+                    "reused_from": "prev-sess #14",
+                    "explorer_name": "explorer-1",
+                    "explorer_model": "gemini-4-neon",
+                }
+            ),
+            max_cells=30,
+        )
+        if (
+            sup_badge != "supervisor-1 · opus-4.6"
+            or not long_badge.startswith("arch")
+            or "-12 · " not in long_badge
+            or len(long_badge) > 24
+            or reused_badge != "neon"
+        ):
+            raise AssertionError(
+                f"Unexpected workflow-neutral node owner badges: sup={sup_badge!r}, long={long_badge!r}, reused={reused_badge!r}"
+            )
 
         dup_stop_item = node_1.model_copy(
             update={
@@ -12627,6 +13157,20 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 f"Expected deduplicated branch_stop_reason, got {format_branch_stop_reason(app.details, dup_stop_item)!r}"
             )
 
+        from forersi.agent_runtimes.saved_transcript import (
+            normalize_transcript_model_label,
+        )
+        from forersi.ui.tui.work_progress.detail_widgets import normalize_prose_markdown
+
+        if (
+            normalize_transcript_model_label("Gemini 4 Neon (High) high") != "gemini-4-neon · high"
+            or normalize_transcript_model_label("gemini-4-carbon-medium", "medium")
+            != "gemini-4-carbon · medium"
+            or normalize_prose_markdown("- item 1\\n- keep `\\n` literal")
+            != "- item 1\n- keep `\\n` literal"
+        ):
+            raise AssertionError("Unexpected model+effort or prose-newline normalization.")
+
         app.apply_language("zh")
         zh_cost_console = Console(file=io.StringIO(), width=120, record=True)
         zh_cost_console.print(render_cost_view(app.details, app.usage_summary))
@@ -12634,6 +13178,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         if (
             "估算成本" not in zh_cost_text
             or "按角色拆分" not in zh_cost_text
+            or "探索者" not in zh_cost_text
+            or "审查者" not in zh_cost_text
             or "按节点拆分" not in zh_cost_text
             or "成员明细" not in zh_cost_text
             or str(app.query_one("#knowledge-tab").label) != "任务知识库"
@@ -12647,6 +13193,25 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         ):
             raise AssertionError("Expected `#knowledge-tab` and `#shared-tab` labels in English.")
 
+        app.shared_docs.append_message(
+            sender="experimenters/experimenter-1",
+            scope="global",
+            audience="global",
+            message="Progressive harness live-verified on gpu0.",
+        )
+        app.shared_docs.append_message(
+            sender="experimenters/experimenter-1",
+            scope="workgroup",
+            audience="experimenters",
+            message="Lock pool initialized for gpu0..gpu3.",
+        )
+        app.shared_docs.append_message(
+            sender="explorers/explorer-1",
+            scope="member",
+            audience="explorers/explorer-2",
+            message="Sync fused kernel tile width.",
+        )
+        app.shared_entries = app.shared_docs.list_entries()
         app.query_one("#detail-tabs", Tabs).active = "shared-tab"
         await pilot.pause()
         await app.action_toggle_shared_entry("shared/target_profile.md")
@@ -12657,7 +13222,10 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         shared_text = shared_console.export_text()
         if (
             app.details.tab != "shared-tab"
-            or "Message space (1)" not in shared_text
+            or "Global shared (1)" not in shared_text
+            or "Global messages (1)" not in shared_text
+            or "Workgroup · experimenters (1)" not in shared_text
+            or "Direct messages (1)" not in shared_text
             or "profiles (1)" not in shared_text
             or "benchmarks (1)" not in shared_text
             or shared_text.count("Target Model & Roofline Profile") != 1
@@ -12665,7 +13233,21 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "ridge point 161 FLOP/Byte" not in shared_text
             or "print('ok')" not in shared_text
         ):
-            raise AssertionError(f"Expected expanded messages with one document title, got:\n{shared_text}")
+            raise AssertionError(f"Expected expanded scoped message space, got:\n{shared_text}")
+        app.apply_language("zh")
+        shared_zh_console = Console(file=io.StringIO(), width=120, record=True)
+        shared_zh_console.print(app.details.render_shared_view())
+        shared_zh_text = shared_zh_console.export_text()
+        app.apply_language("en")
+        if (
+            "全局共享（1 项）" not in shared_zh_text
+            or "全局消息（1 频道）" not in shared_zh_text
+            or "同组可见 · experimenters（1 项）" not in shared_zh_text
+            or "定向消息（1 频道）" not in shared_zh_text
+            or "基准与验证（1 项）" not in shared_zh_text
+            or "性能画像（1 项）" not in shared_zh_text
+        ):
+            raise AssertionError(f"Expected localized Chinese scoped headings, got:\n{shared_zh_text}")
 
         app.query_one("#detail-tabs", Tabs).active = "knowledge-tab"
         await pilot.pause()
@@ -12694,9 +13276,89 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         ):
             raise AssertionError(f"Expected expanded `Knowledge` content with one title per entry, got:\n{kb_text}")
 
+        if (
+            app.query_one("#graph-tabs").region.y != 0
+            or app.query_one("#graph-tabs").region.right > app.query_one("#session-cost").region.x
+        ):
+            raise AssertionError(
+                f"Expected `#graph-tabs` at top row (y=0) left of `#session-cost`, got "
+                f"tabs={app.query_one('#graph-tabs').region}, cost={app.query_one('#session-cost').region}"
+            )
         graphs_h_before = app.query_one("#graphs").region.height
+        await pilot.click("#charts-graph-tab")
+        await pilot.pause()
+        graphs_h_charts = app.query_one("#graphs").region.height
+        charts_text = str(app.charts_view.render())
+        if (
+            not app.charts_view.display
+            or app.graph.display
+            or app.team_graph.display
+            or graphs_h_charts != graphs_h_before
+            or "Milestones" not in charts_text
+            or "Search trajectory" not in charts_text
+            or "X-axis Time · Step · Cost · Calls · Tokens · Compute" not in charts_text
+            or "X-axis Auto" in charts_text
+            or "PNG ↗" not in charts_text
+            or "#1" not in charts_text
+        ):
+            raise AssertionError(
+                f"Expected side-by-side `Progress charts` tab with 6 X-axes and no `Auto`, got:\n{charts_text}"
+            )
+        app.apply_language("zh")
+        charts_zh_first = str(app.charts_view.render()).splitlines()[0]
+        app.apply_language("en")
+        if (
+            "横轴 时间 · 步次 · 费用 · 轮次 · Token · 算力" not in charts_zh_first
+            or "自动" in charts_zh_first
+        ):
+            raise AssertionError(
+                f"Expected Chinese 6-axis toolbar without `自动`, got: {charts_zh_first!r}"
+            )
+        for axis_mode, expected_token in (
+            ("cost", "$1.52"),
+            ("calls", "calls"),
+            ("tokens", "567K tok"),
+            ("compute", "0"),
+            ("step", "steps"),
+            ("time", "0"),
+        ):
+            app.action_set_chart_axis(axis_mode)
+            rendered_axis = str(app.charts_view.render())
+            if expected_token not in rendered_axis:
+                raise AssertionError(
+                    f"Expected `{expected_token}` on chart axis `{axis_mode}`, got:\n{rendered_axis}"
+                )
+        sel_chart_key = app.charts_view.sync_selection()
+        assert sel_chart_key is not None
+        cost_m_png, cost_s_png = app.charts_view.render_cached_png_pair(sel_chart_key, "cost")
+        if (
+            cost_m_png is None
+            or cost_s_png is None
+            or not cost_m_png.is_file()
+            or not cost_s_png.is_file()
+            or cost_m_png.stat().st_size <= 0
+            or cost_s_png.stat().st_size <= 0
+        ):
+            raise AssertionError("Expected `render_cached_png_pair(..., 'cost')` to write non-empty PNGs.")
+        kitty_marker = session_dir / "runtime" / ".client-kitty"
+        overlay_file = session_dir / "runtime" / ".charts-overlay.json"
+        write_private_text(kitty_marker, "1\n")
+        _ = app.charts_view.render()
+        overlay_data = json.loads(overlay_file.read_text(encoding="utf-8"))
+        kitty_marker.unlink(missing_ok=True)
+        if (
+            not overlay_data.get("visible")
+            or len(overlay_data.get("charts", ())) != 2
+            or not str(overlay_data["charts"][0]["path"]).endswith("-milestones.png")
+            or not str(overlay_data["charts"][1]["path"]).endswith("-search.png")
+        ):
+            raise AssertionError(f"Unexpected Kitty `.charts-overlay.json` payload: {overlay_data}")
+
         await pilot.click("#team-graph-tab")
         await pilot.pause()
+        if json.loads(overlay_file.read_text(encoding="utf-8")).get("visible"):
+            raise AssertionError("Expected leaving `#charts-graph-tab` to hide `.charts-overlay.json`.")
+        overlay_file.unlink(missing_ok=True)
         graphs_h_team = app.query_one("#graphs").region.height
         team_canvas_text = str(app.query_one(AgentTeamGraph).canvas_surface.render())
         if (

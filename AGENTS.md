@@ -20,38 +20,51 @@ runtime (treating a target workflow directory as `#0` and delivering `mature` wo
 `--workflow <dir>` or live hot-switch), and Layer-3 core infrastructure. Read prior history, CI failures, and saved
 session postmortems upfront so past pitfalls are not repeated. Before editing code, revising prompts, or launching expensive runs, iterate in four explicit steps rather than patching
 symptoms, adding prompt slogans, or piling up rigid rules:
-1. Audit actual working logic, time-to-breakthrough, and spend: trace primary timelines, per-role/per-node cost
-   breakdowns, raw agent transcripts, and runtime code end to end to see how long the first substantive breakthrough
-   takes and where wall-clock minutes, turns, and tokens leak (such as unnecessary conversation resets forcing repeated
-   codebase re-reads, high-frequency polling, full-text menu dumps, non-timed startup/warmup drag, and mismatched
-   model/effort tiers).
-2. Define a high-velocity, high-gain, low-cost ideal working state from minute 0 to delivery: drive transitions by
-   readiness events and measured turnaround time rather than clock percentages (full parallel startup with lightweight
-   live focus visibility to prevent blind collisions, preserving author node sessions across turns); pursue step-change
-   breakthroughs by combining external literature/upstream code with lightweight hands-on diagnostic probes on measured
-   bottleneck breakdowns and saved real inputs/traces rather than desk-reading alone (exiting falsified probes at zero
-   heavy-eval cost while allowing promising structural work to iterate cleanly); crush non-timed evaluation overhead
-   upfront in `shared/` via multi-level warm reuse (in-memory assets, persistent compile/JIT caches, calibrated minimal
-   steady-state warmup, and live in-process reuse) with single-boot progressive screening that aborts losers early while
-   promoting winners seamlessly without double-boot penalties, parallelizing conditions across idle units, checking
-   streaming progress periodically throughout long runs using engineering judgment to stop hopeless trajectories early,
-   and updating shared profiles/predictors whenever measured results diverge from expectations; bank single-mechanism
-   wins into `mature` immediately, merge complementary `mature` leaves promptly into one clean trunk, match quotas and
-   model/effort tiers to hardware capacity and role difficulty, and require `Checker` across Layer 1 and Layer 2 to
-   perform quantitative causal verification plus forward logical prediction across unseen boundary states, merge
-   interactions, and full-timeline workflow dynamics.
-3. Remove true runtime blockers openly without adding rigid micro-rules: never try to fix behavioral symptoms with
-   arbitrary word/line caps (which force cryptic abbreviations and penalize deep designs), forced early-second
-   registration deadlines (which create unprobed stub nodes), brittle hardcoded script auto-kill thresholds (which
-   false-kill breakthroughs on startup/arrival jitter), or rigid retry-count bans (which punish ambitious kernels and
-   reward timid tweaks). Instead, remove real code barriers (serial startup locks, one-shot blind timers, gratuitous
-   conversation wipes, prompt text bloat, hardware-mismatched queue caps) and sweep all symmetric paths and sibling
-   states (`run`, `attach`, `standby`, `resume`; running and dormant panes; horizontal and vertical controls) in one
-   pass.
+1. Audit actual working logic, iteration density, time-to-breakthrough, and spend from complete primary records first:
+   always inspect full raw agent transcripts (tracing complete working arcs—never relying on secondary `report.md`
+   summaries first or restricting inspection to tail lines), primary timelines, per-role/per-node cost breakdowns, and
+   runtime code end to end to see why breakthroughs stay conservative and where wall-clock minutes, turns, and tokens
+   leak (such as gratuitous conversation resets forcing repeated codebase re-reads, short-interval polling loops, or
+   routing every idea straight into slow cold-boot full evaluations).
+2. Define a wide-horizon, bold-invention, high-density (`50+` rapid hypothesis cycles per multi-hour run),
+   order-of-magnitude (`10x–100x` toward physical/theoretical limits), low-cost ideal working state from minute 0 to
+   delivery: treat external papers, upstream frontier branches/PRs, and competing open-source systems strictly as the
+   **starting floor** (to map known human baselines and avoid low-level wheel-reinvention), **never the ceiling**—the
+   only true ceiling is the irreducible physical and mathematical floor of the problem. After surveying what the
+   community has achieved, challenge the generality compromises and legacy assumptions that even papers and community
+   SOTA accept, and within fixed task invariants and authorized resources boldly invent original task-specific
+   algorithms, data/state representations, and execution/deployment architectures (isolating one cohesive thesis per
+   branch allows coordinating every module and launch topology layer needed to realize that thesis rather than
+   restricting edits to single-file tweaks); require the lead `Experimenter` at minute 0 (`study_framework`) to
+   execute and debug host locks, warm-reuse/probe tools, and progressive light-to-heavy evaluation flows live end to end
+   before Wave 1 begins so bold high-upside hypotheses fail cheap in seconds while competitive breakthroughs and
+   syntheses enter full canonical benchmarks seamlessly; coordinate across `global`, `workgroup`, and `member` message
+   scopes without polluting independent `Checker` blind audits; preserve one continuous warm conversation across the
+   lifetime of every stateful working role (`Explorer`, `Experimenter`, `Watchdog`, `Supervisor`); bank verified
+   single-thesis wins or clean architectural foundations into `mature` immediately, merge complementary `mature` leaves
+   promptly into one clean trunk, and require `Checker` across Layer 1 and Layer 2 to perform quantitative causal
+   verification plus forward logical prediction across unseen boundary states, merge interactions, and full-timeline
+   workflow dynamics.
+3. Enforce the three-way ownership split—fix deterministic mechanics in workflow code, keep prompts strictly
+   principle-level, and empower autonomous workflow self-repair:
+   - Fix deterministic runtime defects directly in workflow/runtime code (in-place survival across transient network/API
+     blips without marking agents `FAILED` or destroying their instances and memory, continuous `Explorer` sessions
+     without cross-node resets or destructive scope stashes, event-driven process-exit wakeups without hardcoded
+     short-interval polling loops, and non-throttling queue capacities) rather than adding word/line caps, forced
+     early-second deadlines, brittle script kill thresholds, or retry-count bans; sweep all symmetric paths and sibling
+     states (`run`, `attach`, `standby`, `resume`; running and dormant panes; horizontal and vertical controls) in one
+     pass.
+   - Keep prompts focused on timeless, task- and model-independent principles without hard-coding one incident's
+     tactics, magic numbers, or partial-reading shortcuts.
+   - Empower autonomous workflow fault-tolerance and closed-loop self-healing: when runs encounter environment noise,
+     sluggish evaluation funnels, repeated faults, idle polling, or conservative stagnation, roles (`Experimenter`,
+     `Explorer`, `Watchdog`) must diagnose and upgrade shared `shared/` infrastructure, bottleneck profiles, and team
+     quotas/queues on the fly so the workflow heals and accelerates itself during execution.
 4. Stress-test your own proposed design via adversarial forward simulation before shipping or running: explicitly ask
-   "What new failure modes or perverse incentives happen if agents follow this design literally?" and "Are these changes
-   genuinely sufficient to achieve fast, low-cost breakthroughs, or what gap still remains?"—subtracting stacked rules
-   and closing remaining gaps against primary evidence before execution.
+   "What new failure modes or conservative incentives happen if agents follow this design literally?" and "Are these
+   changes genuinely sufficient to sustain `50+` high-velocity iterations and reach `10x–100x` limits at low cost, or
+   what gap still remains?"—subtracting stacked rules and closing remaining gaps against primary evidence before
+   execution.
 
 Keep runtime boundaries deterministic (isolation, atomic leases, persistence, budgets) while leaving research and
 scheduling judgment to models: `Experimenter`s self-select from the full pending queue (claiming warm-compatible/high-value
@@ -76,10 +89,12 @@ operator—act as a skeptical technical lead rather than a passive status report
   (`value=None`) and never pollute `best_value` or `best_reference_value`; if an active inner session's
   `ExplorationPool` is already poisoned by a broken `#0` ruler, stop it after landing the workflow fix and relaunch
   cleanly.
-- Atomic component ablation, shared harness ownership, and monotonic `mature` stepping stones: verify cheap offline
+- Atomic component ablation, standardized `shared/` tooling, and monotonic `mature` stepping stones: verify cheap offline
   checks and standalone single-component A/B benchmarks run before long evaluations (never bundling un-ablated multi-change
-  diffs or falsified `retired` mechanisms, and keeping server/eval execution in one `Experimenter`-owned shared harness
-  rather than fragile per-node probe scripts), bank verified single-mechanism or condition-scoped wins into `mature`
+  diffs or falsified `retired` mechanisms, and standardizing diagnostic probes, parity verifiers, fixtures, and
+  server/eval harnesses as capability-named, `--workspace`-parameterized `shared/` modules and `shared_cache` assets
+  rather than duplicating throwaway per-node `verify_item<N>` scripts), bank verified single-mechanism or
+  condition-scoped wins into `mature`
   immediately before synthesis, balance `Explorer`-to-`Experimenter` quotas/spend against physical hardware
   (`experiment_unit_seconds / (elapsed_seconds * total_units)`), and never reduce Layer-2 workflow evolution to piling
   up static workspace AST/regex linters.
@@ -182,22 +197,25 @@ Trace the complete execution and cleanup path across owning modules before editi
   store writes—never add MCP wrappers around CLI commands (`forersi run --detach`, `forersi stop`, `forersi resume`),
   control files (`runtime/.workflow-switch`), workspace file copies, local preflight scripts, or log/source inspection
   that agents can run directly in Bash or Python.
-- Design role prompts from a blank slate with clean `system` vs `<step>` division, periodic first-principles rethink cues, and zero backend/incident coupling:
+- Design role prompts from a blank slate with clean `system` vs `<step>` division, decision-point principle anchoring, and zero backend/incident coupling:
   when writing or revising prompts, code, or docs, do not get anchored on compressing old paragraphs line by line or
   preserving string-matching scars from past postmortems—after checking historical rationale, step back to zero and ask
-  what a strong model actually cannot infer on its own. Place durable role identity, session file layout, and hard state
-  contracts once in the prompt-cached `system.j2` charter (short plain sentences, zero magic timing thresholds or `DO NOT`
-  walls), and keep per-turn `<step>.j2` prompts focused on live turn state, decision boundaries, tool submission
-  contracts, and brief stage-appropriate cues to step out of local inertia and rethink from universal working principles
-  (understanding target design motivation, consulting external literature/upstream code, checking full modules/callers and
-  active-path execution, and streamlining non-timed evaluation overhead)—without repeating `system.j2` boilerplate or
-  prescribing concrete domain tricks that constrain model judgment. Pass primary file paths directly in prompts (backed by
-  a 1-line `<session>/shared/` file index) rather than inlining truncated file or diff excerpts or forking raw transcripts,
-  and preserve continuous auto-compacted conversations across turns (reconnecting in place on `pending_tool_refresh` and
-  reserving `reset_conversation()` strictly for independent `Checker` audits and fresh `Explorer` nodes). Never hard-code
-  one harness's file name (such as `agy`'s `transcript.jsonl` vs `pi`/`codex`/`claude` JSONL layouts), one target engine's
-  endpoint/flag (such as SGLang's `/flush_cache`), or named optimization recipes into general prompts, cross-harness
-  runtime helpers, or shared docs.
+  what a strong model actually needs across a 50-turn auto-compacted trajectory. Place durable role identity, session
+  file layout, and hard state contracts once in the prompt-cached `system.j2` charter (short plain sentences, zero magic
+  timing thresholds or `DO NOT` walls), and right at the decision/submission boundary of each `<step>.j2` prompt,
+  re-anchor the few timeless, task-independent working principles governing that exact decision (`10x–100x` physical-limit
+  ambition & external learning, rapid layered falsification & warm reuse before heavy runs, complete primary-evidence
+  inspection & forward logical prediction, and autonomous workflow self-repair)—never prescribing concrete domain tricks,
+  task-specific thresholds, or partial-inspection shortcuts (such as "only read the tail") that constrain model judgment.
+  Pass primary file paths directly in prompts (backed by a scope-filtered 1-line `<session>/shared/` file index across
+  `global`, `workgroup`, and `member` channels) rather than inlining
+  truncated file or diff excerpts or forking raw transcripts, and preserve one continuous auto-compacted conversation
+  across the full lifetime of every stateful working role (`Explorer`, `Experimenter`, `Watchdog`, `Supervisor`—recovering
+  `AgentTransientTurnError` in place without destroying the member, never emptying active context on scope snapshots,
+  reconnecting in place on `pending_tool_refresh`, and reserving `reset_conversation()` strictly for independent blind
+  `Checker` audits). Never hard-code one harness's file name (such as `agy`'s `transcript.jsonl` vs `pi`/`codex`/`claude`
+  JSONL layouts), one target engine's endpoint/flag (such as SGLang's `/flush_cache`), or named optimization recipes into
+  general prompts, cross-harness runtime helpers, or shared docs.
 - Respect workflow SDK contracts: register every role in `BaseWorkflow.agent_roles`, accept
   `(self, agent_name, workgroup, agent_config, *, workflow)` in `BaseAgent` subclasses, and set `self.system_prompt`
   in `__init__` before the scheduler starts the native pane. Pre-declare single-submission step schemas in

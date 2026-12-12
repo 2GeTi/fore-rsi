@@ -101,34 +101,46 @@ class WatchdogAgent(BaseAgent):
                 }
                 for alloc in allocs
             ]
-        prompt = self.workflow.render_role_prompt("watchdog/review.j2", {
-            "revision": revision.revision_number,
-            "task_file": revision.revision_file_path.resolve(),
-            "wake_reasons": wake_reasons,
-            "shard_focus": shard_focus,
-            "pool": self.workflow.exploration_pool,
-            "comparison_catalog": self.workflow.exploration_pool.comparison_catalog(),
-            "team_configuration": {
-                "role_quotas": role_quotas_snapshot,
-                "role_allocations": role_allocations_snapshot,
-                "experiment_resource_units": dict(self.workflow.experiments.resource_units),
-            },
-            "experiment_runtime": watchdog_snapshot(self.workflow.experiments),
-            "budget_status": self.workflow.task.budget_status(),
-            "usage_summary": {
-                "total": usage.total.to_dict(),
-                "by_role": {role: u.to_dict() for role, u in usage.by_role.items()},
-                "by_model": {model: u.to_dict() for model, u in usage.by_model.items()},
-                "unpriced_models": list(usage.unpriced_models),
-                "active_seconds": round(usage.active_seconds, 1) if usage.active_seconds else 0,
-                "experiment_seconds": usage.experiment_seconds,
-                "experiment_unit_seconds": usage.experiment_unit_seconds,
-            },
-            "members": self.conversation_records(),
-            "reports": self.reports.list(),
-            "review_path": self.review_path,
-            "tool": WatchdogReportSubmission.tool_name,
-        })
+        prompt = merge_prompts(
+            [
+                self.workflow.render_role_prompt("common/user.j2"),
+                self.workflow.render_role_prompt(
+                    "watchdog/review.j2",
+                    {
+                        "revision": revision.revision_number,
+                        "task_file": revision.revision_file_path.resolve(),
+                        "wake_reasons": wake_reasons,
+                        "shard_focus": shard_focus,
+                        "pool": self.workflow.exploration_pool,
+                        "comparison_catalog": self.workflow.exploration_pool.comparison_catalog(),
+                        "team_configuration": {
+                            "role_quotas": role_quotas_snapshot,
+                            "role_allocations": role_allocations_snapshot,
+                            "experiment_resource_units": dict(
+                                self.workflow.experiments.resource_units
+                            ),
+                        },
+                        "experiment_runtime": watchdog_snapshot(self.workflow.experiments),
+                        "budget_status": self.workflow.task.budget_status(),
+                        "usage_summary": {
+                            "total": usage.total.to_dict(),
+                            "by_role": {role: u.to_dict() for role, u in usage.by_role.items()},
+                            "by_model": {model: u.to_dict() for model, u in usage.by_model.items()},
+                            "unpriced_models": list(usage.unpriced_models),
+                            "active_seconds": (
+                                round(usage.active_seconds, 1) if usage.active_seconds else 0
+                            ),
+                            "experiment_seconds": usage.experiment_seconds,
+                            "experiment_unit_seconds": usage.experiment_unit_seconds,
+                        },
+                        "members": self.conversation_records(),
+                        "reports": self.reports.list(),
+                        "review_path": self.review_path,
+                        "tool": WatchdogReportSubmission.tool_name,
+                    },
+                ),
+            ]
+        )
         self.review_revision = revision
 
         async def validate_report(sub: WatchdogReportSubmission) -> WatchdogReportSubmission:

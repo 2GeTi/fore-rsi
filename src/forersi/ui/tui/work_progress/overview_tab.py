@@ -49,9 +49,8 @@ from .i18n import (
     DisplayStatus,
     classify_measurement_gain,
     compact_metric_unit,
-    compact_model_badge,
+    compact_node_owner_badge,
     resolve_node_display_color,
-    resolve_node_role_model,
 )
 
 if TYPE_CHECKING:
@@ -149,6 +148,80 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                 )
             )
 
+    # Section 2b: Subordinate task sessions run/managed by an outer RSI workflow.
+    inner_sessions = (
+        getattr(app, "root_inner_sessions", ())
+        if getattr(app, "is_root_view", True)
+        else ()
+    )
+    if inner_sessions:
+        if parts:
+            parts.append(Text(""))
+        parts.append(
+            section_heading(
+                app.tr("Inner sessions"),
+                app.tr("{count} sessions").format(count=len(inner_sessions)),
+            )
+        )
+        sess_grid = Table.grid(padding=(0, 2))
+        sess_grid.add_column(no_wrap=True)
+        sess_grid.add_column(no_wrap=True)
+        sess_grid.add_column(no_wrap=True)
+        sess_grid.add_column(no_wrap=True)
+        state_labels = {
+            "running": app.tr("Running"),
+            "stopped": app.tr("Paused"),
+            "paused": app.tr("Paused"),
+            "completed": app.tr("Completed"),
+            "failed": app.tr("Failed"),
+            "interrupted": app.tr("Interrupted"),
+        }
+        for sess in inner_sessions:
+            ret_node = sess.primary_node_id or ""
+            click_meta = {"@click": f"app.open_inner_session({sess.name!r}, {ret_node!r})"}
+            name_cell = Text("  ")
+            dot = "● " if sess.live else "○ "
+            name_cell.append(
+                f"{dot}{sess.name}",
+                style=Style(
+                    color=COLOR_SKY if sess.live else COLOR_BLUE,
+                    bold=True,
+                    meta=click_meta,
+                ),
+            )
+            node_cell = Text()
+            if sess.node_ids:
+                chain = " → ".join(f"#{nid}" for nid in sess.node_ids)
+                node_cell.append(chain, style=f"bold {COLOR_BLUE}" if sess.live else "dim")
+                if sess.primary_node_name:
+                    clean_nm = " ".join(sess.primary_node_name.split())
+                    if len(clean_nm) > 28:
+                        clean_nm = clean_nm[:27] + "…"
+                    node_cell.append(f" {clean_nm}", style="" if sess.live else "dim")
+            else:
+                node_cell.append("—", style="dim")
+
+            state_text = state_labels.get(sess.state, sess.state or "—")
+            if sess.inner_node_count > 0:
+                counts_text = (
+                    app.tr("{total} nodes ({mature} mature)").format(
+                        total=sess.inner_node_count,
+                        mature=sess.inner_mature_count,
+                    )
+                    if sess.inner_mature_count > 0
+                    else app.tr("{total} nodes").format(total=sess.inner_node_count)
+                )
+                progress_str = f"{state_text} · {counts_text}"
+            else:
+                progress_str = state_text
+            prog_cell = Text(progress_str, style=COLOR_SKY if sess.live else "dim")
+            open_cell = Text(
+                app.tr("Open →"),
+                style=Style(color=COLOR_BLUE, meta=click_meta),
+            )
+            sess_grid.add_row(name_cell, node_cell, prog_cell, open_cell)
+        parts.append(MaxWidthBlock(sess_grid, max_width=TABLE_MAX_WIDTH))
+
     # Section 3: Condition-grouped benchmark tables (shown when numeric measurements exist).
     active_conditions = active_benchmark_conditions(details)
     if active_conditions:
@@ -230,13 +303,13 @@ def render_overview_measurements(
         ]
 
         avail_width = details.available_content_width()
-        max_metric_cols = max(2, (avail_width - 26) // 18)
+        max_metric_cols = max(2, (avail_width - 34) // 22)
         chunks = split_balanced_chunks(series, max_metric_cols)
         for chunk_idx, chunk in enumerate(chunks):
             if chunk_idx > 0:
                 blocks.append(Text(""))
             wide_table = len(chunk) >= 3
-            node_max_width = max(24, min(38, avail_width - len(chunk) * 18))
+            node_max_width = max(22, min(36, avail_width - len(chunk) * 20))
             table = Table(
                 expand=wide_table,
                 padding=(0, 1) if len(chunk) >= 5 else (0, 2),
@@ -308,7 +381,25 @@ def render_overview_measurements(
                     )
 
                 cells: list[RenderableType] = [node_cell]
-                for key, item_map, best_col_gain in obs_by_item:
+                row_obs = [item_map.get(eid) for _, item_map, _ in obs_by_item]
+                all_failed = (
+                    eid != BASELINE_ID
+                    and len(row_obs) > 1
+                    and all(
+                        obs is not None
+                        and obs.measurement.status == "failed"
+                        and obs.measurement.value is None
+                        for obs in row_obs
+                    )
+                )
+                for col_idx, (key, item_map, best_col_gain) in enumerate(obs_by_item):
+                    if all_failed:
+                        cells.append(
+                            Text(app.tr("Failed"), style=f"dim {COLOR_ROSE}", no_wrap=True)
+                            if col_idx == 0
+                            else Text("—", style="dim", no_wrap=True)
+                        )
+                        continue
                     cells.append(
                         format_overview_metric_cell(
                             details,
@@ -535,7 +626,7 @@ def append_overview_branch_rows(
                 style=Style(bold=not muted and has_body, dim=muted, meta=click),
             )
 
-        meta_parts: list[str] = []
+        meta_parts: list[Text | str] = []
         if eid == BASELINE_ID:
             meta_parts.append(app.tr("Baseline"))
         elif item.parent_exploration_ids:
@@ -546,8 +637,8 @@ def append_overview_branch_rows(
                 else " ".join(f"#{pid}" for pid in parents[:2]) + " …"
             )
             meta_parts.append(f"← {lineage}")
-        if model_badge := compact_model_badge(resolve_node_role_model(app, item, "explorer")):
-            meta_parts.append(model_badge)
+        if owner_badge := compact_node_owner_badge(app, item, max_cells=32):
+            meta_parts.append(owner_badge)
         if node_sessions := app.node_inner_sessions.get(eid):
             any_live = any(sess.live for sess in node_sessions)
             prefix = (
@@ -556,7 +647,16 @@ def append_overview_branch_rows(
                 else ("● run " if any_live else "run ")
             )
             more = f" +{len(node_sessions) - 1}" if len(node_sessions) > 1 else ""
-            meta_parts.append(f"{prefix}{node_sessions[0].name}{more}")
+            sess_click = {"@click": f"app.open_inner_session({node_sessions[0].name!r}, {eid!r})"}
+            meta_parts.append(
+                Text(
+                    f"{prefix}{node_sessions[0].name}{more}",
+                    style=Style(
+                        color=COLOR_SKY if any_live else COLOR_BLUE,
+                        meta=sess_click,
+                    ),
+                )
+            )
 
         status_text = app.exploration_status_label(status, item)
         inactive = app.inactive_exploration_label(status, item)
@@ -579,7 +679,14 @@ def append_overview_branch_rows(
         if node_secs is not None and node_secs > 0:
             meta_parts.append(format_seconds(node_secs))
 
-        row.append("   " + " · ".join(meta_parts), style="dim")
+        row.append("   ", style="dim")
+        for idx, part in enumerate(meta_parts):
+            if idx > 0:
+                row.append(" · ", style="dim")
+            if isinstance(part, Text):
+                row.append_text(part)
+            else:
+                row.append(part, style="dim")
         blocks.append(MaxWidthBlock(row, max_width=TABLE_MAX_WIDTH))
 
         if summary_line is not None:

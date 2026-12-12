@@ -48,7 +48,6 @@ from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.shared_docs import SharedDocs
 from forersi.workflow_runtimes.task import (
     Task,
     TaskRevision,
@@ -77,7 +76,7 @@ class TaskPoolWorkflow(BaseWorkflow):
     Lifecycle owned by `TaskPoolWorkflow`:
         `__init__` --> bind `Task`, `ExplorationPool`, `SharedDocs`, `KnowledgeBase`, & report dirty triggers
         `start_coordinator_or_standby`
-            +-- `self.standby` --> dormant `Coordinator` + `mount_standby_member_runtimes`
+            +-- `self.standby` --> dormant `Coordinator` + `mount_saved_member_panes`
             +-- active launch  --> focused entry `Coordinator`
         background watchers:
             `watch_stop_requests`   --> `.stop-request` (`pause` | `finish`) -> `request_operator_stop`
@@ -99,8 +98,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         super().__init__(config, session_directory, cache_directory=cache_directory)
         self.workspaces_directory = (self.session_directory / self.WORKSPACES_DIR_NAME).resolve()
         self.overview_report_path = (self.session_directory / "report.md").resolve()
-        self.shared_docs = SharedDocs(self.session_directory)
-        self.shared_directory = self.shared_docs.directory.resolve()
         self.task = Task(self.session_directory, auto_start_clock=False)
         self.exploration_pool = ExplorationPool(
             self.session_directory,
@@ -136,13 +133,11 @@ class TaskPoolWorkflow(BaseWorkflow):
         saved_coordinator_name: str | None = None,
     ) -> CoordinatorT:
         """Start `coordinator_class` live, or mount dormant standby panes when `self.standby` is set."""
-        if self.standby:
-            from forersi.agent_runtimes.saved_transcript import (
-                mount_standby_member_runtimes,
-            )
+        from forersi.agent_runtimes.saved_transcript import mount_saved_member_panes
 
+        if self.standby:
             expected_coord = saved_coordinator_name or coordinator_class.role_name.lower()
-            coordinator, standby_runtimes = await asyncio.gather(
+            coordinator, _ = await asyncio.gather(
                 self.start_entry_agent(
                     coordinator_class,
                     workspace_id,
@@ -150,19 +145,17 @@ class TaskPoolWorkflow(BaseWorkflow):
                     dormant=True,
                     initial_state=AgentState.PAUSED,
                 ),
-                mount_standby_member_runtimes(
+                mount_saved_member_panes(
+                    self.session_directory.name,
                     self.session_directory,
                     workspace_id,
-                    tool_mcp_host=self.tool_mcp_host,
-                    default_harness=self.config.harness_or_default,
-                    role_configs=self.saved_standby_role_configs(),
                     paused_members=self.paused_checkpoint_members(),
+                    role_configs=self.saved_standby_role_configs(),
                     skip_members=(
                         (self.workgroups.global_workgroup.workgroup_name, expected_coord),
                     ),
                 ),
             )
-            self.standby_viewer_runtimes = list(standby_runtimes)
         else:
             coordinator = await self.start_entry_agent(
                 coordinator_class,
@@ -170,6 +163,20 @@ class TaskPoolWorkflow(BaseWorkflow):
                 focus_pane=True,
                 initial_state=None,
             )
+            if self.resume:
+                await mount_saved_member_panes(
+                    self.session_directory.name,
+                    self.session_directory,
+                    workspace_id,
+                    default_state="sleeping",
+                    role_configs=self.saved_standby_role_configs(),
+                    skip_members=(
+                        (
+                            self.workgroups.global_workgroup.workgroup_name,
+                            coordinator.agent_name,
+                        ),
+                    ),
+                )
         self.coordinator = coordinator
         self.workgroups.global_workgroup.saved_agent_names[coordinator_class.role_name] = (
             coordinator.agent_name
@@ -231,7 +238,6 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     async def activate_from_coordinator(self) -> None:
         """Promote a standby or awaiting-update workflow into live `RUNNING` execution."""
-        await self.release_standby_viewer_runtimes(preserve_panes=True)
         self.operator_pause_reason = None
         self.stop_reason = None
         self.can_clear_task_stop = False
@@ -245,9 +251,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.was_activated = True
         self.active_event.set()
         self.save_checkpoint()
-
-    def save_checkpoint(self) -> None:
-        """Persist workflow-specific checkpoint state to disk (overridden by subclasses)."""
 
     async def wait_until_active(self) -> None:
         """Block until `active_event` or `stop_requested` fires."""
@@ -648,7 +651,14 @@ class BaseCoordinatorAgent(BaseAgent):
             return
         prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/user.j2"),
+                self.workflow.render_role_prompt(
+                    "common/user.j2",
+                    {
+                        "viewer_workgroup": self.workgroup.workgroup_name,
+                        "viewer_member": self.get_full_name(),
+                        "include_shared_messages": False,
+                    },
+                ),
                 self.workflow.render_role_prompt(
                     "coordinator/parse_task.j2",
                     {"startup_task_file": str(task_file)},

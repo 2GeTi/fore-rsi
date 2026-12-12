@@ -31,7 +31,6 @@ from forersi.agent_runtimes.authentication import (
 from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
-    sanitize_conversation_scope,
 )
 from forersi.agent_runtimes.context_window import resolve_model_context_window
 from forersi.agent_runtimes.ephemeral import (
@@ -595,65 +594,6 @@ class AntigravityAgentRuntime(AgentRuntime):
             if self.workspace_id is not None and (archived or not self.dormant):
                 await self.suspend_to_dormant_pane()
             return archived
-
-    async def stash_conversation(self, scope: str) -> bool:
-        """Park the active `agy` UUID at `.scope-<scope>.id` while keeping `.history-ids` updated."""
-        safe = sanitize_conversation_scope(scope)
-        async with self.lifecycle, self.message_lock:
-            current_id = self.native_session_id()
-            await self.prepare_for_conversation_reset()
-            self.sync_owned_conversations(current_id)
-            stashed = False
-            if current_id is not None:
-                self.record_history_id(current_id)
-                write_private_text(
-                    self.get_agent_file_path(f".scope-{safe}.id"),
-                    current_id + "\n",
-                )
-                stashed = True
-            self.id_file.unlink(missing_ok=True)
-            self.status_file.unlink(missing_ok=True)
-            self.conversation_id = None
-            self.transcript_published = False
-            self.expected_launch_id = None
-            self.reset_subagent_session_watermark()
-            if self.workspace_id is not None and (stashed or not self.dormant):
-                await self.suspend_to_dormant_pane()
-            return stashed
-
-    async def activate_conversation(self, scope: str) -> bool:
-        """Restore `.scope-<scope>.id` into `.id` so `agy` resumes `--conversation=<uuid>`."""
-        safe = sanitize_conversation_scope(scope)
-        async with self.lifecycle, self.message_lock:
-            scope_file = self.get_agent_file_path(f".scope-{safe}.id")
-            if not scope_file.is_file():
-                return False
-            try:
-                restored_id = str(UUID(scope_file.read_text(encoding="utf-8").strip()))
-            except (OSError, ValueError):
-                scope_file.unlink(missing_ok=True)
-                return False
-            current_id = self.native_session_id()
-            await self.prepare_for_conversation_reset()
-            self.sync_owned_conversations(current_id)
-            if current_id is not None:
-                self.record_history_id(current_id)
-            self.record_history_id(restored_id)
-            write_private_text(self.id_file, restored_id + "\n")
-            scope_file.unlink(missing_ok=True)
-            self.status_file.unlink(missing_ok=True)
-            self.conversation_id = restored_id
-            self.transcript_published = False
-            self.expected_launch_id = None
-            self.reset_subagent_session_watermark()
-            if self.workspace_id is not None:
-                await self.suspend_to_dormant_pane()
-            return True
-
-    def release_stashed_conversation(self, scope: str) -> None:
-        """Remove `.scope-<scope>.id` while preserving `.history-ids` and transcript mirrors."""
-        safe = sanitize_conversation_scope(scope)
-        self.get_agent_file_path(f".scope-{safe}.id").unlink(missing_ok=True)
 
     async def wait_for_operator_turn(self) -> None:
         """Wait for any running manual operator turn to settle before arming workflow step tools."""

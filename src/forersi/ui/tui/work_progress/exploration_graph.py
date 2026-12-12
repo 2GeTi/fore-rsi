@@ -52,10 +52,9 @@ from .i18n import (
     NodeInnerSession,
     classify_measurement_gain,
     compact_metric_unit,
-    compact_model_badge,
+    compact_node_owner_badge,
     measurement_parent_gains,
     resolve_node_display_color,
-    resolve_node_role_model,
 )
 
 __all__ = [
@@ -81,9 +80,12 @@ type GraphNode = ExplorationItem | Path
 
 BOX_WIDTH = 38
 INNER_WIDTH = BOX_WIDTH - 4
+MAX_ELASTIC_BOX_WIDTH = 54
 CARD_HEIGHT = 5
 MAX_CARD_METRIC_ROWS = 3
-WATCHDOG_CARD_HEIGHT = 4
+WATCHDOG_BOX_WIDTH = 20
+WATCHDOG_CARD_HEIGHT = 3
+WATCHDOG_GUTTER_WIDTH = 5
 GUTTER_WIDTH = 12
 COLUMN_STEP = BOX_WIDTH + GUTTER_WIDTH
 ROW_GAP = 1
@@ -300,7 +302,7 @@ class ExplorationGraph(CanvasPanScrollView):
         self.cell_bit_lineages: dict[tuple[int, int, int], set[tuple[str, str]]] = defaultdict(set)
         self.node_wire_rows: dict[str, set[int]] = defaultdict(set)
         self.edge_arrows: set[tuple[int, int]] = set()
-        self.node_boxes: dict[tuple[int, int], Text] = {}
+        self.node_boxes: dict[tuple[int, int], tuple[int, Text]] = {}
         self.cards: list[RenderedCard] = []
         self.active_nodes: list[RenderedCard] = []
         self.canvas_rows: list[Text] = []
@@ -330,6 +332,7 @@ class ExplorationGraph(CanvasPanScrollView):
 
         Rendering & animation pipeline:
             `layout(items, hidden)` (shared `(parent, depth)` skip trunks + barycenter ordering)
+                --> resolve per-column elastic `column_widths` (`[box_width .. max_box_width]`)
                 --> assign departure channels & multi-parent `merge_x` collectors (`╮ / ├► / ╯`)
                 --> rasterize `┄ #parent ┄` skip bridges, orthogonal connectors, and `╪` crossings
                 --> build structured exploration cards & Watchdog chain cards
@@ -339,16 +342,19 @@ class ExplorationGraph(CanvasPanScrollView):
         scale = self.zoom_percent / 100
         is_mini = self.zoom_percent <= 50
         is_compact = self.zoom_percent < 100
-        box_width = self.box_width
+        min_box_width = self.box_width
+        max_box_width = self.max_box_width
         # Leave room for edge lanes, merge collectors, and arrowheads at compact zooms.
         gutter_width = (
             7 if is_mini else (9 if is_compact else max(7, round(GUTTER_WIDTH * scale)))
         )
-        column_step = box_width + gutter_width
+        column_step = min_box_width + gutter_width
         card_height = (
             3 if is_mini else (4 if is_compact else max(4, round(CARD_HEIGHT * scale)))
         )
-        watchdog_height = 3 if is_mini else max(4, round(WATCHDOG_CARD_HEIGHT * scale))
+        watchdog_box_width = max(18, round(WATCHDOG_BOX_WIDTH * scale))
+        watchdog_gutter = 4 if is_mini else max(5, round(WATCHDOG_GUTTER_WIDTH * scale))
+        watchdog_height = WATCHDOG_CARD_HEIGHT
         row_gap = 1 if scale <= 1 else max(1, round(ROW_GAP * scale))
         by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
         statuses: dict[str, DisplayStatus] = {
@@ -369,19 +375,100 @@ class ExplorationGraph(CanvasPanScrollView):
         self.selected = selected
         selected_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
         selected_report = selected if isinstance(selected, Path) else None
-        body_rows_by_key: dict[str, tuple[tuple[str, str], ...]] = {
-            key: self.zoom_card_body_rows(item, statuses.get(key))
+        live = self.app.show_live_progress
+        provisional_rows_by_key: dict[str, tuple[tuple[str, str], ...]] = {
+            key: self.zoom_card_body_rows(item, statuses.get(key), box_width=max_box_width)
             for key, item in by_id.items()
             if key is not None
         }
-        positions, edges, heights, _, _, edge_lineages = layout(
+        base_positions, edges, heights, _, depths, edge_lineages = layout(
             items,
             hidden,
-            body_row_counts={key: len(rows) for key, rows in body_rows_by_key.items()},
+            body_row_counts={key: len(rows) for key, rows in provisional_rows_by_key.items()},
             column_step=column_step,
             card_height=card_height,
             row_gap=row_gap,
         )
+
+        # Resolve per-column elastic widths bounded to `[min_box_width, max_box_width]`.
+        column_widths: dict[int, int] = defaultdict(lambda: min_box_width)
+        if base_positions:
+            for key in base_positions:
+                depth = depths[key]
+                if not isinstance(key, str) or is_mini or min_box_width >= max_box_width:
+                    column_widths[depth] = max(column_widths[depth], min_box_width)
+                    continue
+                item = by_id.get(key)
+                status = statuses.get(key)
+                subtitle, _ = styles.get(key, ("External reference", "default"))
+                glyph = STATUS_GLYPHS.get(status, "◦") if status is not None else "◦"
+                label = (
+                    self.app.exploration_status_label(status, item)
+                    if status is not None
+                    else self.app.tr(subtitle)
+                )
+                status_label = format_status_with_duration(
+                    label,
+                    item,
+                    None if self.app.inactive_exploration_label(status, item) else status,
+                    reused_label=self.app.tr("Reused"),
+                    active_seconds=self.app.usage_summary.active_seconds if live else None,
+                )
+                lineage_tag, _ = self.lineage_badge(
+                    key,
+                    item,
+                    status_label=status_label,
+                    glyph=glyph,
+                    box_width=max_box_width,
+                )
+                owner_tag = (
+                    compact_node_owner_badge(
+                        self.app,
+                        item,
+                        max_cells=max(12, max_box_width - 6),
+                    )
+                    if item is not None
+                    else ""
+                )
+                natural_w = measure_card_natural_width(
+                    id_prefix=f"#{key}",
+                    title=item.name if item else "",
+                    status_glyph=glyph,
+                    status_label=status_label,
+                    lineage_tag=lineage_tag,
+                    owner_tag=owner_tag,
+                    body_rows=provisional_rows_by_key.get(key, ()),
+                    min_width=min_box_width,
+                    max_width=max_box_width,
+                )
+                column_widths[depth] = max(column_widths[depth], natural_w)
+
+            max_depth = max(depths.values())
+            column_x: dict[int, int] = {}
+            cursor_x = CANVAS_PAD_X
+            for depth in range(max_depth + 1):
+                col_w = column_widths[depth]
+                column_x[depth] = cursor_x
+                cursor_x += col_w + gutter_width
+            positions = {
+                key: (column_x[depths[key]], y) for key, (_, y) in base_positions.items()
+            }
+        else:
+            positions = base_positions
+
+        body_rows_by_key: dict[str, tuple[tuple[str, str], ...]] = {
+            key: (
+                provisional_rows_by_key[key]
+                if key not in depths or column_widths[depths[key]] >= max_box_width
+                else self.zoom_card_body_rows(
+                    item,
+                    statuses.get(key),
+                    box_width=column_widths[depths[key]],
+                )
+            )
+            for key, item in by_id.items()
+            if key is not None
+        }
 
         incoming: dict[str, list[object]] = defaultdict(list)
         for source, target in edges:
@@ -427,7 +514,13 @@ class ExplorationGraph(CanvasPanScrollView):
             if isinstance(key, tuple):
                 parent_id = str(key[0])
                 pairs = waypoint_lineages.get(key, set())
-                self.draw_skip_level_bridge(wx, wy, parent_id, pairs)
+                self.draw_skip_level_bridge(
+                    wx,
+                    wy,
+                    parent_id,
+                    pairs,
+                    box_width=column_widths[depths[key]],
+                )
 
         # Stage 2: Rasterize single-parent arrows and multi-parent `╮ / ├► / ╯` merge collectors.
         for source, target in edges:
@@ -435,7 +528,7 @@ class ExplorationGraph(CanvasPanScrollView):
                 continue
             source_x, source_y = positions[source]
             target_x, target_y = positions[target]
-            start_x = source_x + box_width
+            start_x = source_x + column_widths[depths[source]]
             start_y = node_midpoint(source_y, heights[source])
             mid_x = start_x + 1 + source_channels[source_x, source]
             self.draw_routed_edge(
@@ -453,7 +546,7 @@ class ExplorationGraph(CanvasPanScrollView):
             if len(sources) == 1:
                 source = sources[0]
                 source_x, source_y = positions[source]
-                start_x = source_x + box_width
+                start_x = source_x + column_widths[depths[source]]
                 start_y = node_midpoint(source_y, heights[source])
                 mid_x = start_x + 1 + source_channels[source_x, source]
                 pairs = edge_lineages.get((source, target), set())
@@ -467,7 +560,7 @@ class ExplorationGraph(CanvasPanScrollView):
             merged_pairs: set[tuple[str, str]] = set()
             for attach_y, source in zip(branch_rows, sources):
                 source_x, source_y = positions[source]
-                start_x = source_x + box_width
+                start_x = source_x + column_widths[depths[source]]
                 start_y = node_midpoint(source_y, heights[source])
                 mid_x = start_x + 1 + source_channels[source_x, source]
                 pairs = edge_lineages.get((source, target), set())
@@ -488,14 +581,14 @@ class ExplorationGraph(CanvasPanScrollView):
             self.record_cell_lineages(arrow_x, center_y, merged_pairs)
 
         # Stage 3: Build exploration node cards and register active animation targets.
-        live = self.app.show_live_progress
         for key, (x, y) in positions.items():
             if not isinstance(key, str):
                 continue
             item = by_id.get(key)
             height = heights[key]
+            card_width = column_widths[depths[key]]
             if item:
-                self.node_regions[Region(x, y, box_width, height)] = item
+                self.node_regions[Region(x, y, card_width, height)] = item
             status = statuses.get(key)
             subtitle, color = styles.get(key, ("External reference", "default"))
             is_selected = key == selected_id
@@ -520,7 +613,11 @@ class ExplorationGraph(CanvasPanScrollView):
                 active_seconds=self.app.usage_summary.active_seconds if live else None,
             )
             lineage_tag, lineage_style = self.lineage_badge(
-                key, item, status_label=status_label, glyph=glyph
+                key,
+                item,
+                status_label=status_label,
+                glyph=glyph,
+                box_width=card_width,
             )
             body_rows = body_rows_by_key.get(key, ())
             header_left = ""
@@ -531,12 +628,13 @@ class ExplorationGraph(CanvasPanScrollView):
                     key, item, status=status, status_label=label, glyph=glyph
                 )
             elif item is not None:
-                model_tag = compact_model_badge(
-                    resolve_node_role_model(self.app, item, "explorer"),
-                    max_cells=12 if is_compact else 16,
+                owner_tag = compact_node_owner_badge(
+                    self.app,
+                    item,
+                    max_cells=max(12, card_width - 6),
                 )
-                if model_tag:
-                    header_right = model_tag
+                if owner_tag:
+                    header_right = owner_tag
                     header_right_style = "dim"
             card = RenderedCard(
                 node=item,
@@ -554,7 +652,7 @@ class ExplorationGraph(CanvasPanScrollView):
                 lineage_style=lineage_style,
                 body_rows=body_rows,
                 working=working,
-                width=box_width,
+                width=card_width,
                 mini=is_mini,
                 header_left=header_left,
                 header_right=header_right,
@@ -565,25 +663,44 @@ class ExplorationGraph(CanvasPanScrollView):
                 self.active_nodes.append(card)
             self.paint_card(card)
 
-        dag_width = max((x + box_width + CANVAS_PAD_X for x, _ in positions.values()), default=0)
+        dag_width = max(
+            (x + column_widths[depths[key]] + CANVAS_PAD_X for key, (x, _) in positions.items()),
+            default=0,
+        )
         dag_bottom = max(
             (y + heights[key] for key, (_, y) in positions.items()),
             default=0,
         )
 
-        # Stage 4: Append `Watchdog` review chain below the DAG.
+        # Stage 4: Append compact wrapped `Watchdog` review grid bounded to the DAG span.
         watchdog_width = 0
         total_height = dag_bottom + (CANVAS_PAD_Y if dag_bottom else 0)
         if watchdog_reports:
             chain_y = dag_bottom + 2 if dag_bottom else CANVAS_PAD_Y
+            wd_x0 = CANVAS_PAD_X + 3
+            wd_step = watchdog_box_width + watchdog_gutter
+            wd_row_step = watchdog_height + 2
+            min_two_col_span = wd_x0 + 2 * watchdog_box_width + watchdog_gutter + CANVAS_PAD_X + 2
+            if dag_width > 0:
+                target_span = max(dag_width, min_two_col_span)
+            else:
+                view_w = self.scrollable_content_region.width or self.size.width
+                target_span = max(view_w, wd_x0 + 4 * wd_step - watchdog_gutter + CANVAS_PAD_X + 2)
+            usable_span = max(watchdog_box_width, target_span - wd_x0 - CANVAS_PAD_X - 2)
+            wd_cols = max(2, (usable_span + watchdog_gutter) // wd_step)
+
+            prev_card_right = 0
+            prev_row_y = chain_y
             for index, report_path in enumerate(watchdog_reports):
-                x = CANVAS_PAD_X + index * column_step
+                row_idx, col_idx = divmod(index, wd_cols)
+                x = wd_x0 + col_idx * wd_step
+                row_y = chain_y + row_idx * wd_row_step
                 number = index + 1
                 is_selected = report_path == selected_report
                 card = RenderedCard(
                     node=report_path,
                     x=x,
-                    y=chain_y,
+                    y=row_y,
                     height=watchdog_height,
                     selected=is_selected,
                     color=COLOR_SKY,
@@ -596,30 +713,66 @@ class ExplorationGraph(CanvasPanScrollView):
                     lineage_style="dim",
                     body_rows=(),
                     working=False,
-                    width=box_width,
-                    mini=is_mini,
-                    header_left="✓" if is_mini else "",
-                    header_right=self.app.tr("Published") if is_mini else "",
+                    width=watchdog_box_width,
+                    mini=True,
+                    header_left="✓",
+                    header_right="",
                     header_right_style="dim",
                 )
                 self.cards.append(card)
                 self.paint_card(card)
-                self.node_regions[Region(x, chain_y, box_width, watchdog_height)] = report_path
-                if index > 0:
-                    prev_end = x - gutter_width
+                self.node_regions[Region(x, row_y, watchdog_box_width, watchdog_height)] = (
+                    report_path
+                )
+                wire_y = node_midpoint(row_y, watchdog_height)
+                if col_idx > 0:
+                    prev_end = x - watchdog_gutter
                     arrow_x = x - 2
-                    wire_y = node_midpoint(chain_y, watchdog_height)
                     self.edge_arrows.add((arrow_x, wire_y))
                     self.draw_routed_edge(
                         (prev_end, wire_y),
                         (arrow_x - 1, wire_y),
-                        prev_end + 3,
+                        prev_end + 2,
                         set(),
                     )
+                elif index > 0:
+                    prev_wire_y = node_midpoint(prev_row_y, watchdog_height)
+                    gap_y = prev_row_y + watchdog_height
+                    turn_right_x = prev_card_right + 1
+                    turn_left_x = wd_x0 - 4
+                    arrow_x = x - 2
+                    self.add_edge_bits(prev_card_right, prev_wire_y, LINE_LEFT | LINE_RIGHT, set())
+                    self.add_edge_bits(turn_right_x, prev_wire_y, LINE_LEFT | LINE_DOWN, set())
+                    self.junction_cells.add((turn_right_x, prev_wire_y))
+                    for wy in range(prev_wire_y + 1, gap_y):
+                        self.add_edge_bits(turn_right_x, wy, LINE_UP | LINE_DOWN, set())
+                    self.add_edge_bits(turn_right_x, gap_y, LINE_LEFT | LINE_UP, set())
+                    self.junction_cells.add((turn_right_x, gap_y))
+                    for wx in range(turn_left_x + 1, turn_right_x):
+                        self.add_edge_bits(wx, gap_y, LINE_LEFT | LINE_RIGHT, set())
+                    self.add_edge_bits(turn_left_x, gap_y, LINE_RIGHT | LINE_DOWN, set())
+                    self.junction_cells.add((turn_left_x, gap_y))
+                    for wy in range(gap_y + 1, wire_y):
+                        self.add_edge_bits(turn_left_x, wy, LINE_UP | LINE_DOWN, set())
+                    self.add_edge_bits(turn_left_x, wire_y, LINE_RIGHT | LINE_UP, set())
+                    self.junction_cells.add((turn_left_x, wire_y))
+                    for wx in range(turn_left_x + 1, arrow_x):
+                        self.add_edge_bits(wx, wire_y, LINE_LEFT | LINE_RIGHT, set())
+                    self.edge_arrows.add((arrow_x, wire_y))
+                prev_card_right = x + watchdog_box_width
+                prev_row_y = row_y
+
+            used_cols = min(len(watchdog_reports), wd_cols)
+            num_rows = (len(watchdog_reports) + wd_cols - 1) // wd_cols
+            wrap_pad = 2 if num_rows > 1 else 0
             watchdog_width = (
-                (len(watchdog_reports) - 1) * column_step + box_width + 2 * CANVAS_PAD_X
+                wd_x0
+                + (used_cols - 1) * wd_step
+                + watchdog_box_width
+                + wrap_pad
+                + CANVAS_PAD_X
             )
-            total_height = chain_y + watchdog_height + CANVAS_PAD_Y
+            total_height = chain_y + (num_rows - 1) * wd_row_step + watchdog_height + CANVAS_PAD_Y
 
         self.canvas_width = max(dag_width, watchdog_width)
         self.canvas_height = total_height
@@ -661,7 +814,7 @@ class ExplorationGraph(CanvasPanScrollView):
         tick = self.anim_tick if card.working else None
         card.painted_tick = tick
         for offset, line in enumerate(card.baked.frame(tick)):
-            self.node_boxes[card.x, card.y + offset] = line
+            self.node_boxes[card.x, card.y + offset] = (card.width, line)
 
     def sync_animation_timer(self) -> None:
         """Run the periodic animation timer only while at least one visible node is actively working."""
@@ -785,16 +938,18 @@ class ExplorationGraph(CanvasPanScrollView):
         y: int,
         parent_id: str,
         pairs: set[tuple[str, str]],
+        *,
+        box_width: int | None = None,
     ) -> None:
         """Draw a `┄┄┄ #parent ┄┄┄` pass-through bridge across a skipped intermediate column."""
-        box_width = self.box_width
-        max_tag = box_width - 6
+        resolved_width = box_width if box_width is not None else self.box_width
+        max_tag = resolved_width - 6
         raw_tag = f"#{parent_id}"
         if len(raw_tag) > max_tag:
             raw_tag = raw_tag[: max_tag - 1] + "…"
         tag = f" {raw_tag} "
-        left_pad = (box_width - len(tag)) // 2
-        right_pad = box_width - len(tag) - left_pad
+        left_pad = (resolved_width - len(tag)) // 2
+        right_pad = resolved_width - len(tag) - left_pad
         bridge = (SKIP_RAIL_GLYPH * left_pad) + tag + (SKIP_RAIL_GLYPH * right_pad)
         for offset, ch in enumerate(bridge):
             cx = x0 + offset
@@ -899,14 +1054,15 @@ class ExplorationGraph(CanvasPanScrollView):
         run_style: str | None = None
         x = 0
         while x < self.canvas_width:
-            box_line = self.node_boxes.get((x, y))
-            if box_line is not None:
+            box_entry = self.node_boxes.get((x, y))
+            if box_entry is not None:
                 if run_chars:
                     row.append("".join(run_chars), style=run_style)
                     run_chars.clear()
                     run_style = None
+                card_width, box_line = box_entry
                 row.append_text(box_line)
-                x += self.box_width
+                x += card_width
                 continue
             char, style = self.resolve_edge_cell(x, y, selected_id)
             if style != run_style and run_chars:
@@ -952,6 +1108,7 @@ class ExplorationGraph(CanvasPanScrollView):
         *,
         status_label: str = "",
         glyph: str = "",
+        box_width: int | None = None,
     ) -> tuple[str, str]:
         """Return `(badge_text, style)` showing `Baseline` on `#0` or parent `#ID`s on child nodes."""
         if self.zoom_percent <= 50:
@@ -970,8 +1127,9 @@ class ExplorationGraph(CanvasPanScrollView):
                 else " ".join(f"#{pid}" for pid in parents[:2]) + " …"
             )
             return (compact, "dim")
+        resolved_width = box_width if box_width is not None else self.box_width
         left_cells = Text(f"{glyph} {status_label}".strip(), no_wrap=True).cell_len
-        max_cells = max(10, self.box_width - 4 - min(left_cells, 16) - 2)
+        max_cells = max(4, resolved_width - 4 - left_cells - 2)
         return (
             format_parent_lineage_tag(
                 item.parent_exploration_ids,
@@ -985,11 +1143,13 @@ class ExplorationGraph(CanvasPanScrollView):
         self,
         item: ExplorationItem | None,
         status: DisplayStatus | None,
+        *,
+        box_width: int | None = None,
     ) -> tuple[tuple[str, str], ...]:
         """Return zoom-appropriate body rows (`0` at 50%, `0..1` at 75%, `1..3` at 100%+)."""
         if self.zoom_percent <= 50:
             return ()
-        rows = self.card_body_rows(item, status)
+        rows = self.card_body_rows(item, status, box_width=box_width)
         if self.zoom_percent < 100:
             if item is None:
                 return ()
@@ -1079,12 +1239,15 @@ class ExplorationGraph(CanvasPanScrollView):
         self,
         item: ExplorationItem | None,
         status: DisplayStatus | None,
+        *,
+        box_width: int | None = None,
     ) -> tuple[tuple[str, str], ...]:
         """Return node session binding (when present) plus up to three metric or activity lines."""
         if item is None:
             return (("", "dim"),)
         language = self.app.language
-        inner_width = max(12, self.box_width - 4)
+        resolved_width = box_width if box_width is not None else self.box_width
+        inner_width = max(12, resolved_width - 4)
         node_sessions = (
             self.app.node_inner_sessions.get(item.exploration_id, ())
             if item.exploration_id
@@ -1287,12 +1450,19 @@ class ExplorationGraph(CanvasPanScrollView):
 
     @property
     def box_width(self) -> int:
-        """Return the terminal cells reserved for cards and skip rails at the current zoom."""
+        """Return the base minimum terminal cells reserved for cards at the current zoom."""
         if self.zoom_percent == 50:
             return 26
         if self.zoom_percent == 75:
             return 32
         return BOX_WIDTH * self.zoom_percent // 100
+
+    @property
+    def max_box_width(self) -> int:
+        """Return the upper elastic card width bound at the current zoom (`box_width` below 100%)."""
+        if self.zoom_percent < 100:
+            return self.box_width
+        return MAX_ELASTIC_BOX_WIDTH * self.zoom_percent // 100
 
     def change_zoom(self, step: int) -> bool:
         """Move through the zoom levels, reset on zero, and report whether to redraw."""
@@ -1463,10 +1633,17 @@ FALLBACK_WORD_ABBREVIATIONS: dict[str, str] = {
     "accuracy": "acc",
     "average": "avg",
     "bandwidth": "bw",
+    "baseline": "base",
+    "compilation": "comp",
+    "count": "cnt",
     "duration": "time",
+    "error": "err",
+    "evaluation": "eval",
     "generation": "gen",
+    "improvement": "gain",
     "input": "in",
     "interactivity": "inter",
+    "iteration": "iter",
     "kernel": "kern",
     "latency": "lat",
     "length": "len",
@@ -1476,31 +1653,32 @@ FALLBACK_WORD_ABBREVIATIONS: dict[str, str] = {
     "output": "out",
     "percent": "pct",
     "percentage": "pct",
+    "probability": "prob",
+    "reference": "ref",
     "request": "req",
     "requests": "req",
     "seconds": "s",
     "throughput": "tput",
     "token": "tok",
     "tokens": "tok",
+    "validation": "val",
 }
 FILLER_METRIC_WORDS: frozenset[str] = frozenset(
     {"at", "by", "for", "full", "in", "of", "per", "response", "the", "to"}
 )
 
 
-def is_throughput_metric(metric: str) -> bool:
-    """Return whether `metric` measures primary throughput (`throughput`, `tps`, `qps`, `吞吐`)."""
-    lowered = metric.lower()
-    return "throughput" in lowered or "吞吐" in lowered or "tps" in lowered or "qps" in lowered
-
-
 def select_lead_measurement(
     measurements: Sequence[ExperimentMetricResult],
+    baselines: Mapping[ComparisonKey, MeasuredBaseline] | None = None,
 ) -> ExperimentMetricResult:
-    """Pick the primary headline measurement within a condition (preferring throughput metrics)."""
-    for candidate in measurements:
-        if is_throughput_metric(candidate.metric):
-            return candidate
+    """Return the condition's primary metric following `#0` `baselines` declaration order."""
+    if baselines:
+        baseline_rank = {key: idx for idx, key in enumerate(baselines)}
+        return min(
+            enumerate(measurements),
+            key=lambda pair: (baseline_rank.get(comparison_key(pair[1]), len(baseline_rank)), pair[0]),
+        )[1]
     return measurements[0]
 
 
@@ -1511,19 +1689,40 @@ def select_card_measurements(
     is_baseline: bool,
     max_rows: int = MAX_CARD_METRIC_ROWS,
 ) -> list[ExperimentMetricResult]:
-    """Select `1..max_rows` independent metrics (one per condition when multi-condition, throughput-aligned)."""
+    """Select `1..max_rows` card metrics preserving `#0` primary metric order and top movers.
+
+    Selection rules (task-neutral, driven by `#0` `baselines` declaration order):
+        - Multi-condition (`>= 2` conditions): pick one headline metric per condition in canonical
+          condition order—keeping that condition's primary (`#0`-first) metric when it changed by
+          `>= 0.5%`, and otherwise surfacing the largest-gain metric in that condition.
+        - Single-condition: pin the condition's primary (`#0`-first) metric to row 1, then fill
+          remaining rows with the largest-gain sibling metrics (`#0` itself shows its first
+          `max_rows` declared metrics).
+    """
     if not measurements:
         return []
+    baseline_rank = {key: idx for idx, key in enumerate(baselines)}
+    condition_rank: dict[str, int] = {}
+    for idx, key in enumerate(baselines):
+        cond_key = compact_condition_label(key[0]) or key[0]
+        condition_rank.setdefault(cond_key, idx)
+
     by_condition: dict[str, list[ExperimentMetricResult]] = defaultdict(list)
     for m in measurements:
         cond_key = compact_condition_label(m.condition) or m.condition
         by_condition[cond_key].append(m)
 
-    if len(by_condition) >= 2:
+    ordered_conditions = sorted(
+        enumerate(by_condition.items()),
+        key=lambda pair: (condition_rank.get(pair[1][0], len(condition_rank)), pair[0]),
+    )
+
+    if len(ordered_conditions) >= 2:
         chosen: list[ExperimentMetricResult] = []
-        for cond_ms in list(by_condition.values())[:max_rows]:
+        for _, (_, cond_ms) in ordered_conditions[:max_rows]:
+            lead = select_lead_measurement(cond_ms, baselines)
             if is_baseline or not baselines:
-                chosen.append(select_lead_measurement(cond_ms))
+                chosen.append(lead)
                 continue
             scored = [
                 (gain, m)
@@ -1531,44 +1730,35 @@ def select_card_measurements(
                 if (gain := improvement_percent(m, baselines.get(comparison_key(m)))) is not None
             ]
             if not scored:
-                chosen.append(select_lead_measurement(cond_ms))
+                chosen.append(lead)
                 continue
-            tput_scored = [
-                pair for pair in scored if is_throughput_metric(pair[1].metric) and abs(pair[0]) >= 0.5
-            ]
-            if tput_scored:
-                chosen.append(max(tput_scored, key=lambda pair: pair[0])[1])
+            lead_gain = improvement_percent(lead, baselines.get(comparison_key(lead)))
+            if lead_gain is not None and abs(lead_gain) >= 0.5:
+                chosen.append(lead)
             else:
                 chosen.append(max(scored, key=lambda pair: pair[0])[1])
         return chosen
 
-    only_group = next(iter(by_condition.values()))
-    if is_baseline or not baselines or len(only_group) == 1:
-        lead = select_lead_measurement(only_group)
-        extras = [
-            m
-            for m in only_group
-            if m is not lead and "interactivity" not in m.metric.lower()
-        ]
-        return [lead, *extras[: max_rows - 1]]
+    only_group = ordered_conditions[0][1][1]
+    canonical_group = sorted(
+        enumerate(only_group),
+        key=lambda pair: (baseline_rank.get(comparison_key(pair[1]), len(baseline_rank)), pair[0]),
+    )
+    ordered_ms = [m for _, m in canonical_group]
+    lead = ordered_ms[0]
+    if is_baseline or not baselines or len(ordered_ms) == 1:
+        return ordered_ms[:max_rows]
 
     scored_single = [
         (gain, m)
-        for m in only_group
+        for m in ordered_ms
         if (gain := improvement_percent(m, baselines.get(comparison_key(m)))) is not None
     ]
     if not scored_single:
-        return [select_lead_measurement(only_group)]
-    tput_single = [pair for pair in scored_single if is_throughput_metric(pair[1].metric)]
-    ordered: list[ExperimentMetricResult] = []
-    if tput_single:
-        ordered.append(max(tput_single, key=lambda pair: pair[0])[1])
+        return [lead]
+    ordered: list[ExperimentMetricResult] = [lead]
     rest = sorted(
-        (
-            pair
-            for pair in scored_single
-            if pair[1] not in ordered and "interactivity" not in pair[1].metric.lower()
-        ),
+        (pair for pair in scored_single if pair[1] is not lead),
         key=lambda pair: pair[0],
         reverse=True,
     )
@@ -1576,9 +1766,45 @@ def select_card_measurements(
         if len(ordered) >= max_rows:
             break
         ordered.append(m)
-    if not ordered:
-        ordered.append(max(scored_single, key=lambda pair: pair[0])[1])
     return ordered
+
+
+def measure_card_natural_width(
+    *,
+    id_prefix: str,
+    title: str,
+    status_glyph: str,
+    status_label: str,
+    lineage_tag: str,
+    owner_tag: str,
+    body_rows: Sequence[tuple[str, str]],
+    min_width: int,
+    max_width: int,
+) -> int:
+    """Return the outer card width needed for untruncated rows, clamped to `[min_width, max_width]`.
+
+    Called by `ExplorationGraph.show_items()` when computing per-column elastic card widths at
+    `zoom_percent >= 100` so short-label sessions keep the default `BOX_WIDTH` (`38`) while columns
+    with longer titles or multi-token metric rows expand cleanly up to `max_width`.
+    """
+    clean_title = " ".join(title.split())
+    title_label = f"{id_prefix} {clean_title}".strip() if id_prefix else clean_title
+    title_inner = Text(title_label, no_wrap=True).cell_len
+    status_left = Text(f"{status_glyph} {status_label}".strip(), no_wrap=True).cell_len
+    lineage_cells = Text(lineage_tag, no_wrap=True).cell_len if lineage_tag else 0
+    status_inner = status_left + (2 + lineage_cells if lineage_cells else 0)
+    body_inner = max(
+        (Text(" ".join(text.split()), no_wrap=True).cell_len for text, _ in body_rows if text),
+        default=0,
+    )
+    owner_outer = (Text(owner_tag, no_wrap=True).cell_len + 6) if owner_tag else 0
+    desired_outer = max(
+        title_inner + 4,
+        status_inner + 4,
+        body_inner + 4,
+        owner_outer,
+    )
+    return min(max_width, max(min_width, desired_outer))
 
 
 def count_default_body_rows(item: ExplorationItem | None) -> int:
@@ -1636,7 +1862,13 @@ def format_parent_lineage_tag(
         truncated = f"{prefix}{' '.join(refs[:count])} …"
         if Text(truncated, no_wrap=True).cell_len <= max_cells:
             return truncated
-    return f"{prefix}{refs[0]}" + (" …" if len(refs) > 1 else "")
+    single_prefixed = f"{prefix}{refs[0]}" + (" …" if len(refs) > 1 else "")
+    if Text(single_prefixed, no_wrap=True).cell_len <= max_cells:
+        return single_prefixed
+    bare_joined = " ".join(refs)
+    if Text(bare_joined, no_wrap=True).cell_len <= max_cells:
+        return bare_joined
+    return refs[0] + (" …" if len(refs) > 1 else "")
 
 
 def compact_condition_label(condition: str) -> str:
@@ -1662,14 +1894,14 @@ def compact_condition_label(condition: str) -> str:
 
 
 def abbreviate_metric_name(metric: str, language: UiLanguage) -> str:
-    """Abbreviate `metric` into an unambiguous `<= 9`-cell token (`P95交互`, `输出吞吐`, `p99_lat`)."""
+    """Shorten known verbose telemetry names while keeping domain identifiers (`overall_score`) whole."""
     cleaned = re.sub(r"\s*[（(][^（）()]*[)）]", "", metric).strip()
     if not cleaned:
         return ""
     if any("\u4e00" <= ch <= "\u9fff" for ch in cleaned):
         cjk = Text("".join(cleaned.split()), no_wrap=True)
-        if cjk.cell_len > 8:
-            cjk.truncate(8, overflow="ellipsis")
+        if cjk.cell_len > 14:
+            cjk.truncate(14, overflow="ellipsis")
         return cjk.plain
 
     raw_tokens = [tok for tok in re.split(r"[_/\-\s]+", cleaned) if tok]
@@ -1739,7 +1971,7 @@ def abbreviate_metric_name(metric: str, language: UiLanguage) -> str:
         return combine_en_metric_stat(en_stem, stat, stat_was_prefix=stat_was_prefix)
 
     joined = "_".join(raw_tokens)
-    if len(joined) <= 9:
+    if len(joined) <= 18:
         return joined
     shortened = [
         FALLBACK_WORD_ABBREVIATIONS.get(tok, tok)
@@ -1747,9 +1979,9 @@ def abbreviate_metric_name(metric: str, language: UiLanguage) -> str:
         if tok not in FILLER_METRIC_WORDS
     ]
     candidate = "_".join(shortened or lower_tokens)
-    if len(candidate) <= 10:
+    if len(candidate) <= 18:
         return candidate
-    return candidate[:9] + "…"
+    return candidate[:17] + "…"
 
 
 def combine_zh_metric_stat(stem: str, stat: str | None) -> str:
@@ -1870,12 +2102,16 @@ def format_scored_metric_row(
     )
     val_full = format_card_metric(measurement.value, measurement.unit, sig_figs=4)
     val_compact = format_card_metric(measurement.value, measurement.unit, sig_figs=3)
+    num_full = format_card_metric(measurement.value, "", sig_figs=4)
+    num_compact = format_card_metric(measurement.value, "", sig_figs=3)
     text = fit_card_candidates(
         (
             f"{full_tag} {val_full} {change}",
             f"{full_tag} {val_compact} {change}",
             f"{full_tag} {val_compact}{change}",
             f"{short_metric} {val_compact} {change}",
+            f"{full_tag} {num_full} {change}",
+            f"{short_metric} {num_compact} {change}",
             f"{full_tag} {change}",
             f"{short_metric} {change}",
         ),
@@ -1899,14 +2135,19 @@ def format_unscored_card_footer(
     )
     val_full = format_card_metric(measurement.value, measurement.unit, sig_figs=4)
     val_compact = format_card_metric(measurement.value, measurement.unit, sig_figs=3)
+    num_full = format_card_metric(measurement.value, "", sig_figs=4)
+    num_compact = format_card_metric(measurement.value, "", sig_figs=3)
     if total_count <= 1:
         return fit_card_candidates(
             (
                 f"{full_tag} {val_full}",
                 f"{full_tag} {val_compact}",
                 f"{short_metric} {val_compact}",
+                f"{full_tag} {num_full}",
+                f"{short_metric} {num_compact}",
             ),
             inner_width=inner_width,
+            preserve_suffix=num_compact,
         )
     more = f"· {total_count}项" if language == "zh" else f"(+{total_count - 1})"
     return fit_card_candidates(
@@ -1914,9 +2155,13 @@ def format_unscored_card_footer(
             f"{full_tag} {val_full} {more}",
             f"{full_tag} {val_compact} {more}",
             f"{short_metric} {val_compact} {more}",
+            f"{full_tag} {num_full} {more}",
+            f"{short_metric} {num_compact} {more}",
             f"{full_tag} {val_compact}",
+            f"{short_metric} {num_compact}",
         ),
         inner_width=inner_width,
+        preserve_suffix=num_compact,
     )
 
 
@@ -2006,10 +2251,10 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
         return padded_card_line(left, card.width)
 
     inner_width = card.width - 4
-    max_left = max(8, inner_width - right.cell_len - 1)
+    max_left = max(8, inner_width - right.cell_len - 2)
     if left.cell_len > max_left:
         left.truncate(max_left, overflow="ellipsis")
-    gap = max(1, inner_width - left.cell_len - right.cell_len)
+    gap = max(2, inner_width - left.cell_len - right.cell_len)
     combined = Text.assemble(left, " " * gap, right)
     return padded_card_line(combined, card.width)
 
@@ -2092,7 +2337,18 @@ def bake_comet_box(
     left_text = Text(left_label, no_wrap=True)
     right_text = Text(right_label, no_wrap=True)
     if left_text.cell_len + right_text.cell_len > inner_top_w:
-        left_text.truncate(max(0, inner_top_w - right_text.cell_len), overflow="ellipsis")
+        if left_text.plain and right_text.plain:
+            right_budget = max(0, inner_top_w - left_text.cell_len - 1)
+            if right_budget >= 4:
+                trimmed_r = Text(header_right, no_wrap=True)
+                trimmed_r.truncate(right_budget - 3, overflow="ellipsis")
+                header_right = trimmed_r.plain
+                right_text = Text(f" {header_right} {horiz}", no_wrap=True)
+            else:
+                header_right = ""
+                right_text = Text("", no_wrap=True)
+        if left_text.cell_len + right_text.cell_len > inner_top_w:
+            left_text.truncate(max(0, inner_top_w - right_text.cell_len), overflow="ellipsis")
     fill_len = max(0, inner_top_w - left_text.cell_len - right_text.cell_len)
 
     # Build static top row and record which columns are pure border rails vs embedded labels.

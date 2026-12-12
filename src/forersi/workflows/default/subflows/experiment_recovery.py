@@ -39,6 +39,7 @@ from .experiment_leases import (
     reusable_member_units,
 )
 from .experiment_tracking import (
+    EXTERNAL_CAPACITY_BACKOFF_SECONDS,
     MIN_CHECK_INTERVAL_SECONDS,
     ExperimentEntry,
     RunningExperiment,
@@ -524,11 +525,33 @@ async def recover_transient_experimenter(
     member: ExperimenterAgent,
     error: AgentTransientTurnError,
 ) -> None:
-    """Suspend active runs on `member` into `resume_pin`s and reopen its saved session."""
+    """Keep a healthy Experimenter and its active PIDs in place across transient turn errors."""
     if subflow.consecutive_team_failures >= subflow.workflow.config.max_attempts:
         subflow.workflow.shutting_down = True
         raise error
     subflow.consecutive_team_failures += 1
+    backoff_until = monotonic() + EXTERNAL_CAPACITY_BACKOFF_SECONDS
+
+    if member.state != AgentState.FAILED:
+        for item_id, entry in tuple(subflow.entries.items()):
+            if not entry.is_active_assignment or entry.owner is not member:
+                continue
+            if entry.phase == "running" and entry.running is not None:
+                entry.running.next_check_at = max(entry.running.next_check_at, backoff_until)
+            else:
+                record_fast_shutdown_interruption(subflow, item_id, fallback_owner=member)
+                entry.retry_not_before = max(entry.retry_not_before, backoff_until)
+        subflow.tracking_changed.set()
+        subflow.workflow.save_checkpoint()
+        subflow.dispatch_requested.set()
+        logger.warning(
+            "Transient runtime failure on {} (recovery {}/{}); keeping warm session and active runs in place: {}",
+            member.get_full_name(),
+            subflow.consecutive_team_failures,
+            subflow.workflow.config.max_attempts,
+            error,
+        )
+        return
 
     for item_id, entry in tuple(subflow.entries.items()):
         if entry.is_active_assignment and entry.owner is member:

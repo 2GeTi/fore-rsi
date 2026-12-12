@@ -21,9 +21,9 @@ Every ForeRSI session coordinates three decoupled layers so workflow authors foc
 
 | Layer | Core types and modules | Responsibility |
 | --- | --- | --- |
-| Workflow orchestration | `BaseWorkflow`, `TaskPoolWorkflow`, `BaseCoordinatorAgent`, `SharedCache`, `WorkflowRunner`, `Workgroups`, `AgentScheduler`, `BaseAgent` | Manages role registration, per-allocation backend/model quotas, workgroup lifecycles, standby/resume control, messaging, step-scoped MCP validation, and shared caches. |
-| Native agent runtimes | `AgentRuntime` adapters (`pi`, `codex`, `claude`, `agy`), `ToolMcpHost`, `collect_session_usage` | Verifies CLI credentials, opens panes in `forersi-terminal` with isolated loopback MCP endpoints, drives turns and auto-compaction, and tracks deduplicated token usage and cost. |
-| Session storage and views | `Task`, `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`, `SharedDocs`, `Work progress` TUI | Persists the exploration graph, per-node records, `shared/` workspace docs, `knowledge_base/` entries, and live `report.md` under `<output-dir>/<session>/`. |
+| Workflow orchestration | `BaseWorkflow`, `TaskPoolWorkflow`, `BaseCoordinatorAgent`, `SharedCache`, `WorkflowRunner`, `Workgroups`, `AgentScheduler`, `BaseAgent` | Manages role registration, per-allocation backend/model quotas, workgroup lifecycles, standby/resume control, scoped team messaging, step-scoped MCP validation, and shared caches. |
+| Native agent runtimes | `AgentRuntime` adapters (`pi`, `codex`, `claude`, `agy`), `ToolMcpHost`, `collect_session_usage` | Verifies CLI credentials, opens foreground entry panes and headless background turns in `forersi-terminal` with isolated loopback MCP endpoints, preserves continuous auto-compacted sessions, and tracks deduplicated token usage and cost. |
+| Session storage and views | `Task`, `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`, `SharedDocs`, `Work progress` TUI | Persists the exploration graph, per-node records, scoped `shared/` docs and message channels (`global`, `workgroup`, and `member`), `knowledge_base/` entries, progress charts, and live `report.md` under `<output-dir>/<session>/`. |
 
 ### Lifecycle Ownership
 
@@ -34,7 +34,7 @@ Every ForeRSI session coordinates three decoupled layers so workflow authors foc
 3. Calls `await workflow.run(workspace_id)`, which runs `run_workflow(workspace_id)` inside `self.subflow_tasks`, invokes `close_workflow()`, and closes all workgroups on exit.
 4. Persists the terminal `WorkflowState` (`completed`, `stopped`, or `failed`) in `runtime/workflow.json`.
 
-Within a workflow, `AgentScheduler` tracks role quotas (`AgentAllocation`, including per-role `max_subagents` concurrency caps defaulting to `5`), balances active dispatch proportionally across multi-model allocations, assigns sequential member names (`explorer-1`, `checker-1`), and automatically fails over exhausted `(harness, model)` allocations onto remaining healthy active or `quota: 0` fallback models configured on the same role so team concurrency stays steady. Each `BaseAgent` binds its role-specific MCP tools alongside shared `list_team_members` and `delegate_subagent` tools and drives turns natively through its CLI adapter (`AgentRuntime`, executing unviewed background turns headlessly across `pi`, `codex`, `claude`, and `agy`), while `collect_session_usage` attributes parent turns, native subagents, and headless `delegate_subagent` runs (`agy`, `codex`, `claude`, `pi`) to the owning member, role, and exploration node.
+Within a workflow, `AgentScheduler` tracks role quotas (`AgentAllocation`, including per-role `max_subagents` concurrency caps defaulting to `5`), balances active dispatch proportionally across multi-model allocations, assigns sequential member names (`explorer-1`, `checker-1`), and automatically fails over exhausted `(harness, model)` allocations onto remaining healthy active or `quota: 0` fallback models configured on the same role so team concurrency stays steady. Each `BaseAgent` binds its role-specific MCP tools alongside shared `list_team_members`, `send_team_message` (`scope="global" | "workgroup" | "member"`), and `delegate_subagent` tools and drives turns natively through its CLI adapter (`AgentRuntime`, executing unviewed background turns headlessly across `pi`, `codex`, `claude`, and `agy`), while `collect_session_usage` attributes parent turns, native subagents, and headless `delegate_subagent` runs (`agy`, `codex`, `claude`, `pi`) to the owning member, role, and exploration node.
 
 ## Task Workflows: Built-in Default and Inference
 
@@ -47,10 +47,10 @@ Within a workflow, `AgentScheduler` tracks role quotas (`AgentAllocation`, inclu
 | Role | Pool placement | Responsibilities | Role MCP tools |
 | --- | --- | --- | --- |
 | `Coordinator` | `global` entry workgroup | Converts `--task` or live user instructions into typed `TaskRevision` updates, manages quotas and budgets, and controls pause, stop, or resume. | `submit_task`, `resume_workflow`, `stop_workflow`, `request_exploration_direction`, `relay_experiment_result`, `confirm_experiment_cleanup` |
-| `Explorer` | `explorers` pool | Establishes baseline `#0` (or imports compatible `--reference` frontier nodes), implements one cohesive hypothesis per isolated worktree, stashes/resumes node conversations across async runs, and submits wins for `mature` review. | `submit_exploration_item`, `submit_reference_adoption`, `report_no_viable_direction`, `submit_exploration_update`, `submit_next_action`, `record_knowledge_entry` |
+| `Explorer` | `explorers` pool | Establishes baseline `#0` (or imports compatible `--reference` frontier nodes), maintains one continuous auto-compacted conversation across nodes, implements one cohesive hypothesis per isolated worktree, analyzes async results in warm context, and submits wins for `mature` review. | `announce_exploration_focus`, `submit_exploration_item`, `submit_reference_adoption`, `report_no_viable_direction`, `submit_exploration_update`, `submit_next_action`, `record_knowledge_entry` |
 | `Checker` | Elastic `checkers` pool | Wakes on demand for `--reference` imports, `mature` promotions, and `finish` claims; audits full modified files, evaluation commands, and raw `artifacts/` in a fresh conversation per batch. | `submit_publication_check`, `submit_reference_check` |
-| `Experimenter` | `experimenters` pool | Prepares shared warm environments and `experiment_runbook.md`, claims high-value queued runs, fast-bounces pre-measurement startup faults, aborts clear early regressions, verifies cleanup, and submits structured metrics. | `claim_experiment`, `return_queued_experiment`, `set_experiment_resources`, `set_experiment_capacity`, `track_experiment`, `list_experiments`, `confirm_experiment_cleanup`, `submit_experiment_report`, `record_knowledge_entry` |
-| `Watchdog` | `watchdogs` pool | Wakes on meaningful progress or anomalies, runs live diagnostics and literature checks, invalidates truncated measurements, cancels duplicate queued runs, requests branch syntheses, rebalances quotas, and curates `knowledge_base/`. | `submit_watchdog_report`, `record_knowledge_entry`, `remove_knowledge_entry` |
+| `Experimenter` | `experimenters` pool | Live-verifies shared locks, warm environments, progressive fast-screening, and `experiment_runbook.md` upfront, claims high-value queued runs in a continuous conversation, fast-bounces pre-measurement startup faults, aborts clear early regressions, verifies cleanup, and submits structured metrics. | `claim_experiment`, `return_queued_experiment`, `set_experiment_resources`, `set_experiment_capacity`, `track_experiment`, `list_experiments`, `confirm_experiment_cleanup`, `submit_experiment_report`, `record_knowledge_entry` |
+| `Watchdog` | `watchdogs` pool | Wakes on meaningful progress or anomalies in a continuous conversation, runs live diagnostics and literature checks, invalidates truncated measurements, cancels duplicate queued runs, requests branch syntheses, rebalances quotas, and curates `knowledge_base/`. | `submit_watchdog_report`, `record_knowledge_entry`, `remove_knowledge_entry` |
 
 #### Execution Flow
 
@@ -65,10 +65,10 @@ flowchart TD
     BasePub -->|"Rework"| Seed
     BasePub -->|"Approved"| OpenPool["Open explorers pool (explorer-1..K) in parallel"]
     OpenPool --> NextTask{"Ready conclusion in queue?"}
-    NextTask -->|"Yes (FIFO after #0)"| Conclude["Author Explorer resumes warm node session to analyze results"]
-    NextTask -->|"No"| Propose["Fresh Explorer reads frontier_brief.md and registers candidate (#ID)"]
-    Propose --> Implement["Node-pinned session: implement, preflight, and write record/spec .md"]
-    Implement -->|"Stash node session & queue async"| ExpQueue["Explorer freed immediately; Experimenter leases units and runs"]
+    NextTask -->|"Yes (FIFO after #0)"| Conclude["Author Explorer concludes results in its continuous warm session"]
+    NextTask -->|"No"| Propose["Explorer reads frontier_brief.md and registers candidate (#ID)"]
+    Propose --> Implement["Isolated checkout: implement, probe, and write record/spec .md"]
+    Implement -->|"Queue async experiment"| ExpQueue["Explorer freed immediately; Experimenter leases units and runs"]
     ExpQueue -->|"Pre-measurement fault (retire=false)"| Implement
     ExpQueue --> ExpReport["Experimenter writes experiment_report.md + .json and releases units"]
     ExpReport --> ReadyQueue["Push #ID onto ready_to_conclude and refresh report.md + frontier_brief.md"]
@@ -86,9 +86,9 @@ flowchart TD
 The default task workflow executes in four coordinated stages:
 
 1. Task publication and live revisions: `Coordinator` publishes the initial `TaskRevision` and launches exploration, experiment, Watchdog, and reporting subflows concurrently. Requirement changes steer active turns immediately, while quota or budget updates queue cleanly without interrupting running benchmarks.
-2. Baseline setup and asynchronous exploration: The lead `Explorer` establishes `#0` and `shared/target_profile.md` (or adopts verified `--reference` nodes) before opening full `explorers` concurrency. Each candidate runs in an isolated worktree, stashes its conversation while queued on `experimenters`, resumes warm context to analyze results, and passes through `Checker` before `mature` promotion.
-3. Menu-based experiment selection and early abort: `Experimenter` maintains warm environments and claims high-value runs from the pending menu. Duplicate ideas retire immediately, pre-measurement startup errors bounce back to the author `Explorer`, and clear early regressions abort early to free hardware.
-4. Live reporting and anomaly-driven oversight: Store updates refresh `report.md` and `frontier_brief.md` automatically. `Watchdog` wakes on milestones and anomalies to audit full source files and raw outputs, invalidate truncated measurements, trigger cross-branch syntheses, and compact `knowledge_base/`.
+2. Baseline setup, continuous sessions, and asynchronous exploration: The lead `Explorer` adopts verified `--reference` nodes or registers `#0` and writes `shared/target_profile.md` while opening `explorers` concurrency. Each `Explorer` keeps one continuous auto-compacted conversation across nodes, implements one cohesive hypothesis per isolated worktree, frees its slot immediately after queuing `experiment_spec`, and prioritizes concluding its own completed experiments in warm context before `Checker` audits `mature` promotions.
+3. Live harness bring-up, menu-based selection, and early abort: The lead `Experimenter` live-verifies atomic locks, warm reuse, and progressive fast-screening upfront before Wave 1, then claims high-value runs from the pending menu in a continuous conversation. Duplicate ideas retire immediately, pre-measurement startup errors bounce back to the author `Explorer`, and clear early regressions abort early to free hardware.
+4. Live reporting and anomaly-driven oversight: Store updates refresh `report.md`, `frontier_brief.md`, and progress charts automatically. `Watchdog` wakes on milestones and anomalies to audit full source files and raw transcripts, invalidate truncated measurements (`invalidate_measurements`), trigger cross-branch syntheses, rebalance quotas, and compact `knowledge_base/`.
 
 ### Inference Optimization Task Workflow
 
@@ -103,8 +103,8 @@ forersi --session sglang-throughput \
 
 It extends the five-role loop with three domain capabilities:
 
-- Model, silicon, and workload profiling: Distills layer shapes, memory budgets, and roofline bounds into `shared/target_profile.md`, and records GPU topology, NUMA affinity, and warm startup timings in `shared/experiment_runbook.md`.
-- 18-category inference knowledge base: Ships structured guidance covering attention, MoE, speculative decoding, quantization, kernel fusion, CUDA Graphs, collectives, and KV scheduling under `forersi/workflows/inference/knowledge_base/`.
+- Model, silicon, and workload profiling: Distills layer shapes, memory budgets, and roofline bounds into `shared/target_profile.md`, and live-verifies GPU topology, NUMA affinity, locks, and warm weight/server startup timings in `shared/experiment_runbook.md`.
+- 18-category inference knowledge base: Ships structured guidance covering attention, MoE, speculative decoding, quantization, kernel fusion, CUDA Graphs, collectives, disaggregated serving, and KV scheduling under `forersi/workflows/inference/knowledge_base/`.
 - Tiered warm screening and parity gates: Persists compiler and weight caches across runs, screens local kernel/graph edits in seconds (`status: "reference"`), verifies numerical fidelity and full output-token completion parity against `#0` (`status: "valid"`), and merges orthogonal wins into one clean trunk.
 
 ## RSI Workflows: Built-in `rsi-default` and Directory Evolution
@@ -240,7 +240,7 @@ Role tools are `async def` callables returning `dict[str, object]`. MCP derives 
 
 Each role subclasses `BaseAgent` and sets a unique class-level `role_name`:
 
-- Match the scheduler constructor contract: `AgentScheduler.create_agent` instantiates roles via `agent_class(agent_name, workgroup, config, workflow=workflow)`. Always accept `(self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: MyWorkflow)` in `__init__` and pass bound `tools` to `super().__init__(...)` (`BaseAgent` also binds a read-only `list_team_members` tool automatically so members can inspect active teammates, steps, node IDs, and `native_session_id` values for native CLI coordination).
+- Match the scheduler constructor contract: `AgentScheduler.create_agent` instantiates roles via `agent_class(agent_name, workgroup, config, workflow=workflow)`. Always accept `(self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: MyWorkflow)` in `__init__` and pass bound `tools` to `super().__init__(...)` (`BaseAgent` also binds `list_team_members`, `send_team_message`, and `delegate_subagent` automatically so members can inspect active teammates, broadcast across `global` / `workgroup` / `member` scopes, and delegate bounded helper tasks across any CLI harness).
 - Assign `self.system_prompt` in `__init__`. The scheduler launches the native pane immediately after constructing the `BaseAgent` instance and passes `self.system_prompt` to `agent_runtime.start(...)`.
 - For single-submission typed steps, declare Pydantic `BaseModel` schemas (`tool_name: ClassVar[str] = "submit_verdict"`) in `step_models = (VerdictDecision,)` on the `BaseAgent` subclass and call `decision = await self.ask(prompt, VerdictDecision, validate=...)` in one line. For multi-call or streaming tools within a turn, use `await self.request_submission(prompt, ExpectedToolCalls(step="review", tools=frozenset({"submit_verdict"})))` (setting `require_all=False` when any one of several tools satisfies the step, and passing `retry_prompt` when retries should avoid repeating side effects).
 

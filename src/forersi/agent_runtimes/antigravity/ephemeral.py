@@ -24,6 +24,12 @@ from forersi.agent_runtimes.ephemeral import (
 from forersi.agent_runtimes.pricing import float_field, int_field
 from forersi.utils.paths import write_private_text
 
+from .auth_gate import (
+    AGY_AUTH_WAIT_TIMEOUT_SECONDS,
+    ensure_agy_headless_auth,
+    invalidate_agy_headless_auth,
+    is_agy_session_auth_error,
+)
 from .native_status import agy_python_command, stage_agy_script, stage_windows_runner
 from .turn_events import EPHEMERAL_ID_FILE_ENV
 from .usage import discover_agy_descendant_ids, find_agy_transcript
@@ -132,6 +138,20 @@ async def run_agy_ephemeral_subagent(
             *model_args,
         ]
 
+        effective_auth_wait = (
+            min(AGY_AUTH_WAIT_TIMEOUT_SECONDS, max(5.0, float(timeout_seconds)))
+            if timeout_seconds is not None
+            else AGY_AUTH_WAIT_TIMEOUT_SECONDS
+        )
+        try:
+            await ensure_agy_headless_auth(
+                executable,
+                env,
+                wait_timeout_seconds=effective_auth_wait,
+            )
+        except RuntimeError as error:
+            raise ToolError(f"Ephemeral `agy -p` failed: {error}") from error
+
         try:
             stdout, stderr, code, timed_out = await run_headless_cli(
                 cmd,
@@ -157,9 +177,13 @@ async def run_agy_ephemeral_subagent(
     if timed_out:
         return replace(parsed, timed_out=True)
     if error_detail is not None:
+        if is_agy_session_auth_error(error_detail):
+            invalidate_agy_headless_auth(executable)
         raise ToolError(f"Ephemeral `agy -p` returned an error: {error_detail}")
     if code != 0 and not parsed.output:
         detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
+        if is_agy_session_auth_error(detail):
+            invalidate_agy_headless_auth(executable)
         raise ToolError(f"Ephemeral `agy -p` failed: {detail}")
     return parsed
 

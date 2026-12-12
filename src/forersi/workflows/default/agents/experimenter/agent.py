@@ -13,12 +13,14 @@ units while keeping candidate checkouts untouched, reuse warm state, and publish
 """
 
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
 
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
+from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import (
     BaseAgent,
@@ -134,9 +136,23 @@ class ExperimenterAgent(BaseAgent):
         Called once by `ExperimentSubflow.start_experimenter` when `shared/experiment_runbook.md`
         is absent or freshly inherited from an earlier `--reference` session.
         """
+        baseline_workspace: str | None = None
+        baseline_spec: str | None = None
+        baseline_commands: list[str] = []
+        with suppress(FileNotFoundError, KeyError):
+            base_item = self.workflow.exploration_pool.get(BASELINE_ID)
+            baseline_workspace = base_item.code_workspace_path
+            baseline_spec = base_item.experiment_spec
+            baseline_commands = list(base_item.experiment_commands)
         prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/user.j2"),
+                self.workflow.render_role_prompt(
+                    "common/user.j2",
+                    {
+                        "viewer_workgroup": self.workgroup.workgroup_name,
+                        "viewer_member": self.get_full_name(),
+                    },
+                ),
                 self.workflow.render_role_prompt(
                     "experimenter/study_framework.j2",
                     {
@@ -144,6 +160,10 @@ class ExperimenterAgent(BaseAgent):
                         "runbook_path": self.workflow.runbook_path,
                         "shared_cache": self.workflow.shared_cache,
                         "refresh_existing": self.workflow.has_experiment_runbook(),
+                        "baseline_workspace_path": baseline_workspace,
+                        "baseline_experiment_spec": baseline_spec,
+                        "baseline_experiment_commands": baseline_commands,
+                        "resource_units": dict(self.workflow.experiments.resource_units),
                     },
                 ),
             ]
@@ -324,7 +344,13 @@ class ExperimenterAgent(BaseAgent):
         }
         current_prompt = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/user.j2"),
+                self.workflow.render_role_prompt(
+                    "common/user.j2",
+                    {
+                        "viewer_workgroup": self.workgroup.workgroup_name,
+                        "viewer_member": self.get_full_name(),
+                    },
+                ),
                 self.workflow.render_role_prompt(
                     "experimenter/run_experiment.j2",
                     {

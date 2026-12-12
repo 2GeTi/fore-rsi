@@ -207,10 +207,10 @@ impl GridPiece {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChromeGraphicPlacement {
     pub id: &'static str,
-    pub png_bytes: &'static [u8],
+    pub png_bytes: Arc<[u8]>,
     pub data_fingerprint: u64,
     pub image_width: u32,
     pub image_height: u32,
@@ -220,6 +220,7 @@ pub(crate) struct ChromeGraphicPlacement {
     pub source_height: u32,
     pub area: Rect,
     pub max_rows: u16,
+    pub center: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -543,6 +544,13 @@ impl ClientState {
         let built_chrome = if visibility == Visibility::Hidden {
             Vec::new()
         } else {
+            if self.chrome_assets.len() > 16 {
+                let keep: HashSet<(&'static str, u64)> = chrome
+                    .iter()
+                    .map(|item| (item.id, item.data_fingerprint))
+                    .collect();
+                self.chrome_assets.retain(|k, _| keep.contains(k));
+            }
             chrome
                 .iter()
                 .enumerate()
@@ -550,8 +558,8 @@ impl ClientState {
                     let placement = build_chrome_surface_placement(item, cell_size, idx as u32)?;
                     self.chrome_assets
                         .entry((item.id, item.data_fingerprint))
-                        .or_insert_with(|| Arc::from(item.png_bytes));
-                    Some((*item, placement))
+                        .or_insert_with(|| Arc::clone(&item.png_bytes));
+                    Some((item, placement))
                 })
                 .collect::<Vec<_>>()
         };
@@ -599,7 +607,7 @@ impl ClientState {
                         scope: this.scope.clone(),
                         id: item.id,
                     };
-                    host.host_image_id = Some(chrome_host_image_id(&this.scope, &item));
+                    host.host_image_id = Some(chrome_host_image_id(&this.scope, item));
                     host.raw_data = this
                         .chrome_assets
                         .get(&(item.id, item.data_fingerprint))
@@ -1198,9 +1206,24 @@ fn build_chrome_surface_placement(
     .max(1)
     .min(u64::from(max_rows.saturating_mul(ch))) as u32;
     let rows = draw_h.div_ceil(ch).max(1).min(max_rows);
-    let y_offset = (rows.saturating_mul(ch))
-        .saturating_sub(draw_h)
-        .min(ch.saturating_sub(1));
+    let (place_x, place_y, y_offset) = if item.center {
+        let cx = item
+            .area
+            .x
+            .saturating_add(((avail_cols.saturating_sub(cols)) / 2) as u16);
+        let cy = item
+            .area
+            .y
+            .saturating_add(((max_rows.saturating_sub(rows)) / 2) as u16);
+        let y_off =
+            ((rows.saturating_mul(ch)).saturating_sub(draw_h) / 2).min(ch.saturating_sub(1));
+        (cx, cy, y_off)
+    } else {
+        let y_off = (rows.saturating_mul(ch))
+            .saturating_sub(draw_h)
+            .min(ch.saturating_sub(1));
+        (item.area.x, item.area.y, y_off)
+    };
 
     Some(SurfaceGraphicsPlacement {
         asset: SurfaceGraphicsAssetKey {
@@ -1215,8 +1238,8 @@ fn build_chrome_surface_placement(
             data_fingerprint: item.data_fingerprint,
         },
         logical_placement_id: 900_000 + index,
-        x: item.area.x,
-        y: item.area.y,
+        x: place_x,
+        y: place_y,
         cols,
         rows,
         source_x: item.source_x,

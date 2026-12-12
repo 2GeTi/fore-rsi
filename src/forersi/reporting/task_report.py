@@ -9,6 +9,7 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import quote
@@ -51,14 +52,14 @@ from . import (
     group_measurements,
     improvement_percent,
 )
+from .chart_layout import build_chart_session_meta
 from .frontier_brief import write_frontier_brief
 from .progress_charts import (
-    ChartSessionMeta,
     render_alternate_axis_charts,
     render_progress_charts,
 )
 
-__all__ = ["write_task_report"]
+__all__ = ["comparison_asset_stems", "write_task_report"]
 
 REPORT_TEMPLATE = Path(__file__).with_name("templates") / "task_report.md.j2"
 REPORT_ASSETS_DIRECTORY = Path("report_assets")
@@ -190,6 +191,7 @@ def write_task_report(
                 staging,
                 groups,
                 baseline_index,
+                items=items,
                 is_zh=is_zh,
                 is_evolving=is_evolving,
                 total_explorations=len(items),
@@ -256,11 +258,26 @@ def write_task_report(
     return report_path
 
 
+def comparison_asset_stems(
+    keys: Sequence[ComparisonKey],
+) -> dict[ComparisonKey, str]:
+    """Map sorted `ComparisonKey`s to deterministic collision-free `report_assets/` filename stems."""
+    stems: dict[ComparisonKey, str] = {}
+    slugs: Counter[str] = Counter()
+    for key in sorted(keys):
+        slug = re.sub(r"[^a-z0-9]+", "-", "-".join(key).lower()).strip("-")[:80].rstrip("-")
+        slugs[slug] += 1
+        suffix = f"--{slugs[slug]}" if slugs[slug] > 1 else ""
+        stems[key] = f"{slug}{suffix}"
+    return stems
+
+
 def render_comparisons(
     staging: Path,
     groups: dict[ComparisonKey, list[Observation]],
     baseline_index: int | None,
     *,
+    items: Sequence[ExplorationItem] = (),
     is_zh: bool = False,
     is_evolving: bool = False,
     total_explorations: int = 0,
@@ -273,29 +290,29 @@ def render_comparisons(
     collisions deterministically (`--2`, `--3`, ...) in sorted key order.
     """
     sections: list[dict[str, object]] = []
-    slugs: Counter[str] = Counter()
+    stems_by_key = comparison_asset_stems(list(groups))
+    base_meta = build_chart_session_meta(
+        condition="",
+        metric="",
+        unit="",
+        is_zh=is_zh,
+        is_evolving=is_evolving,
+        items=items,
+        usage=usage,
+        baseline_name=baseline_name,
+        include_stage_history=True,
+    )
+    if total_explorations > base_meta.total_explorations:
+        base_meta = replace(base_meta, total_explorations=total_explorations)
     for key, observations in sorted(groups.items()):
         condition, metric, unit, direction = key
         objective = "Higher is better" if direction == "higher" else "Lower is better"
         title = f"{condition} · {metric} ({unit})"
-        slug = re.sub(r"[^a-z0-9]+", "-", "-".join(key).lower()).strip("-")[:80].rstrip("-")
-        slugs[slug] += 1
-        suffix = f"--{slugs[slug]}" if slugs[slug] > 1 else ""
-        stem = f"{slug}{suffix}"
+        stem = stems_by_key[key]
         baseline = comparison_baseline(observations, baseline_index)
         baseline_source = baseline.source.exploration_id if baseline is not None else None
         baseline_value = baseline.value if baseline is not None else None
-        chart_meta = ChartSessionMeta(
-            condition=condition,
-            metric=metric,
-            unit=unit,
-            is_zh=is_zh,
-            is_evolving=is_evolving,
-            total_explorations=total_explorations,
-            total_turns=usage.total.turns if usage is not None else 0,
-            active_seconds=usage.active_seconds if usage is not None else None,
-            baseline_name=baseline_name,
-        )
+        chart_meta = replace(base_meta, condition=condition, metric=metric, unit=unit)
         milestones, search = render_progress_charts(
             staging,
             stem,

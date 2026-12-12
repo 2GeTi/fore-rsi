@@ -31,6 +31,11 @@ const CAN_PAUSE_TOKEN: &str = "forersi_can_pause";
 const CAN_FINISH_TOKEN: &str = "forersi_can_finish";
 const WORKFLOW_STATUS_TOKEN: &str = "forersi_workflow_status";
 const SESSION_DIR_TOKEN: &str = "forersi_session_dir";
+const ROOT_SESSION_DIR_TOKEN: &str = "forersi_root_session_dir";
+const VIEWED_INNER_SESSION_TOKEN: &str = "forersi_viewed_inner_session";
+const INNER_CATALOG_TOKEN: &str = "forersi_inner_catalog";
+const INNER_SESSION_TOKEN: &str = "forersi_inner_session";
+const INNER_SESSIONS_GROUP_KEY: &str = "forersi_inner_sessions";
 const AGENT_STATE_METADATA_KEY: &str = "forersi_state";
 const WORK_PROGRESS_LABEL: &str = "Work progress";
 const WORK_PROGRESS_LABEL_ZH: &str = "工作进展";
@@ -76,6 +81,8 @@ thread_local! {
     static STOPPING_SESSION: std::cell::RefCell<Option<(String, bool, std::time::Instant)>> =
         const { std::cell::RefCell::new(None) };
     static CONFIRM_FINISH_SESSION: std::cell::RefCell<Option<(String, std::time::Instant)>> =
+        const { std::cell::RefCell::new(None) };
+    static OPTIMISTIC_VIEWED_INNER: std::cell::RefCell<Option<(String, String, std::time::Instant)>> =
         const { std::cell::RefCell::new(None) };
     #[cfg(test)]
     static TEST_UI_LANGUAGE_PATH: std::cell::RefCell<Option<std::path::PathBuf>> =
@@ -124,6 +131,19 @@ enum NavigationRow<'a> {
     Member {
         member: Member<'a>,
         depth: u16,
+    },
+    InnerSession {
+        name: &'a str,
+        node_badge: &'a str,
+        live: bool,
+        expanded: bool,
+        default_open: bool,
+        active: bool,
+    },
+    InnerProgress {
+        session_name: &'a str,
+        default_open: bool,
+        focused: bool,
     },
 }
 
@@ -438,6 +458,140 @@ fn is_confirming_finish(session_dir: &str) -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
+struct InnerCatalogEntry<'a> {
+    name: &'a str,
+    node_badge: &'a str,
+    live: bool,
+}
+
+fn root_session_dir_for(snapshot: &ClientShellSnapshot) -> Option<&str> {
+    let pane = progress_pane(snapshot)?;
+    token(&pane.tokens, ROOT_SESSION_DIR_TOKEN)
+        .filter(|s| !s.is_empty())
+        .or_else(|| token(&pane.tokens, SESSION_DIR_TOKEN).filter(|s| !s.is_empty()))
+}
+
+fn effective_viewed_inner_session(snapshot: &ClientShellSnapshot) -> Option<String> {
+    let pane = progress_pane(snapshot)?;
+    let reported = token(&pane.tokens, VIEWED_INNER_SESSION_TOKEN).unwrap_or("");
+    let root_dir = root_session_dir_for(snapshot).unwrap_or("");
+    let optimistic = OPTIMISTIC_VIEWED_INNER.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        match guard.as_ref() {
+            Some((dir, target, until)) if dir == root_dir && std::time::Instant::now() < *until => {
+                if target == reported {
+                    *guard = None;
+                    None
+                } else {
+                    Some(target.clone())
+                }
+            }
+            Some(_) => {
+                *guard = None;
+                None
+            }
+            None => None,
+        }
+    });
+    let resolved = optimistic.unwrap_or_else(|| reported.to_owned());
+    (!resolved.is_empty()).then_some(resolved)
+}
+
+/// Write `<root_session_dir>/runtime/.view-request` (`root` or `inner:<name>`) on sidebar click.
+pub(in crate::client::shell) fn request_fore_rsi_view_switch(
+    root_session_dir: &str,
+    inner_session: Option<&str>,
+) -> std::io::Result<()> {
+    let payload = match inner_session {
+        Some(name) if !name.is_empty() => format!("inner:{name}\n"),
+        _ => "root\n".to_owned(),
+    };
+    write_runtime_request(root_session_dir, ".view-request", payload.as_bytes())?;
+    OPTIMISTIC_VIEWED_INNER.with(|slot| {
+        *slot.borrow_mut() = Some((
+            root_session_dir.to_owned(),
+            inner_session.unwrap_or("").to_owned(),
+            std::time::Instant::now() + std::time::Duration::from_millis(2500),
+        ));
+    });
+    Ok(())
+}
+
+fn inner_open_key(name: &str) -> String {
+    format!("forersi:inner:open:{name}")
+}
+
+fn inner_closed_key(name: &str) -> String {
+    format!("forersi:inner:closed:{name}")
+}
+
+pub(in crate::client::shell) fn is_inner_session_expanded(
+    collapsed_groups: &HashSet<String>,
+    name: &str,
+    default_open: bool,
+) -> bool {
+    if default_open {
+        !collapsed_groups.contains(&inner_closed_key(name))
+    } else {
+        collapsed_groups.contains(&inner_open_key(name))
+    }
+}
+
+pub(in crate::client::shell) fn toggle_inner_session_expanded(
+    collapsed_groups: &mut HashSet<String>,
+    name: &str,
+    default_open: bool,
+) {
+    let currently_open = is_inner_session_expanded(collapsed_groups, name, default_open);
+    collapsed_groups.remove(&inner_open_key(name));
+    collapsed_groups.remove(&inner_closed_key(name));
+    if currently_open && default_open {
+        collapsed_groups.insert(inner_closed_key(name));
+    } else if !currently_open && !default_open {
+        collapsed_groups.insert(inner_open_key(name));
+    }
+}
+
+pub(in crate::client::shell) fn expand_inner_session(
+    collapsed_groups: &mut HashSet<String>,
+    name: &str,
+    default_open: bool,
+) {
+    collapsed_groups.remove(&inner_closed_key(name));
+    if !default_open {
+        collapsed_groups.insert(inner_open_key(name));
+    }
+}
+
+fn parse_inner_catalog(snapshot: &ClientShellSnapshot) -> Vec<InnerCatalogEntry<'_>> {
+    let Some(pane) = progress_pane(snapshot) else {
+        return Vec::new();
+    };
+    let Some(raw) = token(&pane.tokens, INNER_CATALOG_TOKEN).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for chunk in raw.split(';') {
+        if chunk.is_empty() {
+            continue;
+        }
+        let mut fields = chunk.splitn(3, '|');
+        let name = fields.next().unwrap_or("").trim();
+        if name.is_empty() {
+            continue;
+        }
+        let node_badge = fields.next().unwrap_or("").trim();
+        let live = fields.next().unwrap_or("0").trim() == "1";
+        entries.push(InnerCatalogEntry {
+            name,
+            node_badge,
+            live,
+        });
+    }
+    entries
+}
+
 /// Find the progress view independently of whether a harness is detected in its pane.
 pub(in crate::client::shell) fn progress_pane(
     snapshot: &ClientShellSnapshot,
@@ -484,7 +638,7 @@ pub(in crate::client::shell) fn brand_logo_placement(
     };
     crate::kitty_graphics::surface::ChromeGraphicPlacement {
         id: "forersi_brand_logo",
-        png_bytes,
+        png_bytes: std::sync::Arc::from(png_bytes),
         data_fingerprint,
         image_width: 1640,
         image_height: 414,
@@ -499,7 +653,216 @@ pub(in crate::client::shell) fn brand_logo_placement(
             area.height,
         ),
         max_rows: 2,
+        center: false,
     }
+}
+
+#[derive(Clone)]
+struct CachedChartPng {
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    bytes: std::sync::Arc<[u8]>,
+    width: u32,
+    height: u32,
+    fingerprint: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct ChartsOverlaySpec {
+    visible: bool,
+    #[serde(default)]
+    charts: Vec<ChartRectSpec>,
+}
+
+#[derive(serde::Deserialize)]
+struct ChartRectSpec {
+    path: String,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+}
+
+struct CachedOverlaySpec {
+    path: std::path::PathBuf,
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    spec: Option<ChartsOverlaySpec>,
+}
+
+thread_local! {
+    static LAST_KITTY_SIGNAL: std::cell::RefCell<Option<(String, bool)>> =
+        const { std::cell::RefCell::new(None) };
+    static CACHED_OVERLAY_JSON: std::cell::RefCell<Option<CachedOverlaySpec>> =
+        const { std::cell::RefCell::new(None) };
+    static CACHED_CHART_PNGS: std::cell::RefCell<std::collections::HashMap<String, CachedChartPng>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn load_cached_chart_png(path_str: &str) -> Option<CachedChartPng> {
+    let meta = std::fs::metadata(path_str).ok()?;
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+    if len == 0 || len > 16 * 1024 * 1024 {
+        return None;
+    }
+    if let Some(hit) = CACHED_CHART_PNGS.with(|cache| {
+        cache
+            .borrow()
+            .get(path_str)
+            .filter(|entry| entry.mtime == mtime && entry.len == len)
+            .cloned()
+    }) {
+        return Some(hit);
+    }
+    let raw = std::fs::read(path_str).ok()?;
+    let (width, height) = parse_png_dimensions(&raw)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    use std::hash::{Hash, Hasher};
+    path_str.hash(&mut hasher);
+    len.hash(&mut hasher);
+    raw[..raw.len().min(512)].hash(&mut hasher);
+    raw[raw.len().saturating_sub(512)..].hash(&mut hasher);
+    let entry = CachedChartPng {
+        mtime,
+        len,
+        bytes: std::sync::Arc::from(raw),
+        width,
+        height,
+        fingerprint: hasher.finish(),
+    };
+    CACHED_CHART_PNGS.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= 8 {
+            map.clear();
+        }
+        map.insert(path_str.to_owned(), entry.clone());
+    });
+    Some(entry)
+}
+
+/// Sync `.client-kitty` capability marker and return active `Work progress` chart PNG placements.
+pub(in crate::client::shell) fn sync_and_collect_chart_placements(
+    snapshot: Option<&ClientShellSnapshot>,
+    pane_surface: Rect,
+    kitty_active: bool,
+) -> Vec<crate::kitty_graphics::surface::ChromeGraphicPlacement> {
+    let Some(snap) = snapshot else {
+        return Vec::new();
+    };
+    let Some(root_dir) = root_session_dir_for(snap) else {
+        return Vec::new();
+    };
+    LAST_KITTY_SIGNAL.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let desired = (root_dir.to_owned(), kitty_active);
+        if guard.as_ref() != Some(&desired) {
+            let payload = if kitty_active { b"1\n" } else { b"0\n" };
+            if write_runtime_request(root_dir, ".client-kitty", payload).is_ok() {
+                *guard = Some(desired);
+            }
+        }
+    });
+    if !kitty_active || pane_surface.is_empty() {
+        return Vec::new();
+    }
+    let Some(progress) = progress_pane(snap) else {
+        return Vec::new();
+    };
+    if !progress.focused {
+        return Vec::new();
+    }
+    let overlay_path = std::path::Path::new(root_dir)
+        .join("runtime")
+        .join(".charts-overlay.json");
+    let Ok(meta) = std::fs::metadata(&overlay_path) else {
+        return Vec::new();
+    };
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+    let parsed = CACHED_OVERLAY_JSON.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(ref cached) = *guard {
+            if cached.path == overlay_path && cached.mtime == mtime && cached.len == len {
+                return cached.spec.as_ref().map(|s| {
+                    (
+                        s.visible,
+                        s.charts
+                            .iter()
+                            .map(|c| (c.path.clone(), c.x, c.y, c.width, c.height))
+                            .collect::<Vec<_>>(),
+                    )
+                });
+            }
+        }
+        let spec: Option<ChartsOverlaySpec> = std::fs::read_to_string(&overlay_path)
+            .ok()
+            .and_then(|txt| serde_json::from_str(&txt).ok());
+        let out = spec.as_ref().map(|s| {
+            (
+                s.visible,
+                s.charts
+                    .iter()
+                    .map(|c| (c.path.clone(), c.x, c.y, c.width, c.height))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        *guard = Some(CachedOverlaySpec {
+            path: overlay_path.clone(),
+            mtime,
+            len,
+            spec,
+        });
+        out
+    });
+    let Some((true, charts)) = parsed else {
+        return Vec::new();
+    };
+    const IDS: [&str; 2] = ["forersi_chart_left", "forersi_chart_right"];
+    let mut out = Vec::new();
+    for (idx, (path, rx, ry, rw, rh)) in charts.into_iter().take(2).enumerate() {
+        if rw == 0 || rh == 0 {
+            continue;
+        }
+        let abs_x = pane_surface.x.saturating_add(rx);
+        let abs_y = pane_surface.y.saturating_add(ry);
+        if abs_x >= pane_surface.right() || abs_y >= pane_surface.bottom() {
+            continue;
+        }
+        let clipped_w = rw.min(pane_surface.right().saturating_sub(abs_x));
+        let clipped_h = rh.min(pane_surface.bottom().saturating_sub(abs_y));
+        if clipped_w < 4 || clipped_h < 3 {
+            continue;
+        }
+        let Some(png) = load_cached_chart_png(&path) else {
+            continue;
+        };
+        out.push(crate::kitty_graphics::surface::ChromeGraphicPlacement {
+            id: IDS[idx],
+            png_bytes: png.bytes,
+            data_fingerprint: png.fingerprint,
+            image_width: png.width,
+            image_height: png.height,
+            source_x: 0,
+            source_y: 0,
+            source_width: png.width,
+            source_height: png.height,
+            area: Rect::new(abs_x, abs_y, clipped_w, clipped_h),
+            max_rows: clipped_h,
+            center: true,
+        });
+    }
+    out
 }
 
 /// Pin the ForeRSI brand header, progress shortcut, and terminal creation above the scrollable tree.
@@ -513,6 +876,8 @@ pub(super) fn render_progress_shortcuts(
     workflow_sidebar: bool,
 ) -> Rect {
     let pane = progress_pane(snapshot);
+    let viewed_inner = effective_viewed_inner_session(snapshot);
+    let root_dir = root_session_dir_for(snapshot);
     if config.fore_rsi && !state.sidebar_collapsed && area.width >= 16 && area.height >= 10 {
         render_sidebar_background(
             buffer,
@@ -526,7 +891,17 @@ pub(super) fn render_progress_shortcuts(
         }
         if config.mouse_capture {
             if let Some(progress) = pane {
-                if state.endpoints.len() > 1 {
+                if viewed_inner.is_some() {
+                    if let Some(rdir) = root_dir {
+                        hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
+                            rect: brand_rect,
+                            progress_pane_id: progress.pane_id.clone(),
+                            root_session_dir: rdir.to_owned(),
+                            inner_session: None,
+                            default_open: false,
+                        });
+                    }
+                } else if state.endpoints.len() > 1 {
                     hits.endpoint_agents.push((
                         brand_rect,
                         state.active_endpoint_id.clone(),
@@ -562,7 +937,8 @@ pub(super) fn render_progress_shortcuts(
     } else {
         WORK_PROGRESS_LABEL
     };
-    if pane.focused {
+    let outer_progress_focused = pane.focused && viewed_inner.is_none();
+    if outer_progress_focused {
         buffer.set_style(row, Style::default().bg(config.palette.active_row_bg));
         let marker_end = put_segment(
             buffer,
@@ -614,7 +990,17 @@ pub(super) fn render_progress_shortcuts(
             Style::default().fg(config.palette.overlay1),
         );
     }
-    if state.endpoints.len() > 1 {
+    if viewed_inner.is_some() {
+        if let Some(rdir) = root_dir {
+            hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
+                rect: row,
+                progress_pane_id: pane.pane_id.clone(),
+                root_session_dir: rdir.to_owned(),
+                inner_session: None,
+                default_open: false,
+            });
+        }
+    } else if state.endpoints.len() > 1 {
         hits.endpoint_agents
             .push((row, state.active_endpoint_id.clone(), pane.pane_id.clone()));
     } else {
@@ -743,12 +1129,36 @@ fn navigation_rows<'a>(
         .collect();
     let workflow_workspace = workflow_workspace_id(snapshot);
     let mut by_workspace = HashMap::<&str, BTreeMap<Option<&str>, ForeRsiGroup>>::new();
+    let mut by_inner = HashMap::<&str, BTreeMap<Option<&str>, ForeRsiGroup>>::new();
+    let mut extra_inner_names: Vec<&str> = Vec::new();
     for pane in &snapshot.panes {
         let mut member = Member {
             pane,
             agent: agents.get(pane.pane_id.as_str()).copied(),
             tab_label: None,
         };
+        if let Some(inner_name) = member.token(INNER_SESSION_TOKEN).filter(|s| !s.is_empty()) {
+            if member.token(VIEW_TOKEN) == Some("progress") {
+                continue;
+            }
+            if !extra_inner_names.contains(&inner_name) {
+                extra_inner_names.push(inner_name);
+            }
+            let label = member.token(GROUP_TOKEN);
+            let group = by_inner
+                .entry(inner_name)
+                .or_default()
+                .entry(label)
+                .or_default();
+            if let Some(order) = member
+                .token(GROUP_ORDER_TOKEN)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                group.order = Some(group.order.map_or(order, |current| current.min(order)));
+            }
+            group.members.push(member);
+            continue;
+        }
         let label = member.token(GROUP_TOKEN);
         let entry = entries.contains(pane.terminal_id.as_str());
         let declared_member = label.is_some() && snapshot.agent_view_label.is_none();
@@ -833,6 +1243,78 @@ fn navigation_rows<'a>(
                         depth: depth + u16::from(label.is_some()),
                     }),
             );
+        }
+    }
+
+    if workflow_sidebar {
+        let mut catalog = parse_inner_catalog(snapshot);
+        for extra in extra_inner_names {
+            if !catalog.iter().any(|entry| entry.name == extra) {
+                catalog.push(InnerCatalogEntry {
+                    name: extra,
+                    node_badge: "",
+                    live: false,
+                });
+            }
+        }
+        if !catalog.is_empty() {
+            let viewed_inner = effective_viewed_inner_session(snapshot);
+            let progress_focused = progress_pane(snapshot).is_some_and(|p| p.focused);
+            rows.push(NavigationRow::Group {
+                label: INNER_SESSIONS_GROUP_KEY,
+                depth: 0,
+            });
+            for entry in catalog {
+                let default_open = entry.live || viewed_inner.as_deref() == Some(entry.name);
+                let expanded =
+                    is_inner_session_expanded(collapsed_groups, entry.name, default_open);
+                let progress_on_this =
+                    progress_focused && viewed_inner.as_deref() == Some(entry.name);
+                let member_focused = snapshot.panes.iter().any(|p| {
+                    p.focused && token(&p.tokens, INNER_SESSION_TOKEN) == Some(entry.name)
+                });
+                rows.push(NavigationRow::InnerSession {
+                    name: entry.name,
+                    node_badge: entry.node_badge,
+                    live: entry.live,
+                    expanded,
+                    default_open,
+                    active: progress_on_this || member_focused,
+                });
+                if expanded {
+                    rows.push(NavigationRow::InnerProgress {
+                        session_name: entry.name,
+                        default_open,
+                        focused: progress_on_this,
+                    });
+                    if let Some(groups) = by_inner.remove(entry.name) {
+                        let mut groups = groups.into_iter().collect::<Vec<_>>();
+                        groups.sort_by_key(|(label, g)| {
+                            (!g.has_entry, g.order.unwrap_or(u64::MAX), *label)
+                        });
+                        for (label, mut group) in groups {
+                            if let Some(label) = label {
+                                rows.push(NavigationRow::Group { label, depth: 1 });
+                            }
+                            group.members.sort_by_key(|m| {
+                                let member_key = workflow_member_sort_key(m.token(MEMBER_TOKEN));
+                                (
+                                    member_key.0,
+                                    member_key.1,
+                                    member_key.2,
+                                    ranks.get(&m.pane.pane_id).copied().unwrap_or(usize::MAX),
+                                )
+                            });
+                            rows.extend(group.members.into_iter().map(|member| {
+                                NavigationRow::Member {
+                                    member,
+                                    depth: 1 + u16::from(label.is_some()),
+                                }
+                            }));
+                        }
+                    }
+                }
+            }
         }
     }
     rows
@@ -1008,7 +1490,12 @@ fn render_row(
                 agent,
                 tab_label,
             } = *member;
-            let x = rect.x.saturating_add(depth.saturating_mul(2));
+            let indent = if *depth <= 1 {
+                depth.saturating_mul(2)
+            } else {
+                3 + depth.saturating_sub(2).saturating_mul(2)
+            };
+            let x = rect.x.saturating_add(indent);
             let content = Rect::new(
                 x,
                 rect.y,
@@ -1045,16 +1532,24 @@ fn render_row(
                 Some("failed") => palette.red,
                 _ => palette.subtext0,
             };
-            let label_with_state = agent_state
-                .map(|state| format!("{label}  {}", localized_agent_state(state, is_zh)));
-            if context.endpoint_active && pane.focused {
-                buffer.set_style(rect, Style::default().bg(palette.active_row_bg));
-            }
             let status = agent
                 .map(|agent| agent.agent_status)
                 .unwrap_or(crate::api::schema::AgentStatus::Unknown);
             let status_icon = status_icon(status, context.config.status_indicators);
             let status_icon_width = display_width(status_icon);
+            let avail_text_w = content
+                .width
+                .saturating_sub(status_icon_width.saturating_add(1));
+            let label_with_state = agent_state.map(|state| {
+                let full = format!("{label}  {}", localized_agent_state(state, is_zh));
+                if display_width(&full) <= avail_text_w {
+                    return full;
+                }
+                format!("{label} {}", compact_agent_state(state, is_zh))
+            });
+            if context.endpoint_active && pane.focused {
+                buffer.set_style(rect, Style::default().bg(palette.active_row_bg));
+            }
             put_text(
                 buffer,
                 content.x,
@@ -1067,9 +1562,7 @@ fn render_row(
                 buffer,
                 content.x.saturating_add(status_icon_width + 1),
                 content.y,
-                content
-                    .width
-                    .saturating_sub(status_icon_width.saturating_add(1)),
+                avail_text_w,
                 label_with_state.as_deref().unwrap_or(label),
                 Style::default().fg(state_color),
             );
@@ -1081,6 +1574,155 @@ fn render_row(
                 ));
             } else {
                 hits.agents.push((rect, pane.pane_id.clone()));
+            }
+        }
+        NavigationRow::InnerSession {
+            name,
+            node_badge,
+            live,
+            expanded,
+            default_open,
+            active,
+        } => {
+            if *active && !*expanded {
+                buffer.set_style(rect, Style::default().bg(palette.active_row_bg));
+            }
+            let chevron = if *expanded { " ▾ " } else { " ▸ " };
+            let chevron_end = put_segment(
+                buffer,
+                rect.x,
+                rect.y,
+                rect.right(),
+                chevron,
+                Style::default().fg(palette.overlay1),
+            );
+            let dot_end = put_segment(
+                buffer,
+                chevron_end,
+                rect.y,
+                rect.right(),
+                if *live { "● " } else { "○ " },
+                Style::default().fg(if *live {
+                    palette.green
+                } else {
+                    palette.overlay0
+                }),
+            );
+            let badge_w = if node_badge.is_empty() {
+                0
+            } else {
+                display_width(node_badge).saturating_add(1)
+            };
+            let name_pad = if badge_w > 0 {
+                badge_w.saturating_add(1)
+            } else {
+                0
+            };
+            let right_limit = rect.right().saturating_sub(name_pad);
+            if right_limit > dot_end {
+                let name_style = if *active || *live {
+                    Style::default()
+                        .fg(palette.text)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(palette.subtext0)
+                };
+                put_text(
+                    buffer,
+                    dot_end,
+                    rect.y,
+                    right_limit.saturating_sub(dot_end),
+                    name,
+                    name_style,
+                );
+            }
+            if !node_badge.is_empty() && rect.width > badge_w.saturating_add(6) {
+                let bx = rect.right().saturating_sub(badge_w);
+                put_text(
+                    buffer,
+                    bx,
+                    rect.y,
+                    display_width(node_badge),
+                    node_badge,
+                    Style::default().fg(if *active || *live {
+                        palette.accent
+                    } else {
+                        palette.overlay1
+                    }),
+                );
+            }
+            let chevron_w = chevron_end.saturating_sub(rect.x);
+            if chevron_w > 0 {
+                hits.fore_rsi_inner_toggles.push(ForeRsiInnerToggleHit {
+                    rect: Rect::new(rect.x, rect.y, chevron_w, rect.height),
+                    inner_session: (*name).to_owned(),
+                    default_open: *default_open,
+                });
+            }
+            if let (Some(progress), Some(rdir)) = (
+                progress_pane(context.snapshot),
+                root_session_dir_for(context.snapshot),
+            ) {
+                let body_x = chevron_end.min(rect.right());
+                if rect.right() > body_x {
+                    hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
+                        rect: Rect::new(body_x, rect.y, rect.right() - body_x, rect.height),
+                        progress_pane_id: progress.pane_id.clone(),
+                        root_session_dir: rdir.to_owned(),
+                        inner_session: Some((*name).to_owned()),
+                        default_open: *default_open,
+                    });
+                }
+            }
+        }
+        NavigationRow::InnerProgress {
+            session_name,
+            default_open,
+            focused,
+        } => {
+            let is_zh = context.config.fore_rsi && ui_language_is_chinese();
+            let label = if is_zh {
+                WORK_PROGRESS_LABEL_ZH
+            } else {
+                WORK_PROGRESS_LABEL
+            };
+            if *focused {
+                buffer.set_style(rect, Style::default().bg(palette.active_row_bg));
+            }
+            let x = rect.x.saturating_add(3);
+            let marker = if *focused { "◉ " } else { "◈ " };
+            let marker_style = Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD);
+            let marker_end = put_segment(buffer, x, rect.y, rect.right(), marker, marker_style);
+            let text_style = if *focused {
+                Style::default()
+                    .fg(palette.text)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(palette.accent)
+            };
+            if rect.right() > marker_end {
+                put_text(
+                    buffer,
+                    marker_end,
+                    rect.y,
+                    rect.right().saturating_sub(marker_end),
+                    label,
+                    text_style,
+                );
+            }
+            if let (Some(progress), Some(rdir)) = (
+                progress_pane(context.snapshot),
+                root_session_dir_for(context.snapshot),
+            ) {
+                hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
+                    rect,
+                    progress_pane_id: progress.pane_id.clone(),
+                    root_session_dir: rdir.to_owned(),
+                    inner_session: Some((*session_name).to_owned()),
+                    default_open: *default_open,
+                });
             }
         }
     }
@@ -1144,7 +1786,10 @@ pub(crate) fn render_sidebar(
             )
             .len()
             .max(1),
-            NavigationRow::Group { .. } | NavigationRow::Member { .. } => 1,
+            NavigationRow::Group { .. }
+            | NavigationRow::Member { .. }
+            | NavigationRow::InnerSession { .. }
+            | NavigationRow::InnerProgress { .. } => 1,
         })
         .map(|height| height.min(u16::MAX as usize) as u16)
         .collect::<Vec<_>>();
@@ -1154,7 +1799,7 @@ pub(crate) fn render_sidebar(
         .map(|(index, _)| {
             u16::from(matches!(
                 rows.get(index + 1),
-                Some(NavigationRow::Workspace { .. } | NavigationRow::Group { .. })
+                Some(NavigationRow::Workspace { .. } | NavigationRow::Group { depth: 0, .. })
             ))
         })
         .collect::<Vec<_>>();
@@ -1173,7 +1818,8 @@ pub(crate) fn render_sidebar(
                 }
             }
             NavigationRow::Member { member, .. } => reveal_focused && member.pane.focused,
-            NavigationRow::Group { .. } => false,
+            NavigationRow::InnerProgress { focused, .. } => reveal_focused && *focused,
+            NavigationRow::Group { .. } | NavigationRow::InnerSession { .. } => false,
         });
         if let Some(target) = target {
             *state.workspace_scroll = super::scroll::list_scroll_start_to_reveal(
@@ -1208,7 +1854,10 @@ pub(crate) fn render_sidebar(
                 }),
                 state.dragged_workspace_id == Some(workspace.workspace_id.as_str()),
             ),
-            NavigationRow::Group { .. } | NavigationRow::Member { .. } => (false, false),
+            NavigationRow::Group { .. }
+            | NavigationRow::Member { .. }
+            | NavigationRow::InnerSession { .. }
+            | NavigationRow::InnerProgress { .. } => (false, false),
         };
         let context = RowRenderContext {
             endpoint_id: &ClientEndpointId::Local,
@@ -1372,7 +2021,10 @@ pub(crate) fn render_endpoint_sidebar(
                     .max(1)
                     .min(u16::MAX as usize) as u16
                 }
-                NavigationRow::Group { .. } | NavigationRow::Member { .. } => 1,
+                NavigationRow::Group { .. }
+                | NavigationRow::Member { .. }
+                | NavigationRow::InnerSession { .. }
+                | NavigationRow::InnerProgress { .. } => 1,
             },
         })
         .collect::<Vec<_>>();
@@ -1412,7 +2064,10 @@ pub(crate) fn render_endpoint_sidebar(
                         endpoint.endpoint_id == *state.active_endpoint_id && workspace.focused
                     }
                 }
-                NavigationRow::Group { .. } | NavigationRow::Member { .. } => false,
+                NavigationRow::Group { .. }
+                | NavigationRow::Member { .. }
+                | NavigationRow::InnerSession { .. }
+                | NavigationRow::InnerProgress { .. } => false,
             },
         });
         if let Some(target) = target {
@@ -1482,7 +2137,10 @@ pub(crate) fn render_endpoint_sidebar(
                             target.matches(&endpoint.endpoint_id, &workspace.workspace_id)
                         })
                     }
-                    NavigationRow::Group { .. } | NavigationRow::Member { .. } => false,
+                    NavigationRow::Group { .. }
+                    | NavigationRow::Member { .. }
+                    | NavigationRow::InnerSession { .. }
+                    | NavigationRow::InnerProgress { .. } => false,
                 };
                 let context = RowRenderContext {
                     endpoint_id: &endpoint.endpoint_id,
@@ -2043,6 +2701,9 @@ fn workflow_member_sort_key(member_name: Option<&str>) -> (u8, u64, &str) {
 }
 
 fn localized_group_label(label: &str, is_zh: bool) -> Cow<'_, str> {
+    if label == INNER_SESSIONS_GROUP_KEY {
+        return Cow::Borrowed(if is_zh { "子会话" } else { "Inner sessions" });
+    }
     if !is_zh {
         return Cow::Borrowed(label);
     }
@@ -2055,6 +2716,22 @@ fn localized_group_label(label: &str, is_zh: bool) -> Cow<'_, str> {
         "checkers" => Cow::Borrowed("审查池"),
         "experimenters" => Cow::Borrowed("实验池"),
         _ => Cow::Borrowed(label),
+    }
+}
+
+fn compact_agent_state(state: &str, is_zh: bool) -> &str {
+    if !is_zh {
+        return state;
+    }
+    match state {
+        "ready" => "就绪",
+        "queued" => "排队",
+        "running" => "运行",
+        "sleeping" => "休眠",
+        "pausing" | "paused" => "暂停",
+        "retired" => "结束",
+        "failed" => "失败",
+        _ => state,
     }
 }
 

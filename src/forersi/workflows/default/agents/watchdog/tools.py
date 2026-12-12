@@ -40,8 +40,10 @@ class WatchdogReportSubmission(BaseModel):
     (`{"slot-1": "...", ...}`) to align logical measurement units with verified physical capacity
     (preserving any `[Fixed]` / `[固定]` concurrent unit cap and keeping in-flight leased unit IDs
     intact while replacing free/unavailable device targets within the cap), and optional
-    `next_review_after_seconds` (`>= 60`) / `wake_after_settled_nodes` (`>= 1`) to set your own
-    next audit timer and settled-node wakeup condition matched to the live task pace.
+    `wake_after_settled_nodes` (`>= 1`, primary progress trigger, e.g. `2–3`) /
+    `next_review_after_seconds` (`>= 60`, coarse fallback timer such as `1800–3600` rather than
+    frequent polling while queued/running runs are still in flight) to pace audits with real
+    node progress.
     """
 
     model_config = ConfigDict(extra="forbid")

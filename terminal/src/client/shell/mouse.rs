@@ -2274,6 +2274,48 @@ impl ClientShellState {
                 if self.handle_endpoint_agent_click(point, outcome) {
                     return;
                 }
+                if let Some(toggle) = self
+                    .hits
+                    .fore_rsi_inner_toggles
+                    .iter()
+                    .find(|hit| super::contains(hit.rect, point))
+                    .cloned()
+                {
+                    super::render::sidebar_fore_rsi::toggle_inner_session_expanded(
+                        &mut self.collapsed_groups,
+                        &toggle.inner_session,
+                        toggle.default_open,
+                    );
+                    outcome.repaint = true;
+                    return;
+                }
+                if let Some(sw) = self
+                    .hits
+                    .fore_rsi_view_switches
+                    .iter()
+                    .find(|hit| super::contains(hit.rect, point))
+                    .cloned()
+                {
+                    if let Some(inner) = sw.inner_session.as_deref() {
+                        super::render::sidebar_fore_rsi::expand_inner_session(
+                            &mut self.collapsed_groups,
+                            inner,
+                            sw.default_open,
+                        );
+                    }
+                    let _ = super::render::sidebar_fore_rsi::request_fore_rsi_view_switch(
+                        &sw.root_session_dir,
+                        sw.inner_session.as_deref(),
+                    );
+                    self.push_endpoint_method(
+                        crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+                            pane_id: sw.progress_pane_id,
+                        }),
+                        outcome,
+                    );
+                    outcome.repaint = true;
+                    return;
+                }
                 let agent_pane_id = self
                     .hits
                     .agents
