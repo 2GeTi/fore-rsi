@@ -315,7 +315,7 @@ def write_frontier_brief(
                 rel_ws = (
                     ws_path.relative_to(directory).as_posix()
                     if ws_path.is_relative_to(directory)
-                    else str(ws_path)
+                    else ws_path.as_posix()
                 )
                 ws_label = f" | code: `{rel_ws}`"
             parent_lbl = f"{'父节点' if is_zh else 'parents'}: {parents}"
@@ -350,7 +350,7 @@ def write_frontier_brief(
                 rel_ws = (
                     ws_p.relative_to(directory).as_posix()
                     if ws_p.is_relative_to(directory)
-                    else str(ws_p)
+                    else ws_p.as_posix()
                 )
                 lookahead_lbl = (
                     f"阶段{latest_stage.stage}已筛查可前瞻分支"
@@ -406,7 +406,7 @@ def write_frontier_brief(
                     rel_ws = (
                         ws_p.relative_to(directory).as_posix()
                         if ws_p.is_relative_to(directory)
-                        else str(ws_p)
+                        else ws_p.as_posix()
                     )
                     code_hint = f" | code: `{rel_ws}`"
                 else:
@@ -1020,7 +1020,7 @@ def render_knowledge_digest_lines(
             rel_entry = (
                 entry.path.relative_to(session_directory).as_posix()
                 if entry.path.is_relative_to(session_directory)
-                else str(entry.path)
+                else entry.path.as_posix()
             )
             out.append(
                 f"- [{tag}] `{rel_entry}` — {entry.title}: "
@@ -1032,7 +1032,7 @@ def render_knowledge_digest_lines(
             idx_rel = (
                 idx_path.relative_to(session_directory).as_posix()
                 if idx_path.is_relative_to(session_directory)
-                else str(idx_path)
+                else idx_path.as_posix()
             )
             out.append(
                 f"- （其余 {omitted} 条已折叠，详见 `{idx_rel}`）"
@@ -1048,7 +1048,9 @@ def render_knowledge_digest_lines(
             continue
         cat_counts = Counter(entry.category for entry in entries)
         cat_summary = ", ".join(f"{cat}: {cnt}" for cat, cnt in sorted(cat_counts.items()))
-        idx_paths = ", ".join(f"`{p}`" for p in knowledge_base.active_builtin_index_paths(kind))
+        idx_paths = ", ".join(
+            f"`{p.as_posix()}`" for p in knowledge_base.active_builtin_index_paths(kind)
+        )
         if is_zh:
             out.append(
                 f"- [{label_zh}] 共 {len(entries)} 条（{cat_summary}）— 索引：{idx_paths}"
