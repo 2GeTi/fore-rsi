@@ -251,7 +251,7 @@ forersi delete --session sglang-throughput
   title   = {ForeRSI: Recursive Self-Improvement for Agent Teams},
   author  = {Weijie Shi and Yehong Xu and Xiaochuan Tian and Qiang Xu and
              Haolun Ma and Jiarun Liu and Jiayao Gong and Ting Zhu and
-             Senyu Yang and Xinlei Pu and Kehao Miu and Junle Chen and
+             Senyu Yang and Xinlei Pu and Kehao Miao and Junle Chen and
              Jia Zhu and Jiajie Xu and Yaguang Wu and Xiaofang Zhou},
   year    = {2026},
   version = {0.1.0},
