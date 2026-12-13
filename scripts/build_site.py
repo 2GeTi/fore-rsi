@@ -332,14 +332,14 @@ def render_doc_page(
         theme: "base",
         flowchart: {{ htmlLabels: true, curve: "basis", useMaxWidth: true }},
         themeVariables: {{
-          background: "#f8fafc",
-          primaryColor: "#eff6ff",
-          primaryTextColor: "#0f172a",
-          primaryBorderColor: "#93c5fd",
-          lineColor: "#64748b",
-          secondaryColor: "#ffffff",
-          tertiaryColor: "#f8fafc",
-          fontFamily: '-apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", sans-serif',
+          background: "#FFFFFF",
+          primaryColor: "#EFF5FF",
+          primaryTextColor: "#0A0F1A",
+          primaryBorderColor: "#1668DC",
+          lineColor: "#687387",
+          secondaryColor: "#F8FAFC",
+          tertiaryColor: "#F1F5F9",
+          fontFamily: '"Inter", -apple-system, "PingFang SC", sans-serif',
           fontSize: "13px"
         }}
       }});
@@ -353,6 +353,9 @@ def render_doc_page(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{html.escape(title)} · {html.escape(ui["site_suffix"])}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
   <link rel="icon" type="image/svg+xml" href="{root_prefix}assets/favicon.svg">
   <link rel="stylesheet" href="{root_prefix}docs-assets/docs.css">
 </head>

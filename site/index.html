@@ -8,44 +8,53 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ForeRSI · Recursive Self-Improvement for Agent Teams</title>
-  <meta name="description" content="ForeRSI organizes coding agents into role-specialized Agent Teams for parallel branch exploration, real empirical benchmarks, and recursive workflow evolution.">
+  <meta name="description" content="ForeRSI coordinates role-specialized coding agent teams across isolated Git worktrees for parallel hypothesis exploration, verified benchmarks, and recursive workflow evolution.">
   <meta name="keywords" content="RSI, recursive self-improvement, self-improving agents, agent teams, multi-agent, coding agents, workflow evolution, LLM inference, AI research, developer tools">
   <link rel="canonical" href="https://shiweijiezero.github.io/fore-rsi/">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://shiweijiezero.github.io/fore-rsi/">
   <meta property="og:title" content="ForeRSI · Recursive Self-Improvement for Agent Teams">
-  <meta property="og:description" content="Role-specialized Agent Teams that explore hypotheses in parallel, run real experiments, and evolve reusable workflows across task, workflow, and core runtime layers.">
+  <meta property="og:description" content="Role-specialized coding agent teams that explore hypotheses in parallel, verify real benchmarks under blind Checker gates, and evolve reusable workflows.">
   <meta property="og:image" content="https://shiweijiezero.github.io/fore-rsi/assets/og-card.png">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="ForeRSI · Recursive Self-Improvement for Agent Teams">
-  <meta name="twitter:description" content="Role-specialized Agent Teams for multi-round exploration, real experiments, and workflow evolution.">
+  <meta name="twitter:description" content="Parallel exploration, warm empirical benchmarks, blind Checker verification, and workflow RSI on one unified runtime.">
   <meta name="twitter:image" content="https://shiweijiezero.github.io/fore-rsi/assets/og-card.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <!-- Sticky Daylight Navigation -->
+  <!-- Sticky Pure-White Architectural Topbar -->
   <header class="topbar">
-    <div class="frame-inner topbar-inner">
-      <div class="brand-group">
+    <div class="rail-wrap topbar-inner">
+      <div class="brand-cluster">
         <a href="#" class="brand" aria-label="ForeRSI">
           <img src="assets/forersi-light.png" alt="ForeRSI" class="brand-logo">
         </a>
-        <span class="license-pill">Apache-2.0</span>
+        <span class="v-divider" aria-hidden="true"></span>
+        <a href="https://github.com/shiweijiezero/fore-rsi/releases/tag/v0.1.0" target="_blank" rel="noopener" class="ver-chip mono">
+          <span class="ver-dot" aria-hidden="true"></span>
+          <span>v0.1.0</span>
+        </a>
       </div>
 
       <nav class="nav" aria-label="Primary">
-        <a href="#results" data-i18n="navWhy">Results</a>
-        <a href="#how-it-works" data-i18n="navHow">3-Layer RSI</a>
-        <a href="#roles-workflows" data-i18n="navRoles">Workflows &amp; roles</a>
-        <a href="#quickstart" data-i18n="navQuickstart">Quickstart</a>
-        <a href="./docs/" id="nav-docs" data-i18n="navDocs">Documentation</a>
+        <a href="#workbench" data-i18n="navWorkbench">Workbench</a>
+        <a href="#evidence" data-i18n="navEvidence">Empirical Results</a>
+        <a href="#architecture" data-i18n="navArch">3-Layer RSI</a>
+        <a href="#workflows" data-i18n="navWorkflows">Workflows &amp; Roles</a>
+        <a href="#quickstart" data-i18n="navQuick">Quickstart</a>
+        <a href="./docs/" id="nav-docs" data-i18n="navDocs">Docs</a>
       </nav>
 
-      <div class="nav-right">
-        <button type="button" class="btn-subtle" id="lang-toggle" aria-label="Switch language">简体中文</button>
-        <a href="https://github.com/shiweijiezero/fore-rsi" target="_blank" rel="noopener" class="btn-github">
-          <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true">
+      <div class="top-actions">
+        <button type="button" class="btn-outline btn-lang" id="lang-toggle" aria-label="Switch language">简体中文</button>
+        <a href="https://pypi.org/project/forersi/" target="_blank" rel="noopener" class="btn-outline btn-pypi mono">PyPI</a>
+        <a href="https://github.com/shiweijiezero/fore-rsi" target="_blank" rel="noopener" class="btn-solid btn-top-gh">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
             <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
           </svg>
           <span>GitHub</span>
@@ -54,911 +63,662 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
     </div>
   </header>
 
-  <main class="page-rail">
-    <!-- Hero + Native Vector Retina Workspace Stage -->
-    <section class="hero">
-      <div class="frame-inner">
-        <div class="hero-center">
-          <h1 class="hero-title" id="hero-title">
-            <span class="brand-accent">Recursive self-improvement</span><br class="desk-br" /> for coding agent teams
-          </h1>
-          <p class="hero-desc" data-i18n="heroDesc">
-            Organize coding agents into a coordinated team: try multiple approaches in parallel, run real benchmarks to measure what works, merge proven improvements, and continuously refine the workflow itself.
+  <!-- Continuous 1px Swiss Architectural Structural Frame -->
+  <main class="arch-rail">
+    <!-- Section 1: Pure-White Architectural Hero + Populated Split Workbench -->
+    <section class="hero-section">
+      <span class="crosshair ch-tl" aria-hidden="true"></span>
+      <span class="crosshair ch-tr" aria-hidden="true"></span>
+
+      <div class="hero-header-grid">
+        <div class="hero-copy-col">
+          <div class="meta-kicker mono">
+            <span class="kicker-tag">RSI RUNTIME</span>
+            <span class="kicker-sep">/</span>
+            <span data-i18n="heroKicker">PARALLEL EXPLORATION · WARM BENCHMARKS · WORKFLOW EVOLUTION</span>
+          </div>
+
+          <h1 class="hero-title" data-i18n="heroTitle">Recursive self-improvement for coding agent teams.</h1>
+
+          <p class="hero-subtitle" data-i18n="heroSubtitle">
+            Coordinate role-specialized agents across isolated Git worktrees: explore orthogonal hypotheses in parallel, measure real gains on warm environments under blind Checker audits, synthesize complementary breakthroughs, and evolve the workflow itself.
           </p>
 
-          <div class="hero-actions">
-            <a href="#quickstart" class="btn-cta-primary">
-              <span data-i18n="btnStart">Get started</span>
-              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-                <path d="M3.5 8h9M8.5 4l4 4-4 4" stroke-linecap="round" stroke-linejoin="round"/>
-              </svg>
+          <div class="hero-cta-row">
+            <a href="#quickstart" class="btn-solid btn-lg">
+              <span data-i18n="btnQuickstart">10-Min CPU Quickstart</span>
+              <span class="mono" aria-hidden="true">→</span>
             </a>
-            <a href="./docs/guide/" id="hero-guide-link" class="btn-cta-secondary" data-i18n="btnGuide">User Guide</a>
-          </div>
-
-          <!-- Sculpted Fixed-Width Install Capsule (zero width bounce) -->
-          <div class="install-shell" id="install-shell">
-            <div class="install-methods" role="tablist" aria-label="Install method">
-              <button type="button" class="im-btn active" data-im="uv">uv</button>
-              <button type="button" class="im-btn" data-im="pip">pip</button>
-              <button type="button" class="im-btn im-src" data-im="src" data-i18n="imSource">source</button>
-            </div>
-            <div class="install-command">
-              <span class="install-cmd-text">
-                <span class="prompt">$</span>
-                <code id="hero-cmd">uv tool install --python 3.13 forersi</code>
-              </span>
-              <button type="button" class="copy-btn" id="hero-copy" data-i18n="copy">Copy</button>
-            </div>
+            <a href="./docs/" id="hero-docs-btn" class="btn-outline btn-lg" data-i18n="btnDocs">Read Documentation</a>
           </div>
         </div>
 
-        <!-- Double-Bezel Native Vector ForeRSI Workspace Stage -->
-        <div class="stage-bezel" id="workbench">
-          <div class="bezel-header">
-            <div class="bezel-left">
-              <span class="win-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-              <div class="scenario-track" id="scenario-tabs" role="tablist" aria-label="Example sessions"></div>
-            </div>
-            <span class="scenario-hint">
-              <span class="hint-dot"></span>
-              <span id="wb-hint-text" data-i18n="vidHint">Click any tab on the left to inspect interactively</span>
-            </span>
-          </div>
-
-          <!-- 100% Native Vector Retina Live Walkthrough Player (Zero Video Compression Blur) -->
-          <div class="video-stage" id="video-stage">
-            <div class="tui-window wt-live-window" id="wt-live-window">
-              <aside class="tui-sidebar">
-                <div class="sb-logo">
-                  <img src="assets/forersi-light.png" alt="ForeRSI">
-                </div>
-                <div class="sb-ws">
-                  <span>▾ <span>sglang-throughput</span></span>
-                  <span class="sb-dot"></span>
-                </div>
-                <div class="sb-nav" id="wt-nav-wp">▣ <span id="wt-lbl-wp">Work progress</span></div>
-                <div class="sb-nav" id="wt-nav-tm">&gt;_ <span id="wt-lbl-tm">Terminal</span></div>
-                <div class="sb-tree" id="wt-sb-tree"></div>
-                <div class="sb-foot">
-                  <div class="sb-state" id="wt-sb-state">● Running · 03:05:12</div>
-                  <div class="sb-actions">
-                    <span data-i18n="tuiPause">⏸ Pause</span>
-                    <span class="stop" data-i18n="tuiStop">■ Terminate</span>
-                  </div>
-                </div>
-              </aside>
-
-              <div class="wt-main">
-                <!-- Act 1: Live Terminal Launch -->
-                <div class="wt-layer" id="wt-layer-term">
-                  <div class="wt-term-box">
-                    <div class="wt-term-cmd mono"><span class="wt-prompt">❯ </span><span id="wt-typed-cmd"></span><span class="wt-cursor" id="wt-cursor"></span></div>
-                    <div id="wt-term-logs"></div>
-                  </div>
-                </div>
-
-                <!-- Acts 2-4: Live Work Progress Vector DAG & Knowledge -->
-                <div class="wt-layer" id="wt-layer-wp" style="opacity:0">
-                  <div class="tui-masthead">
-                    <div class="mh-left" id="wt-mh-l"></div>
-                    <div class="mh-right" id="wt-mh-r"></div>
-                  </div>
-                  <div class="tui-tabbar">
-                    <span class="t-tab active" id="wt-utab-exp">Exploration graph</span>
-                    <span class="t-tab" id="wt-utab-team">Agent team</span>
-                  </div>
-                  <div class="tui-graph-stage wt-graph-stage">
-                    <svg id="wt-svg" viewBox="0 0 1020 340" preserveAspectRatio="xMidYMid meet" role="img" aria-label="ForeRSI live vector walkthrough"></svg>
-                  </div>
-                  <div class="tui-tabbar lower" id="wt-ltabs"></div>
-                  <div class="tui-detail wt-detail" id="wt-detail-box"></div>
-                </div>
+        <!-- Right Architectural Spec & Flush CLI Install Module -->
+        <div class="hero-install-col">
+          <div class="install-panel">
+            <div class="install-panel-head">
+              <div class="im-switch" role="tablist" aria-label="Package manager">
+                <button type="button" class="im-btn active" data-im="uv">uv</button>
+                <button type="button" class="im-btn" data-im="pip">pip</button>
+                <button type="button" class="im-btn" data-im="src" data-i18n="imSource">source</button>
               </div>
+              <span class="mono install-plat">Python 3.13+ · Linux / macOS / Windows</span>
             </div>
-
-            <div class="wt-progress-track" id="wt-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="28" aria-valuenow="0">
-              <div class="wt-progress-fill" id="wt-progress-fill"></div>
-            </div>
-
-            <div class="video-bar">
-              <div class="video-chapters" id="video-chapters">
-                <button type="button" class="v-chap active" data-vtime="0" data-i18n="vCh1">1. Terminal launch</button>
-                <button type="button" class="v-chap" data-vtime="6.2" data-i18n="vCh2">2. Parallel exploration</button>
-                <button type="button" class="v-chap" data-vtime="16.2" data-i18n="vCh3">3. Trunk synthesis</button>
-                <button type="button" class="v-chap" data-vtime="22.8" data-i18n="vCh4">4. Team &amp; knowledge</button>
-              </div>
-              <button type="button" class="copy-btn video-toggle" id="video-toggle" data-i18n="vPause">Pause</button>
+            <div class="install-panel-body">
+              <code class="mono install-line"><span class="cli-prompt">$</span> <span id="hero-cmd">uv tool install --python 3.13 forersi</span></code>
+              <button type="button" class="copy-chip mono" id="hero-copy" data-i18n="copy">Copy</button>
             </div>
           </div>
 
-          <!-- Interactive Workspace Inspector Mode -->
-          <div class="tui-window" id="tui-interactive" hidden>
-            <aside class="tui-sidebar">
-              <div class="sb-logo">
-                <img src="assets/forersi-light.png" alt="ForeRSI">
+          <!-- 3 Crisp Architectural Runtime Facts (No Pastel Icons) -->
+          <div class="hero-metrics-strip">
+            <div class="hm-cell">
+              <span class="hm-num mono">3 Layers</span>
+              <span class="hm-lbl" data-i18n="hm1">Task · Workflow RSI · Core</span>
+            </div>
+            <div class="hm-cell">
+              <span class="hm-num mono">6 Roles</span>
+              <span class="hm-lbl" data-i18n="hm2">Isolated exploration &amp; blind audit</span>
+            </div>
+            <div class="hm-cell">
+              <span class="hm-num mono">4 CLIs</span>
+              <span class="hm-lbl" data-i18n="hm3">Claude · Codex · Pi · Antigravity</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Centerpiece: Live Interactive ForeRSI Split Workbench (Populated Immediately at Frame 0!) -->
+      <div class="workbench-shell" id="workbench">
+        <div class="wb-chrome">
+          <div class="wb-chrome-left">
+            <span class="wb-badge mono">FORERSI WORKSPACE</span>
+            <div class="wb-session-tabs" id="wb-scenarios" role="tablist" aria-label="Live example sessions"></div>
+          </div>
+          <div class="wb-chrome-right">
+            <button type="button" class="wb-play-btn mono" id="wb-play" data-i18n="wbPause">Pause</button>
+            <input type="range" id="wb-scrub" class="wb-scrubber" min="0" max="1000" value="1000" aria-label="Timeline progress">
+            <span class="wb-clock mono num" id="wb-clock">03:05 / 03:05</span>
+          </div>
+        </div>
+
+        <div class="wb-layout">
+          <!-- High-Contrast Obsidian Native Terminal Sidebar -->
+          <aside class="wb-term-sidebar mono">
+            <div class="wbs-session">
+              <span class="wbs-pulse"></span>
+              <strong id="wbs-slug">sglang-qwen35-tp2</strong>
+            </div>
+            <div class="wbs-views">
+              <div class="wbs-view active">▣ <span data-i18n="tuiWp">Work progress</span></div>
+              <div class="wbs-view">&gt;_ <span data-i18n="tuiEntry">Coordinator CLI</span></div>
+            </div>
+            <div class="wbs-tree" id="wbs-tree"></div>
+            <div class="wbs-cmd-box">
+              <div class="wbs-cmd-lbl">LAUNCH COMMAND</div>
+              <code id="wbs-cmd">forersi --workflow inference</code>
+            </div>
+          </aside>
+
+          <!-- Crisp Daylight Work Progress Studio: Simultaneous Branching DAG + Pareto Frontier Chart -->
+          <div class="wb-studio">
+            <div class="wb-masthead">
+              <div class="wbm-left">
+                <span class="wbm-wf mono" id="wbm-wf">InferenceWorkflow</span>
+                <span class="wbm-counts mono" id="wbm-counts"></span>
               </div>
-              <div class="sb-ws">
-                <span>▾ <span id="sb-session">sglang-throughput</span></span>
-                <span class="sb-dot"></span>
+              <div class="wbm-right">
+                <span class="wbm-metric-lbl mono" id="wbm-unit">c16 P95 tok/s</span>
+                <strong class="wbm-metric-val num" id="wbm-big">+98.9%</strong>
+                <span class="wbm-metric-sub mono num" id="wbm-sub">67.7 → 134.7 tok/s</span>
               </div>
-              <div class="sb-nav active">▣ <span data-i18n="tuiWp">Work progress</span></div>
-              <div class="sb-nav">&gt;_ <span data-i18n="tuiTerm">Terminal</span></div>
-              <div class="sb-tree" id="sb-tree"></div>
-              <div class="sb-foot">
-                <div class="sb-state" id="sb-state">● Running · 03:05:12</div>
-                <div class="sb-actions">
-                  <span data-i18n="tuiPause">⏸ Pause</span>
-                  <span class="stop" data-i18n="tuiStop">■ Terminate</span>
+            </div>
+
+            <!-- Dual Split Visual Stage: Left = Interactive Branching DAG, Right = Retina Pareto Frontier + Swimlanes -->
+            <div class="wb-dual-stage">
+              <div class="wb-dag-pane">
+                <div class="wb-pane-bar">
+                  <div class="wb-view-switch" id="wb-upper-tabs">
+                    <button type="button" class="wb-vbtn active" data-view="dag" data-i18n="tabDag">Exploration DAG</button>
+                    <button type="button" class="wb-vbtn" data-view="team" data-i18n="tabTeam">Team Topology</button>
+                  </div>
+                  <span class="wb-pane-hint mono" data-i18n="wbClickHint">Click any node to inspect</span>
+                </div>
+                <div class="wb-svg-wrap">
+                  <svg id="wb-dag-svg" viewBox="0 0 540 250" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Branching exploration graph"></svg>
                 </div>
               </div>
-            </aside>
 
-            <div class="tui-content">
-              <div class="tui-masthead">
-                <div class="mh-left" id="mh-counts"></div>
-                <div class="mh-right" id="mh-summary"></div>
+              <div class="wb-chart-pane">
+                <div class="wb-pane-bar">
+                  <span class="wb-pane-title mono" id="wb-chart-title">PARETO FRONTIER &amp; ROLE CONCURRENCY</span>
+                  <span class="wb-legend mono">
+                    <i class="lg-c cobalt"></i><span data-i18n="lgFrontier">frontier</span>
+                    <i class="lg-c emerald"></i><span data-i18n="lgSynth">merged</span>
+                    <b class="lg-x">×</b><span data-i18n="lgGated">gated</span>
+                  </span>
+                </div>
+                <div class="wb-canvas-box">
+                  <canvas id="wb-frontier-canvas" aria-label="Pareto step-frontier and multi-role swimlane chart"></canvas>
+                </div>
               </div>
+            </div>
 
-              <div class="tui-tabbar" id="upper-tabbar">
-                <button type="button" class="t-tab active" data-upper="dag" data-i18n="tabDag">Exploration graph</button>
-                <button type="button" class="t-tab" data-upper="team" data-i18n="tabTeam">Agent team</button>
+            <!-- Lower Inspector Drawer: Node Evidence / Overview Ledger / Knowledge Base / Cost -->
+            <div class="wb-inspector">
+              <div class="wb-insp-tabs" id="wb-lower-tabs">
+                <button type="button" class="wb-itab active" data-lower="node" id="wb-node-tab">Node #5 Audit &amp; Evidence</button>
+                <button type="button" class="wb-itab" data-lower="overview" data-i18n="tabOverview">All Nodes Ledger</button>
+                <button type="button" class="wb-itab" data-lower="knowledge" data-i18n="tabKnowledge">Distilled Knowledge</button>
+                <button type="button" class="wb-itab" data-lower="cost" data-i18n="tabCost">Cost &amp; Compute</button>
               </div>
-
-              <div class="tui-graph-stage">
-                <svg id="tui-svg" viewBox="0 0 1000 330" preserveAspectRatio="xMidYMid meet" role="img" aria-label="ForeRSI Work progress graph"></svg>
-              </div>
-
-              <div class="tui-tabbar lower" id="lower-tabbar">
-                <button type="button" class="t-tab active" data-lower="overview" data-i18n="tabOverview">Overview</button>
-                <button type="button" class="t-tab" data-lower="node" id="tab-node-label">Node #5 details</button>
-                <button type="button" class="t-tab" data-lower="knowledge" data-i18n="tabKnowledge">Task knowledge</button>
-                <button type="button" class="t-tab" data-lower="cost" data-i18n="tabCost">Cost &amp; usage</button>
-              </div>
-
-              <div class="tui-detail" id="tui-detail"></div>
+              <div class="wb-insp-body" id="wb-insp-body"></div>
             </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- 4-Cell RSI Architectural Pillars Bar -->
-    <section class="facts-strip" aria-label="Core capabilities">
-      <div class="frame-inner facts-grid">
-        <div class="fact-cell">
-          <div class="fact-head">
-            <span class="fact-badge fb-blue">
-              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8">
-                <circle cx="4.5" cy="10" r="2"/><circle cx="15.5" cy="5.5" r="2"/><circle cx="15.5" cy="14.5" r="2"/>
-                <path d="M6.5 9l7-2.8M6.5 11l7 2.8"/>
-              </svg>
-            </span>
-            <div class="fact-val" data-i18n="f1Val">Parallel role teamwork</div>
+    <!-- Section 2: Why Multi-Agent RSI Compounds + 3 Verified Trajectory Deep-Dives -->
+    <section class="arch-section" id="evidence">
+      <span class="crosshair ch-tl" aria-hidden="true"></span>
+      <span class="crosshair ch-tr" aria-hidden="true"></span>
+
+      <div class="sec-header">
+        <div class="sec-header-left">
+          <span class="sec-index mono">01 / EMPIRICAL EVIDENCE</span>
+          <h2 data-i18n="evTitle">Why parallel teams outperform single-agent loops</h2>
+        </div>
+        <p class="sec-header-desc" data-i18n="evDesc">
+          A single long conversation tests one guess at a time, forgets falsified paths after context compaction, and mixes code edits with self-grading. ForeRSI separates hypothesis generation, warm benchmarking, and blind auditing across dedicated roles.
+        </p>
+      </div>
+
+      <!-- Flush 2-Column Structural Contrast with Precision Vector Diagrams -->
+      <div class="contrast-bento">
+        <div class="cb-cell muted-cell">
+          <div class="cb-top">
+            <span class="cb-kicker mono" data-i18n="cbSingleTag">SINGLE-AGENT LOOP</span>
+            <h3 data-i18n="cbSingleTitle">Serial trial-and-error &amp; silent ruler drift</h3>
           </div>
-          <p class="fact-desc" data-i18n="f1Desc">Dedicated roles explore, test, and review multiple ideas at the same time</p>
+          <svg viewBox="0 0 460 66" class="cb-diagram" aria-hidden="true">
+            <line x1="16" y1="33" x2="444" y2="33" stroke="#D8DCE5" stroke-width="1.5" stroke-dasharray="4 3"/>
+            <circle cx="44" cy="33" r="6" fill="#94A3B8"/>
+            <text x="44" y="55" text-anchor="middle" class="cbd-lbl">edit 1</text>
+            <circle cx="136" cy="33" r="6" fill="#94A3B8"/>
+            <text x="136" y="55" text-anchor="middle" class="cbd-lbl">stall</text>
+            <rect x="202" y="21" width="76" height="24" rx="4" fill="#F1F5F9" stroke="#CBD5E1"/>
+            <text x="240" y="37" text-anchor="middle" class="cbd-lbl">compaction</text>
+            <circle cx="332" cy="33" r="6" fill="#D9383A"/>
+            <text x="332" y="55" text-anchor="middle" class="cbd-lbl err">leaked eval</text>
+            <circle cx="416" cy="33" r="6" fill="#94A3B8"/>
+            <text x="416" y="55" text-anchor="middle" class="cbd-lbl">repeat dead-end</text>
+          </svg>
+          <ul class="cb-points">
+            <li data-i18n="cbBad1">One hypothesis blocks the entire loop; context compaction erases prior negative results.</li>
+            <li data-i18n="cbBad2">Self-authored test wrappers risk truncated samples, fold leakage, or relaxed timeouts.</li>
+            <li data-i18n="cbBad3">Hard-won domain insights vanish when the chat ends instead of compounding across runs.</li>
+          </ul>
         </div>
 
-        <div class="fact-cell">
-          <div class="fact-head">
-            <span class="fact-badge fb-emerald">
-              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8">
-                <circle cx="9.2" cy="9.2" r="5.2"/><path d="M13.2 13.2L17 17M7.2 9.5l1.6 1.6 2.8-3"/>
-              </svg>
-            </span>
-            <div class="fact-val" data-i18n="f2Val">Measured on real runs</div>
+        <div class="cb-cell active-cell">
+          <div class="cb-top">
+            <span class="cb-kicker cobalt mono" data-i18n="cbTeamTag">FORERSI MULTI-ROLE TEAM</span>
+            <h3 data-i18n="cbTeamTitle">Isolated worktrees, blind gates &amp; trunk synthesis</h3>
           </div>
-          <p class="fact-desc" data-i18n="f2Desc">Every idea runs real tests so the team keeps only changes that truly improve metrics</p>
-        </div>
-
-        <div class="fact-cell">
-          <div class="fact-head">
-            <span class="fact-badge fb-violet">
-              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8">
-                <path d="M4 7h11l-2.6-2.6M16 13H5l2.6 2.6"/>
-              </svg>
-            </span>
-            <div class="fact-val" data-i18n="f3Val">Workflows improve too</div>
-          </div>
-          <p class="fact-desc" data-i18n="f3Desc">Beyond solving tasks, review past runs to refine the team's own workflow</p>
-        </div>
-
-        <div class="fact-cell">
-          <div class="fact-head">
-            <span class="fact-badge fb-indigo">
-              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8">
-                <rect x="2.8" y="3.5" width="14.4" height="13" rx="2.2"/><path d="M7.5 3.5v13M10.5 8.5h4M10.5 12h3"/>
-              </svg>
-            </span>
-            <div class="fact-val" data-i18n="f4Val">Clear visual workspace</div>
-          </div>
-          <p class="fact-desc" data-i18n="f4Desc">See every branch, benchmark score, saved lesson, and token cost in one place</p>
+          <svg viewBox="0 0 460 66" class="cb-diagram" aria-hidden="true">
+            <circle cx="34" cy="33" r="6" fill="#0A0F1A"/>
+            <text x="34" y="56" text-anchor="middle" class="cbd-lbl">#0 B₀</text>
+            <path d="M40 33 C76 33, 78 14, 114 14 M40 33 L114 33 M40 33 C76 33, 78 52, 114 52" fill="none" stroke="#94A3B8" stroke-width="1.4"/>
+            <rect x="114" y="4" width="84" height="20" rx="3" fill="#EFF5FF" stroke="#1668DC"/>
+            <text x="156" y="18" text-anchor="middle" class="cbd-lbl cobalt">#1 +66.6%</text>
+            <rect x="114" y="23" width="84" height="20" rx="3" fill="#FEF2F2" stroke="#D9383A" stroke-dasharray="3 2"/>
+            <text x="156" y="37" text-anchor="middle" class="cbd-lbl err">#2 ✕ Checker</text>
+            <rect x="114" y="42" width="84" height="20" rx="3" fill="#EFF5FF" stroke="#1668DC"/>
+            <text x="156" y="56" text-anchor="middle" class="cbd-lbl cobalt">#4 +74.9%</text>
+            <path d="M198 14 C244 14, 248 33, 288 33 M198 52 C244 52, 248 33, 288 33" fill="none" stroke="#0D9468" stroke-width="1.7"/>
+            <rect x="288" y="19" width="154" height="28" rx="4" fill="#ECFDF5" stroke="#0D9468" stroke-width="1.5"/>
+            <text x="365" y="37" text-anchor="middle" class="cbd-lbl emerald">#5 Trunk (#1+#4) +98.9%</text>
+          </svg>
+          <ul class="cb-points">
+            <li data-i18n="cbGood1">Multiple Explorers test orthogonal hypotheses concurrently in isolated Git worktrees.</li>
+            <li data-i18n="cbGood2">Warm Experimenters enforce baseline #0 parity while fresh blind Checkers block leaky candidates.</li>
+            <li data-i18n="cbGood3">Complementary mature leaves merge into one trunk and persist into structured knowledge_base/.</li>
+          </ul>
         </div>
       </div>
+
+      <!-- 3 Empirical Case Sheets with Mini Frontier Canvas & Expandable Mechanism Modal -->
+      <div class="evidence-grid" id="evidence-cards"></div>
     </section>
 
-    <!-- Why Agent Teams + Visual Measured Trajectories (Strict 1fr/1fr Symmetric Grid) -->
-    <section class="section band-tint" id="results">
-      <div class="frame-inner">
-        <div class="section-intro">
-          <h2 data-i18n="whyTitle">From single-agent trial-and-error to compounding team breakthroughs</h2>
-          <p data-i18n="whyDesc">
-            Instead of hoping a single long chat session stumbles onto an optimal solution, ForeRSI organizes parallel hypothesis exploration, real empirical measurement, independent verification, and cross-branch synthesis into a repeatable loop.
+    <!-- Section 3: Three-Layer Recursive Self-Improvement Blueprint + 6 Hard Invariants -->
+    <section class="arch-section" id="architecture">
+      <span class="crosshair ch-tl" aria-hidden="true"></span>
+      <span class="crosshair ch-tr" aria-hidden="true"></span>
+
+      <div class="sec-header">
+        <div class="sec-header-left">
+          <span class="sec-index mono">02 / RECURSIVE ARCHITECTURE</span>
+          <h2 data-i18n="archTitle">Three layers of recursive self-improvement</h2>
+        </div>
+        <p class="sec-header-desc" data-i18n="archDesc">
+          In ForeRSI, a workflow is not a rigid hardcoded prompt chain: it is an ordinary Python package with validation hooks, role prompts, and a knowledge base that the runtime itself evolves and hot-switches.
+        </p>
+      </div>
+
+      <!-- 3 Flush Architectural Layer Columns with Precision Blueprints -->
+      <div class="three-layer-bento">
+        <article class="tl-col">
+          <div class="tl-meta mono">
+            <span class="tl-num cobalt">LAYER 01</span>
+            <code>default · inference · knowledge</code>
+          </div>
+          <h3 data-i18n="l1Title">Task Layer: solve &amp; synthesize</h3>
+          <div class="tl-blueprint" aria-hidden="true">
+            <svg viewBox="0 0 320 96">
+              <rect x="8" y="30" width="60" height="36" rx="4" fill="#FFFFFF" stroke="#CBD5E1"/>
+              <text x="38" y="46" text-anchor="middle" class="bp-m">#0 Repo</text>
+              <text x="38" y="58" text-anchor="middle" class="bp-s">B₀ ruler</text>
+              <path d="M68 42 L106 22 M68 48 L106 48 M68 54 L106 74" stroke="#94A3B8" stroke-width="1.3" fill="none"/>
+              <rect x="106" y="10" width="84" height="22" rx="3" fill="#EFF5FF" stroke="#1668DC"/>
+              <text x="148" y="25" text-anchor="middle" class="bp-m cobalt">worktree #1</text>
+              <rect x="106" y="37" width="84" height="22" rx="3" fill="#FEF2F2" stroke="#D9383A" stroke-dasharray="3 2"/>
+              <text x="148" y="52" text-anchor="middle" class="bp-m crimson">gated #2 ✕</text>
+              <rect x="106" y="64" width="84" height="22" rx="3" fill="#EFF5FF" stroke="#1668DC"/>
+              <text x="148" y="79" text-anchor="middle" class="bp-m cobalt">worktree #4</text>
+              <path d="M190 21 L226 48 M190 75 L226 48" stroke="#0D9468" stroke-width="1.5" fill="none"/>
+              <rect x="226" y="28" width="86" height="40" rx="4" fill="#ECFDF5" stroke="#0D9468" stroke-width="1.4"/>
+              <text x="269" y="46" text-anchor="middle" class="bp-m emerald">#5 Mature</text>
+              <text x="269" y="59" text-anchor="middle" class="bp-s">report + KB</text>
+            </svg>
+          </div>
+          <p data-i18n="l1Body">
+            Parallel Explorers implement cohesive hypotheses in isolated worktrees while Experimenters benchmark on warm hardware and Checkers enforce strict sample parity.
           </p>
-        </div>
+        </article>
 
-        <!-- Single Agent vs ForeRSI Team Contrast (Exact 1fr / 1fr matching .traj-grid below) -->
-        <div class="compare-grid">
-          <div class="cmp-card muted">
-            <div class="cmp-head">
-              <span class="cmp-tag" data-i18n="cmpBadTag">Single coding agent</span>
-              <h3 data-i18n="cmpBadTitle">Linear single-branch trial and error</h3>
-            </div>
-            <ul class="cmp-list">
-              <li><span class="cmp-mark bad">✕</span><span data-i18n="cmpBad1">Tests one idea at a time and repeats dead ends once long sessions compact.</span></li>
-              <li><span class="cmp-mark bad">✕</span><span data-i18n="cmpBad2">Mixes code edits with ad-hoc self-testing, risking diluted or truncated checks.</span></li>
-              <li><span class="cmp-mark bad">✕</span><span data-i18n="cmpBad3">Loses hard-won domain lessons when the chat ends; the next run starts cold.</span></li>
-            </ul>
+        <article class="tl-col">
+          <div class="tl-meta mono">
+            <span class="tl-num indigo">LAYER 02</span>
+            <code>--workflow rsi-default</code>
           </div>
-
-          <div class="cmp-card highlight">
-            <div class="cmp-head">
-              <span class="cmp-tag good" data-i18n="cmpGoodTag">ForeRSI Agent Team</span>
-              <h3 data-i18n="cmpGoodTitle">Parallel exploration, verified benchmarks &amp; RSI</h3>
-            </div>
-            <ul class="cmp-list">
-              <li><span class="cmp-mark good">✓</span><span data-i18n="cmpGood1">Explorers test orthogonal ideas in isolated Git worktrees and merge complementary wins.</span></li>
-              <li><span class="cmp-mark good">✓</span><span data-i18n="cmpGood2">Experimenters run canonical benchmarks on warm setups while Checker &amp; Watchdog verify parity.</span></li>
-              <li><span class="cmp-mark good">✓</span><span data-i18n="cmpGood3">Persists domain knowledge_base/ entries and evolves reusable workflows via rsi-default.</span></li>
-            </ul>
+          <h3 data-i18n="l2Title">Workflow Layer: evolve the team</h3>
+          <div class="tl-blueprint" aria-hidden="true">
+            <svg viewBox="0 0 320 96">
+              <rect x="8" y="18" width="88" height="60" rx="4" fill="#FFFFFF" stroke="#CBD5E1"/>
+              <text x="52" y="35" text-anchor="middle" class="bp-m">Workflow #0</text>
+              <text x="52" y="49" text-anchor="middle" class="bp-s">workflow.py</text>
+              <text x="52" y="61" text-anchor="middle" class="bp-s">prompts/*.j2</text>
+              <text x="52" y="72" text-anchor="middle" class="bp-s">knowledge_base/</text>
+              <path d="M96 48 L124 48" stroke="#4F46E5" stroke-width="1.4"/>
+              <rect x="124" y="22" width="90" height="52" rx="4" fill="#EEF2FF" stroke="#4F46E5"/>
+              <text x="169" y="42" text-anchor="middle" class="bp-m indigo">Supervisor</text>
+              <text x="169" y="55" text-anchor="middle" class="bp-s">audit raw logs</text>
+              <text x="169" y="67" text-anchor="middle" class="bp-s">&lt;1ms hot-switch</text>
+              <path d="M214 48 L236 48" stroke="#0D9468" stroke-width="1.4"/>
+              <rect x="236" y="26" width="76" height="44" rx="4" fill="#ECFDF5" stroke="#0D9468"/>
+              <text x="274" y="45" text-anchor="middle" class="bp-m emerald">Mature Dir</text>
+              <text x="274" y="59" text-anchor="middle" class="bp-s">--workflow &lt;d&gt;</text>
+            </svg>
           </div>
-        </div>
-
-        <!-- Two Visual Benchmark Progression Cards (Row-Aligned Horizontal Progress Bars) -->
-        <div class="traj-grid">
-          <!-- Card 1: GPU Inference Trajectory -->
-          <article class="traj-card">
-            <div class="traj-top">
-              <div class="traj-title-wrap">
-                <span class="traj-kicker blue" data-i18n="tr1Tag">Task Workflow · SGLang Qwen3.5-35B-A3B</span>
-                <h3 data-i18n="tr1Title">c16 P95 streaming interactivity (higher is better)</h3>
-              </div>
-              <div class="traj-hero-stat">
-                <strong class="stat-big emerald" data-i18n="tr1Delta">+98.9%</strong>
-                <span class="mono" data-i18n="tr1Sub">67.7 → 134.7 tok/s</span>
-              </div>
-            </div>
-
-            <div class="bar-list">
-              <div class="bar-row">
-                <div class="bar-meta"><span data-i18n="tr1B0">#0 TP2 BF16 baseline</span><code class="mono">67.7 tok/s</code></div>
-                <div class="bar-track"><div class="bar-fill base" style="width: 50.2%"></div></div>
-              </div>
-              <div class="bar-row">
-                <div class="bar-meta"><span data-i18n="tr1B1">#1 Two-tier adaptive MTP</span><code class="mono">112.8 tok/s (+66.6%)</code></div>
-                <div class="bar-track"><div class="bar-fill step" style="width: 83.7%"></div></div>
-              </div>
-              <div class="bar-row">
-                <div class="bar-meta"><span data-i18n="tr1B2">#4 Variable-width CUDA supergraph</span><code class="mono">118.4 tok/s (+74.9%)</code></div>
-                <div class="bar-track"><div class="bar-fill step" style="width: 87.9%"></div></div>
-              </div>
-              <div class="bar-row winner">
-                <div class="bar-meta"><strong data-i18n="tr1B3">#5 Synthesized trunk (#1 + #4)</strong><code class="mono win">134.7 tok/s (+98.9%)</code></div>
-                <div class="bar-track"><div class="bar-fill win" style="width: 100%"></div></div>
-              </div>
-            </div>
-
-            <div class="traj-foot">
-              <span data-i18n="tr1Foot">c16 throughput +9.6% (242.8 tok/s) · GSM8K accuracy parity PASS</span>
-              <a href="./docs/tasks/sglang-throughput/" id="link-tr-inf" data-i18n="tr1Link">View inference task →</a>
-            </div>
-          </article>
-
-          <!-- Card 2: 10-Min Laptop CPU Trajectory -->
-          <article class="traj-card">
-            <div class="traj-top">
-              <div class="traj-title-wrap">
-                <span class="traj-kicker violet" data-i18n="tr2Tag">10-Min Laptop CPU · Kaggle House Prices</span>
-                <h3 data-i18n="tr2Title">Locked holdout log-RMSE (lower is better)</h3>
-              </div>
-              <div class="traj-hero-stat">
-                <strong class="stat-big emerald" data-i18n="tr2Delta">-21.9%</strong>
-                <span class="mono" data-i18n="tr2Sub">0.1462 → 0.1142</span>
-              </div>
-            </div>
-
-            <div class="bar-list">
-              <div class="bar-row">
-                <div class="bar-meta"><span data-i18n="tr2B0">#0 Frozen split &amp; Ridge baseline</span><code class="mono">0.1462</code></div>
-                <div class="bar-track"><div class="bar-fill base" style="width: 94%"></div></div>
-              </div>
-              <div class="bar-row rejected">
-                <div class="bar-meta"><span data-i18n="tr2B1">#2 Pre-split target encoding</span><code class="mono rej" data-i18n="tr2B1Val">Rejected by Checker (fold leakage)</code></div>
-                <div class="bar-track rej-track"><div class="bar-fill rej" style="width: 100%"></div></div>
-              </div>
-              <div class="bar-row">
-                <div class="bar-meta"><span data-i18n="tr2B2">#1 + #3 Domain ratios &amp; fold-local GBDT</span><code class="mono">0.1186 (-18.9%)</code></div>
-                <div class="bar-track"><div class="bar-fill step" style="width: 76.2%"></div></div>
-              </div>
-              <div class="bar-row winner">
-                <div class="bar-meta"><strong data-i18n="tr2B3">#4 Out-of-fold linear + GBDT blend</strong><code class="mono win">0.1142 (-21.9%)</code></div>
-                <div class="bar-track"><div class="bar-fill win" style="width: 73.4%"></div></div>
-              </div>
-            </div>
-
-            <div class="traj-foot">
-              <span data-i18n="tr2Foot">9m 42s on 4-thread laptop CPU · verified submission.csv ($3.40)</span>
-              <a href="./docs/tasks/kaggle-house-prices/" id="link-tr-cpu" data-i18n="tr2Link">Try 10-min CPU task →</a>
-            </div>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <!-- How ForeRSI Works: Color-Coded Three-Layer RSI Architecture -->
-    <section class="section" id="how-it-works">
-      <div class="frame-inner">
-        <div class="section-intro">
-          <h2 data-i18n="howTitle">Recursive self-improvement across three layers</h2>
-          <p data-i18n="howDesc">
-            ForeRSI pairs concrete task solving with workflow evolution and core infrastructure upgrades on the same runtime, evaluating every advance by effectiveness, turnaround efficiency, and compute cost.
+          <p data-i18n="l2Body">
+            Treats a task workflow directory as codebase #0. Supervisor and Checker trace raw inner transcripts, upgrade Python hooks and quotas, and verify faster convergence on real runs.
           </p>
-        </div>
+        </article>
 
-        <div class="arch-layout">
-          <!-- Crisp Native Vector Three-Layer Diagram (Cobalt / Violet / Emerald) -->
-          <div class="arch-diagram-stage">
-            <!-- Tier 1: Task Layer (Cobalt) -->
-            <div class="arch-tier tier-cobalt active" data-tier="1">
-              <div class="tier-head">
-                <span class="tier-name" data-i18n="dL1Head">Layer 1 · Task workflows</span>
-                <span class="tier-pill pill-cobalt mono" data-i18n="dL1Tag">default / inference / &lt;dir&gt;</span>
-              </div>
-              <div class="task-loop-box">
-                <div class="task-steps">
-                  <div class="t-step">
-                    <span class="t-icon">
-                      <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7">
-                        <circle cx="5" cy="10" r="2.2"/><circle cx="15" cy="5.5" r="2.2"/><circle cx="15" cy="14.5" r="2.2"/>
-                        <path d="M7 9l6-2.6M7 11l6 2.6"/>
-                      </svg>
-                    </span>
-                    <span data-i18n="dStep1">Explore hypotheses</span>
-                  </div>
-                  <span class="t-arrow">→</span>
-                  <div class="t-step">
-                    <span class="t-icon">
-                      <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7">
-                        <rect x="4" y="3" width="12" height="14" rx="2"/><path d="M7 7.5h6M7 10.5h6M7 13.5h4"/>
-                      </svg>
-                    </span>
-                    <span data-i18n="dStep2">Implement in worktree</span>
-                  </div>
-                  <span class="t-arrow">→</span>
-                  <div class="t-step">
-                    <span class="t-icon">
-                      <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7">
-                        <circle cx="9.2" cy="9.2" r="5.2"/><path d="M13.2 13.2L17 17M7.2 9.5l1.6 1.6 2.8-3"/>
-                      </svg>
-                    </span>
-                    <span data-i18n="dStep3">Run real benchmark</span>
-                  </div>
-                </div>
-                <div class="loop-return">
-                  <span class="loop-line"></span>
-                  <span class="loop-caption" data-i18n="dLoopNote">Measured feedback drives synthesis &amp; next wave</span>
-                  <span class="loop-line"></span>
-                </div>
-              </div>
-              <div class="watchdog-strip">
-                <div class="wd-left">
-                  <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7">
-                    <path d="M2 10s3-5.2 8-5.2S18 10 18 10s-3 5.2-8 5.2S2 10 2 10Z"/><circle cx="10" cy="10" r="2.2"/>
-                  </svg>
-                  <strong data-i18n="dWdRole">Watchdog</strong>
-                </div>
-                <span data-i18n="dWdDesc">Live oversight, direction nudges &amp; knowledge curation</span>
-              </div>
-            </div>
-
-            <!-- Connector 1 ⇄ 2 -->
-            <div class="arch-bridge">
-              <div class="bridge-col">
-                <span class="bridge-arrow violet">↓</span>
-                <span data-i18n="dArrow1Down">Recurring bottlenecks across runs</span>
-              </div>
-              <div class="bridge-col up">
-                <span data-i18n="dArrow1Up">Deliver validated workflow directory</span>
-                <span class="bridge-arrow cobalt">↑</span>
-              </div>
-            </div>
-
-            <!-- Tier 2: RSI Workflow Layer (Violet) -->
-            <div class="arch-tier tier-violet" data-tier="2">
-              <div class="tier-head">
-                <span class="tier-name" data-i18n="dL2Head">Layer 2 · RSI workflows</span>
-                <span class="tier-pill pill-violet mono" data-i18n="dL2Tag">--workflow rsi-default</span>
-              </div>
-              <div class="dual-steps">
-                <div class="d-box violet-tint" data-i18n="dL2Step1">Diagnose trajectories &amp; author workflow</div>
-                <span class="t-arrow">→</span>
-                <div class="d-box violet-tint" data-i18n="dL2Step2">Validate &amp; hot-switch on real task</div>
-              </div>
-            </div>
-
-            <!-- Connector 2 ⇄ 3 -->
-            <div class="arch-bridge">
-              <div class="bridge-col">
-                <span class="bridge-arrow emerald">↓</span>
-                <span data-i18n="dArrow2Down">General mechanisms sink into core</span>
-              </div>
-              <div class="bridge-col up">
-                <span data-i18n="dArrow2Up">Upgrade runtime primitives</span>
-                <span class="bridge-arrow violet">↑</span>
-              </div>
-            </div>
-
-            <!-- Tier 3: Infrastructure Layer (Emerald) -->
-            <div class="arch-tier tier-emerald" data-tier="3">
-              <div class="tier-head">
-                <span class="tier-name" data-i18n="dL3Head">Layer 3 · Core infrastructure</span>
-                <span class="tier-pill pill-emerald" data-i18n="dL3Tag">Human + Agent</span>
-              </div>
-              <div class="dual-steps">
-                <div class="d-box emerald-tint" data-i18n="dL3Step1">Extend scheduling &amp; isolation core</div>
-                <span class="t-arrow">→</span>
-                <div class="d-box emerald-tint" data-i18n="dL3Step2">Re-engineering &amp; human review</div>
-              </div>
-            </div>
+        <article class="tl-col">
+          <div class="tl-meta mono">
+            <span class="tl-num emerald">LAYER 03</span>
+            <code>src/forersi/ · terminal/</code>
           </div>
-
-          <!-- Interactive Layer Cards (Matched Height & Semantic Color Accents) -->
-          <div class="layer-cards">
-            <article class="layer-card lc-cobalt active" data-tier="1">
-              <span class="layer-badge lb-cobalt" data-i18n="l1Badge">Layer 1 · Task</span>
-              <h3 data-i18n="l1Title">Task layer: solve concrete problems</h3>
-              <p data-i18n="l1Body">
-                Following a task workflow, the team explores hypotheses in parallel worktrees and runs real evaluations. Independent Checker audits and Watchdog oversight protect measurement integrity while accumulating proven code and domain knowledge.
-              </p>
-            </article>
-
-            <article class="layer-card lc-violet" data-tier="2">
-              <span class="layer-badge lb-violet" data-i18n="l2Badge">Layer 2 · Workflow RSI</span>
-              <h3 data-i18n="l2Title">Workflow layer: evolve task workflows</h3>
-              <p data-i18n="l2Body">
-                A workflow is Python code, role prompts, validation hooks, and domain knowledge. Using --workflow rsi-default, Supervisor and Checker treat a task workflow as #0, fix recurring bottlenecks, validate on real runs, and output a reusable workflow directory.
-              </p>
-            </article>
-
-            <article class="layer-card lc-emerald" data-tier="3">
-              <span class="layer-badge lb-emerald" data-i18n="l3Badge">Layer 3 · Core</span>
-              <h3 data-i18n="l3Title">Infrastructure layer: evolve core foundations</h3>
-              <p data-i18n="l3Body">
-                When mechanisms proven during workflow evolution generalize across domains, humans and agents fold them into ForeRSI's core scheduling, workspace isolation, storage, and terminal modules after review.
-              </p>
-            </article>
+          <h3 data-i18n="l3Title">Core Layer: harden primitives</h3>
+          <div class="tl-blueprint" aria-hidden="true">
+            <svg viewBox="0 0 320 96">
+              <rect x="10" y="14" width="138" height="28" rx="4" fill="#EFF5FF" stroke="#1668DC"/>
+              <text x="79" y="32" text-anchor="middle" class="bp-m cobalt">Proven RSI pattern</text>
+              <path d="M148 28 L178 28" stroke="#0A0F1A" stroke-width="1.4"/>
+              <rect x="178" y="14" width="132" height="28" rx="4" fill="#FFFFFF" stroke="#0A0F1A"/>
+              <text x="244" y="32" text-anchor="middle" class="bp-m">Human + Agent PR</text>
+              <path d="M244 42 L244 56" stroke="#0A0F1A" stroke-width="1.4"/>
+              <rect x="10" y="56" width="300" height="28" rx="4" fill="#F8FAFC" stroke="#CBD5E1"/>
+              <text x="160" y="74" text-anchor="middle" class="bp-m">Scheduler · SQLite WAL · Loopback MCP · Terminal</text>
+            </svg>
           </div>
-        </div>
-
-        <!-- 3-Column Evaluation Standards Bento -->
-        <div class="standards-bento">
-          <div class="std-cell">
-            <div class="std-head">
-              <span class="std-icon ic-blue">
-                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
-                  <path d="M3 15.5l4.2-4.2 3.2 2.8L17 7"/><path d="M13 7h4v4"/>
-                </svg>
-              </span>
-              <h4 data-i18n="std1Title">Effectiveness</h4>
-            </div>
-            <p data-i18n="std1Body">Deliver verified gains on target metrics and quality under consistent evaluation conditions.</p>
-          </div>
-          <div class="std-cell">
-            <div class="std-head">
-              <span class="std-icon ic-violet">
-                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
-                  <circle cx="10" cy="10" r="7"/><path d="M10 6v4.2l2.8 1.8"/>
-                </svg>
-              </span>
-              <h4 data-i18n="std2Title">Efficiency</h4>
-            </div>
-            <p data-i18n="std2Body">Compress end-to-end wall-clock turnaround from hypothesis formation to empirical synthesis.</p>
-          </div>
-          <div class="std-cell">
-            <div class="std-head">
-              <span class="std-icon ic-emerald">
-                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
-                  <rect x="3" y="4.5" width="14" height="11" rx="2"/><path d="M3 8.5h14M7 12.5h3"/>
-                </svg>
-              </span>
-              <h4 data-i18n="std3Title">Cost</h4>
-            </div>
-            <p data-i18n="std3Body">Keep LLM token consumption and experimental hardware time proportional to verified progress.</p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Two Workflow Categories + Six Specialized Roles + Supporting CLI Backends -->
-    <section class="section band-tint" id="roles-workflows">
-      <div class="frame-inner">
-        <!-- Part A: Explicit Two Categories of Workflows (1fr / 1fr Symmetric Split) -->
-        <div class="section-intro">
-          <h2 data-i18n="wfTitle">Two workflow categories on one unified engine</h2>
-          <p data-i18n="wfSub">
-            Task workflows solve concrete engineering and research problems; RSI workflows treat a task workflow itself as the codebase to optimize and deliver upgraded workflow directories.
+          <p data-i18n="l3Body">
+            Cross-domain mechanisms proven in Layer 2 graduate into ForeRSI's deterministic scheduling, workspace isolation, cross-CLI usage accounting, and built-in Rust terminal.
           </p>
+        </article>
+      </div>
+
+      <!-- 6 Hard Verification Invariants (Flush 3x2 Architectural Matrix) -->
+      <div class="invariants-header mono">
+        <span data-i18n="invHeading">VERIFICATION INVARIANTS ENFORCED BEFORE EVERY MATURE PROMOTION</span>
+        <span data-i18n="invAxes">JOINT AXES: EFFECTIVENESS · WALL-CLOCK VELOCITY · TOKEN &amp; COMPUTE COST</span>
+      </div>
+      <div class="invariants-grid">
+        <div class="inv-cell">
+          <span class="inv-id mono">01 / PARITY</span>
+          <strong data-i18n="inv1T">Strict sample &amp; token parity vs #0</strong>
+          <p data-i18n="inv1D">Truncated runs with survivorship bias are invalidated rather than polluting best scores.</p>
         </div>
-
-        <div class="wf-category-grid">
-          <!-- Category 1: Task Workflows (Cobalt) -->
-          <article class="wf-cat-card cat-cobalt">
-            <div class="wf-cat-head">
-              <span class="wf-cat-badge badge-cobalt" data-i18n="catTaskBadge">Category 1 · Task Workflows</span>
-              <h3 data-i18n="catTaskTitle">Solve concrete engineering &amp; research tasks</h3>
-              <p data-i18n="catTaskDesc">
-                Target codebase or problem as #0. Five specialized roles explore orthogonal ideas, run warm benchmarks, audit parity, and merge complementary breakthroughs.
-              </p>
-              <div class="wf-role-chain">
-                <span class="r-chip">Coordinator</span>
-                <span class="r-sep">→</span>
-                <span class="r-chip">Explorer</span>
-                <span class="r-sep">⇄</span>
-                <span class="r-chip">Checker</span>
-                <span class="r-sep">→</span>
-                <span class="r-chip">Experimenter</span>
-                <span class="r-sep">+</span>
-                <span class="r-chip">Watchdog</span>
-              </div>
-            </div>
-
-            <div class="wf-sublist">
-              <div class="wf-subitem">
-                <div class="wf-subtop">
-                  <code>--workflow default</code>
-                  <span class="wf-tag" data-i18n="wTagBuiltIn">Built-in</span>
-                </div>
-                <p data-i18n="wDefault">General 5-role workflow for software engineering, algorithms, and empirical tasks.</p>
-              </div>
-              <div class="wf-subitem">
-                <div class="wf-subtop">
-                  <code>--workflow inference</code>
-                  <span class="wf-tag" data-i18n="wTagBuiltIn">Built-in</span>
-                </div>
-                <p data-i18n="wInf">Deep inference customization tailored to target model shapes, silicon topology, and concurrency.</p>
-              </div>
-              <div class="wf-subitem">
-                <div class="wf-subtop">
-                  <code>--workflow &lt;dir&gt;</code>
-                  <span class="wf-tag" data-i18n="wTagExt">Reusable</span>
-                </div>
-                <p data-i18n="wCustom">Load any custom Python workflow or mature directory produced by an RSI workflow.</p>
-              </div>
-            </div>
-          </article>
-
-          <!-- Category 2: RSI Workflows (Violet) -->
-          <article class="wf-cat-card cat-violet">
-            <div class="wf-cat-head">
-              <span class="wf-cat-badge badge-violet" data-i18n="catRsiBadge">Category 2 · RSI Workflows</span>
-              <h3 data-i18n="catRsiTitle">Build, supervise &amp; evolve task workflows</h3>
-              <p data-i18n="catRsiDesc">
-                Target task workflow directory as #0. Three roles inspect raw inner run trajectories, refactor hooks and prompts, and verify faster convergence on real tasks.
-              </p>
-              <div class="wf-role-chain violet-chain">
-                <span class="r-chip">Coordinator</span>
-                <span class="r-sep">→</span>
-                <span class="r-chip">Supervisor</span>
-                <span class="r-sep">⇄</span>
-                <span class="r-chip">Checker</span>
-                <span class="r-sep">⇒</span>
-                <span class="r-chip out-chip">--workflow &lt;dir&gt;</span>
-              </div>
-            </div>
-
-            <div class="wf-sublist">
-              <div class="wf-subitem">
-                <div class="wf-subtop">
-                  <code data-i18n="wRsiCmd1">--workflow rsi-default</code>
-                  <span class="wf-tag violet" data-i18n="wTagMeta">Workflow RSI</span>
-                </div>
-                <p data-i18n="wRsiDesc1">Snapshots an existing workflow (or authors one from scratch) and diagnoses real run bottlenecks.</p>
-              </div>
-              <div class="wf-subitem">
-                <div class="wf-subtop">
-                  <strong class="wf-sublabel" data-i18n="wRsiCmd2">Live validation &amp; hot-switch</strong>
-                  <span class="wf-tag violet" data-i18n="wTagMeta">Workflow RSI</span>
-                </div>
-                <p data-i18n="wRsiDesc2">Tests candidate workflows on real inner sessions with automatic backup and instant fault rollback.</p>
-              </div>
-              <div class="wf-subitem">
-                <div class="wf-subtop">
-                  <strong class="wf-sublabel" data-i18n="wRsiCmd3">Reusable mature directories</strong>
-                  <span class="wf-tag" data-i18n="wTagExt">Reusable</span>
-                </div>
-                <p data-i18n="wRsiDesc3">Checker-verified workflows graduate to standalone directories runnable via --workflow &lt;dir&gt;.</p>
-              </div>
-            </div>
-          </article>
+        <div class="inv-cell">
+          <span class="inv-id mono">02 / BLIND AUDIT</span>
+          <strong data-i18n="inv2T">Fresh Checker context per review</strong>
+          <p data-i18n="inv2D">Checker resets conversation state every batch and inspects full modified files and raw artifacts.</p>
         </div>
-
-        <!-- Part B: 6-Card 3x2 Role Bento Grid -->
-        <div class="roles-subblock">
-          <div class="section-intro compact">
-            <h2 data-i18n="rolesTitle">Six specialized roles with clear ownership</h2>
-            <p data-i18n="rolesSub">
-              Task workflows coordinate Coordinator, Explorer, Checker, Experimenter, and Watchdog. RSI workflows coordinate Coordinator, Supervisor, and Checker.
-            </p>
-          </div>
-
-          <div class="roles-bento">
-            <article class="role-card rc-blue">
-              <div class="role-top">
-                <div class="role-id">
-                  <span class="role-icon ic-blue">
-                    <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
-                      <circle cx="10" cy="10" r="6.8"/><path d="M10 6.5v3.5l2.5 2.5"/>
-                    </svg>
-                  </span>
-                  <code>Coordinator</code>
-                </div>
-                <span class="scope-tag" data-i18n="scopeBoth">Task &amp; RSI</span>
-              </div>
-              <p data-i18n="rCoord">Clarifies goals and constraints, manages budgets and team quotas, and responds to live user steering.</p>
-            </article>
-
-            <article class="role-card rc-sky">
-              <div class="role-top">
-                <div class="role-id">
-                  <span class="role-icon ic-sky">
-                    <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
-                      <circle cx="5" cy="14" r="2"/><circle cx="10" cy="5.5" r="2"/><circle cx="15" cy="14" r="2"/>
-                      <path d="M6.3 12.4l2.4-5.2M13.7 12.4l-2.4-5.2"/>
-                    </svg>
-                  </span>
-                  <code>Explorer</code>
-                </div>
-                <span class="scope-tag" data-i18n="scopeTask">Task workflow</span>
-              </div>
-              <p data-i18n="rExp">Studies bottlenecks and prior evidence, implements candidates in isolated worktrees, and concludes branches from data.</p>
-            </article>
-
-            <article class="role-card rc-emerald">
-              <div class="role-top">
-                <div class="role-id">
-                  <span class="role-icon ic-emerald">
-                    <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
-                      <path d="M10 2.8l6 2.4v4.6c0 4-2.5 6.4-6 7.6-3.5-1.2-6-3.6-6-7.6V5.2l6-2.4Z"/><path d="M7.4 10.1l1.8 1.8 3.5-3.6"/>
-                    </svg>
-                  </span>
-                  <code>Checker</code>
-                </div>
-                <span class="scope-tag" data-i18n="scopeBoth">Task &amp; RSI</span>
-              </div>
-              <p data-i18n="rChk">Runs blind audits on proposals, full modified files, evaluation parity, and finish conditions.</p>
-            </article>
-
-            <article class="role-card rc-amber">
-              <div class="role-top">
-                <div class="role-id">
-                  <span class="role-icon ic-amber">
-                    <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
-                      <path d="M7.5 3.5h5M8.5 3.5v4.2L4.8 14.5a1.4 1.4 0 0 0 1.2 2h8a1.4 1.4 0 0 0 1.2-2l-3.7-6.8V3.5"/>
-                    </svg>
-                  </span>
-                  <code>Experimenter</code>
-                </div>
-                <span class="scope-tag" data-i18n="scopeTask">Task workflow</span>
-              </div>
-              <p data-i18n="rExr">Maintains warm environments, selects high-value queued runs, verifies cleanup, and records structured metrics.</p>
-            </article>
-
-            <article class="role-card rc-violet">
-              <div class="role-top">
-                <div class="role-id">
-                  <span class="role-icon ic-violet">
-                    <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
-                      <path d="M2.2 10S5.2 4.8 10 4.8 17.8 10 17.8 10 14.8 15.2 10 15.2 2.2 10 2.2 10Z"/><circle cx="10" cy="10" r="2.2"/>
-                    </svg>
-                  </span>
-                  <code>Watchdog</code>
-                </div>
-                <span class="scope-tag" data-i18n="scopeTask">Task workflow</span>
-              </div>
-              <p data-i18n="rWd">Audits cross-branch regressions and blind spots, nudges teammates, rebalances quotas, and curates knowledge_base/.</p>
-            </article>
-
-            <article class="role-card rc-indigo">
-              <div class="role-top">
-                <div class="role-id">
-                  <span class="role-icon ic-indigo">
-                    <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
-                      <rect x="3.2" y="3.2" width="13.6" height="13.6" rx="2.4"/><path d="M6.8 8l2.4 2-2.4 2M10.8 12h2.8"/>
-                    </svg>
-                  </span>
-                  <code>Supervisor</code>
-                </div>
-                <span class="scope-tag accent" data-i18n="scopeRsi">RSI workflow</span>
-              </div>
-              <p data-i18n="rSup">Drives --workflow rsi-default: inspects raw inner trajectories, authors candidate workflows, and validates them live.</p>
-            </article>
-          </div>
+        <div class="inv-cell">
+          <span class="inv-id mono">03 / ISOLATION</span>
+          <strong data-i18n="inv3T">Atomic Git worktree per thesis</strong>
+          <p data-i18n="inv3D">Single-mechanism breakthroughs bank into mature first, then merge cleanly via multi-parent synthesis.</p>
         </div>
-
-        <!-- Part C: Proportionate Supporting 4-Column Native CLI Compatibility Strip -->
-        <div class="cli-strip-card">
-          <div class="cli-strip-head">
-            <div>
-              <h3 data-i18n="beTitle">Compatible with local coding agent CLIs (--harness)</h3>
-              <p data-i18n="beSub">Assign different local CLIs and models across roles within the same session; ForeRSI checks sign-in automatically at startup.</p>
-            </div>
-          </div>
-
-          <div class="cli-four-grid">
-            <div class="cli-tile">
-              <div class="cli-brand-line">
-                <div class="cli-brand-row">
-                  <span class="cli-avatar av-pi">π</span>
-                  <span class="cli-name">Pi CLI</span>
-                </div>
-                <code>--harness pi</code>
-              </div>
-              <span class="cli-desc" data-i18n="bePi">Default multi-provider coding CLI</span>
-            </div>
-
-            <div class="cli-tile">
-              <div class="cli-brand-line">
-                <div class="cli-brand-row">
-                  <span class="cli-avatar av-codex">◈</span>
-                  <span class="cli-name">OpenAI Codex</span>
-                </div>
-                <code>--harness codex</code>
-              </div>
-              <span class="cli-desc" data-i18n="beCodex">OpenAI local coding agent CLI</span>
-            </div>
-
-            <div class="cli-tile">
-              <div class="cli-brand-line">
-                <div class="cli-brand-row">
-                  <span class="cli-avatar av-claude">✦</span>
-                  <span class="cli-name">Claude Code</span>
-                </div>
-                <code>--harness claude</code>
-              </div>
-              <span class="cli-desc" data-i18n="beClaude">Anthropic local coding agent CLI</span>
-            </div>
-
-            <div class="cli-tile">
-              <div class="cli-brand-line">
-                <div class="cli-brand-row">
-                  <span class="cli-avatar av-agy">▲</span>
-                  <span class="cli-name">Google Antigravity</span>
-                </div>
-                <code>--harness agy</code>
-              </div>
-              <span class="cli-desc" data-i18n="beAgy">Google Antigravity agent CLI</span>
-            </div>
-          </div>
+        <div class="inv-cell">
+          <span class="inv-id mono">04 / WARM FUNNEL</span>
+          <strong data-i18n="inv4T">Layered probes before full runs</strong>
+          <p data-i18n="inv4D">Warm services and second-level boundary probes filter broken ideas before heavy hardware benchmarks.</p>
+        </div>
+        <div class="inv-cell">
+          <span class="inv-id mono">05 / CONTINUITY</span>
+          <strong data-i18n="inv5T">Continuous warm role memory</strong>
+          <p data-i18n="inv5D">Explorer, Experimenter, Watchdog, and Supervisor keep one auto-compacted session to compound context.</p>
+        </div>
+        <div class="inv-cell">
+          <span class="inv-id mono">06 / HOT-SWITCH</span>
+          <strong data-i18n="inv6T">Sub-millisecond overlay rollback</strong>
+          <p data-i18n="inv6D">In-flight nodes stay pinned to their starting workflow snapshot; faulty candidate hooks roll back in &lt;1 ms.</p>
         </div>
       </div>
     </section>
 
-    <!-- Quickstart + Interactive Documentation Cards + Jewel Cobalt-Indigo Launch Banner -->
-    <section class="section" id="quickstart">
-      <div class="frame-inner">
-        <div class="qs-layout">
-          <div class="qs-copy">
-            <div>
-              <h2 data-i18n="qsTitle">Launch your first session in minutes</h2>
-              <p data-i18n="qsDesc">
-                Describe your goal interactively in the entry pane or pass a Markdown task file with --task. Detach at any time and let the team continue running in the background.
-              </p>
-            </div>
+    <!-- Section 4: Workflow Specification Matrix + 6 Specialized Roles + Native CLI Adapters -->
+    <section class="arch-section" id="workflows">
+      <span class="crosshair ch-tl" aria-hidden="true"></span>
+      <span class="crosshair ch-tr" aria-hidden="true"></span>
 
-            <div class="doc-cards">
-              <a href="./docs/guide/" id="link-guide" class="doc-card">
-                <div class="doc-card-top">
-                  <strong data-i18n="d1Title">User Guide</strong>
-                  <span class="doc-arrow">→</span>
-                </div>
-                <span data-i18n="d1Desc">Choosing workflows, writing task files, steering live runs, and reading reports.</span>
-              </a>
+      <div class="sec-header">
+        <div class="sec-header-left">
+          <span class="sec-index mono">03 / WORKFLOWS &amp; ROLES</span>
+          <h2 data-i18n="wfTitle">Task workflows vs. RSI workflows on one engine</h2>
+        </div>
+        <p class="sec-header-desc" data-i18n="wfDesc">
+          Switch targets with a single --workflow flag, and mix local agent CLIs and frontier models per role within the same session.
+        </p>
+      </div>
 
-              <a href="./docs/workflows/" id="link-wf" class="doc-card">
-                <div class="doc-card-top">
-                  <strong data-i18n="d2Title">Workflows &amp; RSI</strong>
-                  <span class="doc-arrow">→</span>
-                </div>
-                <span data-i18n="d2Desc">Task workflows vs RSI workflows, execution stages, and custom Python SDK.</span>
-              </a>
+      <!-- Swiss Architectural Specification Table -->
+      <div class="spec-table-wrap">
+        <table class="spec-table">
+          <thead>
+            <tr>
+              <th data-i18n="thFlag">CLI Entry</th>
+              <th data-i18n="thKind">Class</th>
+              <th data-i18n="thTarget">Baseline #0 Target</th>
+              <th data-i18n="thRoles">Coordinated Roles</th>
+              <th data-i18n="thDeliverable">Verified Deliverable</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code class="mono">--workflow default</code></td>
+              <td><span class="spec-tag cobalt" data-i18n="tagTask">Task Workflow</span></td>
+              <td data-i18n="wDefTarget">General repository, algorithm, or modeling problem</td>
+              <td class="mono">Coordinator · Explorer · Checker · Experimenter · Watchdog</td>
+              <td data-i18n="wDefOut">Synthesized mature code, report.md &amp; knowledge_base/</td>
+            </tr>
+            <tr>
+              <td><code class="mono">--workflow inference</code></td>
+              <td><span class="spec-tag cobalt" data-i18n="tagTask">Task Workflow</span></td>
+              <td data-i18n="wInfTarget">LLM/multimodal serving stack, kernels &amp; GPU topology</td>
+              <td class="mono">Coordinator · Explorer · Checker · Experimenter · Watchdog</td>
+              <td data-i18n="wInfOut">Warm-verified latency/throughput frontier &amp; kernel assets</td>
+            </tr>
+            <tr>
+              <td><code class="mono">--workflow knowledge</code></td>
+              <td><span class="spec-tag slate" data-i18n="tagKnow">Knowledge</span></td>
+              <td data-i18n="wKnTarget">Upstream codebases, papers, Roofline bounds &amp; --reference runs</td>
+              <td class="mono">Coordinator · Curator · Checker</td>
+              <td data-i18n="wKnOut">Deduplicated formal knowledge_base/ &amp; theoretical headroom</td>
+            </tr>
+            <tr>
+              <td><code class="mono">--workflow rsi-default</code></td>
+              <td><span class="spec-tag indigo" data-i18n="tagRsi">RSI Workflow</span></td>
+              <td data-i18n="wRsiTarget">A task workflow directory (workflow.py, prompts/, knowledge_base/)</td>
+              <td class="mono">Coordinator · Supervisor · Checker</td>
+              <td data-i18n="wRsiOut">Upgraded workflow package loadable via --workflow &lt;dir&gt;</td>
+            </tr>
+            <tr>
+              <td><code class="mono">--workflow &lt;dir&gt;</code></td>
+              <td><span class="spec-tag emerald" data-i18n="tagCustom">Custom / Evolved</span></td>
+              <td data-i18n="wDirTarget">Any custom Python BaseWorkflow or mature RSI output directory</td>
+              <td class="mono" data-i18n="wDirRoles">Registered in BaseWorkflow.agent_roles</td>
+              <td data-i18n="wDirOut">Standalone CLI execution or live session hot-switch</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
 
-              <a href="./docs/cli/" id="link-cli" class="doc-card">
-                <div class="doc-card-top">
-                  <strong data-i18n="d3Title">CLI Reference</strong>
-                  <span class="doc-arrow">→</span>
-                </div>
-                <span data-i18n="d3Desc">Commands, per-role model overrides, status tables, and session directory layout.</span>
-              </a>
-
-              <a href="./docs/tasks/" id="link-tasks" class="doc-card">
-                <div class="doc-card-top">
-                  <strong data-i18n="d4Title">Example Tasks</strong>
-                  <span class="doc-arrow">→</span>
-                </div>
-                <span data-i18n="d4Desc">10-minute CPU quickstart, SGLang GPU inference, and workflow RSI templates.</span>
-              </a>
-            </div>
+      <!-- Flush 3x2 Role Ownership Matrix -->
+      <div class="roles-matrix">
+        <article class="rm-cell">
+          <div class="rm-head">
+            <code class="mono rm-name">Coordinator</code>
+            <span class="mono rm-mode" data-i18n="mEntry">foreground entry CLI</span>
           </div>
+          <p data-i18n="rCoord">Clarifies task objectives, invariants, and budgets; publishes typed task revisions and handles live operator steering.</p>
+        </article>
 
-          <!-- Double-Bezel Light Quickstart Terminal -->
-          <div class="qs-bezel">
-            <div class="qs-tabs" id="qs-tabs" role="tablist" aria-label="Quickstart commands">
-              <button type="button" class="q-tab active" data-q="cpu" data-i18n="qCpu">CPU quickstart</button>
-              <button type="button" class="q-tab" data-q="inference" data-i18n="qInf">SGLang inference</button>
-              <button type="button" class="q-tab" data-q="rsi" data-i18n="qRsi">Workflow RSI</button>
-              <button type="button" class="q-tab" data-q="session" data-i18n="qSess">Manage sessions</button>
-            </div>
-            <div class="qs-code-card">
-              <div class="qs-meta">
-                <span id="qs-summary"></span>
-                <button type="button" class="copy-btn" id="qs-copy" data-i18n="copy">Copy</button>
-              </div>
-              <pre class="qs-pre"><code id="qs-code"></code></pre>
-            </div>
+        <article class="rm-cell">
+          <div class="rm-head">
+            <code class="mono rm-name">Explorer</code>
+            <span class="mono rm-mode cobalt" data-i18n="mWarm">continuous warm session</span>
           </div>
+          <p data-i18n="rExp">Profiles primary bottlenecks, implements one cohesive hypothesis per isolated Git worktree, and merges complementary wins.</p>
+        </article>
+
+        <article class="rm-cell">
+          <div class="rm-head">
+            <code class="mono rm-name">Experimenter</code>
+            <span class="mono rm-mode cobalt" data-i18n="mWarm">continuous warm session</span>
+          </div>
+          <p data-i18n="rExr">Verifies host locks and warm reuse upfront, claims high-value queued runs, aborts early regressions, and logs structured metrics.</p>
+        </article>
+
+        <article class="rm-cell">
+          <div class="rm-head">
+            <code class="mono rm-name">Checker</code>
+            <span class="mono rm-mode crimson" data-i18n="mBlind">fresh blind session / batch</span>
+          </div>
+          <p data-i18n="rChk">Audits full modified files, evaluation scripts, sample parity, and raw artifacts in a clean context before promotion or finish.</p>
+        </article>
+
+        <article class="rm-cell">
+          <div class="rm-head">
+            <code class="mono rm-name">Watchdog</code>
+            <span class="mono rm-mode emerald" data-i18n="mWarm">continuous warm session</span>
+          </div>
+          <p data-i18n="rWd">Runs live diagnostics, invalidates truncated measurements, cancels duplicate queue items, rebalances quotas, and curates knowledge_base/.</p>
+        </article>
+
+        <article class="rm-cell">
+          <div class="rm-head">
+            <code class="mono rm-name">Supervisor</code>
+            <span class="mono rm-mode indigo" data-i18n="mRsi">rsi-default · continuous</span>
+          </div>
+          <p data-i18n="rSup">Audits complete raw inner transcripts and spend ledgers, refactors workflow Python hooks and prompts, and validates overlays live.</p>
+        </article>
+      </div>
+
+      <!-- Clean Multi-CLI Adapter Strip -->
+      <div class="cli-adapter-bar">
+        <div class="cab-left">
+          <span class="mono cab-tag">--harness</span>
+          <strong data-i18n="harTitle">Mix local coding agent CLIs across roles</strong>
+          <span class="cab-sub" data-i18n="harSub">Automatic startup auth checks, zero-PTY background turns, and unified token/USD attribution:</span>
+        </div>
+        <div class="cab-badges mono">
+          <span><b>Claude Code</b> claude</span>
+          <span><b>OpenAI Codex</b> codex</span>
+          <span><b>Pi CLI</b> pi</span>
+          <span><b>Antigravity</b> agy</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 5: Quickstart Studio & Documentation Routes -->
+    <section class="arch-section arch-section-last" id="quickstart">
+      <span class="crosshair ch-tl" aria-hidden="true"></span>
+      <span class="crosshair ch-tr" aria-hidden="true"></span>
+
+      <div class="sec-header">
+        <div class="sec-header-left">
+          <span class="sec-index mono">04 / GET STARTED</span>
+          <h2 data-i18n="qsTitle">Run your first multi-agent loop in 10 minutes</h2>
+        </div>
+        <p class="sec-header-desc" data-i18n="qsDesc">
+          Start on a laptop CPU with zero GPU setup, point ForeRSI at an LLM serving cluster, or evolve a custom workflow package.
+        </p>
+      </div>
+
+      <div class="qs-bento">
+        <!-- High-Contrast Console Snippet Studio -->
+        <div class="qs-console">
+          <div class="qsc-bar">
+            <div class="qsc-tabs" id="qs-tabs" role="tablist" aria-label="Quickstart commands">
+              <button type="button" class="qsc-tab active" data-q="cpu" data-i18n="qCpu">10-Min CPU</button>
+              <button type="button" class="qsc-tab" data-q="inference" data-i18n="qInf">GPU Serving</button>
+              <button type="button" class="qsc-tab" data-q="rsi" data-i18n="qRsi">Workflow RSI</button>
+              <button type="button" class="qsc-tab" data-q="mix" data-i18n="qMix">Multi-CLI Team</button>
+            </div>
+            <button type="button" class="copy-chip dark mono" id="qs-copy" data-i18n="copy">Copy</button>
+          </div>
+          <div class="qsc-desc" id="qs-summary"></div>
+          <pre class="qsc-pre mono"><code id="qs-code"></code></pre>
         </div>
 
-        <!-- Rich Cobalt-Indigo Closing Launch Banner -->
-        <div class="launch-banner">
-          <div class="launch-copy">
-            <h3 data-i18n="ctaTitle">Start your first multi-agent self-improvement loop</h3>
-            <p data-i18n="ctaDesc">
-              Run a complete 10-minute exploration, verification, and synthesis loop on your laptop CPU, or point ForeRSI at your own repository and evolve reusable workflows over time.
-            </p>
+        <!-- Right Flush 2x2 Documentation Routes + Citation -->
+        <div class="qs-routes">
+          <div class="routes-grid">
+            <a href="./docs/tasks/kaggle-house-prices/" id="link-cpu-task" class="route-cell">
+              <div class="rc-top">
+                <span class="mono rc-idx">TASK / CPU</span>
+                <span class="mono rc-arr">→</span>
+              </div>
+              <strong data-i18n="dCpuT">10-Minute Laptop CPU Guide</strong>
+              <span data-i18n="dCpuD">Frozen holdout split, parallel feature &amp; GBDT branches, and Checker leakage interception.</span>
+            </a>
+
+            <a href="./docs/guide/" id="link-guide" class="route-cell">
+              <div class="rc-top">
+                <span class="mono rc-idx">DOCS / GUIDE</span>
+                <span class="mono rc-arr">→</span>
+              </div>
+              <strong data-i18n="d1Title">User Guide</strong>
+              <span data-i18n="d1Desc">Writing task specs, per-role model allocation, live steering, and session reports.</span>
+            </a>
+
+            <a href="./docs/workflows/" id="link-wf" class="route-cell">
+              <div class="rc-top">
+                <span class="mono rc-idx">SDK / RSI</span>
+                <span class="mono rc-arr">→</span>
+              </div>
+              <strong data-i18n="d2Title">Workflows &amp; Python SDK</strong>
+              <span data-i18n="d2Desc">Task vs. RSI workflows, custom roles, Pydantic step schemas, and live hot-switching.</span>
+            </a>
+
+            <a href="./docs/cli/" id="link-cli" class="route-cell">
+              <div class="rc-top">
+                <span class="mono rc-idx">REFERENCE / CLI</span>
+                <span class="mono rc-arr">→</span>
+              </div>
+              <strong data-i18n="d3Title">CLI Reference</strong>
+              <span data-i18n="d3Desc">Command flags, background detach/resume lifecycle, and session storage layout.</span>
+            </a>
           </div>
-          <div class="launch-actions">
-            <a href="./docs/tasks/kaggle-house-prices/" id="cta-cpu-link" class="btn-banner-white" data-i18n="ctaBtn1">10-Min CPU Quickstart →</a>
-            <a href="./docs/" id="cta-docs-link" class="btn-banner-glass" data-i18n="ctaBtn2">Read Documentation</a>
-            <a href="https://github.com/shiweijiezero/fore-rsi" target="_blank" rel="noopener" class="btn-banner-glass" data-i18n="ctaBtn3">Star on GitHub ★</a>
+
+          <div class="cite-box">
+            <div class="cite-bar">
+              <span class="mono cite-lbl" data-i18n="bibTitle">CITATION · BIBTEX</span>
+              <button type="button" class="copy-chip mono" id="bib-copy" data-i18n="copy">Copy</button>
+            </div>
+            <pre class="cite-pre mono"><code id="bib-code">@software{forersi2026,
+  title   = {ForeRSI: Recursive Self-Improvement for Agent Teams},
+  author  = {ForeRSI Contributors},
+  year    = {2026},
+  version = {0.1.0},
+  url     = {https://github.com/shiweijiezero/fore-rsi}
+}</code></pre>
           </div>
         </div>
       </div>
     </section>
   </main>
 
-  <!-- Grounded Multi-Column Open-Source Footer -->
+  <!-- Engineering Mechanism Inspection Modal -->
+  <dialog class="mech-dialog" id="mech-modal" aria-labelledby="mm-title">
+    <div class="md-shell">
+      <div class="md-head">
+        <div>
+          <span class="mono md-kicker" id="mm-kicker">MECHANISM BREAKDOWN</span>
+          <h3 id="mm-title"></h3>
+        </div>
+        <button type="button" class="copy-chip" id="mm-close" aria-label="Close">✕</button>
+      </div>
+      <div class="md-diagram" id="mm-svg-box"></div>
+      <div class="md-legend mono">
+        <span><i class="md-sw emerald"></i><span data-i18n="mmUseful">verified execution</span></span>
+        <span><i class="md-sw amber"></i><span data-i18n="mmOverhead">stall / redundant overhead</span></span>
+        <span><i class="md-sw crimson"></i><span data-i18n="mmGated">gated / leaked path</span></span>
+      </div>
+      <div class="md-cols">
+        <div class="md-col">
+          <span class="mono md-col-tag" data-i18n="mmBefore">BASELINE BOTTLENECK</span>
+          <p id="mm-before-txt"></p>
+        </div>
+        <div class="md-col active">
+          <span class="mono md-col-tag emerald" data-i18n="mmAfter">VERIFIED MECHANISM</span>
+          <p id="mm-after-txt"></p>
+        </div>
+      </div>
+      <div class="md-foot">
+        <button type="button" class="btn-outline" id="mm-replay" data-i18n="mmReplay">Replay timeline</button>
+        <a href="./docs/" class="btn-solid" id="mm-doc-link" data-i18n="mmOpenTask">Open runnable task template →</a>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Pure-White Architectural Footer -->
   <footer class="footer">
-    <div class="frame-inner footer-grid">
+    <div class="rail-wrap footer-grid">
       <div class="footer-brand">
         <img src="assets/forersi-light.png" alt="ForeRSI" class="footer-logo">
         <p class="footer-tagline" data-i18n="footTagline">
-          Open-source recursive self-improvement framework for multi-role coding agent teams across tasks, workflows, and core infrastructure.
+          Open-source recursive self-improvement framework for role-specialized coding agent teams across tasks, workflows, and core infrastructure.
         </p>
-        <span class="footer-license" data-i18n="footLicense">Released under the Apache-2.0 License.</span>
+        <span class="footer-meta mono">v0.1.0 · Released under Apache-2.0</span>
       </div>
 
       <div class="footer-col">
-        <h4 data-i18n="footColArch">Architecture</h4>
-        <a href="#workbench" data-i18n="tuiWp">Work progress</a>
-        <a href="#how-it-works" data-i18n="navHow">3-Layer RSI</a>
-        <a href="#roles-workflows" data-i18n="navRoles">Workflows &amp; roles</a>
-        <a href="#quickstart" data-i18n="navQuickstart">Quickstart</a>
+        <h4 class="mono" data-i18n="footColArch">Architecture</h4>
+        <a href="#workbench" data-i18n="navWorkbench">Workbench</a>
+        <a href="#evidence" data-i18n="navEvidence">Empirical Results</a>
+        <a href="#architecture" data-i18n="navArch">3-Layer RSI</a>
+        <a href="#workflows" data-i18n="navWorkflows">Workflows &amp; Roles</a>
       </div>
 
       <div class="footer-col">
-        <h4 data-i18n="footColDocs">Documentation</h4>
-        <a href="./docs/" id="foot-docs" data-i18n="navDocs">Documentation</a>
+        <h4 class="mono" data-i18n="footColDocs">Documentation</h4>
+        <a href="./docs/" id="foot-docs" data-i18n="navDocs">Docs</a>
         <a href="./docs/guide/" id="foot-guide" data-i18n="d1Title">User Guide</a>
-        <a href="./docs/workflows/" id="foot-wf" data-i18n="d2Title">Workflows &amp; RSI</a>
+        <a href="./docs/workflows/" id="foot-wf" data-i18n="d2Title">Workflows &amp; Python SDK</a>
         <a href="./docs/cli/" id="foot-cli" data-i18n="d3Title">CLI Reference</a>
       </div>
 
       <div class="footer-col">
-        <h4 data-i18n="footColProj">Project</h4>
+        <h4 class="mono" data-i18n="footColProj">Project</h4>
         <a href="https://github.com/shiweijiezero/fore-rsi" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://pypi.org/project/forersi/" target="_blank" rel="noopener">PyPI (forersi)</a>
         <a href="./docs/tasks/" id="foot-tasks" data-i18n="footTasks">Example Tasks</a>
         <a href="./docs/contributing/" id="foot-contrib" data-i18n="footContrib">Contributing</a>
-        <a href="https://github.com/shiweijiezero/fore-rsi/issues" target="_blank" rel="noopener" data-i18n="footIssues">Issues &amp; Discussions</a>
       </div>
     </div>
   </footer>
