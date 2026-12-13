@@ -133,7 +133,7 @@ forersi --session sglang-throughput \
 
 启动新会话前，如果本机尚未安装所选后端 CLI，ForeRSI 会自动完成安装、检查凭据并在终端内引导登录，随后启动团队。
 
-如果想在没有 GPU 的笔记本上用 10 分钟体验完整的多轮实验闭环，可运行 [Kaggle 房价预测本机 CPU 快速入门任务](tasks/kaggle/house-prices-cpu_zh.md)（`forersi --session kaggle-house-prices --task tasks/kaggle/house-prices-cpu_zh.md`）。如果不传 `--task`，也可以直接在对话中交代任务：
+若需在无 GPU 的本地环境运行完整的表格数据建模任务，可使用 [Kaggle 房价回归预测](tasks/kaggle/house-prices-cpu_zh.md)（`forersi --session kaggle-house-prices --task tasks/kaggle/house-prices-cpu_zh.md`）。如果不传 `--task`，也可以直接在对话中交代任务：
 
 ```bash
 forersi --session my-task
@@ -237,12 +237,27 @@ forersi delete --session sglang-throughput
 | [用户指南](docs/guide_zh.md) | 编写任务文件、配置 `pi` / `codex` / `claude` / `agy` 后端、运行中调控团队、查看工作进展与 `report.md` |
 | [CLI 参考](docs/cli_zh.md) | 命令语法、`list` 状态说明、启动与日志参数、退出码及目录结构 |
 | [工作流架构与自定义扩展](docs/workflows_zh.md) | 内置工作流机制、自定义工作流编写、角色与 MCP 工具接口 |
-| [示例任务](tasks/README_zh.md) | 可直接通过 `--task` 运行的本机 CPU Kaggle 快速入门、SGLang 推理优化与工作流改进示例 |
+| [示例任务](tasks/README_zh.md) | 可直接通过 `--task` 运行的 Kaggle 房价预测、SGLang 推理优化与工作流演进示例 |
 | [贡献指南](CONTRIBUTING_zh.md) | 源码开发配置、代码检查、发行包构建与 Pull Request 规范 |
 
 ## 参与贡献
 
 欢迎提交代码、工作流、文档和问题反馈。本地构建前置条件、验证步骤与提交规范见[贡献指南](CONTRIBUTING_zh.md)，感谢所有[贡献者](https://github.com/shiweijiezero/fore-rsi/graphs/contributors)。
+
+## 学术引用
+
+```bibtex
+@software{forersi2026,
+  title   = {ForeRSI: Recursive Self-Improvement for Agent Teams},
+  author  = {Weijie Shi and Yehong Xu and Xiaochuan Tian and Qiang Xu and
+             Haolun Ma and Jiarun Liu and Jiayao Gong and Ting Zhu and
+             Senyu Yang and Xinlei Pu and Kehao Miu and Junle Chen and
+             Jia Zhu and Jiajie Xu and Yaguang Wu and Xiaofang Zhou},
+  year    = {2026},
+  version = {0.1.0},
+  url     = {https://github.com/shiweijiezero/fore-rsi}
+}
+```
 
 ## 许可证
 

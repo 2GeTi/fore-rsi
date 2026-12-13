@@ -1,4 +1,4 @@
-# Kaggle House Prices Regression (Local CPU Quickstart)
+# Kaggle House Prices Regression
 
 English | [简体中文](house-prices-cpu_zh.md)
 

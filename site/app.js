@@ -40,6 +40,10 @@
   let quickKey = "cpu";
   let activeTier = "1";
   let userInteracted = false;
+  let archUserLocked = false;
+  let roleUserLocked = false;
+  let interactiveCurveProg = 1.0;
+  let curveAnimId = 0;
   let modalIdx = 0;
   let modalAnimId = 0;
 
@@ -135,7 +139,7 @@
         '<g class="bp-tier" data-tier="' + id + '" style="cursor:pointer">' +
           '<rect x="18" y="' + shY + '" width="544" height="' + h + '" rx="10" fill="#090d16" fill-opacity="' + shOp + '"/>' +
           '<rect x="18" y="' + y + '" width="544" height="' + h + '" rx="10" fill="#ffffff" stroke="' + stroke + '" stroke-width="' + sw + '"/>' +
-          '<circle cx="35" cy="' + (y + 21) + '" r="3.4" fill="' + dotFill + '"/>' +
+          '<circle' + (act ? ' class="svg-dot-active"' : "") + ' cx="35" cy="' + (y + 21) + '" r="3.4" fill="' + dotFill + '"/>' +
           '<text x="47" y="' + (y + 25) + '" font-size="12.8" font-weight="700" fill="#090d16">' + esc(headText) + "</text>" +
           '<rect x="' + tagX + '" y="' + (y + 10) + '" width="' + tagW + '" height="21" rx="5" fill="' + tagBg + '" stroke="' + tagBd + '"/>' +
           '<text x="' + (tagX + tagW / 2) + '" y="' + (y + 24) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600" fill="' + tagFg + '">' + esc(tagText) + "</text>" +
@@ -157,14 +161,15 @@
       );
     }
 
-    function bridgeRow(yTop, yBot, downLabel, upLabel) {
+    function bridgeRow(yTop, yBot, downLabel, upLabel, activeBridge) {
       const ym = Math.round((yTop + yBot) / 2) + 3.5;
+      const upStroke = activeBridge ? "#1668dc" : "#64748b";
       return (
-        '<g>' +
-          '<line x1="42" y1="' + (yTop + 4) + '" x2="42" y2="' + (yBot - 5) + '" stroke="#64748b" stroke-width="1.25"/>' +
+        "<g>" +
+          '<line x1="42" y1="' + (yTop + 4) + '" x2="42" y2="' + (yBot - 5) + '" stroke="#64748b" stroke-width="1.25"' + (activeBridge ? ' class="svg-loop-flow" stroke-dasharray="3 2.5"' : "") + "/>" +
           '<path d="M 39 ' + (yBot - 8) + " L 42 " + (yBot - 3.5) + " L 45 " + (yBot - 8) + '" fill="none" stroke="#64748b" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>' +
           '<text x="54" y="' + ym + '" font-size="10.5" font-weight="550" fill="#475569">' + esc(downLabel) + "</text>" +
-          '<line x1="538" y1="' + (yBot - 4) + '" x2="538" y2="' + (yTop + 5) + '" stroke="#1668dc" stroke-width="1.25"/>' +
+          '<line x1="538" y1="' + (yBot - 4) + '" x2="538" y2="' + (yTop + 5) + '" stroke="' + upStroke + '" stroke-width="1.3"' + (activeBridge ? ' class="svg-loop-flow" stroke-dasharray="3 2.5"' : "") + "/>" +
           '<path d="M 535 ' + (yTop + 8) + " L 538 " + (yTop + 3.5) + " L 541 " + (yTop + 8) + '" fill="none" stroke="#1668dc" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>' +
           '<text x="526" y="' + ym + '" text-anchor="end" font-size="10.5" font-weight="600" fill="#1668dc">' + esc(upLabel) + "</text>" +
         "</g>"
@@ -181,8 +186,8 @@
         stepBox(206, 62, 168, 34, L.dStep2, activeTier === "1") +
         hArrow(374, 398, 79) +
         stepBox(398, 62, 148, 34, L.dStep3, activeTier === "1") +
-        '<path d="M 472 96 L 472 114 Q 472 121 464 121 L 116 121 Q 108 121 108 114 L 108 99" fill="none" stroke="#94a3b8" stroke-width="1.15" stroke-dasharray="3 2.5"/>' +
-        '<path d="M 105.2 102.5 L 108 98 L 110.8 102.5" fill="none" stroke="#94a3b8" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<path class="svg-loop-flow" d="M 472 96 L 472 114 Q 472 121 464 121 L 116 121 Q 108 121 108 114 L 108 99" fill="none" stroke="' + (activeTier === "1" ? "#1668dc" : "#94a3b8") + '" stroke-opacity="' + (activeTier === "1" ? "0.7" : "0.9") + '" stroke-width="1.2" stroke-dasharray="3 2.5"/>' +
+        '<path d="M 105.2 102.5 L 108 98 L 110.8 102.5" fill="none" stroke="' + (activeTier === "1" ? "#1668dc" : "#94a3b8") + '" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>' +
         '<rect x="120" y="111" width="340" height="19" rx="9.5" fill="#ffffff" stroke="#e4e7ee"/>' +
         '<text x="290" y="124" text-anchor="middle" font-size="9.8" font-weight="520" fill="#64748b">' + esc(L.dLoopNote) + "</text>" +
         '<rect x="34" y="143" width="512" height="31" rx="6" fill="#f7f8fb" stroke="#e5e8f0"/>' +
@@ -192,7 +197,7 @@
       "</g>";
 
     // Bridge 1 <-> 2
-    out += bridgeRow(188, 226, L.dArrow1Down, L.dArrow1Up);
+    out += bridgeRow(188, 226, L.dArrow1Down, L.dArrow1Up, activeTier === "1" || activeTier === "2");
 
     // Tier 2: Workflow RSI Evolution
     out +=
@@ -203,7 +208,7 @@
       "</g>";
 
     // Bridge 2 <-> 3
-    out += bridgeRow(322, 358, L.dArrow2Down, L.dArrow2Up);
+    out += bridgeRow(322, 358, L.dArrow2Down, L.dArrow2Up, activeTier === "2" || activeTier === "3");
 
     // Tier 3: Core Infrastructure
     out +=
@@ -216,9 +221,11 @@
     svg.innerHTML = out;
     svg.querySelectorAll(".bp-tier").forEach(function (el) {
       el.addEventListener("mouseenter", function () {
+        archUserLocked = true;
         setTier(el.getAttribute("data-tier"));
       });
       el.addEventListener("click", function () {
+        archUserLocked = true;
         setTier(el.getAttribute("data-tier"));
       });
     });
@@ -370,6 +377,13 @@
       });
     });
 
+    if (prog < 0.985) {
+      const scanX = xOf(prog);
+      out +=
+        '<line x1="' + scanX + '" y1="' + topY + '" x2="' + scanX + '" y2="306" stroke="#1668dc" stroke-opacity="0.34" stroke-width="1.2" stroke-dasharray="3 2"/>' +
+        '<circle cx="' + scanX + '" cy="' + topY + '" r="2.6" fill="#1668dc"/>';
+    }
+
     return out;
   }
 
@@ -385,28 +399,35 @@
     );
   }
 
-  function drawEdge(x1, y1, x2, y2, color, dashed) {
+  function drawEdge(x1, y1, x2, y2, color, dashed, pulse) {
     const d = cubicEdgePath(x1, y1, x2, y2);
+    const pulseOverlay = pulse && !dashed
+      ? '<path class="svg-edge-pulse" d="' + d + '" fill="none" stroke="' + color + '" stroke-width="2.1" stroke-linecap="round"/>'
+      : "";
     return (
       '<path d="' + d + '" fill="none" stroke="' + color + '" stroke-width="1.4"' +
       (dashed ? ' stroke-dasharray="3.5 3.5"' : "") + "/>" +
+      pulseOverlay +
       '<circle cx="' + x1 + '" cy="' + y1 + '" r="2" fill="#ffffff" stroke="' + color + '" stroke-width="1.25"/>' +
       '<path d="M ' + (x2 - 5.2) + " " + (y2 - 3) + " L " + (x2 - 1) + " " + y2 + " L " + (x2 - 5.2) + " " + (y2 + 3) + '" fill="none" stroke="' + color + '" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>'
     );
   }
 
-  function drawAnimatedEdge(x1, y1, x2, y2, color, progress, dashed) {
+  function drawAnimatedEdge(x1, y1, x2, y2, color, progress, dashed, pulse) {
     const p = easeOut(progress);
     if (p <= 0.01) return "";
     const d = cubicEdgePath(x1, y1, x2, y2);
     const dashAttr = dashed
       ? 'stroke-dasharray="3.5 3.5" opacity="' + p.toFixed(3) + '"'
       : 'pathLength="100" stroke-dasharray="100" stroke-dashoffset="' + ((1 - p) * 100).toFixed(2) + '"';
+    const pulseOverlay = pulse && !dashed && p > 0.96
+      ? '<path class="svg-edge-pulse" d="' + d + '" fill="none" stroke="' + color + '" stroke-width="2.1" stroke-linecap="round"/>'
+      : "";
     const port = '<circle cx="' + x1 + '" cy="' + y1 + '" r="2" fill="#ffffff" stroke="' + color + '" stroke-width="1.25" opacity="' + p.toFixed(3) + '"/>';
     const arrow = p > 0.85
       ? '<path d="M ' + (x2 - 5.2) + " " + (y2 - 3) + " L " + (x2 - 1) + " " + y2 + " L " + (x2 - 5.2) + " " + (y2 + 3) + '" fill="none" stroke="' + color + '" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" opacity="' + clamp01((p - 0.85) / 0.15).toFixed(3) + '"/>'
       : "";
-    return '<path d="' + d + '" fill="none" stroke="' + color + '" stroke-width="1.45" ' + dashAttr + "/>" + port + arrow;
+    return '<path d="' + d + '" fill="none" stroke="' + color + '" stroke-width="1.45" ' + dashAttr + "/>" + pulseOverlay + port + arrow;
   }
 
   /* 100% Vector Native Walkthrough Renderer */
@@ -489,7 +510,8 @@
       let out = svgDefs("wt");
 
       if (isCurve) {
-        svg.innerHTML = renderProgressCurveSvg("sglang", 1.0, "5", "wt");
+        const cProg = clamp01(0.12 + ((t - 20.2) / 2.4) * 0.88);
+        svg.innerHTML = renderProgressCurveSvg("sglang", cProg, "5", "wt");
         let rowsHtml = "";
         W.rows.forEach(function (r) {
           const isBest = r[0].indexOf("#5") === 0;
@@ -537,12 +559,12 @@
           { idx: 5, x: 794, y: 132, w: 210, h: 78, kind: "win",     t0: 16.2 },
         ];
 
-        out += drawAnimatedEdge(232, 170, 272, 82,  "#64748b", (t - 7.8) / 0.45, false);
-        out += drawAnimatedEdge(232, 170, 272, 172, "#94a3b8", (t - 8.4) / 0.45, true);
-        out += drawAnimatedEdge(232, 170, 272, 262, "#1668dc", (t - 9.0) / 0.45, false);
-        out += drawAnimatedEdge(498, 82,  536, 82,  "#64748b", (t - 11.8) / 0.45, false);
-        out += drawAnimatedEdge(498, 82,  794, 156, "#0d9468", (t - 15.8) / 0.5, false);
-        out += drawAnimatedEdge(762, 82,  794, 184, "#0d9468", (t - 15.9) / 0.5, false);
+        out += drawAnimatedEdge(232, 170, 272, 82,  "#64748b", (t - 7.8) / 0.45, false, false);
+        out += drawAnimatedEdge(232, 170, 272, 172, "#94a3b8", (t - 8.4) / 0.45, true, false);
+        out += drawAnimatedEdge(232, 170, 272, 262, "#1668dc", (t - 9.0) / 0.45, false, true);
+        out += drawAnimatedEdge(498, 82,  536, 82,  "#64748b", (t - 11.8) / 0.45, false, false);
+        out += drawAnimatedEdge(498, 82,  794, 156, "#0d9468", (t - 15.8) / 0.5, false, true);
+        out += drawAnimatedEdge(762, 82,  794, 184, "#0d9468", (t - 15.9) / 0.5, false, true);
 
         N.forEach(function (n) {
           const p = easeOut((t - n.t0) / 0.5);
@@ -703,7 +725,7 @@
     const linkPairs = [
       ["link-tr-inf", L.urls.infTask],
       ["link-tr-cpu", L.urls.cpuTask],
-      ["cta-cpu-link", L.urls.cpuTask],
+      ["cta-cpu-link", L.urls.tasks],
       ["cta-docs-link", L.urls.docsIndex],
       ["nav-docs", L.urls.docsIndex],
       ["foot-docs", L.urls.docsIndex],
@@ -829,7 +851,7 @@
           n.kind === "mature" ? "#64748b" :
           n.kind === "active" ? "#1668dc" :
           n.kind === "rejected" ? "#dc2626" : "#94a3b8";
-        edges += drawEdge(x1, y1, x2, y2, color, n.kind === "retired" || n.kind === "rejected");
+        edges += drawEdge(x1, y1, x2, y2, color, n.kind === "retired" || n.kind === "rejected", isSynthesis || n.kind === "active");
       });
     });
 
@@ -1034,7 +1056,7 @@
       upperTab === "dag"
         ? renderDag(sc)
         : upperTab === "curve"
-          ? renderProgressCurveSvg(sc.id, 1.0, selectedNodeId, "tui")
+          ? renderProgressCurveSvg(sc.id, interactiveCurveProg, selectedNodeId, "tui")
           : renderTeam(sc);
     svg.querySelectorAll(".g-node").forEach(function (el) {
       el.addEventListener("click", function () {
@@ -1048,13 +1070,51 @@
     renderDetailPane(sc);
   }
 
-  function renderQuickstart() {
+  function animateInteractiveCurve() {
+    window.cancelAnimationFrame(curveAnimId);
+    let t0 = 0;
+    interactiveCurveProg = 0.08;
+    function step(ts) {
+      if (!t0) t0 = ts;
+      const p = clamp01((ts - t0) / 720);
+      interactiveCurveProg = 0.08 + 0.92 * easeOut(p);
+      if (upperTab === "curve") {
+        const sc = SCENARIOS[scenarioIdx];
+        const svg = document.getElementById("tui-svg");
+        if (svg) {
+          svg.innerHTML = renderProgressCurveSvg(sc.id, interactiveCurveProg, selectedNodeId, "tui");
+          svg.querySelectorAll(".g-node").forEach(function (el) {
+            el.addEventListener("click", function () {
+              userInteracted = true;
+              selectedNodeId = el.getAttribute("data-nid");
+              lowerTab = "node";
+              interactiveCurveProg = 1.0;
+              renderWorkbench();
+            });
+          });
+        }
+      }
+      if (p < 1 && upperTab === "curve") {
+        curveAnimId = window.requestAnimationFrame(step);
+      }
+    }
+    curveAnimId = window.requestAnimationFrame(step);
+  }
+
+  function renderQuickstart(animate) {
     const snip = COPY[lang].snippets[quickKey];
     document.querySelectorAll("#qs-tabs .q-tab").forEach(function (b) {
       b.classList.toggle("active", b.getAttribute("data-q") === quickKey);
     });
     document.getElementById("qs-summary").textContent = snip.summary;
-    document.getElementById("qs-code").innerHTML = highlightShell(snip.code);
+    const codeEl = document.getElementById("qs-code");
+    codeEl.innerHTML = highlightShell(snip.code) + '<span class="qs-cursor" aria-hidden="true"></span>';
+    if (animate && codeEl.parentElement) {
+      const pre = codeEl.parentElement;
+      pre.classList.remove("qs-anim");
+      void pre.offsetWidth;
+      pre.classList.add("qs-anim");
+    }
   }
 
   /* Event Bindings */
@@ -1089,7 +1149,13 @@
     btn.addEventListener("click", function () {
       userInteracted = true;
       upperTab = btn.getAttribute("data-upper");
-      renderWorkbench();
+      if (upperTab === "curve") {
+        renderWorkbench();
+        animateInteractiveCurve();
+      } else {
+        interactiveCurveProg = 1.0;
+        renderWorkbench();
+      }
     });
   });
 
@@ -1103,9 +1169,11 @@
 
   document.querySelectorAll(".layer-card").forEach(function (el) {
     el.addEventListener("mouseenter", function () {
+      archUserLocked = true;
       setTier(el.getAttribute("data-tier"));
     });
     el.addEventListener("click", function () {
+      archUserLocked = true;
       setTier(el.getAttribute("data-tier"));
     });
   });
@@ -1113,7 +1181,7 @@
   document.querySelectorAll("#qs-tabs .q-tab").forEach(function (btn) {
     btn.addEventListener("click", function () {
       quickKey = btn.getAttribute("data-q");
-      renderQuickstart();
+      renderQuickstart(true);
     });
   });
 
@@ -1130,7 +1198,7 @@
   }
 
   // Clickable upper tabs inside live walkthrough
-  [["wt-utab-exp", 16.4], ["wt-utab-curve", 20.6], ["wt-utab-team", 24.0]].forEach(function (pair) {
+  [["wt-utab-exp", 16.4], ["wt-utab-curve", 22.8], ["wt-utab-team", 24.0]].forEach(function (pair) {
     const el = document.getElementById(pair[0]);
     if (el) {
       el.style.cursor = "pointer";
@@ -1317,4 +1385,158 @@
 
   syncStaticCopy();
   window.requestAnimationFrame(tickWalkthrough);
+
+  /* Page-Wide Living Motion Controllers (Scroll Cascades, Metric Count-Up, 3-Layer Auto-Tour & Role Wave) */
+  (function initLivingPageMotion() {
+    const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    // 1. Role Pipeline Cross-Highlight (Hovering any role chip or bento card highlights both)
+    const ROLE_ORDER = ["Coordinator", "Explorer", "Checker", "Experimenter", "Watchdog", "Supervisor"];
+    let roleStepIdx = 0;
+    let rolesInView = false;
+
+    function highlightRole(roleName) {
+      document.querySelectorAll("[data-role]").forEach(function (el) {
+        el.classList.toggle("role-hi", Boolean(roleName) && el.getAttribute("data-role") === roleName);
+      });
+    }
+
+    document.querySelectorAll("[data-role]").forEach(function (el) {
+      el.addEventListener("mouseenter", function () {
+        roleUserLocked = true;
+        highlightRole(el.getAttribute("data-role"));
+      });
+      el.addEventListener("mouseleave", function () {
+        roleUserLocked = false;
+        if (!reduced && rolesInView) {
+          highlightRole(ROLE_ORDER[roleStepIdx % ROLE_ORDER.length]);
+        } else {
+          highlightRole("");
+        }
+      });
+    });
+
+    if (reduced || !("IntersectionObserver" in window)) return;
+
+    // 2. Below-the-Fold Section & Card Scroll Entrance
+    const revealEls = document.querySelectorAll(
+      "#results .section-intro, .compare-grid, .rsi-strip-card, #how-it-works .section-intro, .arch-layout, .standards-bento, #roles-workflows .section-intro, .wf-category-grid, .roles-bento, .cli-strip-card, .qs-layout, .launch-surface"
+    );
+    const vh = window.innerHeight || 900;
+    const revealObs = new IntersectionObserver(
+      function (entries) {
+        entries.forEach(function (entry) {
+          if (entry.isIntersecting) {
+            entry.target.classList.remove("reveal-pending");
+            revealObs.unobserve(entry.target);
+          }
+        });
+      },
+      { threshold: 0.08, rootMargin: "0px 0px -32px 0px" }
+    );
+    revealEls.forEach(function (el) {
+      el.classList.add("reveal-target");
+      const rect = el.getBoundingClientRect();
+      if (rect.top > vh * 0.96) {
+        el.classList.add("reveal-pending");
+        revealObs.observe(el);
+      }
+    });
+
+    // 3. Empirical Trajectory Bar Cascade & Tabular Metric Count-Up
+    function animateStatCount(el) {
+      const target = parseFloat(el.getAttribute("data-count-to"));
+      if (!target || isNaN(target)) return;
+      const prefix = el.getAttribute("data-prefix") || "";
+      const suffix = el.getAttribute("data-suffix") || "";
+      let t0 = 0;
+      function frame(ts) {
+        if (!t0) t0 = ts;
+        const p = clamp01((ts - t0) / 860);
+        const cur = (target * easeOut(p)).toFixed(1);
+        el.textContent = prefix + cur + suffix;
+        if (p < 1) window.requestAnimationFrame(frame);
+      }
+      window.requestAnimationFrame(frame);
+    }
+
+    const trajCards = document.querySelectorAll(".traj-card");
+    const trajObs = new IntersectionObserver(
+      function (entries) {
+        entries.forEach(function (entry) {
+          if (entry.isIntersecting) {
+            entry.target.classList.add("bars-in");
+            const statEl = entry.target.querySelector("[data-count-to]");
+            if (statEl) animateStatCount(statEl);
+            trajObs.unobserve(entry.target);
+          }
+        });
+      },
+      { threshold: 0.22 }
+    );
+    trajCards.forEach(function (card) {
+      const rect = card.getBoundingClientRect();
+      if (rect.top > vh * 0.92) {
+        card.classList.add("bars-armed");
+        trajObs.observe(card);
+      } else {
+        card.classList.add("bars-in");
+      }
+    });
+
+    // 4. Auto-Cycling 3-Layer RSI Tour (Pauses Immediately on User Hover/Interaction)
+    const archLayout = document.querySelector(".arch-layout");
+    let archInView = false;
+    if (archLayout) {
+      archLayout.addEventListener("mouseenter", function () {
+        archUserLocked = true;
+        archLayout.classList.remove("auto-touring");
+      });
+      archLayout.addEventListener("mouseleave", function () {
+        archUserLocked = false;
+        if (archInView) archLayout.classList.add("auto-touring");
+      });
+      const archObs = new IntersectionObserver(
+        function (entries) {
+          entries.forEach(function (entry) {
+            archInView = entry.isIntersecting;
+            archLayout.classList.toggle("auto-touring", archInView && !archUserLocked);
+          });
+        },
+        { threshold: 0.25 }
+      );
+      archObs.observe(archLayout);
+
+      setInterval(function () {
+        if (!archInView || archUserLocked) return;
+        const nextTier = activeTier === "1" ? "2" : (activeTier === "2" ? "3" : "1");
+        archLayout.classList.remove("auto-touring");
+        setTier(nextTier);
+        void archLayout.offsetWidth;
+        archLayout.classList.add("auto-touring");
+      }, 4200);
+    }
+
+    // 5. Sequential Role Coordination Wave When #roles-workflows Is in View
+    const rolesSection = document.getElementById("roles-workflows");
+    if (rolesSection) {
+      const rolesObs = new IntersectionObserver(
+        function (entries) {
+          entries.forEach(function (entry) {
+            rolesInView = entry.isIntersecting;
+            if (!rolesInView && !roleUserLocked) highlightRole("");
+            else if (rolesInView && !roleUserLocked) highlightRole(ROLE_ORDER[roleStepIdx % ROLE_ORDER.length]);
+          });
+        },
+        { threshold: 0.18 }
+      );
+      rolesObs.observe(rolesSection);
+
+      setInterval(function () {
+        if (!rolesInView || roleUserLocked) return;
+        roleStepIdx = (roleStepIdx + 1) % ROLE_ORDER.length;
+        highlightRole(ROLE_ORDER[roleStepIdx]);
+      }, 1750);
+    }
+  })();
 })();

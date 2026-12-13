@@ -133,7 +133,7 @@ Each startup option can be customized or omitted to use its default:
 
 Before opening a new session, ForeRSI installs the selected backend CLI if missing, checks authentication, guides you through native sign-in right in the terminal when needed, and starts the Agent Team automatically.
 
-To try ForeRSI on a laptop CPU in 10 minutes without GPUs, see the [Kaggle House Prices CPU Quickstart](tasks/kaggle/house-prices-cpu.md) (`forersi --session kaggle-house-prices --task tasks/kaggle/house-prices-cpu.md`). To describe your task interactively instead of passing a file, omit `--task`:
+To run a self-contained tabular modeling benchmark locally without GPUs, see [Kaggle House Prices Regression](tasks/kaggle/house-prices-cpu.md) (`forersi --session kaggle-house-prices --task tasks/kaggle/house-prices-cpu.md`). To describe your task interactively instead of passing a file, omit `--task`:
 
 ```bash
 forersi --session my-task
@@ -237,12 +237,27 @@ Browse the [Documentation Index](docs/README.md) or jump directly to a guide:
 | [User Guide](docs/guide.md) | Task authoring, supported harnesses (`pi`, `codex`, `claude`, `agy`), steering a running team, and reading `Work progress` and `report.md` |
 | [CLI Reference](docs/cli.md) | Command synopsis, `list` state tables, startup and logging options, exit codes, and session directory layout |
 | [Custom Workflows](docs/workflows.md) | Designing and registering custom RSI workflows, roles, subflows, and MCP tools |
-| [Example Tasks](tasks/README.md) | Ready-to-run tasks covering a 10-minute CPU Kaggle quickstart, SGLang GPU inference optimization, and RSI workflow refinement |
+| [Example Tasks](tasks/README.md) | Ready-to-run tasks covering Kaggle House Prices tabular modeling, SGLang GPU inference optimization, and RSI workflow evolution |
 | [Contributing](CONTRIBUTING.md) | Editable development setup, pre-commit checks, wheel builds, and pull request guidelines |
 
 ## Contributing
 
 Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for local build prerequisites, verification steps, and pull request conventions, and thank you to all [contributors](https://github.com/shiweijiezero/fore-rsi/graphs/contributors).
+
+## Citation
+
+```bibtex
+@software{forersi2026,
+  title   = {ForeRSI: Recursive Self-Improvement for Agent Teams},
+  author  = {Weijie Shi and Yehong Xu and Xiaochuan Tian and Qiang Xu and
+             Haolun Ma and Jiarun Liu and Jiayao Gong and Ting Zhu and
+             Senyu Yang and Xinlei Pu and Kehao Miu and Junle Chen and
+             Jia Zhu and Jiajie Xu and Yaguang Wu and Xiaofang Zhou},
+  year    = {2026},
+  version = {0.1.0},
+  url     = {https://github.com/shiweijiezero/fore-rsi}
+}
+```
 
 ## License
 

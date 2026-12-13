@@ -2,7 +2,7 @@
 
 English | [简体中文](README_zh.md)
 
-Maintained task definitions that you can pass directly to `forersi` with `--task`, or copy and adapt to your hardware and target repository. Start with the zero-GPU Kaggle CPU quickstart to experience a full multi-agent loop on any laptop in 10 minutes, or launch the GPU inference and RSI workflow tasks on your cluster.
+Maintained task definitions that you can pass directly to `forersi` with `--task`, or copy and adapt to your hardware and target repository. Run the zero-GPU Kaggle House Prices task locally on any machine, or launch the GPU inference and RSI workflow tasks on your cluster.
 
 ## Run an example task
 
@@ -20,11 +20,11 @@ Customize or omit `--harness` (`pi`, `codex`, `claude`, or `agy`; `pi` by defaul
 
 To write a new task for your own codebase, see [Write a task](../docs/guide.md#write-a-task) in the User Guide.
 
-## Quickstart task: Kaggle on local CPU
+## Task workflows: tabular modeling
 
 | Task | Target and hardware | Team and budget |
 | --- | --- | --- |
-| [Kaggle House Prices Regression (CPU)](kaggle/house-prices-cpu.md) | Minimize 5-fold out-of-fold `cv_log_rmse` and locked anti-leakage `holdout_log_rmse` on Kaggle `house-prices-advanced-regression-techniques` (`train.csv` / `test.csv`), delivering a leak-free pipeline and verified `submission.csv` on any laptop CPU (up to 4 threads, zero GPU) | 2 Explorers, elastic Checker pool, 1 Experimenter, 1 Watchdog · 10 minutes |
+| [Kaggle House Prices Regression](kaggle/house-prices-cpu.md) | Minimize 5-fold out-of-fold `cv_log_rmse` and locked anti-leakage `holdout_log_rmse` on Kaggle `house-prices-advanced-regression-techniques` (`train.csv` / `test.csv`), delivering a leak-free pipeline and verified `submission.csv` on local CPU (up to 4 threads, no GPU required) | 2 Explorers, elastic Checker pool, 1 Experimenter, 1 Watchdog · 10 minutes |
 
 ## Task workflows: inference optimization
 

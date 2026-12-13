@@ -1,4 +1,4 @@
-# Kaggle 房价回归预测（本机 CPU 快速入门）
+# Kaggle 房价回归预测
 
 [English](house-prices-cpu.md) | 简体中文
 

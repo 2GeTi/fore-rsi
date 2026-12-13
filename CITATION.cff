@@ -1,0 +1,42 @@
+cff-version: 1.2.0
+message: "If you use ForeRSI in your research or engineering systems, please cite it as below."
+type: software
+title: "ForeRSI: Recursive Self-Improvement for Agent Teams"
+version: 0.1.0
+date-released: "2026-12-13"
+license: Apache-2.0
+repository-code: "https://github.com/shiweijiezero/fore-rsi"
+url: "https://shiweijiezero.github.io/fore-rsi/"
+authors:
+  - given-names: Weijie
+    family-names: Shi
+  - given-names: Yehong
+    family-names: Xu
+  - given-names: Xiaochuan
+    family-names: Tian
+  - given-names: Qiang
+    family-names: Xu
+  - given-names: Haolun
+    family-names: Ma
+  - given-names: Jiarun
+    family-names: Liu
+  - given-names: Jiayao
+    family-names: Gong
+  - given-names: Ting
+    family-names: Zhu
+  - given-names: Senyu
+    family-names: Yang
+  - given-names: Xinlei
+    family-names: Pu
+  - given-names: Kehao
+    family-names: Miu
+  - given-names: Junle
+    family-names: Chen
+  - given-names: Jia
+    family-names: Zhu
+  - given-names: Jiajie
+    family-names: Xu
+  - given-names: Yaguang
+    family-names: Wu
+  - given-names: Xiaofang
+    family-names: Zhou

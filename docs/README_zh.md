@@ -10,7 +10,7 @@
 | [用户指南](guide_zh.md) | 编写任务文件、配置 `pi` / `codex` / `claude` / `agy` 后端、运行中调控团队、查看工作进展与 `report.md` |
 | [CLI 参考](cli_zh.md) | 命令语法、`list` 状态表、会话与工作流参数、日志参数、退出码与目录结构 |
 | [工作流架构与自定义扩展](workflows_zh.md) | 内置工作流机制、开发与注册自定义工作流、角色定义与 MCP 工具 |
-| [示例任务](../tasks/README_zh.md) | 可直接运行的本机 CPU Kaggle 快速入门、SGLang 推理优化与工作流改进示例 |
+| [示例任务](../tasks/README_zh.md) | 可直接运行的 Kaggle 房价预测、SGLang 推理优化与工作流演进示例 |
 | [贡献指南](../CONTRIBUTING_zh.md) | 源码可编辑安装、pre-commit 检查、发行包构建与 Pull Request 流程 |
 | [代码与文档规范](code-style_zh.md) | 模块职责划分、核心逻辑前置、函数注释、ASCII 流程图与中英文文档规范 |
 | [测试、CI 与 CD](ci-cd_zh.md) | 端到端会话验证（`verify_e2e.py`）、单任务 CI 检查与多平台打包发布流水线 |

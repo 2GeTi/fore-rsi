@@ -340,10 +340,11 @@ html[lang="zh-CN"] .hero-title {
 
 .hero-desc {
   margin: 0 0 28px;
-  max-width: 720px;
+  max-width: 680px;
   font-size: 17px;
   line-height: 1.68;
   color: var(--ink-2);
+  text-wrap: balance;
 }
 
 .hero-actions {
@@ -1715,6 +1716,8 @@ html[lang="zh-CN"] .hero-title {
 }
 
 .layer-card {
+  position: relative;
+  overflow: hidden;
   flex: 1;
   background: #ffffff;
   border: 1px solid var(--line);
@@ -1724,7 +1727,26 @@ html[lang="zh-CN"] .hero-title {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.2s ease;
+}
+
+.layer-card::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: 2px;
+  background: var(--brand);
+  transform: scaleX(0);
+  transform-origin: left center;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.arch-layout.auto-touring .layer-card.active::after {
+  opacity: 0.72;
+  animation: tierTourFill 4.2s linear forwards;
 }
 
 .layer-card:hover,
@@ -2375,10 +2397,11 @@ html[lang="zh-CN"] .hero-title {
 .cite-pre {
   margin: 0;
   padding: 13px 15px;
-  font-size: 11.5px;
-  line-height: 1.58;
+  font-size: 11.4px;
+  line-height: 1.56;
   color: var(--ink-2);
-  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* Daylight Engineering Mechanism Modal */
@@ -2559,6 +2582,255 @@ html[lang="zh-CN"] .hero-title {
 
 .footer-col a:hover {
   color: var(--brand);
+}
+
+/* Living Page-Wide Instrument Motion & Tactile Micro-Interactions */
+@keyframes svgFlowForward {
+  from { stroke-dashoffset: 64; }
+  to { stroke-dashoffset: 0; }
+}
+
+@keyframes svgLoopPulse {
+  from { stroke-dashoffset: 33; }
+  to { stroke-dashoffset: 0; }
+}
+
+@keyframes mpbScan {
+  0%, 10% { transform: translateX(0); opacity: 0; }
+  18% { opacity: 0.52; }
+  78% { transform: translateX(296px); opacity: 0.52; }
+  90%, 100% { transform: translateX(296px); opacity: 0; }
+}
+
+@keyframes tierTourFill {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
+}
+
+@keyframes svgDotBreath {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.58; transform: scale(1.32); }
+}
+
+@keyframes qsCodeReveal {
+  from { opacity: 0.35; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes qsCursorBlink {
+  0%, 48% { opacity: 0.75; }
+  52%, 100% { opacity: 0.12; }
+}
+
+.svg-edge-pulse {
+  stroke-dasharray: 10 54;
+  animation: svgFlowForward 2.2s linear infinite;
+  pointer-events: none;
+}
+
+.svg-stall-flow {
+  stroke: #64748b;
+  stroke-width: 1.45;
+  stroke-linecap: round;
+  stroke-dasharray: 8 56;
+  animation: svgFlowForward 2.9s linear infinite;
+  pointer-events: none;
+}
+
+.svg-branch-flow {
+  stroke: #1668dc;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-dasharray: 9 55;
+  animation: svgFlowForward 2.3s linear infinite;
+  pointer-events: none;
+}
+
+.svg-merge-flow {
+  stroke: #0d9468;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-dasharray: 10 54;
+  animation: svgFlowForward 2.3s linear infinite;
+  animation-delay: -0.95s;
+  pointer-events: none;
+}
+
+.svg-loop-flow {
+  animation: svgLoopPulse 1.9s linear infinite;
+}
+
+.svg-dot-active {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: svgDotBreath 2.4s ease-in-out infinite;
+}
+
+.mpb-scanline {
+  stroke: #1668dc;
+  stroke-width: 1.25;
+  stroke-dasharray: 2 2;
+  animation: mpbScan 4.2s cubic-bezier(0.36, 0, 0.24, 1) infinite;
+  pointer-events: none;
+}
+
+.mpb-scanline.delay {
+  animation-delay: -1.8s;
+}
+
+/* Scroll-Triggered Trajectory Bar Cascade */
+.traj-card .bar-fill {
+  transform-origin: left center;
+  transition: transform 0.86s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.traj-card.bars-armed:not(.bars-in) .bar-fill {
+  transform: scaleX(0.03);
+}
+
+.traj-card.bars-in .bar-row:nth-child(1) .bar-fill { transition-delay: 0ms; }
+.traj-card.bars-in .bar-row:nth-child(2) .bar-fill { transition-delay: 110ms; }
+.traj-card.bars-in .bar-row:nth-child(3) .bar-fill { transition-delay: 220ms; }
+.traj-card.bars-in .bar-row:nth-child(4) .bar-fill { transition-delay: 340ms; }
+
+/* Role Pipeline Wave & Interactive Cross-Highlight */
+.r-chip {
+  cursor: pointer;
+  transition:
+    border-color 0.2s ease,
+    background-color 0.2s ease,
+    color 0.2s ease,
+    transform 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.2s ease;
+}
+
+.r-chip.role-hi {
+  border-color: #1668dc;
+  background: #f0f6ff;
+  color: #1668dc;
+  transform: translateY(-1px);
+  box-shadow: 0 2px 6px rgba(22, 104, 220, 0.12);
+}
+
+.role-card {
+  transition: background-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.role-card .role-icon {
+  transition: border-color 0.2s ease, background-color 0.2s ease, color 0.2s ease, transform 0.2s ease;
+}
+
+.role-card.role-hi {
+  background: #f8fbff;
+  box-shadow: inset 0 0 0 1.4px #93c5fd;
+}
+
+.role-card.role-hi .role-icon {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1668dc;
+  transform: scale(1.04);
+}
+
+/* Tactile Card Micro-Lift & Link Arrow Motion */
+.cmp-card,
+.traj-card,
+.wf-cat-card,
+.rsi-strip-card,
+.cli-tile,
+.doc-card,
+.mech-preview-btn {
+  transition:
+    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.2s ease,
+    box-shadow 0.22s ease,
+    background-color 0.2s ease;
+}
+
+.cmp-card.highlight:hover,
+.traj-card:hover,
+.wf-cat-card:hover,
+.cli-tile:hover,
+.doc-card:hover {
+  transform: translateY(-2px);
+}
+
+.traj-card:hover,
+.wf-cat-card:hover {
+  border-color: #cbd5e1;
+  box-shadow:
+    0 2px 4px rgba(15, 23, 42, 0.04),
+    0 18px 36px -16px rgba(15, 23, 42, 0.1);
+}
+
+.cli-tile:hover {
+  background: #ffffff;
+  border-color: #cbd5e1;
+  box-shadow: 0 8px 20px -12px rgba(15, 23, 42, 0.1);
+}
+
+.doc-card .doc-arrow,
+.traj-foot a {
+  display: inline-block;
+  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), color 0.16s ease;
+}
+
+.doc-card:hover .doc-arrow,
+.traj-foot a:hover {
+  transform: translateX(3px);
+}
+
+.mech-preview-btn:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 16px -10px rgba(15, 23, 42, 0.12);
+}
+
+/* Quickstart Snippet Cross-Fade & Blinking Prompt Cursor */
+.qs-pre.qs-anim {
+  animation: qsCodeReveal 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.qs-cursor {
+  display: inline-block;
+  width: 6.5px;
+  height: 13px;
+  margin-left: 4px;
+  vertical-align: -2px;
+  border-radius: 1.5px;
+  background: #1668dc;
+  animation: qsCursorBlink 1.15s steps(1) infinite;
+}
+
+/* Below-the-Fold Scroll Entrance */
+.reveal-target {
+  transition:
+    opacity 0.56s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.56s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.reveal-target.reveal-pending {
+  opacity: 0;
+  transform: translateY(14px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .svg-edge-pulse,
+  .svg-stall-flow,
+  .svg-branch-flow,
+  .svg-merge-flow,
+  .svg-loop-flow,
+  .svg-dot-active,
+  .mpb-scanline,
+  .qs-cursor,
+  .arch-layout.auto-touring .layer-card.active::after {
+    animation: none !important;
+  }
+  .traj-card .bar-fill,
+  .reveal-target {
+    transition: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
 }
 
 /* Responsive Breakpoints */

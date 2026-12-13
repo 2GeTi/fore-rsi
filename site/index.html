@@ -71,10 +71,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             <span class="mono" aria-hidden="true">↗</span>
           </a>
           <h1 class="hero-title" id="hero-title">
-            <span class="brand-accent">Recursive self-improvement</span><br class="desk-br" /> for coding agent teams
+            Recursive self-improvement<br class="desk-br" /> for coding agent teams
           </h1>
           <p class="hero-desc" data-i18n="heroDesc">
-            Organize coding agents into a coordinated team: try multiple approaches in parallel, run real benchmarks to measure what works, merge proven improvements, and continuously refine the workflow itself.
+            Organize coding agents into specialized teams that explore branches in parallel, verify gains with real benchmarks, merge complementary wins, and evolve the workflow itself.
           </p>
 
           <div class="hero-actions">
@@ -315,6 +315,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                 <rect x="370" y="14" width="74" height="19" rx="3.5" fill="#FFFFFF" stroke="#CBD5E1"/>
                 <text x="407" y="26.5" text-anchor="middle" class="cs-txt" data-i18n="csBad4">repeat stall</text>
                 <path d="M407 33 L407 45 Q407 50 400 50 L59 50 Q52 50 52 45 L52 36" fill="none" stroke="#94A3B8" stroke-width="1.1" stroke-dasharray="3 2.5"/>
+                <path class="svg-stall-flow" d="M407 33 L407 45 Q407 50 400 50 L59 50 Q52 50 52 45 L52 36" fill="none"/>
                 <path d="M49.5 38.5 L52 34.5 L54.5 38.5" fill="none" stroke="#94A3B8" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
             </div>
@@ -336,6 +337,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                 <rect x="12" y="21" width="56" height="20" rx="4" fill="#FFFFFF" stroke="#94A3B8"/>
                 <text x="40" y="34.5" text-anchor="middle" class="cs-txt dark">#0 base</text>
                 <path d="M68 31 C92 31, 94 12, 118 12 M68 31 L118 31 M68 31 C92 31, 94 50, 118 50" fill="none" stroke="#94A3B8" stroke-width="1.2"/>
+                <path class="svg-branch-flow" d="M68 31 C92 31, 94 12, 118 12 M68 31 C92 31, 94 50, 118 50" fill="none"/>
                 <rect x="118" y="3.5" width="98" height="17" rx="3.5" fill="#FFFFFF" stroke="#93C5FD"/>
                 <text x="167" y="15" text-anchor="middle" class="cs-txt blue">#1 +66.6% ✓</text>
                 <rect x="118" y="22.5" width="98" height="17" rx="3.5" fill="#FFF5F5" stroke="#FCA5A5" stroke-dasharray="2.5 2"/>
@@ -343,6 +345,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                 <rect x="118" y="41.5" width="98" height="17" rx="3.5" fill="#FFFFFF" stroke="#93C5FD"/>
                 <text x="167" y="53" text-anchor="middle" class="cs-txt blue">#4 +74.9% ✓</text>
                 <path d="M216 12 C252 12, 256 31, 292 31 M216 50 C252 50, 256 31, 292 31" fill="none" stroke="#0D9468" stroke-width="1.45"/>
+                <path class="svg-merge-flow" d="M216 12 C252 12, 256 31, 292 31 M216 50 C252 50, 256 31, 292 31" fill="none"/>
                 <rect x="292" y="19" width="154" height="24" rx="4.5" fill="#F2FBF7" stroke="#34D399" stroke-width="1.25"/>
                 <text x="369" y="34.5" text-anchor="middle" class="cs-txt emerald" data-i18n="csGoodMerge">#5 Merged (#1+#4) +98.9%</text>
               </svg>
@@ -365,7 +368,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                 <h3 data-i18n="tr1Title">c16 P95 streaming interactivity (higher is better)</h3>
               </div>
               <div class="traj-hero-stat">
-                <strong class="stat-big emerald" data-i18n="tr1Delta">+98.9%</strong>
+                <strong class="stat-big emerald" data-i18n="tr1Delta" data-count-to="98.9" data-prefix="+" data-suffix="%">+98.9%</strong>
                 <span class="mono" data-i18n="tr1Sub">67.7 → 134.7 tok/s</span>
               </div>
             </div>
@@ -408,6 +411,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                 <rect x="155" y="27" width="44" height="8" rx="1.5" fill="#0D9468"/>
                 <line x1="203" y1="23" x2="203" y2="39" stroke="#0D9468" stroke-width="1.3"/>
                 <text x="210" y="34.5" class="mpb-lbl emerald">134.7 tok/s (2.0×)</text>
+                <line class="mpb-scanline" x1="50" y1="2" x2="50" y2="40"/>
               </svg>
             </button>
 
@@ -425,7 +429,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                 <h3 data-i18n="tr2Title">Locked holdout log-RMSE (lower is better)</h3>
               </div>
               <div class="traj-hero-stat">
-                <strong class="stat-big emerald" data-i18n="tr2Delta">-21.9%</strong>
+                <strong class="stat-big emerald" data-i18n="tr2Delta" data-count-to="21.9" data-prefix="-" data-suffix="%">-21.9%</strong>
                 <span class="mono" data-i18n="tr2Sub">0.1462 → 0.1142</span>
               </div>
             </div>
@@ -466,6 +470,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                 <rect x="188" y="27" width="54" height="8" rx="1.5" fill="#0D9468"/>
                 <line x1="246" y1="23" x2="246" y2="39" stroke="#0D9468" stroke-width="1.3"/>
                 <text x="253" y="34.5" class="mpb-lbl emerald">0.1142 OOF ✓</text>
+                <line class="mpb-scanline delay" x1="50" y1="2" x2="50" y2="40"/>
               </svg>
             </button>
 
@@ -597,15 +602,15 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                 Target codebase or problem as #0. Five specialized roles explore orthogonal ideas, run warm benchmarks, audit parity, and merge complementary breakthroughs.
               </p>
               <div class="wf-role-chain">
-                <span class="r-chip">Coordinator</span>
+                <span class="r-chip" data-role="Coordinator">Coordinator</span>
                 <span class="r-sep">→</span>
-                <span class="r-chip">Explorer</span>
+                <span class="r-chip" data-role="Explorer">Explorer</span>
                 <span class="r-sep">⇄</span>
-                <span class="r-chip">Checker</span>
+                <span class="r-chip" data-role="Checker">Checker</span>
                 <span class="r-sep">→</span>
-                <span class="r-chip">Experimenter</span>
+                <span class="r-chip" data-role="Experimenter">Experimenter</span>
                 <span class="r-sep">+</span>
-                <span class="r-chip">Watchdog</span>
+                <span class="r-chip" data-role="Watchdog">Watchdog</span>
               </div>
             </div>
 
@@ -643,11 +648,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                 Target task workflow directory as #0. Three roles inspect raw inner run trajectories, refactor hooks and prompts, and verify faster convergence on real tasks.
               </p>
               <div class="wf-role-chain violet-chain">
-                <span class="r-chip">Coordinator</span>
+                <span class="r-chip" data-role="Coordinator">Coordinator</span>
                 <span class="r-sep">→</span>
-                <span class="r-chip">Supervisor</span>
+                <span class="r-chip" data-role="Supervisor">Supervisor</span>
                 <span class="r-sep">⇄</span>
-                <span class="r-chip">Checker</span>
+                <span class="r-chip" data-role="Checker">Checker</span>
                 <span class="r-sep">⇒</span>
                 <span class="r-chip out-chip">--workflow &lt;dir&gt;</span>
               </div>
@@ -689,7 +694,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
           </div>
 
           <div class="roles-bento">
-            <article class="role-card rc-blue">
+            <article class="role-card rc-blue" data-role="Coordinator">
               <div class="role-top">
                 <div class="role-id">
                   <span class="role-icon ic-blue">
@@ -704,7 +709,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               <p data-i18n="rCoord">Clarifies goals and constraints, manages budgets and team quotas, and responds to live user steering.</p>
             </article>
 
-            <article class="role-card rc-sky">
+            <article class="role-card rc-sky" data-role="Explorer">
               <div class="role-top">
                 <div class="role-id">
                   <span class="role-icon ic-sky">
@@ -720,7 +725,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               <p data-i18n="rExp">Studies bottlenecks and prior evidence, implements candidates in isolated worktrees, and concludes branches from data.</p>
             </article>
 
-            <article class="role-card rc-emerald">
+            <article class="role-card rc-emerald" data-role="Checker">
               <div class="role-top">
                 <div class="role-id">
                   <span class="role-icon ic-emerald">
@@ -735,7 +740,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               <p data-i18n="rChk">Runs blind audits on proposals, full modified files, evaluation parity, and finish conditions.</p>
             </article>
 
-            <article class="role-card rc-amber">
+            <article class="role-card rc-amber" data-role="Experimenter">
               <div class="role-top">
                 <div class="role-id">
                   <span class="role-icon ic-amber">
@@ -750,7 +755,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               <p data-i18n="rExr">Maintains warm environments, selects high-value queued runs, verifies cleanup, and records structured metrics.</p>
             </article>
 
-            <article class="role-card rc-violet">
+            <article class="role-card rc-violet" data-role="Watchdog">
               <div class="role-top">
                 <div class="role-id">
                   <span class="role-icon ic-violet">
@@ -765,7 +770,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               <p data-i18n="rWd">Audits cross-branch regressions and blind spots, nudges teammates, rebalances quotas, and curates knowledge_base/.</p>
             </article>
 
-            <article class="role-card rc-indigo">
+            <article class="role-card rc-indigo" data-role="Supervisor">
               <div class="role-top">
                 <div class="role-id">
                   <span class="role-icon ic-indigo">
@@ -882,7 +887,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                   <strong data-i18n="d4Title">Example Tasks</strong>
                   <span class="doc-arrow">→</span>
                 </div>
-                <span data-i18n="d4Desc">10-minute CPU quickstart, SGLang GPU inference, and workflow RSI templates.</span>
+                <span data-i18n="d4Desc">Runnable templates for Kaggle tabular ML, SGLang GPU inference, and workflow evolution.</span>
               </a>
             </div>
           </div>
@@ -890,10 +895,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
           <!-- Double-Bezel Light Quickstart Terminal -->
           <div class="qs-bezel">
             <div class="qs-tabs" id="qs-tabs" role="tablist" aria-label="Quickstart commands">
-              <button type="button" class="q-tab active" data-q="cpu" data-i18n="qCpu">CPU quickstart</button>
-              <button type="button" class="q-tab" data-q="inference" data-i18n="qInf">SGLang inference</button>
+              <button type="button" class="q-tab active" data-q="cpu" data-i18n="qCpu">Kaggle House Prices</button>
+              <button type="button" class="q-tab" data-q="inference" data-i18n="qInf">SGLang Inference</button>
               <button type="button" class="q-tab" data-q="rsi" data-i18n="qRsi">Workflow RSI</button>
-              <button type="button" class="q-tab" data-q="session" data-i18n="qSess">Manage sessions</button>
+              <button type="button" class="q-tab" data-q="session" data-i18n="qSess">Session CLI</button>
             </div>
             <div class="qs-code-card">
               <div class="qs-meta">
@@ -908,13 +913,13 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
         <!-- Sculpted Daylight Launch & Citation Card (No Loud Purple-Blue Banner) -->
         <div class="launch-surface">
           <div class="launch-main">
-            <span class="traj-kicker blue" data-i18n="ctaBadge">Ready on Linux · macOS · Windows</span>
-            <h3 data-i18n="ctaTitle">Start your first multi-agent self-improvement loop</h3>
+            <span class="traj-kicker blue" data-i18n="ctaBadge">Linux · macOS · Windows</span>
+            <h3 data-i18n="ctaTitle">Start from a built-in template or your own repository</h3>
             <p data-i18n="ctaDesc">
-              Run a complete 10-minute exploration, verification, and synthesis loop on your laptop CPU, or point ForeRSI at your own repository and evolve reusable workflows over time.
+              Run the Kaggle tabular ML, SGLang GPU inference, or workflow RSI templates out of the box, or point ForeRSI straight at your own codebase.
             </p>
             <div class="launch-actions">
-              <a href="./docs/tasks/kaggle-house-prices/" id="cta-cpu-link" class="btn-cta-primary" data-i18n="ctaBtn1">10-Min CPU Quickstart →</a>
+              <a href="./docs/tasks/" id="cta-cpu-link" class="btn-cta-primary" data-i18n="ctaBtn1">Explore Example Tasks →</a>
               <a href="./docs/" id="cta-docs-link" class="btn-cta-secondary" data-i18n="ctaBtn2">Read Documentation</a>
               <a href="https://github.com/shiweijiezero/fore-rsi" target="_blank" rel="noopener" class="btn-cta-secondary" data-i18n="ctaBtn3">Star on GitHub ★</a>
             </div>
@@ -928,7 +933,14 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             <pre class="cite-pre mono"><code id="bib-code">@software{forersi2026,
   title   = {ForeRSI: Recursive Self-Improvement
              for Agent Teams},
-  author  = {ForeRSI Contributors},
+  author  = {Weijie Shi and Yehong Xu and
+             Xiaochuan Tian and Qiang Xu and
+             Haolun Ma and Jiarun Liu and
+             Jiayao Gong and Ting Zhu and
+             Senyu Yang and Xinlei Pu and
+             Kehao Miu and Junle Chen and
+             Jia Zhu and Jiajie Xu and
+             Yaguang Wu and Xiaofang Zhou},
   year    = {2026},
   version = {0.1.0},
   url     = {https://github.com/shiweijiezero/fore-rsi}
