@@ -93,33 +93,148 @@
 
   function setTier(tier) {
     activeTier = String(tier);
-    document.querySelectorAll(".arch-tier, .layer-card").forEach(function (el) {
+    document.querySelectorAll(".layer-card").forEach(function (el) {
       el.classList.toggle("active", el.getAttribute("data-tier") === activeTier);
     });
+    renderArchBlueprintSvg();
   }
 
   function svgDefs() {
     return (
       "<defs>" +
-        '<filter id="cardShadow" x="-6%" y="-6%" width="112%" height="118%">' +
-          '<feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0f172a" flood-opacity="0.05"/>' +
+        '<filter id="cardShadow" x="-6%" y="-6%" width="112%" height="120%">' +
+          '<feDropShadow dx="0" dy="1.5" stdDeviation="2.2" flood-color="#090d16" flood-opacity="0.042"/>' +
         "</filter>" +
+        '<filter id="tierActiveShadow" x="-8%" y="-8%" width="116%" height="124%">' +
+          '<feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#090d16" flood-opacity="0.075"/>' +
+        "</filter>" +
+        '<pattern id="microGrid" width="16" height="16" patternUnits="userSpaceOnUse">' +
+          '<path d="M 16 0 L 0 0 0 16" fill="none" stroke="#f2f4f8" stroke-width="1"/>' +
+        "</pattern>" +
         '<linearGradient id="frontierWash" x1="0" y1="0" x2="0" y2="1">' +
-          '<stop offset="0%" stop-color="#1668dc" stop-opacity="0.14"/>' +
-          '<stop offset="100%" stop-color="#1668dc" stop-opacity="0.01"/>' +
+          '<stop offset="0%" stop-color="#1668dc" stop-opacity="0.11"/>' +
+          '<stop offset="100%" stop-color="#1668dc" stop-opacity="0.008"/>' +
         "</linearGradient>" +
       "</defs>"
     );
   }
 
-  /* Publication-grade Vector Step-Frontier & Multi-Role Concurrency Figure */
+  /* Interactive Vector Three-Layer RSI Blueprint */
+  function renderArchBlueprintSvg() {
+    const svg = document.getElementById("arch-blueprint-svg");
+    if (!svg) return;
+    const L = COPY[lang];
+
+    function tierShell(id, y, h, headText, tagText, tagW) {
+      const act = activeTier === id;
+      const stroke = act ? "#090d16" : "#dfe3ec";
+      const sw = act ? "1.5" : "1.1";
+      const flt = act ? "url(#tierActiveShadow)" : "url(#cardShadow)";
+      const dotFill = act ? "#1668dc" : "#94a3b8";
+      const tagBg = act ? "#f0f6ff" : "#f5f6f9";
+      const tagBd = act ? "#cfe0fc" : "#e4e7ee";
+      const tagFg = act ? "#1668dc" : "#475569";
+      const tagX = 544 - tagW;
+      return (
+        '<g class="bp-tier" data-tier="' + id + '" style="cursor:pointer" filter="' + flt + '">' +
+          '<rect x="18" y="' + y + '" width="544" height="' + h + '" rx="10" fill="#ffffff" stroke="' + stroke + '" stroke-width="' + sw + '"/>' +
+          '<circle cx="35" cy="' + (y + 21) + '" r="3.4" fill="' + dotFill + '"/>' +
+          '<text x="47" y="' + (y + 25) + '" font-size="12.8" font-weight="700" fill="#090d16">' + esc(headText) + "</text>" +
+          '<rect x="' + tagX + '" y="' + (y + 10) + '" width="' + tagW + '" height="21" rx="5" fill="' + tagBg + '" stroke="' + tagBd + '"/>' +
+          '<text x="' + (tagX + tagW / 2) + '" y="' + (y + 24) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600" fill="' + tagFg + '">' + esc(tagText) + "</text>" +
+          '<line x1="34" y1="' + (y + 40) + '" x2="546" y2="' + (y + 40) + '" stroke="#eef0f5" stroke-width="1"/>'
+      );
+    }
+
+    function stepBox(x, y, w, h, label, active) {
+      return (
+        '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="6" fill="' + (active ? "#fafcff" : "#fafbfc") + '" stroke="' + (active ? "#cbd5e1" : "#e3e6ee") + '" stroke-width="1"/>' +
+        '<text x="' + (x + w / 2) + '" y="' + (y + h / 2 + 3.8) + '" text-anchor="middle" font-size="10.8" font-weight="560" fill="#1e293b">' + esc(label) + "</text>"
+      );
+    }
+
+    function hArrow(x1, x2, y) {
+      return (
+        '<line x1="' + x1 + '" y1="' + y + '" x2="' + (x2 - 2) + '" y2="' + y + '" stroke="#94a3b8" stroke-width="1.25"/>' +
+        '<path d="M ' + (x2 - 5) + " " + (y - 2.8) + " L " + (x2 - 1) + " " + y + " L " + (x2 - 5) + " " + (y + 2.8) + '" fill="none" stroke="#94a3b8" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>'
+      );
+    }
+
+    function bridgeRow(yTop, yBot, downLabel, upLabel) {
+      const ym = Math.round((yTop + yBot) / 2) + 3.5;
+      return (
+        '<g>' +
+          '<line x1="42" y1="' + (yTop + 4) + '" x2="42" y2="' + (yBot - 5) + '" stroke="#64748b" stroke-width="1.25"/>' +
+          '<path d="M 39 ' + (yBot - 8) + " L 42 " + (yBot - 3.5) + " L 45 " + (yBot - 8) + '" fill="none" stroke="#64748b" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>' +
+          '<text x="54" y="' + ym + '" font-size="10.5" font-weight="550" fill="#475569">' + esc(downLabel) + "</text>" +
+          '<line x1="538" y1="' + (yBot - 4) + '" x2="538" y2="' + (yTop + 5) + '" stroke="#1668dc" stroke-width="1.25"/>' +
+          '<path d="M 535 ' + (yTop + 8) + " L 538 " + (yTop + 3.5) + " L 541 " + (yTop + 8) + '" fill="none" stroke="#1668dc" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>' +
+          '<text x="526" y="' + ym + '" text-anchor="end" font-size="10.5" font-weight="600" fill="#1668dc">' + esc(upLabel) + "</text>" +
+        "</g>"
+      );
+    }
+
+    let out = svgDefs();
+
+    // Tier 1: Concrete Task Execution + Feedback Loop + Watchdog
+    out +=
+      tierShell("1", 12, 176, L.dL1Head, L.dL1Tag, 178) +
+        stepBox(34, 62, 148, 34, L.dStep1, activeTier === "1") +
+        hArrow(182, 206, 79) +
+        stepBox(206, 62, 168, 34, L.dStep2, activeTier === "1") +
+        hArrow(374, 398, 79) +
+        stepBox(398, 62, 148, 34, L.dStep3, activeTier === "1") +
+        '<path d="M 472 96 L 472 114 Q 472 121 464 121 L 116 121 Q 108 121 108 114 L 108 99" fill="none" stroke="#94a3b8" stroke-width="1.15" stroke-dasharray="3 2.5"/>' +
+        '<path d="M 105.2 102.5 L 108 98 L 110.8 102.5" fill="none" stroke="#94a3b8" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<rect x="120" y="111" width="340" height="19" rx="9.5" fill="#ffffff" stroke="#e4e7ee"/>' +
+        '<text x="290" y="124" text-anchor="middle" font-size="9.8" font-weight="520" fill="#64748b">' + esc(L.dLoopNote) + "</text>" +
+        '<rect x="34" y="143" width="512" height="31" rx="6" fill="#f7f8fb" stroke="#e5e8f0"/>' +
+        '<rect x="43" y="149.5" width="68" height="18" rx="4" fill="#ffffff" stroke="#dce0ea"/>' +
+        '<text x="77" y="162" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.8" font-weight="600" fill="#090d16">' + esc(L.dWdRole) + "</text>" +
+        '<text x="122" y="162.5" font-size="10.6" fill="#475569">' + esc(L.dWdDesc) + "</text>" +
+      "</g>";
+
+    // Bridge 1 <-> 2
+    out += bridgeRow(188, 226, L.dArrow1Down, L.dArrow1Up);
+
+    // Tier 2: Workflow RSI Evolution
+    out +=
+      tierShell("2", 226, 96, L.dL2Head, L.dL2Tag, 168) +
+        stepBox(34, 276, 238, 33, L.dL2Step1, activeTier === "2") +
+        hArrow(272, 308, 292.5) +
+        stepBox(308, 276, 238, 33, L.dL2Step2, activeTier === "2") +
+      "</g>";
+
+    // Bridge 2 <-> 3
+    out += bridgeRow(322, 358, L.dArrow2Down, L.dArrow2Up);
+
+    // Tier 3: Core Infrastructure
+    out +=
+      tierShell("3", 358, 90, L.dL3Head, L.dL3Tag, 124) +
+        stepBox(34, 406, 238, 31, L.dL3Step1, activeTier === "3") +
+        hArrow(272, 308, 421.5) +
+        stepBox(308, 406, 238, 31, L.dL3Step2, activeTier === "3") +
+      "</g>";
+
+    svg.innerHTML = out;
+    svg.querySelectorAll(".bp-tier").forEach(function (el) {
+      el.addEventListener("mouseenter", function () {
+        setTier(el.getAttribute("data-tier"));
+      });
+      el.addEventListener("click", function () {
+        setTier(el.getAttribute("data-tier"));
+      });
+    });
+  }
+
+  /* Precision Vector Step-Frontier & Profiler-Grade Multi-Role Trace */
   function renderProgressCurveSvg(curveId, prog, selId) {
     const C = CURVES[curveId] || CURVES.sglang;
     if (!C) return svgDefs();
     const zh = lang === "zh";
     const padL = 136;
     const padR = 44;
-    const topY = 44;
+    const topY = 42;
     const botY = 186;
     const plotW = 1000 - padL - padR;
     const plotH = botY - topY;
@@ -130,32 +245,35 @@
     function yOf(val) {
       let norm = (val - C.yMin) / ((C.yMax - C.yMin) || 1);
       if (!C.higherBetter) norm = 1 - norm;
-      norm = Math.max(0.06, Math.min(0.94, norm));
+      norm = Math.max(0.07, Math.min(0.93, norm));
       return Math.round((botY - norm * plotH) * 10) / 10;
     }
 
     let out = svgDefs();
 
-    // Header & Legend
+    // Header & Minimal Instrument Legend
     out +=
-      '<text x="24" y="22" font-size="12" font-weight="650" fill="#0f172a">' + esc(C.title[lang]) + "</text>" +
-      '<g transform="translate(690, 12)" font-family="JetBrains Mono, monospace" font-size="10.4" fill="#64748b">' +
-        '<circle cx="0" cy="6" r="4" fill="#1668dc"/><text x="9" y="9.5">' + (zh ? "有效前沿" : "frontier") + "</text>" +
-        '<rect x="86" y="2" width="8" height="8" rx="1.5" fill="#059669" transform="rotate(45 90 6)"/><text x="100" y="9.5">' + (zh ? "合流最优" : "merged") + "</text>" +
+      '<text x="24" y="22" font-size="12" font-weight="650" fill="#090d16">' + esc(C.title[lang]) + "</text>" +
+      '<g transform="translate(684, 12)" font-family="JetBrains Mono, monospace" font-size="10.2" fill="#64748b">' +
+        '<circle cx="0" cy="6" r="3.6" fill="#1668dc"/><text x="9" y="9.5">' + (zh ? "有效前沿" : "frontier") + "</text>" +
+        '<rect x="86" y="2.2" width="7.6" height="7.6" rx="1.2" fill="#0d9468" transform="rotate(45 89.8 6)"/><text x="100" y="9.5">' + (zh ? "合流最优" : "merged") + "</text>" +
         '<text x="174" y="10" fill="#dc2626" font-weight="700">✕</text><text x="186" y="9.5">' + (zh ? "拦截 / 归档" : "gated / retired") + "</text>" +
       "</g>";
 
-    // Horizontal gridlines
-    for (let g = 0; g <= 3; g++) {
+    // Micro-grid Plot Canvas
+    out +=
+      '<rect x="' + padL + '" y="' + topY + '" width="' + plotW + '" height="' + plotH + '" rx="4" fill="url(#microGrid)" stroke="#e6e9f0" stroke-width="1"/>';
+
+    for (let g = 1; g < 3; g++) {
       const gy = (topY + (plotH * g) / 3).toFixed(1);
-      out += '<line x1="' + padL + '" y1="' + gy + '" x2="' + (1000 - padR) + '" y2="' + gy + '" stroke="#eef2f7" stroke-width="1"/>';
+      out += '<line x1="' + padL + '" y1="' + gy + '" x2="' + (1000 - padR) + '" y2="' + gy + '" stroke="#ebeef4" stroke-width="1"/>';
     }
 
     const baseY = yOf(C.baseVal);
     out +=
-      '<text x="' + (padL - 12) + '" y="' + (topY + 4) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="10.2" fill="#64748b">' + esc(C.yTop) + "</text>" +
-      '<line x1="' + padL + '" y1="' + baseY + '" x2="' + (1000 - padR) + '" y2="' + baseY + '" stroke="#e05263" stroke-width="1.3" stroke-dasharray="4 3"/>' +
-      '<text x="' + (padL - 12) + '" y="' + (baseY + 3.5) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="10.4" font-weight="600" fill="#dc2626">' + esc(C.yBase) + "</text>";
+      '<text x="' + (padL - 12) + '" y="' + (topY + 6) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="10" fill="#64748b">' + esc(C.yTop) + "</text>" +
+      '<line x1="' + padL + '" y1="' + baseY + '" x2="' + (1000 - padR) + '" y2="' + baseY + '" stroke="#dc2626" stroke-opacity="0.58" stroke-width="1.15" stroke-dasharray="4 3"/>' +
+      '<text x="' + (padL - 12) + '" y="' + (baseY + 3.5) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600" fill="#dc2626">' + esc(C.yBase) + "</text>";
 
     const valid = [];
     const gated = [];
@@ -186,59 +304,70 @@
       lineD += " L " + endX + " " + lastY;
       areaD += " L " + endX + " " + lastY + " L " + endX + " " + botY + " Z";
       out += '<path d="' + areaD + '" fill="url(#frontierWash)"/>';
-      out += '<path d="' + lineD + '" fill="none" stroke="#1668dc" stroke-width="2.4"/>';
+      out += '<path d="' + lineD + '" fill="none" stroke="#1668dc" stroke-width="2"/>';
     }
 
     // Gated / retired points
     gated.forEach(function (gp) {
       const gx = xOf(gp.t);
-      const gy = Math.min(botY - 6, baseY + 16);
+      const gy = Math.min(botY - 8, baseY + 15);
       const isSel = selId && gp.id === selId;
       out +=
         '<g class="g-node" data-nid="' + esc(gp.id) + '" style="cursor:pointer">' +
-          (isSel ? '<circle cx="' + gx + '" cy="' + gy + '" r="10" fill="#dc2626" opacity="0.14"/>' : "") +
-          '<path d="M ' + (gx - 4.5) + " " + (gy - 4.5) + " L " + (gx + 4.5) + " " + (gy + 4.5) + " M " + (gx + 4.5) + " " + (gy - 4.5) + " L " + (gx - 4.5) + " " + (gy + 4.5) + '" stroke="#dc2626" stroke-width="2"/>' +
-          '<text x="' + gx + '" y="' + (gy + 15) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600" fill="#dc2626">' + esc(gp.label) + "</text>" +
+          (isSel ? '<circle cx="' + gx + '" cy="' + gy + '" r="9.5" fill="#dc2626" opacity="0.12"/>' : "") +
+          '<path d="M ' + (gx - 4) + " " + (gy - 4) + " L " + (gx + 4) + " " + (gy + 4) + " M " + (gx + 4) + " " + (gy - 4) + " L " + (gx - 4) + " " + (gy + 4) + '" stroke="#dc2626" stroke-width="1.8" stroke-linecap="round"/>' +
+          '<text x="' + gx + '" y="' + (gy + 14.5) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600" fill="#dc2626">' + esc(gp.label) + "</text>" +
         "</g>";
     });
 
-    // Valid frontier markers
+    // Valid frontier markers with subtle vertical reference drop-lines
     valid.forEach(function (vp, idx) {
       const vx = xOf(vp.t);
       const vy = yOf(vp.val);
       const isWin = vp.kind === "win";
       const isSel = selId && vp.id === selId;
       const anchor = idx === valid.length - 1 ? "end" : (idx === 0 ? "start" : "middle");
-      const tx = idx === valid.length - 1 ? vx + 12 : (idx === 0 ? vx - 4 : vx);
-      out += '<g class="g-node" data-nid="' + esc(vp.id) + '" style="cursor:pointer">';
+      const tx = idx === valid.length - 1 ? vx + 10 : (idx === 0 ? vx - 2 : vx);
+      out +=
+        '<line x1="' + vx + '" y1="' + vy + '" x2="' + vx + '" y2="' + botY + '" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="1" stroke-dasharray="2 2"/>' +
+        '<g class="g-node" data-nid="' + esc(vp.id) + '" style="cursor:pointer">';
       if (isSel || isWin) {
-        out += '<circle cx="' + vx + '" cy="' + vy + '" r="10.5" fill="' + (isWin ? "#059669" : "#1668dc") + '" opacity="0.16"/>';
+        out += '<circle cx="' + vx + '" cy="' + vy + '" r="9.5" fill="' + (isWin ? "#0d9468" : "#1668dc") + '" opacity="0.15"/>';
       }
       if (isWin) {
-        out += '<rect x="' + (vx - 5) + '" y="' + (vy - 5) + '" width="10" height="10" rx="1.5" fill="#059669" stroke="#ffffff" stroke-width="1.8" transform="rotate(45 ' + vx + " " + vy + ')"/>';
+        out += '<rect x="' + (vx - 4.6) + '" y="' + (vy - 4.6) + '" width="9.2" height="9.2" rx="1.4" fill="#0d9468" stroke="#ffffff" stroke-width="1.8" transform="rotate(45 ' + vx + " " + vy + ')"/>';
       } else {
-        out += '<circle cx="' + vx + '" cy="' + vy + '" r="5" fill="' + (vp.kind === "base" ? "#0f172a" : "#1668dc") + '" stroke="#ffffff" stroke-width="1.8"/>';
+        out += '<circle cx="' + vx + '" cy="' + vy + '" r="4.6" fill="' + (vp.kind === "base" ? "#090d16" : "#1668dc") + '" stroke="#ffffff" stroke-width="1.8"/>';
       }
       out +=
-        '<text x="' + tx + '" y="' + Math.max(36, vy - 12) + '" text-anchor="' + anchor + '" font-family="JetBrains Mono, monospace" font-size="10.4" font-weight="' + (isWin ? "700" : "600") + '" fill="' + (isWin ? "#059669" : (vp.kind === "base" ? "#475569" : "#1668dc")) + '">' +
+        '<text x="' + tx + '" y="' + Math.max(35, vy - 11) + '" text-anchor="' + anchor + '" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="' + (isWin ? "700" : "600") + '" fill="' + (isWin ? "#0b7a56" : (vp.kind === "base" ? "#334155" : "#1668dc")) + '">' +
           esc(vp.label) +
         "</text></g>";
     });
 
-    // Multi-role parallel swimlanes
-    out += '<line x1="24" y1="210" x2="' + (1000 - padR) + '" y2="210" stroke="#e2e8f0" stroke-width="1"/>';
+    // Profiler-grade Multi-Role Trace Barcode Lanes
+    const lanePalette = ["#1668dc", "#0d9468", "#334155", "#64748b"];
+    out += '<line x1="24" y1="206" x2="' + (1000 - padR) + '" y2="206" stroke="#eaedf3" stroke-width="1"/>';
     C.lanes.forEach(function (lane, lIdx) {
-      const ly = 228 + lIdx * 24;
+      const ly = 225 + lIdx * 24;
+      const col = lanePalette[lIdx % lanePalette.length];
       out +=
-        '<text x="' + (padL - 12) + '" y="' + (ly + 4) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="500" fill="#64748b">' + esc(lane[0]) + "</text>" +
-        '<rect x="' + padL + '" y="' + (ly - 4) + '" width="' + plotW + '" height="8" rx="3" fill="#f1f5f9"/>';
+        '<text x="' + (padL - 12) + '" y="' + (ly + 3.5) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="10" font-weight="500" fill="#64748b">' + esc(lane[0]) + "</text>" +
+        '<rect x="' + padL + '" y="' + (ly - 4.5) + '" width="' + plotW + '" height="9" rx="2" fill="#f6f7fa" stroke="#eaedf3" stroke-width="0.8"/>';
       lane[2].forEach(function (seg) {
         const s0 = seg[0];
         const s1 = Math.min(seg[1], prog);
         if (s1 > s0) {
           const sx = xOf(s0);
-          const sw = Math.max(3, xOf(s1) - sx);
-          out += '<rect x="' + sx + '" y="' + (ly - 4) + '" width="' + sw + '" height="8" rx="3" fill="' + lane[1] + '"/>';
+          const ex = xOf(s1);
+          const sw = Math.max(3, ex - sx);
+          out += '<rect x="' + sx + '" y="' + (ly - 4) + '" width="' + sw + '" height="8" rx="1.6" fill="' + col + '" fill-opacity="0.14"/>';
+          for (let tx = sx + 1; tx < ex - 1.5; tx += 4.6) {
+            const tw = Math.min(2.6, ex - tx - 0.5);
+            if (tw > 0.8) {
+              out += '<rect x="' + tx.toFixed(1) + '" y="' + (ly - 3.2) + '" width="' + tw.toFixed(1) + '" height="6.4" rx="0.7" fill="' + col + '" fill-opacity="0.82"/>';
+            }
+          }
         }
       });
     });
@@ -246,54 +375,40 @@
     return out;
   }
 
-  function drawEdge(x1, y1, x2, y2, color, dashed) {
-    const mx = Math.round((x1 + x2) / 2);
-    let d;
-    if (Math.abs(y2 - y1) < 2) {
-      d = "M " + x1 + " " + y1 + " L " + (x2 - 6) + " " + y2;
-    } else {
-      const r = 7;
-      const s = y2 > y1 ? 1 : -1;
-      d =
-        "M " + x1 + " " + y1 +
-        " L " + (mx - r) + " " + y1 +
-        " Q " + mx + " " + y1 + " " + mx + " " + (y1 + s * r) +
-        " L " + mx + " " + (y2 - s * r) +
-        " Q " + mx + " " + y2 + " " + (mx + r) + " " + y2 +
-        " L " + (x2 - 6) + " " + y2;
+  function cubicEdgePath(x1, y1, x2, y2) {
+    const endX = x2 - 2.2;
+    if (Math.abs(y2 - y1) < 1.5) {
+      return "M " + x1 + " " + y1 + " L " + endX + " " + y2;
     }
+    const dx = Math.max(18, Math.round((endX - x1) * 0.52));
     return (
-      '<path d="' + d + '" fill="none" stroke="' + color + '" stroke-width="1.6"' +
-      (dashed ? ' stroke-dasharray="4 4"' : "") + "/>" +
-      '<polygon points="' + x2 + "," + y2 + " " + (x2 - 6.5) + "," + (y2 - 3.5) + " " + (x2 - 6.5) + "," + (y2 + 3.5) + '" fill="' + color + '"/>'
+      "M " + x1 + " " + y1 +
+      " C " + (x1 + dx) + " " + y1 + ", " + (endX - dx) + " " + y2 + ", " + endX + " " + y2
+    );
+  }
+
+  function drawEdge(x1, y1, x2, y2, color, dashed) {
+    const d = cubicEdgePath(x1, y1, x2, y2);
+    return (
+      '<path d="' + d + '" fill="none" stroke="' + color + '" stroke-width="1.4"' +
+      (dashed ? ' stroke-dasharray="3.5 3.5"' : "") + "/>" +
+      '<circle cx="' + x1 + '" cy="' + y1 + '" r="2" fill="#ffffff" stroke="' + color + '" stroke-width="1.25"/>' +
+      '<path d="M ' + (x2 - 5.2) + " " + (y2 - 3) + " L " + (x2 - 1) + " " + y2 + " L " + (x2 - 5.2) + " " + (y2 + 3) + '" fill="none" stroke="' + color + '" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>'
     );
   }
 
   function drawAnimatedEdge(x1, y1, x2, y2, color, progress, dashed) {
     const p = easeOut(progress);
     if (p <= 0.01) return "";
-    const mx = Math.round((x1 + x2) / 2);
-    let d;
-    if (Math.abs(y2 - y1) < 2) {
-      d = "M " + x1 + " " + y1 + " L " + (x2 - 6) + " " + y2;
-    } else {
-      const r = 7;
-      const s = y2 > y1 ? 1 : -1;
-      d =
-        "M " + x1 + " " + y1 +
-        " L " + (mx - r) + " " + y1 +
-        " Q " + mx + " " + y1 + " " + mx + " " + (y1 + s * r) +
-        " L " + mx + " " + (y2 - s * r) +
-        " Q " + mx + " " + y2 + " " + (mx + r) + " " + y2 +
-        " L " + (x2 - 6) + " " + y2;
-    }
+    const d = cubicEdgePath(x1, y1, x2, y2);
     const dashAttr = dashed
-      ? 'stroke-dasharray="4 4" opacity="' + p.toFixed(3) + '"'
+      ? 'stroke-dasharray="3.5 3.5" opacity="' + p.toFixed(3) + '"'
       : 'pathLength="100" stroke-dasharray="100" stroke-dashoffset="' + ((1 - p) * 100).toFixed(2) + '"';
+    const port = '<circle cx="' + x1 + '" cy="' + y1 + '" r="2" fill="#ffffff" stroke="' + color + '" stroke-width="1.25" opacity="' + p.toFixed(3) + '"/>';
     const arrow = p > 0.85
-      ? '<polygon points="' + x2 + "," + y2 + " " + (x2 - 6.5) + "," + (y2 - 3.5) + " " + (x2 - 6.5) + "," + (y2 + 3.5) + '" fill="' + color + '" opacity="' + clamp01((p - 0.85) / 0.15).toFixed(3) + '"/>'
+      ? '<path d="M ' + (x2 - 5.2) + " " + (y2 - 3) + " L " + (x2 - 1) + " " + y2 + " L " + (x2 - 5.2) + " " + (y2 + 3) + '" fill="none" stroke="' + color + '" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" opacity="' + clamp01((p - 0.85) / 0.15).toFixed(3) + '"/>'
       : "";
-    return '<path d="' + d + '" fill="none" stroke="' + color + '" stroke-width="1.65" ' + dashAttr + "/>" + arrow;
+    return '<path d="' + d + '" fill="none" stroke="' + color + '" stroke-width="1.45" ' + dashAttr + "/>" + port + arrow;
   }
 
   /* 100% Vector Native Walkthrough Renderer */
@@ -400,21 +515,21 @@
         if (w1p > 0.01) {
           out +=
             '<g opacity="' + w1p.toFixed(3) + '" transform="translate(0,' + ((1 - w1p) * -5).toFixed(1) + ')" filter="url(#cardShadow)">' +
-              '<rect x="18" y="8" width="214" height="25" rx="5" fill="#f5f3ff" stroke="#c4b5fd"/>' +
-              '<text x="29" y="24.5" font-size="10.8" font-weight="600" fill="#6d28d9">' + esc(W.wd1) + "</text>" +
+              '<rect x="18" y="8" width="214" height="24" rx="5" fill="#f7f8fb" stroke="#dfe3ec" stroke-width="1.05"/>' +
+              '<text x="29" y="23.5" font-size="10.6" font-weight="600" fill="#334155">' + esc(W.wd1) + "</text>" +
             "</g>";
         }
         if (w2p > 0.01) {
-          out += drawAnimatedEdge(232, 20.5, 272, 20.5, "#8b5cf6", (t - 15.6) / 0.4, true);
+          out += drawAnimatedEdge(232, 20, 272, 20, "#94a3b8", (t - 15.6) / 0.4, true);
           out +=
             '<g opacity="' + w2p.toFixed(3) + '" transform="translate(0,' + ((1 - w2p) * -5).toFixed(1) + ')" filter="url(#cardShadow)">' +
-              '<rect x="272" y="8" width="220" height="25" rx="5" fill="#f5f3ff" stroke="#c4b5fd"/>' +
-              '<text x="283" y="24.5" font-size="10.8" font-weight="600" fill="#6d28d9">' + esc(W.wd2) + "</text>" +
+              '<rect x="272" y="8" width="220" height="24" rx="5" fill="#f7f8fb" stroke="#dfe3ec" stroke-width="1.05"/>' +
+              '<text x="283" y="23.5" font-size="10.6" font-weight="600" fill="#334155">' + esc(W.wd2) + "</text>" +
             "</g>";
         }
 
         const N = [
-          { idx: 0, x: 18,  y: 132, w: 214, h: 76, kind: "mature",  t0: 6.0  },
+          { idx: 0, x: 18,  y: 132, w: 214, h: 76, kind: "base",    t0: 6.0  },
           { idx: 1, x: 272, y: 44,  w: 226, h: 76, kind: "mature",  t0: 8.2  },
           { idx: 2, x: 272, y: 134, w: 226, h: 76, kind: "retired", t0: 8.8  },
           { idx: 3, x: 272, y: 224, w: 226, h: 76, kind: "active",  t0: 9.4  },
@@ -422,38 +537,41 @@
           { idx: 5, x: 794, y: 132, w: 210, h: 78, kind: "win",     t0: 16.2 },
         ];
 
-        out += drawAnimatedEdge(232, 170, 272, 82,  "#16a34a", (t - 7.8) / 0.45, false);
+        out += drawAnimatedEdge(232, 170, 272, 82,  "#64748b", (t - 7.8) / 0.45, false);
         out += drawAnimatedEdge(232, 170, 272, 172, "#94a3b8", (t - 8.4) / 0.45, true);
-        out += drawAnimatedEdge(232, 170, 272, 262, "#2563eb", (t - 9.0) / 0.45, false);
-        out += drawAnimatedEdge(498, 82,  536, 82,  "#16a34a", (t - 11.8) / 0.45, false);
-        out += drawAnimatedEdge(498, 82,  794, 156, "#16a34a", (t - 15.8) / 0.5, false);
-        out += drawAnimatedEdge(762, 82,  794, 184, "#16a34a", (t - 15.9) / 0.5, false);
+        out += drawAnimatedEdge(232, 170, 272, 262, "#1668dc", (t - 9.0) / 0.45, false);
+        out += drawAnimatedEdge(498, 82,  536, 82,  "#64748b", (t - 11.8) / 0.45, false);
+        out += drawAnimatedEdge(498, 82,  794, 156, "#0d9468", (t - 15.8) / 0.5, false);
+        out += drawAnimatedEdge(762, 82,  794, 184, "#0d9468", (t - 15.9) / 0.5, false);
 
         N.forEach(function (n) {
           const p = easeOut((t - n.t0) / 0.5);
           if (p <= 0.01) return;
           const lines = W.nodes[n.idx];
           const isWin = n.kind === "win";
-          const stroke = isWin ? "#16a34a" : (n.kind === "mature" ? "#52b788" : (n.kind === "active" ? "#3b82f6" : "#cbd5e1"));
-          const bg = isWin ? "#f0fdf4" : (n.kind === "retired" ? "#f8fafc" : "#ffffff");
-          const bBg = (isWin || n.kind === "mature") ? "#ecfdf5" : (n.kind === "active" ? "#eff6ff" : "#f1f5f9");
-          const bFg = (isWin || n.kind === "mature") ? "#15803d" : (n.kind === "active" ? "#1d4ed8" : "#64748b");
-          const pulse = n.kind === "active" ? (0.45 + 0.5 * Math.sin(t * 5.2)).toFixed(2) : "0";
+          const stroke = isWin ? "#0d9468" : (n.kind === "active" ? "#1668dc" : (n.kind === "mature" ? "#cbd5e1" : "#e2e6ef"));
+          const bg = n.kind === "retired" ? "#fafbfc" : "#ffffff";
+          const bBg = isWin ? "#edf9f4" : (n.kind === "mature" ? "#f4f6f9" : (n.kind === "active" ? "#eff6ff" : "#f5f6f9"));
+          const bFg = isWin ? "#0b7a56" : (n.kind === "mature" ? "#0d9468" : (n.kind === "active" ? "#1668dc" : "#64748b"));
+          const dotColor = isWin ? "#0d9468" : (n.kind === "mature" ? "#10b981" : (n.kind === "active" ? "#1668dc" : "#94a3b8"));
+          const pulse = n.kind === "active" ? (0.32 + 0.38 * Math.sin(t * 5.2)).toFixed(2) : "0";
           const yOff = ((1 - p) * 8).toFixed(1);
 
           out += '<g opacity="' + p.toFixed(3) + '" transform="translate(' + n.x + "," + (n.y + Number(yOff)) + ')" filter="url(#cardShadow)">';
           if (isWin) {
-            out += '<rect x="-3" y="-3" width="' + (n.w + 6) + '" height="' + (n.h + 6) + '" rx="9" fill="none" stroke="#16a34a" stroke-width="1.6" opacity="0.38"/>';
+            out += '<rect x="-2.5" y="-2.5" width="' + (n.w + 5) + '" height="' + (n.h + 5) + '" rx="9" fill="none" stroke="#0d9468" stroke-width="1.35" opacity="0.28"/>';
           }
           if (n.kind === "active") {
-            out += '<rect x="-2.5" y="-2.5" width="' + (n.w + 5) + '" height="' + (n.h + 5) + '" rx="8.5" fill="none" stroke="#3b82f6" stroke-width="1.4" opacity="' + pulse + '"/>';
+            out += '<rect x="-2" y="-2" width="' + (n.w + 4) + '" height="' + (n.h + 4) + '" rx="8.5" fill="none" stroke="#1668dc" stroke-width="1.25" opacity="' + pulse + '"/>';
           }
           out +=
-            '<rect width="' + n.w + '" height="' + n.h + '" rx="6.5" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + (isWin ? "1.9" : "1.25") + '"/>' +
-            '<text x="11" y="21" font-size="12" font-weight="650" fill="#0f172a">' + esc(lines[0]) + "</text>" +
-            '<text x="11" y="39" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.6" fill="#64748b">' + esc(lines[1]) + "</text>" +
-            '<rect x="7" y="' + (n.h - 24) + '" width="' + (n.w - 14) + '" height="17" rx="4" fill="' + bBg + '"/>' +
-            '<text x="12" y="' + (n.h - 12) + '" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8" font-weight="650" fill="' + bFg + '">' + esc(lines[2]) + "</text>" +
+            '<rect width="' + n.w + '" height="' + n.h + '" rx="7" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + (isWin ? "1.6" : "1.15") + '"/>' +
+            '<circle cx="13" cy="17.5" r="2.6" fill="' + dotColor + '"/>' +
+            '<text x="21" y="21.5" font-size="11.8" font-weight="650" fill="#090d16">' + esc(lines[0]) + "</text>" +
+            '<text x="12" y="38.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.3" fill="#64748b">' + esc(lines[1]) + "</text>" +
+            '<line x1="10" y1="' + (n.h - 27) + '" x2="' + (n.w - 10) + '" y2="' + (n.h - 27) + '" stroke="#f1f3f8" stroke-width="1"/>' +
+            '<rect x="8" y="' + (n.h - 23) + '" width="' + (n.w - 16) + '" height="16.5" rx="4" fill="' + bBg + '"/>' +
+            '<text x="13" y="' + (n.h - 11.5) + '" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.4" font-weight="650" fill="' + bFg + '">' + esc(lines[2]) + "</text>" +
           "</g>";
         });
         svg.innerHTML = out;
@@ -498,15 +616,17 @@
           const xyw = coords[idx];
           out +=
             '<g opacity="' + cp.toFixed(3) + '" transform="translate(' + xyw[0] + "," + (xyw[1] + (1 - cp) * 7) + ')" filter="url(#cardShadow)">' +
-              '<rect width="' + xyw[2] + '" height="66" rx="6.5" fill="#ffffff" stroke="' + item[3] + '" stroke-width="1.3"/>' +
-              '<text x="12" y="22" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.8" font-weight="650" fill="#0f172a">' + esc(item[0]) + "</text>" +
-              '<text x="' + (xyw[2] - 12) + '" y="22" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.4" fill="#2563eb">' + esc(item[1]) + "</text>" +
-              '<text x="12" y="45" font-size="11.4" fill="#475569">' + esc(item[2]) + "</text>" +
+              '<rect width="' + xyw[2] + '" height="66" rx="7" fill="#ffffff" stroke="#dce0ea" stroke-width="1.15"/>' +
+              '<circle cx="13" cy="18" r="2.6" fill="#1668dc"/>' +
+              '<text x="21" y="22" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="650" fill="#090d16">' + esc(item[0]) + "</text>" +
+              '<text x="' + (xyw[2] - 12) + '" y="22" text-anchor="end" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.2" fill="#64748b">' + esc(item[1]) + "</text>" +
+              '<line x1="10" y1="31" x2="' + (xyw[2] - 10) + '" y2="31" stroke="#f1f3f8" stroke-width="1"/>' +
+              '<text x="12" y="48" font-size="11.3" fill="#475569">' + esc(item[2]) + "</text>" +
             "</g>";
         });
         out += drawAnimatedEdge(314, 75, 348, 75, "#94a3b8", (t - 23.2) / 0.4, false);
-        out += drawAnimatedEdge(674, 75, 712, 95, "#2563eb", (t - 23.3) / 0.4, false);
-        out += drawAnimatedEdge(674, 159, 712, 195, "#16a34a", (t - 23.4) / 0.4, false);
+        out += drawAnimatedEdge(674, 75, 712, 95, "#1668dc", (t - 23.3) / 0.4, false);
+        out += drawAnimatedEdge(674, 159, 712, 195, "#0d9468", (t - 23.4) / 0.4, false);
         svg.innerHTML = out;
 
         let kHtml = '<div class="kb-list">';
@@ -605,6 +725,7 @@
     syncStageMode();
     renderWalkthroughFrame(wtTime);
     renderWorkbench();
+    renderArchBlueprintSvg();
     renderQuickstart();
   }
 
@@ -677,30 +798,32 @@
     if (sc.id !== "rsi") {
       topWatchdogs =
         '<g filter="url(#cardShadow)">' +
-          '<rect x="18" y="8" width="210" height="25" rx="5" fill="#f5f3ff" stroke="#c4b5fd"/>' +
-          '<text x="29" y="24.5" font-size="10.8" font-weight="600" fill="#6d28d9">' + esc(L.wd1) + "</text>" +
+          '<rect x="18" y="8" width="210" height="24" rx="5" fill="#f7f8fb" stroke="#dfe3ec" stroke-width="1.05"/>' +
+          '<text x="29" y="23.5" font-size="10.6" font-weight="600" fill="#334155">' + esc(L.wd1) + "</text>" +
         "</g>" +
-        drawEdge(228, 20.5, 266, 20.5, "#8b5cf6", true) +
+        drawEdge(228, 20, 266, 20, "#94a3b8", true) +
         '<g filter="url(#cardShadow)">' +
-          '<rect x="266" y="8" width="212" height="25" rx="5" fill="#f5f3ff" stroke="#c4b5fd"/>' +
-          '<text x="277" y="24.5" font-size="10.8" font-weight="600" fill="#6d28d9">' + esc(L.wd2) + "</text>" +
+          '<rect x="266" y="8" width="212" height="24" rx="5" fill="#f7f8fb" stroke="#dfe3ec" stroke-width="1.05"/>' +
+          '<text x="277" y="23.5" font-size="10.6" font-weight="600" fill="#334155">' + esc(L.wd2) + "</text>" +
         "</g>";
     }
 
     let edges = "";
     sc.nodes.forEach(function (n) {
+      const isSynthesis = (n.parents || []).length > 1;
       (n.parents || []).forEach(function (pid, idx) {
         const p = map[pid];
         if (!p) return;
         const x1 = p.x + p.w;
         const y1 = p.y + yShift + Math.round(p.h / 2);
         const x2 = n.x;
-        const y2 = n.parents.length > 1
+        const y2 = isSynthesis
           ? n.y + yShift + Math.round(n.h * (idx === 0 ? 0.36 : 0.68))
           : n.y + yShift + Math.round(n.h / 2);
         const color =
-          n.kind === "mature" ? "#16a34a" :
-          n.kind === "active" ? "#2563eb" :
+          isSynthesis ? "#0d9468" :
+          n.kind === "mature" ? "#64748b" :
+          n.kind === "active" ? "#1668dc" :
           n.kind === "rejected" ? "#dc2626" : "#94a3b8";
         edges += drawEdge(x1, y1, x2, y2, color, n.kind === "retired" || n.kind === "rejected");
       });
@@ -709,44 +832,54 @@
     let nodes = "";
     sc.nodes.forEach(function (n) {
       const sel = n.id === selectedNodeId;
+      const isWin = n.id === sc.defaultNode && n.kind === "mature";
       const ny = n.y + yShift;
       const stroke =
-        n.kind === "mature" ? "#52b788" :
-        n.kind === "active" ? "#3b82f6" :
-        n.kind === "rejected" ? "#f87171" : "#cbd5e1";
+        sel ? "#1668dc" :
+        isWin ? "#0d9468" :
+        n.kind === "active" ? "#1668dc" :
+        n.kind === "rejected" ? "#f87171" :
+        n.kind === "mature" ? "#cbd5e1" : "#e2e6ef";
       const bg =
-        sel ? "#f0f7ff" :
-        n.kind === "retired" ? "#f8fafc" :
-        n.kind === "rejected" ? "#fffafa" : "#ffffff";
+        n.kind === "retired" ? "#fafbfc" :
+        n.kind === "rejected" ? "#fffcfc" : "#ffffff";
       const badgeBg =
-        n.kind === "mature" ? "#ecfdf5" :
+        isWin ? "#edf9f4" :
+        n.kind === "mature" ? "#f4f6f9" :
         n.kind === "active" ? "#eff6ff" :
-        n.kind === "rejected" ? "#fef2f2" : "#f1f5f9";
+        n.kind === "rejected" ? "#fef2f2" : "#f5f6f9";
       const metricFg =
-        n.kind === "mature" ? "#15803d" :
-        n.kind === "active" ? "#1d4ed8" :
+        isWin ? "#0b7a56" :
+        n.kind === "mature" ? "#0d9468" :
+        n.kind === "active" ? "#1668dc" :
         n.kind === "rejected" ? "#dc2626" : "#64748b";
+      const dotColor =
+        isWin ? "#0d9468" :
+        n.kind === "mature" ? "#10b981" :
+        n.kind === "active" ? "#1668dc" :
+        n.kind === "rejected" ? "#dc2626" : "#94a3b8";
       const lines = n.card[lang];
 
       nodes +=
         '<g class="g-node" data-nid="' + esc(n.id) + '" transform="translate(' + n.x + "," + ny + ')" filter="url(#cardShadow)">' +
-          (sel ? '<rect x="-2.5" y="-2.5" width="' + (n.w + 5) + '" height="' + (n.h + 5) + '" rx="8" fill="none" stroke="#2563eb" stroke-width="1.5" stroke-opacity="0.4"/>' : "") +
-          '<rect class="n-box" width="' + n.w + '" height="' + n.h + '" rx="6" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + (sel ? "1.8" : "1.25") + '"/>' +
-          '<text x="11" y="20" font-size="12" font-weight="650" fill="#0f172a">' + esc(lines[0]) + "</text>" +
-          '<text x="11" y="38" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.6" fill="#64748b">' + esc(lines[1]) + "</text>" +
-          '<rect x="7" y="' + (n.h - 24) + '" width="' + (n.w - 14) + '" height="17" rx="4" fill="' + badgeBg + '"/>' +
-          '<text x="12" y="' + (n.h - 12) + '" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8" font-weight="650" fill="' + metricFg + '">' + esc(lines[2]) + "</text>" +
+          (sel ? '<rect x="-2.5" y="-2.5" width="' + (n.w + 5) + '" height="' + (n.h + 5) + '" rx="9" fill="none" stroke="#1668dc" stroke-width="1.35" stroke-opacity="0.32"/>' : "") +
+          '<rect class="n-box" width="' + n.w + '" height="' + n.h + '" rx="7" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + (sel || isWin ? "1.6" : "1.15") + '"' + (n.kind === "rejected" ? ' stroke-dasharray="3.5 2.5"' : "") + "/>" +
+          '<circle cx="13" cy="17" r="2.6" fill="' + dotColor + '"/>' +
+          '<text x="21" y="21" font-size="11.8" font-weight="650" fill="#090d16">' + esc(lines[0]) + "</text>" +
+          '<text x="12" y="38" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.3" fill="#64748b">' + esc(lines[1]) + "</text>" +
+          '<line x1="10" y1="' + (n.h - 27) + '" x2="' + (n.w - 10) + '" y2="' + (n.h - 27) + '" stroke="#f1f3f8" stroke-width="1"/>' +
+          '<rect x="8" y="' + (n.h - 23) + '" width="' + (n.w - 16) + '" height="16.5" rx="4" fill="' + badgeBg + '"/>' +
+          '<text x="13" y="' + (n.h - 11.5) + '" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.4" font-weight="650" fill="' + metricFg + '">' + esc(lines[2]) + "</text>" +
         "</g>";
     });
 
     return svgDefs() + topWatchdogs + edges + nodes;
   }
 
-  function mapLightTeamStroke(hex) {
-    if (hex === "#1f6f43") return "#52b788";
-    if (hex === "#1d5fa3") return "#60a5fa";
-    if (hex === "#5b4699") return "#a78bfa";
-    return "#cbd5e1";
+  function mapLightTeamDot(hex) {
+    if (hex === "#1f6f43") return "#0d9468";
+    if (hex === "#1d5fa3") return "#1668dc";
+    return "#64748b";
   }
 
   function renderTeam(sc) {
@@ -754,20 +887,22 @@
     const cols = T.cols[lang];
     let svg =
       svgDefs() +
-      '<text x="20" y="24" font-size="11.8" font-weight="650" fill="#64748b">' + esc(cols[0]) + "</text>" +
-      '<text x="348" y="24" font-size="11.8" font-weight="650" fill="#64748b">' + esc(cols[1]) + "</text>" +
-      '<text x="706" y="24" font-size="11.8" font-weight="650" fill="#64748b">' + esc(cols[2]) + "</text>";
+      '<text x="20" y="24" font-size="11.6" font-weight="650" fill="#64748b">' + esc(cols[0]) + "</text>" +
+      '<text x="348" y="24" font-size="11.6" font-weight="650" fill="#64748b">' + esc(cols[1]) + "</text>" +
+      '<text x="706" y="24" font-size="11.6" font-weight="650" fill="#64748b">' + esc(cols[2]) + "</text>";
 
     function colCards(list, x, w, y0, step) {
       list.forEach(function (item, idx) {
         const y = y0 + idx * step;
-        const border = mapLightTeamStroke(item[3]);
+        const dot = mapLightTeamDot(item[3]);
         svg +=
           '<g transform="translate(' + x + "," + y + ')" filter="url(#cardShadow)">' +
-            '<rect width="' + w + '" height="64" rx="6" fill="#ffffff" stroke="' + border + '" stroke-width="1.25"/>' +
-            '<text x="12" y="21" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.8" font-weight="650" fill="#0f172a">' + esc(item[0]) + "</text>" +
-            '<text x="' + (w - 12) + '" y="21" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.4" fill="#2563eb">' + esc(item[1]) + "</text>" +
-            '<text x="12" y="43" font-size="11.4" fill="#475569">' + esc(item[2][lang]) + "</text>" +
+            '<rect width="' + w + '" height="64" rx="7" fill="#ffffff" stroke="#dce0ea" stroke-width="1.15"/>' +
+            '<circle cx="13" cy="17.5" r="2.6" fill="' + dot + '"/>' +
+            '<text x="21" y="21.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="650" fill="#090d16">' + esc(item[0]) + "</text>" +
+            '<text x="' + (w - 12) + '" y="21.5" text-anchor="end" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.2" fill="#64748b">' + esc(item[1]) + "</text>" +
+            '<line x1="10" y1="30.5" x2="' + (w - 10) + '" y2="30.5" stroke="#f1f3f8" stroke-width="1"/>' +
+            '<text x="12" y="46.5" font-size="11.3" fill="#475569">' + esc(item[2][lang]) + "</text>" +
           "</g>";
       });
     }
@@ -777,9 +912,9 @@
     colCards(T.c2, 706, 274, 58, 94);
 
     svg += drawEdge(310, 74, 348, 74, "#94a3b8", false);
-    svg += drawEdge(664, 74, 706, 90, "#2563eb", false);
+    svg += drawEdge(664, 74, 706, 90, "#1668dc", false);
     if (T.c1.length > 1 && T.c2.length > 1) {
-      svg += drawEdge(664, 156, 706, 184, "#16a34a", false);
+      svg += drawEdge(664, 156, 706, 184, "#0d9468", false);
     }
     return svg;
   }
@@ -960,7 +1095,7 @@
     });
   });
 
-  document.querySelectorAll(".arch-tier, .layer-card").forEach(function (el) {
+  document.querySelectorAll(".layer-card").forEach(function (el) {
     el.addEventListener("mouseenter", function () {
       setTier(el.getAttribute("data-tier"));
     });
@@ -1036,24 +1171,34 @@
       return list.map(function (b) {
         const bx = ox + b.x * scale;
         const bw = b.w * scale;
-        const fits = bw >= b.label.length * 6.5 + 14;
+        const fits = bw >= b.label.length * 5.8 + 12;
         return (
           '<rect x="' + bx + '" y="' + y + '" width="' + bw + '" height="28" rx="4.5" fill="' + mechBarColor(b.kind) + '"/>' +
-          '<text x="' + (fits ? bx + bw / 2 : bx + bw + 8) + '" y="' + (y + 18) + '" text-anchor="' + (fits ? "middle" : "start") + '" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600" fill="' + (fits ? "#ffffff" : "#0f172a") + '">' +
+          '<text x="' + (fits ? bx + bw / 2 : bx + bw + 8) + '" y="' + (y + 18) + '" text-anchor="' + (fits ? "middle" : "start") + '" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600" fill="' + (fits ? "#ffffff" : "#0f172a") + '">' +
             esc(b.label) +
           "</text>"
         );
       }).join("");
     }
 
+    const lastAfter = m.barsAfter[m.barsAfter.length - 1];
+    const afterEndX = ox + (lastAfter ? (lastAfter.x + lastAfter.w) * scale : 0);
+    const callout = m.afterTag && wipe > 0.72
+      ? '<g opacity="' + clamp01((wipe - 0.72) / 0.28).toFixed(2) + '">' +
+          '<line x1="' + (afterEndX + 6) + '" y1="57" x2="' + (afterEndX + 6) + '" y2="89" stroke="#0d9468" stroke-width="1.5"/>' +
+          '<text x="' + (afterEndX + 14) + '" y="77.5" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="700" fill="#0b7a56">' + esc(m.afterTag) + "</text>" +
+        "</g>"
+      : "";
+
     box.innerHTML =
       '<svg viewBox="0 0 620 104" role="img">' +
         '<defs><clipPath id="mm-wipe"><rect x="' + ox + '" y="0" width="' + clipW + '" height="104"/></clipPath></defs>' +
-        '<text x="8" y="32" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="#64748b">' + (zh ? "优化前" : "BEFORE") + "</text>" +
-        '<text x="8" y="78" font-family="JetBrains Mono, monospace" font-size="11" font-weight="700" fill="#059669">' + (zh ? "优化后" : "AFTER") + "</text>" +
-        '<rect x="' + ox + '" y="14" width="504" height="28" rx="4.5" fill="#e8eef6"/>' +
-        '<rect x="' + ox + '" y="60" width="504" height="28" rx="4.5" fill="#e8eef6"/>' +
-        '<g clip-path="url(#mm-wipe)">' + drawBars(m.barsBefore, 14) + drawBars(m.barsAfter, 60) + "</g>" +
+        '<text x="8" y="31" font-family="JetBrains Mono, monospace" font-size="10.6" font-weight="600" fill="#64748b">' + (zh ? "优化前" : "BEFORE") + "</text>" +
+        '<text x="8" y="77" font-family="JetBrains Mono, monospace" font-size="10.6" font-weight="700" fill="#0d9468">' + (zh ? "优化后" : "AFTER") + "</text>" +
+        '<rect x="' + ox + '" y="13" width="504" height="28" rx="4.5" fill="#f4f5f8" stroke="#e4e7ee"/>' +
+        '<rect x="' + ox + '" y="59" width="504" height="28" rx="4.5" fill="#f4f5f8" stroke="#e4e7ee"/>' +
+        '<g clip-path="url(#mm-wipe)">' + drawBars(m.barsBefore, 13) + drawBars(m.barsAfter, 59) + "</g>" +
+        callout +
       "</svg>";
   }
 
